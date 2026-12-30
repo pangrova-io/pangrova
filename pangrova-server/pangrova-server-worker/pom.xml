@@ -17,13 +17,6 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-security-access</artifactId>
-            <!-- Worker uses the log audit writer. Transaction-bound policy readers run on the Coordinator. -->
-            <exclusions>
-                <exclusion>
-                    <groupId>org.pangrova</groupId>
-                    <artifactId>pangrova-metastore-jdbc-api</artifactId>
-                </exclusion>
-            </exclusions>
         </dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-secret-env</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-filesystem-local</artifactId><scope>runtime</scope></dependency>

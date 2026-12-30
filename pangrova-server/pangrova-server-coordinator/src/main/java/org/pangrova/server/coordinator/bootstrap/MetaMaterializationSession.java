@@ -5,6 +5,18 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.materialization.MaterializationDeclarations;
+import org.pangrova.coordinator.materialization.MaterializationHistoryRows;
+import org.pangrova.materialization.api.domain.AttemptId;
+import org.pangrova.materialization.api.domain.GenerationId;
+import org.pangrova.materialization.api.enums.GcDecision;
+import org.pangrova.materialization.api.enums.GcState;
+import org.pangrova.materialization.api.port.GcHistoryEntry;
+import org.pangrova.materialization.api.domain.Principal;
+import org.pangrova.materialization.api.enums.AttemptState;
+import org.pangrova.materialization.api.enums.RefreshKind;
+import org.pangrova.materialization.api.enums.TriggerKind;
+import org.pangrova.materialization.api.port.RefreshHistoryEntry;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.materialization.api.domain.MaterializationDeclaration;
 import org.pangrova.materialization.api.domain.MaterializationDeclaration.Generation;
 import org.pangrova.materialization.api.domain.MaterializationDeclaration.Status;
@@ -17,7 +29,7 @@ import org.pangrova.metastore.client.MaterializationAuthorityClient.Name;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Observation;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Scope;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Source;
-import org.pangrova.metastore.client.MaterializationDefinitionClient.Control;
+import org.pangrova.metastore.client.MaterializationDefinitionClient.Change;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Draft;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Intent;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Operation;
@@ -27,7 +39,7 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.ast.TableRef;
 import org.pangrova.parser.api.ast.SetQuery;
-import org.pangrova.parser.api.ast.statement.RefreshMaterializedViewStatement;
+import org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory.RefreshTarget;
 import org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
@@ -52,7 +64,9 @@ import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Map;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -79,7 +93,8 @@ final class MetaMaterializationSession {
         var claim = identity.attributes().get("tenant_id");
         if (claim != null && !claim.equals(tenant)) throw denied();
         this.access = config.catalogs().read(tenant, identity.principal());
-        this.scope = new Scope(tenant, identity.principal(), access.revision(), 0);
+        this.scope = new Scope(tenant, identity.principal(), access.revision(),
+                session.publicationRevision().orElseThrow(MetaMaterializationSession::denied));
         this.deadline = List.of(access.deadline(), binding.admissionExpiry(), binding.owner().anchor().expiresAt())
                 .stream().min(Instant::compareTo).orElseThrow();
         access.workflow().limit(deadline);
@@ -124,12 +139,12 @@ final class MetaMaterializationSession {
     private record Original(int version, Identity identity, String sql, List<String> groups,
             long lagMillis, RefreshMode mode, IncrementalStrategy strategy) {
         Status status(long epoch, boolean suspended, Instant created, Instant updated,
-                Optional<Generation> published) {
+                Optional<Generation> published, Optional<Duration> override) {
             var name = identity.name();
             var id = new MaterializationId(new TenantId(identity.tenant()),
                     new QualifiedName(List.of(name.catalog(), name.schema(), name.table())));
             return MaterializationDeclarations.status(id, identity.dynamic(), identity.incarnation(),
-                    identity.principal(), Duration.ofMillis(lagMillis), Optional.ofNullable(mode),
+                    identity.principal(), override.orElseGet(() -> Duration.ofMillis(lagMillis)), Optional.ofNullable(mode),
                     Optional.ofNullable(strategy), epoch, suspended, created, updated, published);
         }
     }
@@ -139,9 +154,70 @@ final class MetaMaterializationSession {
         var result = access.runtime().metadataScope().readList(
                 MetadataListRequest.materializationPublications(MaterializationDeclaration.READ_SCHEMA, scope),
                 deadline, access.workflow());
-        if (!(result instanceof Observation observed)) throw denied();
+        if (!(result instanceof Observation observed)
+                || observed.revision() != scope.minimumPublicationRevision()) throw denied();
         requireCurrent();
         return observed;
+    }
+
+    StatementResult refreshHistory(Optional<Identifier> identifier) {
+        var selected = identifier.map(value -> name(MaterializationDeclarations.object(value, context)));
+        requireCurrent();
+        var request = MetadataListRequest.materializationRefreshHistory(
+                MaterializationDeclaration.READ_SCHEMA, scope, selected, 1000);
+        var result = access.runtime().metadataScope().readList(request, deadline, access.workflow());
+        if (!(result instanceof Observation observed)
+                || observed.revision() != scope.minimumPublicationRevision()) throw denied();
+        var entries = new ArrayList<RefreshHistoryEntry>();
+        var ids = new HashMap<UUID, MaterializationId>();
+        var catalogs = new HashMap<String, CatalogSnapshot>();
+        for (var row : observed.refreshHistory()) {
+            var declaration = row.declaration();
+            var id = ids.computeIfAbsent(declaration.incarnation(), key -> historyObject(declaration, catalogs));
+            entries.add(new RefreshHistoryEntry(new AttemptId(row.attemptId()), id, RefreshKind.valueOf(row.refreshKind()),
+                    TriggerKind.valueOf(row.trigger()), AttemptState.valueOf(row.state()), Optional.empty(),
+                    row.definitionRevision(), new Principal(row.requesting()), new Principal(row.definer()),
+                    row.created(), row.updated()));
+        }
+        if (!catalogs.isEmpty()) config.projection().requireCurrent(scope.tenant(), List.copyOf(catalogs.values()));
+        var rows = MaterializationHistoryRows.attempts(entries);
+        requireCurrent();
+        return rows;
+    }
+
+    StatementResult gcHistory(Optional<Identifier> identifier) {
+        var selected = identifier.map(value -> name(MaterializationDeclarations.object(value, context)));
+        requireCurrent();
+        var request = MetadataListRequest.materializationGcHistory(
+                MaterializationDeclaration.READ_SCHEMA, scope, selected, 1000);
+        var result = access.runtime().metadataScope().readList(request, deadline, access.workflow());
+        if (!(result instanceof Observation observed)
+                || observed.revision() != scope.minimumPublicationRevision()) throw denied();
+        var entries = new ArrayList<GcHistoryEntry>();
+        var ids = new HashMap<UUID, MaterializationId>();
+        var catalogs = new HashMap<String, CatalogSnapshot>();
+        for (var row : observed.gcHistory()) {
+            var declaration = row.declaration();
+            var id = ids.computeIfAbsent(declaration.incarnation(), key -> historyObject(declaration, catalogs));
+            entries.add(new GcHistoryEntry(id, row.generationId(), new GenerationId(row.generationId()),
+                    GcDecision.DEFER, row.evidence(), GcState.PENDING, row.created(), row.created()));
+        }
+        if (!catalogs.isEmpty()) config.projection().requireCurrent(scope.tenant(), List.copyOf(catalogs.values()));
+        var rows = MaterializationHistoryRows.gcHistory(entries);
+        requireCurrent();
+        return rows;
+    }
+
+    private MaterializationId historyObject(Declaration definition, Map<String, CatalogSnapshot> catalogs) {
+        var object = definition.name();
+        var catalog = catalogs.computeIfAbsent(object.catalog(),
+                key -> access.catalog(key).orElseThrow(MetaMaterializationSession::denied));
+        if (!catalog.incarnationId().equals(definition.catalogIncarnation())
+                || catalog.revision() != definition.catalogRevision()
+                || !access.canShowTables(object.catalog(), object.schema())
+                || !access.canSelectTable(object.catalog(), object.schema(), object.table())) throw denied();
+        return new MaterializationId(new TenantId(scope.tenant()),
+                new QualifiedName(List.of(object.catalog(), object.schema(), object.table())));
     }
 
     StatementResult show(Optional<Boolean> dynamic, String pattern, Identifier identifier) {
@@ -165,7 +241,8 @@ final class MetaMaterializationSession {
     private Status read(Declaration row) {
         var original = original(row);
         var published = row.active().map(active -> new Generation(active.id(), active.publishedAt()));
-        return original.status(row.epoch(), row.suspended(), row.created(), row.updated(), published);
+        return original.status(row.epoch(), row.suspended(), row.created(), row.updated(), published,
+                row.targetLagOverride());
     }
 
     private Original original(Declaration row) {
@@ -220,11 +297,11 @@ final class MetaMaterializationSession {
         return new Input(source, input.snapshot().headRevision(), declaration, projection);
     }
 
-    InsertSelectStatement prepareRefresh(RefreshMaterializedViewStatement statement) {
+    InsertSelectStatement prepareRefresh(RefreshTarget statement) {
         var logical = name(MaterializationDeclarations.object(statement.name(), context));
         var row = directory().declarations().stream().filter(value -> value.name().equals(logical))
                 .findFirst().orElseThrow(MetaMaterializationSession::missing);
-        if (row.suspended() || row.dynamicTable() || row.sources().size() != 1
+        if (row.suspended() || row.dynamicTable() != statement.dynamic() || row.sources().size() != 1
                 || !access.canManage(ManagedDdl.CREATE_TABLE, logical.catalog(), logical.schema())
                 || !access.canManage(ManagedDdl.ALTER, logical.catalog(), logical.schema())) throw denied();
         var definition = original(row);
@@ -278,14 +355,16 @@ final class MetaMaterializationSession {
         }
         var target = access.catalog(name.catalog()).orElseThrow(MetaMaterializationSession::denied);
         config.projection().requireCurrent(scope.tenant(), List.of(target));
+        var bound = MetaMaterializationProjection.bind(query, SessionTableNames.defaultCatalog(context.session()),
+                SessionTableNames.defaultSchema(context.session()));
         var uuid = ByteBuffer.wrap(HexFormat.of().parseHex(Sha256Digests.sha256Hex(context.queryId())));
         var identity = new Identity(scope.tenant(), scope.principal(), name, target.incarnationId(), target.revision(),
-                new UUID(uuid.getLong(), uuid.getLong()), dynamic, List.of(source(query).source()));
-        var original = new Original(1, identity, new AstPrinter().print(query),
+                new UUID(uuid.getLong(), uuid.getLong()), dynamic, List.of(source(bound).source()));
+        var original = new Original(1, identity, new AstPrinter().print(bound),
                 context.session().userIdentity().groups().stream().sorted().toList(), lag.toMillis(),
                 mode.orElse(null), strategy.orElse(null));
         if (!Duration.ofMillis(original.lagMillis()).equals(lag)) throw unavailable();
-        original.status(0, false, Instant.EPOCH, Instant.EPOCH, Optional.empty());
+        original.status(0, false, Instant.EPOCH, Instant.EPOCH, Optional.empty(), Optional.empty());
         define(original);
         return result(id, "declared, pending initial refresh");
     }
@@ -321,7 +400,7 @@ final class MetaMaterializationSession {
         return intent;
     }
 
-    StatementResult control(Identifier identifier, boolean dynamic, Control action, boolean ifExists) {
+    StatementResult control(Identifier identifier, boolean dynamic, Change action, boolean ifExists) {
         var id = MaterializationDeclarations.object(identifier, context);
         var name = name(id);
         var directory = directory();

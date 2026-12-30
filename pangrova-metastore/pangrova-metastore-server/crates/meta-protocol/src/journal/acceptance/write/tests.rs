@@ -146,7 +146,7 @@ fn committed_write_requires_the_original_receipt_after_restore() {
     let evidence = link.require_receipt(&receipt).unwrap();
     assert_eq!(evidence.commit_fingerprint, [29; 32]);
     assert_eq!(evidence.committed_head_revision, 5);
-    assert_eq!(evidence.namespace_revision, 3);
+    assert_eq!(evidence.namespace_revision, Some(3));
     for mutation in 0..7 {
         let mut changed = receipt.clone();
         let SourceOutcome::ManagedIcebergCatalog(outcome) = &mut changed.outcome else {

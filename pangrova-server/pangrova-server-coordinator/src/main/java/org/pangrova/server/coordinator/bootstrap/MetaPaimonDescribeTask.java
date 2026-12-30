@@ -10,7 +10,7 @@ import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.query.statement.DescribeRelation;
 
-/** Decode the exact unmaterialized Paimon definition without opening a catalog or selecting files. */
+/** Resolve the exact SDK schema and any accepted head without opening data files. */
 record MetaPaimonDescribeTask(MetaPaimonTables tables) implements MetadataTask<DescribeTableStatement> {
     @Override
     public StatementResult execute(DescribeTableStatement statement, StatementExecutionContext context) {
@@ -24,7 +24,13 @@ record MetaPaimonDescribeTask(MetaPaimonTables tables) implements MetadataTask<D
             var resolved = tables.resolved(selected);
             var metadata = PaimonSchema.installed(tables.pluginDirectory(), format -> {
                 var original = PaimonSchema.restore(format, resolved, previous);
-                return format.describeUnpublished(original.root(), original.seed());
+                if (previous.published().isEmpty()) {
+                    return format.describeUnpublished(original.root(), original.seed());
+                }
+                var publication = previous.published().orElseThrow().bind(original.root());
+                var selection = format.metadataSelection(publication, original.seed());
+                return new org.pangrova.protocol.catalog.PaimonRetainedPublication.ObservedMetadata(
+                        publication, selection).selection().declaration().metadata();
             });
             if (!metadata.table().equals(new SchemaTableName(target.schema(), target.table()))) {
                 throw new SecurityException("Paimon descriptor resolved another relation");

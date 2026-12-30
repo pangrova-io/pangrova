@@ -18,6 +18,14 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalTaskRegistration;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.LanceClosedDataFile;
+import org.pangrova.protocol.meta.v1.LanceBlobAcceptance;
+import org.pangrova.protocol.meta.v1.ReadLanceBlobAcceptanceRequest;
+import org.pangrova.protocol.meta.v1.ReadLanceBlobAcceptanceResponse;
+import org.pangrova.protocol.meta.v1.LanceDeclarationObservation;
+import org.pangrova.protocol.meta.v1.ReadLanceDeclarationRequest;
+import org.pangrova.protocol.meta.v1.ReadLanceDeclarationResponse;
 import org.pangrova.protocol.meta.v1.ManagedFormatOutcome;
 import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
 import org.pangrova.protocol.meta.v1.OriginalTaskPartition;
@@ -479,6 +487,98 @@ final class SourcePublicationAuthorityClientTlsTest {
         }
     }
 
+    @Test
+    void acceptedBlobBindsTheOriginalExecutionAndRetainsFieldZeroAcrossExactLookup() throws Exception {
+        try (var f = new Fixture()) {
+            var api = f.client.sourcePublicationAuthority(ROUTE).lanceDeclarations();
+            var actor = new SourceCoordinatorActor(java.util.HexFormat.of().parseHex(f.certificate), 1, "c", "i");
+            var name = new LanceDeclarationClient.Name("tenant", "user", 1, "lake", "generation", 1, "db", "t");
+            var deadline = Instant.now().plusSeconds(30);
+            var receipt = api.acceptedBlob(actor, name, 2, java.util.Optional.of("query"), java.util.Optional.empty(),
+                    deadline, workflow(deadline));
+            assertEquals(0, receipt.fieldId());
+            assertEquals(2, receipt.rows());
+            assertEquals(receipt, api.acceptedBlob(actor, name, 2, java.util.Optional.empty(),
+                    java.util.Optional.of(receipt.commitFingerprint()), deadline, workflow(deadline)));
+            for (int mode = 1; mode <= 4; mode++) {
+                f.service.mode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                        api.acceptedBlob(actor, name, 2, java.util.Optional.of("query"), java.util.Optional.empty(),
+                                deadline, workflow(deadline))).getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
+    void originalLanceCreateRecoversOnlyItsOwnReceiptAndRequiresExactReadSelection() throws Exception {
+        try (var f = new Fixture()) {
+            var api = f.client.sourcePublicationAuthority(ROUTE).lanceDeclarations();
+            var acceptance = "02".repeat(32);
+            var id = LanceDeclarationClient.physicalId("query", acceptance);
+            assertEquals("5b0d0ca0-ad30-8ea4-95e9-faf24d1b0741", id);
+            var deadline = Instant.now().plusSeconds(30);
+            var anchor = new ExecutionAnchor("query", "c", "i", 1, Instant.ofEpochSecond(1), deadline.plusSeconds(5));
+            var source = new SourcePublicationIntentCodec.SourceIdentity("tenant", "lake", "sales", "files",
+                    id, "s3://bucket/" + id + ".lance", "ci", 1, 2, "03".repeat(32));
+            var schema = ByteString.copyFrom(java.util.HexFormat.of().parseHex("04".repeat(32)));
+            var document = ByteString.copyFromUtf8("original");
+            var proof = new LanceDeclarationClient.Intent(new SourceCatalogIntentCodec.DdlOwner(anchor,
+                    "01".repeat(32), 1), acceptance, "actor", 9, 5, source, schema, document);
+            assertEquals("d5263184d3a3462422ceb212e97d0439f6e85e15feab4aab561d441c5e2d1b92", proof.statementSha256());
+            var intent = new LanceDeclarationClient.Intent(new SourceCatalogIntentCodec.DdlOwner(anchor,
+                    f.certificate, 1), acceptance, "actor", 9, 5, source, schema, document);
+            f.service.mode = 2;
+            assertEquals(7, api.create(intent, deadline, workflow(deadline)));
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+            var actor = new SourceCoordinatorActor(java.util.HexFormat.of().parseHex(f.certificate), 1, "c", "i");
+            var target = new StageImportAuthorityClient.Destination("tenant", "actor", 9, "lake", "ci", 2,
+                    "sales", "files", UUID.randomUUID(), id, source.datasetUri());
+            f.service.mode = 0;
+            var observed = api.read(actor, target, deadline, workflow(deadline));
+            assertEquals(document, observed.document());
+            assertEquals("version1", observed.parent().orElseThrow().manifest().revision().versionId());
+            assertEquals("68".repeat(32), observed.payloadSha256());
+            for (int i = 1; i <= 5; i++) {
+                f.service.mode = i;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                        api.read(actor, target, deadline, workflow(deadline))).getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
+    void ordinaryFilesRequireTheOriginalWorkerAndOnlyDirectEntryGrantsPut() throws Exception {
+        try (var f = new Fixture()) {
+            var api = f.client.sourcePublicationAuthority(ROUTE).ordinarySlots();
+            var actor = new SourceCoordinatorActor(java.util.HexFormat.of().parseHex(f.certificate), 1, "c", "i");
+            var deadline = Instant.now().plusSeconds(30);
+            var output = new org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Output(
+                    org.pangrova.protocol.catalog.enums.LanceOrdinaryFileRole.DATA, 64, "06".repeat(32));
+            var target = new ExactObjectRevision.Target(StorageType.S3, "03".repeat(32), "t/data/a.lance", 64);
+            var slot = LanceOrdinarySlotClient.slot("01".repeat(32), "task", "domain", "worker", output, target);
+            var call = new LanceOrdinarySlotClient.Call(actor, "task", "domain", "worker", slot,
+                    deadline, workflow(deadline));
+            assertThrows(StatusRuntimeException.class, () -> new LanceOrdinarySlotClient.Call(actor,
+                    "task", "domain", "other", slot, deadline, workflow(deadline)));
+            assertThrows(StatusRuntimeException.class, () -> new LanceOrdinarySlotClient.Call(actor,
+                    "another", "domain", "worker", slot, deadline, workflow(deadline)));
+            api.start(call);
+            assertThrows(IllegalStateException.class, () -> api.start(call));
+            f.service.mode = 2;
+            var lost = assertThrows(IllegalStateException.class, () -> api.start(call));
+            assertEquals("Original source entry was committed without delivery of its permit", lost.getMessage());
+            assertEquals(3, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+            api.acknowledge(call, target.acknowledged("original"));
+            assertEquals(4, f.service.mutations.get());
+            assertEquals(2, f.service.resolutions.get());
+            var other = new ExactObjectRevision.Target(StorageType.S3, "03".repeat(32), "t/data/b.lance", 64);
+            assertThrows(StatusRuntimeException.class, () -> api.acknowledge(call, other.acknowledged("original")));
+            assertEquals(4, f.service.mutations.get());
+        }
+    }
+
     private static MetaCallDeadline workflow(Instant deadline) {
         return MetaCallDeadline.start(deadline, Duration.ofSeconds(10));
     }
@@ -559,7 +659,15 @@ final class SourcePublicationAuthorityClientTlsTest {
             if (mode == 4) {
                 receipt = receipt.toBuilder().setAppliedRevision(request.getRoute().getDirectoryRevision()).build();
             }
-            if (request.hasAccept()) {
+            if (request.hasLanceOrdinarySlot()) {
+                var exact = receipt.toBuilder().setLanceOrdinarySlotSha256(request.getOperationId());
+                if (count == 1) {
+                    response.setEntered(SourceAuthorityEntered.newBuilder()
+                            .setKind(SourceAuthorityEntered.Kind.LANCE_ORDINARY_SLOT).setReceipt(exact));
+                } else {
+                    response.setReceipt(exact);
+                }
+            } else if (request.hasAccept()) {
                 response.setReceipt(receipt.toBuilder().setAccepted(accepted));
             } else if (mode >= 11 && mode <= 15) {
                 receipt = nativeReceipt(request, mode);
@@ -592,11 +700,67 @@ final class SourcePublicationAuthorityClientTlsTest {
         }
 
         @Override
+        public void readLanceBlobAcceptance(ReadLanceBlobAcceptanceRequest request,
+                StreamObserver<ReadLanceBlobAcceptanceResponse> out) {
+            var now = Instant.now();
+            var row = LanceBlobAcceptance.newBuilder().setOriginal(request)
+                    .setFingerprint(ByteString.copyFromUtf8("f".repeat(32))).setExecutionId("query")
+                    .setDatasetUri("s3://warehouse/data/table.lance").setRows(2).setBlobFieldId(0)
+                    .setManifestSha256(ByteString.copyFromUtf8("m".repeat(32)))
+                    .setStorageScopeSha256(ByteString.copyFromUtf8("s".repeat(32)))
+                    .setObservedAt(MetaWireCodec.encodeInstant(now))
+                    .setObservationExpiresAt(MetaWireCodec.encodeInstant(now.plusSeconds(4)))
+                    .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(7));
+            if (mode == 1) row.clearBlobFieldId();
+            if (mode == 2) row.setExecutionId("other");
+            if (mode == 3) row.getOriginalBuilder().setVersion(3);
+            if (mode == 4) row.clearManifestSha256();
+            out.onNext(ReadLanceBlobAcceptanceResponse.newBuilder().setObservation(row).build());
+            out.onCompleted();
+        }
+
+        @Override
+        public void readLanceDeclaration(ReadLanceDeclarationRequest request,
+                StreamObserver<ReadLanceDeclarationResponse> out) {
+            var selected = request.toBuilder();
+            if (mode == 1) selected.setAuthorizationRevision(request.getAuthorizationRevision() + 1);
+            if (mode == 2) selected.setPhysicalId("recreated");
+            var bytes = ByteString.copyFromUtf8("original");
+            var now = Instant.now();
+            var row = LanceDeclarationObservation.newBuilder().setSelection(selected)
+                    .setPhysicalId(request.getPhysicalId()).setTableUuid(request.getTableUuid())
+                    .setDatasetUri(request.getDatasetUri())
+                    .setExactStorageScopeSha256(ByteString.copyFromUtf8("s".repeat(32)))
+                    .setObservedAt(MetaWireCodec.encodeInstant(now))
+                    .setObservationExpiresAt(MetaWireCodec.encodeInstant(now.plusSeconds(4)))
+                    .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(7))
+                    .setGeneration(1).setHeadRevision(2).setVersion(1).setRowCount(9)
+                    .setHeadPayloadSha256(ByteString.copyFromUtf8("h".repeat(32)))
+                    .setCommitFingerprint(ByteString.copyFromUtf8("f".repeat(32)))
+                    .setManifest(LanceClosedDataFile.newBuilder().setVersionId("version1").setSizeBytes(128)
+                            .setObjectKey(request.getPhysicalId() + ".lance/_pangrova/prepared/"
+                                    + (mode == 5 ? "ff" : "66").repeat(32) + ".manifest")
+                            .setSha256(ByteString.copyFromUtf8("d".repeat(32))))
+                    .setDeclaration(mode == 3 ? ByteString.copyFromUtf8("changed") : bytes)
+                    .setDeclarationSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(bytes.toByteArray())))
+                    .setSchemaSha256(ByteString.copyFromUtf8("a".repeat(32)));
+            if (mode == 4) row.clearManifest();
+            out.onNext(ReadLanceDeclarationResponse.newBuilder().setObservation(row).build());
+            out.onCompleted();
+        }
+
+        @Override
         public void resolveSourceAuthority(ResolveSourceAuthorityRequest request,
                 StreamObserver<ResolveSourceAuthorityResponse> out) {
             resolutions.incrementAndGet();
             var exact = request.getOriginal().hasManagedFormat() ? nativeReceipt(request.getOriginal(), 11)
                     : receipt(request.getOriginal(), 2, 2);
+            if (request.getOriginal().hasLanceDeclaration()) {
+                exact = exact.toBuilder().setLanceDeclarationSha256(request.getOriginal().getOperationId()).build();
+            }
+            if (request.getOriginal().hasLanceOrdinarySlot()) {
+                exact = exact.toBuilder().setLanceOrdinarySlotSha256(request.getOriginal().getOperationId()).build();
+            }
             if (request.getOriginal().hasAccept()) exact = exact.toBuilder().setAccepted(accepted).build();
             out.onNext(ResolveSourceAuthorityResponse.newBuilder().setReceipt(exact).build());
             out.onCompleted();

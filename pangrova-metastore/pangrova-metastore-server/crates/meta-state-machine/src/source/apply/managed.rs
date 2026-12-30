@@ -44,6 +44,17 @@ impl Transition<'_> {
                 } = &i.action
                 {
                     let query = evidence.selection(i).map_err(|_| PlanError::Denied)?;
+                    let cdc = selected
+                        .admission(evidence.owner.execution_id.as_bytes())?
+                        .is_some_and(|a| {
+                            matches!(
+                                a.origin,
+                                meta_protocol::source::query::QueryOrigin::ScheduledCdc(_)
+                            )
+                        });
+                    if cdc != evidence.stream.is_some() {
+                        return Err(PlanError::Denied);
+                    }
                     if !selected.permits_quality_commit(
                         route,
                         &query,

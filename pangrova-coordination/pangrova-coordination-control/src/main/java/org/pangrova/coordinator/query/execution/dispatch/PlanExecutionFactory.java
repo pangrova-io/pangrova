@@ -4,6 +4,11 @@ import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.materialization.api.domain.InternalNamespace;
+import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.statement.AlterDynamicTableAction;
+import org.pangrova.parser.api.ast.statement.AlterDynamicTableStatement;
+import org.pangrova.parser.api.ast.statement.AlterMaterializedViewAction;
+import org.pangrova.parser.api.ast.statement.AlterMaterializedViewStatement;
 import org.pangrova.parser.api.ast.statement.RefreshMaterializedViewStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.protocol.catalog.MaterializationTaskContract;
@@ -63,7 +68,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
             org.slf4j.LoggerFactory.getLogger(PlanExecutionFactory.class);
 
     private final ManagedInsertAuthority managed;
-    private final BiFunction<RefreshMaterializedViewStatement, StatementExecutionContext, InsertSelectStatement>
+    private final BiFunction<RefreshTarget, StatementExecutionContext, InsertSelectStatement>
             prepareRefresh;
     private final NativeDmlCompileFunction dmlDispatch;
     private final Consumer<String> writeCompleteCallback;
@@ -93,17 +98,25 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
     /** A dedicated Meta host has exactly one write shape. Other statements remain unregistered. */
     public static PlanExecutionFactory managedInsert(
             NativeDmlCompileFunction compile, ManagedInsertAuthority authority) {
-        return new PlanExecutionFactory(compile, authority, null);
+        return new PlanExecutionFactory(compile, authority, null, null);
     }
 
     /** Bind preparation once at host construction. Callers cannot supply an alternate plan or proof. */
     public static PlanExecutionFactory managedInsert(NativeDmlCompileFunction compile, ManagedInsertAuthority authority,
-            BiFunction<RefreshMaterializedViewStatement, StatementExecutionContext, InsertSelectStatement> prepare) {
-        return new PlanExecutionFactory(compile, authority, checkNotNull(prepare, "refresh preparation"));
+            BiFunction<RefreshTarget, StatementExecutionContext, InsertSelectStatement> prepare) {
+        return new PlanExecutionFactory(compile, authority, checkNotNull(prepare, "refresh preparation"), null);
+    }
+
+    /** Install the optional Stage authority once when constructing the managed query host. */
+    public PlanExecutionFactory withStageAdmission(
+            org.pangrova.coordinator.file.importing.StageImportWriteAdmission admission) {
+        if (managed == null || stageWrites != null) throw new IllegalStateException("Expected a managed query host");
+        return new PlanExecutionFactory(dmlDispatch, managed, prepareRefresh, checkNotNull(admission, "Stage writes"));
     }
 
     private PlanExecutionFactory(NativeDmlCompileFunction compile, ManagedInsertAuthority authority,
-            BiFunction<RefreshMaterializedViewStatement, StatementExecutionContext, InsertSelectStatement> prepare) {
+            BiFunction<RefreshTarget, StatementExecutionContext, InsertSelectStatement> prepare,
+            org.pangrova.coordinator.file.importing.StageImportWriteAdmission admission) {
         this.prepareRefresh = prepare;
         this.managed = checkNotNull(authority, "managed INSERT authority");
         this.dmlDispatch = checkNotNull(compile, "dmlDispatch");
@@ -111,7 +124,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         this.explainCompiler = null;
         this.catalogRegistry = null;
         this.generatedValueMaterialization = null;
-        this.stageWrites = null;
+        this.stageWrites = admission;
     }
 
     @Override
@@ -160,14 +173,32 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
                 "Unsupported plan statement: " + statement.getClass().getSimpleName());
     }
 
+    /** Logical kind and name come from the exact admitted foreground statement. */
+    public record RefreshTarget(Identifier name, boolean dynamic) {
+        static RefreshTarget from(Statement statement) {
+            if (statement instanceof RefreshMaterializedViewStatement view) {
+                return new RefreshTarget(view.name(), false);
+            }
+            if (statement instanceof AlterMaterializedViewStatement view
+                    && view.action() instanceof AlterMaterializedViewAction.Refresh) {
+                return new RefreshTarget(view.name(), false);
+            }
+            if (statement instanceof AlterDynamicTableStatement alter
+                    && alter.action() instanceof AlterDynamicTableAction.Refresh) {
+                return new RefreshTarget(alter.name(), true);
+            }
+            throw deniedRefresh();
+        }
+    }
+
     /** Only the original foreground REFRESH handler may request the frozen private write. */
-    public StatementResult executeRefresh(RefreshMaterializedViewStatement statement, StatementExecutionContext ctx) {
+    public StatementResult executeRefresh(Statement statement, StatementExecutionContext ctx) {
         return DAGCompletionEvaluator.awaitResult(startRefresh(statement, ctx), ctx.queryId(), () -> { });
     }
 
     /** Keep the original metadata task open through the dispatch without blocking its execution thread. */
     public CompletionStage<StatementResult> startRefresh(
-            RefreshMaterializedViewStatement statement, StatementExecutionContext ctx) {
+            Statement statement, StatementExecutionContext ctx) {
         if (prepareRefresh == null || ctx.session() == null || ctx.stateMachine() == null) throw deniedRefresh();
         var session = ctx.session();
         var admission = session.sqlSessionAdmission().orElseThrow(PlanExecutionFactory::deniedRefresh);
@@ -183,8 +214,9 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
                 || state.getSql() == null || !statement.equals(new AntlrSqlParser().parse(state.getSql()))) {
             throw deniedRefresh();
         }
-        var logical = SessionTableNames.resolveTableRef(statement.name().parts(), session);
-        var insert = prepareRefresh.apply(statement, ctx);
+        var target = RefreshTarget.from(statement);
+        var logical = SessionTableNames.resolveTableRef(target.name().parts(), session);
+        var insert = prepareRefresh.apply(target, ctx);
         if (admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh) != original
                 || !owner.equals(state.journalGrant()) || state.isTerminal()) {
             throw deniedRefresh();
@@ -291,7 +323,8 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
 
     private void requireStageAuthority(Statement statement, QuerySession querySession) {
         if (querySession.stageImportWrite().isPresent()
-                && (!(statement instanceof InsertStatement) || stageWrites == null || catalogRegistry == null)) {
+                && (!(statement instanceof InsertStatement) || stageWrites == null
+                        || catalogRegistry == null && managed == null)) {
             throw new org.pangrova.security.api.exception.AccessDeniedException("Stage requires exact kernel INSERT");
         }
     }

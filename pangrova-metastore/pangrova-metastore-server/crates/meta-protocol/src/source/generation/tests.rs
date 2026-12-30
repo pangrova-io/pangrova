@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::*;
+
+fn input() -> Submission {
+    Submission {
+        tenant: "tenant".into(),
+        principal: "alice".into(),
+        job: "job".into(),
+        artifact: "artifact".into(),
+        generation: "v1".into(),
+        artifact_type: "TABULAR_EXPORT".into(),
+        execution_kind: "EXPORT".into(),
+        idempotency: "dedup".into(),
+        dependency: [1; 32],
+        created: 100,
+        memory: 8192,
+        permissions: [("source", "SELECT"), ("target", "ALTER")]
+            .into_iter()
+            .map(|(table, privilege)| Access {
+                catalog: "catalog".into(),
+                schema: "schema".into(),
+                table: table.into(),
+                privilege: privilege.into(),
+            })
+            .collect(),
+        document: b"job".to_vec(),
+        dispatch: b"dispatch".to_vec(),
+        pages: vec![Page {
+            id: "page".into(),
+            stage: 1,
+            partition: 2,
+            ordinal: 3,
+            attempts: 5,
+            document: b"page".to_vec(),
+        }],
+    }
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+#[test]
+fn canonical_submission_and_execution_match_java() {
+    let v = input();
+    let mut bytes = v.canonical().unwrap();
+    assert_eq!(
+        hex(&sha256(&bytes)),
+        "90b691055d55b94fe5b3fb4b25ada6681824dd08848403433009aac8865aec4a"
+    );
+    assert_eq!(
+        hex(&execution_digest(&v.tenant, &v.job)),
+        "c1162e643ce574de27cd252009365d6aafbd11d1aa4c96822075ed3d00e9d48c"
+    );
+    assert_eq!(Submission::decode(&bytes).unwrap(), v);
+    bytes.push(1);
+    assert!(Submission::decode(&bytes).is_err());
+}
+#[test]
+fn chunked_primary_and_every_owned_index_have_unique_keys() {
+    let mut v = input();
+    v.dispatch = vec![17; 2 * CHUNK];
+    let rows = v.records().unwrap();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.key(1).unwrap())
+            .collect::<BTreeSet<_>>()
+            .len(),
+        rows.len()
+    );
+    for row in rows {
+        let mut p = Vec::new();
+        row.append(&mut p).unwrap();
+        assert_eq!(Cell::read(&mut Cursor::new(&p)).unwrap(), row);
+    }
+}
+#[test]
+fn conflicts_rejected_before_planning() {
+    let mut v = input();
+    let mut duplicate = v.pages[0].clone();
+    duplicate.id = "another".into();
+    v.pages.push(duplicate);
+    assert!(v.records().is_err());
+    v.pages.clear();
+    assert!(v.records().is_err());
+    v.execution_kind = "BUILD".into();
+    v.artifact_type = "VECTOR_INDEX".into();
+    assert!(matches!(
+        v.records().unwrap().last().unwrap().record,
+        Record::Queue { ready: true, .. }
+    ));
+    v.permissions[0].table = "*".into();
+    assert!(v.records().is_err());
+}
+
+#[test]
+fn only_the_exact_execution_identity_selects_a_submission() {
+    let bytes = execution_digest("tenant", "job");
+    let id = format!("artifact:{}", hex(&bytes));
+    assert_eq!(execution_selector(&id), Some(bytes));
+    assert_eq!(execution_selector(&id.to_uppercase()), None);
+    assert_eq!(
+        execution_selector(&format!("artifact:{}", "0".repeat(64))),
+        None
+    );
+    assert_eq!(execution_selector(&id[..id.len() - 1]), None);
+    assert_ne!(execution_digest("tenan", "tjob"), bytes);
+}
+
+#[test]
+fn page_receipts_bind_identity_operation_and_unmodified_original() {
+    use crate::command::InstantValue;
+    let original = input();
+    let binding = original.records().unwrap()[0].binding.clone();
+    let execution = execution_digest(&binding.tenant, &binding.job);
+    let mut request = lease::Request {
+        tenant: binding.tenant.clone(),
+        job: binding.job.clone(),
+        original: binding.digest,
+        nonce: [1; 16],
+        lease: lease::Lease {
+            grant: [7; 32],
+            owner: DdlExecutionOwner {
+                execution_id: format!("artifact:{}", hex(&execution)),
+                owner_id: "coord".into(),
+                owner_incarnation: "process-1".into(),
+                fence: 1,
+                coordinator_certificate_sha256: [5; 32],
+                coordinator_enrollment_revision: 2,
+            },
+            epoch: 4,
+            id: original.pages[0].id.clone(),
+            position: 0,
+            fence: 0,
+            until: InstantValue {
+                epoch_second: 1000,
+                nano: 2,
+            },
+        },
+    };
+    let issue = Intent::Page(Box::new(request.clone()));
+    let mut bytes = Vec::new();
+    issue.append(&mut bytes).unwrap();
+    assert_eq!(Intent::read(&mut Cursor::new(&bytes)).unwrap(), issue);
+    request.nonce = [2; 16];
+    assert_ne!(
+        Intent::Page(Box::new(request.clone())).digest().unwrap(),
+        issue.digest().unwrap()
+    );
+    request.tenant = "another".into();
+    assert!(Intent::Page(Box::new(request.clone())).digest().is_err());
+    request.tenant = binding.tenant.clone();
+    let mut issued = request.lease;
+    let mut cell = Cell {
+        binding: binding.clone(),
+        record: Record::Leased(Box::new(issued.clone())),
+    };
+    assert!(cell.append(&mut vec![]).is_err());
+    issued.fence = 4;
+    cell.record = Record::Leased(Box::new(issued));
+    let mut value = vec![];
+    cell.append(&mut value).unwrap();
+    assert_eq!(Cell::read(&mut Cursor::new(&value)).unwrap(), cell);
+    assert_ne!(
+        cell.key(1).unwrap(),
+        lease::progress_key(1, &binding.tenant, &binding.job).unwrap()
+    );
+}
+
+#[test]
+fn page_scheduler_respects_the_first_stage_and_its_ordinal_order() {
+    let mut input = input();
+    let mut next = input.pages[0].clone();
+    next.id = "reduce".into();
+    next.stage += 1;
+    next.ordinal = 0;
+    input.pages.insert(0, next);
+    let mut first = input.pages[1].clone();
+    first.id = "source".into();
+    first.partition = 0;
+    first.ordinal = 1;
+    input.pages.push(first);
+    assert_eq!(
+        input
+            .initial_pages()
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["source", "page"]
+    );
+}
+
+#[test]
+fn multipart_fences_each_external_step_and_receipt() {
+    use multipart::{Phase, State, PART_BYTES};
+    let mut draft = State {
+        ordinal: 2,
+        size: PART_BYTES + 17,
+        hash: [9; 32],
+        target: "oss://bucket/output".into(),
+        phase: Phase::Reserved,
+        upload: None,
+        parts: 0,
+        completion: None,
+        verified: false,
+    };
+    let initiating = State {
+        phase: Phase::Initiating,
+        ..draft.clone()
+    };
+    let mut upload = State {
+        phase: Phase::Uploading,
+        upload: Some("original".into()),
+        ..initiating.clone()
+    };
+    assert!(!draft.accepts(&upload, None));
+    assert!(draft.accepts(&initiating, None));
+    assert!(initiating.accepts(&upload, None));
+    draft.target.push('x');
+    assert!(!draft.accepts(&initiating, None));
+    assert_eq!(upload.part_size(2), 17);
+    for part in 1..=2 {
+        let issuing = State {
+            phase: Phase::PartIssued,
+            ..upload.clone()
+        };
+        assert!(upload.accepts(&issuing, None));
+        upload.parts = part;
+        assert!(!issuing.accepts(&upload, None));
+        assert!(issuing.accepts(&upload, Some("original-tag")));
+        let changed = State {
+            upload: Some("other".into()),
+            ..upload.clone()
+        };
+        assert!(!issuing.accepts(&changed, Some("original-tag")));
+    }
+    let completing = State {
+        phase: Phase::Completing,
+        ..upload.clone()
+    };
+    let committed = State {
+        phase: Phase::Completed,
+        completion: Some(("v1".into(), "etag".into())),
+        ..completing.clone()
+    };
+    let verified = State {
+        verified: true,
+        ..committed.clone()
+    };
+    assert!(upload.accepts(&completing, None));
+    assert!(!completing.accepts(&verified, None));
+    assert!(committed.accepts(&verified, None));
+    assert!(!verified.accepts(&committed, None));
+}
+
+#[test]
+fn sparse_multipart_ledger_and_report_index_roundtrip() {
+    use multipart::{Entry, Ledger, PAGE_LEDGER, PART_BYTES};
+    let ledger = Ledger(vec![(9, PART_BYTES + 10), (2, PART_BYTES + 20)]);
+    assert!(ledger.contains(2, PART_BYTES + 20, ledger.bytes()));
+    assert!(!ledger.contains(9, PART_BYTES + 10, ledger.bytes()));
+    let binding = input().records().unwrap().remove(0).binding;
+    assert_ne!(
+        multipart::key(1, &binding, 0, PAGE_LEDGER, 0).unwrap(),
+        multipart::key(1, &binding, 0, PAGE_LEDGER - 1, 0).unwrap()
+    );
+    let mut reported = evidence::Reported {
+        created: 100,
+        memory: 1,
+        total: 2,
+        positions: BTreeSet::from([1]),
+    };
+    assert!(!reported.ready());
+    assert!(!reported.positions.insert(1));
+    assert!(reported.positions.insert(0));
+    assert!(reported.ready());
+    for record in [
+        Record::Reported(reported),
+        Record::Multipart(0, Entry::Page(ledger)),
+    ] {
+        let cell = Cell {
+            binding: binding.clone(),
+            record,
+        };
+        let mut buf = Vec::new();
+        cell.append(&mut buf).unwrap();
+        assert_eq!(Cell::read(&mut Cursor::new(&buf)).unwrap(), cell);
+    }
+    let mut p = Vec::new();
+    assert!(
+        Entry::Page(Ledger(vec![(0, PART_BYTES + 10), (0, PART_BYTES + 11)]))
+            .append(&mut p)
+            .is_err()
+    );
+}

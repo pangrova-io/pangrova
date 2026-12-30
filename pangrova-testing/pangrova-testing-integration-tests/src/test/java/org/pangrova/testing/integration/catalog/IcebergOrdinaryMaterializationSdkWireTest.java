@@ -31,7 +31,6 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.iceberg.IcebergConnectorFactory;
 import org.pangrova.connector.iceberg.IcebergMetadata;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.postgresql.ds.PGSimpleDataSource;
 
 import javax.sql.DataSource;
@@ -81,25 +80,25 @@ class IcebergOrdinaryMaterializationSdkWireTest {
     @Test
     @Timeout(180)
     void ordinaryS3AppendProofReopensOriginalEndpoints() throws Exception {
-        exerciseS3(MigratedPostgres.create(), directory, ChangeSetMode.APPEND_ONLY);
+        exerciseS3(ExternalIcebergCatalog.open(), directory, ChangeSetMode.APPEND_ONLY);
     }
 
     @Test
     @Timeout(180)
     void ordinaryOssV1AppendProofReopensOriginalEndpoints() throws Exception {
-        exerciseOss(MigratedPostgres.create(), directory, ChangeSetMode.APPEND_ONLY);
+        exerciseOss(ExternalIcebergCatalog.open(), directory, ChangeSetMode.APPEND_ONLY);
     }
 
     @Test
     @Timeout(180)
     void ordinaryS3PartitionReplaceProofReopensOriginalEndpoints() throws Exception {
-        exerciseS3(MigratedPostgres.create(), directory, ChangeSetMode.PARTITION_REPLACE);
+        exerciseS3(ExternalIcebergCatalog.open(), directory, ChangeSetMode.PARTITION_REPLACE);
     }
 
     @Test
     @Timeout(180)
     void ordinaryOssV1PartitionReplaceProofReopensOriginalEndpoints() throws Exception {
-        exerciseOss(MigratedPostgres.create(), directory, ChangeSetMode.PARTITION_REPLACE);
+        exerciseOss(ExternalIcebergCatalog.open(), directory, ChangeSetMode.PARTITION_REPLACE);
     }
 
     static void exerciseS3(DataSource db, Path directory, ChangeSetMode mode) throws Exception {

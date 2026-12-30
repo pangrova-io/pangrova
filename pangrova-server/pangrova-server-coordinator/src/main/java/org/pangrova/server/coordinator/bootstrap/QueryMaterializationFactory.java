@@ -130,12 +130,13 @@ final class QueryMaterializationFactory {
 
     Function<FeatureSourceCompiler, FeatureViewStatementService> createFeatureView(CatalogRegistry catalog,
             java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
-        if (catalog == null || dependencies.generation() == null
-                || dependencies.dataCatalogStores() == null
-                || dependencies.moduleBootstrap() == null) {
+        if (catalog == null || dependencies.accessControl() == null || dependencies.dataCatalogStores() == null) {
             return null;
         }
-        var exportService = new DurableFeatureExportService(
+        var exportService = dependencies.generation() == null
+                ? new DurableFeatureExportService(dependencies.dataCatalogStores().catalogExports(),
+                        new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(), catalog)
+                : new DurableFeatureExportService(
                         dependencies.dataCatalogStores().catalogExports(),
                         new SnapshotGenerationSplitPlanner(catalog),
                         dependencies.config().baseIndexPath(), catalog,
@@ -153,8 +154,7 @@ final class QueryMaterializationFactory {
     Function<FeatureSourceCompiler, TrainingDatasetStatementService> createTrainingDataset(
             CatalogRegistry catalog, AuditEventEmitter audit,
             java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
-        if (catalog == null || dependencies.generation() == null
-                || dependencies.dataCatalogStores() == null || dependencies.accessControl() == null
+        if (catalog == null || dependencies.dataCatalogStores() == null || dependencies.accessControl() == null
                 || dependencies.moduleBootstrap() == null) {
             if (dependencies.releasePolicies().datasetPhysicalServing().isPresent()
                     || dependencies.config().datasetMediaCache().externalReplica()) {
@@ -162,8 +162,14 @@ final class QueryMaterializationFactory {
             }
             return null;
         }
-        var lifecycle = dependencies.dataCatalogStores().trainingDatasets();
+        var lifecycle = dependencies.dataCatalogStores().trainingLifecycle();
         var storage = trainingDatasetStorage(audit);
+        if (dependencies.generation() == null) {
+            var exports = dependencies.dataCatalogStores().trainingDatasets().exports();
+            return compiler -> TrainingDatasetStatementService.catalogExports(dependencies.dataCatalogStores().features(),
+                    lifecycle, exports, dependencies.accessControl(), compiler, new SnapshotGenerationSplitPlanner(catalog),
+                    storage, catalog, dependencies.secretResolver(), dependencies.paimonSourceAuthority());
+        }
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.generation().jobs(), dependencies.accessControl(), compiler,
                 new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),
@@ -177,7 +183,8 @@ final class QueryMaterializationFactory {
 
     TrainingDatasetStatementService.ExportStorage trainingDatasetStorage(AuditEventEmitter audit) {
         return new TrainingDatasetStatementService.ExportStorage(dependencies.config().baseIndexPath(),
-                dependencies.trainingFiles().profiles(),
+                dependencies.trainingFiles() == null ? dependencies.dataCatalogStores().trainingDatasets().profiles()
+                        : dependencies.trainingFiles().profiles(),
                 dependencies.releasePolicies().datasetPhysicalServing()
                         .orElseGet(DatasetPhysicalServingPolicy::unavailable),
                 dependencies.config().trainingDatasetSourceReadBytesPerTask(), publicOssBlobRest,
@@ -215,7 +222,7 @@ final class QueryMaterializationFactory {
             }
             return java.util.Optional.empty();
         }
-        var files = dependencies.trainingFiles();
+        var files = Objects.requireNonNull(dependencies.trainingFiles(), "Stage media requires the FILE owner");
         config.requireAuthenticatedTenancy();
         var secret = config.internalAuthSecret();
         if (secret == null || secret.isBlank()) {
@@ -228,6 +235,12 @@ final class QueryMaterializationFactory {
                 new FileGrantAudit(audit::emit), secret, files.subjects());
         return java.util.Optional.of(new FileSpaceAccessService(
                 files.spaces(), files.profiles(), dependencies.accessControl(), context));
+    }
+
+    java.util.Optional<java.util.function.BiConsumer<org.pangrova.generation.api.identity.GenerationJobKey,
+            org.pangrova.protocol.rest.task.TaskReportEvidence>> generationReports() {
+        return java.util.Optional.ofNullable(dependencies.dataCatalogStores())
+                .map(stores -> stores.trainingDatasets()::acceptedReport);
     }
 
     private DefaultWorkerSelector workerSelector() {
@@ -263,10 +276,6 @@ final class QueryMaterializationFactory {
             TrainingFiles trainingFiles) {
         Dependencies {
             Objects.requireNonNull(releasePolicies, "releasePolicies");
-            if (dataCatalogStores != null) {
-                Objects.requireNonNull(generation, "Dataset exports require the selected Generation services");
-                Objects.requireNonNull(trainingFiles, "Durable Dataset exports require FILE services");
-            }
         }
 
         java.util.Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites() {

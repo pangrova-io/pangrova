@@ -7,6 +7,7 @@ import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
+import org.pangrova.persistence.generation.api.job.GenerationPageLeases;
 import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore;
 import org.pangrova.protocol.v2.ArtifactWorkReport;
@@ -17,13 +18,16 @@ import org.pangrova.protocol.v2.TaskReport;
 import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.BiConsumer;
 
 /** Converts validated canonical reports into durable metadata-only page commits. */
 public final class DurableGenerationWorkReportSink implements GenerationWorkReportSink {
 
-    private final GenerationJobStore store;
+    private final GenerationPageLeases store;
+    private final Optional<BiConsumer<GenerationJobKey, TaskReportEvidence>> acceptedReport;
     private final Clock clock;
-    private final GenerationStageExecutionStore stages;
+    private final Optional<GenerationStageExecutionStore> stages;
 
     /** Uses the same persistent page engine for artifact outputs and relational producer winners. */
     public DurableGenerationWorkReportSink(GenerationJobStore store, GenerationStageExecutionStore stages) {
@@ -31,6 +35,13 @@ public final class DurableGenerationWorkReportSink implements GenerationWorkRepo
     }
 
     DurableGenerationWorkReportSink(GenerationJobStore store, GenerationStageExecutionStore stages, Clock clock) {
+        this(store, Optional.of(stages), clock, Optional.empty());
+    }
+
+    public DurableGenerationWorkReportSink(GenerationPageLeases store, Optional<GenerationStageExecutionStore> stages,
+            Clock clock,
+            Optional<BiConsumer<GenerationJobKey, TaskReportEvidence>> acceptedReport) {
+        this.acceptedReport = Objects.requireNonNull(acceptedReport, "acceptedReport");
         this.store = Objects.requireNonNull(store, "store must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.stages = Objects.requireNonNull(stages, "stages");
@@ -59,7 +70,7 @@ public final class DurableGenerationWorkReportSink implements GenerationWorkRepo
             throw new IllegalArgumentException("Native artifact report differs from its durable execution");
         }
         byte[] bytes = evidence.bytes().toByteArray();
-        return store.completePage(new GenerationPageCompletion(
+        boolean accepted = store.completePage(new GenerationPageCompletion(
                 tenantId,
                 job.jobId(), report.getPageId(), report.getFencingToken(),
                 status.getAttempt().getControlEpoch(), bytes, Sha256Digests.sha256Hex(bytes),
@@ -68,6 +79,10 @@ public final class DurableGenerationWorkReportSink implements GenerationWorkRepo
                         status.getAttempt().getExecutionOwner().getOwnerId(),
                         status.getAttempt().getExecutionOwner().getOwnerIncarnation(),
                         status.getAttempt().getExecutionOwner().getFencingToken())));
+        if (accepted) {
+            acceptedReport.ifPresent(consumer -> consumer.accept(job, evidence));
+        }
+        return accepted;
     }
 
     private List<GenerationOutput> outputs(GenerationJobKey key, TaskReport status) {
@@ -104,7 +119,8 @@ public final class DurableGenerationWorkReportSink implements GenerationWorkRepo
             TaskReport status, byte[] bytes) {
         var attempt = status.getAttempt();
         var owner = attempt.getExecutionOwner();
-        return stages.completeProducer(new GenerationStageExecutionStore.ProducerCompletion(job,
+        return stages.orElseThrow(() -> new IllegalStateException("No durable producer authority"))
+                .completeProducer(new GenerationStageExecutionStore.ProducerCompletion(job,
                 new org.pangrova.generation.api.execution.GenerationExecutionOwner(
                         owner.getOwnerId(), owner.getOwnerIncarnation(), owner.getFencingToken()),
                 attempt.getStageId(), attempt.getPartitionId(), attempt.getPlanEpoch(), attempt.getAttemptId(),

@@ -191,10 +191,72 @@ impl SourceRpc for Probe {
     ) -> Result<Response<wire::ReadEmbeddingModelsResponse>, Status> {
         Err(Status::unimplemented("transport probe only"))
     }
+    async fn read_realtime_event_publication(
+        &self,
+        _: Request<wire::ReadRealtimeEventPublicationRequest>,
+    ) -> Result<Response<wire::ReadRealtimeEventPublicationResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+
     async fn read_realtime_event_slot(
         &self,
         _: Request<wire::ReadRealtimeEventSlotRequest>,
     ) -> Result<Response<wire::ReadRealtimeEventSlotResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+
+    async fn read_training_dataset(
+        &self,
+        _: Request<wire::ReadTrainingDatasetRequest>,
+    ) -> Result<Response<wire::ReadTrainingDatasetResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+    async fn read_feature_catalog(
+        &self,
+        _: Request<wire::ReadFeatureCatalogRequest>,
+    ) -> Result<Response<wire::ReadFeatureCatalogResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+
+    async fn read_lance_maintenance_source(
+        &self,
+        _: Request<wire::ReadLanceMaintenanceSourceRequest>,
+    ) -> Result<Response<wire::ReadLanceDeclarationResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+
+    async fn read_lance_namespace(
+        &self,
+        _: Request<wire::ReadLanceNamespaceRequest>,
+    ) -> Result<Response<wire::ReadLanceNamespaceResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+
+    async fn read_lance_blob_acceptance(
+        &self,
+        _: Request<wire::ReadLanceBlobAcceptanceRequest>,
+    ) -> Result<Response<wire::ReadLanceBlobAcceptanceResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+
+    async fn read_lance_declaration(
+        &self,
+        _: Request<wire::ReadLanceDeclarationRequest>,
+    ) -> Result<Response<wire::ReadLanceDeclarationResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+
+    async fn read_lance_ordinary_slot(
+        &self,
+        _: Request<wire::ReadLanceOrdinarySlotRequest>,
+    ) -> Result<Response<wire::ReadLanceOrdinarySlotResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+
+    async fn read_generated_work(
+        &self,
+        _: Request<wire::ReadGeneratedWorkRequest>,
+    ) -> Result<Response<wire::ReadGeneratedWorkResponse>, Status> {
         Err(Status::unimplemented("transport probe only"))
     }
 
@@ -216,6 +278,24 @@ impl SourceRpc for Probe {
         &self,
         _: Request<wire::ReadSecurityAuditRequest>,
     ) -> Result<Response<wire::ReadSecurityAuditResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+    async fn read_generation(
+        &self,
+        _: Request<wire::ReadGenerationRequest>,
+    ) -> Result<Response<wire::ReadGenerationResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+    async fn read_compaction_page(
+        &self,
+        _: Request<wire::ReadCompactionPageRequest>,
+    ) -> Result<Response<wire::ReadCompactionPageResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+    async fn read_table_maintenance(
+        &self,
+        _: Request<wire::ReadTableMaintenanceRequest>,
+    ) -> Result<Response<wire::ReadTableMaintenanceResponse>, Status> {
         Err(Status::unimplemented("transport probe only"))
     }
     async fn read_file_registry(

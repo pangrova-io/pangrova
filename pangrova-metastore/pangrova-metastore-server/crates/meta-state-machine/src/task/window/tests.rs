@@ -158,90 +158,98 @@ fn new_window_requires_the_selected_anchor_index_and_issued_token_at_commit() {
     });
 }
 
+fn route() -> MetaScopeRoute {
+    MetaScopeRoute {
+        cluster_incarnation: b"cluster".to_vec(),
+        group_id: b"root".to_vec(),
+        scope_id: EXECUTION_OWNER_SCOPE.to_vec(),
+        owner_epoch: 1,
+        authority_epoch: 1,
+        directory_revision: 1,
+    }
+}
+fn advance_window(
+    db: &GroupDb,
+    limits: BatchLimits,
+    identity: &TaskWindowIdentity,
+    revision: u64,
+    now: i64,
+    lease: &AnchorState,
+    action: Action,
+) -> Result<(i64, i64, i64, u64), Reject> {
+    let apply = crate::CommittedCapacity::protocol_defaults();
+    // Use the production planner and the actual selected preimages. A
+    // refusal must leave the previous revision available to the next step.
+
+    let intent = TaskWindowIntent {
+        operation_id: revision.to_be_bytes().to_vec(),
+        identity: identity.clone(),
+        owner: CoordinatorFence {
+            identity: CoordinatorIdentity {
+                coordinator_id: lease.anchor.owner_id.clone(),
+                incarnation: lease.anchor.owner_incarnation.clone(),
+            },
+            generation: 1,
+            token: 3,
+        },
+        absolute_deadline: instant(60),
+        action,
+    };
+    let command =
+        TaskWindowCommand::from_intent(&intent, route(), [7; 32], 1, instant(now), 1, None)
+            .unwrap();
+    let plan = plan_action(
+        &db.read_view().unwrap(),
+        1,
+        revision - 1,
+        revision,
+        &command,
+        &intent,
+        lease,
+        apply,
+    )
+    .unwrap()?;
+    let mut batch = AtomicBatch::new(limits);
+    batch
+        .compare(Family::State, &plan.root_key, plan.root_old.as_deref())
+        .unwrap();
+    batch
+        .put(
+            Family::State,
+            &plan.root_key,
+            &plan.root_new.encode(revision).unwrap(),
+        )
+        .unwrap();
+    if let Some(slot) = plan.slot {
+        batch
+            .compare(Family::State, &slot.key, slot.old.as_deref())
+            .unwrap();
+        if let Some(new) = slot.new {
+            batch
+                .put(Family::State, &slot.key, &new.encode(revision).unwrap())
+                .unwrap();
+        }
+    }
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    Ok((
+        plan.windows_delta,
+        plan.slots_delta,
+        plan.credits_delta,
+        plan.root_new.credits_used,
+    ))
+}
+
 #[test]
 fn sparse_slot_preserves_lease_expiry_and_requires_drain_before_quota_release() {
     with_db("sparse", |db, limits| {
         let (identity, anchor) = execution();
         let owner = TaskWindowOwnerFence::from_anchor(&anchor).unwrap();
-        let route = MetaScopeRoute {
-            cluster_incarnation: b"cluster".to_vec(),
-            group_id: b"root".to_vec(),
-            scope_id: EXECUTION_OWNER_SCOPE.to_vec(),
-            owner_epoch: 1,
-            authority_epoch: 1,
-            directory_revision: 1,
-        };
-        let apply = crate::CommittedCapacity::protocol_defaults();
-        // Use the production planner and the actual selected preimages. A
-        // refusal must leave the previous revision available to the next step.
-        let advance = |revision: u64, now: i64, lease: &AnchorState, action| {
-            let intent = TaskWindowIntent {
-                operation_id: revision.to_be_bytes().to_vec(),
-                identity: identity.clone(),
-                owner: CoordinatorFence {
-                    identity: CoordinatorIdentity {
-                        coordinator_id: owner.owner_id.clone(),
-                        incarnation: owner.owner_incarnation.clone(),
-                    },
-                    generation: 1,
-                    token: 3,
-                },
-                absolute_deadline: instant(60),
-                action,
-            };
-            let command = TaskWindowCommand::from_intent(
-                &intent,
-                route.clone(),
-                [7; 32],
-                1,
-                instant(now),
-                1,
-                None,
-            )
-            .unwrap();
-            let plan = plan_action(
-                &db.read_view().unwrap(),
-                1,
-                revision - 1,
-                revision,
-                &command,
-                &intent,
-                lease,
-                apply,
-            )
-            .unwrap()?;
-            let mut batch = AtomicBatch::new(limits);
-            batch
-                .compare(Family::State, &plan.root_key, plan.root_old.as_deref())
-                .unwrap();
-            batch
-                .put(
-                    Family::State,
-                    &plan.root_key,
-                    &plan.root_new.encode(revision).unwrap(),
-                )
-                .unwrap();
-            if let Some(slot) = plan.slot {
-                batch
-                    .compare(Family::State, &slot.key, slot.old.as_deref())
-                    .unwrap();
-                if let Some(new) = slot.new {
-                    batch
-                        .put(Family::State, &slot.key, &new.encode(revision).unwrap())
-                        .unwrap();
-                }
-            }
-            assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
-            Ok((
-                plan.windows_delta,
-                plan.slots_delta,
-                plan.credits_delta,
-                plan.root_new.credits_used,
-            ))
+        let advance = |revision, now, lease: &AnchorState, action| {
+            advance_window(db, limits, &identity, revision, now, lease, action)
         };
         let open = Action::Open {
             owner_fence: owner.clone(),
-            scope_fence: TaskWindowScopeFence::from_route(&route).unwrap(),
+            scope_fence: TaskWindowScopeFence::from_route(&route()).unwrap(),
             reserved_credits: 4,
             slot_count: 4,
             expected_slots: 4,
@@ -374,5 +382,134 @@ fn sparse_slot_preserves_lease_expiry_and_requires_drain_before_quota_release() 
             Ok((-1, -4, -4, 0))
         );
         assert_eq!(advance(16, 43, &renewed, close), Err(Reject::WindowClosed));
+    });
+}
+
+#[test]
+fn compaction_takeover_only_settles_its_original_dispatched_slot() {
+    with_db("compaction", |db, limits| {
+        let id = meta_protocol::source::compaction::PageId {
+            table: [1; 16],
+            run: [2; 16],
+            epoch: 7,
+            ordinal: 0,
+        }
+        .window(0)
+        .unwrap();
+        let (_, mut anchor) = execution();
+        anchor.anchor.execution_id = id.execution_id.clone();
+        anchor.query_tenant = Some("tenant".into());
+        let owner = TaskWindowOwnerFence::from_anchor(&anchor).unwrap();
+        let open = Action::Open {
+            owner_fence: owner.clone(),
+            scope_fence: TaskWindowScopeFence::from_route(&route()).unwrap(),
+            reserved_credits: 1,
+            slot_count: 1,
+            expected_slots: 1,
+            plan_roster_sha256: [1; 32],
+            participant_set_sha256: [2; 32],
+            roster_manifest: ImmutableObjectRef {
+                provider: ObjectProvider::S3,
+                scope_sha256: [4; 32],
+                object_key: "a/roster".into(),
+                version_id: "v1".into(),
+                size_bytes: 64,
+                content_sha256: [1; 32],
+            },
+            expires_at: instant(30),
+        };
+        let task = "compact-03030303-0303-0303-0303-030303030303";
+        let reserve = Action::Reserve {
+            owner_fence: owner.clone(),
+            slot_index: 0,
+            attempt_id: [3; 16],
+            task_id: task.into(),
+            sink: TaskWindowSinkContract::ExternalWrites,
+            roster_entry_sha256: [1; 32],
+            credit_cost: 1,
+        };
+        let dispatch = |fence| Action::Dispatch {
+            owner_fence: fence,
+            slot_index: 0,
+            attempt_number: 1,
+            attempt_id: [3; 16],
+            worker: Some(meta_protocol::worker::WorkerEndpoint {
+                worker_id: "worker".into(),
+                host: "worker".into(),
+                http_port: 8080,
+            }),
+            worker_incarnation_sha256: [2; 32],
+            task_id: task.into(),
+            plan_roster_sha256: [1; 32],
+            request_checksum: [7; 32],
+        };
+        let eligible = |original: Option<&AnchorState>| {
+            super::selection::execution_windows(
+                &db.read_view().unwrap(),
+                1,
+                &id.execution_id,
+                20,
+                crate::CommittedCapacity::protocol_defaults(),
+                1 << 20,
+                original,
+            )
+            .unwrap()
+        };
+        advance_window(db, limits, &id, 10, 10, &anchor, open.clone()).unwrap();
+        advance_window(db, limits, &id, 11, 11, &anchor, reserve.clone()).unwrap();
+        assert!(!eligible(Some(&anchor)));
+        advance_window(db, limits, &id, 12, 12, &anchor, dispatch(owner.clone())).unwrap();
+        assert!(eligible(Some(&anchor)));
+        assert!(!eligible(None));
+        let mut next = anchor.clone();
+        next.anchor.owner_id = "successor".into();
+        next.anchor.owner_incarnation = "next".into();
+        next.anchor.fencing_token += 1;
+        next.anchor.acquired_at = instant(21);
+        next.anchor.expires_at = instant(40);
+        next.version += 1;
+        let replacement = TaskWindowOwnerFence::from_anchor(&next).unwrap();
+        assert!(!eligible(Some(&next)));
+        next.recovery_drain_state = 1;
+        assert!(eligible(Some(&next)));
+        let cancel = |checksum, proof| Action::Cancel {
+            owner_fence: replacement.clone(),
+            slot_index: 0,
+            attempt_number: 1,
+            attempt_id: [3; 16],
+            request_checksum: checksum,
+            cancel_window: true,
+            proven_drain: proof,
+            drain_proof_sha256: proof.then_some([1; 32]),
+        };
+        let settle = |now, action| advance_window(db, limits, &id, 13, now, &next, action);
+        assert_eq!(
+            settle(21, dispatch(replacement.clone())),
+            Err(Reject::PermissionDenied)
+        );
+        assert_eq!(
+            settle(21, cancel([7; 32], false)),
+            Err(Reject::StaleOwnerFence)
+        );
+        assert!(settle(21, cancel([6; 32], true)).is_err());
+        assert_eq!(
+            settle(40, cancel([7; 32], true)),
+            Err(Reject::StaleOwnerFence)
+        );
+        assert!(!eligible(None));
+        assert_eq!(settle(21, cancel([7; 32], true)), Ok((-1, -1, -1, 0)));
+        assert!(eligible(None));
+        // A SQL window with otherwise identical external-write evidence is ineligible.
+        let mut ordinary = id.clone();
+        ordinary.window_id = b"ordinary".to_vec();
+        advance_window(db, limits, &ordinary, 14, 14, &anchor, open).unwrap();
+        advance_window(db, limits, &ordinary, 15, 15, &anchor, reserve).unwrap();
+        advance_window(db, limits, &ordinary, 16, 16, &anchor, dispatch(owner)).unwrap();
+        assert!(!eligible(Some(&anchor)));
+        assert!(!eligible(Some(&next)));
+        assert_eq!(
+            advance_window(db, limits, &ordinary, 17, 21, &next, cancel([7; 32], true)),
+            Err(Reject::StaleOwnerFence)
+        );
     });
 }

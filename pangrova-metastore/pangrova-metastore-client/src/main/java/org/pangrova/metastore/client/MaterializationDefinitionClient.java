@@ -18,6 +18,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
@@ -48,7 +49,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 SourceAuthorityEntered.Kind.MATERIALIZATION);
     }
 
-    public sealed interface Operation permits Draft, Control, Refresh, Seed {}
+    public sealed interface Operation permits Draft, Change, Refresh, Seed {}
 
     /** Private metadata destination before any object version has been issued. */
     public record Seed(String definitionSha256, List<Long> sourceHeads,
@@ -118,7 +119,20 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
         }
     }
 
-    public enum Control implements Operation, Action {
+    public sealed interface Change extends Operation, Action permits Control, SetTargetLag {
+        String name();
+    }
+
+    /** Alter only the schedule objective. The original query and the active generation stay sealed. */
+    public record SetTargetLag(long millis) implements Change {
+        public SetTargetLag {
+            if (millis < 1 || millis > Duration.ofDays(365).toMillis()) throw invalid(INVALID);
+        }
+        @Override public String name() { return "SET TARGET_LAG"; }
+        @Override public int tag() { return 9; }
+    }
+
+    public enum Control implements Change {
         SUSPEND(6), RESUME(7), DROP(8);
         private final int tag;
 
@@ -137,7 +151,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             Objects.requireNonNull(operation);
             if (sources.isEmpty() || sources.size() > MAX_SOURCES
                     || catalogRevision <= 0 || incarnation.equals(new UUID(0, 0)) || epoch < 0
-                    || (operation instanceof Control && epoch == 0)
+                    || (operation instanceof Change && epoch == 0)
                     || (operation instanceof Seed seed && (epoch == 0 || seed.sourceHeads().size() != sources.size()))
                     || (operation instanceof Refresh r && (epoch == 0 || r.sourceHeads().size() != sources.size()))
                     || (operation instanceof Draft d && d.actor().certificate()
@@ -248,7 +262,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             if (operation instanceof Seed || operation instanceof Refresh) {
                 return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-SEED-V17\0"), seedBody()));
             }
-            Action action = operation instanceof Control control ? control : new Reserve();
+            Action action = operation instanceof Change control ? control : new Reserve();
             return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-DDL-V17\0"), body(this, action)));
         }
     }
@@ -287,13 +301,15 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
     private static byte[] body(Intent intent, Action action) {
         if (intent.operation() instanceof Refresh || intent.operation() instanceof Seed) throw invalid(INVALID);
-        if (intent.operation() instanceof Control c ? action != c : !(action instanceof Phase)) {
+        if (intent.operation() instanceof Change c ? !action.equals(c) : !(action instanceof Phase)) {
             throw invalid("Mismatched materialization operation");
         }
         return SourceCatalogIntentCodec.encode(out -> {
             out.writeByte(action.tag());
             writeIdentity(out, intent);
-            if (intent.operation() instanceof Draft draft) {
+            if (intent.operation() instanceof SetTargetLag lag) {
+                out.writeLong(lag.millis());
+            } else if (intent.operation() instanceof Draft draft) {
                 var target = new ObjectTarget(draft.target(), draft.digest());
                 out.write(ImmutableRootRefCodec.encodeTarget(target, MAX_BYTES));
                 out.write(digestBytes(draft.actor().certificate()));

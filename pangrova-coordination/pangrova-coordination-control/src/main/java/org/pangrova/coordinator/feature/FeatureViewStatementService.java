@@ -87,7 +87,7 @@ public final class FeatureViewStatementService {
         accessControl.checkCanCreateTable(
                 actor.user(), id.catalogName(), id.schemaName(), id.viewName());
         var definition = validator.validate(statement.definitionJson());
-        authorizeSource(actor.user(), definition.sourceTable());
+        authorizeSource(actor, definition.sourceTable());
         var compiled = sourceCompiler.compile(definition.sourceQuery(),
                 sourceSession(session, definition.sourceTable()));
         validator.validateCompiledSource(definition, compiled, exportService.generatedExportsConfigured());
@@ -125,7 +125,7 @@ public final class FeatureViewStatementService {
         accessControl.checkCanAlterTable(
                 actor.user(), id.catalogName(), id.schemaName(), id.viewName());
         FeatureViewVersion version = requireVersion(id, statement.version());
-        authorizeSource(actor.user(), source(version));
+        authorizeSource(actor, source(version));
         requirePersistedDefinition(validator.validate(version.definitionJson()), version);
         return store.publishFeatureView(
                 id, statement.version(), statement.expectedPublicationEpoch(),
@@ -144,7 +144,7 @@ public final class FeatureViewStatementService {
         accessControl.checkCanAlterTable(
                 actor.user(), id.catalogName(), id.schemaName(), id.viewName());
         FeatureViewVersion version = requireVersion(id, statement.version());
-        authorizeSource(actor.user(), source(version));
+        authorizeSource(actor, source(version));
         var definition = validator.validate(version.definitionJson());
         requirePersistedDefinition(definition, version);
         var source = definition.sourceTable();
@@ -218,10 +218,10 @@ public final class FeatureViewStatementService {
     }
 
     private void authorizeSource(
-            UserIdentity user,
+            Actor actor,
             org.pangrova.connector.api.metadata.table.QualifiedTableName source) {
-        accessControl.checkCanSelectFromTable(
-                user, source.catalog(), source.schema(), source.table());
+        accessControl.checkCanReferenceSource(
+                actor.user(), actor.tenantId(), source.catalog(), source.schema(), source.table());
     }
 
     private static org.pangrova.connector.api.metadata.table.QualifiedTableName source(

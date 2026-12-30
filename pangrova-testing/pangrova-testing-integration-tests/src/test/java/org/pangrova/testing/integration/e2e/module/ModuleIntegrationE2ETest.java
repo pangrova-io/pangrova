@@ -5,7 +5,9 @@ import org.pangrova.governance.api.lineage.DatasetRef;
 import org.pangrova.governance.api.lineage.LineageBackend;
 import org.pangrova.governance.api.lineage.LineageEvent;
 import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
+import org.pangrova.query.lifecycle.TenantAdmissionPort;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.exception.TenantQuotaExceededException;
 import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.api.enums.TenantStatus;
@@ -13,26 +15,25 @@ import org.pangrova.persistence.streaming.memory.InMemoryWatermarkStore;
 import org.pangrova.streaming.api.watermark.WatermarkStore;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
-import org.pangrova.testing.integration.e2e.fixture.schema.MetadataSchemaInitializer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
-import javax.sql.DataSource;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * E2E test for module integration: governance, resilience, streaming, tenant, indexing.
  *
  * <p>Each nested class validates one module's integration behavior using
- * real implementations (no mocks) backed by TestContainers PostgreSQL where needed.
+ * the production service contracts, including signed MetaServer admission.
  *
  * <p>Implements: R9.5
  */
@@ -191,54 +192,39 @@ class ModuleIntegrationE2ETest extends SqlE2ETestBase {
     @DisplayName("Tenant — Quota Enforcement")
     class TenantQuotaEnforcement {
 
-        private JdbcTenantStore tenantStore;
-
-        @BeforeEach
-        void initTenantStore() throws Exception {
-            DataSource ds = MetadataSchemaInitializer.createDataSource(
-                    mysqlJdbcUrl(), mysqlUsername(), mysqlPassword());
-            MetadataSchemaInitializer.createStateStoreTables(ds);
-            tenantStore = new JdbcTenantStore(ds);
+        private TenantAdmissionPort.VerifiedTenant select(String tenant, int active, int queued) {
+            var user = new UserIdentity(tenant + "-user", java.util.Set.of(),
+                    Map.of("tenant_id", tenant), Instant.now());
+            return fileAuthorityFixture().tenantAdmission().resolveTenant(user,
+                    ignored -> new TenantAdmissionPort.LocalUsage(active, queued));
         }
 
         @Test
-        @DisplayName("Tenant with zero concurrent query quota rejects queries")
-        void tenantWithZeroQuotaRejectsQueries() {
-            String tenantId = "quota-tenant-" + System.nanoTime();
-            ResourceQuota quota = new ResourceQuota(
-                    1024 * 1024, 0, 0, 1000, 1024, 0, 0, 0);
-            Tenant tenant = new Tenant(
-                    tenantId, "Test Tenant", TenantStatus.ACTIVE, quota,
-                    List.of(CATALOG), List.of(), null, Map.of(),
-                    Instant.now(), "test");
-
-            tenantStore.createTenant(tenant);
-
-            var loaded = tenantStore.getTenant(tenantId);
-            assertThat(loaded).isPresent();
-            assertThat(loaded.get().quota().maxConcurrentQueries()).isZero();
-            // Zero concurrent queries = no queries allowed
+        void zeroConcurrentQuotaDeniesAdmissionEvenWhenNoQueryIsRunning() {
+            var selected = select("quota-denied", 0, 0);
+            assertThat(selected.tenantId()).isEqualTo("quota-denied");
+            assertThat(selected.maxConcurrentQueries()).isZero();
+            assertThatThrownBy(selected::requireQuota).isInstanceOf(TenantQuotaExceededException.class);
         }
 
         @Test
-        @DisplayName("Tenant persists and retrieves with correct quota values")
-        void tenantPersistsWithCorrectQuota() {
-            String tenantId = "persist-tenant-" + System.nanoTime();
-            ResourceQuota quota = new ResourceQuota(
-                    2L * 1024 * 1024 * 1024, 10, 5, 30000, 1024 * 1024, 0, 0, 0);
-            Tenant tenant = new Tenant(
-                    tenantId, "Persist Tenant", TenantStatus.ACTIVE, quota,
-                    List.of(CATALOG), List.of(), null, Map.of(),
-                    Instant.now(), "test");
+        void signedLimitsApplyAtTheExactConcurrencyAndQueueBoundaries() {
+            var selected = select("quota-limited", 9, 4);
+            assertThat(selected.tenantId()).isEqualTo("quota-limited");
+            assertThat(selected.maxConcurrentQueries()).isEqualTo(10);
+            selected.requireQuota();
+            assertThatThrownBy(() -> select("quota-limited", 10, 4).requireQuota())
+                    .isInstanceOf(TenantQuotaExceededException.class);
+            assertThatThrownBy(() -> select("quota-limited", 9, 5).requireQuota())
+                    .isInstanceOf(TenantQuotaExceededException.class);
+        }
 
-            tenantStore.createTenant(tenant);
-
-            var loaded = tenantStore.getTenant(tenantId);
-            assertThat(loaded).isPresent();
-            assertThat(loaded.get().quota().maxConcurrentQueries()).isEqualTo(10);
-            assertThat(loaded.get().quota().maxQueuedQueries()).isEqualTo(5);
-            assertThat(loaded.get().quota().maxMemoryBytes())
-                    .isEqualTo(2L * 1024 * 1024 * 1024);
+        @Test
+        void resourceQuotaRetainsItsMemoryLimitIndependentlyOfQueryAdmission() {
+            var quota = new ResourceQuota(2L << 30, 10, 5, 30_000, 1L << 20, 0, 0, 0);
+            var tenant = new Tenant("quota-limited", "Persist Tenant", TenantStatus.ACTIVE, quota,
+                    List.of(CATALOG), List.of(), null, Map.of(), Instant.now(), "test");
+            assertThat(tenant.quota().maxMemoryBytes()).isEqualTo(2L << 30);
         }
     }
 

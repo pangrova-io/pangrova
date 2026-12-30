@@ -7,14 +7,23 @@ mod bootstrap;
 mod catalog;
 mod codec;
 mod command;
+mod generation;
+mod compaction;
+mod maintenance;
 mod embedding;
 mod event_slot;
+mod event_posting;
 mod file;
+mod generated;
 mod iceberg_input;
 mod indexing;
+mod lance_ordinary_slot;
+mod lance_declaration;
 mod materialization;
 mod quality;
 mod security_audit;
+mod training;
+mod feature;
 mod semantic;
 mod session;
 mod stream;
@@ -125,12 +134,85 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
         let (certificate, _permit) = self.admit(&request)?;
         embedding::read(self, certificate, request.into_inner()).await
     }
+    async fn read_realtime_event_publication(
+        &self,
+        request: Request<wire::ReadRealtimeEventPublicationRequest>,
+    ) -> Result<Response<wire::ReadRealtimeEventPublicationResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        event_posting::read(self, certificate, request.into_inner()).await
+    }
+
     async fn read_realtime_event_slot(
         &self,
         request: Request<wire::ReadRealtimeEventSlotRequest>,
     ) -> Result<Response<wire::ReadRealtimeEventSlotResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         event_slot::read(self, certificate, request.into_inner()).await
+    }
+
+    async fn read_lance_ordinary_slot(
+        &self,
+        request: Request<wire::ReadLanceOrdinarySlotRequest>,
+    ) -> Result<Response<wire::ReadLanceOrdinarySlotResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        lance_ordinary_slot::read(self, certificate, request.into_inner()).await
+    }
+
+    async fn read_generated_work(
+        &self,
+        request: Request<wire::ReadGeneratedWorkRequest>,
+    ) -> Result<Response<wire::ReadGeneratedWorkResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        generated::read(self, certificate, request.into_inner()).await
+    }
+
+    async fn read_training_dataset(
+        &self,
+        request: Request<wire::ReadTrainingDatasetRequest>,
+    ) -> Result<Response<wire::ReadTrainingDatasetResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        training::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_feature_catalog(
+        &self,
+        request: Request<wire::ReadFeatureCatalogRequest>,
+    ) -> Result<Response<wire::ReadFeatureCatalogResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        feature::read(self, certificate, request.into_inner()).await
+    }
+
+    async fn read_lance_namespace(
+        &self,
+        request: Request<wire::ReadLanceNamespaceRequest>,
+    ) -> Result<Response<wire::ReadLanceNamespaceResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        lance_declaration::namespace(self, certificate, request.into_inner()).await
+    }
+
+    async fn read_lance_blob_acceptance(
+        &self,
+        request: Request<wire::ReadLanceBlobAcceptanceRequest>,
+    ) -> Result<Response<wire::ReadLanceBlobAcceptanceResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        lance_declaration::accepted(self, certificate, request.into_inner()).await
+    }
+
+    async fn read_lance_declaration(
+        &self,
+        request: Request<wire::ReadLanceDeclarationRequest>,
+    ) -> Result<Response<wire::ReadLanceDeclarationResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        lance_declaration::read(self, certificate, request.into_inner(), None).await
+    }
+
+    async fn read_lance_maintenance_source(
+        &self,
+        request: Request<wire::ReadLanceMaintenanceSourceRequest>,
+    ) -> Result<Response<wire::ReadLanceDeclarationResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        let maintenance = request.into_inner();
+        let selection = crate::codec::required(maintenance.selection.clone(), "Lance maintenance target")?;
+        lance_declaration::read(self, certificate, selection, Some(maintenance)).await
     }
 
     async fn read_running_streams(
@@ -155,6 +237,27 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     ) -> Result<Response<wire::ReadSecurityAuditResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         security_audit::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_generation(
+        &self,
+        request: Request<wire::ReadGenerationRequest>,
+    ) -> Result<Response<wire::ReadGenerationResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        generation::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_compaction_page(
+        &self,
+        request: Request<wire::ReadCompactionPageRequest>,
+    ) -> Result<Response<wire::ReadCompactionPageResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        compaction::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_table_maintenance(
+        &self,
+        request: Request<wire::ReadTableMaintenanceRequest>,
+    ) -> Result<Response<wire::ReadTableMaintenanceResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        maintenance::read(self, certificate, request.into_inner()).await
     }
     async fn read_file_registry(
         &self,

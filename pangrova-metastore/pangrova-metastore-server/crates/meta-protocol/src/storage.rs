@@ -110,6 +110,7 @@ pub enum Kind {
     TaskWindowRoot = 70,
     TaskWindowSlot = 71,
     TaskWindowReceipt = 72,
+    ShuffleCustody = 73,
 }
 pub use crate::codec::CodecError;
 pub(crate) use crate::codec::Cursor;

@@ -595,6 +595,9 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   // Start/Ack/Verify progress remain held for in-flight/UNKNOWN externals.
   |O::TenantMembership(_)
   |O::SecurityAudit(_)
+  |O::CompactionPage(_)
+  |O::PaimonPublication(_)
+  |O::TableMaintenance(_)
   |O::Index(_)
   |O::Embedding(_)
   |O::StreamCheckpoint(_)
@@ -806,6 +809,7 @@ fn original_mixed_roster_counts_exact_nonempty_anchor_and_holds_acquire() {
             anchor_version: 1,
             coordinator_work: None,
             query_tenant: None,
+            publication_revision: None,
             quality_parent: None,
             recovery_drain_state: 0,
             retired: false,

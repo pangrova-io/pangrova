@@ -32,6 +32,7 @@ import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Existing child admission consumes canonical typed FILE evidence, not an isolated property string. */
@@ -61,6 +62,21 @@ class StageImportFileDeclarationTest {
                 .isInstanceOf(AccessDeniedException.class);
         assertThatThrownBy(() -> fixture.admit(metadata(file, Map.of(FILE + "payload", "true",
                 STORAGE + "payload", "MANAGED", "pangrova.file.allowed_types", "application/pdf"))))
+                .isInstanceOf(AccessDeniedException.class);
+    }
+
+    @Test
+    void originalStageAcceptanceRejectsAnotherRequestOrStatement() {
+        var original = fixture();
+        var permit = original.admission().requireCurrent(original.session());
+        assertThat(permit).isEqualTo(original.session().stageImportWrite().orElseThrow());
+        original.admission().requireOriginal(original.session(), original.sql(), original.request());
+        assertThatThrownBy(() -> original.admission().requireOriginal(original.session(),
+                original.sql() + " ", original.request())).isInstanceOf(AccessDeniedException.class);
+        var other = fixture();
+        assertThatThrownBy(() -> original.admission().requireOriginal(original.session(),
+                original.sql(), other.request())).isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> original.admission().requireCurrent(other.session()))
                 .isInstanceOf(AccessDeniedException.class);
     }
 
@@ -102,11 +118,14 @@ class StageImportFileDeclarationTest {
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withStageImportWrite(
                         StageImportWriteAdmission.permit(binding, manifest.importId(), manifest.sha256(), parent));
-        return new Fixture(admission, session, plan.sql(), (InsertStatement) new AntlrSqlParser().parse(plan.sql()));
+        var request = StageImportChildWriter.original(manifest, plan.childExecutionId(), plan.sqlSha256(),
+                plan.rowManifestSha256());
+        return new Fixture(admission, session, plan.sql(), (InsertStatement) new AntlrSqlParser().parse(plan.sql()),
+                request);
     }
 
     private record Fixture(StageImportWriteAdmission admission, QuerySession session, String sql,
-                           InsertStatement statement) {
+                           InsertStatement statement, org.pangrova.query.api.journal.QueryAcceptanceRequest request) {
         void admit(ConnectorTableMetadata metadata) { admission.require(session, sql, statement, metadata); }
     }
 

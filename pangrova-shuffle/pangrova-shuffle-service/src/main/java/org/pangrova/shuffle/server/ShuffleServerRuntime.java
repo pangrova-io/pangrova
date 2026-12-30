@@ -29,6 +29,7 @@ public final class ShuffleServerRuntime implements AutoCloseable {
     private static final int CLEANUP_RECOVERY_INTERVAL_SECONDS = 30;
 
     private final Server server;
+    private final MetaShuffleLedger ledger;
     private final ShuffleServiceEngine engine;
     private final CanonicalShuffleGrpcServer transport;
     private final ScheduledExecutorService maintenance;
@@ -36,10 +37,12 @@ public final class ShuffleServerRuntime implements AutoCloseable {
 
     private ShuffleServerRuntime(
             Server server,
+            MetaShuffleLedger ledger,
             ShuffleServiceEngine engine,
             CanonicalShuffleGrpcServer transport,
             ScheduledExecutorService maintenance) {
         this.server = server;
+        this.ledger = ledger;
         this.engine = engine;
         this.transport = transport;
         this.maintenance = maintenance;
@@ -47,7 +50,7 @@ public final class ShuffleServerRuntime implements AutoCloseable {
 
     /** Creates all backends, binds an mTLS listener, and starts accepting RPCs. */
     public static ShuffleServerRuntime start(ShuffleServiceConfig config) throws IOException {
-        PostgresShuffleStore metadata = PostgresShuffleStore.create(config.database());
+        MetaShuffleStore metadata = MetaShuffleStore.create(config);
         FilesystemShuffleStorage objects = null;
         try {
             objects = FilesystemShuffleStorage.create(config.objectStorage());
@@ -61,7 +64,7 @@ public final class ShuffleServerRuntime implements AutoCloseable {
             try {
                 Server server = server(config, transport).start();
                 ScheduledExecutorService maintenance = maintenance(engine);
-                return new ShuffleServerRuntime(server, engine, transport, maintenance);
+                return new ShuffleServerRuntime(server, metadata, engine, transport, maintenance);
             } catch (IOException | RuntimeException failure) {
                 transport.close();
                 throw failure;
@@ -73,6 +76,20 @@ public final class ShuffleServerRuntime implements AutoCloseable {
             metadata.close();
             throw failure;
         }
+    }
+
+    /** One live owner's durable inventory at an exact MetaServer revision. */
+    public record DurableInventory(long revision, int batches, int commits, int reservations) {}
+
+    public DurableInventory inventory(String shuffleId, org.pangrova.protocol.v2.ExecutionOwnerIdentity owner) {
+        var selected = ledger.read(shuffleId);
+        if (!selected.allocation().owner().equals(owner)) {
+            throw new SecurityException("Shuffle inventory requires the current owner");
+        }
+        var inventory = MetaShuffleBatches.inventory(selected);
+        int batches = inventory.attempts.values().stream().flatMap(producer -> producer.outputs.values().stream())
+                .mapToInt(java.util.List::size).reduce(0, Math::addExact);
+        return new DurableInventory(selected.revision(), batches, inventory.winners.size(), inventory.windows.size());
     }
 
     private static ScheduledExecutorService maintenance(ShuffleServiceEngine engine) {

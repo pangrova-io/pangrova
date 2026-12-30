@@ -17,8 +17,17 @@ final class TaskExecutorCreation {
                     && org.pangrova.worker.execution.NativeTaskExecutor.ownerOf(executor).isEmpty()) {
                 throw new IllegalStateException("COPY requires the Native execution owner");
             }
+            var request = admission.submission().taskRequest();
+            boolean cdc = request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST
+                    && info.writeHead() != null;
+            if (cdc && !(executor instanceof org.pangrova.worker.execution.CompositeTaskExecutor)) {
+                throw new IllegalStateException("Managed CDC requires its admitted JVM executor");
+            }
             nativeInvoked = true;
-            long handle = executor.createAdmittedTask(admission);
+            long handle = cdc
+                    ? ((org.pangrova.worker.execution.CompositeTaskExecutor) executor)
+                            .createManagedCdc(admission, info.writeHead())
+                    : executor.createAdmittedTask(admission);
             if (handle <= 0) {
                 throw new IllegalStateException(
                         "Task creation returned no positive actual owner: " + info.taskId());

@@ -6,6 +6,11 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.metastore.client.task.TaskWindowChecks;
 import org.pangrova.protocol.meta.v1.TaskWindowAttemptState;
+import org.pangrova.protocol.meta.v1.TaskWindowDrainState;
+import org.pangrova.protocol.meta.v1.TaskWindowOutcome;
+import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
 import org.pangrova.protocol.meta.v1.TaskWindowObservation;
 import org.pangrova.protocol.meta.v1.TaskWindowOwnerFence;
@@ -17,26 +22,41 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
+import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.sha256;
 
 /** One external-write group of an admitted run. The table holder is the original run UUID. */
 @Internal
-public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOrdinal, long groupOrdinal) {
+public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOrdinal, long groupOrdinal,
+        boolean planning) {
+    private static final ByteString PLANNING = ByteString.copyFromUtf8("lance-planning/v1\0");
+
+    public CompactionWindow(UUID tableId, UUID runId, long epoch, long page, long group) {
+        this(tableId, runId, epoch, page, group, false);
+    }
+
+    public static CompactionWindow planning(UUID table, UUID run, long epoch) {
+        return new CompactionWindow(table, run, epoch, 0, 0, true);
+    }
+
     private static final ByteString PREFIX = ByteString.copyFromUtf8("table-compaction/v1\0");
     private static final int PAYLOAD = 7 * Long.BYTES;
-    private static final int MAX_ROSTER_BYTES = 65_536;
+    static final int MAX_ROSTER_BYTES = Long.BYTES
+            + org.pangrova.common.maintenance.constants.CompactionControlLimits.MAX_CANONICAL_STAGE_BYTES;
     private static final UUID NIL = new UUID(0, 0);
 
     public CompactionWindow {
         require(tableId != null && runId != null && !NIL.equals(tableId) && !NIL.equals(runId)
-                && epoch > 0 && pageOrdinal >= 0 && groupOrdinal >= pageOrdinal, "Invalid compaction group");
+                && epoch > 0 && pageOrdinal >= 0 && groupOrdinal >= pageOrdinal
+                && (!planning || pageOrdinal == 0 && groupOrdinal == 0), "Invalid compaction group");
     }
 
     /** Encodes the immutable on-wire identity shared with the MetaServer state machine. */
     public ByteString id() {
-        return PREFIX.concat(ByteString.copyFrom(ByteBuffer.allocate(PAYLOAD)
+        return (planning ? PLANNING : PREFIX).concat(ByteString.copyFrom(ByteBuffer.allocate(PAYLOAD)
                 .putLong(tableId.getMostSignificantBits()).putLong(tableId.getLeastSignificantBits())
                 .putLong(runId.getMostSignificantBits()).putLong(runId.getLeastSignificantBits())
                 .putLong(epoch).putLong(pageOrdinal).putLong(groupOrdinal).flip()));
@@ -45,14 +65,38 @@ public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOr
     /** One exact dispatched command. A staged result or a released credit cannot be reopened. */
     public record Dispatch(long revision, TaskWindowOwnerFence owner, TaskWindowWorker worker,
             ByteString workerSha256, ByteString attemptId, ByteString checksum, ExactObjectRevision roster,
-            String rosterSha256, Instant expiry) {}
+            String rosterSha256, Instant expiry) {
+        /** Reapply every dispatch commitment to the versioned roster before publishing a stage or receipt. */
+        public void requireOriginal(TaskRequest request) {
+            requireSeal(CanonicalTaskAdmissionSeals.create(request));
+        }
 
-    static Dispatch select(TaskWindowMutationRequest selected, TaskWindowObservation value, String task,
-            Instant observed) throws IOException {
+        public void requireSeal(org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
+            var original = seal.getAttempt();
+            var issuer = original.getExecutionOwner();
+            require(owner.getExecutionId().equals(original.getQueryOrJobId())
+                    && owner.getOwnerId().equals(issuer.getOwnerId())
+                    && owner.getOwnerIncarnation().equals(issuer.getOwnerIncarnation())
+                    && owner.getFencingToken() == issuer.getFencingToken()
+                    && workerSha256.equals(sha256(original.getWorkerExecutionIdentity().toByteString()))
+                    && attemptId.equals(sha256(original.toByteString()).substring(0, 16))
+                    && checksum.equals(seal.getCanonicalRequestChecksum().getDigest())
+                    && expiry.equals(Instant.ofEpochMilli(seal.getDeadlineEpochMs())),
+                    "Compaction roster differs from the committed dispatch");
+        }
+    }
+
+    public record Output(ExactObjectRevision revision, String sha256) {}
+
+    /** A retained receipt permits inspection after takeover, never a new transport entry. */
+    public record History(Dispatch dispatch, boolean drained, Optional<Output> output) {}
+
+    static History select(TaskWindowMutationRequest selected, TaskWindowObservation value, String task,
+            Instant observed, boolean live) throws IOException {
         var ref = ImmutableRootRefCodec.decodeObject(value.getCanonicalRosterManifestRef().toByteArray(),
                 MAX_ROSTER_BYTES);
         long bits = TaskWindowChecks.requireObservation(selected, value, ref);
-        TaskWindowChecks.requireOwner(selected, value.getOwnerFence());
+        if (live) TaskWindowChecks.requireOwner(selected, value.getOwnerFence());
         var expiry = MetaWireCodec.decodeInstant(value.getExpiresAt());
         ExecutionOwnerIntentCodec.requireMicros(expiry);
         require(value.hasOpenedRevision() && value.getOpenedRevision() > 0
@@ -60,19 +104,38 @@ public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOr
                 && value.getSlotCount() == 1 && value.getReservedCredits() == 1
                 && HexFormat.of().formatHex(value.getPlanRosterSha256().toByteArray()).equals(ref.contentSha256()),
                 "Invalid original compaction roster");
-        if (!observed.isBefore(expiry) || value.getReleased() || bits != 0
-                || value.getState() != TaskWindowState.TASK_WINDOW_STATE_OPEN || value.getSlotsCount() != 1) {
-            throw new IllegalStateException("No live compaction dispatch");
+        if (value.getSlotsCount() != 1 || !task.equals(value.getSlots(0).getTaskId())) {
+            throw new IllegalStateException("Missing original compaction slot");
         }
         var slot = value.getSlots(0);
-        if (slot.getState() != TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_DISPATCHED
-                || !task.equals(slot.getTaskId()) || slot.getCreditReleased()) {
+        Optional<Output> output = Optional.empty();
+        if (!live && slot.getState() == TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_COMPLETED) {
+            require(value.getReleased() && bits == 1 && value.getCreditsUsed() == 0 && slot.getCreditReleased()
+                    && value.getState() == TaskWindowState.TASK_WINDOW_STATE_COMPLETE
+                    && slot.getOutcome() == TaskWindowOutcome.TASK_WINDOW_OUTCOME_FINISHED
+                    && slot.getDrainState() == TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED
+                    && slot.getWinningAttemptNumber() == 1 && slot.getCoverageBitmap().size() == Long.BYTES
+                    && slot.getCoverageBitmap().asReadOnlyByteBuffer().getLong() == 1, "Incomplete compaction drain");
+            var result = ImmutableRootRefCodec.decodeObject(slot.getCanonicalOutputManifestRef().toByteArray(),
+                    CanonicalExecutionDrainReports.MAX_CANONICAL_BYTES);
+            output = Optional.of(new Output(result.revision(), result.contentSha256()));
+        } else if (!live && slot.getState() == TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_CANCELLED) {
+            require(value.getReleased() && bits == 0 && value.getCreditsUsed() == 0 && slot.getCreditReleased()
+                    && value.getState() == TaskWindowState.TASK_WINDOW_STATE_CANCELLED
+                    && slot.getOutcome() == TaskWindowOutcome.TASK_WINDOW_OUTCOME_CANCELLED
+                    && slot.getDrainState() == TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED
+                    && !slot.hasWinningAttemptNumber() && slot.getCanonicalOutputManifestRef().isEmpty(),
+                    "Incomplete compaction cancellation");
+        } else if ((live && !observed.isBefore(expiry)) || value.getReleased() || bits != 0
+                || value.getState() != TaskWindowState.TASK_WINDOW_STATE_OPEN || slot.getCreditReleased()
+                || slot.getState() != TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_DISPATCHED) {
             throw new IllegalStateException("Original compaction attempt is not dispatched");
         }
         requireDispatch(value);
-        return new Dispatch(value.getOpenedRevision(), value.getOwnerFence(), slot.getWorker(),
+        var dispatch = new Dispatch(value.getOpenedRevision(), value.getOwnerFence(), slot.getWorker(),
                 slot.getWorkerIncarnationSha256(), slot.getAttemptId(), slot.getRequestChecksum(),
                 ref.revision(), ref.contentSha256(), expiry);
+        return new History(dispatch, value.getReleased(), output);
     }
 
     private static void requireDispatch(TaskWindowObservation value) {
@@ -86,12 +149,20 @@ public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOr
     }
 
     static void validate(TaskWindowMutationRequest request) {
-        if (!request.getWindowId().startsWith(PREFIX)) return;
-        var payload = request.getWindowId().substring(PREFIX.size()).asReadOnlyByteBuffer();
+        boolean planning = request.getWindowId().startsWith(PLANNING);
+        if (!planning && !request.getWindowId().startsWith(PREFIX)) return;
+        var prefix = planning ? PLANNING : PREFIX;
+        var payload = request.getWindowId().substring(prefix.size()).asReadOnlyByteBuffer();
         require(payload.remaining() == PAYLOAD, "Malformed compaction group");
         var key = new CompactionWindow(new UUID(payload.getLong(), payload.getLong()),
                 new UUID(payload.getLong(), payload.getLong()),
-                payload.getLong(), payload.getLong(), payload.getLong());
+                payload.getLong(), payload.getLong(), payload.getLong(), planning);
+        if (planning) {
+            var task = "lance-recorded-planning-" + key.runId();
+            require((!request.hasReserve() || task.equals(request.getReserve().getTaskId()))
+                    && (!request.hasDispatch() || task.equals(request.getDispatch().getTaskId())),
+                    "Foreign planning task");
+        }
         require(request.getExecutionId().equals(key.runId().toString()) && request.getWindowAttemptNumber() == 1,
                 "Mismatched compaction run or attempt");
         boolean valid = switch (request.getActionCase()) {

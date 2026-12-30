@@ -141,6 +141,11 @@ message RootScopeArchivePolicy {
   optional uint32 max_leaf_bytes = 7;
 }
 
+message RootShuffleCustodyScopePolicy {
+  optional uint64 max_records = 1;
+  optional uint64 max_bytes = 2;
+}
+
 message ProvisionRootScope {
   RootScopeReceiptPolicy receipt = 1;
   RootScopeArchivePolicy archive = 2;
@@ -149,6 +154,7 @@ message ProvisionRootScope {
     RootWorkerScopePolicy worker = 4;
     RootExecutionOwnerScopePolicy execution_owner = 5;
     RootSecuritySourceScopePolicy security_source_publication = 6;
+    RootShuffleCustodyScopePolicy shuffle_custody = 7;
   }
 }
 

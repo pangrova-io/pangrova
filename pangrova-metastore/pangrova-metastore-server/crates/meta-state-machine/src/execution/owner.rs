@@ -601,6 +601,32 @@ pub(crate) fn stage(
     {
         return Ok(reject(Reject::PermissionDenied));
     }
+    if intent
+        .execution_id
+        .starts_with(meta_protocol::source::generation::EXECUTION_PREFIX)
+    {
+        // Artifact IDs are reserved for the exact registered job. A borrowed quality
+        // slot or a foreground tenant grant cannot stand in for its execution.
+        if quality || matches!(intent.action, ExecutionAction::AcquireTenant { .. }) {
+            return Ok(reject(Reject::PermissionDenied));
+        }
+        if acquire {
+            match crate::source::authorize_generation_execution(
+                view,
+                g,
+                before,
+                snapshot,
+                &intent.execution_id,
+                batch,
+            )? {
+                Some(true) => (),
+                Some(false) => return Ok(reject(Reject::PermissionDenied)),
+                None => return Ok(reject(Reject::Capacity)),
+            }
+        }
+        // ReplaceExpired only grants a recovery drain. Never block cleanup
+        // after revocation or reinterpret that grant as new execution.
+    }
     let anchor_key = state::authoritative_anchor_key(g, &intent.execution_id).map_err(err)?;
     let anchor_raw = view.read(Family::State, &anchor_key).map_err(err)?;
     let anchor = anchor_raw
@@ -779,6 +805,18 @@ pub(crate) fn stage(
     {
         return Ok(reject(Reject::PermissionDenied));
     }
+    let publication_revision = match &intent.action {
+        ExecutionAction::AcquireTenant { tenant_id, .. }
+        | ExecutionAction::AcquireQualityRead { tenant_id, .. } => {
+            let Some(value) = crate::source::read::select_publication_revision(
+                view, g, prev, tenant_id, batch,
+            )? else {
+                return Ok(reject(Reject::PermissionDenied));
+            };
+            Some(value)
+        }
+        _ => None,
+    };
     let charge = match slots.plan(
         &intent.action,
         anchor.as_ref().map(|(_, a)| a),
@@ -854,6 +892,7 @@ pub(crate) fn stage(
             retired: plan.anchor.retired,
             coordinator_work: plan.anchor.coordinator_work.clone(),
             query_tenant: plan.anchor.query_tenant.clone(),
+            publication_revision,
             quality_parent: plan.anchor.quality_parent.clone(),
         },
     };
@@ -862,6 +901,18 @@ pub(crate) fn stage(
     let rb_raw = need(view, Family::State, &rb_key)?;
     let (rr, rb) = ReceiptBudget::decode(&rb_raw).map_err(err)?;
     prior(rr, prev)?;
+    if let ExecutionAction::RecoverCoordinatorWork {
+        reservation_operation_id,
+        ..
+    } = &intent.action
+    {
+        let Some((_, previous)) = &anchor else {
+            return Ok(reject(Reject::Conflict));
+        };
+        if !slots.retired_process(previous, reservation_operation_id, rb, batch)? {
+            return Ok(reject(Reject::Protected));
+        }
+    }
     let Some((amount, receipt_bytes)) = rb
         .prepare_receipt(EXECUTION_OWNER_SCOPE, &receipt_value)
         .map_err(err)?
@@ -879,7 +930,8 @@ pub(crate) fn stage(
             };
             rb.reserve_and_admit_encoded_bytes(amount, 1, slot)
         }
-        ExecutionAction::ExitCoordinatorWork { .. } => {
+        ExecutionAction::ExitCoordinatorWork { .. }
+        | ExecutionAction::RecoverCoordinatorWork { .. } => {
             // The exact prior marker and owner were selected under the same
             // compare as the transition. Never spend a journal slot on replay.
             let (_, pending) = anchor
@@ -1508,7 +1560,7 @@ fn stage_claim(
             }
             // The active task's fence and the pending journal's original
             // publisher must remain usable until their work has drained.
-            if !slots.execution_drained(&expiry.execution_id, None)? {
+            if !slots.execution_eligible(&expiry.execution_id, Some(&anchor), None)? {
                 continue;
             }
             let new_owner = state::authoritative_owner_index_key(

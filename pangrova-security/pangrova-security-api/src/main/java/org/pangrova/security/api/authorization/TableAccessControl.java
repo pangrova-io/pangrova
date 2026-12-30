@@ -13,6 +13,12 @@ import java.util.Set;
 @Experimental
 public interface TableAccessControl {
 
+    /** Permit a definition to reference a SELECT source. Physical reads require a selected input and policy. */
+    default void checkCanReferenceSource(UserIdentity user, String tenant, String catalog, String schema,
+            String table) {
+        checkCanSelectFromTable(user, catalog, schema, table);
+    }
+
     /** Admit a RUN statement. Each data read must independently authorize its selected physical input. */
     default void checkQualityRun(UserIdentity user, String tenant, String catalog, String schema,
             String table) {

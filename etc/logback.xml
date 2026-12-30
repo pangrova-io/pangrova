@@ -178,12 +178,6 @@
   <!-- Paimon: catalog refresh events -->
   <logger name="org.apache.paimon"             level="WARN" />
 
-  <!-- HikariCP: connection pool events at DEBUG are excessive -->
-  <logger name="com.zaxxer.hikari"             level="INFO" />
-
-  <!-- Flyway: migration output is always useful -->
-  <logger name="org.flywaydb"                  level="INFO" />
-
   <!-- Olingo OData server (REST catalog) -->
   <logger name="org.apache.olingo"             level="WARN" />
 

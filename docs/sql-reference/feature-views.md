@@ -78,25 +78,55 @@ when they use them. Publication uses the resulting fenced page states and output
 TABULAR_EXPORT has one relation-output contract: `RELATIONAL_PARTITION` pages
 publish `TABULAR_DATA` in exact `WORK_UNIT` scope, without physical row locators
 or physical-source output coverage. Even an empty input has a real terminal Native
-task. PostgreSQL stores bounded canonical stage graph bytes and their SHA-256,
-plus every source allocation and complete producer dependency cohort. The V43
-migration refuses nonempty old flat dispatch specifications with an explicit
-rebuild requirement and leaves their jobs and bytes intact; it never reconstructs
-a graph from unauthoritative legacy payloads or deletes them automatically.
+task.
 
-Every durable job has one persisted exact tenant/job-to-execution routing
-association. The routing hash is not authorization. Tasks carry the actual
-backend-issued Coordinator owner, process incarnation and execution token;
-page-attempt fences never substitute for that identity. Claim, renewal,
-completion and publication hold the same PostgreSQL execution-anchor row against
-takeover in the metadata transaction, after current authorization and before
-job/descriptor locks. Old Native owner evidence cannot be upgraded by copying a
-new page fence. Query HA and maintenance-only publication share the Bootstrap's
-backend/process binding; shutdown stops renewal and yields unfinished executions.
-V46 refuses pre-owner artifact jobs transactionally with an explicit rebuild
-requirement and preserves their recoverable metadata. Background recovery uses
-the exact routing association and never releases active jobs merely because they
-are absent from the user-query state manager.
+### Durable export admission
+
+MetaServer commits the export binding, job, dispatch specification, all page
+assignments and the scheduling entry together. The tenant and job identify the
+original. A tenant cannot reuse an idempotency key or an artifact generation
+for another submission. If the acknowledgement is lost, recover the original
+operation and compare its recorded input before requesting any further work.
+
+An encoded submission may occupy up to 448 KiB and contain up to 4,096 pages
+and 256 exact table permissions. The bound includes the stage graph, security
+scope and split assignments. The enclosing catalog command must also fit its
+512 KiB limit. A submission outside either bound fails before publication.
+
+The scheduler reads up to 128 queue entries per request, applying the available
+Worker memory limit before returning candidates. A page may contain no eligible
+jobs and still have a continuation. For every new artifact execution, MetaServer
+checks the execution ID against the exact tenant and job, verifies every segment
+and index of the original, and checks current grants in the same transaction
+that issues the execution fence. A recovery fence permits draining only.
+
+For a first stage without upstream exchanges, a claim advances one position
+in ordinal order and writes the page lease in the same apply operation.
+Renewal requires the same tenant, job, original digest, attempt, process,
+enrollment, execution owner and live page fence. The expiry cannot outlast the
+execution owner. Expiry alone cannot issue a replacement. A missing receipt
+requires resolving the exact original operation.
+
+For a single output stage, the Coordinator records the chosen Worker process
+and task attempt before sending work. Completion requires the original Native
+report and its drain acknowledgement. Each multipart reservation binds one
+chunk ordinal, target and digest to the page fence. MetaServer checks the
+cumulative reservation before the next upload and keeps the original part
+ETags, object version and independent readback proof. A reserved chunk cannot
+publish until that exact version appears in the accepted report.
+
+The final page receipt makes the export eligible for publication. An authorized
+successor can replay the completed reports in page order and seal the manifest
+without dispatching the work again. It must hold a current execution anchor
+and the same effective grant as the original pages. A pending upload or
+missing Worker report requires resolution of its original attempt.
+
+An accepted submission does not establish physical readiness. Worker execution
+requires a qualified stage owner and a current grant. Publication requires
+the original accepted Worker reports and an authorized publication owner.
+Each artifact report must match its durable job and tenant before it may
+advance a Training Dataset. A deployment missing those services cannot serve
+the staged generation.
 
 External exchanges have separate immutable allocation and finalized-data evidence.
 The allocation records exact graph/stage/snapshot identity, producer cohort and
@@ -106,9 +136,7 @@ grants at the actual service. Its actual finalize response bytes and checksum ar
 bound to the original allocation and the current backend owner; metadata page
 success is not a data-durability proof. Consumer page claims validate this evidence
 under the same current-security/execution-anchor transaction and remain blocked
-until every incoming exchange is finalized. V47 refuses existing jobs with an
-explicit rebuild requirement and preserves their original jobs and owner routes.
-The ordinary DAG/Leaf now has typed current-PG durable control and the same
+until every incoming exchange is finalized. The DAG and leaf paths use the same
 canonical task factory and HTTP dispatch boundary as live queries. Recovery uses
 original Native winner bytes and their original owners/epochs, not reconstructed
 Worker results. A failed pass retains external allocations; consumer claims still

@@ -5,11 +5,7 @@ import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.protocol.v2.SecurityContext;
-import org.pangrova.security.api.tenant.Tenant;
-import org.pangrova.security.api.enums.TenantRole;
-import org.pangrova.security.api.enums.TenantStatus;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 
 import java.time.Instant;
@@ -268,13 +264,8 @@ class WorkerCatalogRuntimeTest extends NativeWriteLifecycleTestBase {
     private SecurityContext tenant(String purpose) {
         String id = "runtime-" + purpose + "-" + UUID.randomUUID();
         String principal = "principal-" + id;
-        var store = new JdbcTenantStore(stateStoreDataSource());
-        store.createTenant(new Tenant(id, "Catalog lifecycle identity", TenantStatus.ACTIVE,
-                null, List.of(), List.of(), "e2e", Map.of(), Instant.now(), authenticatedRequest().getSecurity().getPrincipal()));
-        store.addUserToTenant(id, principal, TenantRole.OWNER);
-        var actual = store.getTenantForUser(principal).orElseThrow();
-        assertThat(actual.tenant().tenantId()).isEqualTo(id);
-        return authenticatedRequest().getSecurity().toBuilder().setTenantId(actual.tenant().tenantId())
+        // Cache partitioning takes its scope from the authenticated request on the Worker.
+        return authenticatedRequest().getSecurity().toBuilder().setTenantId(id)
                 .setPrincipal(principal).build();
     }
 

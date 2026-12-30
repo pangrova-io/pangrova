@@ -258,6 +258,26 @@ public final class MetaClient implements AutoCloseable {
         return new SecurityAuditClient(selected.channel(), route, selected.localLeafSha256());
     }
 
+    IndexBuildClient indexBuilds(MetaRoute route) {
+        requireRoute(route);
+        return new IndexBuildClient(selected.channel(), route, selected.localLeafSha256());
+    }
+
+    GenerationClient generationJobs(MetaRoute route) {
+        requireRoute(route);
+        return new GenerationClient(selected.channel(), route, selected.localLeafSha256());
+    }
+
+    CompactionPageClient compactionPage(MetaRoute route) {
+        requireRoute(route);
+        return new CompactionPageClient(selected.channel(), route, selected.localLeafSha256());
+    }
+
+    TableMaintenanceClient tableMaintenance(MetaRoute route) {
+        requireRoute(route);
+        return new TableMaintenanceClient(selected.channel(), route, selected.localLeafSha256());
+    }
+
     PaimonCatalogClient paimonCatalog(MetaRoute route) {
         requireRoute(route);
         return new PaimonCatalogClient(selected.channel(), route,
@@ -283,6 +303,13 @@ public final class MetaClient implements AutoCloseable {
     PrivilegeAuthorityClient privilegeAuthority(MetaRoute route) {
         requireRoute(route);
         return new PrivilegeAuthorityClient(selected.channel(), route,
+                java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
+    }
+
+    /** Original generated-value manifest custody on this authenticated source channel. */
+    GeneratedPublicationClient generatedPublication(MetaRoute route) {
+        requireRoute(route);
+        return new GeneratedPublicationClient(selected.channel(), route,
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 

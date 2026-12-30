@@ -17,7 +17,6 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.file.api.importing.StageExactRowInventory;
 
 import java.io.ByteArrayInputStream;
@@ -31,7 +30,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
-import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -45,24 +43,30 @@ class LanceExactAppendMembershipIntegrationTest {
     @Test
     void selectedAppendFragmentsContainExactlyFrozenDuplicateRowsAndHistoricalMembershipSurvivesLaterAppend()
             throws Exception {
-        verifyExactAppendMembership(MigratedPostgres.create(), directory);
+        verifyExactAppendMembership(directory);
     }
 
-    static void verifyExactAppendMembership(DataSource db, Path directory) throws Exception {
+    private static void verifyExactAppendMembership(Path directory) throws Exception {
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider()) {
             var incoming = http.location("incoming");
             var destination = StageExactJoinedTaskIntegrationTest.exactDestination(incoming.profile().endpoint());
             var generations = StageExactIntentFixture.generations(directory.resolve("membership-keys"));
-            try (var allocator = new RootAllocator(64L * 1024 * 1024); var keys = generations.first()) {
+            try (var allocator = new RootAllocator(64L * 1024 * 1024); var keys = generations.first();
+                    var db = new MetaExactIssuer(directory, destination)) {
                 var accessor = uploader.accessor(incoming.profile());
                 var base = freeze(db, directory, http, incoming, destination, accessor, keys,
-                        List.of(new Input("base.bin", new byte[]{7, 19, 31})), 0);
+                        List.of(new Input("base.bin", new byte[]{7, 19, 31})));
                 Path path = directory.resolve("exact-file-membership.lance");
                 String column = base.target().fileColumn();
-                try (var selectedBase = LanceExactManagedRowOracle.create(allocator, path, column, base.plan().rows())) {
+                // The signed Meta fixture selected version two. Align the independent SDK dataset by
+                // creating its empty schema first and committing the single inherited fragment.
+                try (var empty = LanceExactManagedRowOracle.create(allocator, path, column, List.of());
+                        var selectedBase = append(empty, empty.version(),
+                                LanceExactManagedRowOracle.prepareAppend(allocator, path, column, base.plan().rows()))) {
+                    assertThat(selectedBase.version()).isEqualTo(base.intent().write().baseVersion());
                     var append = freeze(db, directory, http, incoming, destination, accessor, keys, List.of(
                             new Input("a.bin", new byte[]{11, 23, 37}), new Input("b.bin", new byte[]{11, 23, 37}),
-                            new Input("c.bin", new byte[]{41, 53, 67})), selectedBase.version());
+                            new Input("c.bin", new byte[]{41, 53, 67})));
                     assertDuplicateRows(base, append);
                     assertThat(append.intent().write().baseVersion()).isEqualTo(selectedBase.version());
                     keys.close();
@@ -109,10 +113,10 @@ class LanceExactAppendMembershipIntegrationTest {
         }
     }
 
-    private static FrozenJob freeze(DataSource db, Path directory, StageExactOssFixture http,
+    private static FrozenJob freeze(MetaExactIssuer db, Path directory, StageExactOssFixture http,
             ObjectLocation incoming,
             ObjectLocation destination, ObjectStoreAccessor accessor, ManagedFileCapabilityKeyring keys,
-            List<Input> inputs, long selectedFormatBase) throws Exception {
+            List<Input> inputs) throws Exception {
         var sources = new ArrayList<StageImportManifest.Source>();
         var content = new HashMap<String, BlobObjectId>();
         for (var input : inputs) {
@@ -125,22 +129,20 @@ class LanceExactAppendMembershipIntegrationTest {
             content.put(source.sha256(), new BlobObjectId(Sha256Digests.sha256Hex("tenant"),
                     Sha256Digests.sha256Hex(bytes), bytes.length));
         }
-        var opened = StageOriginalLateReceiptIntegrationTest.openManifestAtBase(db, destination,
-                incoming.profile().name(), sources, selectedFormatBase);
+        var opened = db.open(incoming.profile().name(), sources);
         var selectedContent = new HashMap<BlobObjectId, UUID>();
-        StageOriginalLateReceiptIntegrationTest.Attempt last = null;
+        MetaExactIssuer.Attempt last = null;
         for (var source : opened.manifest().sources()) {
             var object = content.get(source.sha256());
-            var issued = StageOriginalLateReceiptIntegrationTest.issueExistingSource(db, opened.store(),
-                    opened.jobs(), opened.manifest(), opened.owner(), source, object, 120_000, false);
+            var issued = db.issue(opened.manifest(), opened.owner(), source, object, 120_000, false);
             UUID winner = StageExactJoinedTaskIntegrationTest.runActualJoinedSource(directory, db, http, incoming,
                     issued, object, selectedContent.get(object));
             selectedContent.put(object, winner);
             last = issued.attempt();
         }
-        var joined = opened.store().requireJoinedExactFiles(opened.manifest().importId(), opened.manifest().sha256(),
+        var joined = db.role.publication().requireJoinedExactFiles(opened.manifest().importId(), opened.manifest().sha256(),
                 USER, opened.owner());
-        var target = opened.jobs().owned(opened.manifest().importId(), opened.owner()).submission().destination();
+        var target = db.role.jobs().owned(opened.manifest().importId(), opened.owner()).submission().destination();
         var plan = StageImportRows.exactPlan(opened.manifest(), joined, keys, target.target());
         var intent = StageExactIntentFixture.freeze(db, destination, java.util.Objects.requireNonNull(last),
                 keys, target, plan);

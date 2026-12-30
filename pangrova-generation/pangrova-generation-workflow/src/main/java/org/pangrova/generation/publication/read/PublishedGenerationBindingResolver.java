@@ -55,10 +55,17 @@ public final class PublishedGenerationBindingResolver {
         this.store = Objects.requireNonNull(store, "store must not be null");
     }
 
-    private volatile GenerationJobStore.GeneratedAnnModelCheck generatedAnnModels;
+    /** Binds model measurement and raw source authorization to the current reader of each retained window. */
+    @FunctionalInterface
+    public interface GeneratedAnnReadCheck {
+        void require(String principal, GenerationManifest index, GenerationDispatchSpec indexDispatch,
+                GenerationDispatchSpec inputDispatch, String catalogDeployment);
+    }
+
+    private volatile GeneratedAnnReadCheck generatedAnnModels;
 
     /** Startup installs the same independent model proof used by the original generated ANN build. */
-    public synchronized void installGeneratedAnnRead(GenerationJobStore.GeneratedAnnModelCheck models) {
+    public synchronized void installGeneratedAnnRead(GeneratedAnnReadCheck models) {
         if (generatedAnnModels != null) throw new IllegalStateException("Generated ANN read is already configured");
         generatedAnnModels = Objects.requireNonNull(models);
     }
@@ -463,7 +470,8 @@ public final class PublishedGenerationBindingResolver {
                 selected.put(key, sources.get(key));
             }
             var receipt = store.retainGeneratedAnnRead(manifest, reader.anchor(), reader.principal(),
-                    Map.copyOf(selected), check);
+                    Map.copyOf(selected), (index, build, input, deployment) ->
+                            check.require(reader.principal(), index, build, input, deployment));
             if (!manifest.equals(receipt.manifest()) || !reader.anchor().equals(receipt.anchor())
                     || !selected.equals(receipt.sources())) {
                 throw new IllegalStateException(

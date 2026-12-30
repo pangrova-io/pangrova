@@ -14,8 +14,10 @@ sidebar_label: "Streaming & CDC"
 > **Current CDC boundary.** The MetaServer QUERY path supports stream definitions
 > and consumer leases. Maintenance can enroll a physical source and its initial
 > positions. A guarded Iceberg proposal can record CDC progress in the same
-> MetaServer commit as the catalog head and original write receipt. Worker
-> dispatch and automatic CDC recovery still require production wiring.
+> MetaServer commit as the catalog head and original write receipt. The
+> maintenance scheduler dispatches one range at a time to a Worker for an
+> append-only managed Iceberg table with a published snapshot. Automatic
+> resolution of interrupted writes still requires production qualification.
 > Sections 2.4–2.5 describe the execution and recovery paths. See
 > [distributed writes](./distributed-writes.md#worker-cdc-publication-and-recovery)
 > for the remaining process-level acceptance criteria.
@@ -45,6 +47,12 @@ active stream owner, tenant and current table identity, and returns only the
 event receipt for that execution. Interval reads reuse the verified projections
 from those pages within one authorized selection. Each selection discards the
 previous receipts, including on failure.
+An acknowledgement can arrive after another owner has advanced the stream.
+MetaServer reads the original receipt under the current checkpoint and epoch.
+The Coordinator checks contiguous ranges back from the selected progress revision.
+A match returns the current offset vector without writing the older offsets.
+An unknown fingerprint, changed target UUID or incomplete history stops the operation.
+
 Snapshot verification checks both directions of the execution index, every
 predecessor and the current tip. A progress row alone cannot restore history.
 
@@ -74,6 +82,33 @@ replacement. Missing history, invalid positions or a changed term prevent
 enrollment. An explicit watermark policy requires an all-zero initial vector
 and fixed membership. A committed offset and a watermark cannot be inferred
 from discovery, an idle partition or a successful provider read.
+
+For this path declare `cdc.write.privileges` as `INSERT`. The scheduler
+rechecks the stream creator, tenant, catalog incarnation, Iceberg table UUID
+and current head before requesting the execution. It selects the next pending
+partition after the last published range, using the committed checkpoint
+to recover the rotation. The selected Worker verifies the signed task and
+obtains its own exact Iceberg metadata from MetaServer. Only the original
+task may open the append sink. A fully traversed range with no data rows
+requires a typed zero-row receipt. A range with data requires the exact
+object version and one append receipt. An active, unmeasured quality rule
+prevents publication.
+
+Each scheduled window uses a tenant execution slot. Its identity binds the
+checkpoint, stream epoch, partition and next offset. Choosing a different
+upper bound or taking over leadership cannot create a second execution for
+the same starting position. The signed CDC approval binds one Worker task
+to that interval. MetaServer rechecks the current maintenance term, creator
+permissions, definition digest and physical offset before granting access
+and again at publication. Once a checkpoint records a table UUID, the
+scheduler and Worker reject a different UUID even if the name matches.
+After a lost terminal response the Coordinator reads back the original
+event and receipt before it can release the execution slot.
+
+The write journal retains the joined Worker receipt together with its
+original source transcript. If publication is uncertain, the Coordinator
+must resolve that execution and commit fingerprint before acknowledging
+progress. A later Worker must not publish an overlapping range.
 
 A guarded Iceberg commit binds the original write fingerprint to the stream
 epoch, current maintenance term, physical source, contiguous ranges and
@@ -227,7 +262,7 @@ more focused scope: keeping lake tables fresh via incremental data ingestion.
 
 | Capability | Description |
 |---|---|
-| CDC Ingestion | Kafka feeds bounded Worker JVM tasks with both roles enabled, or the local connector writer with only the streaming role. Catalog publication precedes source acknowledgement |
+| CDC Ingestion | The maintenance leader selects a bounded Kafka range. A Worker appends it to managed Iceberg. MetaServer publishes the catalog head and stream offsets together. |
 | Incremental ETL | Component/design scope; arbitrary transformation execution is not established |
 | Materialized View Refresh | Served by the unified materialization kernel alongside dynamic tables: durable schedule, reserved attempts, Native execution, immutable publication |
 | Table Maintenance | Leader-gated maintenance and standalone SQL use the configured maintenance services. See [maintenance SQL](../sql-reference/maintenance.md) |

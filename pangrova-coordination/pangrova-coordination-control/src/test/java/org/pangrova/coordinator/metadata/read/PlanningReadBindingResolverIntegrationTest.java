@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.metadata.read;
 
+import org.pangrova.coordinator.metadata.TestMetadataBootstrap;
+
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
 
@@ -37,7 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Real PG/plugin/Calcite/SDK/split chain; does not execute a Native task or claim distributed E2E. */
+/** Real catalog/plugin/Calcite/SDK/split chain; does not execute a Native task or claim distributed E2E. */
 class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
     @TempDir Path warehouse;
 
@@ -48,7 +50,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
             ReadBindingSdkFixture.write(sdkTable, 3);
             var owner = new PlanningReadBindingResolver(fixture.bootstrap.catalogRegistry(), fixture.session);
             var schema = new MetadataSchemaBuilder(
-                    fixture.bootstrap.metadataService(), fixture.bootstrap.catalogRegistry())
+                    TestMetadataBootstrap.metadataService(fixture.bootstrap), fixture.bootstrap.catalogRegistry())
                     .buildRootSchema(fixture.session, owner);
             var table = schema.plus().getSubSchema("bound").getSubSchema("db").getTable("rows");
             assertThat(table).isInstanceOf(MetadataResolvedTable.class);
@@ -91,7 +93,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
             assertThat(new PlanningReadBindingResolver(registry, fixture.session).resolve("bound", "db", "read_owner"))
                     .isPresent();
             var pending = new PlanningReadBindingResolver(registry, fixture.session);
-            var root = new MetadataSchemaBuilder(fixture.bootstrap.metadataService(), registry)
+            var root = new MetadataSchemaBuilder(TestMetadataBootstrap.metadataService(fixture.bootstrap), registry)
                     .buildRootSchema(fixture.session, pending).plus();
             var discovered = root.getSubSchema("bound").getSubSchema("db").getTable("read_owner");
             assertThat(discovered).isNotNull();
@@ -127,7 +129,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
                 var session = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
                         fixture.context.withQueryAuthority(authority));
                 var owner = new PlanningReadBindingResolver(registry, session);
-                var root = new MetadataSchemaBuilder(fixture.bootstrap.metadataService(), registry)
+                var root = new MetadataSchemaBuilder(TestMetadataBootstrap.metadataService(fixture.bootstrap), registry)
                         .buildRootSchema(session, owner).plus();
                 var table = (MetadataResolvedTable) root.getSubSchema("bound").getSubSchema("db").getTable(name);
                 assertThat(table.getRowType(new JavaTypeFactoryImpl()).getFieldNames()).containsExactly("id");
@@ -162,7 +164,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
                     .hasMessageContaining("ownership changed");
             var controlled = new PlanningReadBindingResolver(registry, fixture.session);
             controlled.resolve("bound", "db", "cached_owner").orElseThrow();
-            var schema = new MetadataSchemaBuilder(fixture.bootstrap.metadataService(), registry)
+            var schema = new MetadataSchemaBuilder(TestMetadataBootstrap.metadataService(fixture.bootstrap), registry)
                     .buildRootSchema(fixture.session, controlled).plus();
             var calciteTable = (MetadataResolvedTable) schema.getSubSchema("bound").getSubSchema("db")
                     .getTable("cached_owner");
@@ -247,7 +249,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
             var selectedSession = PlanningSnapshotSelectors.bind(fixture.session, Map.of("bound.db.history", version));
             var owner = new PlanningReadBindingResolver(fixture.bootstrap.catalogRegistry(), selectedSession);
             var schema = new MetadataSchemaBuilder(
-                    fixture.bootstrap.metadataService(), fixture.bootstrap.catalogRegistry())
+                    TestMetadataBootstrap.metadataService(fixture.bootstrap), fixture.bootstrap.catalogRegistry())
                     .buildRootSchema(selectedSession, owner);
             var declared = schema.plus().getSubSchema("bound").getSubSchema("db").getTable("history");
             assertThat(declared.getRowType(new JavaTypeFactoryImpl()).getFieldNames()).containsExactly("id");
@@ -292,7 +294,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
             assertThat(statistics.getStatistics(firstName).orElseThrow().columns().get("id").rowCount()).isEqualTo(2);
             assertThat(statistics.getStatistics(secondName).orElseThrow().columns().get("id").rowCount()).isEqualTo(7);
             var schema = new MetadataSchemaBuilder(
-                    fixture.bootstrap.metadataService(), fixture.bootstrap.catalogRegistry())
+                    TestMetadataBootstrap.metadataService(fixture.bootstrap), fixture.bootstrap.catalogRegistry())
                     .buildRootSchema(fixture.session, owner);
             var firstPlan = new org.pangrova.planner.analysis.PangrovaPlanner(schema, List.of("bound", "db"))
                     .planForPolicyApplication("SELECT id FROM bound.\"a.b\".rows").toPlannedQuery();
@@ -379,7 +381,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
                     Map.of(PlanningSnapshotSelectors.tableKey("bound", "db", "CamelRows"), version));
             var owner = new PlanningReadBindingResolver(fixture.bootstrap.catalogRegistry(), selected);
             var schema = new MetadataSchemaBuilder(
-                    fixture.bootstrap.metadataService(), fixture.bootstrap.catalogRegistry())
+                    TestMetadataBootstrap.metadataService(fixture.bootstrap), fixture.bootstrap.catalogRegistry())
                     .buildRootSchema(selected, owner);
             var binding = owner.resolve("bound", "db", "CamelRows").orElseThrow();
             assertThat(binding.statistics().rowCount()).isEqualTo(2);

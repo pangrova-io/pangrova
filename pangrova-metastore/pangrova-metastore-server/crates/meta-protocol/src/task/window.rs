@@ -36,7 +36,8 @@ pub use coverage::{TaskWindowCoverage, TaskWindowInterval};
 pub use identity::{TaskWindowIdentity, TaskWindowOwnerFence, TaskWindowScopeFence};
 pub use receipt::{TaskWindowReceipt, TaskWindowReceiptOutcome, TaskWindowRejection};
 pub use record::{
-    execution_roots_range, task_window_root_key, task_window_slot_key, task_window_slots_range,
+    execution_roots_range, shuffle_roots_range, task_window_attempts_range, task_window_root_key,
+    task_window_slot_key, task_window_slots_range, SHUFFLE_WINDOW_PREFIX,
     validate_relative_record, TaskWindowRelativeRecord, TaskWindowRelativeValue,
 };
 pub use report::{

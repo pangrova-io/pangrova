@@ -536,10 +536,9 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
 
     /** Binds each supported artifact family to the adapter that owns its atomic publication. */
     /** Domain-owned index storage and the router for this Generation owner. */
-    record Stores(IndexMetadataStore metadata, IndexBuildClaimRepository claims, GenerationPublicationStore router) {
+    record Stores(IndexMetadataStore metadata, GenerationPublicationStore router) {
         Stores {
             java.util.Objects.requireNonNull(metadata, "index metadata");
-            java.util.Objects.requireNonNull(claims, "index build claims");
             java.util.Objects.requireNonNull(router, "publication router");
         }
     }
@@ -554,11 +553,12 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     }
 
     /** Starts metadata publication using the same real durable execution authority as query tasks. */
-    void wireExecutionAuthority(org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority authority) {
+    void wireExecutionAuthority(org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority authority,
+            org.pangrova.persistence.generation.api.job.GenerationScheduling scheduling) {
         if (artifactBuildStore == null || artifactPublisher != null) {
             return;
         }
-        artifactPublisher = new DurableGenerationPublisher(artifactBuildStore,
+        artifactPublisher = new DurableGenerationPublisher(scheduling, artifactBuildStore,
                 artifactPublicationStore,
                 new org.pangrova.coordinator.generation.GenerationExecutionOwnership(authority),
                 this::validateSnapshotPin, artifactPublicationSettings);

@@ -274,7 +274,7 @@ final class PublishedLanceSchemaOracle {
         }
     }
 
-    static void verifyOriginalMediaHold(DataSource db, String parent, String execution) throws Exception {
+    static void verifyOriginalMediaHold(IndependentLocalProcesses processes, DataSource db, String parent, String execution) throws Exception {
         var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(execution);
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT released_at FROM managed_source_retained_snapshot_pins
@@ -290,7 +290,7 @@ final class PublishedLanceSchemaOracle {
                 assertThat(row.next()).isFalse();
             }
         }
-        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
+        var entry = OriginalBlobAdmissionEvidence.read(processes, execution);
         var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
         var media = write.getOriginalInputAllocation().getRetainedMedia();
         if (media.getSelection().getClosureProfileValue() == 2) {
@@ -337,7 +337,7 @@ final class PublishedLanceSchemaOracle {
         }
     }
 
-    static void verifyBlob(DataSource database, String catalog, S3Client s3, Path parent) throws Exception {
+    static void verifyBlob(IndependentLocalProcesses processes, DataSource database, String catalog, S3Client s3, Path parent) throws Exception {
         String destination = System.getenv("PANGROVA_LANCE_BLOB_ORACLE_ROOT");
         var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
         for (long version = 1; version <= 10; version++) {
@@ -356,11 +356,11 @@ final class PublishedLanceSchemaOracle {
             try (var rows = query.executeQuery()) {
                 for (int copy = 0; copy < 6; copy++) {
                     assertThat(rows.next()).isTrue();
-                    verifyOriginalMediaHold(database, rows.getString(1), rows.getString(2));
+                    verifyOriginalMediaHold(processes, database, rows.getString(1), rows.getString(2));
                     if (copy == 4) {
-                        verifyExternalReceipt(database, catalog, rows.getString(2), output);
+                        verifyExternalReceipt(processes, database, catalog, rows.getString(2), output);
                     } else if (copy >= 2) {
-                        verifyInlineCopy(database, rows.getString(1), rows.getString(2), copy == 2);
+                        verifyInlineCopy(processes, database, rows.getString(1), rows.getString(2), copy == 2);
                     }
                 }
                 assertThat(rows.next()).isFalse();
@@ -368,9 +368,9 @@ final class PublishedLanceSchemaOracle {
         }
     }
 
-    private static void verifyExternalReceipt(DataSource db, String catalog, String execution, Path output)
+    private static void verifyExternalReceipt(IndependentLocalProcesses processes, DataSource db, String catalog, String execution, Path output)
             throws Exception {
-        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
+        var entry = OriginalBlobAdmissionEvidence.read(processes, execution);
         var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
         var media = write.getOriginalInputAllocation().getRetainedMedia();
         assertThat(media.getExternalReference()).isTrue();
@@ -471,9 +471,9 @@ final class PublishedLanceSchemaOracle {
         }
     }
 
-    private static void verifyInlineCopy(DataSource db, String parent, String execution, boolean range)
+    private static void verifyInlineCopy(IndependentLocalProcesses processes, DataSource db, String parent, String execution, boolean range)
             throws Exception {
-        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
+        var entry = OriginalBlobAdmissionEvidence.read(processes, execution);
         var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
         var media = write.getOriginalInputAllocation().getRetainedMedia();
         assertThat(media.getExternalReference()).isFalse();
@@ -830,9 +830,9 @@ final class PublishedLanceSchemaOracle {
         }
     }
 
-    static org.pangrova.protocol.v2.LanceWriteBinding requireOriginalHeldFileCopy(DataSource db,
+    static org.pangrova.protocol.v2.LanceWriteBinding requireOriginalHeldFileCopy(IndependentLocalProcesses processes, DataSource db,
             FrozenStagePublicationAssertions.Published source, String execution, byte[] expected) throws Exception {
-        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
+        var entry = OriginalBlobAdmissionEvidence.read(processes, execution);
         var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
         var allocation = write.getOriginalInputAllocation();
         assertThat(allocation.hasRetainedFile()).isTrue();
@@ -881,10 +881,10 @@ final class PublishedLanceSchemaOracle {
         return write;
     }
 
-    static void verifyFileCopy(DataSource db, String catalog, IndependentStageStorage storage, Path root,
+    static void verifyFileCopy(IndependentLocalProcesses processes, DataSource db, String catalog, IndependentStageStorage storage, Path root,
             FrozenStagePublicationAssertions.Published source, String execution, byte[] expected, int published)
             throws Exception {
-        var write = requireOriginalHeldFileCopy(db, source, execution, expected);
+        var write = requireOriginalHeldFileCopy(processes, db, source, execution, expected);
         var journal = new org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal(db);
         var child = journal.getReceipt(execution).orElseThrow();
         assertThat(child.publication().publishedVersion()).isEqualTo(published);

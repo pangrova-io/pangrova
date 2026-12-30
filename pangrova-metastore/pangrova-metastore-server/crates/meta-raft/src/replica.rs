@@ -50,9 +50,14 @@ pub(crate) mod root {
 pub(crate) mod source {
     pub(crate) mod authority;
     pub(crate) mod bootstrap;
+    pub(crate) mod generation;
+    pub(crate) mod compaction;
+    pub(crate) mod maintenance;
     pub(crate) mod embedding;
     pub(crate) mod file;
     pub(crate) mod security_audit;
+    pub(crate) mod training;
+    pub(crate) mod feature;
     pub(super) mod snapshot;
     pub(crate) mod stream;
     #[cfg(test)]
@@ -62,6 +67,7 @@ pub(crate) mod source {
         mod iceberg;
     }
 }
+pub mod shuffle;
 pub(crate) mod task {
     #[cfg(test)]
     pub(super) mod tests;

@@ -13,7 +13,7 @@ import java.util.List;
 import java.util.Map;
 
 /** Canonical SQL rows for materialization history facts already selected by the serving authority. */
-final class MaterializationHistoryRows {
+public final class MaterializationHistoryRows {
 
     private static final List<String> ATTEMPT_COLUMNS = List.of(
             "attempt_id", "object", "refresh_kind", "trigger", "state", "error_code",
@@ -28,7 +28,8 @@ final class MaterializationHistoryRows {
 
     private MaterializationHistoryRows() {}
 
-    static StatementResult attempts(List<RefreshHistoryEntry> entries) {
+    /** Render the authorized refresh events without altering their server-side order or bounds. */
+    public static StatementResult attempts(List<RefreshHistoryEntry> entries) {
         return result(entries.stream().map(MaterializationHistoryRows::attemptRow).toList(), ATTEMPT_COLUMNS,
                 Map.of("definition_revision", PangrovaType.BIGINT));
     }
@@ -38,7 +39,7 @@ final class MaterializationHistoryRows {
                 Map.of("downstream_definition_revision", PangrovaType.BIGINT));
     }
 
-    static StatementResult gcHistory(List<GcHistoryEntry> entries) {
+    public static StatementResult gcHistory(List<GcHistoryEntry> entries) {
         return result(entries.stream().map(MaterializationHistoryRows::gcRow).toList(), GC_COLUMNS, Map.of());
     }
 

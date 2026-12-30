@@ -8,6 +8,9 @@ use crate::{
     storage::{CodecError, Cursor},
 };
 
+pub mod dispatch;
+pub mod publication;
+pub mod posting;
 pub mod slot;
 const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DATA_BYTES: u64 = 64 * 1024 * 1024;
@@ -130,7 +133,7 @@ mod tests {
         publication::{source_head_key, SourceCell},
     };
 
-    fn head(merged: bool) -> Head {
+    pub(super) fn head(merged: bool) -> Head {
         let source = SourceIdentity {
             table: TableIdentity {
                 tenant: "tenant".into(),
@@ -205,5 +208,141 @@ mod tests {
         let mut oversize = head(false);
         oversize.manifest.size_bytes = MAX_METADATA_BYTES as i64;
         reject(oversize);
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::{
+        publication::{Action, Empty, Intent, Issuer, Observation, Row},
+        tests::head,
+        *,
+    };
+    use crate::{
+        source::publication::{DdlExecutionOwner, SourceCell},
+        worker::WorkerIdentity,
+    };
+
+    fn worker(id: u8) -> Issuer {
+        Issuer {
+            worker: WorkerIdentity {
+                worker_id: format!("worker-{id}"),
+                admission_domain_id: "11111111-1111-4111-8111-111111111111".into(),
+                incarnation_id: format!("22222222-2222-4222-8222-22222222222{id}"),
+            },
+            request: [id; 32],
+        }
+    }
+
+    fn phases() -> (Intent, Intent, Intent) {
+        let h = head(false);
+        let mut manifest = h.manifest.clone();
+        let membership = [8; 32];
+        manifest.object_key = h
+            .source
+            .source_object_key(&format!("_pangrova/prepared/{}.manifest", hex(&membership)))
+            .unwrap();
+        manifest.content_sha256 = [8; 32];
+        let mut transaction = h.transaction.clone();
+        transaction.object_key = transaction
+            .object_key
+            .replace("_transactions/1-", "_transactions/0-");
+        transaction.content_sha256 = [9; 32];
+        let first = Intent {
+            owner: DdlExecutionOwner {
+                execution_id: "event-test".into(),
+                owner_id: "coordinator".into(),
+                owner_incarnation: "instance".into(),
+                fence: 2,
+                coordinator_certificate_sha256: [10; 32],
+                coordinator_enrollment_revision: 3,
+            },
+            acceptance: [1; 32],
+            revision: 5,
+            principal: "alice".into(),
+            original: Empty {
+                source: h.source,
+                schema: h.schema,
+                membership,
+                manifest,
+                transaction,
+                release: [11; 32],
+                preparer: worker(1),
+            },
+            action: Action::Prepare,
+        };
+        let observation = Box::new(Observation {
+            observer: worker(2),
+            prepared: [3; 32],
+            membership: h.membership,
+            manifest: h.manifest,
+            transaction: h.transaction,
+        });
+        let observed = Intent {
+            action: Action::Observe(observation.clone()),
+            ..first.clone()
+        };
+        let adopted = Intent {
+            action: Action::Adopt(observation, h.store_incarnation, [4; 32]),
+            ..first.clone()
+        };
+        (first, observed, adopted)
+    }
+
+    #[test]
+    fn publish_only_after_reopening_original_pair_on_another_worker() {
+        let (first, observed, adopted) = phases();
+        assert!(first.advances(None));
+        assert!(!first.advances(Some(&first)));
+        assert!(observed.advances(Some(&first)));
+        assert!(!adopted.advances(Some(&first)));
+        assert!(adopted.advances(Some(&observed)));
+        assert_eq!(first.head().unwrap(), None);
+        assert_eq!(observed.head().unwrap(), None);
+        assert_eq!(adopted.head().unwrap(), Some(head(false)));
+        assert_eq!(
+            first.statement_sha256().unwrap(),
+            adopted.statement_sha256().unwrap()
+        );
+        assert_ne!(
+            first.operation_id().unwrap(),
+            observed.operation_id().unwrap()
+        );
+        assert_ne!(
+            observed.operation_id().unwrap(),
+            adopted.operation_id().unwrap()
+        );
+        let original = &first.original.source;
+        let mut keys = std::collections::BTreeSet::new();
+        for row in [
+            Row::Creation(Box::new(adopted)),
+            Row::Root(Box::new(original.clone())),
+            Row::Table(Box::new(original.clone())),
+        ] {
+            let cell = SourceCell::EventPublication(row);
+            assert!(keys.insert(cell.key(7).unwrap()));
+            let bytes = cell.encode(6).unwrap();
+            assert_eq!(SourceCell::decode(&bytes).unwrap(), (6, cell));
+        }
+    }
+
+    #[test]
+    fn reject_changed_execution_unverified_scope_or_same_worker() {
+        let (first, mut observed, mut adopted) = phases();
+        observed.owner.fence += 1;
+        assert!(!observed.advances(Some(&first)));
+        let Action::Observe(ref mut v) = observed.action else {
+            panic!()
+        };
+        v.observer.worker.worker_id = first.original.preparer.worker.worker_id.clone();
+        assert!(observed.operation_id().is_err());
+        let Action::Adopt(ref mut v, _, _) = adopted.action else {
+            panic!()
+        };
+        v.transaction.scope_sha256 = [99; 32];
+        assert!(adopted.operation_id().is_err());
+        let mut invalid = first;
+        invalid.original.transaction = head(false).transaction;
+        assert!(invalid.operation_id().is_err());
     }
 }

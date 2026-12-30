@@ -94,6 +94,16 @@ public interface ManagedInsertAuthority {
         return DeferredAuthorizationScopeCodec.sha256(policy);
     }
 
+    /** Lance allocation must refer to exactly this authorized dataset and version. */
+    interface LanceApproval extends Approval {
+        org.pangrova.connector.api.metadata.SourceTableState source();
+    }
+
+    /** Only a revalidated original Stage import may authorize a sessionless FILE append. */
+    interface StageApproval extends LanceApproval {
+        org.pangrova.query.api.session.StageImportWritePermit permit();
+    }
+
     /** A managed SDK writer binds allocations to the elected owner and the exact registered output. */
     interface OriginalSdk extends Approval {
         org.pangrova.execution.authority.OriginalSdkWritePlan prepare(

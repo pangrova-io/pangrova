@@ -219,15 +219,16 @@ fn history_page(
         _ => return Ok(None),
     };
     let total = progress.ordinal;
+    let mut terminals = Vec::new();
     let mut rows = Vec::new();
     let checkpoint = &query.checkpoint;
     let end = if let Some(id) = &query.through_query {
         let position = stream::position_key(g, id).map_err(err)?;
         match selected.source(position)? {
-            None => return Ok((!selected.exhausted).then_some(Page { total, rows, base })),
+            None => return Ok((!selected.exhausted).then_some(Page { total, rows, base, terminals })),
             Some(SourceCell::Stream(c)) => match *c {
                 Cell::Position(p) if p.checkpoint != *checkpoint => {
-                    return Ok((!selected.exhausted).then_some(Page { total, rows, base }));
+                    return Ok((!selected.exhausted).then_some(Page { total, rows, base, terminals }));
                 }
                 Cell::Position(p) if p.ordinal <= total => p.ordinal,
                 _ => return Err(err("invalid checkpoint execution position")),
@@ -266,9 +267,15 @@ fn history_page(
         {
             return Ok(None);
         }
+        if exact_event {
+            let Some(proof) = apply::event_posting::committed_terminals(selected, enrollment, &row)? else {
+                return Ok(None);
+            };
+            terminals = proof;
+        }
         rows.push(*row);
     }
-    Ok((!selected.exhausted).then_some(Page { total, rows, base }))
+    Ok((!selected.exhausted).then_some(Page { total, rows, base, terminals }))
 }
 
 pub fn read_stream_definitions(
@@ -406,7 +413,9 @@ pub fn read_running_streams(
         return Ok(None);
     }
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
-    let Some(valid_through) = read::stream_term(&mut selected, target, query, transport, now)?
+    let Some(valid_through) = read::maintenance_term(
+        &mut selected, target, &query.holder, query.term, transport, now,
+    )?
     else {
         return Ok(None);
     };

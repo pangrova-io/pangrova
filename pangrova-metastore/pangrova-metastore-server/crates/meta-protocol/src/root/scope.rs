@@ -226,6 +226,7 @@ pub enum RegistryProvisionPolicy {
         journal_provider: crate::journal::provider::QueryJournalProviderPolicy,
     },
     SecuritySourcePublication(crate::source::policy::SourceScopePolicy),
+    ShuffleCustody(crate::shuffle::budget::ShuffleBudget),
 }
 impl RegistryProvisionPolicy {
     pub fn scope_id(&self) -> &'static [u8] {
@@ -233,6 +234,7 @@ impl RegistryProvisionPolicy {
             Self::Coordinator(_) => COORDINATOR_REGISTRY_SCOPE,
             Self::Worker { .. } => WORKER_REGISTRY_SCOPE,
             Self::ExecutionOwner { .. } => crate::root::directory::EXECUTION_OWNER_SCOPE,
+            Self::ShuffleCustody(_) => crate::root::directory::SHUFFLE_CUSTODY_SCOPE,
             Self::SecuritySourcePublication(_) => {
                 crate::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE
             }
@@ -256,6 +258,7 @@ impl RegistryProvisionPolicy {
                         }
                 }
                 Self::SecuritySourcePublication(_) => crate::source::publication::REQUIRED_FEATURES,
+                Self::ShuffleCustody(_) => crate::shuffle::registration::REQUIRED_FEATURES,
             }
     }
     fn encode(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -305,6 +308,15 @@ impl RegistryProvisionPolicy {
                 framed(p, &b.encode(0)?)?;
                 journal_provider.append(p)?;
             }
+            Self::ShuffleCustody(b) => {
+                b.validate()?;
+                if b.records != 0 || b.bytes != 0 {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(5);
+                p.extend(b.max_records.to_be_bytes());
+                p.extend(b.max_bytes.to_be_bytes());
+            }
             Self::SecuritySourcePublication(policy) => {
                 p.push(4);
                 policy.append(p)?;
@@ -347,6 +359,10 @@ impl RegistryProvisionPolicy {
             4 => Ok(Self::SecuritySourcePublication(
                 crate::source::policy::SourceScopePolicy::read(c)?,
             )),
+            5 => Ok(Self::ShuffleCustody(crate::shuffle::budget::ShuffleBudget::new(
+                c.u64()?,
+                c.u64()?,
+            )?)),
             _ => Err(CodecError::Kind),
         }
     }
@@ -671,6 +687,7 @@ impl RootScopeReceipt {
                 WORKER_REGISTRY_SCOPE,
                 crate::root::directory::EXECUTION_OWNER_SCOPE,
                 crate::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
+                crate::root::directory::SHUFFLE_CUSTODY_SCOPE,
             ]
             .contains(&self.created_route.scope_id.as_slice())
         {

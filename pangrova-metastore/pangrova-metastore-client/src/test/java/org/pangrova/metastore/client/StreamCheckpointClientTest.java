@@ -52,6 +52,22 @@ class StreamCheckpointClientTest {
     }
 
     @Test
+    void aSameNameReplacementCannotTakeOverCommittedStreamOffsets() {
+        var id = new java.util.UUID(42, 27);
+        var bytes = ByteString.copyFrom(java.nio.ByteBuffer.allocate(16).putLong(42).putLong(27).array());
+        var progress = Optional.of(StreamCommitProgress.newBuilder().setTableUuid(bytes).build());
+        StreamCheckpointClient.requireTable(Optional.empty(), id);
+        StreamCheckpointClient.requireTable(progress, id);
+        for (var replacement : java.util.List.of(new java.util.UUID(42, 28), new java.util.UUID(43, 27))) {
+            assertThatThrownBy(() -> StreamCheckpointClient.requireTable(progress, replacement))
+                    .isInstanceOf(SecurityException.class);
+        }
+        assertThatThrownBy(() -> StreamCheckpointClient.requireTable(
+                Optional.of(progress.orElseThrow().toBuilder().clearTableUuid().build()), id))
+                .isInstanceOf(SecurityException.class);
+    }
+
+    @Test
     void exactProgressCannotBeAheadOfTheReadOrItsEnrolledPartitions() {
         var uuid = ByteString.copyFromUtf8("0123456789abcdef");
         var policy = StreamWatermarkPolicy.newBuilder().setPolicyId(uuid).setSeconds(3);

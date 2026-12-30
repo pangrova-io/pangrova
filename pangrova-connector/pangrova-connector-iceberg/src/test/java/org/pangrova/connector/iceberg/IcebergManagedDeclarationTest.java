@@ -48,6 +48,35 @@ class IcebergManagedDeclarationTest {
             .findFirst().orElseThrow();
 
     @Test
+    void retainedCompactionParentRequiresTheExactWriteMarkersAndVersion() throws Exception {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+        try (var catalog = new InMemoryCatalog()) {
+            catalog.initialize("lake", Map.of("warehouse", "s3://bucket/lake"));
+            catalog.createNamespace(Namespace.of("sales"));
+            var table = (BaseTable) catalog.createTable(TableIdentifier.of("sales", "orders"), schema,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+            String fingerprint = "42".repeat(32);
+            table.newFastAppend().set(IcebergDistributedCommitMarker.EXECUTION_ID, "original")
+                    .set(IcebergDistributedCommitMarker.FINGERPRINT, fingerprint)
+                    .set(IcebergDistributedCommitMarker.TENANT_ID, "tenant")
+                    .set(IcebergDistributedCommitMarker.BASE_SNAPSHOT_ID, "-1")
+                    .appendFile(DataFiles.builder(table.spec()).withPath(table.location() + "/data/part.parquet")
+                            .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+            var current = table.operations().current();
+            var metadata = read(table, current.metadataFileLocation());
+            var uuid = UUID.fromString(current.uuid());
+            long id = current.currentSnapshot().snapshotId();
+            String version = IcebergReadBinder.currentVersion(current).token();
+            assertThat(decoder.retainedWrite(uuid, table.location(), id, FIELDS, metadata, "tenant", version))
+                    .isEqualTo(new ManagedIcebergDeclaration.RetainedWrite("original", fingerprint, -1, 1));
+            assertThatThrownBy(() -> decoder.retainedWrite(uuid, table.location(), id, FIELDS,
+                    metadata, "other", version)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> decoder.retainedWrite(uuid, table.location(), id, FIELDS,
+                    metadata, "tenant", "stale")).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void managedSnapshotEstimatesComeFromTheSelectedNativeMetadataGeneration() throws Exception {
         var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
         try (var catalog = new InMemoryCatalog()) {

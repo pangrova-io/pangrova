@@ -34,8 +34,16 @@ final class MetaStageImportProgress {
         var rejection = row.rejected() == null ? null
                 : rejection(original, paths.get(sources.size()), row.rejected());
         var sealed = Optional.ofNullable(row.sealedAt()).map(at -> original.manifest(at, sources));
-        return new Job(original, sources, sealed, cancelled, false,
-                row.aborted() ? Optional.of(StageImportTerminal.ABORTED) : Optional.empty(), rejection);
+        var child = row.publication().child();
+        if (child != null && (sealed.isEmpty()
+                || !org.pangrova.file.api.importing.StageImportRows.childExecutionId(original.importId())
+                        .equals(child.getExecutionId()))) {
+            throw new IllegalStateException("Stage child changed");
+        }
+        Optional<StageImportTerminal> terminal = Optional.empty();
+        if (row.aborted() || row.publication().stopped()) terminal = Optional.of(StageImportTerminal.ABORTED);
+        if (child != null && child.getPublished()) terminal = Optional.of(StageImportTerminal.PUBLISHED);
+        return new Job(original, sources, sealed, cancelled, child != null && child.getStarted(), terminal, rejection);
     }
 
     private static DiscoveryFailure rejection(Submission original, String path, Head head) {

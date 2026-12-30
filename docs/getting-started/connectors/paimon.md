@@ -57,18 +57,57 @@ SDK writer must still return the original authorized commit evidence.
 
 ## Snapshot publication and recovery
 
-Distributed commit retries remain inside the Paimon SDK, which tracks snapshot
-commit identity. If that operation throws, the connector does not restart it
-based on words such as "conflict" in the exception message: a lost publication
-response may still represent a committed snapshot. Recovery must reconcile the
-durable commit fingerprint before replay; an exception alone does not prove
-that staged files are safe to delete. If an ordinary write loses the PostgreSQL
-commit reply for an object receipt, the host checks the original staging
-slot with current permissions. Only the original immutable version can
-confirm the receipt. An unresolved write cannot start a second upload.
-During compaction, if PostgreSQL commits
-an object's acknowledgement but its response is lost, the coordinator checks
-the durable staging slot for that exact object version before continuing.
+For managed INSERT, configure the Paimon write role and a
+versioned storage location. The Coordinator checks the original schema,
+tenant, writer and table permissions before accepting the elected Worker
+result. An active write quality rule blocks publication.
+
+MetaServer records the original write before the SDK prepares a snapshot.
+Each metadata upload requires a fresh start grant. A lost acknowledgement
+can be resolved only against its original request, with the same execution
+and current permissions. Keep staged files until the outcome is known.
+Do not repeat the upload or infer failure from an exception.
+
+A successful nonempty first INSERT creates snapshot 1. The Coordinator
+returns the SDK row count after the publication and query receipt are
+confirmed. A subsequent INSERT uses the exact published snapshot as its
+parent. A verified zero-row INSERT returns zero and leaves the current
+snapshot unchanged. Before the first publication the schema remains
+available through `DESCRIBE`. Concurrent attempts to publish against the
+same parent cannot both advance the table.
+
+### Count a published append file
+
+For an S3 table containing one append-only Parquet file, the managed
+foreground reader accepts a full-table count.
+
+```sql
+SELECT COUNT(*) FROM lake.sales.orders;
+```
+
+The deployment must authorize the original catalog and its Worker route.
+Before creation, include a signed `aclPaimonRead` entry for the tenant,
+catalog incarnation and revision, table name, SDK schema fingerprint,
+principal, direct roles and authorization revision. This entry permits
+unmasked access only for a subject who also has `SELECT` on the schema.
+The first creation consumes the entry and binds it to the UUID and schema
+digest. Recreating the same name, changing the schema or revoking access
+invalidates the selection.
+
+A count requires a published snapshot. The Worker must confirm the
+same plan and file version that MetaServer authorized. An unpublished
+schema, multiple input files or a logical merge cannot produce a partial
+count through this path.
+
+### Recover compaction
+
+A qualified compaction Worker can access only the recorded source and
+its assigned group. During recovery the Coordinator reopens the original
+plan, Worker receipts and verified object versions. A new lease holder can
+publish a sealed proposal. Preparing metadata for the first time requires
+a separate recovery grant. If preparation started but no sealed proposal
+is available, keep the original files and investigate the unresolved
+operation before scheduling further work.
 
 For fixed-bucket merge-on-write compaction, Paimon 2.1.1 can replace a
 bucket’s deletion-vector index with a single `ADD` entry. This includes an
@@ -441,10 +480,13 @@ For fixed primary keys with deletion vectors, choose
 
 A Training Dataset using the `SNAPSHOT` strategy can reference one accepted
 snapshot from this serving catalog. Set the fully qualified table and snapshot
-ID in `source_snapshots`. Publishing acquires a durable hold on that publication.
-Opening the Dataset checks current source access and streams the selected rows
-over Flight. Later appends do not change the Dataset. Retirement releases its
-hold after retention expires and admitted readers drain. See the
+ID in `source_snapshots`. MetaServer records the source hold and its owner
+index with the Dataset version. That hold binds the table UUID, snapshot,
+publication reference and commit fingerprint. Opening the Dataset rechecks
+the original publication against the current catalog, role and schema policy.
+Later appends leave this selection unchanged. A replacement table under the
+same name cannot inherit the hold. Retirement releases the owner after
+retention expires and admitted readers drain. See the
 [Dataset read strategy](../../architecture/training-dataset-read-adr.md).
 
 This serving catalog has no SQL write methods. Provisioning and append CAS

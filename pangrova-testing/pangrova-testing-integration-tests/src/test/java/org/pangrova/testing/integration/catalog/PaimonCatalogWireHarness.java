@@ -12,8 +12,6 @@ import org.apache.paimon.rest.ResourcePaths;
 import org.apache.paimon.rest.requests.CommitTableRequest;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.connector.paimon.PaimonCatalogCommitHandler;
-import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCatalogAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 
 import java.io.IOException;
@@ -32,17 +30,17 @@ final class PaimonCatalogWireHarness implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicBoolean loseNext = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile boolean replyLost;
 
-    PaimonCatalogWireHarness(JdbcPaimonCatalogAuthority authority, ExecutionAnchor owner) throws IOException {
+    PaimonCatalogWireHarness(PaimonCatalogCommitHandler.Publisher publisher) throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         options = Options.fromMap(Map.of("uri", "http://127.0.0.1:" + server.getAddress().getPort(),
                 "token", token, "token.provider", org.apache.paimon.rest.auth.AuthProviderEnum.BEAR.identifier(),
                 "prefix", "authority-test", "warehouse", "paimon-test"));
         String path = ResourcePaths.forCatalogProperties(options).commitTable("db", "docs");
-        server.createContext("/", request -> receive(request, path, authority, owner));
+        server.createContext("/", request -> receive(request, path, publisher));
         server.start();
     }
 
-    private void receive(HttpExchange exchange, String path, JdbcPaimonCatalogAuthority authority, ExecutionAnchor owner)
+    private void receive(HttpExchange exchange, String path, PaimonCatalogCommitHandler.Publisher publisher)
             throws IOException {
         try (exchange) {
             if (!"POST".equals(exchange.getRequestMethod()) || !path.equals(exchange.getRequestURI().getRawPath())) {
@@ -55,10 +53,7 @@ final class PaimonCatalogWireHarness implements AutoCloseable {
             }
             try {
                 var response = PaimonCatalogCommitHandler.commit("db", "docs", exchange.getRequestBody(),
-                        incoming -> authority.publishPrepared(owner, incoming));
-                if (response.isSuccess() && authority.preparedForReplay(owner).isEmpty()) {
-                    throw new AssertionError("The accepted original request must remain recoverable");
-                }
+                        publisher);
                 if (response.isSuccess() && loseNext.compareAndSet(true, false)) {
                     replyLost = true;
                     respond(exchange, 503, "{\"message\":\"Injected lost catalog success response\"}");

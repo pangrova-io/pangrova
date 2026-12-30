@@ -367,8 +367,8 @@ final class ShuffleServiceEngine implements AutoCloseable {
             lifecycle.settleRejectedManifestWrite(reservation, shuffleId, key);
             throw stopped;
         }
-        lifecycle.settleManifestWrite(reservation, shuffleId, key);
         objects.verifyReplay(result, key, bytes.length, digest);
+        lifecycle.settleManifestWrite(reservation, shuffleId, key);
     }
 
     private long recoveryDelayMillis() {

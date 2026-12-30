@@ -21,7 +21,7 @@ import java.util.function.Function;
  * QueryJournal owns keyed facts and their retention. A borrowed read has an execution anchor
  * and its TaskWindow, never a second independent query receipt or a local journal.
  */
-final class MetaQueryStateJournal implements QueryStateJournal {
+final class MetaQueryStateJournal extends MetaReadCheckpoints implements QueryStateJournal {
     private static final long DRAIN_TIMEOUT_MS = 10_000L;
     private final MetaQueryJournalLifecycle.Authority authority;
     private final CoordinatorMetaTaskSelectionEmitter tasks;
@@ -49,15 +49,40 @@ final class MetaQueryStateJournal implements QueryStateJournal {
 
     @Override public void appendTaskIssuancesSync(List<TaskStateEvent> events) {
         var cohort = QueryStateJournal.requireTaskIssuanceCohort(events);
-        if (cohort.size() != 1) {
-            throw new IllegalArgumentException("SQL TaskWindow requires one original output");
+        boolean remote = cohort.stream().allMatch(item -> item.issuance().drainIdentity() != null
+                && item.issuance().drainIdentity().remoteShuffle());
+        if (cohort.size() != 1 && !remote) {
+            throw new IllegalArgumentException("SQL TaskWindow requires one original output or a Shuffle cohort");
         }
         var event = cohort.get(0);
         if (!coordinator.equals(event.context().coordinatorId())
                 || !incarnation.equals(event.issuance().ownerIncarnation())) {
             throw new IllegalStateException("SQL issuance requires the current Coordinator process");
         }
-        operations.enter().run(() -> tasks.reserve(event, workers.apply(event.workerId())));
+        operations.enter().run(() -> {
+            if (remote) {
+                var grant = current(event.queryId()).orElseThrow(MetaQueryStateJournal::unbound);
+                if (!appendOriginalCohort(grant, cohort)) throw unbound();
+                return;
+            }
+            reserve(cohort);
+        });
+    }
+
+    @Override
+    org.pangrova.metastore.client.ShuffleProofClient select(ExecutionAnchor grant) {
+        if (drained) throw unbound();
+        return tasks.selectedRuntime().shuffleProof(grant);
+    }
+
+    @Override
+    Optional<ExecutionAnchor> current(String query) {
+        return authority.currentGrant().apply(query);
+    }
+
+    @Override
+    void reserve(List<TaskStateEvent> cohort) {
+        for (var event : cohort) tasks.reserve(event, workers.apply(event.workerId()));
     }
 
     @Override public void observeTaskTerminal(TaskStateEvent event) {
@@ -90,7 +115,7 @@ final class MetaQueryStateJournal implements QueryStateJournal {
             throw unbound();
         }
         var current = authority.currentGrant().apply(event.queryId()).orElseThrow(MetaQueryStateJournal::unbound);
-        if (!MetaExecutionGrants.sameGrant(anchor, current) || current.expiresAt().isBefore(anchor.expiresAt())
+        if (!MetaExecutionGrants.sameOrRenewed(anchor, current)
                 || !current.expiresAt().isAfter(Instant.now())) {
             throw unbound();
         }

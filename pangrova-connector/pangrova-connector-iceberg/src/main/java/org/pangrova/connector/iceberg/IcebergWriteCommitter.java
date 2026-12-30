@@ -96,7 +96,15 @@ final class IcebergWriteCommitter {
         if (fragments.size() != 1 || !IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())) {
             throw new IllegalArgumentException("Managed INSERT requires one exact Worker append");
         }
-        var receipt = org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt.decode(fragments.get(0));
+        var fragment = fragments.get(0);
+        if (context.cdcSource() != null && org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt.isEnvelope(fragment)) {
+            var empty = org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt.decode(fragment);
+            if (!empty.seal().getAttempt().getQueryOrJobId().equals(context.executionId())) {
+                throw new SecurityException("Empty CDC receipt differs from the admitted execution");
+            }
+            return new IcebergCollectedFragments("APPEND", List.of(), List.of());
+        }
+        var receipt = org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt.decode(fragment);
         var selected = IcebergFragmentParser.collectOriginalOrdinary(table, handle, List.of(receipt.sdkFragment()),
                 org.pangrova.protocol.catalog.enums.IcebergPublicationOperation.APPEND);
         if (!receipt.seal().getAttempt().getQueryOrJobId().equals(context.executionId())

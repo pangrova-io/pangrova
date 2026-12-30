@@ -1088,9 +1088,13 @@ can still close an empty window, and a dispatched group still needs its
 original completion or cancellation and drain evidence. An ambiguous
 result must be resolved under the original operation ID.
 
-Each protected publication must check its own authority at commit.
-Existing database writes that lock a relational leadership row still
-require that row in the same transaction.
+The table maintenance authority retains the original admission, the terminal
+decision and the per-table history links in MetaServer. The pending Worker
+index and the terminal receipt change together. A successor may classify
+the run as unissued only if the same read cut proves the absence of its
+first page and execution windows. An issued group requires its original
+stage and drain evidence. A repeat of the same terminal transition returns
+the original decision. A competing terminal decision is rejected.
 
 A combined Coordinator with `coordinator.ha.ddl-leader-routing=true`
 elects a control leader through MetaServer after its process becomes Ready.
@@ -1427,12 +1431,13 @@ A failed or cancelled child still requires the Stage
 owner to prove that the write was not published and that work has drained.
 Query history alone cannot confirm a native publication.
 
-For training Datasets, PostgreSQL still owns publication and read leases.
-Publishing external Stage media requires the same authorization order
-for Stage access, profile changes, role and tenant changes, and Dataset
-publication. The Coordinator rejects inline or paged publication and
-reuse of a publication proof when these participants cannot share a
-transaction order. A current Meta check covers the selected member only.
+MetaServer records a training Dataset version with its publication intent,
+source holds and read leases. The same authorized view checks tenant,
+principal, source grants and Stage and profile identities when admitting
+external media. A changed grant or profile requires a fresh selection.
+Object transfer remains outside the metadata transaction. An accepted
+cancellation cannot release a source while an issued export task lacks
+a matching completion and physical drain record.
 See the [Dataset authorization boundary](training-dataset-read-adr.md#large-original-external-media-declarations).
 
 Directory index and refresh, durable Stage import jobs, multipart `FILE`
@@ -2368,20 +2373,20 @@ The optional data catalog groups feature definitions, export builds and
 Training Dataset lifecycle records under a single owner. The optional index
 stores supply metadata, build claims and the publication router.
 
-The PostgreSQL Generation implementation still uses a caller-owned transaction
-through `GenerationTransactionAuthority`. It checks the tenant, table policy,
-model and direct roles on the same connection. The catalog export transaction
-binds the build to the requested Feature View or Training Dataset and rolls
-back both changes on failure.
-The existing authority gate, execution-owner fence and job/descriptor lock order
-remain unchanged. `GenerationExecutionTransactionFence` exposes the same owner
-checks to consumers without requiring the concrete JDBC implementation.
-`GenerationTransactionInputs` supplies dispatch, dependency and page reads on that
-same connection. The real JDBC reader implements the port directly and retains
-auto-commit reads, exact tenant/job scope and corrupt-input rejection. Authority
-and publication consumers receive it explicitly; SQL-reader construction remains
-in assembly. The common publication output validator and its SQL live with the
-Generation PostgreSQL publication stores.
+MetaServer stores Feature View versions by tenant, catalog, schema, view
+name and positive version. A separate publication record points to an
+immutable version. Creating the first publication requires an absent record.
+Subsequent publications must advance the expected epoch by exactly one.
+The state machine checks the target privilege and source read privilege
+against the same selected state.
+
+A Feature View export uses the version key plus a generation identifier.
+Its request and the complete Generation submission commit in one Raft
+application. The catalog records the job ID, artifact ID, dependency digest
+and digest of the original submission. The Coordinator compares the accepted
+submission with the requested one before acknowledging the export. A missing
+acknowledgment leaves the result unresolved. Recovery must consult the
+original operation before permitting any further work.
 
 The model provider observes the exact incarnation, configuration version,
 deployment version and signature, and rechecks direct invocation roles before
@@ -2394,109 +2399,18 @@ Coordinators keep plain-table write receipt capture active. Model-role cleanup
 and SQL triggers are separate ownership concerns; this provider migration does
 not change them or the optional Indexing activation path.
 
-Immutable dispatch/dependency/page/split reads are owned by
-`org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries`. They retain the caller's
-connection and do not begin, commit or close its transaction. The canonical historical SQL sequence is now owned by the resource-only
-`pangrova-metastore-migrations` artifact, consumed by Metadata as a runtime dependency.
-Its `db/migration` location, filenames, versions and bytes are unchanged;
-`META-INF/pangrova/schema-migrations.tsv` records their original hashes.
-The JDBC host provides the PostgreSQL driver and obtains pooling and
-migration support from `pangrova-metastore-jdbc-support`. The catalog
-and coordination control modules declare the driver only for tests.
-The catalog module also limits its own HikariCP and Flyway dependencies
-to tests.
+Generation control records are part of the MetaServer source state machine.
+The job key identifies the tenant and immutable submission. Page selection and
+the worker lease advance in the same apply operation. Completion still requires
+the original page evidence and the publication decision. A missing receipt
+leaves the execution unresolved.
 
-The dedicated Meta QUERY process can open and close authenticated sessions,
-execute catalog discovery and recover signed query receipts without PostgreSQL
-providers, JDBC libraries, a driver, a connection pool or migration resources.
-These operations do not install a Generation provider. The default launcher
-does not yet supply Generation publication services. Requests for qualified
-Dataset releases require the durable owner at startup.
-
-Server owns provider composition. Metadata Catalog supplies the catalog and
-table-control policy projection. The PostgreSQL provider resolves
-`PostgresCurrentGenerationAuthority` through current authority and the
-execution anchor. It checks tenant and job identity before creating the context.
-
-Execution-anchor locking is owned by Query's
-`query.api.coordination.jdbc.ExecutionTransactionFence`, implemented by
-`query.store.jdbc.anchor.JdbcExecutionTransactionFence`. It takes the caller's
-connection and the issued execution/owner/incarnation/token tuple, returns the
-actual database anchor, and never creates, commits, rolls back or closes a
-transaction. It checks expiry using a separate database-clock statement after
-the anchor row lock. Absent/replaced/expired ownership is a typed rejection;
-SQL failures and corrupt rows are not stale-owner results.
-
-A first execution-anchor acquisition takes the transaction-scoped acquisition
-lock and writes an initial row with database time. Once the insert owns the
-row, a separate write samples the time after any insert wait and returns the
-exact persisted lease. Each write samples its clock within the statement.
-
-Generation owns exact durable route reads/writes and publication-owner lookup in
-`generation.store.postgresql.execution`. Its injected fence verifies the route, delegates
-anchor authority to Query, and exposes `GenerationExecutionOwnerLostException` to
-consumers without leaking a Metadata implementation type. Metadata composition
-wires this real fence into build, stage, exchange and publication stores.
-Managed-source publication and File's COPY-source read admission also receive the
-Query transaction port explicitly; neither calls a static anchor-store helper.
-The former File-owned duplicate anchor-fence interface has been removed.
-Foreground query authorization reads effective roles and their grants in one
-PostgreSQL statement. The read includes direct assignments and mapped groups.
-The same subject supplies table privilege checks and row and column policy
-evaluation for the compilation.
-Server Coordinator composes a `PostgresTableControlWriteAuthority` with the same
-identity-bound row and mask projection used for foreground policy reads. Query and
-Generation receive the `TableControlWriteAuthority` port. The PostgreSQL workflow
-checks current direct roles, grants and policies under the publication lock on the
-caller's connection. The caller owns commit, rollback and close. Generation checks
-the tenant, then the table, then the required model snapshots on that connection.
-
-Generic job/page/stage state, revocation and exchange writers now live in
-`generation.store.postgresql.job` and `generation.store.postgresql.exchange`. Execution context
-resolution lives in `generation.store.postgresql.execution` and receives Security's
-`persistence.jdbc.api.security.policy.CurrentDirectRoleReader`; the real JDBC provider reads current
-direct roles on the same connection after current authorization and execution
-fencing. It never owns the caller's transaction or substitutes IdP groups.
-
-Publication candidate selection uses `persistence.jdbc.api.generation.GenerationPublicationCandidates`,
-implemented by the Workflow PostgreSQL shared-database projection. The SQL filters live owners
-before sorting/limiting candidates and reads persisted publication ownership without
-acquiring an anchor lock after the job lock. This read projection is not an execution
-ownership authority. Generic storage failures use `GenerationStorageException` while
-retaining the existing persistence error code, original cause and rollback failures.
-
-Generation publication and generated-value submission belong to the Generation
-PostgreSQL provider; cross-domain transaction composition belongs to Workflow
-PostgreSQL and Server assembly. Current model authority is supplied through the
-Security-owned transaction port by the AI PostgreSQL provider. Historical SQL resources have their
-separate schema-migrations owner; their location does not make Metadata the writer
-for every domain table.
-Stage/exchange consumers now depend on `persistence.generation.api` contracts and their
-immutable records rather than nested JDBC implementation types. The JDBC providers
-retain fresh checks and the same transaction-scoped preparation callbacks. Their
-private current-authority context implements a read-only view; that view is not an
-authorization credential and is never accepted as a JDBC authorization input.
-
-Generation storage contracts and PostgreSQL implementations now belong to
-`pangrova-metastore-generation-api` and
-`pangrova-metastore-generation-postgresql`; the five same-connection participant
-interfaces belong to `pangrova-metastore-jdbc-api`. Generation Core owns canonical
-encoding, graph construction and publication routing, with no JDBC dependency.
-The private `PostgresCurrentGenerationAuthority` is issued only by fresh provider
-resolution; its read-only `CurrentGenerationAuthority` view belongs to Generation API
-and is not an authorization input. Execution Context consumes only this domain view;
-the persistence provider still establishes and verifies current authority.
-Metadata Catalog runtime depends on its catalog/table contracts, codecs and
-governance services, not the Generation workflow or transaction ports. Generation
-codec, generation/persistence authority and security-codec dependencies used by
-shared metadata test fixtures are test-scoped; the schema migration bundle remains
-a runtime resource. Governance Runtime still owns its Query contract dependencies;
-Metadata Catalog declares no direct production Query persistence dependency.
-The Coordinator resolves generated column declarations through the planner and
-binds them to the authorized model revision. The Workflow runtime no longer
-loads a PostgreSQL Generation store. Accepting a declaration does not establish
-that a generation job has published its output.
-Dynamic Table/Materialized View lifecycle ownership stays in `pangrova-materialization`.
+The Coordinator installs the verified catalog roster and shares it with
+query planning, recovery and the REST catalog. A Worker fetches only the
+requested deployment revision through its internal route. Tenant selection
+and catalog permissions apply separately on public REST routes. The deployment
+projection is read-only. A catalog mutation needs an authenticated operation
+against the catalog authority.
 
 ## 1. Design Background and Goals
 
@@ -2774,39 +2688,23 @@ active operations before discarding generations and values.
 
 A catalog or table invalidation changes its generation. Obsolete serialized values expire under their original TTL. The Metadata subsystem closes the selected store after catalog use and event dispatch have stopped. A Coordinator closes its own Redis client pool and leaves other Coordinators' entries intact.
 
-### 3.6 MetadataSyncService — Metadata Synchronization
+### 3.6 Installing verified catalog revisions
 
-Server assembles the table projection reader, projection transaction writer and sync repository
-on one PostgreSQL database. The periodic Coordinator schedule supplies the deployment and adapter
-from the federation handle. Before the first external read, the service recovers accepted work
-and issues a new durable observation epoch under the current deployment row lock.
+The Coordinator installs the catalog descriptors selected by MetaServer.
+A baseline covers the complete bounded roster. An incremental observation
+covers only the named catalogs in its verified interval. An omitted catalog
+in a delta keeps its current handle. Removal requires a complete baseline.
 
-| Source path | Projection and progress |
-|---|---|
-| Full enumeration | Adds observed schemas and refreshes positively observed tables by authoritative point lookup. Omitted names are preserved. A missing or failed lookup for a listed table records a partial scan. |
-| Incremental batch | Uses events as table references and rereads each current source object. Explicit absence deletes the projection. Only a completely applied, source-certified interval advances the checkpoint. |
-| Push callback | Rechecks the named object for every notification, including DELETE. An old delete received after recreation publishes the recreated table. A source failure propagates and retains the projection. |
-| Drift sample | Uses the parent batch's epoch for a separate current-source read and any column repair. The sampled check is diagnostic and never advances progress independently. |
+Within an incarnation the installer rejects older revisions and conflicting
+definitions at the same revision before invalidating caches. A replacement
+incarnation may start at revision one. A delta invalidates each selected
+catalog, including its cached tables. A baseline also invalidates names
+that were removed. Borrowed connector handles remain live until their
+original queries release them.
 
-A later epoch supersedes an earlier observation across Coordinator processes. Both mutation
-and completion reservation verify the epoch under the deployment lock. A pending durable intent
-blocks a new epoch until recovery under its original identity. Previously committed operations
-remain visible and confirmable by ID. Each projection, tenant impact, invalidation and receipt
-share a transaction. Checkpoint and run receipt have their own atomic transaction. A new epoch
-can interrupt an incomplete scan, including an empty run awaiting completion.
-
-The serialized projection preserves source creation and update instants at their supplied precision.
-A same-name recreation replaces the previous object’s creation time.
-
-A provider certifies point-in-time table existence or absence via `observeTable`. The cache decorator
-forwards this operation directly. Unsupported lookup, timeout, access denial and ambiguous absence
-cannot authorize deletion. A complete change interval identifies affected keys; it supplies no
-per-object version. The current SPI supplies no common read snapshot for a full catalog. Readers
-can see committed rows of a partial scan, and external changes after a point lookup remain possible.
-Full verification of a catalog at one source revision would require a provider-issued snapshot or
-comparable versioned tombstones. External federation providers must supply their own authority;
-the repository ships no production Federation backend. Coordinator periodically polls. The push
-entry point applies these guarantees when explicitly subscribed; no automatic subscription ships.
+Federation providers continue to own external metadata. The Coordinator
+does not schedule a separate SQL inventory copy, synthesize a progress
+checkpoint or interpret a failed provider lookup as deletion.
 
 ### 3.7 SchemaEvolutionValidator — Schema Change Validation
 
@@ -2951,8 +2849,7 @@ Information lost during conversion is compensated by the following mechanisms:
  * One-way conversion: resolveTable() obtains ConnectorTableMetadata from ConnectorMetadata,
  * then maps the selected source observation. Local projections do not replace current governance or source authority.
  *
- * No reverse conversion is provided: ConnectorTableMetadata → TableMetadata is handled by MetadataSyncService,
- * which builds TableMetadata directly from the external backend via the FederatedCatalog.
+ * FederatedCatalog supplies external metadata directly.
  */
 public class MetadataModelConverter {
 
@@ -3059,6 +2956,37 @@ the caller's tenant. A missing owner, an unacknowledged revision or a private
 retained deployment cannot open a managed SQL write. Table creation and
 initial write planning use this same deployment identity. Statistics, policy
 bindings and maintenance operations each require their own authority.
+
+For a managed Paimon INSERT, the execution owner first persists
+the elected write in the query journal. The Coordinator independently
+reads each exact Worker version and records its receipt. The SDK receives
+one start grant per reserved metadata object. Verification binds that
+object to its original provider version, content digest and table root.
+
+MetaServer retains the SDK request in ordered chunks of up to 48 KiB.
+Publication verifies the original parent, writer, authorization and quality
+revision, chunk digest, and ordered object membership. One atomic batch
+allocates the published reference, installs the accepted head and binds
+the exact proposal to the query receipt. A zero-output receipt is stored
+separately by commit fingerprint and consumes no snapshot or reference.
+
+A schema read includes a compact head summary when published. Each detailed
+read checks the original table UUID, privilege revision and published
+reference before returning a request chunk and up to eight immutable
+members. Recovery checks both directions of the link between the journal
+and the accepted publication, then checks the original request and members.
+Later writes bind their task to the accepted parent snapshot and its
+reference. Only the assigned Worker can request that original source.
+
+Compaction stores one admission per table, run and epoch. Each physical
+output ledger also identifies the original page, group, attempt and task
+digest. The metadata owner combines verified new object versions with
+members of the exact parent. MetaServer commits the accepted version,
+current pointer and terminal run together. Recovery uses the original
+settled pages under a new execution fence and table lease. A sealed
+proposal can be published directly. An untouched admission needs explicit
+permission to start metadata preparation. An unresolved start never
+authorizes another upload or Worker dispatch.
 
 The Coordinator acquires the Paimon catalog format from the same artifact as
 the installed connector factory. It uses this service to observe, pin and
@@ -3196,75 +3124,24 @@ tests and metadata-less modes.
 
 ## 5. Metadata Persistence
 
-### 5.1 Canonical PostgreSQL initialization
+### 5.1 Durable state and recovery
 
-`pangrova-metastore-migrations` is the sole owner of `db/migration` resources and the
-checksum manifest. Server and PostgreSQL tests use that bundle to initialize an empty
-database. Repositories never create parallel schemas. The new project does not need
-historical data conversion, dual writes, or compatibility stores.
+MetaServer owns internal metadata. Each OpenRaft group applies typed operations
+to RocksDB. The replicated input identifies the tenant, issuer, operation and
+expected version. Apply checks authority and conflicts before committing the
+primary row, secondary indexes, receipt and applied position in one batch.
+Recovery checks referenced identities and reverse links before serving reads.
+The process launchers do not initialize an internal SQL database.
 
-Catalog current/history rows, schema/table projections, and invalidation outbox remain
-separate facts. V107 adds synchronization progress and immutable run receipts; V108 adds per-operation projection receipts. Runtime
-code no longer reads or writes the historical `sync_history` table. The earlier
-MySQL-style schema/full-text examples have been removed; the canonical SQL resources
-are the executable PostgreSQL specification.
+### 5.2 Catalog operations
 
-### 5.2 Independent domain ports and PostgreSQL implementations
-
-| Capability | Contract in Catalog Persistence API | PostgreSQL implementation |
-|---|---|---|
-| Current deployment and exact revision history | `CatalogDeploymentRepository` | `PostgresCatalogDeploymentRepository` |
-| Read rebuildable table projections | `TableProjectionRepository` | `PostgresTableProjectionRepository` |
-| Read observed schema names | `SchemaProjectionRepository` | `PostgresSchemaProjectionRepository` |
-| Deployment-fenced projection + invalidation + receipt | `MetadataProjectionTransactions` | `PostgresMetadataProjectionTransactions` |
-| Source progress, diagnostics and completion receipts | `MetadataSyncRepository` | `PostgresMetadataSyncRepository` |
-
-The projection transaction contract is owned by `pangrova-metastore-workflow-api`,
-with the PostgreSQL coordinator in `pangrova-metastore-workflow-postgresql`;
-Catalog Persistence retains the deployment, projection-read, and synchronization
-ports.
-
-The former composite MetadataStore interface and PostgresMetadataStore implementation have
-been removed. Deployment-only consumers do not implement or borrow projection methods.
-Server selects providers explicitly; each provider borrows the same externally owned
-DataSource and closes only the connections it acquires.
-
-Only `org.pangrova.protocol.catalog` defines how catalog storage interprets
-execution messages. Iceberg and Paimon identify a winning writer by the stage
-and partition in its original seal. Lance compaction checks the registered
-Worker and its process identity together before joining the assigned reply.
-
-For a Lance extent, `LanceBlobExtentAuthority` selects the original query
-pin, retained media pin, or append reservation. The catalog owner checks that
-authority and loads the selected creator receipts in one transaction. The
-protocol validates the original inventory, observer, parent root and exact
-pack receipt against those rows. A reference to an ancestor carries no new
-read permission. The Worker still verifies page reachability and the page
-digest. Aborted pack reclamation requires the independently recorded observer
-and the exact version under the existing reclamation claim.
-
-Deployment current/history publication and its invalidation are atomic. Each table
-mutation and its invalidation are atomic, including its operation receipt and current deployment check; schema observation batches use the same atomic port. A schema list is an observed upsert batch, not a complete snapshot or a
-request to delete omitted schemas. Failed/unknown persistence outcomes must not become
-empty results or successful local-cache notifications.
-
-Provider-internal `PostgresCatalogPersistenceBase` shares transaction handling.
-Its package is excluded from consumer exports. RuntimeException/Error during rollback
-is attached to the original failure, and shared resources are not closed by repositories.
-This helper is not a domain SQL callback API. The projection workflow has its own typed
-transaction coordinator; package-private SQL participants borrow its connection and
-never commit or close it. Table/schema repositories are read-only. Receipt JSON stays
-inside the PostgreSQL Provider and has an explicit format version. A replay confirms
-past execution, including after deployment replacement; it never grants current authority.
-Schema observations do not reconcile omitted schemas. PostgreSQL timestamp-column
-precision remains unchanged; operation JSON retains request identity for exact replay.
-The schema read port currently has component tests but no production consumer; it is
-not evidence that a new end-user schema-list endpoint has been delivered.
-
-The existing table-projection substring search primitive is implemented but currently
-has no production caller. It is not a full-text search feature or an advertised SQL
-entry point. Inventory search requirements and its eventual endpoint/retirement remain
-an explicit capability-review item.
+A SQL catalog creation selects a tenant-local descriptor with revision one.
+An alteration must supply the previous descriptor commitment and keep the
+incarnation, provider, storage authority and tenant policy fixed. The Coordinator
+reserves the original configuration transfer before writing the object. It
+publishes a descriptor only after the qualified provider verifies the original
+bytes. If completion is uncertain, resolve the original operation before
+starting another transfer.
 
 ### 5.3 Catalog deployment revision lifecycle
 
@@ -3656,13 +3533,9 @@ pangrova-metadata/
   pangrova-metadata-codec/     # shared table metadata encoding
   pangrova-metadata-catalog/   # domain orchestration, caches and remaining adapters
 pangrova-metastore/
-  pangrova-metastore-catalog-postgresql/
-    .../postgresql/catalog/
-    .../postgresql/projection/
-    .../postgresql/synchronization/
-    .../postgresql/invalidation/
-    .../postgresql/transaction/ # internal, not consumer-exported
-  pangrova-metastore-migrations/  # sole canonical initialization resource bundle
+  pangrova-metastore-api/      # shared metadata contracts
+  pangrova-metastore-client/   # typed authority requests and receipt handling
+  pangrova-metastore-server/   # OpenRaft groups, state transitions and RocksDB storage
 ```
 
 This is the currently implemented ownership, not a claim that all Metadata adapters,
@@ -3719,15 +3592,8 @@ service does not fabricate format field IDs. This bridge does not establish REST
 catalog protocol compatibility, recursive schema/nullability support or field-bound
 governance; each requires its own provider contract and qualification.
 
-### Durable synchronization recovery
+### Catalog recovery
 
-Catalog Persistence records immutable projection and completion intents before execution.
-`MetadataSyncService` resolves them under their original IDs before reading another source batch,
-including when the service and providers are recreated. An unresolved intent rejects new IDs;
-Pending and OutcomeUnknown errors stop the invocation without a full-sync fallback. Projection,
-parent schema observation, invalidation, receipt and terminal intent state commit together;
-checkpoint, completion receipt and terminal intent state also commit together. Obsolete deployment
-intents are fenced and rejected, never reauthorized with a current descriptor.
-
-The observation epoch and per-operation recovery interact as described in §3.6. Generic cache invalidation is durable.
-Process-local schema-evolution event recovery, retention and cancellation of in-flight source calls remain open.
+After a lost or incomplete incremental observation, refresh the complete
+verified roster described in §3.6 before admitting queries. The metadata
+class path has no internal SQL migration bundle.

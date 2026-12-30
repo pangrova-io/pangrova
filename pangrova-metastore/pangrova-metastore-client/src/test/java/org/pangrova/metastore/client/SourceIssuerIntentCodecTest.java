@@ -13,6 +13,7 @@ import org.pangrova.metastore.client.SourceIssuerIntentCodec.Ordinary;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Property;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.PropertyName;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledCdc;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledQuality;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledRun;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Session;
@@ -115,6 +116,21 @@ final class SourceIssuerIntentCodecTest {
                 STATEMENT, EXPIRED)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> SourceIssuerIntentCodec.subjectCommitment(ISSUER, selected, ADMITTED,
                 EXPIRED, STATEMENT)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void cdcWindowBindsThePhysicalOffsetAndTermWithoutCreatingAnotherExecution() {
+        var run = new ScheduledCdc(19, 5, 8, 10, SESSION, 1, "02".repeat(32), "03".repeat(32), 2, 4, 9);
+        var key = run.key("tenant");
+        assertThat(key).isEqualTo("75442e9100b5f12d1bf441036be95e54bcc08a71b7cf410f7d1bb8ebda772d7a");
+        assertThat(run.queryId("tenant")).isEqualTo("75442e91-00b5-812d-9bf4-41036be95e54");
+        var scoped = SourceIssuerIntentCodec.scopedRequestCommitment(ISSUER.owner(), run, key);
+        assertThat(scoped).isEqualTo("70d93efd563e1262a551c9bc1e785319436b4f16829973c249d23168aaac8763");
+        var next = new ScheduledCdc(20, 5, 8, 10, SESSION, 1, "02".repeat(32), "03".repeat(32), 2, 4, 10);
+        assertThat(next.queryId("tenant")).isEqualTo(run.queryId("tenant"));
+        assertThat(SourceIssuerIntentCodec.scopedRequestCommitment(ISSUER.owner(), next, key)).isNotEqualTo(scoped);
+        assertThatThrownBy(() -> new FreezeQuery(ISSUER, "foreign", run, key, List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

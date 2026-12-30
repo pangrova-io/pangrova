@@ -204,51 +204,30 @@ class IndependentClientCancellationE2ETest extends ContainerTestBase {
     }
 
     private static void assertCancellationAudit(IndependentLocalProcesses cluster, String id, String sql) {
-        // The query history and the asynchronous security writer have independent PostgreSQL commits.
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
-            try (var db = cluster.metadataDataSource().getConnection();
-                 var record = db.prepareStatement("""
-                         SELECT user_id, tenant_id, sql_text, wall_time_ms, completed_at, success
-                         FROM query_audit_records WHERE query_id = ?
-                         """);
-                 var events = db.prepareStatement("""
-                         SELECT event_type, principal, properties::jsonb ->> 'tenant_id' AS tenant_id,
-                                sql_text, success, duration_ms, event_time
-                         FROM audit_logs WHERE query_id = ? AND event_type LIKE 'QUERY_%'
-                         ORDER BY event_time, event_id
-                         """)) {
-                record.setString(1, id);
-                try (var row = record.executeQuery()) {
-                    assertThat(row.next()).as("durable query audit %s", id).isTrue();
-                    assertThat(row.getString("user_id")).isEqualTo(ProcessSecurityAuthority.USER);
-                    assertThat(row.getString("tenant_id")).isEqualTo(ProcessSecurityAuthority.TENANT);
-                    assertThat(row.getString("sql_text")).isEqualTo(sql);
-                    assertThat(row.getLong("wall_time_ms")).isNotNegative();
-                    assertThat(row.getTimestamp("completed_at")).isNotNull();
-                    assertThat(row.getObject("success")).isEqualTo(false);
-                    assertThat(row.next()).isFalse();
-                }
-                events.setString(1, id);
-                var types = new java.util.ArrayList<String>();
-                try (var row = events.executeQuery()) {
-                    while (row.next()) {
-                        String type = row.getString("event_type");
-                        types.add(type);
-                        assertThat(row.getString("principal")).isEqualTo(ProcessSecurityAuthority.USER);
-                        assertThat(row.getTimestamp("event_time")).isNotNull();
-                        if ("QUERY_SUBMITTED".equals(type)) {
-                            assertThat(row.getString("sql_text")).isEqualTo(sql);
-                            assertThat(row.getObject("success")).isEqualTo(true);
-                        } else {
-                            assertThat(row.getString("tenant_id")).isEqualTo(ProcessSecurityAuthority.TENANT);
-                            assertThat(row.getObject("success")).isEqualTo(false);
-                            assertThat(row.getLong("duration_ms")).isNotNegative();
-                        }
-                    }
-                }
-                assertThat(types).as("security query events for %s", id)
-                        .containsExactly("QUERY_SUBMITTED", "QUERY_CANCELLED");
-            }
+            var query = cluster.history(id);
+            var audited = cluster.audit(id);
+            assertThat(query.state()).isEqualTo("CANCELLED");
+            assertThat(query.retired()).contains(true);
+            assertThat(audited.admission()).isEqualTo(query.admission());
+            assertThat(audited.state()).isEqualTo("CANCELLED");
+            assertThat(audited.completed()).isEqualTo(query.completed())
+                    .isGreaterThanOrEqualTo(query.admission().timestamp());
+
+            var events = cluster.securityEvents(id).stream()
+                    .filter(row -> row.eventType().name().startsWith("QUERY_")).toList();
+            assertThat(events).extracting(row -> row.eventType().name())
+                    .containsExactly("QUERY_SUBMITTED", "QUERY_CANCELLED");
+            assertThat(events).allSatisfy(row -> {
+                assertThat(row.principal()).isEqualTo(ProcessSecurityAuthority.USER);
+                assertThat(row.timestamp()).isNotNull();
+            });
+            assertThat(events.get(0).sql()).isEqualTo(sql);
+            assertThat(events.get(0).success()).isTrue();
+            var terminal = events.get(1);
+            assertThat(terminal.properties()).containsEntry("tenant_id", ProcessSecurityAuthority.TENANT);
+            assertThat(terminal.success()).isFalse();
+            assertThat(terminal.durationMs()).isNotNegative();
         });
     }
 

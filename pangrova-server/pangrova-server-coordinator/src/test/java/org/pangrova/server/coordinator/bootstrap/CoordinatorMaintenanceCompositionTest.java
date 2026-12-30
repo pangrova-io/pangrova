@@ -74,10 +74,10 @@ class CoordinatorMaintenanceCompositionTest {
         return new CoordinatorBootstrapConfig(
                 new CoordinatorBootstrapConfig.CoreConfig("coordinator", 0,
                         CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, role, "127.0.0.1"),
-                new CoordinatorBootstrapConfig.FeatureFlags(false, false, false, streaming,
+                new CoordinatorBootstrapConfig.FeatureFlags(false, false, streaming,
                         false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null, null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
     }
 }

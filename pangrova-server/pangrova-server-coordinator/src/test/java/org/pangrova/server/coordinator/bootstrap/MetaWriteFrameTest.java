@@ -54,16 +54,16 @@ class MetaWriteFrameTest {
         var acquired = Instant.ofEpochSecond(1);
         var deadline = Instant.ofEpochSecond(200);
         var admitted = new ExecutionAnchor("run", "coordinator", "process", 3, acquired, deadline);
-        assertThat(MetaWriteQualityGate.currentGrant(admitted, admitted)).isTrue();
-        assertThat(MetaWriteQualityGate.currentGrant(admitted,
+        assertThat(MetaExecutionGrants.sameOrRenewed(admitted, admitted)).isTrue();
+        assertThat(MetaExecutionGrants.sameOrRenewed(admitted,
                 new ExecutionAnchor("run", "coordinator", "process", 3, acquired, deadline.plusSeconds(1)))).isTrue();
-        assertThat(MetaWriteQualityGate.currentGrant(admitted,
+        assertThat(MetaExecutionGrants.sameOrRenewed(admitted,
                 new ExecutionAnchor("run", "coordinator", "process", 3, acquired, deadline.minusSeconds(1)))).isFalse();
-        assertThat(MetaWriteQualityGate.currentGrant(admitted,
+        assertThat(MetaExecutionGrants.sameOrRenewed(admitted,
                 new ExecutionAnchor("run", "coordinator", "another", 3, acquired, deadline))).isFalse();
-        assertThat(MetaWriteQualityGate.currentGrant(admitted,
+        assertThat(MetaExecutionGrants.sameOrRenewed(admitted,
                 new ExecutionAnchor("run", "coordinator", "process", 3, acquired.plusNanos(1), deadline))).isFalse();
-        assertThat(MetaWriteQualityGate.currentGrant(admitted,
+        assertThat(MetaExecutionGrants.sameOrRenewed(admitted,
                 new ExecutionAnchor("run", "coordinator", "process", 4, acquired, deadline))).isFalse();
     }
 

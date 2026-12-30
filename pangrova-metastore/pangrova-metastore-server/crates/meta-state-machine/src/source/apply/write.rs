@@ -13,6 +13,9 @@ impl Transition<'_> {
         let activation = self.cmd.activation_version;
         let clock = self.cmd.observed_at;
         Ok({
+            stage_import::require_parent(
+                selected, route, clock, &i.execution_id, &i.source, &i.principal, i.expected_base_version,
+            )?;
             let Some(acl) = load_acl(selected, &i.source.table.tenant, &i.principal)? else {
                 return Err(PlanError::Denied);
             };
@@ -135,6 +138,9 @@ impl Transition<'_> {
         let activation = self.cmd.activation_version;
         let clock = self.cmd.observed_at;
         Ok({
+            stage_import::require_parent(
+                selected, route, clock, &i.execution_id, &i.source, &i.principal, i.expected_base_version,
+            )?;
             let Some(acl) = load_acl(selected, &i.source.table.tenant, &i.principal)? else {
                 return Err(PlanError::Denied);
             };
@@ -249,6 +255,9 @@ impl Transition<'_> {
         let provider = self.provider;
         Ok({
             let w = &i.write;
+            stage_import::require_parent(
+                selected, route, clock, &w.execution_id, &w.source, &w.principal, w.expected_base_version,
+            )?;
             let Some(acl) = load_acl(selected, &w.source.table.tenant, &w.principal)? else {
                 return Err(PlanError::Denied);
             };

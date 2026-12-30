@@ -291,6 +291,47 @@ pub(super) fn plan(
             out.version = out.version.checked_add(1).ok_or(CodecError::Bounds)?;
             (out, highwater, false)
         }
+        (
+            ExecutionAction::RecoverCoordinatorWork { old, domain_id, .. },
+            Some(current),
+            Some(index),
+        ) => {
+            if old.require(current, index).is_err()
+                || current.anchor.expires_at > now
+                || old.owner_id != owner.coordinator_id
+                || old.owner_incarnation == owner.incarnation
+                || current.query_tenant.is_none()
+                || current.quality_parent.is_some()
+                || current.recovery_drain_state != 0
+            {
+                return Ok(Err(Conflict));
+            }
+            let mut out = current.clone();
+            let Some(work) = &mut out.coordinator_work else {
+                return Ok(Err(Conflict));
+            };
+            if work.exited
+                || work.token != old.token
+                || work.domain_id != *domain_id
+                || work.incarnation_id != old.owner_incarnation
+            {
+                return Ok(Err(Conflict));
+            }
+            if !window_proof.positively_drained() {
+                return Ok(Err(Protected));
+            }
+            // A new fence names only this retirement. Never issue a successor lease.
+            let (token, next) = highwater.issue()?;
+            work.exited = true;
+            out.anchor.owner_incarnation = owner.incarnation.clone();
+            out.anchor.fencing_token = next;
+            out.anchor.acquired_at = now;
+            out.anchor.expires_at = now;
+            out.retired = true;
+            out.recovery_drain_state = 2;
+            out.version = out.version.checked_add(1).ok_or(CodecError::Bounds)?;
+            (out, token, true)
+        }
         (ExecutionAction::ReplaceExpired { old, lease_millis }, Some(current), Some(index)) => {
             if old.require(current, index).is_err() || current.anchor.expires_at > now {
                 return Ok(Err(Conflict));

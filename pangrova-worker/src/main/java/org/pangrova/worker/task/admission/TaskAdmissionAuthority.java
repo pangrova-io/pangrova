@@ -19,6 +19,16 @@ public interface TaskAdmissionAuthority {
      */
     TaskAdmissionProof verify(TaskAdmissionSealRequest seal);
 
+    /** One original exchange task with its own issuing scope and active partition. */
+    interface RemoteShuffle extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyRemoteShuffle(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
+    /** Exact published Paimon snapshot authorized for raw reads. */
+    interface PaimonRead extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyPaimonRead(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
     /** Original external Lance read under an active independently qualified registration. */
     interface ExternalLance extends TaskAdmissionAuthority {
         /** Verify the current registration and the committed dispatch for this exact Worker. */
@@ -37,6 +47,21 @@ public interface TaskAdmissionAuthority {
     /** Certifies the model, its deployment revision and grant for one original task. */
     interface Embedding extends TaskAdmissionAuthority {
         TaskAdmissionProof verifyEmbedding(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
+    /** The original external-write dispatch and ordinary Lance file inventory. */
+    interface LanceOrdinary extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyLanceOrdinary(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
+    /** An authorized physical CDC interval and its selected writable Iceberg parent. */
+    interface IcebergCdc extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyIcebergCdc(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
+    /** One exact live dispatch under a stream checkpoint and current maintenance owner. */
+    interface RealtimeEvent extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyRealtimeEvent(TaskAdmissionSealRequest seal, ByteString approval);
     }
 
     /** Only this authority may select an original unpublished Paimon INSERT. */

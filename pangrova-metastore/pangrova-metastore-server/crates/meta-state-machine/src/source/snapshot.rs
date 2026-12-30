@@ -1,7 +1,11 @@
 //! Original source/security snapshot closure. Each record links to exact
 //! selected canonical records from the same inactive/pinned generation.
 //! No provider IO, current ACL replay override, or compatibility row parser.
+mod generation;
+mod compaction;
+mod maintenance;
 mod external;
+mod file;
 mod iceberg;
 mod lineage;
 mod materialization;
@@ -10,6 +14,7 @@ mod quality;
 mod security_audit;
 mod semantic;
 
+mod exact;
 use meta_protocol::{
     command::InstantValue,
     managed::format::{
@@ -213,6 +218,51 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
         };
         Ok(v)
     }
+    fn training_sources(&mut self, row: &meta_protocol::source::training::Row) -> io::Result<()> {
+        use meta_protocol::source::{paimon::publication, training::Cell};
+
+        for original in row.holds.iter().filter_map(|hold| hold.paimon.as_ref()) {
+            let key = publication::version_key(self.generation, &original.table, original.snapshot)
+                .map_err(err)?;
+            let retained = self.source(key)?;
+            let version = publication::version(&retained).map_err(err)?;
+            if version.pointer.uuid != original.table || version.pointer.snapshot != original.snapshot
+                || version.pointer.reference.0 != original.reference
+                || version.fingerprint != original.fingerprint
+            {
+                return Err(err("Dataset Paimon hold differs from accepted publication"));
+            }
+        }
+        let Some(media) = &row.control.publication else { return Ok(()) };
+        for (index, input) in media.inputs.iter().enumerate() {
+            let key = &input.key;
+            if key.tenant != row.id.tenant || key == &row.id
+                || index != 0 && (key.catalog != row.id.catalog || key.schema != row.id.schema
+                    || key.dataset != row.id.dataset || key.version >= row.id.version)
+            {
+                return Err(err("invalid Dataset media ancestry"));
+            }
+            let SourceCell::TrainingDataset(parent) = self.source(key.key(self.generation).map_err(err)?)?
+            else {
+                return Err(err("orphan Dataset media source"));
+            };
+            let Cell::Version(original) = parent.as_ref() else {
+                return Err(err("expected Dataset media primary"));
+            };
+            let Some(proof) = &original.control.publication else {
+                return Err(err("missing Dataset media release"));
+            };
+            // Withdrawals must survive a restart. Verify historical membership, not current permission.
+            if original.id != *key || proof.release != input.release
+                || index == 0 && original.expires < row.expires
+                || input.required.iter().any(|id| proof.approved.binary_search(id).is_err())
+            {
+                return Err(err("inconsistent Dataset media source"));
+            }
+        }
+        Ok(())
+    }
+
     fn source(&mut self, key: Vec<u8>) -> io::Result<SourceCell> {
         let SourceRelativeValue::Source(v) = self.related(key)? else {
             return Err(err("source snapshot publication kind mismatch"));
@@ -438,6 +488,21 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(SourceCell::SecurityAudit(cell)) => {
                 self.check_security_audit(record.revision, cell)?
             }
+            SourceRelativeValue::Source(SourceCell::TableMaintenance(cell)) => {
+                self.check_maintenance(cell)?
+            }
+            SourceRelativeValue::Source(SourceCell::PaimonPointer(pointer)) => {
+                self.check_paimon_pointer(record.revision, pointer)?
+            }
+            SourceRelativeValue::Source(SourceCell::PaimonPublication(cell)) => {
+                self.check_paimon_publication(record.revision, cell)?
+            }
+            SourceRelativeValue::Source(SourceCell::Generation(cell)) => {
+                self.check_generation(record.revision, cell)?
+            }
+            SourceRelativeValue::Source(SourceCell::CompactionPage(cell)) => {
+                self.check_compaction(record.revision, cell)?
+            }
             SourceRelativeValue::Lineage(cell) => self.check_lineage(record.revision, cell)?,
             SourceRelativeValue::Materialization(cell) => {
                 self.check_materialization(record.revision, cell)?
@@ -482,6 +547,14 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     for g in &row.issued {
                         if let Some((id, digest)) = row.external_reads.get(&g.id) {
                             self.check_external_grant(&row.tenant, g, id, digest)?;
+                        }
+                        if let Some((space_type,catalog,schema,name)) = g.bound_space() {
+                            let file_space_id = *row.spaces.get(&g.id)
+                                .ok_or_else(||err("missing delegated file identity"))?;
+                            let index = meta_protocol::source::file::FileSpaceNameIndex {
+                                space_type, catalog:catalog.into(),schema:schema.into(),name:name.into(),file_space_id,
+                            };
+                            self.check_file_assignment(&index,record.revision)?;
                         }
                         if let Some(profile) = g.bound_profile() {
                             let id = row
@@ -563,7 +636,28 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                         }
                     }
                 }
-                AclCell::IcebergRead(policy) => {
+                AclCell::IcebergRead(_) | AclCell::PaimonRead(_) => {
+                    if let AclCell::PaimonRead(p) = cell {
+                        if let Some((uuid, digest)) = p.claimed {
+                            let key = meta_protocol::source::paimon::schema_key(self.generation, uuid)
+                                .map_err(err)?;
+                            let SourceCell::Paimon(bound) = self.source(key)? else {
+                                return Err(err("missing original Paimon read claim"));
+                            };
+                            let meta_protocol::source::paimon::PaimonCell::Schema(d, _, _) = *bound else {
+                                return Err(err("missing claimed Paimon declaration"));
+                            };
+                            if d.uuid != uuid || d.schema_sha256 != digest || d.table != p.table
+                                || d.incarnation != p.catalog_incarnation {
+                                return Err(err("Paimon read claim differs from the first occupant"));
+                            }
+                        }
+                    }
+                    let (tenant, principal, revision, roles) = match &cell {
+                        AclCell::IcebergRead(p) => (&p.table.tenant, &p.principal, p.authorization_revision, &p.direct_roles),
+                        AclCell::PaimonRead(p) => (&p.table.tenant, &p.principal, p.authorization_revision, &p.direct_roles),
+                        _ => return Err(err("missing signed read policy")),
+                    };
                     // The signed roster can precede native CREATE. An older restriction
                     // remains inert after revocation and must not prevent recovery.
                     let AclCell::AuthorizationRevision(current) =
@@ -571,21 +665,21 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     else {
                         return Err(err("missing policy authorization revision"));
                     };
-                    if current < policy.authorization_revision {
-                        return Err(err("future Iceberg read policy"));
+                    if current < revision {
+                        return Err(err("future table read policy"));
                     }
-                    if current == policy.authorization_revision {
+                    if current == revision {
                         self.acl(AclIdentity::Membership(
-                            policy.table.tenant.clone(),
-                            policy.principal.clone(),
+                            tenant.clone(),
+                            principal.clone(),
                         ))?;
                         let AclCell::DirectRoles(r) =
-                            self.acl(AclIdentity::DirectRoles(policy.principal.clone()))?
+                            self.acl(AclIdentity::DirectRoles(principal.clone()))?
                         else {
                             return Err(err("missing policy subject"));
                         };
-                        if r.roles != policy.direct_roles {
-                            return Err(err("Iceberg read policy role mismatch"));
+                        if &r.roles != roles {
+                            return Err(err("table read policy role mismatch"));
                         }
                     }
                 }
@@ -1087,11 +1181,179 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 | SourceCell::IcebergUuid(_)
                 | SourceCell::IcebergRoot(_)),
             ) => self.check_iceberg(record.revision, cell)?,
+            SourceRelativeValue::Source(SourceCell::EventPublication(row)) => {
+                use meta_protocol::source::event::publication::{creation_key, Row};
+                let g = self.generation;
+                match row {
+                    Row::Creation(i) => {
+                        let identity = &i.original.source;
+                        self.catalog_revision(identity)?;
+                        for index in [
+                            Row::Root(Box::new(identity.clone())),
+                            Row::Table(Box::new(identity.clone())),
+                        ] {
+                            if self.source(index.key(g).map_err(err)?)?
+                                != SourceCell::EventPublication(index)
+                            {
+                                return Err(err("event creation index mismatch"));
+                            }
+                        }
+                        if let Some(initial) = i.head().map_err(err)? {
+                            let SourceCell::EventHead(head) =
+                                self.source(source::source_head_key(g, identity).map_err(err)?)?
+                            else {
+                                return Err(err("event creation lost published head"));
+                            };
+                            if head.source != *identity
+                                || head.schema != initial.schema
+                                || head.store_incarnation != initial.store_incarnation
+                                || (head.version() == 2 && *head != initial)
+                            {
+                                return Err(err("event head does not descend from creation"));
+                            }
+                        }
+                    }
+                    Row::Root(identity) | Row::Table(identity) => {
+                        if !matches!(self.source(creation_key(g, identity).map_err(err)?)?, SourceCell::EventPublication(Row::Creation(i)) if i.original.source == **identity)
+                        {
+                            return Err(err("event creation index has no matching original"));
+                        }
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::GeneratedPublication(slot)) => {
+                use meta_protocol::source::policy::{source_scope_policy_key, SourceScopePolicy};
+                let policy_key = source_scope_policy_key(self.generation).map_err(err)?;
+                let (revision, policy) = SourceScopePolicy::decode(&self.raw(&policy_key)?).map_err(err)?;
+                slot.manifest.require_policy(&policy.frame_provider).map_err(err)?;
+                if revision >= slot.reserved.index {
+                    return Err(err("generated publication predates its frame policy"));
+                }
+                let key = slot.work.key(self.generation).map_err(err)?;
+                let source = self
+                    .optional_record(key)?
+                    .ok_or_else(|| err("missing generated work"))?;
+                if source.revision >= slot.reserved.index
+                    || !slot.latest().at_or_before(self.applied_log)
+                    || !matches!(source.value, SourceRelativeValue::Source(SourceCell::GeneratedWork(w)) if *w == slot.work)
+                {
+                    return Err(err("generated publication does not match original work"));
+                }
+            }
             SourceRelativeValue::Source(SourceCell::EventHead(h)) => {
+                use meta_protocol::source::event::publication::{creation_key, Row};
+                let SourceCell::EventPublication(Row::Creation(i)) =
+                    self.source(creation_key(self.generation, &h.source).map_err(err)?)?
+                else {
+                    return Err(err("event head missing creation"));
+                };
+                if i.original.source != h.source || i.head().map_err(err)?.is_none() {
+                    return Err(err("event head precedes adoption"));
+                }
                 self.catalog_revision(&h.source)?;
+            }
+            SourceRelativeValue::Source(SourceCell::LanceNamespace(namespace)) => {
+                if namespace.generation != record.revision {
+                    return Err(err("Lance namespace generation differs from revision"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot)) => {
+                use meta_protocol::source::lance::{Slot, declaration_key};
+                let s = match slot.as_ref() {
+                    Slot::Document(d) => &d.source,
+                    Slot::Physical(s) => s,
+                };
+                let SourceCell::Head(head) = self.source(source::source_head_key(self.generation,s).map_err(err)?)? else {
+                    return Err(err("orphan Lance declaration"));
+                };
+                let ns = meta_protocol::source::lance::namespace::Name::for_source(s);
+                if head.source != *s || !matches!(self.source(ns.key(self.generation).map_err(err)?)?,
+                    SourceCell::LanceNamespace(row) if row.live && row.name == ns)
+                {
+                    return Err(err("foreign Lance source or missing live namespace"));
+                }
+                match slot.as_ref(){
+                    Slot::Document(d)=>{
+                        let root=Slot::Physical(s.clone());
+                        if head.schema_sha256!=d.schema_sha256 || self.source(root.key(self.generation).map_err(err)?)?!=SourceCell::LanceDeclaration(Box::new(root)){
+                            return Err(err("Lance declaration lost its original schema or root"));
+                        }
+                    }
+                    Slot::Physical(_)=>{
+                        let key=declaration_key(self.generation,s.table_uuid().map_err(err)?).map_err(err)?;
+                        if !matches!(self.source(key)?,SourceCell::LanceDeclaration(row) if matches!(row.as_ref(),Slot::Document(d) if d.source==*s)){
+                            return Err(err("orphan Lance root"));
+                        }
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::LanceVersion(version)) => {
+                use meta_protocol::source::ordinary::{publication_key, Version};
+                let key = publication_key(self.generation, &version.execution).map_err(err)?;
+                let SourceCell::LancePublication(row) = self.source(key)? else {
+                    return Err(err("missing Lance version publication"));
+                };
+                if Version::accepted(&row).map_err(err)? != *version {
+                    return Err(err("misbound Lance version"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::LancePublication(row)) => {
+                use meta_protocol::source::ordinary::{key, Phase};
+                let original=&row.original;
+                let source_key=source::source_head_key(self.generation,&row.source).map_err(err)?;
+                let SourceCell::Head(head)=self.source(source_key)? else {
+                    return Err(err("ordinary publication without its source"));
+                };
+                if row.source != head.source || head.head_revision < original.query.expected_head_revision
+                    || head.version < original.version || row.published && (head.version <= original.version
+                        || head.version == original.version+1 && head.ordinary.as_deref() != Some(&row.root().map_err(err)?)) {
+                    return Err(err("detached ordinary publication"));
+                }
+                if row.published {
+                    use meta_protocol::journal::{
+                        acceptance::{query_acceptance_key, QueryJournalRecord},
+                        provider::MAX_JOURNAL_EVENT_BYTES,
+                    };
+                    let key = query_acceptance_key(self.generation, &original.query.owner.execution_id)
+                        .map_err(err)?;
+                    let (_, accepted) = QueryJournalRecord::decode(&self.raw(&key)?, MAX_JOURNAL_EVENT_BYTES)
+                        .map_err(err)?;
+                    accepted.require_at(self.applied_log).map_err(err)?;
+                    let link = accepted.write_commit().ok_or_else(|| err("missing Lance commit"))?;
+                    if link.committed_at.index != record.revision {
+                        return Err(err("Lance publication outside its journal revision"));
+                    }
+                    link.require_lance_pair(row).map_err(err)?;
+                    let version = meta_protocol::source::ordinary::Version::accepted(row).map_err(err)?;
+                    let key = version.key(self.generation).map_err(err)?;
+                    if self.source(key)? != SourceCell::LanceVersion(version) {
+                        return Err(err("detached Lance version index"));
+                    }
+                }
+                for winner in &original.winners {
+                    let SourceCell::LanceOrdinarySlot(slot)=self.source(key(self.generation,&winner.seal,0).map_err(err)?)? else {
+                        return Err(err("missing ordinary transaction"));
+                    };
+                    if !matches!(&slot.phase, Phase::Verified(t) if t.content_sha256==winner.transaction)
+                        || !original.source_matches(&slot.issue.allocation).map_err(err)?
+                        || row.source!=slot.issue.allocation.source || slot.issue.empty!=(winner.rows==0) {
+                        return Err(err("changed ordinary winner"));
+                    }
+                }
             }
             SourceRelativeValue::Source(SourceCell::Head(h)) => {
                 self.catalog_revision(&h.source)?;
+                if let Some(root) = &h.ordinary {
+                    let key=meta_protocol::source::ordinary::publication_key(self.generation,&root.execution).map_err(err)?;
+                    let SourceCell::LancePublication(row)=self.source(key)? else {
+                        return Err(err("missing ordinary accepted publication"));
+                    };
+                    if row.source!=h.source || row.root().map_err(err)?!=**root
+                        || row.original.version+1!=h.version || row.original.rows!=h.rows
+                        || row.original.query.expected_head_revision.checked_add(1)!=Some(h.head_revision) {
+                        return Err(err("ordinary publication differs from selected head"));
+                    }
+                }
                 if let Some(root) = &h.accepted {
                     let SourceCell::Reservation(r) = self.source(
                         source::original_reservation_key(self.generation, &root.membership_id)
@@ -1733,11 +1995,168 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 }
             }
             // Directory decoding verifies ordering, active name uniqueness and the applied cut.
-            SourceRelativeValue::Source(SourceCell::Index(_)) => {}
+            SourceRelativeValue::Source(SourceCell::IndexHead(head)) => {
+                use meta_protocol::source::indexing::publication::history_key;
+                let k = history_key(self.generation, &head.id).map_err(err)?;
+                let SourceCell::IndexHistory(history)=self.source(k)? else {return Err(err("orphan index head"));};
+                if history.head().map_err(err)?!=*head{return Err(err("index head differs from its publication"));}
+            }
+            SourceRelativeValue::Source(SourceCell::IndexHistory(history)) => {
+                use meta_protocol::source::indexing::publication::head_key;
+                let id=&history.intent.id;
+                let k=head_key(self.generation,&id.index).map_err(err)?;
+                let SourceCell::IndexHead(head)=self.source(k)? else{return Err(err("missing active index head"));};
+                let SourceCell::IndexBuild(build)=self.source(id.key(self.generation).map_err(err)?)? else{return Err(err("missing original index declaration"));};
+                if !history.intent.matches(&build) || head.id.index!=id.index || head.id.generation<id.generation
+                    || (head.id.generation>id.generation && (head.revision<=history.revision || head.at<history.at))
+                    || (head.id==*id && head!=history.head().map_err(err)?) {
+                    return Err(err("foreign or out-of-order index publication"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::IndexBuild(build)) => {
+                let key = meta_protocol::source::indexing::key(self.generation, &build.target).map_err(err)?;
+                let SourceCell::Index(directory) = self.source(key)? else {
+                    return Err(err("missing index build declaration"));
+                };
+                if !build.matches(&directory) {
+                    return Err(err("index build disagrees with declaration"));
+                }
+                if build.id.generation > 0 {
+                    let previous = meta_protocol::source::indexing::build::Id {
+                        index: build.id.index,
+                        generation: build.id.generation - 1,
+                    };
+                    let SourceCell::IndexBuild(prior) = self.source(previous.key(self.generation).map_err(err)?)? else {
+                        return Err(err("missing prior index build"));
+                    };
+                    if prior.id != previous || !prior.matches(&directory) {
+                        return Err(err("foreign prior index build"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::Index(directory)) => {
+                for row in &directory.rows {
+                    if matches!(row.definition.kind, 2 | 11) { continue; }
+                    let id = meta_protocol::source::indexing::build::Id {
+                        index: row.identity.index_id,
+                        generation: row.identity.generation,
+                    };
+                    let SourceCell::IndexBuild(build) = self.source(id.key(self.generation).map_err(err)?)? else {
+                        return Err(err("missing current index build"));
+                    };
+                    if build.id != id || !build.matches(directory) {
+                        return Err(err("wrong current index build"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::FeatureCatalog(row)) => {
+                use meta_protocol::source::feature::Value;
+                row.canonical().map_err(err)?;
+                if !matches!(row.value,Value::Definition{..}) {
+                    let reference=row.definition();
+                    let SourceCell::FeatureCatalog(version)=self.source(reference.key(self.generation).map_err(err)?)?
+                      else {return Err(err("orphan Feature reference"))};
+                    if version.id!=reference || !matches!(version.value,Value::Definition{..}) {
+                        return Err(err("mismatched Feature definition"));
+                    }
+                }
+                if let Value::Export{job,submission,..}=&row.value {
+                    let key=meta_protocol::source::generation::row_key(self.generation,&row.id.tenant,job,0).map_err(err)?;
+                    let SourceCell::Generation(part)=self.source(key)? else {return Err(err("missing export submission"))};
+                    if &part.binding.digest!=submission || &part.binding.job!=job || part.binding.tenant!=row.id.tenant{
+                        return Err(err("mismatched export submission"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::TrainingDataset(cell)) => {
+                use meta_protocol::source::training::Cell;
+                match cell.as_ref() {
+                    Cell::Version(row)=>{
+                        row.canonical().map_err(err)?;
+                        self.training_sources(row)?;
+                        for index in row.indexes(){
+                            let SourceCell::TrainingDataset(actual)=self.source(index.key(self.generation).map_err(err)?)?
+                                else{return Err(err("missing Training Dataset index"))};
+                            if *actual!=index {return Err(err("Training Dataset index mismatch"))}
+                        }
+                    }
+                    Cell::Job(k,_)|Cell::Read(k,_)|Cell::Pin(k,_)|Cell::Reservation(k,_)|Cell::PaimonOwner(k,_)=>{
+                        if let Cell::Pin(_, digest) = cell.as_ref() {
+                            let marker = meta_protocol::source::training::reservation_key(self.generation, digest)
+                                .map_err(err)?;
+                            if self.optional_related(marker)?.is_some() {
+                                return Err(err("Training Dataset pin and reclaim handoff collide"));
+                            }
+                        }
+                        let SourceCell::TrainingDataset(version)=self.source(k.key(self.generation).map_err(err)?)?
+                            else{return Err(err("orphan Training Dataset index"))};
+                        if !matches!(version.as_ref(),Cell::Version(row) if row.indexes().contains(cell.as_ref())){
+                            return Err(err("invalid Training Dataset reference"))
+                        }
+                    }
+                }
+            }
             SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
                 model.digest().map_err(err)?;
             }
+            SourceRelativeValue::Source(SourceCell::LanceOrdinarySlot(slot)) => {
+                use meta_protocol::source::ordinary::{key, Phase};
+                let g = self.generation;
+                let seal = slot.issue.allocation.fingerprint();
+                let index = slot.issue.index;
+                let first = self.optional_related(key(g, &seal, 1).map_err(err)?)?;
+                if slot.issue.empty {
+                    if first.is_some() {
+                        return Err(err("empty transaction coexists with DATA"));
+                    }
+                } else {
+                    let Some(SourceRelativeValue::Source(SourceCell::LanceOrdinarySlot(first))) =
+                        first
+                    else {
+                        return Err(err("missing first DATA file"));
+                    };
+                    if !first.owns(slot) || index > first.tail {
+                        return Err(err("ordinary slot outside its original DATA roster"));
+                    }
+                    // Checking the tail from #1 and the predecessor of every other row
+                    // rejects gaps without materializing an unbounded recovery roster.
+                    let required = if index <= 1 { first.tail } else { index - 1 };
+                    let SourceCell::LanceOrdinarySlot(link) =
+                        self.source(key(g, &seal, required).map_err(err)?)?
+                    else {
+                        return Err(err("missing DATA prefix member"));
+                    };
+                    if !link.owns(slot) || (index != 1 && !matches!(link.phase, Phase::Verified(_)))
+                    {
+                        return Err(err("ordinary slot follows an unverified DATA file"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::EventDispatch(task)) => {
+                let key = meta_protocol::source::stream::checkpoint::key(
+                    self.generation,
+                    &task.checkpoint,
+                )
+                .map_err(err)?;
+                let SourceCell::StreamCheckpoint(row) = self.source(key)? else {
+                    return Err(err("orphan event dispatch"));
+                };
+                if !task.enrolled(&row) {
+                    return Err(err("event dispatch and enrollment disagree"));
+                }
+            }
             SourceRelativeValue::Source(SourceCell::EventSlot(slot)) => {
+                let (seal, _) = slot.issue.originals().map_err(err)?;
+                let attempt = seal.attempt.ok_or_else(|| err("missing event attempt"))?;
+                let key = meta_protocol::source::event::dispatch::key(
+                    self.generation,
+                    &attempt.query_or_job_id,
+                )
+                .map_err(err)?;
+                let SourceCell::EventDispatch(task) = self.source(key)? else {
+                    return Err(err("orphan event slot"));
+                };
+                task.owns(&slot.issue).map_err(err)?;
                 let key = meta_protocol::source::stream::checkpoint::key(
                     self.generation,
                     &slot.issue.checkpoint,
@@ -1845,12 +2264,122 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             }
             // An immutable request can outlive a source, profile or catalog. Recovery
             // validates its exact bytes and key. Live use must recheck current authority.
+            SourceRelativeValue::Source(SourceCell::StageExpiration(expiry)) => {
+                if !expiry.closed {
+                    let key = meta_protocol::source::file::import::key(self.generation, &expiry.id)
+                        .map_err(err)?;
+                    let SourceCell::StageImport(job) = self.source(key)? else {
+                        return Err(err("orphaned Stage intake"));
+                    };
+                    if job.expiration().as_ref() != Some(expiry) {
+                        return Err(err("invalid Stage intake deadline"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::CopySource(row)) => {
+                if let Some(id) = &row.parent {
+                    let key = meta_protocol::source::file::import::copy_key(
+                        self.generation,
+                        &row.actor.owner.execution_id,
+                        id,
+                    )
+                    .map_err(err)?;
+                    let SourceCell::CopySource(root) = self.source(key)? else {
+                        return Err(err("missing COPY source root"));
+                    };
+                    if !row.inherits(&root) {
+                        return Err(err("frozen COPY input changed its source or scope"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::StageExact(row)) => self.require_exact(row)?,
+            SourceRelativeValue::Source(SourceCell::StageChild(edge)) => {
+                use meta_protocol::source::file::import;
+                let key = import::key(self.generation, &edge.import_id).map_err(err)?;
+                let SourceCell::StageImport(job) = self.source(key)? else {
+                    return Err(err("orphan Stage child"));
+                };
+                if import::ChildOwner::selected(&job, edge.parent.clone()).map_err(err)? != **edge {
+                    return Err(err("Stage child parent mismatch"));
+                }
+            }
             SourceRelativeValue::Source(SourceCell::StageImport(job)) => {
+                if job.progress.lifecycle.started {
+                    use meta_protocol::source::file::import;
+                    let b = job.progress.lifecycle.binding.as_ref().ok_or_else(|| err("missing Stage binding"))?;
+                    let key = import::child_key(self.generation, &b.child).map_err(err)?;
+                    let SourceCell::StageChild(edge) = self.source(key)? else {
+                        return Err(err("missing Stage child owner"));
+                    };
+                    if edge.import_id != job.original.import_id {
+                        return Err(err("Stage child belongs to another import"));
+                    }
+                }
+                use meta_protocol::source::file::import::CopyPage;
+                if let Some(expiry) = job.expiration() {
+                    if self.source(expiry.key(self.generation).map_err(err)?)?
+                        != SourceCell::StageExpiration(expiry)
+                    {
+                        return Err(err("missing Stage intake deadline"));
+                    }
+                }
+                if job.original.exact {
+                    self.require_exact_parent(job)?;
+                }
+                for index in job.progress.pages().filter(|_| !job.original.exact) {
+                    let key = CopyPage::empty(job.original.import_id, index)
+                        .key(self.generation)
+                        .map_err(err)?;
+                    let SourceCell::StageCopyPage(page) = self.source(key)? else {
+                        return Err(err("missing Stage copy page"));
+                    };
+                    page.require_job(job).map_err(err)?;
+                }
+                if let Some(active) = &job.progress.open {
+                    let key = meta_protocol::source::file::import::preparation_key(
+                        self.generation,
+                        &job.original.import_id,
+                        &active.task,
+                    )
+                    .map_err(err)?;
+                    let SourceCell::StagePreparation(row) = self.source(key)? else {
+                        return Err(err("orphaned Stage admission"));
+                    };
+                    if row.completed.is_some() {
+                        return Err(err("closed Stage admission"));
+                    }
+                }
                 if let Some(entry) = job.pending(record.revision) {
                     if self.source(entry.key(self.generation).map_err(err)?)?
                         != SourceCell::StagePending(entry)
                     {
                         return Err(err("missing Stage work entry"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::StageCopyPage(page)) => {
+                use meta_protocol::source::file::import;
+                let key = import::key(self.generation, &page.import_id).map_err(err)?;
+                let SourceCell::StageImport(job) = self.source(key)? else {
+                    return Err(err("orphaned Stage copy page"));
+                };
+                page.require_job(&job).map_err(err)?;
+                for copy in &page.entries {
+                    let Some(verifier) = &copy.verified_by else {
+                        continue;
+                    };
+                    let key = import::preparation_key(self.generation, &page.import_id, verifier)
+                        .map_err(err)?;
+                    let SourceCell::StagePreparation(task) = self.source(key)? else {
+                        return Err(err("missing Stage verification"));
+                    };
+                    if task.ordinal != usize::from(copy.ordinal) || task.cleanup {
+                        return Err(err("changed Stage verification source"));
+                    }
+                    if job.progress.joined(task.ordinal) {
+                        let done = task.completed.as_ref().ok_or(err("unconfirmed Stage copy"))?;
+                        done.require_source(&task, &job).map_err(err)?;
+                        page.require_join(&task, done).map_err(err)?;
                     }
                 }
             }
@@ -1862,6 +2391,32 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     return Err(err("missing Stage preparation parent"));
                 };
                 task.require_manifest(&job).map_err(err)?;
+                if let Some(done) = &task.completed {
+                    use meta_protocol::source::file::import::{CopyPage, PAGE_WIDTH};
+                    let confirmed = done.require_source(task, &job).map_err(err)?;
+                    if job.original.exact && confirmed && !job.progress.joined(task.ordinal) {
+                        return Err(err("missing exact Stage join"));
+                    }
+                    if !job.original.exact && confirmed {
+                        let index = (task.ordinal / PAGE_WIDTH) as u8;
+                        let key = CopyPage::empty(task.import_id, index)
+                            .key(self.generation)
+                            .map_err(err)?;
+                        let SourceCell::StageCopyPage(page) = self.source(key)? else {
+                            return Err(err("missing Stage confirmation"));
+                        };
+                        page.require_join(task, done).map_err(err)?;
+                    }
+                }
+                if job
+                    .progress
+                    .open
+                    .as_ref()
+                    .is_some_and(|live| live.task == task.task)
+                    != task.completed.is_none()
+                {
+                    return Err(err("Stage admission state mismatch"));
+                }
             }
             SourceRelativeValue::Source(SourceCell::StagePending(entry)) => {
                 let key = meta_protocol::source::file::import::key(self.generation, &entry.id)
@@ -1882,6 +2437,12 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 self.external(cell, record.revision)?
             }
             SourceRelativeValue::Source(SourceCell::SnapshotRegistration(_)) => {}
+            SourceRelativeValue::Source(SourceCell::FileDirectory(v)) => {
+                self.check_file_directory(v)?;
+            }
+            SourceRelativeValue::Source(SourceCell::FileIdentity(v)) => {
+                self.check_file_identity(v, record.revision)?;
+            }
             SourceRelativeValue::Source(SourceCell::FileSpace(v)) => {
                 v.validate().map_err(err)?;
                 let key = meta_protocol::source::file::file_space_name_key(
@@ -1905,6 +2466,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 }
             }
             SourceRelativeValue::Source(SourceCell::FileSpaceName(index)) => {
+                self.check_file_assignment(index,record.revision)?;
                 if index.file_space_id == [0; 16] {
                     return Err(err("file space name index lacks identity"));
                 }
@@ -2148,6 +2710,19 @@ impl SourceSnapshotProof {
                     cell.as_ref()
                 {
                     self.observe_reference(*reference, d.commitment().map_err(err)?)?;
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::CompactionPage(cell)) => {
+                use meta_protocol::source::compaction::{Cell,paimon::Evidence};
+                if let Cell::Paimon(record)=cell.as_ref(){
+                    if let Evidence::Accepted(_,reference)=&record.value{
+                        self.observe_reference(*reference,record.digest().map_err(err)?)?;
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::PaimonPublication(cell)) => {
+                if let Some(reference) = cell.published {
+                    self.observe_reference(reference, cell.original.digest().map_err(err)?)?;
                 }
             }
             SourceRelativeValue::Source(SourceCell::PaimonHead(h)) => {

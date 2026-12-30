@@ -1216,6 +1216,7 @@ pub struct CoordinatorMetadataRead<T> {
 /// An absent membership is a successful observation, distinct from unavailable.
 #[derive(Clone, Debug)]
 pub struct TenantMembershipObservation {
+    pub active_execution_count: Option<u64>,
     pub authorization_revision: u64,
     pub active: Option<(String, meta_protocol::source::acl::TenantQueryLimits)>,
 }
@@ -1432,6 +1433,39 @@ pub(crate) async fn read_iceberg_input(
 
 /// Pin the exact Ready Coordinator, original maintenance term and immutable rule
 /// cut in one ReadIndex view. The scheduling result grants no execution authority.
+pub(crate) async fn read_realtime_event_publication(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::source::event::posting::Query,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::event::posting::Observation>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_realtime_event_publication(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
 pub(crate) async fn read_realtime_event_slot(
     root: &ActualRaft,
     route: MetaScopeRoute,
@@ -1448,6 +1482,171 @@ pub(crate) async fn read_realtime_event_slot(
         clock.clone(),
         move |inner, view, selected, applied, observed, target, actor| {
             meta_state_machine::source::read_realtime_event_slot(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
+pub(crate) async fn read_lance_ordinary_slot(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::source::ordinary::Query,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::ordinary::Observation>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_lance_ordinary_slot(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
+pub(crate) async fn read_generated_work(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::source::generated::Query,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::generated::Page>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_generated_work(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
+pub(crate) async fn read_lance_namespace(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::source::lance::namespace::Lookup,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::lance::namespace::Observed>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_lance_namespace(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
+pub(crate) async fn read_lance_blob_acceptance(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::source::lance::BlobQuery,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::lance::BlobAcceptance>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_lance_blob_acceptance(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
+pub(crate) async fn read_lance_declaration(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::source::lance::Query,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::lance::Observation>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_lance_declaration(
                 view,
                 selected.generation,
                 applied,
@@ -1789,6 +1988,7 @@ pub(crate) async fn read_tenant_membership(
     root: &ActualRaft,
     route: MetaScopeRoute,
     principal: String,
+    execution_count_tenant: Option<String>,
     expected_revision: Option<u64>,
     certificate: [u8; 32],
     deadline: ReadDeadline,
@@ -1809,6 +2009,7 @@ pub(crate) async fn read_tenant_membership(
                 applied,
                 target,
                 &principal,
+                execution_count_tenant.as_deref(),
                 transport,
                 observed,
                 membership,
@@ -1818,21 +2019,23 @@ pub(crate) async fn read_tenant_membership(
         },
     )
     .await?;
-    let (authorization_revision, valid_through, active) = match selected.value {
+    let (authorization_revision, valid_through, active, active_execution_count) = match selected.value {
         SourceActiveTenantRead::Active {
             tenant_id,
             query_limits,
+            active_execution_count,
             authorization_revision,
             valid_through,
         } => (
             authorization_revision,
             valid_through,
             Some((tenant_id, query_limits)),
+            active_execution_count,
         ),
         SourceActiveTenantRead::Absent {
             authorization_revision,
             valid_through,
-        } => (authorization_revision, valid_through, None),
+        } => (authorization_revision, valid_through, None, None),
         SourceActiveTenantRead::Unavailable => return Err(ReadFailure::Unavailable),
     };
     if expected_revision.is_some_and(|expected| expected != authorization_revision) {
@@ -1849,6 +2052,7 @@ pub(crate) async fn read_tenant_membership(
         expires_at: limit.absolute,
         publication,
         value: TenantMembershipObservation {
+            active_execution_count,
             authorization_revision,
             active,
         },

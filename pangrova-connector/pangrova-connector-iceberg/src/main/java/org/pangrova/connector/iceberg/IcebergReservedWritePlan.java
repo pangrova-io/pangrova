@@ -34,10 +34,13 @@ public final class IcebergReservedWritePlan {
         var properties = declaration.properties();
         String type = properties.get("type");
         String alias = properties.get("catalog-type");
+        // This selects only the physical route. The caller proves the original
+        // deployment, scope and admitted membership before opening a retained view.
+        String selected = type == null ? alias : type;
         if (!"iceberg".equals(declaration.provider()) || properties.containsKey("catalog-impl")
-                || (type != null && alias != null && !type.equals(alias))
-                || !"jdbc".equals(type == null ? alias : type)) {
-            throw new IllegalArgumentException("Reserved Iceberg objects require the private SDK JDBC catalog cohort");
+                || selected == null || type != null && alias != null && !type.equals(alias)
+                || !("meta".equals(selected) || "jdbc".equals(selected))) {
+            throw new IllegalArgumentException("Reserved Iceberg objects require an explicit Meta or SDK JDBC catalog");
         }
         String provider = URI.create(tableRoot).getScheme();
         StorageObjectScope.object(provider, properties.get("warehouse"), tableRoot);

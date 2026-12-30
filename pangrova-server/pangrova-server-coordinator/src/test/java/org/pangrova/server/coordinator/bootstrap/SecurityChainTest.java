@@ -253,11 +253,10 @@ class SecurityChainTest extends ContainerTestBase {
                         coordinatorId, 0,
                         CoordinatorBootstrapConfig.CoreConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, false, false, false, false, false),
+                        false, true, false, false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, new SecurityConfig("NOOP",
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), new SecurityConfig("NOOP",
                         "test-internal-service-secret", Map.of()), null);
         bootstrap = new CoordinatorBootstrap(withAuthority(config));
         bootstrap.start();

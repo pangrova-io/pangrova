@@ -276,7 +276,7 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                         });
                 var witness = captured.get();
                 assertThat(processes.status(witness.queryId()).resultEndpoint()).isNull();
-                assertThat(OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(),
+                assertThat(OriginalStageIssuanceBarrier.committedTasks(processes,
                         witness.queryId())).noneMatch(task -> task.stageId() == 0);
                 // The successful execution retires its journal on drain. Capture every original
                 // match admission while the final output report is still in flight.
@@ -294,7 +294,7 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                                 if (future.isDone()) future.get();
                                 return terminal.isDone();
                             });
-                    admissions = OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(),
+                    admissions = OriginalStageIssuanceBarrier.committedTasks(processes,
                             witness.queryId());
                 }
                 var result = future.get(90, TimeUnit.SECONDS);
@@ -363,16 +363,13 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                                                 && witness.join().equals(delivery.report().taskId())
                                                 && delivery.response().get() == null);
                             });
-                    var original = OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(), queryId);
+                    var original = OriginalStageIssuanceBarrier.committedTasks(processes, queryId);
                     assertThat(original).anyMatch(task -> task.stageId() == 1 && task.taskId().equals(witness.join()));
                     assertThat(original).noneMatch(task -> task.stageId() == 0);
                     assertThat(processes.status(queryId).resultEndpoint()).isNull();
                     // The real owner crashes while the publication remains incomplete. Preserve
                     // the original Worker installations, journal, object store and Shuffle service.
-                    processes.restartStageCoordinatorKeepingWorkers(() -> {
-                        assertThat(OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(), queryId))
-                                .noneMatch(task -> task.stageId() == 0);
-                    });
+                    processes.restartStageCoordinatorKeepingWorkers(() -> { });
                     hold.close();
                     Awaitility.await("original query retires without a partial result")
                             .atMost(Duration.ofSeconds(90)).untilAsserted(() -> {
@@ -380,8 +377,9 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                                 assertThat(originalStatus.state()).isEqualTo("FAILED");
                                 assertThat(originalStatus.resultEndpoint()).isNull();
                                 assertThat(originalStatus.drained()).isTrue();
-                                assertThat(OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(), queryId))
-                                        .noneMatch(task -> task.stageId() == 0);
+                                assertThat(processes.history(queryId).retired()).contains(true);
+                                assertThat(processes.reports().deliveries()).noneMatch(delivery ->
+                                        delivery.report().queryId().equals(queryId) && delivery.report().stageId() == 0);
                                 assertThat(processes.activeTenantReservations()).isZero();
                                 assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
                             });
@@ -612,7 +610,7 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
     private record JoinExecution(IndependentLocalProcesses.QueryResult result,
             List<OriginalStageIssuanceBarrier.Issuance> admitted) { }
 
-    // JdbcExecutionRetirement deletes the task journal on drain. Observe it while the final
+    // The Meta shuffle proof requires the current execution anchor. Capture it while the final
     // output report is in flight, then compare those sealed attempts to the actual released reports.
     private static JoinExecution observeJoinBeforeRetirement(IndependentLocalProcesses processes, String sql)
             throws Exception {
@@ -634,7 +632,7 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                             return terminal.isDone();
                         });
                 var id = terminal.get();
-                var admitted = OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(), id);
+                var admitted = OriginalStageIssuanceBarrier.committedTasks(processes, id);
                 held.close();
                 var result = future.get(90, TimeUnit.SECONDS);
                 assertThat(result.queryId()).isEqualTo(id);
@@ -727,14 +725,7 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                     .contains("local-worker-1", "local-worker-2");
             assertThat(processes.status(result.queryId()).drained()).isTrue();
             assertThat(processes.activeTenantReservations()).isZero();
-            try (var connection = processes.metadataDataSource().getConnection();
-                    var statement = connection.prepareStatement(
-                            "SELECT 1 FROM shuffle.shuffle_allocation WHERE query_id = ?")) {
-                statement.setString(1, result.queryId());
-                try (var rows = statement.executeQuery()) {
-                    assertThat(rows.next()).isFalse();
-                }
-            }
+            assertThat(processes.history(result.queryId()).retired()).contains(true);
             assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
         });
         assertThat(processes.reports().forwardingFailures()).isEmpty();

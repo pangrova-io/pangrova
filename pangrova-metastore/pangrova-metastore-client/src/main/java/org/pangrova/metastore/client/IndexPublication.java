@@ -1,0 +1,128 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.api.annotation.Internal;
+
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.UUID;
+
+import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
+
+/** One immutable scalar generation returned by an exact table-bound projection. */
+@Internal
+public record IndexPublication(Content content, long revision, Instant at, boolean active) {
+    private static final int MAX = 384 * 1024;
+    private static final int MAX_FILES = 2048;
+
+    public record Mapping(String data, String artifact, long rows, long size, String checksum,
+            String snapshot, long sequence) {
+        public Mapping {
+            if (rows < 0 || size <= 0 || sequence < 0 || artifact.startsWith("//")
+                    || artifact.split("/", -1)[0].contains(":")) {
+                throw invalid("Invalid local scalar index file identity");
+            }
+            digest(checksum);
+        }
+    }
+
+    private static byte[] digest(String value) {
+        if (!value.matches("[0-9a-f]{64}")) throw invalid("Invalid index digest");
+        return HexFormat.of().parseHex(value);
+    }
+
+    public record Content(UUID id, int generation, String source, String physical, IcebergInputReader.Snapshot snapshot,
+            int kind, String manifest, List<Mapping> files) {
+        public Content {
+            files = List.copyOf(files);
+            if (generation < 0 || id.equals(new UUID(0, 0)) || kind < 1 || kind > 10 || kind == 2
+                    || files.size() > MAX_FILES) throw invalid("Invalid scalar index generation");
+            digest(source);
+            digest(physical);
+            digest(manifest);
+            var locations = new HashSet<String>();
+            String prior = "";
+            for (var file : files) {
+                if (file.data().compareTo(prior) <= 0 || !locations.add(file.artifact())) {
+                    throw invalid("Duplicate or reordered scalar mapping");
+                }
+                prior = file.data();
+            }
+        }
+
+        void identity(DataOutputStream out) throws IOException {
+            out.writeLong(id.getMostSignificantBits());
+            out.writeLong(id.getLeastSignificantBits());
+            out.writeInt(generation);
+        }
+
+        void append(DataOutputStream out) throws IOException {
+            text(out, source, 1024);
+            out.write(digest(physical));
+            out.writeLong(snapshot.headRevision());
+            out.writeLong(snapshot.snapshotId());
+            out.write(digest(snapshot.headSha256()));
+            out.writeByte(kind);
+            out.write(digest(manifest));
+            out.writeShort(files.size());
+            for (var file : files) {
+                text(out, file.data(), 8192);
+                text(out, file.artifact(), 8192);
+                out.writeLong(file.rows());
+                out.writeLong(file.size());
+                out.write(digest(file.checksum()));
+                text(out, file.snapshot(), 1024);
+                out.writeLong(file.sequence());
+                if (out.size() > MAX) throw invalid("Index publication exceeds its limit");
+            }
+        }
+    }
+
+    private static String digest(DataInputStream in) throws IOException {
+        return HexFormat.of().formatHex(in.readNBytes(32));
+    }
+
+    private static String read(DataInputStream in) throws IOException {
+        int n = in.readUnsignedShort();
+        if (n < 1 || n > 8192) throw invalid("Invalid index file field");
+        return new String(in.readNBytes(n), StandardCharsets.UTF_8);
+    }
+
+    static Content decode(ByteString bytes) {
+        if (bytes.size() > MAX) throw invalid("Invalid index observation size");
+        try (var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            var id = new UUID(in.readLong(), in.readLong());
+            int generation = in.readInt();
+            String source = read(in);
+            String physical = digest(in);
+            var snapshot = new IcebergInputReader.Snapshot(in.readLong(), in.readLong(), digest(in));
+            int kind = in.readUnsignedByte();
+            String manifest = digest(in);
+            int count = in.readUnsignedShort();
+            if (count > MAX_FILES) throw invalid("Invalid index mapping count");
+            var files = new ArrayList<Mapping>();
+            for (int n = 0; n < count; n++) {
+                files.add(new Mapping(read(in), read(in), in.readLong(), in.readLong(),
+                        digest(in), read(in), in.readLong()));
+            }
+            var content = new Content(id, generation, source, physical, snapshot, kind, manifest, files);
+            if (!bytes.equals(ByteString.copyFrom(encode(out -> {
+                content.identity(out);
+                content.append(out);
+            })))) throw invalid("Noncanonical index observation");
+            return content;
+        } catch (IOException malformed) {
+            throw new IllegalArgumentException("Invalid index projection", malformed);
+        }
+    }
+}

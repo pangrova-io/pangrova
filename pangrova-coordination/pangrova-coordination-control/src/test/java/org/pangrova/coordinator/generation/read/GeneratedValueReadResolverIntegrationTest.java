@@ -2,7 +2,7 @@ package org.pangrova.coordinator.generation.read;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
-import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
+import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 
 import io.substrait.proto.Plan;
 import io.substrait.proto.PlanRel;
@@ -25,13 +25,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildMetadataStore;
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildDescriptor;
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueGenerationReference;
@@ -49,7 +47,6 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.security.api.identity.UserIdentity;
 
-import javax.sql.DataSource;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -220,10 +217,6 @@ class GeneratedValueReadResolverIntegrationTest {
     @Test
     void repeatedPhysicalReadsShareOnePublicationLookupPerStage() throws Exception {
         try (var fixture = fixture()) {
-            var dataSource = fixture.dataSource();
-            try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
-                statement.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public");
-            }
             long version = fixture.table().currentSnapshot().snapshotId();
             var selected = source(fixture, version);
             var compiled = Plan.parseFrom(plan(metadata(fixture, version)));
@@ -236,11 +229,11 @@ class GeneratedValueReadResolverIntegrationTest {
                     .setRoot(root.toBuilder().setInput(Rel.newBuilder().setSet(reads))))
                     .build().toByteArray();
             for (int execution = 0; execution < 3; execution++) {
-                long before = publicationReads(dataSource);
+                long before = fixture.lookups().get();
                 var bound = bind(fixture.resolver(), stage, ACTOR, splits(version), selected);
                 assertThat(bound.operatorBindings()).isEmpty();
                 assertThat(bound.planBytes()).containsExactly(stage);
-                assertThat(publicationReads(dataSource) - before).as("publication SELECTs per stage").isOne();
+                assertThat(fixture.lookups().get() - before).as("publication lookups per stage").isOne();
             }
 
             var read = root.getInput().getRead();
@@ -258,15 +251,11 @@ class GeneratedValueReadResolverIntegrationTest {
 
     @Test
     void synchronousValuesAreReadFromTheActualPhysicalSnapshotNotDeferredPublication() throws Exception {
-        verifySynchronousRead(SharedPostgresContainer.migratedDataSource("generated_sync_read"), warehouse);
-    }
-
-    static void verifySynchronousRead(DataSource db, Path directory) throws Exception {
         var sync = definitions().toBuilder().setDefinitions(0, definitions().getDefinitions(0).toBuilder()
                 .setExecutionMode(ExecutionMode.EXECUTION_MODE_SYNC)).build();
         var physical = List.of(0.25f, -0.5f, 0.75f);
         var lookups = new java.util.concurrent.atomic.AtomicInteger();
-        try (var fixture = fixture(db, directory, sync, physical, lookups)) {
+        try (var fixture = fixture(warehouse, sync, physical, lookups)) {
             long version = fixture.table().currentSnapshot().snapshotId();
             byte[] compiled = plan(metadata(fixture, version));
             var input = bind(fixture.resolver(), compiled, ACTOR, splits(version), source(fixture, version));
@@ -281,24 +270,12 @@ class GeneratedValueReadResolverIntegrationTest {
         }
     }
 
-    private static long publicationReads(DataSource dataSource) throws Exception {
-        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
-                SELECT COALESCE(SUM(calls), 0) FROM public.pg_stat_statements
-                WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-                  AND query LIKE 'WITH scoped AS%'
-                  AND query LIKE '%FROM generated_value_generation_manifests%'
-                """); var rows = statement.executeQuery()) {
-            assertThat(rows.next()).isTrue();
-            return rows.getLong(1);
-        }
-    }
-
     private Fixture fixture() throws Exception {
-        return fixture(SharedPostgresContainer.migratedDataSource("generated_read_history"), warehouse,
+        return fixture(warehouse,
                 definitions(), null, new java.util.concurrent.atomic.AtomicInteger());
     }
 
-    private static Fixture fixture(DataSource dataSource, Path directory, GeneratedColumnSet declarations,
+    private static Fixture fixture(Path directory, GeneratedColumnSet declarations,
             List<Float> physicalValue, java.util.concurrent.atomic.AtomicInteger lookups) throws Exception {
         var configuration = new Configuration();
         configuration.set("fs.file.impl", org.apache.hadoop.fs.RawLocalFileSystem.class.getName());
@@ -312,36 +289,40 @@ class GeneratedValueReadResolverIntegrationTest {
                 org.apache.iceberg.PartitionSpec.unpartitioned(), properties);
         append(table, physicalValue);
         var connector = new IcebergConnector("lake", catalog);
-        var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(dataSource),
+        var registry = new CatalogRegistry(memoryTableStores(), new org.pangrova.coordinator.testinfra.TestCatalogDeployments(),
                 descriptor -> new ConnectorCatalogHandle(descriptor, connector), null, null);
         registry.register(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                 Map.of(), "", Set.of("tenant")));
-        var store = ModelAuthorityFixtures.artifacts().generatedPublications(dataSource);
+        var jobs = (GenerationJobStore) java.lang.reflect.Proxy.newProxyInstance(
+                GenerationJobStore.class.getClassLoader(), new Class<?>[]{GenerationJobStore.class},
+                (proxy, method, args) -> {
+                    throw new AssertionError("An unpublished read cannot resolve a job: " + method.getName());
+                });
         var measured = new GeneratedValueBuildMetadataStore() {
             @Override
             public void register(GeneratedValueBuildDescriptor value) {
-                store.register(value);
+                throw new AssertionError("A metadata read cannot register generated outputs");
             }
 
             @Override
             public java.util.Optional<GeneratedValueGenerationReference>
                     findGeneration(String tenant, String source, String target, String snapshot) {
                 lookups.incrementAndGet();
-                return store.findGeneration(tenant, source, target, snapshot);
+                return java.util.Optional.empty();
             }
 
             @Override
             public java.util.Optional<GeneratedValueGenerationReference> findGenerationForDeclaration(
                     String tenant, String source, String target, String snapshot, Declaration declaration) {
                 lookups.incrementAndGet();
-                return store.findGenerationForDeclaration(tenant, source, target, snapshot, declaration);
+                return java.util.Optional.empty();
             }
         };
-        var resolver = new GeneratedValueReadResolver(ModelAuthorityFixtures.artifacts().builds(dataSource),
+        var resolver = new GeneratedValueReadResolver(jobs,
                 measured, job -> {
                     throw new AssertionError("Unexpected generated publication");
                 }, registry);
-        return new Fixture(catalog, table, registry, resolver, dataSource);
+        return new Fixture(catalog, table, registry, resolver, lookups);
     }
 
     private static List<org.pangrova.planner.analysis.SplitSourceDescriptor> source(
@@ -423,7 +404,7 @@ class GeneratedValueReadResolverIntegrationTest {
     }
 
     private record Fixture(HadoopCatalog catalog, Table table, CatalogRegistry registry,
-                           GeneratedValueReadResolver resolver, DataSource dataSource) implements AutoCloseable {
+                           GeneratedValueReadResolver resolver, java.util.concurrent.atomic.AtomicInteger lookups) implements AutoCloseable {
         @Override public void close() throws Exception {
             registry.shutdown();
             catalog.close();

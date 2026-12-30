@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner.SourceOffsets;
@@ -9,12 +10,13 @@ import org.pangrova.metastore.api.MetadataPage;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.MetadataListRequest;
 import org.pangrova.metastore.client.MetadataPageRequest;
-import org.pangrova.metastore.client.StreamCheckpointClient;
 import org.pangrova.metastore.client.StreamCheckpointClient.Current;
+import org.pangrova.metastore.client.StreamDefinitionClient.Definition;
 import org.pangrova.protocol.meta.v1.StreamEnrollment;
 import org.pangrova.protocol.meta.v1.StreamInitialOffset;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
+import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 import org.slf4j.Logger;
@@ -23,6 +25,8 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.ScheduledExecutorService;
@@ -30,7 +34,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
-/** A maintenance term discovers and enrolls physical sources. No read or write task is issued here. */
+/** A maintenance term discovers and freezes the source before submitting an exact CDC window. */
 final class MetaStreamDiscovery implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(MetaStreamDiscovery.class);
     private static final Duration INTERVAL = Duration.ofSeconds(10);
@@ -39,10 +43,13 @@ final class MetaStreamDiscovery implements AutoCloseable {
     private final Supplier<OptionalLong> held;
     private final MetaSourceObjects objects;
     private final CdcSourceRegistry sources;
+    private final MetaCdcWork work;
     private final ScheduledExecutorService scheduler;
     private volatile ScheduledFuture<?> active;
 
-    MetaStreamDiscovery(CoordinatorMetaRuntime runtime, Supplier<OptionalLong> held, MetaSourceObjects objects) {
+    MetaStreamDiscovery(CoordinatorMetaRuntime runtime, Supplier<OptionalLong> held, MetaSourceObjects objects,
+            MetaCdcWork work) {
+        this.work = java.util.Objects.requireNonNull(work);
         this.runtime = runtime;
         this.held = held;
         this.objects = objects;
@@ -113,50 +120,102 @@ final class MetaStreamDiscovery implements AutoCloseable {
         }
     }
 
+    /** A page only nominates a checkpoint. Re-read its exact epoch before opening the source. */
+    static Optional<Definition> running(Current candidate,
+            List<Definition> selected) {
+        if (selected.size() > 1) throw new SecurityException("Ambiguous CDC stream name");
+        return selected.stream().filter(row -> candidate.name().equals(row.name())
+                && candidate.checkpoint().equals(row.checkpoint())
+                && candidate.epoch() == row.epoch() && !row.suspended()).findFirst();
+    }
+
     private void enroll(Current row, org.pangrova.protocol.meta.v1.CoordinatorProcessFence holder, long term,
             java.time.Instant deadline, MetaCallDeadline workflow) throws IOException {
-        Runnable requireCurrent = () -> {
-            workflow.requireLive();
-            if (active == null || !holder.equals(runtime.currentProcessFence()) || held.get().orElse(0) != term) {
+        var interval = active;
+        Runnable currentTerm = () -> {
+            if (interval == null || active != interval || !holder.equals(runtime.currentProcessFence())
+                    || held.get().orElse(0) != term) {
                 throw new IllegalStateException("Maintenance holder changed");
             }
         };
+        Runnable requireCurrent = () -> {
+            workflow.requireLive();
+            currentTerm.run();
+        };
         requireCurrent.run();
         var metadata = runtime.metadataScope();
-        var authority = metadata.streamDefinitions();
         var selection = metadata.readList(
                 MetadataListRequest.streamDefinitions(StreamState.READ_SCHEMA, row.scope(), Optional.of(row.name())),
                 deadline, workflow);
-        if (selection.isEmpty()) return;
-        var definition = selection.get(0);
-        if (!row.checkpoint().equals(definition.checkpoint()) || row.epoch() != definition.epoch()
-                || definition.suspended()) return;
+        var running = running(row, selection);
+        if (running.isEmpty()) return;
+        var definition = running.orElseThrow();
         var state = MetaStreamDefinitions.readOriginal(row.scope(), definition, objects, workflow, requireCurrent);
+        var checkpoints = new MetaStreamCheckpoints(runtime, row.scope(), definition, holder,
+                term, deadline, workflow, requireCurrent);
+        var prior = checkpoints.requireHead(definition);
         requireCurrent.run();
         try (var reader = sources.open(state)) {
-            var observed = observe(reader, state.sourceProvider(), definition.enrollment(),
+            var observed = select(reader, state.sourceProvider(), definition.enrollment(),
                     definition.progress(), requireCurrent);
-            if (definition.enrollment().filter(observed::equals).isPresent()) return;
+            var selected = checkpoints.freeze(definition, observed.enrollment());
             requireCurrent.run();
-            var intent = new StreamCheckpointClient.Selection(row.scope(), definition, observed,
-                    runtime.sourceActor(deadline), holder, term);
-            var result = authority.checkpoints().freeze(intent, deadline, workflow);
-            if (!(result instanceof StreamCheckpointClient.Confirmed)) {
-                LOG.warn("event=stream_enrollment_unconfirmed checkpoint={} outcome={}",
-                        row.checkpoint(), result.getClass().getSimpleName());
-            }
+            work.run(state, selected, checkpoints, prior, observed.source(), reader, currentTerm);
         }
     }
 
     static StreamEnrollment observe(CdcSourceReader reader, String provider, Optional<StreamEnrollment> prior,
             Optional<org.pangrova.protocol.meta.v1.StreamCommitProgress> progress, Runnable requireCurrent) {
+        return select(reader, provider, prior, progress, requireCurrent).enrollment();
+    }
+
+    record InitialPositions(SourceOffsets source,
+                            Map<TopicPartitionOffset, CdcInitialPosition> positions) {}
+
+    static InitialPositions selectInitialPositions(CdcSourceReader reader, SourceOffsets observed,
+            Map<TopicPartitionOffset, Long> starts, Runnable requireCurrent) {
+        var uninitialized = observed.uninitialized(starts);
+        Map<TopicPartitionOffset, CdcInitialPosition> positions = Map.of();
+        if (!uninitialized.isEmpty()) {
+            requireCurrent.run();
+            positions = reader.initialPositions(uninitialized);
+            if (!uninitialized.equals(positions.keySet())) {
+                throw new IllegalStateException("CDC initial positions differ from uninitialized partitions");
+            }
+            // Initial selection and the current bounds must describe the same observed source.
+            var refreshed = SourceOffsets.observe(reader);
+            if (!observed.sameMembership(refreshed)) {
+                throw new IllegalStateException("CDC source changed during initial position observation");
+            }
+            var candidate = new HashMap<>(starts);
+            positions.forEach((partition, position) -> candidate.put(partition, position.nextOffset()));
+            refreshed.requireCompleteCheckpoint(candidate);
+            observed = refreshed;
+        }
+        requireCurrent.run();
+        return new InitialPositions(observed, Map.copyOf(positions));
+    }
+
+    private record Observation(SourceOffsets source, StreamEnrollment enrollment) {}
+
+    private static Observation select(CdcSourceReader reader, String provider, Optional<StreamEnrollment> prior,
+            Optional<org.pangrova.protocol.meta.v1.StreamCommitProgress> progress, Runnable requireCurrent) {
         var source = SourceOffsets.observe(reader);
         var inventory = source.inventory();
         var vector = MetaCdcPartitionVector.forObservedSource(provider, inventory, prior, progress);
         var starts = new HashMap<>(vector.checkpoint().nextOffsets());
+        var observation = selectInitialPositions(reader, source, starts, requireCurrent);
+        observation.positions().forEach((key, position) -> starts.put(key, position.nextOffset()));
+        observation.source().requireCompleteCheckpoint(starts);
+        return new Observation(observation.source(),
+                enrollment(observation.source().inventory(), prior, vector, observation.positions()));
+    }
+
+    static StreamEnrollment enrollment(CdcSourceInventory inventory, Optional<StreamEnrollment> prior,
+            MetaCdcPartitionVector vector, Map<TopicPartitionOffset, CdcInitialPosition> positions) {
         var offsets = new HashMap<>(vector.originalRows());
-        var observation = JournaledCdcRuntime.selectInitialPositions(reader, source, starts, requireCurrent);
-        observation.positions().forEach((key, position) -> {
+        positions.forEach((key, position) -> {
+            if (offsets.containsKey(key)) throw new IllegalStateException("CDC initial position already frozen");
             int origin = switch (position.origin()) {
                 case EARLIEST -> 1;
                 case LATEST -> 2;
@@ -165,13 +224,17 @@ final class MetaStreamDiscovery implements AutoCloseable {
             offsets.put(key, StreamInitialOffset.newBuilder().setTopic(key.topic()).setPartition(key.partition())
                     .setBegin(position.beginOffset()).setEnd(position.endOffset()).setOrigin(origin)
                     .setNext(position.nextOffset()).build());
-            starts.put(key, position.nextOffset());
         });
-        observation.source().requireCompleteCheckpoint(starts);
+        if (offsets.size() != inventory.partitions().size()) {
+            throw new IllegalStateException("CDC enrollment does not cover the observed source");
+        }
         var selected = prior.map(StreamEnrollment::toBuilder).orElseGet(StreamEnrollment::newBuilder)
-                .setProvider(provider).setIncarnation(inventory.incarnation()).clearPartitions();
-        inventory.partitions().forEach(p -> selected.addPartitions(
-                offsets.get(new TopicPartitionOffset(p.topic(), p.partition()))));
+                .setProvider(inventory.provider()).setIncarnation(inventory.incarnation()).clearPartitions();
+        for (var partition : inventory.partitions()) {
+            var offset = offsets.get(new TopicPartitionOffset(partition.topic(), partition.partition()));
+            if (offset == null) throw new IllegalStateException("Missing CDC partition position");
+            selected.addPartitions(offset);
+        }
         return selected.build();
     }
 }

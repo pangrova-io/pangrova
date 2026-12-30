@@ -167,11 +167,37 @@ pub(super) async fn read_managed_iceberg(
         Query::PaimonSchema(v) => Q::PaimonSchema {
             namespace: namespace(v.namespace)?,
             table: namespace(v.table)?,
-            purpose: match (v.for_alter, v.for_append) {
-                (false, false) => Purpose::Describe,
-                (true, false) => Purpose::Alter,
-                (false, true) => Purpose::Append,
-                (true, true) => return Err(invalid("ambiguous Paimon schema purpose")),
+            purpose: if let Some(page) = v.publication {
+                if v.for_alter || v.for_append || v.for_read != (v.retained_snapshot != 0)
+                    || v.retained_snapshot > i64::MAX as u64 || page.authorization_revision == 0 {
+                    return Err(invalid("ambiguous Paimon publication request"));
+                }
+                Purpose::Publication {
+                    retained: v.for_read.then_some(v.retained_snapshot),
+                    ordinal: page.ordinal,
+                    table_uuid: page
+                        .table_uuid
+                        .try_into()
+                        .map_err(|_| invalid("Paimon table UUID"))?,
+                    authorization_revision: page.authorization_revision,
+                    reference: page
+                        .published_reference
+                        .try_into()
+                        .map_err(|_| invalid("Paimon reference UUID"))?,
+                }
+            } else if v.retained_snapshot != 0 {
+                if !v.for_read || v.for_alter || v.for_append || v.retained_snapshot > i64::MAX as u64 {
+                    return Err(invalid("ambiguous retained Paimon observation"));
+                }
+                Purpose::Dataset(v.retained_snapshot)
+            } else {
+                match (v.for_alter, v.for_append, v.for_read) {
+                    (false, false, false) => Purpose::Describe,
+                    (true, false, false) => Purpose::Alter,
+                    (false, true, false) => Purpose::Append,
+                    (false, false, true) => Purpose::Read,
+                    _ => return Err(invalid("ambiguous Paimon schema purpose")),
+                }
             },
         },
         Query::Table(v) => {
@@ -271,6 +297,7 @@ pub(super) async fn read_managed_iceberg(
                 paimon_schema: value.paimon_schema.as_ref().map(|schema| {
                     let d = &schema.declaration;
                     wire::ManagedPaimonSchemaObservation {
+                        raw_read: schema.raw_read,
                         namespace: d.table.schema.clone(),
                         table: d.table.table.clone(),
                         table_uuid: d.uuid.to_vec(),
@@ -285,6 +312,24 @@ pub(super) async fn read_managed_iceberg(
                         authorization_revision: schema.authorization_revision,
                         reference_revision: schema.reference_revision.0.to_vec(),
                         schema_revision: schema.schema_revision,
+                        publication: schema
+                            .publication
+                            .as_ref()
+                            .map(|p| wire::ManagedPaimonPage {
+                                published_reference: p.reference.0.to_vec(),
+                                parent_reference: p.parent.0.to_vec(),
+                                snapshot_id: p.snapshot,
+                                compact:p.compact,
+                                applied_revision: p.applied,
+                                commit_fingerprint: p.fingerprint.to_vec(),
+                                request_sha256: p.request_sha256.to_vec(),
+                                membership_sha256: p.membership.to_vec(),
+                                request_size: p.request_size,
+                                member_count: p.member_count,
+                                ordinal: p.ordinal,
+                                request_chunk: p.chunk.clone(),
+                                immutable_members: p.members.clone(),
+                            }),
                     }
                 }),
                 namespaces,

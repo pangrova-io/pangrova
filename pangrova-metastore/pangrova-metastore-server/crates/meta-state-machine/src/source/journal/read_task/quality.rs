@@ -79,7 +79,7 @@ pub(in crate::source) fn quality_expiry(
         return Ok(None);
     };
     let until = match admission.origin {
-        QueryOrigin::ScheduledQuality { .. } => return Ok(None),
+        QueryOrigin::ScheduledQuality { .. } | QueryOrigin::ScheduledCdc(_) => return Ok(None),
         QueryOrigin::ScheduledRun(run) => {
             if run.rule_id != *rule_id
                 || run.rule_revision != *rule_revision

@@ -114,8 +114,7 @@ class CoordinatorTaskTimeoutTest {
                 org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig.FeatureFlags.allDisabled(),
                 new org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig.QueryConfig(300, 10, 60),
                 org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, null, null);
+                org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
 
         assertEquals(60, config.effectiveTaskTimeoutSeconds(),
                 "Explicit taskTimeoutSeconds should override derived value");

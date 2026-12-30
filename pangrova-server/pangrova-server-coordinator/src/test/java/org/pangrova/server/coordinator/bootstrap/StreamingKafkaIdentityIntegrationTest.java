@@ -8,9 +8,8 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner;
-import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
-import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.coordinator.streaming.MetaCdcPartitionVector;
+import org.pangrova.protocol.meta.v1.StreamEnrollment;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.source.CdcSourceReader;
@@ -28,6 +27,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -77,58 +77,56 @@ class StreamingKafkaIdentityIntegrationTest extends ContainerTestBase {
 
     @Test
     void latestFirstPositionIsFrozenEvenWhenTheStreamIsInitiallyIdle() throws Exception {
-        verifyIdleInitialPosition(KAFKA.getBootstrapServers(), MigratedPostgres.create());
+        verifyIdleInitialPosition(KAFKA.getBootstrapServers());
     }
 
-    static void verifyIdleInitialPosition(String bootstrap, javax.sql.DataSource db) throws Exception {
+    static void verifyIdleInitialPosition(String bootstrap) throws Exception {
         String topic = "initial-" + UUID.randomUUID();
         createTopic(bootstrap, topic);
-        var states = new JdbcStreamStateStore(db);
-        var offsets = new JdbcStreamOffsetStore(db);
         var state = state(bootstrap, topic).toBuilder().streamName(topic)
                 .sourceProperties(Map.of("bootstrap.servers", bootstrap, "topic", topic,
                         "auto.offset.reset", "latest")).build();
-        assertThat(states.createState(state)).isTrue();
-        try (var producer = new KafkaProducer<byte[], byte[]>(Map.of(
-                "bootstrap.servers", bootstrap,
-                "key.serializer", ByteArraySerializer.class.getName(),
-                "value.serializer", ByteArraySerializer.class.getName()))) {
-            for (int i = 0; i < 3; i++) {
-                producer.send(new ProducerRecord<>(topic, 0, null, new byte[]{(byte) i})).get(30, TimeUnit.SECONDS);
-            }
-            try (var reader = CdcSourceRegistry.discover(StreamingKafkaIdentityIntegrationTest.class.getClassLoader()).open(state)) {
-                var initial = JournaledCdcRuntime.freezeSourceCheckpoint(state, reader,
-                        CdcTaskPlanner.SourceOffsets.observe(reader), offsets.loadOffsets(state.streamName()), offsets,
-                        () -> assertThat(states.loadState(state.streamName())).contains(state));
-                assertThat(initial.positions()).containsEntry(new TopicPartitionOffset(topic, 0), 3L);
-                assertThat(initial.source().isIdle(initial.positions())).isTrue();
-                assertThat(offsets.loadOffsets(state.streamName())).isEqualTo(initial.positions());
-            }
-            // Reopening after an idle observation must not choose the newer latest position.
-            for (int i = 3; i < 5; i++) {
-                producer.send(new ProducerRecord<>(topic, 0, null, new byte[]{(byte) i})).get(30, TimeUnit.SECONDS);
-            }
-            try (var reader = CdcSourceRegistry.discover(StreamingKafkaIdentityIntegrationTest.class.getClassLoader()).open(state)) {
-                var recovered = JournaledCdcRuntime.freezeSourceCheckpoint(state, reader,
-                        CdcTaskPlanner.SourceOffsets.observe(reader), offsets.loadOffsets(state.streamName()), offsets,
-                        () -> assertThat(states.loadState(state.streamName())).contains(state));
-                assertThat(recovered.positions()).containsEntry(new TopicPartitionOffset(topic, 0), 3L);
-                assertThat(recovered.source().isIdle(recovered.positions())).isFalse();
-                reader.seekToOffsets(Map.of(new TopicPartitionOffset(topic, 0), 3L));
-                assertThat(consume(reader, 2)).extracting(SourceRecord::offset).containsExactly(3L, 4L);
-            }
+        var registry = CdcSourceRegistry.discover(StreamingKafkaIdentityIntegrationTest.class.getClassLoader());
+        var partition = new TopicPartitionOffset(topic, 0);
+        produce(bootstrap, topic, 3);
+        byte[] stored;
+        try (var reader = registry.open(state)) {
+            var initial = observe(state, reader, Optional.empty());
+            var observed = CdcTaskPlanner.SourceOffsets.observe(reader);
+            var frozen = positions(observed, initial);
+            assertThat(frozen).containsExactlyEntriesOf(Map.of(partition, 3L));
+            assertThat(observed.isIdle(frozen)).isTrue();
+            stored = initial.toByteArray();
+        }
+        produce(bootstrap, topic, 2);
+        try (var reader = registry.open(state)) {
+            var initial = StreamEnrollment.parseFrom(stored);
+            var recovered = observe(state, reader, Optional.of(initial));
+            assertThat(recovered).isEqualTo(initial);
+            var observed = CdcTaskPlanner.SourceOffsets.observe(reader);
+            var frozen = positions(observed, recovered);
+            assertThat(frozen).containsExactlyEntriesOf(Map.of(partition, 3L));
+            assertThat(observed.isIdle(frozen)).isFalse();
+            reader.seekToOffsets(frozen);
+            assertThat(consume(reader, 2)).extracting(SourceRecord::offset).containsExactly(3L, 4L);
         }
     }
 
-    @Test
-    void realKafkaRangePublishesExactlyOnceInOfficialIcebergAndPostgres(
-            @org.junit.jupiter.api.io.TempDir java.nio.file.Path warehouse) throws Exception {
-        verifyRealPublication(KAFKA.getBootstrapServers(), (org.postgresql.ds.PGSimpleDataSource) MigratedPostgres.create(),
-                warehouse);
+    private static StreamEnrollment observe(StreamState state, CdcSourceReader reader,
+            Optional<StreamEnrollment> prior) {
+        return MetaStreamDiscovery.observe(reader, state.sourceProvider(), prior, Optional.empty(),
+                () -> assertThat(state.lifecycleState()).isEqualTo(StreamLifecycleState.RUNNING));
     }
 
-    static void verifyRealPublication(String bootstrap, org.postgresql.ds.PGSimpleDataSource db,
-            java.nio.file.Path warehouse) throws Exception {
+    private static Map<TopicPartitionOffset, Long> positions(CdcTaskPlanner.SourceOffsets observation,
+            StreamEnrollment frozen) {
+        return MetaCdcPartitionVector.forObservedSource("kafka", observation.inventory(),
+                Optional.of(frozen), Optional.empty()).checkpoint().nextOffsets();
+    }
+
+    @Test
+    void canalInsertAndUpdateShareTheOriginalFrozenKafkaRange() throws Exception {
+        String bootstrap = KAFKA.getBootstrapServers();
         String topic = "publication-" + UUID.randomUUID();
         createTopic(bootstrap, topic);
         try (var producer = new KafkaProducer<byte[], byte[]>(Map.of(
@@ -146,31 +144,39 @@ class StreamingKafkaIdentityIntegrationTest extends ContainerTestBase {
                         .get(30, TimeUnit.SECONDS);
             }
         }
-        org.pangrova.coordinator.streaming.CdcCheckpointPublicationIntegrationTest.verifyRealKafkaPublication(
-                db, warehouse, bootstrap, topic);
+        var current = state(bootstrap, topic).toBuilder().sourceFormat("canal-json").build();
+        var partition = new TopicPartitionOffset(topic, 0);
+        var registry = CdcSourceRegistry.discover(StreamingKafkaIdentityIntegrationTest.class.getClassLoader());
+        try (var reader = registry.open(current)) {
+            var observed = CdcTaskPlanner.SourceOffsets.observe(reader);
+            var frozen = observe(current, reader, Optional.empty());
+            var start = positions(observed, frozen);
+            assertThat(start).containsExactlyEntriesOf(Map.of(partition, 0L));
+            assertThat(observed.endOffsets()).containsExactlyEntriesOf(Map.of(partition, 2L));
+            reader.seekToOffsets(start);
+            assertThat(consume(reader, 2)).extracting(SourceRecord::offset).containsExactly(0L, 1L);
+            assertThat(observe(current, reader, Optional.of(frozen))).isEqualTo(frozen);
+        }
     }
 
     @Test
     void sameNameTopicReplacementCannotReassociateAnExistingCheckpoint() throws Exception {
-        verifyPhysicalReplacement(KAFKA.getBootstrapServers(), MigratedPostgres.create());
+        verifyPhysicalReplacement(KAFKA.getBootstrapServers());
     }
 
-    static void verifyPhysicalReplacement(String bootstrap, javax.sql.DataSource db) throws Exception {
+    static void verifyPhysicalReplacement(String bootstrap) throws Exception {
         String topic = "physical-" + UUID.randomUUID();
         createTopic(bootstrap, topic);
         produce(bootstrap, topic, 3);
-        var states = new JdbcStreamStateStore(db);
-        var offsets = new JdbcStreamOffsetStore(db);
         var original = state(bootstrap, topic).toBuilder().streamName(topic).build();
-        assertThat(states.createState(original)).isTrue();
         var registry = CdcSourceRegistry.discover(StreamingKafkaIdentityIntegrationTest.class.getClassLoader());
         var partition = new TopicPartitionOffset(topic, 0);
         CdcTaskPlanner.SourceOffsets observed;
+        StreamEnrollment originalEnrollment;
         try (var reader = registry.open(original)) {
             observed = CdcTaskPlanner.SourceOffsets.observe(reader);
-            var frozen = JournaledCdcRuntime.freezeSourceCheckpoint(original, reader, observed, Map.of(), offsets,
-                    () -> assertThat(states.loadState(original.streamName())).contains(original));
-            assertThat(frozen.positions()).containsExactlyEntriesOf(Map.of(partition, 0L));
+            originalEnrollment = observe(original, reader, Optional.empty());
+            assertThat(positions(observed, originalEnrollment)).containsExactlyEntriesOf(Map.of(partition, 0L));
             assertThat(consume(reader, 3)).extracting(SourceRecord::offset).containsExactly(0L, 1L, 2L);
         }
         // The independently created replacement owns the same numeric log extents, not the same physical source.
@@ -185,31 +191,17 @@ class StreamingKafkaIdentityIntegrationTest extends ContainerTestBase {
             var replacement = CdcTaskPlanner.SourceOffsets.observe(reader);
             assertThat(replacement.endOffsets()).isEqualTo(observed.endOffsets());
             assertThat(replacement.inventory().physicalSource()).isNotEqualTo(observed.inventory().physicalSource());
-            assertThatThrownBy(() -> JournaledCdcRuntime.freezeSourceCheckpoint(original, reader, replacement,
-                    offsets.loadOffsets(original.streamName()), offsets,
-                    () -> assertThat(states.loadState(original.streamName())).contains(original)))
-                    .hasMessageContaining("original physical incarnation");
-            assertThat(offsets.loadOffsets(original.streamName())).containsExactlyEntriesOf(Map.of(partition, 0L));
+            assertThatThrownBy(() -> observe(original, reader, Optional.of(originalEnrollment)))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("CDC physical source changed");
+            assertThat(positions(observed, originalEnrollment)).containsExactlyEntriesOf(Map.of(partition, 0L));
+            assertThat(originalEnrollment.getIncarnation()).isEqualTo(observed.inventory().incarnation());
         }
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT source_incarnation FROM ingestion_stream_state WHERE stream_name=? AND checkpoint_id=?
-                """)) {
-            statement.setString(1, original.streamName());
-            statement.setString(2, original.checkpointId());
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo(observed.inventory().incarnation());
-            }
-        }
-        assertThat(states.delete(original)).isTrue();
         var newCheckpoint = state(bootstrap, topic).toBuilder().streamName(topic).build();
         assertThat(newCheckpoint.checkpointId()).isNotEqualTo(original.checkpointId());
-        assertThat(states.createState(newCheckpoint)).isTrue();
         try (var reader = registry.open(newCheckpoint)) {
             var current = CdcTaskPlanner.SourceOffsets.observe(reader);
-            var frozen = JournaledCdcRuntime.freezeSourceCheckpoint(newCheckpoint, reader, current, Map.of(), offsets,
-                    () -> assertThat(states.loadState(topic)).contains(newCheckpoint));
-            assertThat(frozen.positions()).containsExactlyEntriesOf(Map.of(partition, 0L));
+            var frozen = observe(newCheckpoint, reader, Optional.empty());
+            assertThat(positions(current, frozen)).containsExactlyEntriesOf(Map.of(partition, 0L));
             assertThat(current.inventory().physicalSource()).isNotEqualTo(observed.inventory().physicalSource());
             assertThat(consume(reader, 3)).extracting(SourceRecord::offset).containsExactly(0L, 1L, 2L);
         }

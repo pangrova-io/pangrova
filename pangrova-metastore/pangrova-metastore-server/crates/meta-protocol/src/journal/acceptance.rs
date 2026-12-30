@@ -447,6 +447,7 @@ impl QueryJournalDraft {
         if self.subject != admission.owner
             || self.sql_admission_sha256 != admission.commitment()?
             || self.request_fingerprint != admission.scoped_request_fingerprint
+            || matches!(admission.origin, QueryOrigin::ScheduledCdc(run) if run.key(&self.subject.tenant) != self.idempotency_key_sha256)
             || matches!(admission.origin, QueryOrigin::ScheduledRun(run) if run.key(&self.subject.tenant) != self.idempotency_key_sha256)
             || (!matches!(admission.origin, QueryOrigin::Session { .. })
                 && self.assignment_statement_sha256.is_some())

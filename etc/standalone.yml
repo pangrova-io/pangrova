@@ -15,7 +15,7 @@
 #   ${ENV_VAR} or ${ENV_VAR:-default}
 # ============================================================
 
-# For Meta mode, complete the client and role settings in
+# Supply the required MetaServer client and role settings in
 # docs/configuration/coordinator.md and docs/configuration/worker.md.
 # The Coordinator starts first. Signal each process separately after Root
 # confirms its own enrollment. Restrict each directory to its owner.
@@ -43,7 +43,7 @@ coordinator:
 
   # ---- High Availability ----
   ha:
-    # HA not needed in standalone mode
+    # A standalone process still uses MetaServer for membership and ownership.
     enabled: false
 
   # ---- Query ----
@@ -165,9 +165,6 @@ worker:
 
 # ---- Metadata ----
 metadata:
-  enabled: true
-  # Dev mode: use embedded database or omit for in-memory
-  # jdbc-url: "jdbc:h2:file:./data/pangrova-metadata"
   cache:
     l1-max-size: 10000
     l1-ttl: "60s"

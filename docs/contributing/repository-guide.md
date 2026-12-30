@@ -31,9 +31,9 @@ The root README is an introduction; development inventories belong here.
 | `pangrova-execution` | Task stage/purpose/deadline values and canonical execution binding |
 | `pangrova-parser` / `pangrova-planner` | Separate single-artifact domains containing their public contracts and ANTLR/Calcite implementations |
 | `pangrova-protocol` | Canonical wire contracts and build-time function-contract generators |
-| `pangrova-generation` | Durable generation jobs: core contracts/codecs/routing; PostgreSQL job/stage/exchange storage lives in `pangrova-metastore/pangrova-metastore-generation-postgresql` |
-| `pangrova-metastore` | Control-plane store contracts/backends and the canonical PostgreSQL bootstrap resources in the `pangrova-metastore-migrations` submodule |
-| `pangrova-query` | Query runtime services and profiling/audit orchestration; JDBC/in-memory durable state lives in `pangrova-metastore/pangrova-metastore-query-*` |
+| `pangrova-generation` | Durable generation job contracts, codecs and routing |
+| `pangrova-metastore` | Domain storage contracts, the MetaServer client and the Rust service with OpenRaft and RocksDB |
+| `pangrova-query` | Query runtime, profile collection, audit orchestration and original receipt handling |
 | `pangrova-coordination` | Cluster membership contracts and control services. Server processes obtain membership and maintenance terms from MetaServer. |
 | `pangrova-server` | Coordinator, Worker and standalone role assemblies, bootstrap and HTTP entry points |
 | `pangrova-worker` | Worker process, task lifecycle, transport and JNI native bridge |
@@ -43,15 +43,15 @@ The root README is an introduction; development inventories belong here.
 | `pangrova-metadata` | Metadata API/Core, catalog resolution, projection and synchronization |
 | `pangrova-table` | Single artifact owning table control, observation, maintenance, statistics, and governance binding |
 | `pangrova-file` | Single artifact owning Volume/Stage contracts, authorization, URL issuance, and directory refresh; Worker endpoint assembly lives in the Worker domain |
-| `pangrova-semantic` | Semantic View identity, authorized creation, immutable definition validation, version listing and fenced publication. The PostgreSQL provider owns the active-version CAS and uses the Server-supplied data source |
+| `pangrova-semantic` | Semantic View identity, definition validation and version listing. MetaServer checks the publish epoch and expected version atomically |
 | `pangrova-ai` | Shared AI descriptors, governed control plane, and optional Worker-side AI runtime |
 | `pangrova-filesystem` | SDK-free Filesystem API and independent LOCAL/S3/OSS providers; backend capability limits are documented in the File architecture |
-| `pangrova-materialization` | Dynamic-table/materialized-view domain kernel; relational state stores live in `pangrova-metastore/pangrova-metastore-materialization-postgresql` |
-| `pangrova-streaming` | CDC and streaming infrastructure: API, Core, format/writer providers and PostgreSQL persistence |
+| `pangrova-materialization` | Dynamic table and materialized view definitions, refresh planning and publication |
+| `pangrova-streaming` | CDC and streaming contracts, source providers, checkpoint and watermark coordination |
 | `pangrova-shuffle` | Exchange contracts and deployable shuffle service |
 | `pangrova-scheduler` | Cluster admission, quota/resource placement, scheduling strategies and fair/load-balanced execution order |
 | `pangrova-security` / `pangrova-governance` | Authentication, authorization, classification, lineage and quality governance |
-| `pangrova-indexing` | API, codec, lifecycle, and built-in strategy artifacts; PostgreSQL persistence is owned by the corresponding persistence modules |
+| `pangrova-indexing` | Index strategies, lifecycle, build ownership and versioned reads |
 | `pangrova-observability` | Observability contracts/no-op implementations, OpenTelemetry providers and adapters; Query audit ports live in `pangrova-metastore/pangrova-metastore-query-api` and stores in `pangrova-metastore/pangrova-metastore-query-*` |
 | `pangrova-transport` / `pangrova-client` | Client result transport, REST, JDBC and CLI |
 | `pangrova-standalone` | Single-JVM Coordinator/Worker assembly |

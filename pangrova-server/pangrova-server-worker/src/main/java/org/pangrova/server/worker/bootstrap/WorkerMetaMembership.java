@@ -25,10 +25,12 @@ import java.util.concurrent.ScheduledExecutorService;
 
 /** Production Worker hard-membership adapter over the sole typed Meta mTLS channel. */
 final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAuthority.TableFree,
-        TaskAdmissionAuthority.Embedding,
+        TaskAdmissionAuthority.Embedding, TaskAdmissionAuthority.IcebergCdc,
+        TaskAdmissionAuthority.PaimonRead,
         TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
         TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite,
-        TaskAdmissionAuthority.Materialization {
+        TaskAdmissionAuthority.Materialization, TaskAdmissionAuthority.RealtimeEvent,
+        TaskAdmissionAuthority.LanceOrdinary, TaskAdmissionAuthority.RemoteShuffle {
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration CALL_CAP = Duration.ofSeconds(5);
     static final Duration RENEWAL = Duration.ofSeconds(10);
@@ -82,6 +84,42 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     }
 
     @Override
+    public TaskAdmissionProof verifyRemoteShuffle(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || !approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Expected a remote Shuffle partition approval");
+        }
+        return readSelection(seal, approval);
+    }
+
+    @Override
+    public TaskAdmissionProof verifyLanceOrdinary(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || !approval.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Expected an ordinary Lance approval");
+        }
+        return readSelection(seal, approval);
+    }
+
+    @Override
+    public TaskAdmissionProof verifyIcebergCdc(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || !approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Expected an Iceberg CDC approval");
+        }
+        return readSelection(seal, approval);
+    }
+
+    @Override
+    public TaskAdmissionProof verifyRealtimeEvent(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || !approval.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Expected a realtime event approval");
+        }
+        return readSelection(seal, approval);
+    }
+
+    @Override
     public TaskAdmissionProof verifyMaterialization(TaskAdmissionSealRequest seal, ByteString approval) {
         if (approval == null || !approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
@@ -104,6 +142,15 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
         if (approval == null || !approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Expected an external Lance read approval");
+        }
+        return readSelection(seal, approval);
+    }
+
+    @Override
+    public TaskAdmissionProof verifyPaimonRead(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || !approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Expected a Paimon managed read approval");
         }
         return readSelection(seal, approval);
     }
@@ -147,10 +194,15 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     @Override
     public TaskAdmissionProof verifyTableFree(TaskAdmissionSealRequest seal, ByteString approval) {
         if (approval == null || approval.isEmpty() || approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)
+                || approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)
+                || approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)
+                || approval.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)
+                || approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)
+                || approval.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Table-free Worker task approval is required");

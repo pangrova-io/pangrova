@@ -34,18 +34,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
 import org.pangrova.transport.http.tls.PemMutualTls;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
-import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
 import org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper;
 import org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource;
 import org.pangrova.server.coordinator.http.endpoint.copy.CopySourceWireLoggingPolicy;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
-import org.pangrova.persistence.file.postgresql.copy.JdbcCopySourceReadAdmissions;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
-import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 import org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceRequest;
 import org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceResponse;
@@ -57,21 +49,6 @@ import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.auth.oauth2.OAuth2Authenticator;
-import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
-import org.pangrova.security.api.policy.Role;
-import org.pangrova.security.api.policy.UserRoleAssignment;
-import org.pangrova.security.mask.ColumnMaskingProcessor;
-import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
-import org.pangrova.security.api.tenant.ResourceQuota;
-import org.pangrova.security.api.tenant.Tenant;
-import org.pangrova.security.api.enums.TenantRole;
-import org.pangrova.security.api.enums.TenantStatus;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.common.enums.StorageType;
@@ -80,7 +57,8 @@ import org.pangrova.filesystem.s3.blob.S3BlobStorage;
 import org.pangrova.worker.copy.CopySourceReadClient;
 import org.pangrova.worker.copy.CopySourceStagingCommand;
 import org.pangrova.worker.http.WorkerHttpServer;
-import org.postgresql.ds.PGSimpleDataSource;
+import org.pangrova.server.coordinator.bootstrap.MetaFileFixture;
+import org.pangrova.persistence.file.api.profile.StorageProfileRegistry;
 import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.GenericContainer;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -109,7 +87,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Real PostgreSQL, authenticated HTTP, Worker command and versioned MinIO staging. */
+/** Real MetaServer, authenticated HTTP, Worker command and versioned MinIO staging. */
 class CopySourceReadHttpE2ETest extends ContainerTestBase {
     private static final String ACCESS_KEY = "copy-http-e2e";
     private static final String SECRET_KEY = "copy-http-e2e-secret";
@@ -155,7 +133,7 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
             minio.start();
             URI endpoint = minioEndpoint(minio);
             try (var authority = new BootstrapSecurityAuthority();
-                    var fixture = new Fixture(authority)) {
+                    var fixture = new Fixture(authority, stagingRoot)) {
                 String sourceBucket = "copy-source-" + UUID.randomUUID();
                 String managedBucket = "copy-managed-" + UUID.randomUUID();
                 String sourceUrl = "s3://" + sourceBucket + "/data/part.parquet";
@@ -279,7 +257,7 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
                                         org.pangrova.common.resilience.CircuitBreakerPolicy.noOp(),
                                         new org.pangrova.observability.noop.NoOpTracingProvider(), authority.secret())) {
                                     dispatcher.setCopySourceBinder(new org.pangrova.coordinator.query.execution.dispatch.dag.binding.CopySourceTaskBinder(
-                                            fixture.admissions, execution -> fixture.anchor));
+                                            fixture.admissions, fixture.meta::current));
                                     var wrongSource = CopyNativeInputAssertions.pendingTask(wireScope, frozenProof, 0)
                                             .taskRequest().toBuilder();
                                     wrongSource.getSplitsBuilder(0).setSourceSnapshot("not-the-frozen-version");
@@ -299,8 +277,7 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
                                     }, stagingRoot, proof.contentSize());
                                 }
 
-                                fixture.grants.revokeGrants("reader", Privilege.READ_STORAGE_PROFILE,
-                                        "incoming", null, null);
+                                fixture.meta.change("incoming", false);
                                 var deniedPreparation = postPreparation(stageClient, stageUri, authority.secret(), stagedTask);
                                 assertThat(deniedPreparation.getError().getErrorClass())
                                         .isEqualTo(org.pangrova.protocol.v2.ErrorClass.ERROR_CLASS_POLICY_DENIED);
@@ -309,8 +286,7 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
                                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("status 403");
                                 assertThatThrownBy(() -> command.executeForNative(ticket.nonce(), wireScope))
                                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("status 403");
-                                fixture.grants.addGrant(PrivilegeGrant.of("reader", Privilege.READ_STORAGE_PROFILE,
-                                        "STORAGE_PROFILE", "incoming", null, null, null));
+                                fixture.meta.change("incoming", true);
                                 assertThatThrownBy(() -> command.execute(ticket.nonce(), wireScope, preparationBudget(wireScope)))
                                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("status 403");
                             } finally {
@@ -326,7 +302,7 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
     @Test
     void credentialBearingEndpointIsRejectedBeforeTicketIssue() throws Exception {
         try (var authority = new BootstrapSecurityAuthority();
-                var fixture = new Fixture(authority)) {
+                var fixture = new Fixture(authority, stagingRoot)) {
             String secret = "do-not-disclose";
             fixture.createProfile("incoming-secret", "copy-source-secret",
                     "https://reader:" + secret + "@example.invalid");
@@ -343,7 +319,7 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
     @Test
     void malformedPrivateRedeemBodyNeverEchoesBearerNonce() throws Exception {
         try (var authority = new BootstrapSecurityAuthority();
-                var fixture = new Fixture(authority)) {
+                var fixture = new Fixture(authority, stagingRoot)) {
             String nonce = "private-nonce-" + UUID.randomUUID();
             Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
             Level priorRootLevel = root.getLevel();
@@ -545,71 +521,50 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
     }
 
     private static final class Fixture implements AutoCloseable {
-        private final PGSimpleDataSource source = new PGSimpleDataSource();
-        private final JdbcGrantStore grants;
-        private final JdbcStorageProfileRegistry profiles;
-        private final JdbcCopySourceReadAdmissions admissions;
+        private final MetaFileFixture meta;
+        private final StorageProfileRegistry profiles;
+        private final CopySourceReadAdmissions admissions;
         private final UserIdentity identity = new UserIdentity("alice", Set.of(), Map.of(), Instant.now());
-        private final CoordinatorExecutionAuthority processAuthority;
-        private final HighAvailabilityCoordinationService coordination;
         private final OAuth2Authenticator oauth;
         private final AuthenticationManager authentication;
         private final Server server;
         private final org.pangrova.execution.api.ownership.ExecutionAnchor anchor;
 
-        Fixture(BootstrapSecurityAuthority authority) throws Exception {
+        Fixture(BootstrapSecurityAuthority authority, Path directory) throws Exception {
             var config = authority.config("coordinator-one");
-            source.setURL(config.metadataJdbcConfig().jdbcUrl());
-            source.setUser(config.metadataJdbcConfig().username());
-            source.setPassword(config.metadataJdbcConfig().password());
-            SchemaMigrationRunner.migrate(source);
-            var roles = new JdbcRoleStore(source);
-            var tenants = new JdbcTenantStore(source);
-            tenants.createTenant(new Tenant("tenant-a", "Tenant A", TenantStatus.ACTIVE,
-                    new ResourceQuota(0, 0, 0, 0, 0, 0, 0, 0), List.of(), List.of(), null,
-                    Map.of(), Instant.now(), "system"));
-            tenants.addUserToTenant("tenant-a", "alice", TenantRole.MEMBER);
-            roles.createRole(Role.of("reader"));
-            roles.grantRoleToUser(UserRoleAssignment.of("alice", "reader"));
-            grants = new JdbcGrantStore(source);
-            profiles = new JdbcStorageProfileRegistry(source);
-            var access = new DynamicRbacAccessControl(grants, roles,
-                    new RowLevelSecurityFilter(new JdbcRowPolicyStore(source)),
-                    new ColumnMaskingProcessor(new JdbcColumnMaskStore(source)));
-            admissions = JdbcCopySourceReadAdmissions.forLoopbackTest(source, access,
-                    new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
-            processAuthority = new CoordinatorExecutionAuthority(new JdbcExecutionAnchorStore(source),
-                    "coordinator-one", "incarnation-one", Duration.ofMinutes(5));
-            coordination = new HighAvailabilityCoordinationService(new JdbcDistributedLease(source), processAuthority.backend());
-            coordination.bindExecutionAuthority(processAuthority);
-            coordination.start("coordinator-one");
-            assertThat(coordination.acquireQueryOwnership("copy-http-execution", "coordinator-one")).isTrue();
-            anchor = coordination.requireExecutionAnchor("copy-http-execution");
+            meta = new MetaFileFixture(directory);
+            profiles = meta.profiles();
+            admissions = meta.admissions();
             oauth = new OAuth2Authenticator();
             oauth.init(config.securityConfig().authenticatorProperties());
             authentication = new AuthenticationManager(List.of(oauth));
             var resources = new ResourceConfig();
             resources.register(new AuthenticationFilter(authentication, authority.secret()));
-            resources.register(new CopySourceReadResource(admissions, coordination));
+            resources.register(new CopySourceReadResource(admissions, meta::current));
             resources.register(CoordinatorExceptionMapper.class);
             resources.register(JacksonFeature.class);
             var handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
             handler.setContextPath("/");
             handler.addServlet(new ServletHolder(new ServletContainer(resources)), "/*");
             server = EmbeddedHttpServerFactory.create(0, handler);
-            server.start();
+            try {
+                server.start();
+                anchor = meta.start(EmbeddedHttpServerFactory.getPort(server));
+            } catch (Exception | AssertionError startup) {
+                try { close(); } catch (Exception cleanup) { startup.addSuppressed(cleanup); }
+                throw startup;
+            }
         }
 
-        void createProfile(String bucket, URI endpoint) {
+        void createProfile(String bucket, URI endpoint) throws Exception {
             createProfile("incoming", bucket, endpoint.toString());
         }
 
-        void createProfile(String name, String bucket, String endpoint) {
+        void createProfile(String name, String bucket, String endpoint) throws Exception {
             assertThat(profiles.createIfAbsent(new StorageProfile(name, StorageType.S3,
                     bucket, "data/", endpoint, "us-east-1", Map.of(),
                     Map.of("path-style-access", "true")))).isTrue();
-            grants.addGrant(PrivilegeGrant.of("reader", Privilege.READ_STORAGE_PROFILE,
-                    "STORAGE_PROFILE", name, null, null, null));
+            meta.change(name, true);
         }
 
         CopySourceReadAdmissions.Scope scope(String incarnation, long revision,
@@ -631,7 +586,7 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
                     incarnation, revision, sourceUrl, managedRoot, managedBackendIdentitySha256,
                     "copy-http-execution",
                     "staging-one", anchor.ownerId(), anchor.ownerIncarnation(),
-                    coordination.getCurrentEpoch(), anchor.fencingToken(),
+                    meta.epoch(), anchor.fencingToken(),
                     System.currentTimeMillis() + 60_000);
         }
 
@@ -655,10 +610,7 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
             try { authentication.close(); } catch (Exception cleanup) {
                 if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
             }
-            try { coordination.close(); } catch (Exception cleanup) {
-                if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
-            }
-            try { processAuthority.close(); } catch (Exception cleanup) {
+            try { meta.close(); } catch (Exception cleanup) {
                 if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
             }
             if (failure != null) throw failure;

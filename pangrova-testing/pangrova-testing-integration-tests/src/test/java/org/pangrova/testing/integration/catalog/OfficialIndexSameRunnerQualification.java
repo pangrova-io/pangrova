@@ -11,12 +11,10 @@ import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
-import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
+import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
@@ -32,7 +30,6 @@ import org.pangrova.worker.jni.NativeCapabilityLoader;
 import org.pangrova.worker.task.TaskManager;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
-import javax.sql.DataSource;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -52,28 +49,22 @@ final class OfficialIndexSameRunnerQualification {
 
     private OfficialIndexSameRunnerQualification() {}
 
-    static void verify(DataSource db, S3VersionedMultipartFixture wire,
+    static void verify(IndexQualificationAuthority authority, S3VersionedMultipartFixture wire,
             OrdinaryPublicationNativeQualification.Deployment deployment, ActualNativeTaskFixture nativeWorker,
             TaskManager producerTasks,
             LanceOrdinaryFileOwnerIntegrationTest.Original original,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot originalAccepted, List<ExactReceipt> priorData,
             List<Integer> rows, StaticCredentialsProvider credentials, Path directory, boolean vector) throws Exception {
-        // These are ordinary legitimate grants on the isolated original source, not a replacement permission model.
-        try (var connection = db.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("""
-                    INSERT INTO security_grants(role_name,privilege,object_type,catalog_name,schema_name,table_name)
-                    VALUES('writer','SELECT','TABLE','lake','db','docs'),
-                          ('writer','ALTER','TABLE','lake','db','docs')
-                    """);
-        }
-        var anchors = new JdbcExecutionAnchorStore(db);
+        var anchors = authority.anchors();
         String execution = UUID.randomUUID().toString();
-        var owner = anchors.tryAcquire(execution, "coordinator", "instance", Duration.ofMinutes(8)).orElseThrow();
-        var catalog = sourceAuthority(db, original, owner);
+        var owner = authority.acquire(execution, Duration.ofMinutes(8));
+        var catalog = authority.select(owner);
+        var exact = (SourceExactClosureAuthority) catalog;
+        var indexes = (LanceOfficialIndexAuthority) catalog;
         // The original immutable SDK field ID is recovered from the exact accepted source, not a column ordinal.
         int fieldId;
         try (var provider = new S3ObjectStoreAccessorProvider(credentials)) {
-            fieldId = OfficialIndexTestSource.verifyOriginal(catalog, originalAccepted, priorData,
+            fieldId = OfficialIndexTestSource.verifyOriginal(exact, originalAccepted, priorData,
                     original.location(), provider.accessor(original.location().profile()),
                     directory.resolve("official-source"), rows, vector);
         }
@@ -82,7 +73,7 @@ final class OfficialIndexSameRunnerQualification {
                 new LanceOfficialIndexProposal.Budget(8 * MIB, 16 * MIB, 16, 4 * MIB));
         assertThat(proposal.sourceData()).containsExactlyInAnyOrderElementsOf(priorData);
         assertThat(proposal.source().table().rows()).isEqualTo(rows.size());
-        var registry = new JdbcWorkerRegistry(db);
+        var registry = authority.registry();
         var producer = original.worker();
         var registrySource = registry.getWorker(producer.id()).orElseThrow();
         String secret = UUID.randomUUID().toString();
@@ -106,7 +97,7 @@ final class OfficialIndexSameRunnerQualification {
                         if (!catalog.deployment().equals(selected)) {
                             throw new IllegalArgumentException("Original official catalog differs");
                         }
-                        return catalog;
+                        return (LanceOrdinaryFileAuthority) catalog;
                     });
             try (var producerCa = new TestTlsAuthority(directory); var observerCa = new TestTlsAuthority(directory);
                     var producerControl = new OrdinaryFileCustodyTestTransport(producerCa, registry,
@@ -131,24 +122,23 @@ final class OfficialIndexSameRunnerQualification {
                         child);
                 producerWorker.startOfficial(producer.id(), producerTasks, deployment.catalogs(),
                         producerControl.reporter(), secret, proposal.spec());
-                var accepted = publish(catalog, proposal, owner, anchors, original, credentials, secret,
+                var accepted = publish(indexes, proposal, owner, anchors, original, credentials, secret,
                         producerEndpoint, producerIdentity, observerEndpoint, observer, wire, vector);
                 assertThat(accepted.reference().version()).isEqualTo(proposal.source().reference().version() + 1);
                 assertThat(accepted.table().rows()).isEqualTo(rows.size());
                 var members = new ArrayList<ExactReceipt>();
-                catalog.visitAcceptedExactMembers(accepted.reference(), members::add);
+                exact.visitAcceptedExactMembers(accepted.reference(), members::add);
                 assertThat(members).containsAll(priorData);
                 assertThat(members).anyMatch(member -> member.uri().contains("/_indices/"));
-                var readOwner = anchors.tryAcquire(UUID.randomUUID().toString(), "coordinator", "instance",
-                        Duration.ofMinutes(5)).orElseThrow();
-                var retainedCatalog = sourceAuthority(db, original, readOwner);
+                var readOwner = authority.acquire(UUID.randomUUID().toString(), Duration.ofMinutes(5));
+                var retainedCatalog = authority.select(readOwner);
                 OfficialIndexSelectedReadQualification.verify(nativeWorker, producerTasks, registry, retainedCatalog,
                         original, accepted, proposal.fieldId(), readOwner, anchors, secret, vector);
                 try (var provider = new S3ObjectStoreAccessorProvider(credentials)) {
-                    OfficialIndexTestSource.verifyOriginal(catalog, accepted.reference(), members,
+                    OfficialIndexTestSource.verifyOriginal(exact, accepted.reference(), members,
                             original.location(), provider.accessor(original.location().profile()),
                             directory.resolve("index-accepted"), rows, vector);
-                    assertThat(OfficialIndexTestSource.verifyOriginal(catalog, proposal.source().reference(), priorData,
+                    assertThat(OfficialIndexTestSource.verifyOriginal(exact, proposal.source().reference(), priorData,
                             original.location(), provider.accessor(original.location().profile()),
                             directory.resolve("index-historical"), rows, vector)).isEqualTo(fieldId);
                 }
@@ -174,8 +164,8 @@ final class OfficialIndexSameRunnerQualification {
         }
     }
 
-    private static SourceSnapshot publish(JdbcManagedSourceCatalog catalog, LanceOfficialIndexProposal proposal,
-            ExecutionAnchor owner, JdbcExecutionAnchorStore anchors,
+    private static SourceSnapshot publish(LanceOfficialIndexAuthority catalog, LanceOfficialIndexProposal proposal,
+            ExecutionAnchor owner, ExecutionAnchorStore anchors,
             LanceOrdinaryFileOwnerIntegrationTest.Original original,
             StaticCredentialsProvider credentials, String secret, URI producerEndpoint,
             LanceOfficialIndexEvidence.Worker producer, URI observerEndpoint, LanceOfficialIndexEvidence.Worker observer,
@@ -228,15 +218,5 @@ final class OfficialIndexSameRunnerQualification {
                 "-cp", System.getProperty("java.class.path"), ScalarIndexNativeWorkerFixture.class.getName(),
                 directory.toString(), WORKER, deployment.origin(), deployment.token(), secret, Boolean.toString(vector))
                 .redirectErrorStream(true).redirectOutput(directory.resolve("observer.log").toFile()).start();
-    }
-
-    private static JdbcManagedSourceCatalog sourceAuthority(DataSource db,
-            LanceOrdinaryFileOwnerIntegrationTest.Original original, ExecutionAnchor owner) {
-        return new JdbcManagedSourceCatalog(db, original.catalog().deployment(), id -> {
-            if (!owner.executionId().equals(id)) throw new IllegalArgumentException("Different original execution");
-            return owner;
-        }, new JdbcExecutionTransactionFence(),
-                new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(),
-                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
     }
 }

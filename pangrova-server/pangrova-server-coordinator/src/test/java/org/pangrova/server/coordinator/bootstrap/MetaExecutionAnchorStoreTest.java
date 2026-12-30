@@ -184,7 +184,7 @@ final class MetaExecutionAnchorStoreTest {
         assertEquals(parent.fencingToken(), action.getParentFencingToken());
         assertEquals("租户a", action.getTenantId());
         assertEquals(LEASE.toMillis(), action.getLeaseMillis());
-        assertTrue(grant.publicationRevision().isEmpty());
+        assertEquals(7, grant.publicationRevision().orElseThrow());
         assertFalse(store.reserveCoordinatorStatement(grant.anchor(), parent.expiresAt()));
         assertEquals(1, service.mutations.get());
         assertTrue(store.releaseLocallyDrainedQuery(grant.anchor()));
@@ -256,11 +256,22 @@ final class MetaExecutionAnchorStoreTest {
     }
 
     @Test
+    void tenantQueryWithoutALocalLimitStillRequiresTheSignedPermitAndExactRevision() {
+        var grant = store.tryAcquireQuery("query", "coord", "one", LEASE, "租户a").orElseThrow();
+        var permit = service.original.getAcquireFresh().getTenantPermit();
+        assertEquals("租户a", permit.getTenantId());
+        assertEquals(Integer.MAX_VALUE, permit.getMaxConcurrentQueries());
+        assertEquals(7, grant.publicationRevision().orElseThrow());
+        assertEquals(grant.anchor().fencingToken(), service.persisted.getAnchor().getFencingToken());
+        assertTrue(store.releaseLocallyDrainedQuery(grant.anchor()));
+    }
+
+    @Test
     void limitedGrantUsesOneFreshOriginalAndRetirementUsesItsOwnFencedReceipt() {
         service.reply = Reply.LOST;
         var acquisition = store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "租户a", 3).orElseThrow();
         assertResolvedOnce();
-        assertTrue(acquisition.publicationRevision().isEmpty());
+        assertEquals(7, acquisition.publicationRevision().orElseThrow());
         var permit = service.original.getAcquireFresh().getTenantPermit();
         assertEquals("租户a", permit.getTenantId());
         assertEquals(3, permit.getMaxConcurrentQueries());
@@ -1764,6 +1775,9 @@ final class MetaExecutionAnchorStoreTest {
             var result = ExecutionOwnerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(revision).setOwner(OWNER);
+            if (request.hasAcquireQualityRead() || request.getAcquireFresh().hasTenantPermit()) {
+                result.setPublicationRevision(7);
+            }
             var now = Instant.now();
             var grant = anchor(now.plus(shift), 9);
             if (batch != null) {

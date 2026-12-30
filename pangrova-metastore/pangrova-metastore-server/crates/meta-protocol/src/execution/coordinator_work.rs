@@ -53,6 +53,7 @@ impl CoordinatorWork {
                 coordinator_work,
                 quality_parent: None,
                 query_tenant: Some(tenant.into()),
+                publication_revision: (anchor_version == 1).then_some(0),
             },
         })
     }

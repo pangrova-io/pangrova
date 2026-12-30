@@ -11,13 +11,10 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservation;
+import org.pangrova.server.coordinator.bootstrap.ExternalLanceObservation;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.ExternalLanceReadQualification;
@@ -86,6 +83,8 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
                             && ("versionId=" + entry.getValue().versionId()).equals(request.query()));
                 }
                 var registered = active(processes).orElseThrow();
+                reject(processes, "DROP SCHEMA " + CATALOG + ".db");
+                assertThat(active(processes).orElseThrow()).containsExactly(registered);
                 processes.command(REGISTER, ResultProtocol.GRPC_TLS);
                 assertThat(active(processes).orElseThrow()).isEqualTo(registered);
                 wire.clearRequests();
@@ -97,6 +96,7 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
                 wire.clearRequests();
                 processes.command("UNREGISTER TABLE " + TABLE, ResultProtocol.GRPC_TLS);
                 assertThat(active(processes)).isEmpty();
+                processes.command("DROP SCHEMA " + CATALOG + ".db", ResultProtocol.GRPC_TLS);
                 reject(processes, SELECT);
                 assertThat(wire.requests()).isEmpty();
                 for (var member : seed.original().entrySet()) {
@@ -129,9 +129,9 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
                 + "'external.storage.oss.secret-key' = '${ENV:PANGROVA_TEST_V161_OSS_SECRET}')",
                 ResultProtocol.GRPC_TLS);
         processes.command("CREATE SCHEMA " + CATALOG + ".db", ResultProtocol.GRPC_TLS);
-        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                .getCatalogDescriptor(CATALOG).orElseThrow();
-        var route = CatalogStorageRoutingContract.externalOssMetadataRoute(descriptor.properties());
+        var route = CatalogStorageRoutingContract.externalOssMetadataRoute(Map.of(
+                "external.storage.oss.endpoint", wire.endpoint(), "external.storage.oss.region", "cn-hangzhou",
+                "external.storage.oss.path-style-access", "true", "external.storage.oss.tls-enabled", "true"));
         return ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.OSS, DATASET,
                 route.endpoint(), route.region(), Map.of("access-key-id", ACCESS, "secret-access-key", SECRET),
                 route.options());
@@ -184,12 +184,9 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
 
     private static ExternalLanceReadQualification.Inventory inventory(IndependentLocalProcesses processes,
             Seed seed, byte[] evidence) throws Exception {
-        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                .getCatalogDescriptor(CATALOG).orElseThrow();
-        var deployment = new SourceCatalogDeployment(CATALOG, descriptor.incarnationId(), descriptor.revision());
-        var catalog = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
-                descriptor.allowedTenants(), descriptor.storageContract());
-        var binding = CatalogExecutionBinding.newBuilder().setConnectorProvider(descriptor.provider())
+        var catalog = processes.sourceDeclaration(CATALOG);
+        var deployment = catalog.deployment();
+        var binding = CatalogExecutionBinding.newBuilder().setConnectorProvider(catalog.provider())
                 .setCatalogName(CATALOG).setCatalogRevision(deployment.revision())
                 .setCatalogIncarnationId(deployment.incarnation())
                 .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(catalog)).build();
@@ -262,23 +259,9 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
         }
     }
 
-    private static Optional<byte[]> active(IndependentLocalProcesses processes) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var query = connection.prepareStatement("""
-                        SELECT e.evidence FROM external_source_registrations r
-                        JOIN external_lance_registration_evidence e
-                          USING (catalog_name, catalog_incarnation, tenant_id, registration_id)
-                        WHERE catalog_name=? AND tenant_id=? AND schema_name='db' AND table_name='events'
-                        """)) {
-            query.setString(1, CATALOG);
-            query.setString(2, ProcessSecurityAuthority.TENANT);
-            try (var rows = query.executeQuery()) {
-                if (!rows.next()) return Optional.empty();
-                var evidence = rows.getBytes(1);
-                assertThat(rows.next()).isFalse();
-                return Optional.of(evidence);
-            }
-        }
+    private static Optional<byte[]> active(IndependentLocalProcesses processes) throws java.io.IOException {
+        var owner = processes.stageAuthority();
+        return owner.meta().externalRegistration(owner.coordinator(), CATALOG, "db", "events");
     }
 
     private static void reject(IndependentLocalProcesses processes, String sql) throws Exception {

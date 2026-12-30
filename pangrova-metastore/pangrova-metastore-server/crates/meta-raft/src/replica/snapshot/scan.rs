@@ -1,6 +1,7 @@
 //! Stream the selected generation and account for all reserved future records.
 mod accounting;
 mod bootstrap;
+mod shuffle;
 mod watch_replay;
 use super::{err, ioerr, SnapshotOwner};
 use accounting::GenerationQuota;
@@ -114,6 +115,7 @@ impl SnapshotOwner {
         } else {
             None
         };
+        let mut custody = shuffle::Custody::load(view, generation, manifest)?;
         let mut source = crate::replica::source::snapshot::SourceGeneration::load(
             view,
             generation,
@@ -172,6 +174,12 @@ impl SnapshotOwner {
                         apply.scan_records,
                         apply.scan_bytes,
                     )?;
+                    if let RelativeValue::Shuffle(record) = &rec.value {
+                        custody
+                            .as_mut()
+                            .ok_or_else(|| err("shuffle row without custody authority"))?
+                            .observe(view, generation, record, row.key.len(), row.value.len())?;
+                    }
                     if policy.scan_role == SnapshotScanRole::QueryJournal {
                         let RelativeValue::QueryJournal(record) = &rec.value else {
                             return Err(err("snapshot journal policy/variant mismatch"));
@@ -386,6 +394,9 @@ impl SnapshotOwner {
         }
         if let Some(watch) = catalog_watch {
             watch.finish().map_err(ioerr)?;
+        }
+        if let Some(custody) = custody {
+            custody.finish(&mut quota)?;
         }
         let query_reserved = journal.map(|v| v.finish()).transpose()?.unwrap_or_default();
         if let Some(b) = execution.finish(query_reserved.pending_exits)? {

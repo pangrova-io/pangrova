@@ -11,16 +11,20 @@ import java.util.Objects;
 
 /** One enrolled Coordinator owns every FILE lookup, subject check and registry mutation. */
 final class QueryFileServices {
+    private final CoordinatorMetaRuntime runtime;
     private final MetaFileSpaceRegistry spaces;
     private final MetaStorageProfileRegistry profiles;
     private final CoordinatorMetaFileAuthority subjects;
     private final MetaStageImportIntents requests;
+    private final MetaCopySourceReadAdmissions copy;
 
     private QueryFileServices(CoordinatorMetaRuntime meta) {
+        runtime = meta;
         spaces = new MetaFileSpaceRegistry(meta);
         profiles = new MetaStorageProfileRegistry(meta);
         subjects = new CoordinatorMetaFileAuthority(meta);
         requests = new MetaStageImportIntents(meta);
+        copy = new MetaCopySourceReadAdmissions(meta, profiles, false);
     }
 
     static QueryFileServices fromMeta(CoordinatorMetaRuntime meta) {
@@ -31,6 +35,10 @@ final class QueryFileServices {
         return spaces;
     }
 
+    MetaFileDirectoryIndex directory(UserIdentity user) {
+        return new MetaFileDirectoryIndex(runtime, activeTenant(user), user.principal());
+    }
+
     StorageProfileRegistry profiles() {
         return profiles;
     }
@@ -39,11 +47,17 @@ final class QueryFileServices {
         return subjects::currentStageBase;
     }
 
+    MetaCopySourceReadAdmissions copySourceReads() { return copy; }
+
     MetaStageImportIntents stageImports() {
         return requests;
     }
 
     FileSpaceAuthority subjects() {
+        return subjects;
+    }
+
+    CoordinatorMetaFileAuthority stageAuthority() {
         return subjects;
     }
 

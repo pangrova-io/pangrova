@@ -2,7 +2,6 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import io.grpc.Channel;
-import io.grpc.StatusRuntimeException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -20,7 +19,6 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityEntered;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
-import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.io.DataOutputStream;
@@ -82,7 +80,7 @@ public final class RealtimeEventSlotClient {
         return new UUID(buffer.getLong(), buffer.getLong());
     }
 
-    private static byte[] template(Slot slot) {
+    static byte[] template(Slot slot) {
         var digest = Sha256Digests.sha256();
         digest.update(slot.original().wire().toByteArray());
         var target = new TransferTarget(slot.target(), slot.original().contentSha256());
@@ -98,8 +96,7 @@ public final class RealtimeEventSlotClient {
         var issued = original.inventory();
         var extent = issued.realtimeEventExtent();
         if (slot.target().sizeBytes() > extent.maximumBytes()) throw invalid(ERROR);
-        var checkpoint = UUID.fromString(extent.checkpointId());
-        if (!checkpoint.toString().equals(extent.checkpointId())) throw invalid(ERROR);
+        var checkpoint = org.pangrova.protocol.catalog.RealtimeEventAdmission.checkpoint(extent.checkpointId());
         var body = encode(out -> {
             header(out, call, RESERVE);
             text(out, issued.tenantId(), MAX_TEXT);
@@ -152,50 +149,62 @@ public final class RealtimeEventSlotClient {
         out.writeByte(action);
     }
 
-    private void mutate(Call call, byte[] body, boolean start) {
-        var operation = ByteString.copyFrom(hash(OPERATION, body));
-        var command = SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_EVENT_SLOT_VALUE,
-                operation, body, call.deadline());
-        var request = SourceAuthorityChecks.original(route, operation, command.intentSha256(), call.deadline())
+    /** Retain the immutable assignment before creating its sole dispatch window. */
+    public String admit(org.pangrova.protocol.v2.TaskRequest task, SourceCoordinatorActor actor,
+            long term, Instant deadline, MetaCallDeadline workflow) {
+        var fields = org.pangrova.protocol.catalog.RealtimeEventAdmission.projection(task, term);
+        var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(task);
+        byte[] commitment = Sha256Digests.sha256().digest(fields);
+        var body = encode(out -> {
+            actor.write(out);
+            out.write(Sha256Digests.sha256().digest(seal.toByteArray()));
+            out.write(commitment);
+            out.writeByte(5);
+            out.write(fields);
+        });
+        var mutation = operation(request(body, deadline));
+        if (!mutation.mutate(deadline, workflow)) {
+            throw new IllegalStateException("Original event assignment is unconfirmed");
+        }
+        return java.util.HexFormat.of().formatHex(commitment);
+    }
+
+    private SourceAuthorityMutationRequest request(byte[] body, Instant deadline) {
+        var command = proposal(body, deadline);
+        return SourceAuthorityChecks.original(route, command.operationId(), command.intentSha256(), deadline)
                 .setEventSlot(command.envelope()).build();
-        var mutation = new SourceMutationCall<Boolean>(channel, request,
+    }
+
+    static SourcePublicationIntentCodec.EncodedIntent proposal(byte[] body, Instant deadline) {
+        var operation = ByteString.copyFrom(hash(OPERATION, body));
+        return SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_EVENT_SLOT_VALUE,
+                operation, body, deadline);
+    }
+
+    private SourceMutationCall<Boolean> operation(SourceAuthorityMutationRequest request) {
+        return new SourceMutationCall<Boolean>(channel, request,
                 receipt -> checked(request, receipt), reason -> {
                     throw new IllegalStateException("Event slot refused " + reason);
                 }, false);
+    }
+
+    void posting(byte[] body, Instant deadline, MetaCallDeadline workflow, boolean start) {
+        var mutation = operation(request(body, deadline));
+        if (start) {
+            SourceEffectPermit.enter(mutation, SourceAuthorityEntered.Kind.EVENT_SLOT, deadline, workflow);
+        } else if (!mutation.mutate(deadline, workflow)) {
+            throw new IllegalStateException("Original event terminal remains unconfirmed");
+        }
+    }
+
+    private void mutate(Call call, byte[] body, boolean start) {
+        var request = request(body, call.deadline());
+        var mutation = operation(request);
         if (!start) {
             if (mutation.mutate(call.deadline(), call.workflow())) return;
             throw new IllegalStateException("Event custody remains unconfirmed");
         }
-        call.workflow().limit(call.deadline());
-        try {
-            var response = MetaClient.unary(channel, SourceAuthorityChecks.mutationMethod(MAX_FRAME), request,
-                    MAX_FRAME, call.workflow());
-            if (response.hasEntered()) {
-                var permit = response.getEntered();
-                if (permit.getKind() != SourceAuthorityEntered.Kind.EVENT_SLOT || !permit.hasReceipt()) {
-                    throw invalid(ERROR);
-                }
-                checked(request, permit.getReceipt());
-                call.workflow().requireLive();
-                return;
-            }
-            if (response.hasReceipt()) {
-                checked(request, response.getReceipt());
-                throw new IllegalStateException("Original event PUT permission was already issued");
-            }
-            if (!response.hasUnavailable()
-                    || SourceAuthorityChecks.requireReason(response.getUnavailable()) != Reason.UNAVAILABLE) {
-                throw new IllegalStateException("Event slot START refused");
-            }
-        } catch (StatusRuntimeException failure) {
-            if (!SourceAuthorityChecks.unknownAck(failure.getStatus().getCode())) throw failure;
-        }
-        // Lookup can confirm START. Replaying the immutable receipt cannot authorize new I/O.
-        var statusDeadline = SourceAuthorityChecks.statusDeadline(call.deadline(), call.workflow());
-        if (mutation.resolve(statusDeadline, call.workflow())) {
-            throw new IllegalStateException("Original event START was committed without delivery of its PUT permit");
-        }
-        throw new IllegalStateException("Event slot START remains unconfirmed");
+        SourceEffectPermit.enter(mutation, SourceAuthorityEntered.Kind.EVENT_SLOT, call.deadline(), call.workflow());
     }
 
     private static boolean checked(SourceAuthorityMutationRequest request, SourceAuthorityMutationReceipt receipt) {

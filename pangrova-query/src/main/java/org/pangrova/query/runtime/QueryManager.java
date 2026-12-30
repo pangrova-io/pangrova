@@ -959,6 +959,14 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     /** Uses the durable execution grant as the sole owner of tenant concurrency slots. */
     public void enableDurableTenantCapacity() { durableTenantCapacity = true; }
 
+    /** Apply the same live membership and local limits to a scheduler-owned execution. */
+    public VerifiedTenant scheduledTenant(org.pangrova.security.api.identity.UserIdentity owner) {
+        if (!durableTenantCapacity || tenantAdmission == null) {
+            throw new IllegalStateException("Scheduling requires an authoritative tenant quota");
+        }
+        return tenantAdmission.resolveTenant(owner, tenantUsage);
+    }
+
     public void setClusterAdmissionController(
             org.pangrova.scheduler.api.admission.ClusterAdmissionController controller) {
         admission.setClusterController(controller);

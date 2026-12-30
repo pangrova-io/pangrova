@@ -76,6 +76,11 @@ message ReadWorkerExecutionAuthorityRequest {
   bytes embedding_approval = 20;
   // Mutually exclusive authorization for a source-bound materialization refresh.
   bytes materialization_approval = 21;
+  bytes realtime_event_approval = 22;
+  bytes lance_ordinary_approval = 23;
+  bytes remote_shuffle_approval = 24;
+  bytes iceberg_cdc_approval = 25;
+  bytes paimon_read_approval = 26;
 }
 
 // Canonical reference to the selected metadata object. Only a Worker admitted
@@ -112,6 +117,11 @@ message WorkerExecutionAuthorityObservation {
   bytes embedding_approval_sha256 = 22;
   bytes paimon_write_approval_sha256 = 23;
   bytes materialization_approval_sha256 = 24;
+  bytes realtime_event_approval_sha256 = 25;
+  bytes lance_ordinary_approval_sha256 = 26;
+  bytes remote_shuffle_approval_sha256 = 27;
+  bytes iceberg_cdc_approval_sha256 = 28;
+  bytes paimon_read_approval_sha256 = 29;
 }
 
 message ReadWorkerExecutionAuthorityResponse {
@@ -176,6 +186,14 @@ message ExecutionClaimExpired { optional int64 lease_millis = 1; optional uint32
 message ExecutionCoordinatorWorkAction {
   ExecutionExpectedOwner expected = 1;
   string domain_id = 2;
+}
+
+// A newly enrolled process can only retire an expired, terminal predecessor
+// under the same logical id and exclusive process directory. Never grants work.
+message ExecutionRecoverCoordinatorWork {
+  ExecutionExpectedOwner expected = 1;
+  string domain_id = 2;
+  string reservation_operation_id = 3;
 }
 
 // Two independent singletons in the execution scope. A term can fence only
@@ -266,6 +284,7 @@ message ExecutionOwnerMutationRequest {
     ExecutionRenewLeadership renew_leadership = 17;
     ExecutionReleaseLeadership release_leadership = 18;
     ExecutionCloseExpiredScheduledQuality close_expired_scheduled_quality = 19;
+    ExecutionRecoverCoordinatorWork recover_coordinator_work = 21;
     ExecutionAcquireQualityRead acquire_quality_read = 20;
   }
 }
@@ -285,6 +304,9 @@ message ExecutionOwnerMutationReceipt {
     LeadershipTerm leadership = 11;
     ScheduledQualityPage scheduled_quality = 12;
   }
+  // Original tenant publication clock sampled by a fresh query or a quality child.
+  // Explicit zero is a qualified empty history. Omission never authorizes a read.
+  optional uint64 publication_revision = 13;
 }
 
 message ExecutionRenewedOwned { repeated CurrentExecutionAnchor anchors = 1; }

@@ -55,14 +55,17 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         source.requireColumns(shape.columns());
         var current = selected.find(statement.indexName());
         if (current.isPresent()) {
-            if (statement.ifNotExists()) return selected.building(current.orElseThrow().id());
+            if (statement.ifNotExists()) {
+                var row = current.orElseThrow();
+                return selected.createResult(row.id(), state(row));
+            }
             throw new IndexAlreadyExistsException(statement.indexName(), selected.table().toString());
         }
         var definition = new Definition(statement.indexName(), shape.type().getStableId(), shape.columns(),
                 shape.properties(), source.input().snapshot());
         UUID id = UUID.randomUUID();
         commit(context, selected, id, 0, Optional.of(definition), source.input().expiresAt());
-        return selected.building(id);
+        return selected.createResult(id, IndexState.BUILDING);
     }
 
     private StatementResult rebuild(AlterIndexStatement statement, StatementExecutionContext context) {
@@ -80,7 +83,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                 previous.properties(), source.input().snapshot());
         commit(context, selected, row.id(), Math.incrementExact(row.generation()),
                 Optional.of(next), source.input().expiresAt());
-        return selected.building(row.id());
+        return selected.createResult(row.id(), IndexState.BUILDING);
     }
 
     private StatementResult drop(DropIndexStatement statement, StatementExecutionContext context) {
@@ -173,23 +176,30 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         }
     }
 
+    static IndexState state(Row row) {
+        return row.activeRevision().isPresent() ? IndexState.READY : IndexState.BUILDING;
+    }
+
     private record Selection(CoordinatorMetaCatalogAuthority.Access access, CatalogSnapshot catalog,
             QualifiedTableName table, IndexAuthorityClient client, Directory directory) {
         Optional<Row> find(String name) {
             return directory.rows().stream().filter(r -> r.definition().name().equals(name)).findFirst();
         }
 
-        StatementResult building(UUID id) {
+        StatementResult createResult(UUID id, IndexState state) {
             access.requireLive();
-            return StatementResult.fromRows(ManagedIndexDeclarations.building(id),
+            return StatementResult.fromRows(ManagedIndexDeclarations.createResult(id, state),
                     table.toString(), StatementCategory.INDEX);
         }
 
         IndexDescriptor descriptor(Row row) {
             var def = row.definition();
+            var observed = state(row);
+            String snapshot = Long.toString(def.snapshot().snapshotId());
             return new IndexDescriptor(row.id().toString(), def.name(), table.catalog(), table.schema(), table.table(),
-                    def.columns(), IndexType.fromStableId(def.type()), def.properties(), IndexState.BUILDING,
-                    null, row.generation(), Long.toString(def.snapshot().snapshotId()), null,
+                    def.columns(), IndexType.fromStableId(def.type()), def.properties(),
+                    observed,
+                    null, row.generation(), snapshot, observed == IndexState.READY ? snapshot : null,
                     row.created(), row.updated(), directory.scope().tenant());
         }
     }

@@ -18,7 +18,7 @@ record GenerationServices(GenerationJobStore jobs, GenerationStageExecutionStore
         GenerationStageExchangeStore exchanges, GenerationMultipartJournal multipart,
         GeneratedValueBuildSubmissionStore submissions, GeneratedValueBuildMetadataStore publications,
         GeneratedWriteAuthorization authorization, CatalogRegistry catalogs,
-        Optional<CoordinatorDataCatalog.Stores> dataCatalog, Optional<IndexingBootstrap.Stores> indexes) {
+        Optional<IndexingBootstrap.Stores> indexes) {
     GenerationServices {
         Objects.requireNonNull(jobs, "jobs");
         Objects.requireNonNull(stages, "stages");
@@ -28,7 +28,6 @@ record GenerationServices(GenerationJobStore jobs, GenerationStageExecutionStore
         Objects.requireNonNull(publications, "publications");
         Objects.requireNonNull(authorization, "authorization");
         Objects.requireNonNull(catalogs, "catalogs");
-        Objects.requireNonNull(dataCatalog, "dataCatalog");
         Objects.requireNonNull(indexes, "indexes");
     }
 }

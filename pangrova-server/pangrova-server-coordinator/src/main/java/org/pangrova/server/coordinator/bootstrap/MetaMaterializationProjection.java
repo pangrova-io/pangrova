@@ -6,6 +6,8 @@ import org.pangrova.parser.api.ast.AllColumns;
 import org.pangrova.parser.api.ast.ExpressionItem;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.ast.TableRef;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.exception.AccessDeniedException;
 
 import java.util.HashMap;
@@ -18,6 +20,18 @@ import static org.pangrova.server.coordinator.bootstrap.MetaMaterializations.una
 /** Resolve a single signed field roster in SQL order, without carrying grants across statements. */
 final class MetaMaterializationProjection {
     private MetaMaterializationProjection() {}
+
+    /** Persist the declaration's resolved input. Refresh sessions never provide its defaults. */
+    static Query bind(Query query, String catalog, String schema) {
+        if (query.from().size() != 1) throw unavailable();
+        var source = query.from().get(0);
+        if (source.name() == null || !source.equals(new TableRef(source.name()))) throw unavailable();
+        var selected = QualifiedTableName.resolve(source.name().parts(), catalog, schema);
+        var bound = new TableRef(Identifier.of(selected.catalog(), selected.schema(), selected.table()));
+        return new Query(query.distinct(), query.selectItems(), List.of(bound), query.joins(), query.where(),
+                query.groupBy(), query.having(), query.qualify(), query.windowDefinitions(), query.orderBy(),
+                query.rerankBy(), query.limit(), query.offset());
+    }
 
     static List<String> select(Query query, List<Column> schema, List<IcebergInputReader.Column> authorized) {
         if (schema.isEmpty() || schema.size() != authorized.size()) throw denied();

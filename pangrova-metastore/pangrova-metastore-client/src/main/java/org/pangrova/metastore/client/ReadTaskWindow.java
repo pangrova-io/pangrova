@@ -84,6 +84,13 @@ public final class ReadTaskWindow {
             return PAIMON_INSERT;
         }
 
+        /** An independent external-write window bound to the complete CDC admission seal. */
+        public static Source icebergCdc(TaskRequest task) {
+            var original = MetaWireCodec.snapshot(task, TaskRequest.parser());
+            org.pangrova.protocol.catalog.IcebergCdcAdmission.prefix(original);
+            return new Source(original);
+        }
+
         /** One immutable CDC request owns all fragments staged under its original seal. */
         public static Source realtimeEvent(TaskRequest task) {
             var original = MetaWireCodec.snapshot(task, TaskRequest.parser());
@@ -91,8 +98,38 @@ public final class ReadTaskWindow {
             return new Source(original);
         }
 
+        /** One immutable physical output binding per authenticated ordinary task. */
+        public static Source ordinaryFile(org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Issued task,
+                String scope) {
+            var allocation = LanceOrdinarySlotClient.allocation(task, scope);
+            return new Source(ByteString.copyFromUtf8("lance-ordinary/v1/")
+                    .concat(sha256(ByteString.copyFrom(allocation))));
+        }
+
+        /** An uncertain producer can own external bytes even without a Native file manifest. */
+        public static Source remoteShuffle(TaskRequest task) {
+            var remote = org.pangrova.protocol.catalog.RemoteShuffleAdmission.window(task);
+            return new Source(task.getSplitsCount() == 0 ? null : task.getSplits(0), remote);
+        }
+
+        private Source(ByteString ordinary) {
+            this(null, ordinary);
+        }
+
+        private Source(DataSplit split, ByteString ordinary) {
+            this.split = split;
+            this.event = null;
+            this.compaction = false;
+            this.window = ordinary;
+        }
+
+        private boolean remoteShuffle() {
+            return window.startsWith(ByteString.copyFromUtf8("remote-shuffle/v1/"));
+        }
+
         private boolean externalWrite() {
-            return compaction || this == INSERT || this == PAIMON_INSERT || event != null
+            return window.startsWith(ByteString.copyFromUtf8("lance-ordinary/v1/"))
+                    || remoteShuffle() || compaction || this == INSERT || this == PAIMON_INSERT || event != null
                     || window.equals(ByteString.copyFromUtf8(MATERIALIZATION));
         }
 
@@ -100,7 +137,8 @@ public final class ReadTaskWindow {
             this.split = null;
             this.event = event;
             this.compaction = false;
-            this.window = ByteString.copyFromUtf8("realtime-event/v1/")
+            this.window = ByteString.copyFromUtf8(event.getCdcIngest().hasRealtimeOutput()
+                    ? "realtime-event/v1/" : "iceberg-cdc/v1/")
                     .concat(sha256(CanonicalTaskAdmissionSeals.create(event).toByteString()));
         }
 
@@ -119,6 +157,11 @@ public final class ReadTaskWindow {
         /** A private output window preserves the exact source split through the terminal report. */
         public static Source materialization(DataSplit split) {
             return managed(split, MATERIALIZATION);
+        }
+
+        public static Source paimonRead(TaskRequest task) {
+            return new Source(org.pangrova.protocol.catalog.PaimonReadTaskContract.requireShape(task),
+                    "paimon-read-output/v1");
         }
 
         /** A distinct pure read window for one exact external Lance registration. */
@@ -168,7 +211,7 @@ public final class ReadTaskWindow {
     private final Function<TaskWindowMutationRequest, TaskWindowRecovery.Operation> prepare;
 
     ReadTaskWindow(Source source, ReadRoute route, CoordinatorProcessFence process,
-            TaskAdmissionSealRequest input,
+            TaskAdmissionSealRequest input, ByteString originalRoster,
             ExactObjectRevision revision, String verifiedSha256, Instant expiry,
             Function<TaskWindowMutationRequest, TaskWindowRecovery.Operation> prepare) {
         require(input.getSerializedSize() <= 64 * 1024, "Oversized task seal");
@@ -188,10 +231,11 @@ public final class ReadTaskWindow {
                 && owner.getOwnerIncarnation().equals(process.getIdentity().getIncarnation())
                 && !expiry.isAfter(Instant.ofEpochMilli(seal.getDeadlineEpochMs())),
                 "Foreign task window");
-        var roster = sha256(seal.toByteString());
-        require(revision.sizeBytes() == seal.getSerializedSize()
+        require(source.compaction || originalRoster.equals(seal.toByteString()), "Foreign task roster");
+        var roster = sha256(originalRoster);
+        require(revision.sizeBytes() == originalRoster.size()
                 && HexFormat.of().formatHex(roster.toByteArray()).equals(verifiedSha256),
-                "Roster object is not the original task seal");
+                "Roster object differs from the original task");
         var execution = original.getQueryOrJobId();
         identity = TaskWindowMutationRequest.newBuilder().setRoute(route).setOwner(process)
                 .setExecutionId(execution).setWindowId(source.id()).setWindowAttemptNumber(1).build();
@@ -207,7 +251,7 @@ public final class ReadTaskWindow {
         this.prepare = prepare;
     }
 
-    private static ByteString reference(ObjectRef ref) {
+    static ByteString reference(ObjectRef ref) {
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
             ImmutableRootRefCodec.writeObject(out, ref);
@@ -326,7 +370,7 @@ public final class ReadTaskWindow {
     }
 
     private boolean matchesOutput(TaskReport report) {
-        if (!source.externalWrite() || report.getState() != TaskState.TASK_STATE_FINISHED) {
+        if (source.remoteShuffle() || !source.externalWrite() || report.getState() != TaskState.TASK_STATE_FINISHED) {
             return !report.hasOutputManifestChecksum();
         }
         // PhysicalWriteTaskReportValidator independently binds the digest to the returned SDK bytes.

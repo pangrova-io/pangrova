@@ -3,11 +3,6 @@ package org.pangrova.testing.integration.e2e.speculation;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.connector.api.metadata.SourceTableKey;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergRetainedSnapshots;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 
 import javax.sql.DataSource;
@@ -16,7 +11,6 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -37,25 +31,20 @@ final class RemoteRTreeQualification {
 
     static void verify(IndependentLocalProcesses processes, StorageType provider, ReplaceHeads replace,
             OssVersionedObjectFixture wire) throws Exception {
-        var db = processes.metadataDataSource();
-        var catalog = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake")
-                .orElseThrow().sourceDeclaration();
-        var reads = new JdbcIcebergOriginalWriteReads(db);
-        var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
         processes.command("CREATE TABLE " + TABLE + " (id BIGINT, x DOUBLE, y DOUBLE) WITH ('format-version'='2')",
                 ResultProtocol.GRPC_TLS);
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             // A mixed leaf intersects the closed query rectangle but its exact residual returns only id 1000.
             sql.execute("INSERT INTO " + TABLE + " VALUES (1000,0.0,0.0),(1001,100.0,100.0)");
-            var first = reads.parent(catalog.deployment(), key, OptionalLong.empty());
-            var match = dataVersions(db, first);
+            var first = IndependentIcebergWriteE2ETest.head(processes);
+            var match = dataVersions(first);
             assertThat(match).hasSize(1);
             String disjoint = java.util.stream.IntStream.range(0, 16).mapToObj(i ->
                     "(" + (10000 + i) + (i < 8 ? ",-100.0,100.0)" : ",100.0,-100.0)"))
                     .collect(java.util.stream.Collectors.joining(","));
             sql.execute("INSERT INTO " + TABLE + " VALUES " + disjoint);
-            var head = reads.parent(catalog.deployment(), key, OptionalLong.empty());
-            var data = dataVersions(db, head);
+            var head = IndependentIcebergWriteE2ETest.head(processes);
+            var data = dataVersions(head);
             assertThat(data).hasSize(2).containsAllEntriesOf(match);
             assertThat(exactRows(sql)).containsExactly(1000L);
             String baseline = sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
@@ -63,7 +52,7 @@ final class RemoteRTreeQualification {
             ScalarIndexReadAssertions.requireCounts(processes, baseline, 0, 0);
             sql.execute("CREATE INDEX " + INDEX + " ON " + TABLE + " (x,y) USING R_TREE FORCE");
             var artifacts = await("complete R-tree publication").atMost(Duration.ofSeconds(60)).until(
-                    () -> artifacts(db, head.parent().identity().snapshot(), provider), values -> values.size() == 2);
+                    () -> artifacts(processes.metadataDataSource(), head.snapshot(), provider), values -> values.size() == 2);
             assertThat(artifacts).hasSize(2);
             assertThat(artifacts.keySet()).isEqualTo(data.keySet());
             // A latest-version fallback would now fail artifact SHA and lose the measurable original prune.
@@ -110,21 +99,14 @@ final class RemoteRTreeQualification {
         }
     }
 
-    private static Map<String, ExactObjectRevision> dataVersions(DataSource db,
-            JdbcIcebergOriginalWriteReads.Prepared head) throws Exception {
-        var parent = head.parent();
-        try (var connection = db.getConnection()) {
-            connection.setAutoCommit(false);
-            var retained = JdbcIcebergRetainedSnapshots.load(connection, head.declaration(),
-                    ProcessSecurityAuthority.TENANT, head.controlTableId(), parent.identity().tableUuid(),
-                    parent.identity().snapshot()).forRead(head.declaration());
-            connection.commit();
-            var data = new HashMap<String, ExactObjectRevision>();
-            retained.members().forEach((path, member) -> {
-                if (path.endsWith(".parquet")) data.put(path, member.revision());
-            });
-            return Map.copyOf(data);
+    private static Map<String, ExactObjectRevision> dataVersions(ProcessMetaAuthority.IcebergHead head) {
+        var data = new HashMap<String, ExactObjectRevision>();
+        for (var member : head.members()) {
+            if (member.uri().endsWith(".parquet")) {
+                assertThat(data.put(member.uri(), member.revision())).isNull();
+            }
         }
+        return Map.copyOf(data);
     }
 
     private static Map<String, ExactObjectRevision> artifacts(DataSource db, long snapshot, StorageType provider)

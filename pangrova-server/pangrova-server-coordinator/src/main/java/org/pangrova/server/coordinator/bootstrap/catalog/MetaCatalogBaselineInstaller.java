@@ -63,6 +63,7 @@ public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSyn
             Optional<ConnectorHandles> handles, ObjectLocation configuredLocation,
             ObjectStoreAccessorProvider accessorOwner) {
         this.projection = Objects.requireNonNull(projection, "projection");
+        handles.ifPresent(target -> target.registry().requireDeploymentOwner(projection));
         this.handles = handles;
         if ((configuredLocation == null) != (accessorOwner == null)) {
             throw new IllegalArgumentException("Catalog config location and accessor must be selected together");

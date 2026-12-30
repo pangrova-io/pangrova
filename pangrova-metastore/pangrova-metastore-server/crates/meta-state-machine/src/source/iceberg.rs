@@ -921,6 +921,7 @@ pub(crate) fn read(
                 &privileges,
                 namespace,
                 table,
+                &acl.direct_roles,
                 *purpose,
             )?
             else {

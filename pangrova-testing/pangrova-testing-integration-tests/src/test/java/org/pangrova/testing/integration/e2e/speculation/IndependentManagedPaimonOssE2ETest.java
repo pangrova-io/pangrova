@@ -17,13 +17,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
@@ -110,11 +107,8 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
 
     private static void verifyIndex(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Path root, ObjectLocation source) throws Exception {
-        var db = processes.metadataDataSource();
-        var catalog = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake")
-                .orElseThrow().sourceDeclaration();
-        var serving = new JdbcPaimonServingCatalog(db, catalog.deployment());
-        var options = CatalogStorageRoutingContract.originalOssEncryptionOptions(catalog.properties());
+        var serving = processes.paimon("lake");
+        var options = CatalogStorageRoutingContract.originalOssEncryptionOptions(serving.declaration().properties());
         assertThat(options).containsEntry("sse-type", "AES256").containsEntry("path-style-access", "true");
         var indexes = ObjectLocation.forRoot("scalar-index", StorageType.OSS, WAREHOUSE + "/indexes",
                 wire.endpoint(), "cn-hangzhou", Map.of(), options);
@@ -164,7 +158,7 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
             assertThat(replacement.immutableVersionId()).isNotBlank().isNotEqualTo(replaced.version());
             wire.clearRequests();
             sql.execute("CREATE INDEX idx_append_id ON lake.db.docs (id) USING BTREE FORCE");
-            accepted = PaimonScalarIndexAssertions.awaitPublication(db, original, indexes, keys);
+            accepted = PaimonScalarIndexAssertions.awaitPublication(serving, original, indexes, keys);
             visible(sql, true);
             var build = List.copyOf(wire.requests());
             for (var file : data) {
@@ -185,7 +179,7 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             visible(sql, true);
             assertThat(serving.select(KEY, OptionalLong.empty()).orElseThrow().publication()).isEqualTo(original);
-            var reopened = PaimonScalarIndexAssertions.awaitPublication(db, original, indexes, keys);
+            var reopened = PaimonScalarIndexAssertions.awaitPublication(serving, original, indexes, keys);
             assertThat(reopened).isEqualTo(accepted);
             for (var entry : reopened.files().entrySet()) {
                 var artifact = entry.getValue();
@@ -206,7 +200,7 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
             sql.execute("DROP INDEX idx_append_id ON lake.db.docs");
             visible(sql, false);
         }
-        PaimonScalarIndexAssertions.verifyReleased(db, accepted);
+        PaimonScalarIndexAssertions.verifyReleased(serving, accepted);
         assertThat(processes.reports().forwardingFailures()).isEmpty();
     }
 
@@ -226,13 +220,12 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
 
     private static void exercise(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Path root, ObjectLocation location) throws Exception {
-        var db = processes.metadataDataSource();
-        var catalog = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake")
-                .orElseThrow().sourceDeclaration();
-        var serving = new JdbcPaimonServingCatalog(db, catalog.deployment());
+        var serving = processes.paimon("lake");
         var refused = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, root, "lake");
-        assertThat(serving.initial(KEY)).isEmpty();
-        assertThat(serving.select(KEY, OptionalLong.empty())).isEmpty();
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                var results = sql.executeQuery("SHOW TABLES IN lake.db")) {
+            while (results.next()) assertThat(results.getString("table_name")).isNotEqualTo("docs");
+        }
         assertThat(wire.currentObjects()).isEmpty();
         processes.enrollPaimonCompaction("lake", refused);
         PaimonRetainedPublication first;
@@ -300,7 +293,7 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         assertThat(compacted.snapshot()).isEqualTo(latest.snapshot() + 1);
         assertThat(compacted.revision()).isNotEqualTo(latest.revision());
         assertThat(compacted.membershipSha256()).isNotEqualTo(latest.membershipSha256());
-        IndependentPaimonCompactionE2ETest.verifyPublication(db, latest, compacted, run, 1);
+        IndependentPaimonCompactionE2ETest.verifyPublication(serving, latest, compacted, run, 1);
         var requests = List.copyOf(wire.requests());
         for (var input : inputs) {
             assertThat(requests).anySatisfy(request -> {
@@ -322,7 +315,7 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
 
     private record OriginalData(String path, String version) {}
 
-    private static List<OriginalData> verifyOriginal(JdbcPaimonServingCatalog serving, OssVersionedObjectFixture wire,
+    private static List<OriginalData> verifyOriginal(ProcessPaimonCatalog serving, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Path root, ObjectLocation location,
             PaimonRetainedPublication publication, Snapshot.CommitKind kind, String... expected) throws Exception {
         return verifyOriginal(serving, wire, stores, root, location, publication, kind, loaded -> {
@@ -344,17 +337,16 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         void verify(FileStoreTable loaded) throws Exception;
     }
 
-    private static List<OriginalData> verifyOriginal(JdbcPaimonServingCatalog serving, OssVersionedObjectFixture wire,
+    private static List<OriginalData> verifyOriginal(ProcessPaimonCatalog serving, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Path root, ObjectLocation location,
             PaimonRetainedPublication publication, Snapshot.CommitKind kind, TableOracle oracle) throws Exception {
-        var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "managed-oss-oracle");
         var mirror = Files.createTempDirectory(root, "paimon-");
         var table = mirror.resolve("default.db/docs");
         var prefix = publication.root().scope().tableRoot() + "/";
         var accessor = stores.accessor(location.profile());
-        serving.pin(publication, owner);
+        var observed = serving.original(publication);
         try {
-            var accepted = serving.acceptedRequest(publication, owner);
+            var accepted = observed.request();
             assertThat(accepted.accepted()).isEqualTo(publication);
             var original = accepted.original();
             assertThat(original.parentSnapshot()).isEqualTo(publication.snapshot() - 1);
@@ -365,7 +357,7 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
             assertThat(snapshot.id()).isEqualTo(publication.snapshot());
             assertThat(snapshot.schemaId()).isEqualTo(publication.root().schemaId());
             assertThat(snapshot.commitKind()).isEqualTo(kind);
-            var receipts = serving.members(publication, owner, 0, 256);
+            var receipts = observed.members();
             assertThat(receipts).isNotEmpty().hasSize(Math.toIntExact(publication.memberCount()));
             var data = new ArrayList<OriginalData>();
             for (var item : receipts) {
@@ -397,14 +389,13 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
                 assertThat(loaded.latestSnapshot().orElseThrow().id()).isEqualTo(snapshot.id());
                 oracle.verify(loaded);
             }
-            serving.validate(publication, owner);
             org.slf4j.LoggerFactory.getLogger(IndependentManagedPaimonOssE2ETest.class).info(
                     "OSS Paimon revision={} snapshot={} membership={} request={} objects={}",
                     publication.revision(), publication.snapshot(), publication.membershipSha256(),
                     publication.requestSha256(), receipts.size());
             return data;
         } finally {
-            serving.revoke(publication, owner);
+            assertThat(serving.original(publication)).isEqualTo(observed);
         }
     }
 }

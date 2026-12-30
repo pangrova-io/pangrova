@@ -14,13 +14,7 @@ import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.file.api.enums.FileSpaceType;
 import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.integration.e2e.ai.SharedAiProvider;
 import org.pangrova.testing.integration.e2e.ai.GeneratedSqlPublicationAssertions;
@@ -83,28 +77,12 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                 snapshot = rows.getLong(1);
                 assertThat(rows.next()).isFalse();
             }
-            var db = processes.metadataDataSource();
-            var profiles = new JdbcStorageProfileRegistry(db);
-            assertThat(profiles.createIfAbsent(storage.sourceProfile())).isTrue();
-            var grants = new JdbcGrantStore(db);
-            // The independent LDAP reviewer uses the same tenant but only this isolated test catalog.
-            grants.addGrant(PrivilegeGrant.of("spec_target_insert", Privilege.ALL,
-                    "CATALOG", "spec_catalog", "*", "*", null));
-            for (String role : List.of("spec_process_operator", "spec_target_insert")) {
-                for (Privilege privilege : List.of(Privilege.READ_STORAGE_PROFILE, Privilege.VIEW_STORAGE_PROFILE)) {
-                    grants.addGrant(PrivilegeGrant.of(role, privilege, "STORAGE_PROFILE",
-                            IndependentStageStorage.PROFILE, null, null, null));
-                }
-            }
+            var files = processes.stageAuthority();
+            files.reviewerCatalog();
+            var profile = files.profile(storage.sourceProfile(), "spec_process_operator", "spec_target_insert");
             processes.command("CREATE EXTERNAL STAGE spec_catalog.default.landing URL = '"
                     + storage.stageLocation() + "' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE + "'", FLIGHT);
-            for (String role : List.of("spec_process_operator", "spec_target_insert")) {
-                grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_STAGE,
-                        "STAGE", "spec_catalog", "default", "landing", null));
-            }
-            var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE, "spec_catalog", "default", "landing")
-                    .orElseThrow();
-            var profile = profiles.getCurrentRevision(IndependentStageStorage.PROFILE).orElseThrow();
+            var stage = files.stage("landing", "spec_process_operator", "spec_target_insert");
             var horizon = Instant.now().plus(Duration.ofMinutes(15));
             var raw = retained(storage, stage, profile, horizon.plusSeconds(60), "raw", "raw-labels");
             var derived = retained(storage, stage, profile, horizon.plusSeconds(60), "corrected", "corrected-labels");
@@ -437,20 +415,11 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                     assertThat(rows.next()).isFalse();
                 }
                 var db = processes.metadataDataSource();
-                var profiles = new JdbcStorageProfileRegistry(db);
-                assertThat(profiles.createIfAbsent(storage.sourceProfile())).isTrue();
-                var grants = new JdbcGrantStore(db);
-                for (Privilege privilege : List.of(Privilege.READ_STORAGE_PROFILE, Privilege.VIEW_STORAGE_PROFILE)) {
-                    grants.addGrant(PrivilegeGrant.of("spec_process_operator", privilege, "STORAGE_PROFILE",
-                            IndependentStageStorage.PROFILE, null, null, null));
-                }
+                var files = processes.stageAuthority();
+                var profile = files.profile(storage.sourceProfile(), "spec_process_operator");
                 processes.command("CREATE EXTERNAL STAGE spec_catalog.default.landing URL = '"
                         + storage.stageLocation() + "' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE + "'", FLIGHT);
-                grants.addGrant(PrivilegeGrant.of("spec_process_operator", Privilege.USAGE_STAGE,
-                        "STAGE", "spec_catalog", "default", "landing", null));
-                var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE, "spec_catalog", "default", "landing")
-                        .orElseThrow();
-                var profile = profiles.getCurrentRevision(IndependentStageStorage.PROFILE).orElseThrow();
+                var stage = files.stage("landing", "spec_process_operator");
                 var horizon = Instant.now().plus(Duration.ofMinutes(15));
                 var original = List.of(
                         retained(storage, stage, profile, horizon.plusSeconds(60), "document-a", "Red apples and trees"),

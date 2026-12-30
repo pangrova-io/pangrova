@@ -1,0 +1,902 @@
+package org.pangrova.metastore.client;
+
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.LiveFileAuthority.Grant;
+import org.pangrova.metastore.client.SourceBootstrapCodec.Row;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
+
+/** Signed directory and individually enrolled process identities for a single isolated process suite. */
+public final class LiveProcessAuthority implements LiveQueryHostScenario.CatalogSeed {
+    private final DataInputStream requests = new DataInputStream(System.in);
+    private final DataOutputStream replies = new DataOutputStream(System.out);
+    private final Map<String, MetaClientConfig> coordinators = new HashMap<>();
+    private final Map<String, WorkerProcessIdentity> workers = new HashMap<>();
+    private final Map<String, CoordinatorProcessIdentity> coordinatorIds = new HashMap<>();
+    private MetaRoute registry;
+    private MetaRoute source;
+    private MetaRoute execution;
+    private final Map<String, LiveQueryHostScenario.Deployment> deployments = new HashMap<>();
+
+    private LiveProcessAuthority() {}
+
+    public static void main(String[] args) throws Exception {
+        var authority = new LiveProcessAuthority();
+        System.setOut(System.err);
+        var scenario = new LiveQueryHostScenario<>(args[1], args[2], args[3], args[4],
+                false, true, false, Optional.of(authority), new LiveQueryHostScenario.Fleet<Void>(authority));
+        RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
+    }
+
+    private List<String> names() throws IOException {
+        var result = new ArrayList<String>();
+        for (int remaining = requests.readUnsignedShort(); remaining > 0; remaining--) result.add(requests.readUTF());
+        return List.copyOf(result);
+    }
+
+    @Override public List<Row> initialRows() throws IOException {
+        var rows = new ArrayList<Row>();
+        rows.add(SourceBootstrapCodec.aclAuthorizationRevision(1));
+        int concurrent = requests.readInt();
+        var tenant = requests.readUTF();
+        var user = requests.readUTF();
+        var catalogs = names();
+        var schemas = names();
+        var models = names();
+        var limits = new TenantQueryLimits(concurrent, 2, 100, 40L << 30);
+        rows.add(SourceBootstrapCodec.aclTenant(tenant, true, catalogs, schemas, limits));
+        rows.add(SourceBootstrapCodec.sessionTenantRoster(tenant));
+        var grants = new ArrayList<Grant>();
+        long next = 1;
+        for (var catalog : catalogs) grants.add(new Grant(next++, "ALL", "CATALOG", List.of(catalog)));
+        for (var model : models) {
+            grants.add(new Grant(next++, "MANAGE_MODEL", "MODEL", List.of(model)));
+            grants.add(new Grant(next++, "USAGE_MODEL", "MODEL", List.of(model)));
+        }
+        LiveFileAuthority.addRole(rows, tenant, user, true, "spec_process_operator", grants);
+        LiveFileAuthority.addRole(rows, tenant, requests.readUTF(), true, "spec_admin", List.of());
+        if (requests.readBoolean()) {
+            String writer = requests.readUTF();
+            var exact = new Grant(next++, "INSERT", "TABLE", List.of(requests.readUTF(), "default", requests.readUTF()));
+            LiveFileAuthority.addRole(rows, tenant, writer, false, "spec_target_insert", List.of(exact));
+        }
+        if (requests.readBoolean()) {
+            var secondTenant = requests.readUTF();
+            rows.add(SourceBootstrapCodec.aclTenant(secondTenant, true, catalogs, schemas, limits));
+            rows.add(SourceBootstrapCodec.sessionTenantRoster(secondTenant));
+            for (int index = 0; index < 2; index++) {
+                var peer = new ArrayList<Grant>();
+                for (var grant : grants) peer.add(new Grant(next++, grant.privilege(), grant.type(), grant.names()));
+                LiveFileAuthority.addRole(rows, secondTenant, requests.readUTF(), index == 0, "spec_peer_" + index, peer);
+            }
+        }
+        return List.copyOf(rows);
+    }
+
+    @Override public Optional<Row> prepareReadPolicy() { return Optional.empty(); }
+
+    @Override public void create(CoordinatorMembershipSession session, MetaRoute source, MetaRoute execution,
+            MetaClient coordinator, MetaClient issuer, MetaClient provider) {
+        this.source = source;
+        this.execution = execution;
+    }
+
+    @Override public void verifyRestart(CoordinatorMembershipSession reader, MetaClient coordinator,
+            MetaRoute route, Runnable revokeReader) {
+        throw new IllegalStateException("Independent processes own their restart");
+    }
+
+    @FunctionalInterface
+    interface Enrollment {
+        void issue(String name, int sequence, boolean worker) throws Exception;
+    }
+
+    void serve(Enrollment enrollment) throws Exception {
+        int sequence = 0;
+        while (true) {
+            int command = requests.read();
+            switch (command) {
+                case -1 -> { return; }
+                case 1, 2 -> enrollment.issue(requests.readUTF(), ++sequence, command == 2);
+                case 3 -> usage();
+                case 4 -> worker();
+                case 60 -> paimon();
+                case 61 -> {
+                    var enrolled = coordinators.get(requests.readUTF());
+                    if (enrolled == null) throw new IOException("Missing compaction observer");
+                    try (var client = new MetaClient(enrolled)) {
+                        new LiveProcessCompaction(client, source, execution, replies).page(requests);
+                    }
+                }
+                case 5 -> catalog(false);
+                case 50 -> catalog(true);
+                case 40 -> stream();
+                case 41 -> publication();
+                case 42 -> eventHead();
+                case 43 -> generationReports();
+                case 44 -> datasetEvidence();
+                case 30, 33 -> history(command == 33);
+                case 31 -> securityEvents();
+                case 32 -> shuffle();
+                case 20, 21, 22, 23, 24, 25, 26 -> files(command);
+                default -> throw new IOException("Unexpected process command");
+            }
+            replies.flush();
+        }
+    }
+
+    private void icebergObject(TransferObject member) throws IOException {
+        var revision = member.revision();
+        replies.writeUTF(revision.provider().name());
+        replies.writeUTF(revision.scopeSha256());
+        replies.writeUTF(revision.objectKey());
+        replies.writeUTF(revision.versionId());
+        replies.writeLong(revision.sizeBytes());
+        replies.writeUTF(member.contentSha256());
+    }
+
+    private void worker() throws IOException {
+        var coordinator = coordinators.get(requests.readUTF());
+        var id = requests.readUTF();
+        if (coordinator == null || !workers.containsKey(id)) throw new IOException("Missing enrolled process");
+        try (var client = new MetaClient(coordinator);
+                var discovery = client.registryDiscovery(registry, 1, 512 * 1024, 16,
+                        4 * 1024 * 1024, Duration.ofSeconds(30))) {
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5));
+            var roster = discovery.resync(end);
+            var member = roster.members().get(id);
+            if (member == null || member.transportFenced()
+                    || member.lease().lifecycle() != WorkerRegistryWatchProjection.Lifecycle.READY
+                    || !member.lease().expiresAt().isAfter(roster.cut().observedAt())
+                    || !workers.get(id).equals(member.registration().registration().getIdentity())) {
+                replies.writeBoolean(false);
+                return;
+            }
+            var sample = discovery.readWorkerTelemetry(member, end);
+            if (sample.isEmpty() || sample.get().availableMemoryBytes() <= 0
+                    || !"NONE".equals(sample.get().memoryPressure()) || discovery.selected().isEmpty()) {
+                replies.writeBoolean(false);
+                return;
+            }
+            replies.writeBoolean(true);
+            replies.writeLong(member.lease().staticRevision());
+            member.registration().registration().writeDelimitedTo(replies);
+        }
+    }
+
+    private void files(int command) throws IOException {
+        var id = coordinatorIds.get(requests.readUTF());
+        if (id == null) throw new IOException("Missing enrolled file authority");
+        try (var client = new MetaClient(coordinators.get(id.getCoordinatorId()))) {
+            var limit = Duration.ofSeconds(5);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var workflow = MetaCallDeadline.start(end, limit);
+            var enrollment = client.coordinatorMembershipClient(registry, id).readEnrollment(end, workflow);
+            if (!enrollment.hasEnrollment()) throw new IOException("File authority enrollment missing");
+            var member = enrollment.getEnrollment();
+            var actor = new SourceCoordinatorActor(member.getCertificateSha256().toByteArray(),
+                    member.getEnrollmentRevision(), id.getCoordinatorId(), id.getIncarnation());
+            var files = client.fileRegistryAuthority(source);
+            if (command == 24) {
+                var store = client.tableMaintenance(source);
+                var key = java.util.UUID.fromString(requests.readUTF());
+                var encoded = requests.readBoolean()
+                        ? store.summary(key, end, workflow) : store.run(key, end, workflow);
+                workflow.requireLive();
+                replies.writeBoolean(encoded.isPresent());
+                if (encoded.isPresent()) {
+                    var frame = encoded.orElseThrow();
+                    replies.writeInt(frame.size());
+                    frame.writeTo(replies);
+                }
+            } else if (command == 20) {
+                var name = requests.readUTF();
+                var type = org.pangrova.common.enums.StorageType.valueOf(requests.readUTF());
+                var bucket = requests.readUTF();
+                var prefix = requests.readUTF();
+                var endpoint = requests.readUTF();
+                var region = requests.readUTF();
+                var options = new HashMap<String, String>();
+                for (int n = requests.readUnsignedShort(); n > 0; n--) {
+                    if (options.put(requests.readUTF(), requests.readUTF()) != null) {
+                        throw new IOException("Duplicate storage option");
+                    }
+                }
+                var profile = new SourceFileRegistryIntentCodec.StorageProfile(name, type, bucket, prefix,
+                        endpoint, region, options);
+                var change = MetadataConfirmedWriteRequest.storageProfileDefinition(
+                        new org.pangrova.metastore.api.MetadataWriteSchema("storage-profile", "definition", 1),
+                        actor, new SourceFileRegistryIntentCodec.CreateIfAbsent(profile),
+                        SourceFileRegistryIntentCodec.newOperationId(), end);
+                if (!(files.mutateStorageProfile(change, workflow) instanceof FileRegistryAuthorityClient.Applied<?> applied)
+                        || !applied.changed()) throw new IOException("Failed to create original profile");
+                var read = files.findStorageProfileCurrent(name, end, workflow);
+                if (!(read instanceof FileRegistryAuthorityClient.Found<FileRegistryAuthorityClient.StorageProfileSnapshot> current)
+                        || !current.value().equals(applied.value())) throw new IOException("Profile replaced");
+                replies.writeUTF(current.value().incarnationId().toString());
+                replies.writeLong(current.value().revision());
+            } else if (command == 21) {
+                var stage = files.findFileSpaceByName(SourceFileRegistryIntentCodec.SpaceType.STAGE,
+                        requests.readUTF(), requests.readUTF(), requests.readUTF(), end, workflow);
+                if (!(stage instanceof FileRegistryAuthorityClient.Found<FileRegistryAuthorityClient.FileSpaceSnapshot> row)) {
+                    throw new IOException("Stage unavailable");
+                }
+                var value = row.value();
+                replies.writeUTF(value.id().toString());
+                replies.writeBoolean(value.external());
+                replies.writeUTF(value.storageProfile());
+                replies.writeUTF(value.location());
+                replies.writeUTF(value.managedRoot());
+                replies.writeBoolean(value.directoryEnabled());
+                replies.writeUTF(value.comment());
+                replies.writeUTF(value.owner());
+                replies.writeUTF(value.createdAt().toString());
+                replies.writeUTF(value.updatedAt().toString());
+            } else {
+                var principal = requests.readUTF();
+                var tenant = requests.readUTF();
+                var catalogName = requests.readUTF();
+                var schema = requests.readUTF();
+                var table = requests.readUTF();
+                var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT,
+                        catalogName, schema, table);
+                var acl = client.sourceCatalogAuthority(source).readCatalogAcl(tenant, principal,
+                        Optional.of(check), OptionalLong.empty(), end, workflow);
+                if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
+                        || !current.observation().authorized()) throw new IOException("Lance target is not authorized");
+                var catalog = current.observation().findCatalog(catalogName).orElseThrow();
+                if (command == 26) {
+                    var target = new IcebergInputReader.Target(tenant, principal,
+                            current.observation().authorizationRevision(), catalogName, catalog.incarnation(),
+                            catalog.revision(), schema, table);
+                    var result = client.managedIcebergCatalogAuthority(source).inputs().read(target,
+                            Optional.empty(), Optional.empty(), Optional.empty(), end, workflow);
+                    if (!(result instanceof IcebergInputReader.Input input)) {
+                        throw new IOException("No authorized Iceberg head");
+                    }
+                    current.requireLive();
+                    replies.writeUTF(catalog.incarnation());
+                    replies.writeLong(catalog.revision());
+                    replies.writeUTF(input.uuid().toString());
+                    replies.writeLong(input.snapshot().snapshotId());
+                    replies.writeLong(input.snapshot().headRevision());
+                    replies.writeUTF(input.snapshot().headSha256());
+                    replies.writeUTF(input.table().location());
+                    replies.writeUTF(input.table().metadataLocation());
+                    icebergObject(new TransferObject(input.metadata(), input.metadataSha256()));
+                    replies.writeInt(input.members().size());
+                    for (var member : input.members()) icebergObject(member.object());
+                    return;
+                }
+                if (command == 25) {
+                    var scope = new ExternalRegistrationClient.Scope(principal,
+                            current.observation().authorizationRevision(), tenant, catalogName,
+                            catalog.incarnation(), catalog.revision(), schema, table);
+                    var result = files.externalRegistrations().select(scope, end, workflow, current::requireLive);
+                    current.requireLive();
+                    if (result instanceof FileRegistryAuthorityClient.Missing<ExternalRegistrationClient.Publication>) {
+                        replies.writeInt(0);
+                    } else if (result instanceof FileRegistryAuthorityClient.Found<ExternalRegistrationClient.Publication> found) {
+                        var record = found.value().registration();
+                        var snapshot = record.snapshot();
+                        replies.writeInt(record.evidence().size());
+                        record.evidence().writeTo(replies);
+                        replies.writeUTF(record.id().toString());
+                        replies.writeUTF(snapshot.tenant());
+                        replies.writeUTF(snapshot.datasetUri());
+                        replies.writeLong(snapshot.version());
+                        replies.writeUTF(snapshot.manifestPath());
+                        snapshot.manifestSha256().writeTo(replies);
+                        snapshot.schemaSha256().writeTo(replies);
+                    } else {
+                        throw new IOException("External registration cannot be confirmed");
+                    }
+                    return;
+                }
+                var target = new LanceDeclarationClient.Name(tenant, principal, current.observation().authorizationRevision(),
+                        catalogName, catalog.incarnation(), catalog.revision(), schema, table);
+                var declarations = client.sourcePublicationAuthority(source).lanceDeclarations();
+                var head = declarations.read(actor, target, end, workflow);
+                var snapshot = command == 23 ? declarations.originalMembers(actor, target, head, end, workflow) : null;
+                current.requireLive();
+                replies.writeUTF(head.uuid().toString());
+                replies.writeUTF(head.physicalId());
+                replies.writeUTF(catalog.incarnation());
+                replies.writeLong(catalog.revision());
+                replies.writeLong(head.version());
+                if (snapshot != null) {
+                    var parent = head.parent().orElseThrow();
+                    current.requireLive();
+                    replies.writeUTF(head.uri());
+                    replies.writeUTF(head.storageScope());
+                    replies.writeLong(head.generation());
+                    replies.writeLong(head.rows());
+                    replies.writeUTF(java.util.HexFormat.of().formatHex(head.schema().toByteArray()));
+                    replies.writeUTF(parent.fingerprint());
+                    exact(parent.manifest());
+                    replies.writeInt(snapshot.data().size());
+                    for (var row : snapshot.data()) exact(row);
+                }
+            }
+        }
+    }
+
+    private void generationReports() throws IOException {
+        var coordinator = coordinators.get(requests.readUTF());
+        if (coordinator == null) throw new IOException("Missing generation Coordinator");
+        String principal = requests.readUTF();
+        String tenant = requests.readUTF();
+        String job = requests.readUTF();
+        try (var client = new MetaClient(coordinator)) {
+            var limit = Duration.ofSeconds(30);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var budget = MetaCallDeadline.start(end, limit);
+            var catalogs = client.sourceCatalogAuthority(source);
+            var membership = catalogs.readTenantMembership(principal, OptionalLong.empty(), end, budget);
+            if (!(membership instanceof SourceCatalogAuthorityClient.ActiveTenantMembership active)
+                    || !tenant.equals(active.tenant())) throw new IOException("Unexpected generation tenant");
+            var jobs = client.generationJobs(source);
+            var work = jobs.work(tenant, job, end, budget).orElseThrow();
+            var original = work.original();
+            if (!tenant.equals(original.tenant()) || !job.equals(original.job())
+                    || !principal.equals(original.principal()) || !"EXPORT".equals(original.executionKind())) {
+                throw new IOException("Unexpected original generation submission");
+            }
+            var published = work.publication().orElseThrow();
+            var pages = work.initial();
+            if (pages.isEmpty() || pages.size() != original.pages().size()) {
+                throw new IOException("Incomplete generation stage");
+            }
+            var receipts = new java.util.ArrayList<GenerationClient.Completion>();
+            for (int rank = 0; rank < pages.size(); rank++) {
+                receipts.add(jobs.completion(work, rank, end, budget).orElseThrow());
+            }
+            var grants = new java.util.ArrayList<SourceCatalogAuthorityClient.VerifiedCatalogAcl>();
+            for (var access : original.permissions()) {
+                if (!access.privilege().equals("SELECT")) continue;
+                var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT,
+                        access.catalog(), access.schema(), access.table());
+                var acl = catalogs.readCatalogAcl(tenant, principal, Optional.of(check),
+                        OptionalLong.of(active.authorizationRevision()), end, budget);
+                if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
+                        || !current.observation().authorized()) throw new IOException("Export input revoked");
+                grants.add(current);
+            }
+            if (grants.isEmpty()) throw new IOException("Missing export sources");
+            active.requireLive();
+            for (var grant : grants) grant.requireLive();
+            replies.writeUTF(published.reports());
+            replies.writeInt(pages.size());
+            for (int rank = 0; rank < pages.size(); rank++) {
+                var page = pages.get(rank);
+                var receipt = receipts.get(rank);
+                replies.writeInt(page.stage());
+                replies.writeInt(page.partition());
+                replies.writeInt(receipt.attempt().size());
+                receipt.attempt().writeTo(replies);
+                replies.writeInt(receipt.report().size());
+                receipt.report().writeTo(replies);
+            }
+        }
+    }
+
+    private void publication() throws IOException {
+        var coordinator = coordinators.get(requests.readUTF());
+        if (coordinator == null) throw new IOException("Missing publication Coordinator");
+        String principal = requests.readUTF();
+        String tenant = requests.readUTF();
+        var name = new MaterializationAuthorityClient.Name(requests.readUTF(), requests.readUTF(), requests.readUTF());
+        try (var client = new MetaClient(coordinator)) {
+            var limit = Duration.ofSeconds(5);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var budget = MetaCallDeadline.start(end, limit);
+            var membership = client.sourceCatalogAuthority(source).readTenantMembership(principal,
+                    OptionalLong.empty(), end, budget);
+            if (!(membership instanceof SourceCatalogAuthorityClient.ActiveTenantMembership active)
+                    || !tenant.equals(active.tenant())) throw new IOException("Missing publication tenant");
+            var scope = new MaterializationAuthorityClient.Scope(tenant, principal, active.authorizationRevision(), 0);
+            var result = client.materializationAuthority(source).publications(scope, Optional.empty(), end, budget);
+            if (!(result instanceof MaterializationAuthorityClient.Observation view)) {
+                throw new IOException("Materialization directory unavailable");
+            }
+            var row = view.declarations().stream().filter(d -> d.name().equals(name)).findFirst();
+            var published = view.heads().stream().filter(h -> h.name().equals(name)).findFirst();
+            active.requireLive();
+            if (row.isEmpty()) {
+                if (published.isPresent()) throw new IOException("Orphan publication");
+                replies.writeBoolean(false);
+                return;
+            }
+            var declaration = row.orElseThrow();
+            var generation = declaration.active().map(MaterializationAuthorityClient.ActiveGeneration::id);
+            if (published.isPresent()) throw new IOException("Conflicting publication identity");
+            budget.requireLive();
+            replies.writeBoolean(true);
+            replies.writeUTF(declaration.incarnation().toString());
+            replies.writeLong(declaration.epoch());
+            replies.writeBoolean(declaration.suspended());
+            replies.writeLong(view.revision());
+            replies.writeUTF(generation.map(java.util.UUID::toString).orElse(""));
+            replies.writeUTF(declaration.digest());
+            if (declaration.active().isPresent()) {
+                var selected = declaration.active().orElseThrow();
+                replies.writeUTF(selected.commitFingerprint());
+                replies.writeUTF(selected.physicalTableUuid().toString());
+                replies.writeUTF(selected.metadataLocationSha256());
+                replies.writeLong(selected.revision());
+                replies.writeUTF(selected.publishedAt().toString());
+                replies.writeInt(declaration.sources().size());
+                for (int i = 0; i < declaration.sources().size(); i++) {
+                    var input = declaration.sources().get(i);
+                    replies.writeUTF(input.name().catalog());
+                    replies.writeUTF(input.name().schema());
+                    replies.writeUTF(input.name().table());
+                    replies.writeUTF(input.tableUuid().toString());
+                    replies.writeLong(selected.sourceHeadRevisions().get(i));
+                }
+            }
+        }
+    }
+
+    private void eventHead() throws IOException {
+        var id = coordinatorIds.get(requests.readUTF());
+        if (id == null) throw new IOException("Missing event Coordinator");
+        String principal = requests.readUTF();
+        String tenant = requests.readUTF();
+        String catalog = requests.readUTF();
+        String schema = requests.readUTF();
+        String table = requests.readUTF();
+        try (var client = new MetaClient(coordinators.get(id.getCoordinatorId()))) {
+            var limit = Duration.ofSeconds(5);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var budget = MetaCallDeadline.start(end, limit);
+            var enrollment = client.coordinatorMembershipClient(registry, id).readEnrollment(end, budget);
+            if (!enrollment.hasEnrollment()) throw new IOException("Missing event enrollment");
+            var member = enrollment.getEnrollment();
+            var actor = new SourceCoordinatorActor(member.getCertificateSha256().toByteArray(),
+                    member.getEnrollmentRevision(), id.getCoordinatorId(), id.getIncarnation());
+            var acl = client.sourceCatalogAuthority(source).readCatalogAcl(tenant, principal, Optional.of(
+                    new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, catalog, schema, table)),
+                    OptionalLong.empty(), end, budget);
+            if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
+                    || !current.observation().authorized()) throw new IOException("Unauthorized event catalog");
+            var deployment = current.observation().findCatalog(catalog).orElseThrow();
+            var request = org.pangrova.protocol.meta.v1.ReadRealtimeEventPublicationRequest.newBuilder()
+                    .setTenant(tenant).setPrincipal(principal).setCatalog(catalog).setSchema(schema).setTable(table)
+                    .setCatalogIncarnation(deployment.incarnation()).setCatalogRevision(deployment.revision())
+                    .setResolveAuthorizationRevision(current.observation().authorizationRevision()).build();
+            var observation = client.streamDefinitions(source).eventPostings()
+                    .read(new RealtimeEventPostingClient.Call(actor, end, budget), request);
+            current.requireLive();
+            observation.writeDelimitedTo(replies);
+        }
+    }
+
+    private void stream() throws IOException {
+        var coordinator = coordinators.get(requests.readUTF());
+        if (coordinator == null) throw new IOException("Missing stream Coordinator");
+        String principal = requests.readUTF();
+        String tenant = requests.readUTF();
+        String name = requests.readUTF();
+        String through = requests.readUTF();
+        try (var client = new MetaClient(coordinator)) {
+            var limit = Duration.ofSeconds(5);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var budget = MetaCallDeadline.start(end, limit);
+            var selection = client.sourceCatalogAuthority(source).readTenantMembership(principal,
+                    OptionalLong.empty(), end, budget);
+            if (!(selection instanceof SourceCatalogAuthorityClient.ActiveTenantMembership active)
+                    || !active.tenant().equals(tenant)) {
+                throw new IOException("Stream tenant is not the selected membership");
+            }
+            var scope = new StreamDefinitionClient.Scope(tenant, principal, active.authorizationRevision());
+            var streams = client.streamDefinitions(source);
+            var selected = streams.read(scope, Optional.of(name), end, budget);
+            if (selected.isEmpty()) {
+                active.requireLive();
+                replies.writeBoolean(false);
+                return;
+            }
+            if (selected.size() != 1 || !selected.get(0).name().equals(name)) {
+                throw new IOException("Unexpected stream selection");
+            }
+            var definition = selected.get(0);
+            org.pangrova.protocol.meta.v1.StreamCommitPage page = null;
+            if (!through.isEmpty()) {
+                var exact = streams.readEvent(scope, through, end, budget).orElseThrow();
+                if (!definition.equals(exact.definition())) throw new IOException("Event stream changed");
+                page = exact.page();
+            } else if (definition.progress().isPresent()) {
+                page = streams.readCommits(scope, definition, Optional.empty(), 0, end, budget);
+            }
+            active.requireLive();
+            replies.writeBoolean(true);
+            replies.writeUTF(definition.checkpoint().toString());
+            replies.writeLong(definition.epoch());
+            replies.writeBoolean(definition.suspended());
+            replies.writeUTF(definition.table().catalog());
+            replies.writeUTF(definition.table().schema());
+            replies.writeUTF(definition.table().table());
+            replies.writeBoolean(definition.enrollment().isPresent());
+            if (definition.enrollment().isPresent()) definition.enrollment().orElseThrow().writeDelimitedTo(replies);
+            replies.writeBoolean(page != null);
+            if (page != null) {
+                definition.progress().orElseThrow().writeDelimitedTo(replies);
+                page.writeDelimitedTo(replies);
+            }
+        }
+    }
+
+    private void paimon() throws IOException {
+        var coordinator = coordinators.get(requests.readUTF());
+        if (coordinator == null) throw new IOException("Missing Paimon Coordinator");
+        var actor = requests.readUTF();
+        var tenant = requests.readUTF();
+        var catalog = requests.readUTF();
+        var incarnation = requests.readUTF();
+        var revision = requests.readLong();
+        var schema = requests.readUTF();
+        var table = requests.readUTF();
+        long snapshot = requests.readLong();
+        if (snapshot < 0) throw new IOException("Invalid snapshot");
+        try (var client = new MetaClient(coordinator)) {
+            var budget = Duration.ofSeconds(15);
+            var end = MetaCallDeadline.absoluteAfter(budget);
+            var workflow = MetaCallDeadline.start(end, budget);
+            var authority = client.paimonCatalog(source);
+            var visible = authority.read(tenant, actor, catalog, incarnation, revision, schema, table,
+                    PaimonCatalogClient.SchemaPurpose.DESCRIBE, end, workflow);
+            boolean historical = snapshot > 0 && visible.parentSnapshot() != snapshot;
+            var row = historical ? authority.dataset(tenant, actor, catalog, incarnation, revision, schema, table,
+                    snapshot, end, workflow) : visible;
+            var original = row.published().map(head -> historical
+                    ? authority.datasetOriginal(row, end, workflow) : authority.retained(row, end, workflow));
+            workflow.requireLive();
+            replies.writeUTF(row.uuid().toString());
+            replies.writeUTF(row.root());
+            replies.writeUTF(row.storageNamespaceSha256());
+            replies.writeUTF(row.reference().toString());
+            replies.writeLong(row.schemaId());
+            replies.writeUTF(row.fingerprint());
+            replies.writeUTF(row.schemaSha256());
+            replies.writeInt(row.schemaJson().length);
+            replies.write(row.schemaJson());
+            replies.writeBoolean(original.isPresent());
+            if (original.isEmpty()) return;
+            var head = row.published().orElseThrow();
+            var proposal = original.get().proposal();
+            replies.writeLong(head.snapshot());
+            replies.writeUTF(head.reference().toString());
+            replies.writeUTF(head.parent().toString());
+            replies.writeUTF(head.fingerprint());
+            replies.writeUTF(head.requestDigest());
+            replies.writeUTF(head.membership());
+            replies.writeBoolean(head.compact());
+            replies.writeInt(head.requestSize());
+            replies.write(proposal.requestWire());
+            replies.writeInt(head.members());
+            for (var member : original.get().members()) {
+                replies.writeUTF(member.uri());
+                replies.writeUTF(member.version());
+                replies.writeLong(member.bytes());
+                replies.writeUTF(member.sha256());
+            }
+        }
+    }
+
+    private void catalog(boolean modelGrants) throws IOException {
+        var coordinator = coordinators.get(requests.readUTF());
+        if (coordinator == null) throw new IOException("Missing registered Coordinator");
+        String principal = requests.readUTF();
+        String tenant = requests.readUTF();
+        String name = requests.readUTF();
+        try (var client = new MetaClient(coordinator)) {
+            var limit = Duration.ofSeconds(5);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var target = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, name, null, null);
+            var result = client.sourceCatalogAuthority(source).readCatalogAcl(tenant, principal,
+                    Optional.of(target), OptionalLong.empty(), end, MetaCallDeadline.start(end, limit));
+            if (!(result instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
+                    || !current.observation().authorized()) {
+                throw new IOException("No authorized catalog deployment for " + name);
+            }
+            if (modelGrants) {
+                var grants = current.observation().grants().roles().stream()
+                        .filter(row -> row.role().equals("spec_process_operator")).findFirst().orElseThrow()
+                        .grants().stream().filter(grant -> grant.objectType().equals("MODEL")).toList();
+                current.requireLive();
+                replies.writeInt(grants.size());
+                for (var grant : grants) {
+                    replies.writeUTF(grant.catalog());
+                    replies.writeUTF(grant.privilege());
+                    replies.writeBoolean(grant.withGrantOption());
+                }
+                return;
+            }
+            var selected = current.observation().findCatalog(name).orElseThrow();
+            current.requireLive();
+            replies.writeUTF(selected.provider());
+            replies.writeUTF(selected.incarnation());
+            replies.writeLong(selected.revision());
+        }
+    }
+
+    private void shuffle() throws IOException {
+        String name = requests.readUTF();
+        String id = requests.readUTF();
+        var deployment = deployments.get(name);
+        var identity = coordinatorIds.get(name);
+        if (deployment == null || identity == null) throw new IOException("Missing enrolled shuffle reader");
+        try (var reader = new MetaClient(deployment.coordinator())) {
+            var budget = Duration.ofSeconds(10);
+            var end = MetaCallDeadline.absoluteAfter(budget);
+            var workflow = MetaCallDeadline.start(end, budget);
+            var observed = reader.coordinatorMembershipClient(registry, identity).readEnrollment(end);
+            var enrolled = observed.getEnrollment();
+            var grant = reader.readCurrentExecutionAnchor(execution, id, end, OptionalLong.empty());
+            if (!enrolled.hasMemberFence() || !enrolled.getMemberFence().getIdentity().equals(identity)
+                    || grant.isEmpty() || !name.equals(grant.get().ownerId())
+                    || !identity.getIncarnation().equals(grant.get().ownerIncarnation())) {
+                replies.writeBoolean(false);
+                return;
+            }
+            var route = reader.resolveScopeRoute(deployment.root(),
+                    com.google.protobuf.ByteString.copyFromUtf8("system/shuffle-custody/v1"), end);
+            var custody = SelectedMetaScope.bind(reader, MetaWireCodec.encodeRoute(route));
+            var owners = SelectedMetaScope.bind(reader, MetaWireCodec.encodeRoute(execution));
+            var proof = custody.shuffleProof(owners, grant.get(), enrolled.getEnrollmentRevision(), end, workflow);
+            var frame = proof.empty() ? org.pangrova.protocol.meta.v1.ShuffleRecoveryEvidence.getDefaultInstance()
+                    : proof.evidence();
+            workflow.requireLive();
+            replies.writeBoolean(true);
+            replies.writeLong(grant.get().fencingToken());
+            replies.writeUTF(proof.event().toString());
+            frame.writeDelimitedTo(replies);
+        }
+    }
+
+    private void history(boolean write) throws IOException {
+        var deployment = deployments.get(requests.readUTF());
+        if (deployment == null) throw new IOException("Missing enrolled query reader");
+        var subject = new SourceIssuerIntentCodec.Owner(requests.readUTF(), requests.readUTF());
+        String id = requests.readUTF();
+        boolean audit = requests.readBoolean();
+        try (var issuer = deployment.connect(deployment.issuer());
+                var provider = deployment.connect(deployment.provider())) {
+            var budget = Duration.ofSeconds(5);
+            var end = MetaCallDeadline.absoluteAfter(budget);
+            var workflow = MetaCallDeadline.start(end, budget);
+            var session = issuer.sourceIssuerAuthority(source);
+            var journal = issuer.queryJournalAuthority(execution);
+            var storage = provider.queryJournalAuthority(execution);
+            var actor = session.currentIssuerActor(end, workflow);
+            var objectReader = storage.currentProviderActor(end, workflow);
+            var selected = audit
+                    ? journal.readTerminalAudit(session, subject, id, actor, storage, objectReader, end, workflow)
+                    : journal.readQueryHistory(session, subject, id, actor, storage, objectReader, end, workflow);
+            if (!(selected instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted)) {
+                replies.writeBoolean(false);
+                replies.writeUTF(selected.getClass().getSimpleName());
+                return;
+            }
+            var result = storage.redeemAcceptedFrame(accepted, objectReader, end, workflow);
+            if (!(result instanceof QueryJournalAuthorityClient.VerifiedAcceptedFrame frame)) {
+                replies.writeBoolean(false);
+                replies.writeUTF(result.getClass().getSimpleName());
+                return;
+            }
+            var record = accepted.record();
+            var owner = record.owner();
+            if (!owner.queryId().equals(id) || !record.subject().equals(subject) || !record.equals(frame.record())) {
+                throw new IOException("Unexpected query journal identity");
+            }
+            if (write) {
+                if (audit || record.terminal().isEmpty()) throw new IOException("Expected retained write history");
+                var originals = frame.committedWriteOriginals(workflow).orElseThrow();
+                var policy = frame.observation().getProviderPolicy();
+                var original = originals.redo();
+                var ref = original.reference();
+                var version = ref.revision();
+                var scope = java.util.HexFormat.of().formatHex(policy.getProviderScopeSha256().toByteArray());
+                QueryJournalIntentCodec.providerTarget(policy.getExactKeyPrefix(), scope, version.provider(), id,
+                        original.eventId(), ref).requireMatches(ref, policy.getMaximumEventBytes());
+                storage.requireProviderActor(objectReader, workflow);
+                frame.requireLive(workflow);
+                replies.writeBoolean(true);
+                replies.writeUTF(id);
+                replies.writeUTF(owner.coordinatorId());
+                replies.writeUTF(owner.coordinatorIncarnation());
+                replies.writeLong(owner.originalFence());
+                replies.writeUTF(originals.receipt().commitFingerprint());
+                replies.writeInt(original.canonicalEvent().size());
+                original.canonicalEvent().writeTo(replies);
+                replies.writeUTF(version.provider().name());
+                replies.writeUTF(version.scopeSha256());
+                replies.writeUTF(version.objectKey());
+                replies.writeUTF(version.versionId());
+                replies.writeLong(version.sizeBytes());
+                replies.writeUTF(ref.contentSha256());
+                replies.writeLong(frame.remainingNanos(workflow));
+                replies.flush();
+                if (!requests.readBoolean()) return;
+                storage.requireProviderActor(objectReader, workflow);
+                frame.requireLive(workflow);
+                replies.writeBoolean(true);
+                return;
+            }
+            var retired = accepted.executionRetired(workflow);
+            frame.requireLive(workflow);
+            replies.writeBoolean(true);
+            replies.writeUTF(owner.queryId());
+            replies.writeUTF(owner.coordinatorId());
+            replies.writeUTF(owner.coordinatorIncarnation());
+            replies.writeLong(owner.originalFence());
+            replies.writeUTF(record.accepted().eventId().toString());
+            replies.writeLong(record.accepted().timestampMillis());
+            replies.writeUTF(record.originalKeySha256());
+            replies.writeUTF(record.originalScopedRequestSha256());
+            replies.writeBoolean(record.explicitKey());
+            replies.writeByte(retired.map(value -> value ? 1 : 0).orElse(-1));
+            var terminal = record.terminal();
+            replies.writeUTF(terminal.map(event -> java.util.Arrays.stream(QueryJournalIntentCodec.TerminalState.values())
+                    .filter(candidate -> candidate.tag() == event.state()).findFirst().orElseThrow().name())
+                    .orElse("QUEUED"));
+            replies.writeLong(terminal.map(QueryJournalAcceptedRecordCodec.TerminalEvent::timestampMillis).orElse(-1L));
+        }
+    }
+
+    private void securityEvents() throws IOException {
+        var coordinator = coordinators.get(requests.readUTF());
+        if (coordinator == null) throw new IOException("Missing enrolled audit reader");
+        var principal = requests.readUTF();
+        try (var client = new MetaClient(coordinator)) {
+            var budget = Duration.ofSeconds(5);
+            var end = MetaCallDeadline.absoluteAfter(budget);
+            var rows = client.securityAudit(source).list(new SecurityAuditClient.Filter(principal, null,
+                    null, null, 256), end, MetaCallDeadline.start(end, budget));
+            replies.writeInt(rows.size());
+            for (var row : rows) {
+                replies.writeUTF(row.id());
+                replies.writeUTF(row.type());
+                replies.writeLong(row.at().toEpochMilli());
+                replies.writeInt(row.body().size());
+                row.body().writeTo(replies);
+            }
+        }
+    }
+
+    private void usage() throws IOException {
+        var coordinator = coordinators.get(requests.readUTF());
+        if (coordinator == null) throw new IOException("Missing registered Coordinator");
+        var principal = requests.readUTF();
+        var tenant = requests.readUTF();
+        try (var client = new MetaClient(coordinator)) {
+            var limit = Duration.ofSeconds(5);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var result = client.sourceCatalogAuthority(source).readTenantExecutionCount(principal, tenant,
+                    OptionalLong.empty(), end, MetaCallDeadline.start(end, limit));
+            if (!(result instanceof SourceCatalogAuthorityClient.ActiveTenantMembership active)) {
+                throw new IOException("Tenant execution occupancy unavailable");
+            }
+            replies.writeInt(Math.toIntExact(active.activeExecutionCount().orElseThrow()));
+        }
+    }
+
+    void coordinator(String name, LiveQueryHostScenario.Deployment deployment) throws IOException {
+        settings(LiveQueryAuthority.describe(deployment));
+        var id = CoordinatorProcessIdentity.parseDelimitedFrom(requests);
+        if (id == null || !id.getCoordinatorId().equals(name)) throw new IOException("Coordinator identity changed");
+        deployment.enroll().accept(id);
+        coordinatorIds.put(name, id);
+        coordinators.put(name, deployment.coordinator());
+        deployments.put(name, deployment);
+        replies.writeBoolean(true);
+    }
+
+    void worker(String name, LiveQueryHostScenario.WorkerDeployment deployment) throws IOException {
+        var tls = deployment.worker();
+        var settings = LiveQueryAuthority.endpoint(tls, deployment.root());
+        settings.put("meta.client.worker.certificate-chain", tls.certificateChain().toString());
+        settings.put("meta.client.worker.private-key", tls.privateKey().toString());
+        settings.put("meta.client.worker.enrollment-ready-directory", deployment.directory().toString());
+        settings(settings);
+        var id = WorkerProcessIdentity.parseDelimitedFrom(requests);
+        if (id == null || !id.getWorkerId().equals(name)) throw new IOException("Worker identity changed");
+        deployment.enroll().accept(id);
+        workers.put(name, id);
+        registry = deployment.registry();
+        replies.writeBoolean(true);
+    }
+
+    private void settings(Map<String, String> values) throws IOException {
+        replies.writeInt(values.size());
+        for (var entry : values.entrySet()) {
+            replies.writeUTF(entry.getKey());
+            replies.writeUTF(entry.getValue());
+        }
+        replies.flush();
+    }
+
+    // Return the selected publication's own source hold, never a count across other tenants.
+    private void datasetEvidence() throws IOException {
+        var coordinator = coordinators.get(requests.readUTF());
+        if (coordinator == null) throw new IOException("Missing Dataset coordinator");
+        var principal = requests.readUTF();
+        var tenant = requests.readUTF();
+        var key = new TrainingDatasetClient.Key(tenant, requests.readUTF(), requests.readUTF(), requests.readUTF(),
+                requests.readLong());
+        var catalog = requests.readUTF();
+        var schema = requests.readUTF();
+        var table = requests.readUTF();
+        var sourceId = catalog + "." + schema + "." + table;
+        var readId = requests.readUTF();
+        try (var client = new MetaClient(coordinator)) {
+            var limit = Duration.ofSeconds(5);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var budget = MetaCallDeadline.start(end, limit);
+            var auth = client.sourceCatalogAuthority(source);
+            var selection = auth.readTenantMembership(principal, OptionalLong.empty(), end, budget);
+            if (!(selection instanceof SourceCatalogAuthorityClient.ActiveTenantMembership member)
+                    || !tenant.equals(member.tenant())) throw new IOException("Wrong Dataset tenant");
+            var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, catalog, schema, table);
+            var acl = auth.readCatalogAcl(tenant, principal, Optional.of(check),
+                    OptionalLong.of(member.authorizationRevision()), end, budget);
+            if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
+                    || !current.observation().authorized() || current.observation().findCatalog(catalog).isEmpty()) {
+                throw new IOException("Dataset source access denied");
+            }
+            var authority = client.sourcePublicationAuthority(source).trainingDatasets();
+            var observed = authority.find(key, end, budget).orElseThrow();
+            var row = observed.row();
+            if (!principal.equals(row.principal()) || !row.key().equals(key)
+                    || observed.authorizationRevision() != member.authorizationRevision()) {
+                throw new IOException("Dataset publication changed ownership or authorization");
+            }
+            var hold = row.holds().stream().filter(item -> item.source().equals(sourceId)).findFirst().orElseThrow();
+            if (hold.paimon().isPresent() && row.control().stage() != 6) {
+                var pin = hold.paimon().orElseThrow();
+                var inverse = authority.paimonOwner(pin.owner(), end, budget).orElseThrow();
+                if (!observed.row().equals(inverse.row()) || observed.revision() != inverse.revision()
+                        || inverse.authorizationRevision() != observed.authorizationRevision()) {
+                    throw new IOException("Paimon source owner no longer resolves to the same Dataset revision");
+                }
+            }
+            boolean drained = false;
+            if (!readId.isEmpty()) {
+                var lease = row.control().reads().stream().filter(read -> read.id().equals(readId)
+                        && read.principal().equals(principal)).findFirst().orElseThrow();
+                var exact = authority.findRead(readId, end, budget).orElseThrow();
+                drained = exact.retired() && lease.status() == 3 && exact.revision() == observed.revision()
+                        && exact.authorizationRevision() == observed.authorizationRevision() && row.equals(exact.row());
+            }
+            member.requireLive();
+            current.requireLive();
+            replies.writeInt(row.control().stage());
+            replies.writeUTF(hold.phase().name());
+            replies.writeUTF(java.util.HexFormat.of().formatHex(hold.identity().toByteArray()));
+            replies.writeInt(row.control().reads().size());
+            replies.writeBoolean(drained);
+            replies.writeBoolean(hold.paimon().isPresent());
+            if (hold.paimon().isPresent()) {
+                var pin = hold.paimon().orElseThrow();
+                replies.writeUTF(pin.owner());
+                replies.writeUTF(pin.table().toString());
+                replies.writeLong(pin.snapshot());
+                replies.writeUTF(pin.reference().toString());
+                replies.writeUTF(java.util.HexFormat.of().formatHex(pin.fingerprint().toByteArray()));
+            }
+        }
+    }
+}

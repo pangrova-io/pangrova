@@ -84,8 +84,7 @@ class WorkerHealthConfigurableThresholdsTest {
                 CoordinatorBootstrapConfig.FeatureFlags.allDisabled(),
                 new CoordinatorBootstrapConfig.QueryConfig(300, 10, 0),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                new CoordinatorBootstrapConfig.WorkerHealthConfig(5_000, 15_000, 2_000),
-                null, null, null);
+                new CoordinatorBootstrapConfig.WorkerHealthConfig(5_000, 15_000, 2_000), null, null);
 
         assertEquals(5_000, config.workerSuspectThresholdMs());
         assertEquals(15_000, config.workerDeadThresholdMs());

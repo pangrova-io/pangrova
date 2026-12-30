@@ -435,37 +435,16 @@ class RemoteShuffleByteEgressIntegrationTest extends ContainerTestBase {
                 .filter(type::isInstance).map(type::cast).toList();
     }
     private void assertDurableProducerCommits(int commits) {
-        try (var connection = service.backend().jdbc().getConnection();
-             var statement = connection.createStatement();
-             var rows = statement.executeQuery("SELECT count(*) FROM shuffle.shuffle_producer_commit")) {
-            assertThat(rows.next()).isTrue();
-            assertThat(rows.getInt(1)).isEqualTo(commits);
-        } catch (java.sql.SQLException failure) {
-            throw new IllegalStateException("Actual producer commit state read failed", failure);
-        }
+        assertThat(service.inventory(producer).commits()).isEqualTo(commits);
     }
 
     private void assertWriteReservations(int expected) {
-        try (var connection = service.backend().jdbc().getConnection();
-             var statement = connection.createStatement();
-             var rows = statement.executeQuery("SELECT count(*) FROM shuffle.shuffle_write_intent")) {
-            assertThat(rows.next()).isTrue();
-            assertThat(rows.getInt(1)).isEqualTo(expected);
-        } catch (java.sql.SQLException failure) {
-            throw new IllegalStateException("Actual write reservation state read failed", failure);
-        }
+        assertThat(service.inventory(producer).reservations()).isEqualTo(expected);
     }
 
     private void assertDurableRows(int batches, int commits) {
-        try (var connection = service.backend().jdbc().getConnection(); var statement = connection.createStatement()) {
-            try (var rows = statement.executeQuery("SELECT count(*) FROM shuffle.shuffle_batch")) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).isEqualTo(batches);
-            }
-            try (var rows = statement.executeQuery("SELECT count(*) FROM shuffle.shuffle_producer_commit")) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).isEqualTo(commits);
-            }
-        } catch (java.sql.SQLException failure) { throw new IllegalStateException("Actual durable state read failed", failure); }
+        var selected = service.inventory(producer);
+        assertThat(selected.batches()).isEqualTo(batches);
+        assertThat(selected.commits()).isEqualTo(commits);
     }
 }

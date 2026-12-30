@@ -131,7 +131,7 @@ Current implementation anchors:
 | Protected DELETE routing | Implemented; full-chain verification pending | `PlanExecutionFactory` passes the original DELETE to the Native compiler. No-WHERE DELETE retains policy-hidden rows, or emits no survivors when unrestricted; it cannot bypass authenticated admission and the journal |
 | Copy-on-write mutation policies | Planner and single-worker Iceberg/Paimon E2E passed; distributed verification pending | Target policies restrict UPDATE/DELETE/MERGE matches, while original physical survivor values remain intact. Predicate/assignment masks never become replacement values for untouched target columns. A conditional matched-only MERGE adds the action predicate to target matching; conditional matched+insert, conditional insert, and repeated actions of one kind fail before lowering because their full clause semantics are not implemented. |
 | Full relational distributed UPDATE/DELETE/MERGE execution | In progress | Multi-worker row preservation, failure recovery and final-source release gates remain required |
-| CDC ingestion | Journaled publication in COMBINED and MAINTENANCE | `JournaledCdcRuntime` publishes the exact staged fragments with a commit context before acknowledging PostgreSQL offsets |
+| CDC ingestion | Scheduled publication under the maintenance term | MetaServer records the admitted source range, commit receipt, progress and table publication in one apply operation |
 
 Routing rule: relational writes, including DELETE ALL and VALUES, use Native tasks. DDL metadata operations and the final fenced catalog commit remain coordinator-owned through the connector SPI.
 

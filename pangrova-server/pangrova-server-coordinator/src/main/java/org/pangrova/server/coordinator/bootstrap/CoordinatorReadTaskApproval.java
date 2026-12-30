@@ -12,6 +12,9 @@ import org.pangrova.metastore.client.ReadTaskApproval;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.metastore.client.ReadTaskWindow;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.LanceOrdinaryAdmission;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskKind;
@@ -34,13 +37,27 @@ import java.util.regex.Pattern;
 
 /** Issue a short-lived selection for one retained read or managed INSERT on its original Coordinator. */
 record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteCommitTracker writes,
-        Function<String, QueryStateMachine> states, CoordinatorReadTaskWindows windows) {
+        Function<String, QueryStateMachine> states, CoordinatorReadTaskWindows windows,
+        java.util.function.Supplier<java.util.OptionalLong> maintenance,
+        MetaCatalogDeploymentProjection catalogs, org.pangrova.coordinator.transport.ShuffleTlsConfig tls) {
+    CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteCommitTracker writes,
+            Function<String, QueryStateMachine> states, CoordinatorReadTaskWindows windows,
+            java.util.function.Supplier<java.util.OptionalLong> maintenance) {
+        this(tasks, writes, states, windows, maintenance, null, null);
+    }
+
+    CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteCommitTracker writes,
+            Function<String, QueryStateMachine> states, CoordinatorReadTaskWindows windows) {
+        this(tasks, writes, states, windows, java.util.OptionalLong::empty);
+    }
+
     private static final Pattern COUNT = Pattern.compile(
             "SELECT +COUNT *\\( *\\* *\\) +FROM +([a-z_][a-z_0-9]*\\.[a-z_][a-z_0-9]*\\.[a-z_][a-z_0-9]*)",
             Pattern.CASE_INSENSITIVE);
 
     boolean managedInsert(TaskRequest task) {
-        return task.getTaskKind() == TaskKind.TASK_KIND_WRITE && writes.managedInserts().isPresent();
+        return LanceOrdinaryAdmission.isOrdinary(task)
+                || task.getTaskKind() == TaskKind.TASK_KIND_WRITE && writes.managedInserts().isPresent();
     }
 
     static boolean paimonInsert(TaskRequest task) {
@@ -64,6 +81,10 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                 .toEpochMilli()));
         var workflow = MetaCallDeadline.start(limit, Duration.ofSeconds(5));
         runtime.requireConfirmedReady(workflow);
+        if (request.taskRequest().getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST) {
+            reserveCdc(runtime, request.taskRequest(), seal, worker, event, limit, workflow);
+            return;
+        }
         var state = states.apply(seal.getAttempt().getQueryOrJobId());
         var embedding = MetaEmbeddingTask.select(runtime, worker, request.taskRequest(), limit, workflow);
         var chosen = select(state, request, seal, worker, embedding);
@@ -76,19 +97,9 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         var recovery = runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows();
         recovery.requireUnopened(original.executionId(), source.id(), 1, expires);
         runtime.requireConfirmedReady(workflow);
-        var enrollment = runtime.readCoordinatorEnrollment(expires);
-        var settings = runtime.settings();
-        var subject = request.taskRequest().getSecurity();
-        try (var input = Files.newInputStream(settings.certificateChain())) {
-            var leaf = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(input);
-            var digest = ByteString.copyFrom(Sha256Digests.sha256().digest(leaf.getEncoded()));
-            if (!digest.equals(enrollment.getCertificateSha256())) {
-                throw new IllegalStateException("Task approval requires the enrolled Coordinator certificate");
-            }
-            var approval = ReadTaskApproval.sign(chosen.selection(), runtime.rootRoute(), seal,
-                    new SourceIssuerIntentCodec.Owner(subject.getTenantId(), subject.getPrincipal()),
-                    commitment, worker.workerId(), enrollment.getEnrollmentRevision(),
-                    expires, leaf, PemMutualTls.privateKey(settings.privateKey()));
+        try {
+            var approval = signed(runtime, request.taskRequest(), seal, worker, chosen.selection(),
+                    commitment, expires);
             runtime.requireConfirmedReady(workflow);
             if (!Instant.now().isBefore(expires) || !chosen.same(select(state, request, seal, worker, embedding))) {
                 throw new IllegalStateException("Original task admission expired during selection");
@@ -101,9 +112,70 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                     throw new IllegalStateException("Lost original task acceptance before send");
                 }
             });
-            windows.reserve(runtime, recovery, source, seal, subject.getTenantId(), expiry, permit);
+            windows.reserve(runtime, recovery, source, seal, request.taskRequest().getSecurity().getTenantId(),
+                    expiry, permit);
         } catch (IOException | GeneralSecurityException failure) {
             throw new IllegalStateException("Cannot prepare original Coordinator task approval", failure);
+        }
+    }
+
+    private static ByteString signed(CoordinatorMetaRuntime runtime, TaskRequest task, TaskAdmissionSealRequest seal,
+            WorkerInfo worker, ByteString selection, String commitment, Instant expires)
+            throws IOException, GeneralSecurityException {
+        var enrollment = runtime.readCoordinatorEnrollment(expires);
+        var settings = runtime.settings();
+        var subject = task.getSecurity();
+        try (var input = Files.newInputStream(settings.certificateChain())) {
+            var leaf = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(input);
+            var digest = ByteString.copyFrom(Sha256Digests.sha256().digest(leaf.getEncoded()));
+            if (!digest.equals(enrollment.getCertificateSha256())) {
+                throw new IllegalStateException("Task approval requires the enrolled Coordinator certificate");
+            }
+            return ReadTaskApproval.sign(selection, runtime.rootRoute(), seal,
+                    new SourceIssuerIntentCodec.Owner(subject.getTenantId(), subject.getPrincipal()),
+                    commitment, worker.workerId(), enrollment.getEnrollmentRevision(),
+                    expires, leaf, PemMutualTls.privateKey(settings.privateKey()));
+        }
+    }
+
+    private void reserveCdc(CoordinatorMetaRuntime runtime, TaskRequest task, TaskAdmissionSealRequest seal,
+            WorkerInfo worker, TaskStateEvent event, Instant limit, MetaCallDeadline workflow) {
+        long term = maintenance.get().orElseThrow();
+        var original = runtime.currentReadOwner(event.queryId(), limit, workflow);
+        var owner = seal.getAttempt().getExecutionOwner();
+        if (!original.executionId().equals(seal.getAttempt().getQueryOrJobId())
+                || !original.ownerId().equals(owner.getOwnerId())
+                || !original.ownerIncarnation().equals(owner.getOwnerIncarnation())
+                || original.fencingToken() != owner.getFencingToken()) {
+            throw new IllegalStateException("Event submission differs from its execution anchor");
+        }
+        var selected = task.getCdcIngest().hasRealtimeOutput() ? null : runtime.cdcIssuance().take(seal, term);
+        var source = selected == null ? ReadTaskWindow.Source.realtimeEvent(task)
+                : ReadTaskWindow.Source.icebergCdc(task);
+        var recovery = runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows();
+        var expires = selected == null ? approvalExpiry(original, original, limit)
+                : approvalExpiry(selected.grant().anchor(), original,
+                        selected.expiresAt().isBefore(limit) ? selected.expiresAt() : limit);
+        workflow.limit(expires);
+        recovery.requireUnopened(original.executionId(), source.id(), 1, expires);
+        var commitment = selected == null ? runtime.streamDefinitions().eventSlots().admit(
+                task, runtime.sourceActor(expires), term, expires, workflow)
+                : selected.grant().initial().acceptanceSha256();
+        Runnable current = () -> {
+            runtime.requireConfirmedReady(workflow);
+            if (maintenance.get().orElse(0) != term) throw new IllegalStateException("Lost event maintenance term");
+            approvalExpiry(original, runtime.currentReadOwner(event.queryId(), expires, workflow), expires);
+        };
+        current.run();
+        try {
+            var selection = selected == null ? org.pangrova.protocol.catalog.RealtimeEventAdmission.selection(term)
+                    : selected.selection();
+            var approval = signed(runtime, task, seal, worker, selection, commitment, expires);
+            var permit = new CoordinatorReadTaskWindows.Permit(approval, event, workflow, expires, current);
+            var expiry = approvalExpiry(original, original, Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
+            windows.reserve(runtime, recovery, source, seal, task.getSecurity().getTenantId(), expiry, permit);
+        } catch (IOException | GeneralSecurityException failure) {
+            throw new IllegalStateException("Cannot seal original event dispatch", failure);
         }
     }
 
@@ -117,6 +189,21 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
     private Selection select(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
             WorkerInfo worker, ByteString embedding) {
         var task = request.taskRequest();
+        if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
+            var admission = MetaReadAdmission.require(state, tasks, request);
+            var evidence = MetaIcebergReadEvidence.require(state);
+            if (!embedding.isEmpty() || evidence.quality().isPresent()
+                    || !CanonicalTaskAdmissionSeals.create(task).equals(seal)
+                    || task.getExchangeInputsCount() == 0
+                            && !Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray())
+                            .equals(evidence.planSha256())) {
+                throw new SecurityException("Changed remote Shuffle source or purpose");
+            }
+            var selection = ReadTaskApproval.remoteShuffle(evidence.target(), evidence.input(), task,
+                    evidence.split(), transportLeaf(worker), worker.copyTaskTlsPort());
+            return new Selection(state.journalAcceptanceSha256(admission), selection,
+                    ReadTaskWindow.Source.remoteShuffle(task));
+        }
         if (managedInsert(task)) return insert(state, request, seal);
         if (!embedding.isEmpty()) {
             var event = MetaReadAdmission.require(state, tasks, request);
@@ -127,6 +214,11 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             var admission = MetaTableFreeReadTask.requireOriginal(state, tasks, request, seal);
             return new Selection(state.journalAcceptanceSha256(admission), ByteString.EMPTY,
                     ReadTaskWindow.Source.TABLE_FREE);
+        }
+        if (state.requireSelectedReadPlan() instanceof MetaPaimonReadEvidence paimon) {
+            var admission = MetaReadAdmission.require(state, tasks, request);
+            return new Selection(state.journalAcceptanceSha256(admission),
+                    paimon.approve(task, seal), ReadTaskWindow.Source.paimonRead(task));
         }
         if (state.requireSelectedReadPlan() instanceof MetaExternalLanceEvidence registered) {
             var admission = MetaReadAdmission.require(state, tasks, request);
@@ -162,12 +254,28 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                 ReadTaskWindow.Source.iceberg(evidence.split()));
     }
 
+    private ByteString transportLeaf(WorkerInfo worker) {
+        var deployment = worker.shuffleDeployment();
+        if (tls == null || worker.copyTaskTlsPort() <= 0 || deployment == null
+                || !"REMOTE".equals(deployment.mode()) || !"pangrova".equals(deployment.provider())) {
+            throw new SecurityException("Missing registered remote Shuffle transport");
+        }
+        try (var input = Files.newInputStream(tls.certificateChain())) {
+            var leaf = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(input);
+            leaf.checkValidity();
+            return ByteString.copyFrom(Sha256Digests.sha256().digest(leaf.getEncoded()));
+        } catch (IOException | GeneralSecurityException failure) {
+            throw new IllegalStateException("Cannot bind remote Shuffle transport", failure);
+        }
+    }
+
     private Selection insert(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal) {
         var event = MetaReadAdmission.requireIssued(state, tasks, request);
         var task = request.taskRequest();
         if (!CanonicalTaskAdmissionSeals.create(task).equals(seal)) {
             throw new SecurityException("Changed managed INSERT task");
         }
+        if (LanceOrdinaryAdmission.isOrdinary(task)) return ordinary(state, task, event);
         if (paimonInsert(task)) {
             return paimon(state, task, event);
         }
@@ -223,6 +331,32 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                 intent, output, authorization), ReadTaskWindow.Source.materialization(evidence.split()));
     }
 
+    private Selection ordinary(QueryStateMachine state, TaskRequest task, QueryStateEvent event) {
+        if (catalogs == null || task.getSplitsCount() != 0 || task.hasCdcIngest()
+                || task.hasWorkerLocalCopyInput() || task.getWorkerLocalStorageBindingsCount() != 0) {
+            throw new SecurityException("Expected one admitted ordinary Lance INSERT");
+        }
+        var issued = LanceOrdinaryFileAuthority.Issued.require(writes.originalOrdinaryFile(task));
+        var scope = MetaLanceOrdinarySlots.scope(catalogs, issued);
+        var pending = writes.peekWriteState(event.queryId());
+        var authority = writes.managedApproval(event.queryId(), pending);
+        if (!authority.receipt().equals(issued.authority()) || authority.snapshotId() != issued.source().version()
+                || !authority.tableUuid().equals(issued.source().tableId())) {
+            throw new SecurityException("Changed original Lance write approval");
+        }
+        var commitment = state.journalAcceptanceSha256(event);
+        if (authority instanceof MetaLanceInsert.Child child) {
+            child.requireOriginal(event);
+        } else {
+            var admission = writes.requireAdmission(event.queryId(), pending);
+            var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
+            requireInsertAcceptance(event, state.journalGrant(), binding, issued.inventory().tenantId(),
+                    issued.principal(), admission.scopedRequestFingerprint(), commitment);
+        }
+        return new Selection(commitment, ReadTaskApproval.ordinaryFile(issued, scope),
+                ReadTaskWindow.Source.ordinaryFile(issued, scope));
+    }
+
     private Selection paimon(QueryStateMachine state, TaskRequest task, QueryStateEvent event) {
         var grant = task.getResourceGrant();
         if (grant.getSpillBytes() <= 0 || grant.getObjectStoreWriteBytes() <= 0) {
@@ -268,10 +402,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
 
     static Instant approvalExpiry(ExecutionAnchor original, ExecutionAnchor current, Instant limit) {
         var expires = Instant.ofEpochMilli(Math.min(current.expiresAt().toEpochMilli(), limit.toEpochMilli()));
-        if (!original.executionId().equals(current.executionId()) || !original.ownerId().equals(current.ownerId())
-                || !original.ownerIncarnation().equals(current.ownerIncarnation())
-                || original.fencingToken() != current.fencingToken()
-                || !original.acquiredAt().equals(current.acquiredAt()) || !Instant.now().isBefore(expires)) {
+        if (!MetaExecutionGrants.sameGrant(original, current) || !Instant.now().isBefore(expires)) {
             throw new IllegalStateException("Read execution ownership expired or changed");
         }
         return expires;

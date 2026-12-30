@@ -22,9 +22,9 @@ import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
 import org.pangrova.coordinator.task.TestConnectorQuery;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
+import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -61,9 +61,9 @@ final class OfficialIndexSelectedReadQualification {
 
     private OfficialIndexSelectedReadQualification() {}
 
-    static void verify(ActualNativeTaskFixture runtime, TaskManager tasks, JdbcWorkerRegistry registry,
-            JdbcManagedSourceCatalog catalog, LanceOrdinaryFileOwnerIntegrationTest.Original original,
-            SourceSnapshot accepted, int fieldId, ExecutionAnchor owner, JdbcExecutionAnchorStore anchors,
+    static void verify(ActualNativeTaskFixture runtime, TaskManager tasks, WorkerRegistry registry,
+            ManagedSourceCatalog catalog, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            SourceSnapshot accepted, int fieldId, ExecutionAnchor owner, ExecutionAnchorStore anchors,
             String secret, boolean vector) throws Exception {
         var query = new TestConnectorQuery(owner.executionId(), "alice", "tenant", Map.of());
         var pin = new SnapshotPinOwner("official-read:" + owner.executionId(), 0, UUID.randomUUID().toString());

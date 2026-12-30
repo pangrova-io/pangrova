@@ -23,7 +23,7 @@ import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
-import org.pangrova.protocol.catalog.PaimonInitialInsert;
+import org.pangrova.protocol.catalog.PaimonInsertContext;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -114,7 +114,7 @@ class PaimonInitialWriteAdmissionTest {
         var current = new AtomicReference<>(source);
         var owner = new QueryOwner();
         var caller = session("tenant", "writer", Optional.of(owner));
-        var context = new PaimonInitialInsert(source, caller, () -> {
+        var context = new PaimonInsertContext(source, Optional.empty(), caller, () -> {
             if (!source.equals(current.get())) throw new SecurityException("Declaration changed");
         });
         var connector = new PaimonConnectorFactory(ignored -> {
@@ -154,9 +154,9 @@ class PaimonInitialWriteAdmissionTest {
         var source = initial(Map.of("primary-key", "id", "bucket", "1"));
         var owner = new QueryOwner();
         var caller = session("tenant", "writer", Optional.of(owner));
-        assertThatThrownBy(() -> new PaimonInitialInsert(source, session(), owner::requireDrained))
+        assertThatThrownBy(() -> new PaimonInsertContext(source, Optional.empty(), session(), owner::requireDrained))
                 .isInstanceOf(SecurityException.class);
-        var context = new PaimonInitialInsert(source, caller, owner::requireDrained);
+        var context = new PaimonInsertContext(source, Optional.empty(), caller, owner::requireDrained);
         var connector = new PaimonConnectorFactory(ignored -> {
             throw new AssertionError("Planning cannot access storage");
         }).create("lake", source.declaration().providerProperties(), context);

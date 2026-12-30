@@ -251,7 +251,7 @@ public final class ImmutableFilterBoundary {
         String type = "Ljavax/sql/DataSource;";
         for (String store : stores) {
             String owner = "org.pangrova.persistence.table.postgresql." + store;
-            check(full, owner, "<init>", type, "V", "dataSource", type, "EI_EXPOSE_REP2", true);
+            check(full, owner, "<init>", type, "V", "dataSource", type, "EI_EXPOSE_REP2", false);
             check(full, owner + "Other", "<init>", type, "V", "dataSource", type, "EI_EXPOSE_REP2", false);
             check(full, owner, "create", type, "V", "dataSource", type, "EI_EXPOSE_REP2", false);
             check(full, owner, "<init>", type + "I", "V", "dataSource", type, "EI_EXPOSE_REP2", false);
@@ -268,7 +268,7 @@ public final class ImmutableFilterBoundary {
         Filter full = Filter.parseFilter(path);
         String owner = "org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase";
         String signature = "(Ljavax/sql/DataSource;)V";
-        command(full, owner, "<init>", signature, "CT_CONSTRUCTOR_THROW", true);
+        command(full, owner, "<init>", signature, "CT_CONSTRUCTOR_THROW", false);
         command(full, owner + "Other", "<init>", signature, "CT_CONSTRUCTOR_THROW", false);
         command(full, owner, "create", signature, "CT_CONSTRUCTOR_THROW", false);
         command(full, owner, "<init>", "(Ljava/sql/Connection;)V", "CT_CONSTRUCTOR_THROW", false);
@@ -373,7 +373,7 @@ public final class ImmutableFilterBoundary {
         String writeParams = modelParams + "Lorg/pangrova/persistence/workflow/api/security/TableControlWriteAuthority;";
         String params = writeParams + "Lorg/pangrova/protocol/catalog/IcebergCompactionAdmission$FinalPublicationVerifier;";
         String sourceType = "Ljavax/sql/DataSource;";
-        check(full, owner, "<init>", params, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", true);
+        check(full, owner, "<init>", params, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", writeParams, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", writeParams + "Ljava/util/function/Function;", "V", "dataSource", sourceType,
                 "EI_EXPOSE_REP2", false);
@@ -709,23 +709,20 @@ def main():
         registry_params = ','.join(('org.pangrova.persistence.table.api.provider.TableStores',
                                     deployment, 'org.pangrova.metadata.api.catalog.ConnectorHandleFactory',
                                     'org.pangrova.metadata.api.catalog.FederationHandleFactory', dispatcher))
-        sync_params = ','.join(('org.pangrova.persistence.catalog.api.projection.TableProjectionRepository',
-                               'org.pangrova.persistence.workflow.api.projection.MetadataProjectionTransactions',
-                               'org.pangrova.persistence.catalog.api.synchronization.MetadataSyncRepository',
-                               cache, dispatcher))
         registry = 'org.pangrova.metadata.catalog.registry.CatalogRegistry'
-        sync = 'org.pangrova.metadata.outbox.MetadataSyncService'
-        support = 'org.pangrova.persistence.catalog.postgresql.transaction.PostgresCatalogPersistenceBase'
         expected_projection_di = {
             (registry, registry_params, 'store', deployment),
             (registry, registry_params, 'eventDispatcher', dispatcher),
-            (sync, sync_params, 'cache', cache),
-            (sync, sync_params, 'eventDispatcher', dispatcher),
-            (support, 'javax.sql.DataSource', 'dataSource', 'javax.sql.DataSource'),
         }
+        # Never carry a retired storage suppression into a new authority.
+        for node in full_filter.getroot().iter():
+            for value in node.attrib.values():
+                name = value.replace(chr(92), '')
+                if any(key in name for key in ('.postgresql.', '.persistence.jdbc.', '.outbox.MetadataSyncService')):
+                    raise RuntimeError(f'Retired persistence suppression: {name}')
         projection_matches = [match for match in full_filter.getroot()
                               if any(child.tag.endswith('Class') and child.get('name') in
-                                     {registry, sync, support} for child in match)
+                                     {registry} for child in match)
                               and any(child.tag.endswith('Bug') and child.get('pattern') ==
                                       'EI_EXPOSE_REP2' for child in match)]
         actual_projection_di = set()
@@ -761,7 +758,7 @@ def main():
         borrowed_manifest.write_text('\n'.join(borrowed_cases), encoding='utf-8')
         jdbc_matches = [match for match in full_filter.getroot()
                         if any(child.tag.endswith('Class') and child.get('name', '').startswith(
-                            ('org.pangrova.client.jdbc.', 'org.pangrova.persistence.generation.postgresql.')) for child in match)
+                            'org.pangrova.client.jdbc.') for child in match)
                         and any(child.tag.endswith('Bug') and child.get('pattern') == 'SQL_INJECTION_JDBC'
                                 for child in match)]
         expected_jdbc = {
@@ -773,22 +770,8 @@ def main():
             for method, result in (('execute', 'boolean'), ('executeUpdate', 'int'))
             for params in ('java.lang.String,int', 'java.lang.String,int[]', 'java.lang.String,java.lang.String[]')
         }
-        expected_jdbc |= {
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries', 'loadOutputsForPages', 'java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.lang.String', 'java.util.List'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries', 'loadPublishedSourceSplits', 'java.sql.Connection,java.lang.String,java.lang.String,java.util.List', 'java.util.Map'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries', 'loadSourceOutputs', 'java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.util.List', 'void'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries', 'loadStoredSplits', 'java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.util.Map', 'void'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries', 'loadSucceededPages', 'java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.lang.String', 'java.util.Set'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection', 'findPage', 'java.sql.Connection,java.lang.String,java.lang.String,java.lang.String,boolean', 'java.util.Optional'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection', 'selectClaimablePage', 'java.sql.Connection,org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection$Selection', 'java.util.Optional'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection', 'selectClaimableCohort', 'java.sql.Connection,java.util.List,boolean', 'java.util.List'),
-            ('org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore', 'readLockedEvidence', 'java.sql.Connection,org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority,java.lang.Integer,boolean', 'java.util.List'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStoreMappings', 'findJob', 'java.sql.Connection,java.lang.String,java.lang.String,boolean', 'java.util.Optional'),
-            ('org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore', 'findEvidence', 'java.sql.Connection,org.pangrova.generation.api.identity.GenerationJobKey,java.lang.String,boolean,boolean', 'java.util.Optional'),
-            ('org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore', 'insertEvidence', 'java.sql.Connection,org.pangrova.generation.api.identity.GenerationJobKey,java.lang.String,byte[],java.lang.String,boolean', 'void'),
-        }
         if len(jdbc_matches) != len(expected_jdbc):
-            raise RuntimeError(f'Expected {len(expected_jdbc)} exact JDBC forwarding/Artifact SQL classifications, got {len(jdbc_matches)}')
+            raise RuntimeError(f'Expected {len(expected_jdbc)} exact JDBC forwarding classifications, got {len(jdbc_matches)}')
         jdbc_cases = []
         actual_jdbc = set()
         for index, match in enumerate(jdbc_matches):

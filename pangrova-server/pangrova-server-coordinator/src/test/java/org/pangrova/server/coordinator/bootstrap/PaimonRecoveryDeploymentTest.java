@@ -3,8 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.metadata.api.catalog.CatalogHandle;
-import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
+import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -27,22 +26,24 @@ class PaimonRecoveryDeploymentTest {
     private static final SourceCatalogDeployment ORIGINAL = new SourceCatalogDeployment("lake", INCARNATION, 4);
 
     @Test
-    void privateMetadataDecoratorPreservesOriginalServingDiscoveryWithoutOpeningAHandle() {
+    void metaDeploymentPreservesOriginalServingDiscoveryWithoutOpeningAHandle() {
         var iceberg = descriptor("lake", "iceberg", CatalogState.ACTIVE, INCARNATION, 4);
         ExternalIcebergReadDiscovery discovery = (session, table, check) -> Optional.empty();
-        var serving = new ConnectorHandleFactory() {
-            @Override public CatalogHandle create(CatalogDescriptor descriptor) {
-                throw new AssertionError("Discovery must precede ordinary serving lookup");
-            }
-
-            @Override
-            public Optional<ExternalIcebergReadDiscovery> externalIcebergReadDiscovery(CatalogDescriptor descriptor) {
-                assertThat(descriptor).isSameAs(iceberg);
-                return Optional.of(discovery);
-            }
-        };
-        var decorated = PaimonCatalogFixture.withPrivateMetadata(serving, Optional.empty());
-        assertThat(decorated.externalIcebergReadDiscovery(iceberg)).containsSame(discovery);
+        var serving = new PluginConnectorHandleFactory(getClass().getClassLoader(), ignored -> {
+            throw new AssertionError("Discovery must not resolve a credential");
+        }, ignored -> {
+            throw new AssertionError("Discovery must precede ordinary serving lookup");
+        }, ignored -> {
+            throw new AssertionError("Discovery must not open the managed catalog");
+        }, Optional.empty(), ignored -> Optional.empty(), descriptor -> {
+            assertThat(descriptor).isSameAs(iceberg);
+            return Optional.of(discovery);
+        });
+        try {
+            assertThat(serving.externalIcebergReadDiscovery(iceberg)).containsSame(discovery);
+        } finally {
+            serving.shutdown();
+        }
     }
 
     @Test
@@ -55,7 +56,7 @@ class PaimonRecoveryDeploymentTest {
         assertThat(exact(descriptor("lake", "paimon", CatalogState.SUSPENDED, INCARNATION, 4))).isEmpty();
         assertThat(exact(descriptor("lake", "iceberg", CatalogState.ACTIVE, INCARNATION, 4))).isEmpty();
         assertThat(exact(descriptor("other", "paimon", CatalogState.ACTIVE, INCARNATION, 4))).isEmpty();
-        assertThat(PaimonCatalogFixture.exactRecoveryDeployment(Optional.empty(), ORIGINAL)).isEmpty();
+        assertThat(MetaPaimonCompactions.exactDeployment(Optional.empty(), ORIGINAL)).isEmpty();
     }
 
     @Test
@@ -87,12 +88,12 @@ class PaimonRecoveryDeploymentTest {
     }
 
     private static Optional<CatalogDescriptor> exact(CatalogDescriptor descriptor) {
-        return PaimonCatalogFixture.exactRecoveryDeployment(Optional.of(descriptor), ORIGINAL);
+        return MetaPaimonCompactions.exactDeployment(Optional.of(descriptor), ORIGINAL);
     }
 
     private static CatalogDescriptor descriptor(String name, String provider, CatalogState state,
             String incarnation, long revision) {
-        return new CatalogDescriptor(name, CatalogType.CONNECTOR, provider, state, Map.of(), "",
+        return new CatalogDescriptor(name, CatalogType.CONNECTOR, provider, state, Map.of("type", "meta"), "",
                 Set.of(), incarnation, revision);
     }
 }

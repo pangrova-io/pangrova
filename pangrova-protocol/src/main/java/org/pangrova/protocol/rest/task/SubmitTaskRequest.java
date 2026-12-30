@@ -30,6 +30,8 @@ public final class SubmitTaskRequest {
     public static final int MAX_HTTP_BODY_BYTES = 128 * 1024 * 1024;
 
     /** A reserved prefix outside the length range of a framed table-free tenant. */
+    public static final ByteString PAIMON_READ_PREFIX =
+            ByteString.copyFrom(new byte[] {(byte) 0xff, 'P', 'R', 'D'});
     public static final ByteString EXTERNAL_LANCE_READ_PREFIX =
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'L', 'X', 'R'});
     public static final ByteString ICEBERG_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'C', 'E'});
@@ -38,6 +40,14 @@ public final class SubmitTaskRequest {
     public static final ByteString ICEBERG_WRITE_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'W', 'R'});
     public static final ByteString MATERIALIZATION_PREFIX =
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'M', 'A', 'T'});
+    public static final ByteString REMOTE_SHUFFLE_PREFIX =
+            ByteString.copyFrom(new byte[] {(byte) 0xff, 'S', 'H', 'F'});
+    public static final ByteString LANCE_ORDINARY_PREFIX =
+            ByteString.copyFrom(new byte[] {(byte) 0xff, 'L', 'O', 'R'});
+    public static final ByteString ICEBERG_CDC_PREFIX =
+            ByteString.copyFrom(new byte[] {(byte) 0xff, 'C', 'D', 'C'});
+    public static final ByteString REALTIME_EVENT_PREFIX =
+            ByteString.copyFrom(new byte[] {(byte) 0xff, 'E', 'V', 'T'});
     public static final ByteString PAIMON_WRITE_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'P', 'W', 'R'});
     private static final int SHA256_BYTES = 32;
     public static final int MAX_READ_APPROVAL_BYTES = 3072;
@@ -80,7 +90,10 @@ public final class SubmitTaskRequest {
             throw new IllegalArgumentException("Unexpected fields in task submission");
         }
         var approval = envelope.getTableFreeApproval();
-        if (approval.startsWith(MATERIALIZATION_PREFIX)
+        if (approval.startsWith(LANCE_ORDINARY_PREFIX) || approval.startsWith(REMOTE_SHUFFLE_PREFIX)
+                || approval.startsWith(ICEBERG_CDC_PREFIX)
+                || approval.startsWith(MATERIALIZATION_PREFIX) || approval.startsWith(REALTIME_EVENT_PREFIX)
+                || approval.startsWith(PAIMON_READ_PREFIX)
                 || approval.startsWith(EMBEDDING_PREFIX) || approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
                 || approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(QUALITY_READ_PREFIX)
                 || approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)) {
@@ -90,6 +103,11 @@ public final class SubmitTaskRequest {
         approval = exclusive(approval, envelope.getQualityReadApproval(), QUALITY_READ_PREFIX);
         approval = exclusive(approval, envelope.getMaterializationApproval(), MATERIALIZATION_PREFIX);
         approval = exclusive(approval, envelope.getIcebergWriteApproval(), ICEBERG_WRITE_PREFIX);
+        approval = exclusive(approval, envelope.getRemoteShuffleApproval(), REMOTE_SHUFFLE_PREFIX);
+        approval = exclusive(approval, envelope.getLanceOrdinaryApproval(), LANCE_ORDINARY_PREFIX);
+        approval = exclusive(approval, envelope.getIcebergCdcApproval(), ICEBERG_CDC_PREFIX);
+        approval = exclusive(approval, envelope.getRealtimeEventApproval(), REALTIME_EVENT_PREFIX);
+        approval = exclusive(approval, envelope.getPaimonReadApproval(), PAIMON_READ_PREFIX);
         approval = exclusive(approval, envelope.getPaimonWriteApproval(), PAIMON_WRITE_PREFIX);
         approval = exclusive(approval, envelope.getExternalLanceReadApproval(), EXTERNAL_LANCE_READ_PREFIX);
         approval = exclusive(approval, envelope.getEmbeddingApproval(), EMBEDDING_PREFIX);
@@ -172,6 +190,26 @@ public final class SubmitTaskRequest {
     }
 
     private static void requireApprovalPurpose(TaskRequest task, ByteString approval) {
+        if (approval.startsWith(REMOTE_SHUFFLE_PREFIX)) {
+            org.pangrova.protocol.catalog.RemoteShuffleAdmission.require(task, approval);
+            return;
+        }
+        if (approval.startsWith(LANCE_ORDINARY_PREFIX)) {
+            org.pangrova.protocol.catalog.LanceOrdinaryAdmission.require(task, approval);
+            return;
+        }
+        if (approval.startsWith(ICEBERG_CDC_PREFIX)) {
+            org.pangrova.protocol.catalog.IcebergCdcAdmission.require(task, approval);
+            return;
+        }
+        if (approval.startsWith(REALTIME_EVENT_PREFIX)) {
+            if (approval.size() > MAX_WRITE_APPROVAL_BYTES
+                    || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST
+                    || !task.getCdcIngest().hasRealtimeOutput()) {
+                throw new IllegalArgumentException("Invalid realtime event approval");
+            }
+            return;
+        }
         if (approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)
                 || approval.startsWith(MATERIALIZATION_PREFIX)) {
             if (approval.size() > MAX_WRITE_APPROVAL_BYTES
@@ -179,6 +217,10 @@ public final class SubmitTaskRequest {
                 throw new IllegalArgumentException("Invalid task write approval");
             }
             return;
+        }
+        if (approval.startsWith(PAIMON_READ_PREFIX)
+                != org.pangrova.protocol.catalog.PaimonReadTaskContract.isCandidate(task)) {
+            throw new IllegalArgumentException("Changed Paimon read approval purpose");
         }
         if (approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
                 != task.getSplitsList().stream().anyMatch(
@@ -204,8 +246,18 @@ public final class SubmitTaskRequest {
                 envelope.setIcebergWriteApproval(approval);
             } else if (approval.startsWith(MATERIALIZATION_PREFIX)) {
                 envelope.setMaterializationApproval(approval);
+            } else if (approval.startsWith(ICEBERG_CDC_PREFIX)) {
+                envelope.setIcebergCdcApproval(approval);
+            } else if (approval.startsWith(REALTIME_EVENT_PREFIX)) {
+                envelope.setRealtimeEventApproval(approval);
+            } else if (approval.startsWith(LANCE_ORDINARY_PREFIX)) {
+                envelope.setLanceOrdinaryApproval(approval);
+            } else if (approval.startsWith(REMOTE_SHUFFLE_PREFIX)) {
+                envelope.setRemoteShuffleApproval(approval);
             } else if (approval.startsWith(PAIMON_WRITE_PREFIX)) {
                 envelope.setPaimonWriteApproval(approval);
+            } else if (approval.startsWith(PAIMON_READ_PREFIX)) {
+                envelope.setPaimonReadApproval(approval);
             } else if (approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)) {
                 envelope.setExternalLanceReadApproval(approval);
             } else if (approval.startsWith(ICEBERG_READ_PREFIX)) {

@@ -16,6 +16,7 @@ import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.MetaSqlSessionSettings;
 import org.pangrova.connector.iceberg.LiveQualityTable;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
+import org.pangrova.server.coordinator.bootstrap.LiveStreamAppend;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.JournalStorage;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.Routes;
@@ -43,8 +44,9 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
     }
 
     static void run(String[] args, java.util.Map<String, String> workerOptions) throws Exception {
+        boolean recovery = args.length == 2 && args[1].equals("--query-recovery");
         boolean sessions = args.length == 2 && args[1].equals("--sql-sessions");
-        boolean peers = sessions || args.length == 2 && args[1].equals("--peer-routing");
+        boolean peers = recovery || sessions || args.length == 2 && args[1].equals("--peer-routing");
         var calls = peers ? LivePeerCalls.install() : null;
         boolean unresolved = args.length == 2 && args[1].equals("--native-worker-unresolved");
         boolean loss = unresolved || args.length == 2 && args[1].equals("--native-worker-lost-replies");
@@ -57,7 +59,9 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         };
         if (write.enabled()) LostWriteReplies.install();
         boolean qualityWorker = write.enabled() || scheduled || args.length == 2 && args[1].equals("--quality-worker");
-        boolean remote = LiveMetaQueryHost.GENERATED_CREATE || LiveMetaQueryHost.EMBEDDING || loss || qualityWorker || args.length == 2 && args[1].equals("--native-worker");
+        boolean refresh = args.length == 2 && args[1].equals("--materialization-refresh");
+        assertEquals(refresh, LiveMetaQueryHost.MATERIALIZATION_REFRESH);
+        boolean remote = refresh || LiveMetaQueryHost.GENERATED_CREATE || LiveMetaQueryHost.EMBEDDING || loss || qualityWorker || args.length == 2 && args[1].equals("--native-worker");
         boolean alter = args.length == 2 && args[1].equals("--catalog-alter");
         boolean lance = args.length == 2 && args[1].equals("--lance-quality");
         assertEquals(lance, LiveMetaQueryHost.LANCE_QUALITY);
@@ -67,12 +71,14 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         assertEquals(paimon, LiveMetaQueryHost.PAIMON_CREATE);
         boolean iceberg = args.length == 2 && (args[1].equals("--iceberg-create") || args[1].equals("--generated-create") || args[1].equals("--generated-append"));
         assertEquals(iceberg, LiveMetaQueryHost.ICEBERG_CREATE);
-        boolean materialization = args.length == 2 && args[1].equals("--materialization");
-        assertEquals(materialization, LiveMetaQueryHost.MATERIALIZATION);
+        boolean materialization = refresh || args.length == 2 && args[1].equals("--materialization");
+        assertEquals(materialization, LiveMetaQueryHost.MATERIALIZATION || refresh);
         boolean index = args.length == 2 && args[1].equals("--index");
         assertEquals(index, LiveMetaQueryHost.INDEX);
         boolean quality = qualityWorker || materialization || index || lance || args.length == 2 && args[1].equals("--quality");
-        boolean stream = args.length == 2 && args[1].equals("--stream");
+        boolean append = args.length == 2 && args[1].equals("--stream-append");
+        assertEquals(append, LiveStreamAppend.ENABLED);
+        boolean stream = append || args.length == 2 && args[1].equals("--stream");
         boolean semantic = stream || args.length == 2 && args[1].equals("--semantic");
         if (!peers && !remote && !alter && !semantic && !quality && !paimon && !iceberg && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
         LiveMetaQueryHost.verifyDedicatedStoreSelection();
@@ -80,7 +86,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         try (var bucket = VersionedTestBucket.start("query-journal");
              var frames = materialization || semantic || remote ? VersionedTestBucket.start("source-frame") : null;
              var checkpoint = stream ? new org.pangrova.server.coordinator.bootstrap.LiveStreamCheckpoint(frames.location()) : null;
-             var warehouse = (quality || iceberg) && !lance ? VersionedTestBucket.start(
+             var warehouse = (quality || iceberg || append) && !lance ? VersionedTestBucket.start(
                      org.pangrova.protocol.source.ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
                      iceberg ? "private/warehouse" : "private/warehouse/sales/orders",
                      System.getenv("PANGROVA_QUALITY_ACCESS"), System.getenv("PANGROVA_QUALITY_SECRET")) : null;
@@ -94,6 +100,18 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var routes = new Routes(location, bucket::newProvider, VersionedTestBucket::unusedProvider,
                     Optional.ofNullable(frames).map(VersionedTestBucket::location),
                     Optional.ofNullable(catalog).map(VersionedTestBucket::location), quality, write);
+            if (recovery) {
+                var scenario = new LiveQueryHostScenario<Void>(LiveMetaQueryHost.FRAMES.revisionScopeSha256(),
+                        LiveMetaQueryHost.CATALOG.revisionScopeSha256(), location.revisionScopeSha256(),
+                        location.baseKey(), false, false, false, Optional.empty(),
+                        new LiveQueryHostScenario.Recovery<>((owner, observer, successor) -> {
+                            var query = LiveHistoryProcess.crash(configuration(owner, routes));
+                            org.pangrova.server.coordinator.bootstrap.CoordinatorStatementCrashRecoveryTest.verify(
+                                    configuration(observer, routes), configuration(successor, routes), query);
+                        }));
+                RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
+                return;
+            }
             if (peers) {
                 var scenario = new LiveQueryHostScenario<Void>(LiveMetaQueryHost.FRAMES.revisionScopeSha256(),
                         LiveMetaQueryHost.CATALOG.revisionScopeSha256(), location.revisionScopeSha256(),
@@ -120,16 +138,23 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
                     Optional.ofNullable(catalog).map(seedBucket -> lance
                             ? new LiveLanceCatalogSeed(seedBucket) : new LiveCatalogSeed(
-                            seedBucket, alter, qualityTable, schedule, quality && !remote && !index && !materialization, write, Optional.ofNullable(nativeWarehouse), streamCase));
+                            seedBucket, alter, qualityTable, schedule, quality && !remote && !index && !materialization,
+                            args.length == 2 && args[1].equals("--quality-worker"), write,
+                            Optional.ofNullable(nativeWarehouse), streamCase));
             if (checkpoint != null) checkpoint.start();
+            if (append) {
+                var options = new java.util.HashMap<>(workerOptions);
+                options.put("worker.cdc.kafka.bootstrap-servers", checkpoint.endpoint());
+                workerOptions = options;
+            }
             var worker = new LiveWorkerMembership();
-            var process = remote ? new LiveWorkerProcess(qualityWorker || LiveMetaQueryHost.GENERATED_APPEND, workerOptions) : null;
+            var process = remote || append ? new LiveWorkerProcess(append || refresh || qualityWorker || LiveMetaQueryHost.GENERATED_APPEND, workerOptions) : null;
             var scenario = new LiveQueryHostScenario<Journals>(
                     lance ? "0b".repeat(32) : routes.frames().orElse(LiveMetaQueryHost.FRAMES).revisionScopeSha256(),
                     routes.catalog().orElse(LiveMetaQueryHost.CATALOG).revisionScopeSha256(),
-                    location.revisionScopeSha256(), location.baseKey(), semantic || materialization, remote, qualityWorker, seed,
+                    location.revisionScopeSha256(), location.baseKey(), semantic || materialization, remote || append, qualityWorker, seed,
                     new LiveQueryHostScenario.Query<>(
-                            remote ? process::start : fixture -> worker.register(fixture.directory(), fixture.root(),
+                            remote || append ? process::start : fixture -> worker.register(fixture.directory(), fixture.root(),
                                     fixture.registry(), fixture.worker(), fixture.leafSha256(),
                                     fixture.fixtureInventory(), fixture.enroll()),
                             deployment -> start(deployment, routes, storage, bucket, worker, process,
@@ -141,6 +166,10 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 assertEquals(0, refusal.getSuppressed().length);
             } else {
                 RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
+            }
+            if (append) {
+                qualityTable.orElseThrow().verifyCdc(Files.readString(Path.of(args[0]).resolve("cdc-metadata")));
+                return;
             }
             if (write.enabled()) {
                 LiveWriteEvidence.verify(Path.of(args[0]), frames, qualityTable.orElseThrow(), write);
@@ -166,6 +195,26 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 var saved = Files.readString(Path.of(args[0]).resolve("quality-owner-binding"));
                 assertEquals(LiveLanceCatalogSeed.TABLE_ID, saved.split("/")[0]);
                 System.out.println("PASS SQL quality identity matches imported Lance native ID and generation");
+            } else if (refresh) {
+                var directory = Path.of(args[0]);
+                var id = Files.readString(directory.resolve("refresh-query"));
+                var metadata = qualityTable.orElseThrow().verifyRefresh(id);
+                var versions = frames.versions();
+                var definitions = versions.stream().filter(it -> it.objectKey()
+                        .startsWith(frames.location().baseKey() + "/materializations/definitions/")).toList();
+                assertEquals(1, definitions.size());
+                var definition = org.pangrova.common.json.JsonMapperFactory.shared().readTree(
+                        frames.readExact(definitions.get(0), Duration.ofSeconds(5)));
+                assertEquals("order_refresh", definition.at("/identity/name/table").asText());
+                assertEquals(metadata.uuid(), definition.at("/identity/sources/0/tableUuid").asText());
+                assertEquals("lake-owner", definition.at("/identity/principal").asText());
+                assertEquals("false", definition.at("/identity/dynamic").asText());
+                var prefix = frames.location().baseKey() + "/task-window/" + Sha256Digests.sha256Hex("tenant-a")
+                        + "/" + Sha256Digests.sha256Hex(id) + "/";
+                var window = versions.stream().filter(it -> it.objectKey().startsWith(prefix)).toList();
+                assertEquals("materialization-output/v1", verifyTaskWindow(directory, frames, window, null, false));
+                System.out.println("PASS one native materialization window with one exact five-row publication");
+                return;
             } else if (materialization) {
                 var metadata = qualityTable.orElseThrow().verify();
                 var definitions = frames.versions();
@@ -364,26 +413,31 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                     deployment.coordinator(), deployment.issuer(), deployment.provider(), Optional.empty(),
                     Optional.empty(), deployment.qualityProvider(), deployment.enroll());
         }
-        var published = process == null
+        var published = process == null || LiveStreamAppend.ENABLED
                 ? LiveMetaQueryHost.verify(configuration(deployment, routes), storage, 0,
                         java.util.UUID.randomUUID().toString(), false,
-                        member -> assertEquals(worker.identity(), member.workerExecutionIdentity()), streamCase.map(s -> s.source))
+                        process == null ? member -> assertEquals(worker.identity(), member.workerExecutionIdentity()) : process::verify, streamCase.map(s -> s.source))
                 : LiveMetaQueryHost.verify(configuration(deployment, routes), storage,
                         process.coordinatorPort(), process.internalKey(), unresolved, process::verify, Optional.empty());
         if (streamCase.isPresent()) streamCase.get().freeze();
         boolean tableCreate = LiveMetaQueryHost.PAIMON_CREATE || LiveMetaQueryHost.ICEBERG_CREATE;
+        var sourceRoute = new java.util.concurrent.atomic.AtomicReference<org.pangrova.metastore.api.MetaRoute>();
+        var journalRoute = new java.util.concurrent.atomic.AtomicReference<org.pangrova.metastore.api.MetaRoute>();
         return new LiveQueryHostScenario.Publication<>(published.identity(), observation -> {
+            sourceRoute.set(observation.source());
+            journalRoute.set(observation.execution());
             if (!routes.write().enabled()) {
                 schedule.ifPresent(value -> value.observe(originalDeployment, observation, published.journal().versions()));
             }
             var source = observation.issuer().sourceIssuerAuthority(observation.source());
             var reader = observation.issuer().queryJournalAuthority(observation.execution());
             var provider = observation.provider().queryJournalAuthority(observation.execution());
-            if (LiveMetaQueryHost.GENERATED_APPEND) {
-                var id = Files.readString(originalDeployment.directory().resolve("generated-query"));
+            if (LiveMetaQueryHost.GENERATED_APPEND || LiveMetaQueryHost.MATERIALIZATION_REFRESH) {
+                var id = Files.readString(originalDeployment.directory().resolve(
+                        LiveMetaQueryHost.MATERIALIZATION_REFRESH ? "refresh-query" : "generated-query"));
                 var proof = LiveQueryJournalReadback.verifyWrite(source, reader, provider, routes, id).orElseThrow();
                 org.assertj.core.api.Assertions.assertThat(proof.commitFingerprint()).matches("[0-9a-f]{64}");
-                System.out.println("PASS generated INSERT original redo, proposal and receipt " + id);
+                System.out.println("PASS managed write original redo, proposal and receipt " + id);
             }
             if (routes.write().enabled()) {
                 var directory = originalDeployment.directory();
@@ -408,6 +462,21 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             System.out.println("PASS ALTER original event pair, exact journal versions and physical retirement");
             return new Journals(show, Optional.of(alteration));
         }, (reader, journals) -> {
+            if (LiveStreamAppend.ENABLED) {
+                var result = LiveStreamAppend.verify(configuration(reader, routes), streamCase.orElseThrow().source,
+                        process.coordinatorPort(), process.internalKey());
+                streamCase.orElseThrow().published(result);
+                Files.writeString(reader.directory().resolve("cdc-metadata"), result.metadata());
+                try (var issuer = reader.connect(reader.issuer()); var provider = reader.connect(reader.provider())) {
+                    var journal = journalRoute.get();
+                    var source = sourceRoute.get();
+                    var accepted = LiveQueryJournalReadback.verifyWrite(issuer.sourceIssuerAuthority(source),
+                            issuer.queryJournalAuthority(journal), provider.queryJournalAuthority(journal),
+                            routes, result.execution()).orElseThrow();
+                    assertEquals(result.fingerprint(), accepted.commitFingerprint());
+                }
+                return;
+            }
             var terminal = journals.show().record().terminal().orElseThrow();
             assertEquals(published.journal().terminal().eventId(), terminal.eventId());
             var missing = terminal.reference().revision();
@@ -421,7 +490,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
             int expected = LiveMetaQueryHost.EMBEDDING || LiveMetaQueryHost.GENERATED_APPEND ? 22 : LiveMetaQueryHost.GENERATED_CREATE ? 18 : tableCreate ? 12 : 6;
             int total = routes.write().enabled() ? 4 + 2 * routes.write().journalPairs()
-                    : LiveMetaQueryHost.INDEX || LiveMetaQueryHost.MATERIALIZATION ? 14 : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : LiveMetaQueryHost.STREAM ? 14 : semantic ? 16 : expected;
+                    : LiveMetaQueryHost.MATERIALIZATION_REFRESH ? 12 : LiveMetaQueryHost.INDEX || LiveMetaQueryHost.MATERIALIZATION ? 14 : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : LiveMetaQueryHost.STREAM ? 14 : semantic ? 16 : expected;
             assertEquals(total, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
@@ -437,7 +506,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                         .containsAll(remaining).hasSize(remaining.size() + (LiveMetaQueryHost.PAIMON_EVOLVE ? 2 : 4));
             } else if (semantic || routes.quality()) {
                 org.assertj.core.api.Assertions.assertThat(bucket.versions())
-                        .containsAll(remaining).hasSize(remaining.size() + (LiveMetaQueryHost.INDEX || LiveMetaQueryHost.MATERIALIZATION ? 10 : LiveMetaQueryHost.STREAM ? 4 : routes.write().enabled() ? 4 : routes.quality() ? 6 : 2));
+                        .containsAll(remaining).hasSize(remaining.size() + (LiveMetaQueryHost.MATERIALIZATION_REFRESH ? 2 : LiveMetaQueryHost.MATERIALIZATION ? 16 : LiveMetaQueryHost.INDEX ? 10 : LiveMetaQueryHost.STREAM ? 4 : routes.write().enabled() ? 4 : routes.quality() ? 6 : 2));
             } else {
                 assertEquals(remaining, bucket.versions());
             }

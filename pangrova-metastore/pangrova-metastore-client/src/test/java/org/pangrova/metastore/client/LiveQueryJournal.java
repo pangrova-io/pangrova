@@ -472,6 +472,29 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         }
     }
 
+    /** A live, nonterminal ordinary admission, using the same issuer, owner and physical transfer as SQL. */
+    static DdlOwner startShuffle(Path directory, RootQueryJournalProviderPolicy policy, MetaRoute source,
+            MetaRoute execution, MetaClient coordinator, CoordinatorMembershipSession membership,
+            MetaClient issuer, MetaClient provider, String queryId) throws IOException {
+        var owners = coordinator.executionOwner(execution, membership.expectedPrivatePeerFence(), 8);
+        var transfer = new LiveJournalTransfer(execution, coordinator, provider,
+                new LocalJournalObjects(directory, policy));
+        var sessions = issuer.sourceIssuerAuthority(source);
+        var publisher = new Publisher(source, sessions, issuer.queryJournalAuthority(execution),
+                membership, owners, transfer, Optional.empty(), directory);
+        var attempt = publisher.begin(queryId);
+        var actor = sessions.requireIssuerActor(SUBJECT, attempt.actor(), attempt.workflow());
+        var request = new FreezeQuery(actor, queryId, new SourceIssuerIntentCodec.Ordinary(), RAW, List.of());
+        var frozen = sessions.freeze(request, attempt.deadline(), attempt.workflow());
+        var verified = assertInstanceOf(VerifiedAdmission.class, frozen, frozen::toString);
+        verified.requireLive(attempt.workflow());
+        var admission = verified.admission();
+        var fields = new Request(request, hash(queryId + "-key"), attempt.deadline(), request,
+                ExitOrder.BEFORE_TERMINAL).event(attempt.owner(), admission.admissionSha256(), admission.admittedAt());
+        transfer.publish(fields, 0, attempt.deadline(), attempt.workflow(), Delivery.DIRECT);
+        return attempt.owner();
+    }
+
     static ExecutionOwnerMutationRequest tenantRequest(String id) {
         var permit = ExecutionTenantPermit.newBuilder().setTenantId(SUBJECT.tenant()).setMaxConcurrentQueries(1);
         return ExecutionOwnerMutationRequest.newBuilder().setExecutionId(id)

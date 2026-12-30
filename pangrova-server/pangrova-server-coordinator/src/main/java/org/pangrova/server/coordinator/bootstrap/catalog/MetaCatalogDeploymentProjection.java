@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap.catalog;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogProjection;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
@@ -125,6 +126,24 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
     private Entry revision(Map<String, Entry> roster, CatalogDeploymentIdentity identity) {
         var active = roster.get(identity.catalogName());
         return active != null && identity.equals(active.descriptor().identity()) ? active : history.get(identity);
+    }
+
+    /** Retained descriptors are recovery evidence and cannot authorize publication. */
+    public CatalogDescriptor requireLancePublication(SourceCatalogDeployment deployment, String tenant) {
+        var selected = current.get();
+        var entry = selected.entries().get(deployment.catalog());
+        if (!selected.installed() || entry == null || tenant == null || tenant.isBlank()) {
+            throw new CatalogBackendException("Lance publication deployment unavailable");
+        }
+        var descriptor = entry.descriptor();
+        if (!descriptor.incarnationId().equals(deployment.incarnation())
+                || descriptor.revision() != deployment.revision()
+                || !"lance".equals(descriptor.provider()) || !supportsNameListing(descriptor)
+                || !descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)
+                || current.get() != selected) {
+            throw new CatalogBackendException("Lance publication deployment unavailable");
+        }
+        return descriptor;
     }
 
     /** Accept only deployments whose authoritative names can be read in one Meta view. */

@@ -18,8 +18,8 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 /** Catalog-scoped port for query reads of exclusively enrolled Paimon main-branch publications. */
 public interface PaimonServingCatalog {
-    /** One authenticated statement with only an unpublished parent and no publication capability. */
-    interface InitialInsert extends PaimonServingCatalog, ConnectorContext {
+    /** One authenticated statement with a pinned parent and no publication capability. */
+    interface InsertContext extends PaimonServingCatalog, ConnectorContext {
         void requireSession(ConnectorSession session);
     }
 

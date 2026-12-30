@@ -2,17 +2,22 @@ use super::*;
 mod input;
 pub(in crate::source) use input::select as select_iceberg_input;
 pub use input::{read_iceberg_input, IcebergInputContext};
+mod cdc;
+pub(super) use cdc::CdcWindow;
+mod generated;
+pub use generated::read_generated_work;
 mod indexing;
 mod materialization;
 pub use indexing::read_index_directory;
 pub use materialization::read_materialization_publications;
+pub(crate) use materialization::select_publication_revision;
 mod quality;
 mod result;
 pub use result::read_quality_result;
 mod schedule;
 pub use quality::{read_quality_rules, read_write_quality_rules};
 pub use schedule::read_scheduled_quality_rules;
-pub(super) use schedule::stream_term;
+pub(super) use schedule::maintenance_term;
 pub(super) mod semantic;
 pub use semantic::read_semantic_view;
 
@@ -768,6 +773,7 @@ pub enum SourceActiveTenantRead {
     Active {
         tenant_id: String,
         query_limits: meta_protocol::source::acl::TenantQueryLimits,
+        active_execution_count: Option<u64>,
         authorization_revision: u64,
         valid_through: meta_protocol::command::InstantValue,
     },
@@ -786,6 +792,7 @@ pub fn read_source_active_tenant(
     applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     principal: &str,
+    execution_count_tenant: Option<&str>,
     transport: &meta_protocol::source::transport::SourceTransportActor,
     now: meta_protocol::command::InstantValue,
     membership: meta_protocol::storage::PersistedStoredMembership,
@@ -820,7 +827,32 @@ pub fn read_source_active_tenant(
     if !tenant.active {
         return Ok(absent);
     }
+    let active_execution_count = if let Some(expected) = execution_count_tenant {
+        use meta_protocol::root::directory::EXECUTION_OWNER_SCOPE;
+
+        if expected != tenant.tenant {
+            return Ok(Unavailable);
+        }
+        let Some((route, _)) = selected.active_route(EXECUTION_OWNER_SCOPE)? else {
+            return Ok(Unavailable);
+        };
+        if !selected.require_transport_subject(
+            &RootActorRole::Coordinator,
+            transport.certificate_sha256,
+            None,
+            transport,
+            &route,
+            applied,
+        )? || !selected.current_scope_clock(EXECUTION_OWNER_SCOPE, now)?
+        {
+            return Ok(Unavailable);
+        }
+        Some(crate::execution::charged_queries(view, g, applied, expected)?)
+    } else {
+        None
+    };
     Ok(Active {
+        active_execution_count,
         tenant_id: tenant.tenant,
         query_limits: tenant.query_limits,
         authorization_revision,

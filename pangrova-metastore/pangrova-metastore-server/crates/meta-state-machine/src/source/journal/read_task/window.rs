@@ -2,16 +2,21 @@
 //! The signed approval and the stored roster must name the same original seal.
 use super::*;
 use meta_protocol::task::window::{
-    execution_roots_range, task_window_root_key, task_window_slot_key, task_window_slots_range,
-    TaskWindowAttemptState, TaskWindowIdentity, TaskWindowRoot, TaskWindowSinkContract,
-    TaskWindowSlot, TaskWindowState,
+    execution_roots_range, shuffle_roots_range, task_window_attempts_range, task_window_root_key,
+    task_window_slot_key, task_window_slots_range, TaskWindowAttemptState, TaskWindowIdentity,
+    TaskWindowRoot, TaskWindowSinkContract, TaskWindowSlot, TaskWindowState, SHUFFLE_WINDOW_PREFIX,
 };
 
 pub(super) enum Issued {
     TableFree(u64),
+    RemoteShuffle(u64, [u8; 8]),
     Embedding(u64),
     Iceberg(u64),
+    PaimonRead(u64),
     ExternalLance(u64),
+    RealtimeEvent(u64),
+    IcebergCdc(u64),
+    LanceOrdinary(u64, [u8; 32]),
     Materialization(u64),
     Insert(u64),
     Paimon(u64),
@@ -19,6 +24,12 @@ pub(super) enum Issued {
 }
 impl Issued {
     pub(super) fn new(revision: u64, approval: &ReadTaskApproval) -> Self {
+        if approval.iceberg_cdc {
+            return Self::IcebergCdc(revision);
+        }
+        if let Some((coordinates, _)) = approval.remote_shuffle {
+            return Self::RemoteShuffle(revision, coordinates);
+        }
         if approval.embedding.is_some() {
             return Self::Embedding(revision);
         }
@@ -34,6 +45,9 @@ impl Issued {
         if let Some(q) = &approval.quality {
             return Self::Quality(revision, q.stage);
         }
+        if approval.paimon_read.is_some() {
+            return Self::PaimonRead(revision);
+        }
         if approval.external_lance.is_some() {
             return Self::ExternalLance(revision);
         }
@@ -44,11 +58,16 @@ impl Issued {
     }
     fn binding(self) -> (u64, &'static [u8]) {
         match self {
+            Self::RemoteShuffle(r, _) => (r, SHUFFLE_WINDOW_PREFIX),
             Self::Embedding(r) => (r, b"embedding-output/v1"),
             Self::TableFree(r) => (r, b"table-free-output/v1"),
+            Self::LanceOrdinary(r, _) => (r, b"lance-ordinary/v1/"),
+            Self::IcebergCdc(r) => (r, b"iceberg-cdc/v1/"),
+            Self::RealtimeEvent(r) => (r, b"realtime-event/v1/"),
             Self::Paimon(r) => (r, b"paimon-insert-output/v1"),
             Self::Materialization(r) => (r, b"materialization-output/v1"),
             Self::Insert(r) => (r, b"iceberg-insert-output/v1"),
+            Self::PaimonRead(r) => (r, b"paimon-read-output/v1"),
             Self::ExternalLance(r) => (r, b"external-lance-read-output/v1"),
             Self::Iceberg(r) => (r, b"iceberg-read-output/v1"),
             Self::Quality(r, stage) => (r, stage.window()),
@@ -99,22 +118,66 @@ pub(super) fn select(
     let (worker_sha256, endpoint) = participant;
     let sink = if matches!(
         issued,
-        Issued::Insert(_) | Issued::Paimon(_) | Issued::Materialization(_)
+        Issued::RemoteShuffle(..)
+            | Issued::IcebergCdc(_)
+            | Issued::RealtimeEvent(_)
+            | Issued::LanceOrdinary(..)
+            | Issued::Insert(_)
+            | Issued::Paimon(_)
+            | Issued::Materialization(_)
     ) {
         TaskWindowSinkContract::ExternalWrites
     } else {
         TaskWindowSinkContract::PureIdempotent
     };
-    let (accepted_revision, window_id) = issued.binding();
+    let suffix = match &issued {
+        Issued::RealtimeEvent(_) | Issued::IcebergCdc(_) => Some(intent.seal_sha256),
+        Issued::LanceOrdinary(_, commitment) => Some(*commitment),
+        _ => None,
+    };
+    let coordinates = match &issued {
+        Issued::RemoteShuffle(_, bytes) => Some(*bytes),
+        _ => None,
+    };
+    let (accepted_revision, prefix) = issued.binding();
+    let mut window_id = prefix.to_vec();
+    if let Some(hash) = suffix {
+        window_id.extend(hash);
+    }
+    if let Some(bytes) = coordinates {
+        window_id.extend(bytes);
+    }
     let identity = TaskWindowIdentity {
         execution_id: intent.execution.clone(),
-        window_id: window_id.to_vec(),
+        window_id,
         attempt_number: 1,
     };
     let g = selected.generation;
+    let range = execution_roots_range(g, &identity.execution_id).map_err(err)?;
+    let roots = if coordinates.is_some() {
+        let (lo, hi) = shuffle_roots_range(g, &identity.execution_id).map_err(err)?;
+        // Two bounded seeks reject a different purpose without scanning sibling partitions.
+        for (start, end) in [(range.0, lo), (hi, range.1)] {
+            if !selected.has_record_capacity() || selected.bytes >= selected.max_bytes {
+                return Ok(None);
+            }
+            let page = selected
+                .view
+                .state_cursor(StateFamily::State, ScanStart::Inclusive(&start), Some(&end))
+                .map_err(err)?
+                .next_page(1, selected.max_bytes - selected.bytes)
+                .map_err(err)?;
+            if page.has_more || !page.records.is_empty() {
+                return Ok(None);
+            }
+        }
+        task_window_attempts_range(g, &identity).map_err(err)?
+    } else {
+        range
+    };
     let Some(raw) = unique(
         selected,
-        execution_roots_range(g, &identity.execution_id).map_err(err)?,
+        roots,
         task_window_root_key(g, &identity).map_err(err)?,
     )?
     else {

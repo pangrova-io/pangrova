@@ -2,8 +2,8 @@
 //! Reject missing, renamed, reused or torn generation links before activating a snapshot.
 use super::{err, SourceRelativeValue, SourceSnapshotContext};
 use meta_protocol::source::materialization::{
-    capture_key, clock_key, refresh_key, seed_key, Declaration, MaterializationCell as Cell,
-    SeedSlot,
+    capture_key, clock_key, refresh_key, seed_key, Attempt, Declaration, Deferral,
+    MaterializationCell as Cell, SeedSlot,
 };
 use std::io;
 
@@ -16,6 +16,30 @@ impl SourceSnapshotContext<'_, '_> {
             return Err(err("materialization relation changed kind"));
         };
         Ok((row.revision, value))
+    }
+
+    fn check_attempt(&mut self, revision: u64, expected: Attempt) -> io::Result<()> {
+        let key = expected.key(self.generation).map_err(err)?;
+        if self.publication_row(key)? != (revision, Cell::Attempt(Box::new(expected))) {
+            return Err(err("missing or changed refresh history"));
+        }
+        Ok(())
+    }
+
+    fn check_deferral(
+        &mut self,
+        row: &Declaration,
+        successor: Option<[u8; 16]>,
+        at: meta_protocol::command::InstantValue,
+        revision: u64,
+    ) -> io::Result<()> {
+        if let Some(expected) = Deferral::retiring(row, successor, at) {
+            let key = expected.key(self.generation).map_err(err)?;
+            if self.publication_row(key)? != (revision, Cell::Deferral(Box::new(expected))) {
+                return Err(err("missing or changed generation deferral"));
+            }
+        }
+        Ok(())
     }
 
     fn check_active(&mut self, row: &Declaration, revision: u64) -> io::Result<()> {
@@ -85,9 +109,68 @@ impl SourceSnapshotContext<'_, '_> {
                     return Err(err("materialization seed owner changed"));
                 }
             }
+            Cell::Deferral(entry) => {
+                let g = self.generation;
+                let previous = capture_key(g, &entry.fact.generation_id).map_err(err)?;
+                let (at, Cell::Capture(previous)) = self.publication_row(previous)? else {
+                    return Err(err("orphaned generation deferral"));
+                };
+                let expected = if let Some(id) = entry.successor {
+                    let key = capture_key(g, &id).map_err(err)?;
+                    let (cut, Cell::Capture(next)) = self.publication_row(key)? else {
+                        return Err(err("missing generation successor"));
+                    };
+                    if cut != revision || !previous.matches(&next.declaration, at) {
+                        return Err(err("different superseded generation"));
+                    }
+                    Deferral::retiring(&next.declaration, Some(id), next.published_at)
+                } else {
+                    let key = previous.declaration.retired_key(g).map_err(err)?;
+                    let (cut, Cell::Retired(row)) = self.publication_row(key)? else {
+                        return Err(err("missing retired generation archive"));
+                    };
+                    if cut != revision || !previous.matches(&row, at) {
+                        return Err(err("different dropped generation"));
+                    }
+                    Deferral::retiring(&row, None, row.updated)
+                };
+                if at >= revision || expected.as_ref() != Some(entry.as_ref()) {
+                    return Err(err("generation deferral evidence mismatch"));
+                }
+            }
+            Cell::Attempt(row) => {
+                use meta_protocol::source::materialization::history::AttemptState;
+                let g = self.generation;
+                let key = match row.fact.state {
+                    AttemptState::Building => refresh_key(g, &row.execution),
+                    AttemptState::Published => capture_key(g, &row.fact.attempt_id),
+                    _ => return Err(err("unknown refresh evidence")),
+                }
+                .map_err(err)?;
+                let (at, primary) = self.publication_row(key)?;
+                let expected = match primary {
+                    Cell::Refresh {
+                        original,
+                        accepted_at,
+                    } => Attempt::selected(&original, accepted_at, None),
+                    Cell::Capture(c) => {
+                        Attempt::selected(&c.refresh, c.accepted_at, Some(c.published_at))
+                    }
+                    _ => return Err(err("refresh evidence changed type")),
+                };
+                let clock = clock_key(g, &row.fact.object.name.tenant).map_err(err)?;
+                let (cut, Cell::Clock(_)) = self.publication_row(clock)? else {
+                    return Err(err("missing history clock"));
+                };
+                if at != revision || cut < at || &expected != row.as_ref() {
+                    return Err(err("refresh evidence mismatch"));
+                }
+            }
             Cell::Refresh {
-                original: refresh, ..
+                original: refresh,
+                accepted_at,
             } => {
+                self.check_attempt(revision, Attempt::selected(refresh, *accepted_at, None))?;
                 let target = refresh.prepared_key(self.generation).map_err(err)?;
                 if !matches!(self.source(target)?,super::SourceCell::ManagedIcebergTable(row) if row==refresh.prepared)
                 {
@@ -99,6 +182,14 @@ impl SourceSnapshotContext<'_, '_> {
                 }
             }
             Cell::Capture(capture) => {
+                self.check_attempt(
+                    revision,
+                    Attempt::selected(
+                        &capture.refresh,
+                        capture.accepted_at,
+                        Some(capture.published_at),
+                    ),
+                )?;
                 let key = refresh_key(self.generation, &capture.refresh.request.owner.execution_id)
                     .map_err(err)?;
                 if capture.applied.index != revision
@@ -113,6 +204,12 @@ impl SourceSnapshotContext<'_, '_> {
                     return Err(err("materialization has no committed native target"));
                 }
                 self.check_active(&capture.declaration, revision)?;
+                self.check_deferral(
+                    &capture.declaration,
+                    Some(capture.refresh.generation()),
+                    capture.published_at,
+                    revision,
+                )?;
                 let archived = capture
                     .declaration
                     .retired_key(self.generation)
@@ -167,6 +264,9 @@ impl SourceSnapshotContext<'_, '_> {
                         .is_none_or(|cut| cut.index >= revision)
                 {
                     return Err(err("invalid declaration revision or custody cut"));
+                }
+                if matches!(cell, Cell::Retired(_)) {
+                    self.check_deferral(row, None, row.updated, revision)?;
                 }
                 if matches!(cell, Cell::Declared(_)) {
                     self.require_free_name(&id.name, &id.catalog_incarnation)?;

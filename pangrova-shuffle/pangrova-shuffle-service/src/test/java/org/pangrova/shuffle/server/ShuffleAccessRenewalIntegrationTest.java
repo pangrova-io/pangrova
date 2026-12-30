@@ -4,9 +4,7 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.shuffle.checksum.ShuffleChecksums;
 
 import java.net.URI;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.DriverManager;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
@@ -17,6 +15,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.protocol.shuffle.codec.ShuffleProducerSetChecksum;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.TaskAttemptId;
@@ -27,9 +27,6 @@ import org.pangrova.shuffle.config.ShuffleServiceConfig;
 import org.pangrova.shuffle.security.CapabilityScope;
 import org.pangrova.shuffle.security.ShuffleCapabilityAuthority;
 import org.pangrova.shuffle.security.enums.CapabilityOperation;
-import org.pangrova.testing.testkit.ContainerTestBase;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.utility.DockerImageName;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -39,44 +36,39 @@ import software.amazon.awssdk.services.s3.S3Client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Real PostgreSQL authority coverage for canonical v2 capability renewal. */
-class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
+/** Authenticated MetaServer authority coverage for canonical v2 capability renewal. */
+@Tag("integration")
+class ShuffleAccessRenewalIntegrationTest {
     private static final byte[] SECRET = new byte[32];
-    private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>(
-            DockerImageName.parse("postgres:16-alpine"));
-    private static Path passwordFile;
-
+    private static ShuffleOwnerFixture fixture;
+    private ExecutionOwnerIdentity owner;
+    private ExecutionOwnerIdentity successor;
     private String queryId;
     private String shuffleId;
-    private PostgresShuffleStore store;
+    private MetaShuffleStore store;
     private ShuffleServiceEngine engine;
     private ShuffleCapabilityAuthority authority;
 
     @BeforeAll
-    static void startPostgres() throws Exception {
-        POSTGRES.start();
-        passwordFile = Files.createTempFile("shuffle-renewal-postgres", ".password");
-        Files.writeString(passwordFile, POSTGRES.getPassword());
-        org.flywaydb.core.Flyway.configure()
-                .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
-                .locations("classpath:db/migration").load().migrate();
+    static void deploy(@TempDir Path work) throws Exception {
+        fixture = new ShuffleOwnerFixture(work);
     }
 
     @AfterAll
-    static void stopPostgres() throws Exception {
-        POSTGRES.stop();
-        Files.deleteIfExists(passwordFile);
+    static void release() throws Exception {
+        if (fixture != null) fixture.close();
     }
 
     @BeforeEach
     void setUp() throws Exception {
+        successor = null;
         String identity = UUID.randomUUID().toString();
         queryId = "renew-" + identity;
         shuffleId = "shuffle-" + identity;
-        replaceAnchor(owner());
-        store = PostgresShuffleStore.create(config().database());
+        owner = fixture.acquire(queryId);
+        store = fixture.connect();
         authority = ShuffleCapabilityAuthority.testing(SECRET);
-        engine = new ShuffleServiceEngine(config(), store, store.batchStore(),
+        engine = new ShuffleServiceEngine(fixture.config, store, store.batchStore(),
                 ShuffleStorageFixture.open(s3Client(), "unused", "renewal"),
                 authority, Clock.systemUTC());
         engine.register(registration());
@@ -84,7 +76,7 @@ class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
 
     @AfterEach
     void tearDown() {
-        engine.close();
+        if (engine != null) engine.close();
     }
 
     @Test
@@ -165,10 +157,10 @@ class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
                         .setToken(com.google.protobuf.ByteString.copyFromUtf8("forged")))
                 .build(), false)).isInstanceOf(SecurityException.class);
 
-        replaceAnchor(successor());
+        successor = ShuffleOwnerFixture.identity(fixture.authority.successor(queryId));
         assertThatThrownBy(() -> engine.renewAccess(request, false))
                 .isInstanceOf(SecurityException.class)
-                .hasMessageContaining("live durable anchor");
+                .hasMessageContaining("shuffle authority denied");
     }
 
     @Test
@@ -191,8 +183,8 @@ class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
                 .setOperation(ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_READ)
                 .setShuffleId(shuffleId).setExecutionOwner(owner())
                 .setTaskAttempt(attempt()).setPreviousCapability(previous).build();
-        PostgresShuffleStore futureStore = PostgresShuffleStore.create(config().database());
-        try (ShuffleServiceEngine future = new ShuffleServiceEngine(config(), futureStore,
+        MetaShuffleStore futureStore = fixture.connect();
+        try (ShuffleServiceEngine future = new ShuffleServiceEngine(fixture.config, futureStore,
                 futureStore.batchStore(), ShuffleStorageFixture.open(s3Client(),
                         "unused", "renewal"), authority,
                 Clock.offset(Clock.systemUTC(), Duration.ofSeconds(2)))) {
@@ -227,7 +219,7 @@ class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
 
     @Test
     void coordinatorRecoversControlCapabilitiesAfterFencedTakeover() throws Exception {
-        replaceAnchor(successor());
+        successor = ShuffleOwnerFixture.identity(fixture.authority.successor(queryId));
         RenewAccessRequest finalize = RenewAccessRequest.newBuilder()
                 .setOperation(ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_FINALIZE)
                 .setShuffleId(shuffleId).setExecutionOwner(successor()).build();
@@ -250,23 +242,15 @@ class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
 
     @Test
     void cleanupCapabilityWaitsForTheCurrentSuccessorsPredecessorExitProof() throws Exception {
-        replaceAnchor(successor());
-        setRecoveryDrainState(1);
+        fixture.authority.yieldOwner(queryId);
         var cleanup = RenewAccessRequest.newBuilder()
                 .setOperation(ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_CLEANUP)
                 .setQueryId(queryId).setExecutionOwner(successor()).build();
         assertThatThrownBy(() -> engine.renewAccess(cleanup, true)).isInstanceOf(SecurityException.class);
-        try (var connection = connection(); var statement = connection.prepareStatement(
-                "SELECT COUNT(*) FROM shuffle.shuffle_allocation WHERE query_id = ?")) {
-            statement.setString(1, queryId);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).isOne();
-            }
-        }
-
-        setRecoveryDrainState(2);
-        var capability = engine.renewAccess(cleanup, true).getAccessCapability();
+        assertThat(store.activeIds(queryId)).containsExactly(shuffleId);
+        successor = ShuffleOwnerFixture.identity(fixture.authority.successor(queryId));
+        var afterDrain = cleanup.toBuilder().setExecutionOwner(successor).build();
+        var capability = engine.renewAccess(afterDrain, true).getAccessCapability();
         authority.verify(capability, CapabilityScope.forQuery(queryId, successor()), System.currentTimeMillis());
     }
 
@@ -289,15 +273,6 @@ class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
                 .hasMessageContaining("batch boundary");
     }
 
-    private void setRecoveryDrainState(int state) throws Exception {
-        try (var connection = connection(); var update = connection.prepareStatement(
-                "UPDATE public.execution_anchor SET recovery_drain_state=? WHERE execution_id=?")) {
-            update.setInt(1, state);
-            update.setString(2, queryId);
-            assertThat(update.executeUpdate()).isOne();
-        }
-    }
-
     private RegisterShuffleRequest registration() {
         return RegisterShuffleRequest.newBuilder().setQueryId(queryId).setStageId(1)
                 .setNumPartitions(1).setShuffleId(shuffleId)
@@ -317,46 +292,6 @@ class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
                         .setIncarnationId("00000000-0000-0000-0000-000000000002")).build();
     }
 
-    private void replaceAnchor(ExecutionOwnerIdentity owner) throws Exception {
-        try (var connection = connection(); var statement = connection.prepareStatement(
-                "INSERT INTO public.execution_anchor (execution_id, owner_id, "
-                        + "owner_incarnation, fencing_token, acquired_at, expires_at) "
-                        + "VALUES (?, ?, ?, ?, clock_timestamp(), "
-                        + "clock_timestamp() + INTERVAL '1 hour') "
-                        + "ON CONFLICT (execution_id) DO UPDATE SET owner_id = EXCLUDED.owner_id, "
-                        + "owner_incarnation = EXCLUDED.owner_incarnation, "
-                        + "fencing_token = EXCLUDED.fencing_token, "
-                        + "acquired_at = EXCLUDED.acquired_at, "
-                        + "expires_at = EXCLUDED.expires_at")) {
-            statement.setString(1, queryId);
-            statement.setString(2, owner.getOwnerId());
-            statement.setString(3, owner.getOwnerIncarnation());
-            statement.setLong(4, owner.getFencingToken());
-            statement.executeUpdate();
-        }
-    }
-
-    private static java.sql.Connection connection() throws Exception {
-        return DriverManager.getConnection(POSTGRES.getJdbcUrl(),
-                POSTGRES.getUsername(), POSTGRES.getPassword());
-    }
-
-    private static ShuffleServiceConfig config() {
-        return new ShuffleServiceConfig(
-                new ShuffleServiceConfig.Server(7443, "shuffle", "shuffle",
-                        List.of(new ShuffleServiceConfig.Endpoint(
-                                "shuffle", 7443, "shuffle", 0, -1))),
-                new ShuffleServiceConfig.Database(POSTGRES.getJdbcUrl(),
-                        POSTGRES.getUsername(), passwordFile, 4),
-                new ShuffleServiceConfig.ObjectStorage("unused", "renewal", "us-east-1",
-                        URI.create("http://127.0.0.1:1"), true, false),
-                new ShuffleServiceConfig.Security(Path.of("cert"), Path.of("key"),
-                        Path.of("ca"), Path.of("secret"), List.of("coordinator"),
-                        Duration.ofMinutes(1)),
-                new ShuffleServiceConfig.Limits(1024, 1024 * 1024,
-                        3 * 1024 * 1024, 4, 4, 16));
-    }
-
     private static S3Client s3Client() {
         return S3Client.builder().endpointOverride(URI.create("http://127.0.0.1:1"))
                 .region(Region.US_EAST_1)
@@ -364,13 +299,12 @@ class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
                         AwsBasicCredentials.create("unused", "unused"))).build();
     }
 
-    private static ExecutionOwnerIdentity owner() {
-        return ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
-                .setOwnerIncarnation("boot-1").setFencingToken(1).build();
+    private ExecutionOwnerIdentity owner() {
+        return owner;
     }
 
-    private static ExecutionOwnerIdentity successor() {
-        return ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator-2")
-                .setOwnerIncarnation("boot-2").setFencingToken(2).build();
+    private ExecutionOwnerIdentity successor() {
+        if (successor != null) return successor;
+        return owner.toBuilder().setOwnerId("not-current").setFencingToken(owner.getFencingToken() + 1).build();
     }
 }

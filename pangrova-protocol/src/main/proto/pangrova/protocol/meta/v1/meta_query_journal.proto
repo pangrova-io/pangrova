@@ -285,6 +285,12 @@ message QueryJournalWriteCommit {
   optional uint64 committed_head_revision = 9;
   bytes metadata_location_sha256 = 10;
   optional uint64 namespace_revision = 11;
+  // The proposal and receipt must identify the same format. Only Iceberg has
+  // a namespace and metadata location. Native publications bind content.
+  SourceIntentKind source_kind = 12;
+  bytes publication_sha256 = 13;
+  // An acknowledged empty Paimon append keeps the selected schema revision.
+  bool empty_append = 14;
 }
 
 message ReadQueryJournalAcceptanceResponse {

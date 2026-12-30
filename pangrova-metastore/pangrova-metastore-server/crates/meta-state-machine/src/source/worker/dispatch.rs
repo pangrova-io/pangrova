@@ -28,13 +28,15 @@ pub(crate) fn require_window_authority(
     };
     // Only new effects need a current term. The exact original completion or
     // cancellation remains necessary for draining after the lease has expired.
-    let term = match &intent.action {
+    let group = match &intent.action {
         TaskWindowAction::Open { .. }
         | TaskWindowAction::Reserve { .. }
-        | TaskWindowAction::Dispatch { .. } => intent.identity.compaction_term().map_err(err)?,
+        | TaskWindowAction::Dispatch { .. } => {
+            meta_protocol::source::compaction::PageId::from_window(&intent.identity).map_err(err)?
+        }
         _ => None,
     };
-    if target.is_none() && term.is_none() {
+    if target.is_none() && group.is_none() {
         return Ok(Ok(()));
     }
     let raw = view
@@ -43,12 +45,19 @@ pub(crate) fn require_window_authority(
         .ok_or_else(|| err("missing applied membership for dispatch"))?;
     let membership = PersistedStoredMembership::decode(&raw, capacity.membership).map_err(err)?;
     let mut selected = Selected::at_prior_committed(view, g, before, membership, capacity);
-    let allowed = if let Some((purpose, epoch)) = term {
+    let allowed = if let Some((id, ordinal)) = group {
         selected
-            .leadership(&command.route, purpose, epoch, command.observed_at)?
+            .leadership(&command.route, id.term(), id.epoch, command.observed_at)?
             .is_some_and(|proof| {
                 proof.holder == intent.owner && proof.valid_through > command.observed_at
             })
+            && selected.compaction_dispatch(
+                &id,
+                ordinal,
+                intent,
+                &command.route,
+                command.observed_at,
+            )?
     } else {
         true
     };
@@ -75,7 +84,7 @@ pub(crate) fn require_window_authority(
 }
 
 impl Selected<'_, '_> {
-    fn ready_target(
+    pub(in crate::source) fn ready_target(
         &mut self,
         execution: &MetaScopeRoute,
         now: InstantValue,

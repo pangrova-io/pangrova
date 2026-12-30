@@ -16,6 +16,7 @@ use meta_protocol::{
     storage::{PersistedLogId, PersistedStoredMembership},
 };
 use sha2::{Digest, Sha256};
+pub(super) mod cdc;
 pub(crate) mod closure;
 mod history;
 pub use history::{list_query_terminal_audits, QueryAuditListing, QueryAuditPage};
@@ -23,6 +24,7 @@ mod quality;
 pub(super) use quality::quality_observation;
 mod read_task;
 pub(super) mod write;
+pub(super) mod stage;
 pub(super) use read_task::quality_expiry;
 pub use read_task::{read_accepted_task_authority, ReadTaskApproval};
 
@@ -472,7 +474,11 @@ pub fn stage_query_journal(
                         deny!()
                     };
                     let Some(owner) = owned.as_ref() else { deny!() };
-                    if admission.origin.maintenance_term().is_some()
+                    if (admission.origin.maintenance_term().is_some()
+                        && !matches!(
+                            admission.origin,
+                            meta_protocol::source::query::QueryOrigin::ScheduledCdc(_)
+                        ))
                         || record.require_original_admission(admission).is_err()
                         || owner.anchor.recovery_drain_state != 0
                         || owner.anchor.coordinator_work.as_ref().is_none_or(|w| {
@@ -1110,6 +1116,59 @@ fn selected_journal_policy(
     }
     Ok(Some((authority, acceptance_sha256)))
 }
+/// Recheck the foreground journal and its owner at the exact file mutation cut.
+pub(super) fn ordinary_owner(
+    selected: &mut Selected<'_, '_>,
+    plan: &meta_protocol::source::ordinary::Allocation,
+    target: &MetaScopeRoute,
+    now: meta_protocol::command::InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<bool> {
+    let Some(attempt) = plan.original().map_err(err)?.attempt else {
+        return Ok(false);
+    };
+    let Some(owner) = attempt.execution_owner else {
+        return Ok(false);
+    };
+    let query = &attempt.query_or_job_id;
+    let Some((policy, _)) = selected_journal_policy(selected, provider)? else {
+        return Ok(false);
+    };
+    let max = policy.policy.maximum_event_bytes;
+    let Some((revision, record)) = selected_record(selected, query, max)? else {
+        return Ok(false);
+    };
+    let Some(accepted) = record.active_accepted() else {
+        return Ok(false);
+    };
+    let original = &accepted.original_owner;
+    if accepted.terminal.is_some()
+        || accepted.assignment_statement_sha256.is_some()
+        || original.execution_id != *query
+        || original.owner_id != owner.owner_id
+        || original.owner_incarnation != owner.owner_incarnation
+        || original.fence != owner.fencing_token as i64
+        || accepted.subject.tenant != plan.source.table.tenant
+        || accepted.subject.principal != plan.principal
+    {
+        return Ok(false);
+    }
+    let expected = QueryJournalIdempotency::for_record(&record, max).map_err(err)?;
+    let index = selected_index(
+        selected,
+        &expected.principal,
+        expected.idempotency_key_sha256,
+    )?;
+    let Some(admission) =
+        current_admission(selected, target, query, &accepted.subject, now, provider)?
+    else {
+        return Ok(false);
+    };
+    Ok(!selected.exhausted
+        && index == Some((revision, expected))
+        && record.require_original_admission(&admission).is_ok())
+}
+
 fn selected_record(
     selected: &mut Selected<'_, '_>,
     query: &str,
@@ -1916,7 +1975,7 @@ impl PinnedJournalAcceptance<'_, '_> {
 
 /// Dispatch and retirement consult the same primary under the execution
 /// transaction. A missing record has different semantics for the two actions.
-fn execution_journal(
+pub(crate) fn execution_journal(
     view: &ReadView<'_>,
     generation: u64,
     applied: PersistedLogId,
@@ -2029,11 +2088,24 @@ pub(crate) fn permits_coordinator_work(
             || matches!(
                 admission.origin,
                 meta_protocol::source::query::QueryOrigin::ScheduledQuality { .. }
+                    | meta_protocol::source::query::QueryOrigin::ScheduledCdc(_)
             ))
     {
         return Ok(false);
     }
     let mut horizon = admission.expires_at.min(grant.expires_at);
+    if let meta_protocol::source::query::QueryOrigin::ScheduledCdc(run) = admission.origin {
+        let Some(until) = selected.scheduled_cdc_until(
+            run,
+            &admission.owner,
+            Some(original),
+            command.observed_at,
+        )?
+        else {
+            return Ok(false);
+        };
+        horizon = horizon.min(until);
+    }
     if let meta_protocol::source::query::QueryOrigin::ScheduledRun(run) = admission.origin {
         let Some(until) = selected.scheduled_run_until(
             run,

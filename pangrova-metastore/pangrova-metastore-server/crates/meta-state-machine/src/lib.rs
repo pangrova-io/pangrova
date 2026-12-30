@@ -13,6 +13,7 @@ mod preimage;
 pub mod recovery;
 pub mod root;
 pub mod scope;
+pub mod shuffle;
 pub mod snapshot;
 pub mod source;
 pub mod task;

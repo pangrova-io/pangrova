@@ -8,6 +8,7 @@ use super::{
 };
 
 pub mod selection;
+pub mod index;
 
 const VERSION: u8 = 1;
 

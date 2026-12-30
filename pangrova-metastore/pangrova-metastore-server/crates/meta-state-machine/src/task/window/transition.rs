@@ -173,7 +173,22 @@ pub(super) fn plan_action(
                 return Ok(Err(TaskWindowRejection::StaleRoute));
             };
             let loaded = &window.snapshot;
-            if loaded.root.owner_fence != *owner_fence {
+            if loaded.root.owner_fence != *owner_fence
+                && !(anchor_live
+                    && super::selection::compaction_successor(loaded, anchor)
+                    && matches!(
+                        action,
+                        TaskWindowAction::Complete {
+                            drain_state: meta_protocol::task::window::TaskWindowDrainState::Drained,
+                            outcome: meta_protocol::task::window::TaskWindowOutcome::Finished,
+                            ..
+                        } | TaskWindowAction::Cancel {
+                            proven_drain: true,
+                            cancel_window: true,
+                            ..
+                        }
+                    ))
+            {
                 return Ok(Err(TaskWindowRejection::StaleOwnerFence));
             }
             if loaded.root.quota.scope_fence != current_scope {

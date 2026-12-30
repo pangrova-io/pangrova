@@ -247,6 +247,10 @@ fn require_private_namespaces(
     {
         return Err(err("source policy without selected directory route"));
     }
+    // Custody and the execution anchor it authorizes must share one live group.
+    if matches!(&spec.policy, RegistryProvisionPolicy::ShuffleCustody(_)) && !journal_seen {
+        return Ok(false);
+    }
     if journal.is_some()
         && !matches!(&spec.policy, RegistryProvisionPolicy::ExecutionOwner { .. })
         && !journal_seen
@@ -570,6 +574,13 @@ pub(crate) fn stage(
             }
             (state::max_state_value_bytes().map_err(err)? as u64).min(b.max_bytes)
         }
+        RegistryProvisionPolicy::ShuffleCustody(b) => {
+            (meta_protocol::storage::max_encoded_envelope_bytes(
+                meta_protocol::shuffle::budget::MAX_ROW,
+            )
+            .map_err(err)? as u64)
+                .min(b.max_bytes)
+        }
         RegistryProvisionPolicy::SecuritySourcePublication(p) => {
             if require_source_policy(p, snapshot, *budget, intent.spec.max_leaf_bytes as usize)
                 .is_err()
@@ -782,6 +793,15 @@ pub(crate) fn stage(
             };
             count = capacity_or_reject!(batch, count.checked_add(future_records));
             bytes = capacity_or_reject!(batch, bytes.checked_add(future_bytes));
+        }
+        RegistryProvisionPolicy::ShuffleCustody(b) => {
+            rows.push((
+                meta_protocol::shuffle::budget::key(g).map_err(err)?,
+                b.encode(revision).map_err(err)?,
+                None,
+            ));
+            count = capacity_or_reject!(batch, count.checked_add(b.max_records));
+            bytes = capacity_or_reject!(batch, bytes.checked_add(b.max_bytes));
         }
         RegistryProvisionPolicy::SecuritySourcePublication(p) => {
             let domain = p.domain_budget().map_err(err)?;

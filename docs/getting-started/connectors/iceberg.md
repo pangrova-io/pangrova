@@ -256,9 +256,14 @@ expiration, including transactional expiration. Use the connector's
 metadata-only expiration procedure to retire snapshots. It updates the
 catalog pointer and retains the physical files.
 
-For a Meta-managed table, SQL `DROP TABLE` removes the catalog binding.
-The connector checks the selected UUID, table root and metadata location
-before requesting the conditional removal. A stale handle cannot drop
+For a Meta-managed table, `ALTER TABLE lake.sales.orders RENAME TO purchases`
+keeps the table UUID. An unqualified destination uses the source schema.
+Cross-catalog moves are rejected. The caller needs `RENAME_TABLE` on both
+schemas and `CREATE_TABLE` on the destination.
+
+SQL `DROP TABLE` requires `DROP` on the source schema and removes the binding.
+Both operations bind the accepted SQL statement, table UUID, head revision and
+metadata location to the current authorization revision. A stale handle cannot drop
 a replacement under the same name. Metadata, manifests and data files
 remain in the warehouse for readers and backups. Recreating the name does
 not reclaim this storage. Physical cleanup requires separate proof that

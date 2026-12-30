@@ -2,11 +2,9 @@ package org.pangrova.testing.integration.e2e.coordination;
 
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
-import org.pangrova.testing.integration.e2e.fixture.TestLeaseNamespace;
-import org.pangrova.testing.integration.e2e.fixture.schema.MetadataSchemaInitializer;
+import org.pangrova.server.coordinator.bootstrap.MetaElectionFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -14,11 +12,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
-import javax.sql.DataSource;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -30,13 +23,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  * E2E test for leader-gated maintenance failover.
  *
  * <p>Proves that tasks 1.2-1.7 (leader-gating of IndexCommitHandler,
- * IndexGarbageCollector, RefreshScheduler, MetadataSyncService, and
+ * IndexGarbageCollector, RefreshScheduler, and
  * unified lifecycle in ModuleIntegrationBootstrap) actually work under
- * multi-coordinator contention via real PostgreSQL DistributedLease.</p>
+ * multi-coordinator contention via real MetaServer DistributedLease.</p>
  *
  * <p>Three scenarios:
  * <ol>
- *   <li>Mutual exclusion: 2 coordinators compete → only 1 processes commit_log</li>
+ *   <li>Mutual exclusion: 2 coordinators compete → only 1 processes committed</li>
  *   <li>Failover continuity: leader processes → kill → standby takes over →
  *       processed flag prevents re-processing</li>
  *   <li>Query path unaffected: maintenance failover does not impact query results</li>
@@ -51,7 +44,6 @@ class LeaderGatedMaintenanceE2ETest extends SqlE2ETestBase {
     private static final String SCHEMA = "default";
     private static final String FQN_PREFIX = CATALOG + "." + SCHEMA + ".";
 
-    private DataSource leaseDs;
     private MaintenanceLeaderElection coordinator1;
     private MaintenanceLeaderElection coordinator2;
 
@@ -67,28 +59,20 @@ class LeaderGatedMaintenanceE2ETest extends SqlE2ETestBase {
                 ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString())));
     }
 
+    private MetaElectionFixture election;
+
     @BeforeEach
     void initLeaseInfra() throws Exception {
-        leaseDs = MetadataSchemaInitializer.createDataSource(
-                mysqlJdbcUrl(), mysqlUsername(), mysqlPassword());
-        MetadataSchemaInitializer.createSchema(leaseDs);
-        ensureCommitLogTable(leaseDs);
-
-        TestLeaseNamespace leaseNamespace = new TestLeaseNamespace();
-        DistributedLease lease1 = leaseNamespace.jdbc(leaseDs);
-        DistributedLease lease2 = leaseNamespace.jdbc(leaseDs);
-        coordinator1 = new MaintenanceLeaderElection(lease1, "coordinator-1");
-        coordinator2 = new MaintenanceLeaderElection(lease2, "coordinator-2");
+        election = new MetaElectionFixture(tempDir);
+        coordinator1 = new MaintenanceLeaderElection(election, "coordinator-1");
+        coordinator2 = new MaintenanceLeaderElection(election, "coordinator-2");
     }
 
     @AfterEach
-    void cleanupLeases() {
-        // Release any held leases to prevent cross-test interference
-        try {
+    void cleanupLeases() throws Exception {
+        try (var authority = election) {
             coordinator1.release();
             coordinator2.release();
-        } catch (Exception ignored) {
-            // Best-effort cleanup
         }
     }
 
@@ -166,7 +150,7 @@ class LeaderGatedMaintenanceE2ETest extends SqlE2ETestBase {
             boolean blocked = coordinator2.tryAcquireOrRenew();
             assertThat(blocked).isFalse();
 
-            // Insert data — only the leader should process commit_log events
+            // Insert data — only the leader should process committed events
             String tableName = "t_mutex_" + System.nanoTime();
             String fqn = FQN_PREFIX + tableName;
             sqlRunner.executeDdl("CREATE TABLE " + fqn
@@ -247,8 +231,8 @@ class LeaderGatedMaintenanceE2ETest extends SqlE2ETestBase {
         }
 
         @Test
-        @DisplayName("Processed flag prevents re-processing of old commit_log events")
-        void processedFlagPreventsReprocessing() throws Exception {
+        @DisplayName("A new maintenance term must not duplicate committed rows")
+        void priorTermCannotReplayCommittedRows() throws Exception {
             // Coordinator-1 acquires and processes
             assertThat(coordinator1.tryAcquireOrRenew()).isTrue();
 
@@ -257,23 +241,25 @@ class LeaderGatedMaintenanceE2ETest extends SqlE2ETestBase {
             sqlRunner.executeDdl("CREATE TABLE " + fqn
                     + " (id BIGINT, batch VARCHAR)");
 
-            // Insert batch 1 — generates commit_log entries
+            // Insert batch 1 — generates committed entries
             sqlRunner.execute("INSERT INTO " + fqn
                     + " (id, batch) VALUES (1, 'batch_1')");
             sqlRunner.execute("INSERT INTO " + fqn
                     + " (id, batch) VALUES (2, 'batch_1')");
 
-            // Verify commit_log entries exist and check processed state
-            int totalEntries = countCommitLogEntries(leaseDs, tableName);
-            assertThat(totalEntries)
-                    .as("Commit log should have entries for the inserts")
-                    .isGreaterThanOrEqualTo(0); // entries may or may not exist depending on connector
+            assertThat(sqlRunner.execute("SELECT id FROM " + fqn + " WHERE batch = 'batch_1'"))
+                    .hasSize(2);
+            long firstTerm = coordinator1.verifiedHeldEpoch().orElseThrow();
 
             // Simulate leader kill
             coordinator1.release();
 
             // Standby takes over
             assertThat(coordinator2.tryAcquireOrRenew()).isTrue();
+
+            assertThat(coordinator2.verifiedHeldEpoch().orElseThrow()).isGreaterThan(firstTerm);
+            assertThat(election.tryRenew("maintenance-control", "coordinator-1", firstTerm,
+                    java.time.Duration.ofSeconds(30))).isFalse();
 
             // Insert batch 2 under new leader
             sqlRunner.execute("INSERT INTO " + fqn
@@ -440,40 +426,6 @@ class LeaderGatedMaintenanceE2ETest extends SqlE2ETestBase {
             List<TypedRow> highScore = sqlRunner.execute(
                     "SELECT * FROM " + fqn + " WHERE score > 80");
             assertThat(highScore).hasSize(2);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Schema setup helpers
-    // -----------------------------------------------------------------------
-
-    private static void ensureCommitLogTable(DataSource ds) throws Exception {
-        try (Connection conn = ds.getConnection();
-             Statement stmt = conn.createStatement()) {
-            stmt.execute("""
-                    CREATE TABLE IF NOT EXISTS index_commit_log (
-                        event_id     BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                        catalog_name VARCHAR(255) NOT NULL,
-                        schema_name  VARCHAR(255) NOT NULL,
-                        table_name   VARCHAR(255) NOT NULL,
-                        snapshot_id  VARCHAR(255),
-                        added_files  JSON,
-                        removed_files JSON,
-                        event_type   VARCHAR(50) NOT NULL DEFAULT 'APPEND',
-                        processed    BOOLEAN NOT NULL DEFAULT FALSE,
-                        created_at   TIMESTAMP NOT NULL
-                    )""");
-        }
-    }
-
-    private static int countCommitLogEntries(DataSource ds, String tableName) throws Exception {
-        try (Connection conn = ds.getConnection();
-             PreparedStatement ps = conn.prepareStatement(
-                     "SELECT COUNT(*) FROM index_commit_log WHERE table_name = ?")) {
-            ps.setString(1, tableName);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt(1) : 0;
-            }
         }
     }
 }

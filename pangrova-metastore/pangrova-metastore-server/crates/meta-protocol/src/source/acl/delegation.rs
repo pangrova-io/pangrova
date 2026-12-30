@@ -17,11 +17,26 @@ pub struct Delegations {
     pub issued: Vec<OriginalGrant>,
     /// Exact grants made after registration. The digest includes every original page.
     pub external_reads: BTreeMap<u64, ([u8; 16], [u8; 32])>,
+    /// Original target of a concrete Stage/Volume privilege, independent of its current spelling.
+    pub spaces: BTreeMap<u64, [u8; 16]>,
     pub profiles: BTreeMap<u64, [u8; 16]>,
     pub overrides: BTreeMap<u64, Override>,
 }
 
 impl OriginalGrant {
+    pub fn bound_space(&self) -> Option<(crate::source::file::FileSpaceType, &str, &str, &str)> {
+        use crate::source::file::FileSpaceType::{Stage, Volume};
+        let kind = match self.object_type.as_str() {
+            "STAGE" => Stage,
+            "VOLUME" => Volume,
+            _ => return None,
+        };
+        let c = self.catalog.as_deref()?;
+        let s = self.schema.as_deref()?;
+        let n = self.table.as_deref()?;
+        (![c, s, n].contains(&"*")).then_some((kind, c, s, n))
+    }
+
     /// Namespace management and wildcard support survive profile replacement.
     pub fn bound_profile(&self) -> Option<&str> {
         if self.object_type != "STORAGE_PROFILE" || self.privilege == "MANAGE_STORAGE_PROFILE" {
@@ -37,6 +52,7 @@ impl Delegations {
             tenant: tenant.into(),
             role: role.into(),
             issued: Vec::new(),
+            spaces: BTreeMap::new(),
             profiles: BTreeMap::new(),
             external_reads: BTreeMap::new(),
             overrides: BTreeMap::new(),
@@ -72,6 +88,7 @@ impl Delegations {
         }
         p.extend((self.issued.len() as u16).to_be_bytes());
         let mut profiles = 0;
+        let mut spaces = 0;
         for g in &self.issued {
             if g.parent_grant_id.is_none()
                 || g.privilege == "OWNER"
@@ -81,6 +98,15 @@ impl Delegations {
                 return Err(CodecError::Inconsistent);
             }
             g.append(p)?;
+            if g.bound_space().is_some() {
+                let id = self
+                    .spaces
+                    .get(&g.id)
+                    .filter(|id| **id != [0; 16])
+                    .ok_or(CodecError::Inconsistent)?;
+                p.extend(id);
+                spaces += 1;
+            }
             if g.bound_profile().is_some() {
                 let id = self
                     .profiles
@@ -91,7 +117,7 @@ impl Delegations {
                 profiles += 1;
             }
         }
-        if profiles != self.profiles.len() {
+        if profiles != self.profiles.len() || spaces != self.spaces.len() {
             return Err(CodecError::Inconsistent);
         }
         p.extend((self.overrides.len() as u16).to_be_bytes());
@@ -142,6 +168,12 @@ impl Delegations {
         }
         for _ in 0..n {
             let grant = OriginalGrant::read(r)?;
+            if grant.bound_space().is_some() {
+                row.spaces.insert(
+                    grant.id,
+                    r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
+                );
+            }
             if grant.bound_profile().is_some() {
                 row.profiles.insert(
                     grant.id,

@@ -1,0 +1,62 @@
+package org.pangrova.persistence.indexing.api.metadata;
+
+import org.pangrova.common.crypto.Sha256Digests;
+
+import java.security.MessageDigest;
+import java.util.HexFormat;
+
+/** The existing scalar publication transcript, shared by publication and metadata verification. */
+final class ScalarManifestTranscript {
+    private final MessageDigest digest = Sha256Digests.sha256();
+    private long objects;
+    private long rows;
+    private long bytes;
+
+    private ScalarManifestTranscript(String indexId, String sourceId, String sourceOwnerIdentity, int generation,
+            String snapshot, String artifactType, IndexGenerationFormat format) {
+        ScalarSourceAuthority.appendHeader(digest, indexId, sourceId, sourceOwnerIdentity, generation,
+                snapshot, artifactType, format);
+    }
+
+    static ScalarManifestTranscript forPublication(IndexPublicationRequest request) {
+        return new ScalarManifestTranscript(request.indexId(), request.sourceId(),
+                request.scalarSourceOwnerIdentity(), request.generation(),
+                request.sourceSnapshot(), request.artifactType(), request.format());
+    }
+
+    static ScalarManifestTranscript forManifest(IndexGenerationManifest manifest) {
+        return new ScalarManifestTranscript(manifest.indexId(), manifest.sourceId(),
+                manifest.scalarSourceAuthority().orElseThrow().ownerIdentity(), manifest.generation(),
+                manifest.sourceSnapshot(), manifest.artifactType(), manifest.format());
+    }
+
+    /** The caller supplies mappings in the established Java String key order. */
+    void append(IndexFileMapping mapping) {
+        objects = Math.addExact(objects, 1);
+        rows = Math.addExact(rows, mapping.rowCount());
+        bytes = Math.addExact(bytes, mapping.indexSizeBytes());
+        update(mapping.dataFilePath());
+        update(mapping.indexFilePath());
+        update(mapping.checksum());
+        update(Long.toString(mapping.rowCount()));
+        update(Long.toString(mapping.indexSizeBytes()));
+        update(mapping.snapshotToken());
+        update(Long.toString(mapping.sequenceNum()));
+    }
+
+    private void update(String value) {
+        Sha256Digests.updateUtf8Frame(digest, value);
+    }
+
+    Summary finish() {
+        return new Summary(objects, rows, bytes, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    record Summary(long objectCount, long rowCount, long totalBytes, String sha256) {
+        boolean matches(IndexGenerationManifest manifest) {
+            return objectCount == manifest.objectCount() && rowCount == manifest.rowCount()
+                    && totalBytes == manifest.totalBytes()
+                    && Sha256Digests.equalSha256(sha256, manifest.manifestSha256());
+        }
+    }
+}

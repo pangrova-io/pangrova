@@ -26,10 +26,7 @@ import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
-import org.pangrova.persistence.query.api.state.StateJournalConfig;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionRetirement;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.stage.FrozenStageReadAssignment;
@@ -43,7 +40,6 @@ import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.TestExchangeTransport;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.transport.http.tls.PemMutualTls;
 import org.pangrova.worker.copy.FrozenStageReadHandler;
@@ -53,7 +49,6 @@ import org.pangrova.worker.http.WorkerHttpServer;
 import org.pangrova.worker.http.endpoint.FrozenStageReadResource;
 import org.pangrova.worker.task.TaskManager;
 import org.pangrova.file.api.importing.FrozenStageFile;
-import org.postgresql.PGConnection;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -62,7 +57,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Path;
-import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.ZoneOffset;
@@ -74,7 +68,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
-import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -87,62 +80,40 @@ class StagePrivateOrchestrationIntegrationTest {
 
     @Test
     void privateExactPollerJoinsEachActualSourceThenRetainsOneFrozenIntentWithoutChild() throws Exception {
-        verifyPrivateExactReadback(MigratedPostgres.create(), directory);
+        verifyPrivateExactReadback(directory, false, false, false, false, false);
     }
 
     @Test
     void writeClaimRetainsOriginalReadAndNeverCreatesASecondChild() throws Exception {
-        verifyPrivateExactReadback(MigratedPostgres.create(), directory, true);
-    }
-
-    static void verifyPrivateExactReadback(DataSource db, Path directory) throws Exception {
-        verifyPrivateExactReadback(db, directory, false);
+        verifyPrivateExactReadback(directory, true, false, false, false, false);
     }
 
     @Test
     void claimedChildCancelledBeforeAdmissionRecoversItsOriginalStageAbort() throws Exception {
-        verifyPrivateExactReadback(MigratedPostgres.create(), directory, false, true);
-    }
-
-    static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild) throws Exception {
-        verifyPrivateExactReadback(db, directory, claimChild, false);
-    }
-
-    static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild,
-            boolean cancelClaimBeforeAdmission) throws Exception {
-        verifyPrivateExactReadback(db, directory, claimChild, cancelClaimBeforeAdmission, false);
+        verifyPrivateExactReadback(directory, false, true, false, false, false);
     }
 
     @Test
     void originalReaderCanStopBeforeOpeningStorageWithoutAReadResult() throws Exception {
-        verifyPrivateExactReadback(MigratedPostgres.create(), directory, false, false, true);
-    }
-
-    static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild,
-            boolean cancelClaimBeforeAdmission, boolean stopBeforeStorage) throws Exception {
-        verifyPrivateExactReadback(db, directory, claimChild, cancelClaimBeforeAdmission, stopBeforeStorage, false);
+        verifyPrivateExactReadback(directory, false, false, true, false, false);
     }
 
     @Test
     void failedReadWithAnOpenedRangeJoinsItsOriginalStorageBeforeCancel() throws Exception {
-        verifyPrivateExactReadback(MigratedPostgres.create(), directory, false, false, false, true);
-    }
-
-    static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild,
-            boolean cancelClaimBeforeAdmission, boolean stopBeforeStorage, boolean stopAfterRangeOpen) throws Exception {
-        verifyPrivateExactReadback(db, directory, claimChild, cancelClaimBeforeAdmission,
-                stopBeforeStorage, stopAfterRangeOpen, false);
+        verifyPrivateExactReadback(directory, false, false, false, true, false);
     }
 
     @Test
     void missingOriginalStorageExitReceiptBlocksRetirementAfterOwnerChange() throws Exception {
-        verifyPrivateExactReadback(MigratedPostgres.create(), directory, false, false, false, true, true);
+        verifyPrivateExactReadback(directory, false, false, false, true, true);
     }
 
-    static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild,
+    private static void verifyPrivateExactReadback(Path directory, boolean claimChild,
             boolean cancelClaimBeforeAdmission, boolean stopBeforeStorage, boolean stopAfterRangeOpen,
             boolean loseStorageExitReceipt) throws Exception {
-        try (var http = new StageExactOssFixture(directory); var uploader = http.provider()) {
+        try (var http = new StageExactOssFixture(directory); var uploader = http.provider();
+                var db = new MetaExactIssuer(directory, StageExactJoinedTaskIntegrationTest.exactDestination(
+                        http.location("incoming").profile().endpoint()))) {
             var incoming = http.location("incoming");
             var destination = StageExactJoinedTaskIntegrationTest.exactDestination(incoming.profile().endpoint());
             var accessor = uploader.accessor(incoming.profile());
@@ -151,19 +122,18 @@ class StagePrivateOrchestrationIntegrationTest {
             var originals = List.of(original(accessor, incoming, "a.bin", first),
                     original(accessor, incoming, "b.bin", second));
             var contents = Map.of(originals.get(0).sha256(), object(first), originals.get(1).sha256(), object(second));
-            var opened = StageOriginalLateReceiptIntegrationTest.discoverManifestAtBase(db, destination,
-                    incoming.profile().name(), originals, 0);
+            var opened = db.open(incoming.profile().name(), originals);
             var generations = StageExactIntentFixture.generations(directory.resolve("poller-keys"));
-            var anchors = new JdbcExecutionAnchorStore(db);
-            var ownership = actualOwnership(anchors);
+            var anchors = db.meta.anchors();
+            var ownership = db.ownership();
             UUID id = opened.manifest().importId();
             StageImportStore.FrozenExactIntent frozen;
             try (var keys = generations.first()) {
-                var store = StageOriginalLateReceiptIntegrationTest.exactOrchestrationStore(db, destination, keys);
+                var store = db.meta.exactRole(destination, keys).publication();
                 var prep = new StageImportJobService.Preparation() {
                     @Override public void recoverPredecessors(StageImportManifest m, UserIdentity actor,
                             ExecutionAnchor anchor) {
-                        assertThat(store.openAttempts(m.importId(), m.sha256(), actor, anchor)).isEmpty();
+                        assertThat(db.role.journal().open(m, actor, anchor)).isEmpty();
                     }
                     @Override public void signalCancellation(StageImportManifest m, UserIdentity actor,
                             ExecutionAnchor anchor) { recoverPredecessors(m, actor, anchor); }
@@ -175,8 +145,7 @@ class StagePrivateOrchestrationIntegrationTest {
                     }
                     @Override public ManagedFileRevision prepareExact(StageImportManifest m,
                             StageImportManifest.Source source, UserIdentity actor, ExecutionAnchor anchor) {
-                        var issued = StageOriginalLateReceiptIntegrationTest.issueExistingSource(db, store,
-                                opened.jobs(), m, anchor, source, contents.get(source.sha256()), 120_000, false);
+                        var issued = db.issue(m, anchor, source, contents.get(source.sha256()), 120_000, false);
                         try {
                             StageExactJoinedTaskIntegrationTest.runActualJoinedSource(directory, db, http, incoming, issued,
                                     contents.get(source.sha256()), null);
@@ -186,19 +155,19 @@ class StagePrivateOrchestrationIntegrationTest {
                         return store.requireJoinedExactFile(issued.attempt().request(), actor, anchor);
                     }
                 };
-                try (var service = privateService(opened.jobs(), store, ownership, prep, keys)) {
+                try (var service = privateService(db.role.jobs(), store, ownership, prep, keys)) {
                     assertThat(service.publicImportEnabled()).isFalse();
                     assertThatThrownBy(() -> service.describe(id, "tenant", USER))
                             .isInstanceOf(AccessDeniedException.class);
                     var owner = opened.owner();
                     var manifest = opened.manifest();
-                    var altered = opened.jobs().owned(id, owner).submission()
+                    var altered = db.role.jobs().owned(id, owner).submission()
                             .manifest(manifest.discoveredAt().plusSeconds(1), originals);
                     assertThatThrownBy(() -> store.observeFrozenWriteTerminal(altered, USER, owner))
                             .isInstanceOf(AccessDeniedException.class);
                     service.recoverClaim(owner);
                     assertThat(store.observeFrozenWriteTerminal(manifest, USER, owner)).isEmpty();
-                    assertThatThrownBy(() -> store.observeJoinedExactFiles(id, manifest.sha256(), USER, owner))
+                    assertThatThrownBy(() -> store.requireJoinedExactFiles(id, manifest.sha256(), USER, owner))
                             .isInstanceOf(AccessDeniedException.class);
                     assertThat(service.pollOnce()).isOne();
                     assertThatThrownBy(() -> store.observeFrozenWriteTerminal(altered, USER, owner))
@@ -211,7 +180,7 @@ class StagePrivateOrchestrationIntegrationTest {
                     int completedRequests = http.requestCount();
                     for (int page = 0; page < originals.size(); page++) {
                         var original = originals.get(page);
-                        var rows = opened.jobs().sources(id, "tenant", USER.principal(), page, 1).orElseThrow();
+                        var rows = db.role.jobs().sources(id, "tenant", USER.principal(), page, 1).orElseThrow();
                         assertThat(rows.sources()).singleElement().satisfies(entry -> {
                             assertThat(entry.relativePath()).isEqualTo(original.relativePath());
                             assertThat(entry.sourceSha256()).isEqualTo(original.sha256());
@@ -219,25 +188,27 @@ class StagePrivateOrchestrationIntegrationTest {
                             assertThat(entry.phase().name()).isEqualTo("JOINED");
                         });
                     }
-                    assertThat(opened.jobs().sources(id, "tenant", "other", 0, 1)).isEmpty();
+                    assertThat(db.role.jobs().sources(id, "tenant", "other", 0, 1)).isEmpty();
                     assertThat(http.requestCount()).isEqualTo(completedRequests);
                     assertThat(service.pollOnce()).isOne();
                     assertThat(anchors.current(opened.manifest().executionId())).isEmpty();
-                    assertThat(opened.jobs().runnable(StagePublicationMode.EXACT_VERSIONED, 8)).isEmpty();
-                    assertThat(opened.jobs().runnable(StagePublicationMode.EXACT_VERSIONED, 8, true))
+                    assertThat(db.role.jobs().runnable(StagePublicationMode.EXACT_VERSIONED, 8)).isEmpty();
+                    assertThat(db.role.jobs().runnable(StagePublicationMode.EXACT_VERSIONED, 8, true))
                             .containsExactly(id);
                     assertThat(service.pollOnce()).isZero();
                     assertThat(http.requestCount()).isEqualTo(completedRequests);
                     var reader = ownership.acquire(opened.manifest().executionId()).orElseThrow();
                     frozen = store.requireFrozenExactIntent(id, opened.manifest().sha256(), USER, reader);
-                    assertThat(opened.jobs().owned(id, reader).terminal()).isEmpty();
-                    assertThat(opened.jobs().allowChildSubmission(id, reader)).isFalse();
-                    assertPrivateChildAdmissionRejected(db, anchors, id, frozen);
+                    assertThat(db.role.jobs().owned(id, reader).terminal()).isEmpty();
+                    assertThatThrownBy(() -> db.role.jobs().allowChildSubmission(id, reader))
+                            .isInstanceOf(AccessDeniedException.class);
+                    StageExactIntentFixture.assertNoChild(db, id, frozen, reader);
                     assertThat(ownership.release(reader)).isTrue();
                 }
             }
             try (var keys = generations.second(); var readWorker = TaskManager.forHttpWiringOnly()) {
-                var store = StageOriginalLateReceiptIntegrationTest.exactOrchestrationStore(db, destination, keys);
+                var store = org.pangrova.persistence.file.api.importing.StageImportPublication.exactOwner(
+                        db.meta.exactRole(destination, keys).publication());
                 var recovered = ownership.acquire(opened.manifest().executionId()).orElseThrow();
                 assertThat(store.observeFrozenExactIntent(opened.manifest(), USER, recovered)).contains(frozen);
                 String digest = opened.manifest().sha256();
@@ -370,8 +341,7 @@ class StagePrivateOrchestrationIntegrationTest {
                     var role = new FrozenStageReadQualification(destination.revisionScopeSha256(), "3".repeat(64),
                             Sha256Digests.sha256Hex(inventory.toByteArray()));
                     var installed = new FrozenStageReadIssuer.AcceptedWorker(worker.workerId(), local);
-                    try (var journal = new JdbcQueryStateJournal(db,
-                            new StateJournalConfig(100, 50, 1000))) {
+                    try (var journal = frozenJournal(db)) {
                         var issuer = new FrozenStageReadIssuer(store,
                                 event -> journal.appendTaskIssuancesSync(List.of(event)), clock);
                         assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
@@ -388,7 +358,7 @@ class StagePrivateOrchestrationIntegrationTest {
                                 .isEqualTo(new StageImportStore.FrozenReadObservation.Pending(
                                         issued.event().context().eventId(), worker.workerId()));
                         assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isFalse();
-                        assertRetirementGuard(db, recovered, false, 1);
+                        assertRetirementGuard(store, id, digest, recovered, false);
                         assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
                                 List.of(worker), 1, combinedBytes + 1)).isInstanceOf(RuntimeException.class);
                         return issued;
@@ -403,12 +373,12 @@ class StagePrivateOrchestrationIntegrationTest {
                         assertThat(store.observeFrozenRead(id, digest, USER, successor))
                                 .isEqualTo(new StageImportStore.FrozenReadObservation.Pending(issuedId, "worker"));
                         assertThat(store.frozenReadMayRelease(id, digest, USER, successor)).isFalse();
-                        opened.jobs().cancel(id, "tenant", USER);
+                        db.role.jobs().cancel(id, "tenant", USER);
                         assertThatThrownBy(() -> store.abort(id, digest, USER, successor))
                                 .isInstanceOf(IllegalStateException.class)
                                 .hasMessageContaining("Original frozen FILE read drain is not proved");
-                        assertRetirementGuard(db, successor, false, 2);
-                        StageExactIntentFixture.assertNoChild(db, id, frozen);
+                        assertRetirementGuard(store, id, digest, successor, false);
+                        StageExactIntentFixture.assertNoChild(db, id, frozen, successor);
                         assertThat(http.requestCount()).isEqualTo(requestsBeforeWorker + 2);
                         return;
                     }
@@ -420,7 +390,7 @@ class StagePrivateOrchestrationIntegrationTest {
                     assertThatThrownBy(() -> FrozenStageNativeInput.prepare(
                             store, opened.manifest(), USER, recovered, keys))
                             .isInstanceOf(IllegalStateException.class).hasMessageContaining("joined FILE receipt");
-                    StageExactIntentFixture.assertNoChild(db, id, frozen);
+                    StageExactIntentFixture.assertNoChild(db, id, frozen, recovered);
                     int expectedRequests = requestsBeforeWorker + (stopBeforeStorage ? 0 : 2);
                     assertThat(http.requestCount()).isEqualTo(expectedRequests);
                     // The transport has already unwound with an error. Only the persisted stop
@@ -430,9 +400,9 @@ class StagePrivateOrchestrationIntegrationTest {
                     assertThat(successor.fencingToken()).isGreaterThan(recovered.fencingToken());
                     assertThat(store.observeFrozenRead(id, digest, USER, successor)).isEqualTo(stopped);
                     assertThat(store.frozenReadMayRelease(id, digest, USER, successor)).isTrue();
-                    opened.jobs().cancel(id, "tenant", USER);
+                    db.role.jobs().cancel(id, "tenant", USER);
                     assertThat(store.abort(id, digest, USER, successor).aborted()).isTrue();
-                    StageExactIntentFixture.assertNoChild(db, id, frozen);
+                    StageExactIntentFixture.assertNoChild(db, id, frozen, successor);
                     assertThat(http.requestCount()).isEqualTo(expectedRequests);
                     return;
                 }
@@ -456,14 +426,14 @@ class StagePrivateOrchestrationIntegrationTest {
                 assertThat(http.requestCount()).isEqualTo(checkedRequests);
                 assertThatThrownBy(() -> store.recordFrozenReadback(id, digest, issue,
                         readback.verifiedBytes() - 1, USER, recovered)).isInstanceOf(AccessDeniedException.class);
-                assertThat(durableReadback(db, recovered, issue)).contains(combinedBytes);
+                assertThat(durableReadback(store, id, digest, recovered, issue)).contains(combinedBytes);
                 assertThat(store.observeFrozenRead(id, digest, USER, recovered))
                         .isEqualTo(new StageImportStore.FrozenReadObservation.Joined(command.issuanceEventId(),
                                 "worker", combinedBytes, selected.rowManifestSha256()));
                 assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isTrue();
-                assertRetirementGuard(db, recovered, true, 3);
+                assertRetirementGuard(store, id, digest, recovered, true);
                 store.recordFrozenReadback(id, digest, issue, readback.verifiedBytes(), USER, recovered);
-                assertThat(durableReadback(db, recovered, issue)).contains(combinedBytes);
+                assertThat(durableReadback(store, id, digest, recovered, issue)).contains(combinedBytes);
                 assertThatThrownBy(() -> store.requireLiveFrozenRead(id, digest, issue, USER, recovered))
                         .isInstanceOf(AccessDeniedException.class);
                 assertThatThrownBy(() -> store.requireIssuedFrozenExactRoster(id, digest, issue, USER, recovered))
@@ -508,7 +478,7 @@ class StagePrivateOrchestrationIntegrationTest {
                         throw new AssertionError("Frozen must not copy");
                     }
                 };
-                try (var service = privateService(opened.jobs(), store, ownership, prep, keys)) {
+                try (var service = privateService(db.role.jobs(), store, ownership, prep, keys)) {
                     service.recoverClaim(recovered);
                     assertThat(anchors.current(opened.manifest().executionId())).isEmpty();
                     int beforeStaleRead = http.requestCount();
@@ -534,7 +504,7 @@ class StagePrivateOrchestrationIntegrationTest {
                             .containsExactly(selected.locator().uri(), different.locator().uri());
                     if (cancelClaimBeforeAdmission) {
                         store.claimFrozenNativeWrite(id, digest, nativeClaim(nativeInput), USER, successor);
-                        StageExactIntentFixture.assertNoChild(db, id, frozen);
+                        StageExactIntentFixture.assertNoChild(db, id, frozen, successor);
                     }
                     if (claimChild) {
                         verifyOriginalClaim(db, store, opened, successor, nativeInput);
@@ -543,8 +513,8 @@ class StagePrivateOrchestrationIntegrationTest {
                     }
                     assertThat(ownership.release(successor)).isTrue();
                     service.cancelPrivateExact(id, "tenant", USER);
-                    assertThat(opened.jobs().find(id, "tenant", "alice").orElseThrow().cancelRequested()).isTrue();
-                    assertThat(opened.jobs().find(id, "tenant", "alice").orElseThrow().terminal()).isEmpty();
+                    assertThat(db.role.jobs().find(id, "tenant", "alice").orElseThrow().cancelRequested()).isTrue();
+                    assertThat(db.role.jobs().find(id, "tenant", "alice").orElseThrow().terminal()).isEmpty();
                     assertThat(service.pollOnce()).isZero();
                     var cancelledOwner = ownership.acquire(opened.manifest().executionId()).orElseThrow();
                     assertThatThrownBy(() -> store.requireFrozenExactFile(id, digest, source, USER, cancelledOwner))
@@ -553,17 +523,17 @@ class StagePrivateOrchestrationIntegrationTest {
                             .isInstanceOf(AccessDeniedException.class);
                     assertThat(store.observeFrozenWriteTerminal(opened.manifest(), USER, cancelledOwner)).isEmpty();
                     assertThat(store.abort(id, digest, USER, cancelledOwner).aborted()).isTrue();
-                    assertThat(opened.jobs().owned(id, cancelledOwner).terminal()).isEmpty();
+                    assertThat(db.role.jobs().owned(id, cancelledOwner).terminal()).isEmpty();
                     assertThat(ownership.release(cancelledOwner)).isTrue();
                     // A successor must recover the durable abort without reopening a FILE locator or the child.
                     var terminalOwner = ownership.acquire(opened.manifest().executionId()).orElseThrow();
                     assertThat(store.observeFrozenWriteTerminal(opened.manifest(), USER, terminalOwner))
                             .contains(StageImportTerminal.ABORTED);
                     service.recoverClaim(terminalOwner);
-                    assertThat(opened.jobs().find(id, "tenant", "alice").orElseThrow().terminal())
+                    assertThat(db.role.jobs().find(id, "tenant", "alice").orElseThrow().terminal())
                             .contains(StageImportTerminal.ABORTED);
                     assertThat(anchors.current(opened.manifest().executionId())).isEmpty();
-                    StageExactIntentFixture.assertNoChild(db, id, frozen);
+                    assertThat(anchors.current(frozen.write().childExecutionId())).isEmpty();
                     assertThat(http.requestCount()).isEqualTo(checkedRequests);
                 }
             }
@@ -578,8 +548,8 @@ class StagePrivateOrchestrationIntegrationTest {
                 UUID.randomUUID(), "f".repeat(64));
     }
 
-    private static void verifyOriginalClaim(DataSource db, StageImportStore store,
-            StageOriginalLateReceiptIntegrationTest.OpenedManifest opened, ExecutionAnchor owner,
+    private static void verifyOriginalClaim(MetaExactIssuer db, StageImportStore store,
+            MetaExactIssuer.Opened opened, ExecutionAnchor owner,
             FrozenStageNativeInput.Prepared input) throws Exception {
         var id = opened.manifest().importId();
         var sha = opened.manifest().sha256();
@@ -600,36 +570,11 @@ class StagePrivateOrchestrationIntegrationTest {
         assertThat(store.frozenReadMayRelease(id, sha, USER, owner)).isFalse();
         assertThat(store.requireStartedFrozenWrite(id, sha, USER, owner).write()).isEqualTo(binding);
         StageExactIntentFixture.assertNoChild(db, id,
-                store.requireFrozenExactIntent(id, sha, USER, owner));
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT count(*) FROM query_evidence_retention WHERE execution_id=? AND owner_id=?
-                """)) {
-            query.setString(1, binding.childExecutionId());
-            query.setString(2, id.toString());
-            try (var result = query.executeQuery()) {
-                assertThat(result.next()).isTrue();
-                assertThat(result.getLong(1)).isOne();
-            }
-        }
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT projection_sha256,worker_id,worker_domain,worker_incarnation,file_column,expected_rows,
-                       worker_inventory_sha256,eligible
-                FROM stage_frozen_native_preparation_v WHERE child_execution_id=?
-                """)) {
-            query.setString(1, binding.childExecutionId());
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getString("projection_sha256")).isEqualTo(claim.physicalProjectionSha256());
-                assertThat(row.getString("worker_id")).isEqualTo(claim.workerId());
-                assertThat(row.getString("worker_domain")).isEqualTo(claim.workerAdmissionDomainId().toString());
-                assertThat(row.getString("worker_incarnation")).isEqualTo(claim.workerIncarnationId().toString());
-                assertThat(row.getString("worker_inventory_sha256")).isEqualTo(claim.workerInventorySha256());
-                assertThat(row.getString("file_column")).isEqualTo(binding.fileColumn());
-                assertThat(row.getInt("expected_rows")).isEqualTo(binding.expectedRows());
-                assertThat(row.getBoolean("eligible")).isTrue();
-                assertThat(row.next()).isFalse();
-            }
-        }
+                store.requireFrozenExactIntent(id, sha, USER, owner), owner);
+        var started = store.requireStartedFrozenWrite(id, sha, USER, owner);
+        assertThat(started.write().fileColumn()).isEqualTo(binding.fileColumn());
+        assertThat(started.write().expectedRows()).isEqualTo(binding.expectedRows());
+        assertThat(store.observeFrozenNativeClaim(id, sha, USER, owner)).contains(claim);
         verifyOriginalChildQueryAdmission(db, opened.manifest(), owner, input);
         var inventory = input.outputInventory();
         for (var row : input.rows().rows()) {
@@ -640,21 +585,14 @@ class StagePrivateOrchestrationIntegrationTest {
                 binding.baseVersion() + 1, "b".repeat(64), sha, "c".repeat(64));
         assertThatThrownBy(() -> store.publishFrozenWrite(id, sha, noOfficialReceipt, USER, owner))
                 .isInstanceOf(AccessDeniedException.class);
-        assertThatThrownBy(() -> FrozenStagePublicationAssertions.observe(db, opened.manifest(), binding, List.of()))
-                .isInstanceOf(AssertionError.class).hasMessageContaining("expected one terminal write");
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT 1 FROM stage_published_exact_file_references WHERE import_id=?
-                """)) {
-            query.setObject(1, id);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isFalse();
-            }
-        }
+        assertThat(store.observeCommittedFrozenWrite(id, sha, USER, owner)).isEmpty();
+        assertThat(store.read(id, sha, USER, owner).published()).isEmpty();
+        assertThat(store.observeFrozenWriteTerminal(opened.manifest(), USER, owner)).isEmpty();
     }
 
-    private static void verifyOriginalChildQueryAdmission(DataSource db, StageImportManifest manifest,
-            ExecutionAnchor owner, FrozenStageNativeInput.Prepared input) throws SQLException {
-        var anchors = new JdbcExecutionAnchorStore(db);
+    private static void verifyOriginalChildQueryAdmission(MetaExactIssuer db, StageImportManifest manifest,
+            ExecutionAnchor owner, FrozenStageNativeInput.Prepared input) {
+        var anchors = db.meta.anchors();
         String child = input.binding().childExecutionId();
         var grant = anchors.tryAcquire(child, owner.ownerId(), owner.ownerIncarnation(),
                 Duration.ofMinutes(1)).orElseThrow();
@@ -664,20 +602,15 @@ class StagePrivateOrchestrationIntegrationTest {
         var receipt = QueryAcceptance.pending(request, child, QueryAcceptance.DEFAULT_RETENTION_MS);
         var event = new QueryStateEvent(JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()),
                 child, input.rows().sql(), "{}", "QUEUED", null, receipt);
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 50, 1000))) {
+        try (var journal = frozenJournal(db)) {
             assertThat(journal.acceptFencedQuerySync(event, grant).newExecution()).isTrue();
             var retry = new QueryStateEvent(JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()),
                     child, input.rows().sql(), "{}", "QUEUED", null, receipt);
-            assertThat(journal.acceptFencedQuerySync(retry, grant).acceptance()).isEqualTo(receipt);
+            var replay = journal.acceptFencedQuerySync(retry, grant);
+            assertThat(replay.newExecution()).isFalse();
+            assertThat(replay.acceptance()).isEqualTo(receipt);
+            assertThat(journal.latestQueryEvent(child)).contains(event);
             assertThat(journal.findAcceptance(manifest.principal(), request.idempotencyKeyDigest())).contains(receipt);
-        }
-        try (var connection = db.getConnection(); var query = connection.prepareStatement(
-                "SELECT count(*) FROM query_state_journal WHERE query_id=? AND state='QUEUED'")) {
-            query.setString(1, child);
-            try (var result = query.executeQuery()) {
-                assertThat(result.next()).isTrue();
-                assertThat(result.getLong(1)).isOne();
-            }
         }
     }
 
@@ -781,70 +714,46 @@ class StagePrivateOrchestrationIntegrationTest {
                 assignment.maxReadBytes(), issuance);
     }
 
-    private static void assertRetirementGuard(DataSource db, ExecutionAnchor owner, boolean shouldRetire, int expectedEvents) {
-        try (var connection = db.getConnection()) {
-            connection.setAutoCommit(false);
-            try {
-                assertThat(JdbcExecutionRetirement.retireQuery(connection, owner)).isEqualTo(shouldRetire);
-                try (var retained = connection.prepareStatement("""
-                        SELECT COUNT(*) FROM task_state_journal
-                        WHERE query_id=? AND task_id LIKE 'stage-frozen-read-%'
-                        """)) {
-                    retained.setString(1, owner.executionId());
-                    try (var rows = retained.executeQuery()) {
-                        assertThat(rows.next()).isTrue();
-                        assertThat(rows.getInt(1)).isEqualTo(expectedEvents);
-                    }
-                }
-            } finally {
-                connection.rollback();
-            }
-        } catch (SQLException failure) {
-            throw new IllegalStateException("Fixture could not observe the atomic retirement decision", failure);
-        }
+    private static QueryStateJournal frozenJournal(MetaExactIssuer db) {
+        if (db.role.journal() instanceof QueryStateJournal journal) return journal;
+        throw new AssertionError("A qualified Stage reader must supply its original query journal");
     }
 
-    private static Optional<Long> durableReadback(DataSource db, ExecutionAnchor owner,
-            StageImportAccess.FrozenReadIssue issue) throws SQLException {
-        try (var connection = db.getConnection();
-             var statement = connection.prepareStatement("""
-                    SELECT frozen_stage_read_bytes FROM task_state_journal
-                    WHERE query_id=? AND task_id=? AND worker_id=? AND owner_incarnation=?
-                        AND owner_fencing_token=? AND state='FINISHED'
-                    """)) {
-            statement.setString(1, owner.executionId());
-            statement.setString(2, issue.taskId());
-            statement.setString(3, issue.workerId());
-            statement.setString(4, owner.ownerIncarnation());
-            statement.setLong(5, owner.fencingToken());
-            try (var matches = statement.executeQuery()) {
-                if (!matches.next()) return Optional.empty();
-                long bytes = matches.getLong(1);
-                assertThat(matches.wasNull()).isFalse();
-                assertThat(matches.next()).isFalse();
-                return Optional.of(bytes);
-            }
-        }
+    private static void assertRetirementGuard(StageImportStore store, UUID id, String digest,
+            ExecutionAnchor owner, boolean shouldRetire) {
+        var observation = store.observeFrozenRead(id, digest, USER, owner);
+        assertThat(observation).isNotInstanceOf(StageImportStore.FrozenReadObservation.Absent.class);
+        assertThat(store.frozenReadMayRelease(id, digest, USER, owner)).isEqualTo(shouldRetire);
+        assertThat(store.observeFrozenRead(id, digest, USER, owner)).isEqualTo(observation);
+    }
+
+    private static Optional<Long> durableReadback(StageImportStore store, UUID id, String digest,
+            ExecutionAnchor owner, StageImportAccess.FrozenReadIssue issue) {
+        var result = store.observeFrozenRead(id, digest, USER, owner);
+        if (!(result instanceof StageImportStore.FrozenReadObservation.Joined joined)) return Optional.empty();
+        assertThat(joined.workerId()).isEqualTo(issue.workerId());
+        assertThat(joined.issued()).isEqualTo(issue.original().eventId());
+        return Optional.of(joined.bytes());
     }
 
     @Test
     void privateCancellationBeforeAnyWorkerIssueAbortsOnlyAfterExistingDrainWithoutProviderIo() throws Exception {
-        var db = MigratedPostgres.create();
-        try (var http = new StageExactOssFixture(directory); var provider = http.provider()) {
+        try (var http = new StageExactOssFixture(directory); var provider = http.provider();
+                var db = new MetaExactIssuer(directory, StageExactJoinedTaskIntegrationTest.exactDestination(
+                        http.location("incoming").profile().endpoint()))) {
             var incoming = http.location("incoming");
             var destination = StageExactJoinedTaskIntegrationTest.exactDestination(incoming.profile().endpoint());
             var source = original(provider.accessor(incoming.profile()), incoming, "file.bin", new byte[]{3});
-            var opened = StageOriginalLateReceiptIntegrationTest.openManifest(db, destination,
-                    incoming.profile().name(), List.of(source));
-            var anchors = new JdbcExecutionAnchorStore(db);
+            var opened = db.open(incoming.profile().name(), List.of(source));
+            var anchors = db.meta.anchors();
             var generations = StageExactIntentFixture.generations(directory.resolve("cancel-keys"));
             try (var keys = generations.first()) {
-                var store = StageOriginalLateReceiptIntegrationTest.exactOrchestrationStore(db, destination, keys);
+                var store = db.meta.exactRole(destination, keys).publication();
                 AtomicInteger drains = new AtomicInteger();
                 var prep = new StageImportJobService.Preparation() {
                     @Override public void recoverPredecessors(StageImportManifest m, UserIdentity a,
                             ExecutionAnchor e) {
-                        assertThat(store.openAttempts(m.importId(), m.sha256(), a, e)).isEmpty();
+                        assertThat(db.role.journal().open(m, a, e)).isEmpty();
                         drains.incrementAndGet();
                     }
                     @Override public void signalCancellation(StageImportManifest m, UserIdentity a, ExecutionAnchor e) {
@@ -858,13 +767,13 @@ class StagePrivateOrchestrationIntegrationTest {
                         throw new AssertionError("Cancellation never prepares a source");
                     }
                 };
-                try (var service = privateService(opened.jobs(), store, actualOwnership(anchors), prep, keys)) {
+                try (var service = privateService(db.role.jobs(), store, db.ownership(), prep, keys)) {
                     int requests = http.requestCount();
                     UUID id = opened.manifest().importId();
                     service.cancelPrivateExact(id, "tenant", USER);
                     assertThat(service.pollOnce()).isOne();
                     assertThat(drains).hasValue(2);
-                    assertThat(opened.jobs().find(id, "tenant", "alice").orElseThrow().terminal())
+                    assertThat(db.role.jobs().find(id, "tenant", "alice").orElseThrow().terminal())
                             .contains(StageImportTerminal.ABORTED);
                     assertThat(anchors.current(opened.manifest().executionId())).isEmpty();
                     assertThat(http.requestCount()).isEqualTo(requests);
@@ -872,30 +781,6 @@ class StagePrivateOrchestrationIntegrationTest {
                 }
             }
         }
-    }
-
-    private static void assertPrivateChildAdmissionRejected(DataSource db, JdbcExecutionAnchorStore anchors,
-            UUID id, StageImportStore.FrozenExactIntent frozen) throws Exception {
-        String child = frozen.write().childExecutionId();
-        assertThatThrownBy(() -> anchors.tryAcquire(child, "owner", "incarnation", Duration.ofMinutes(2)))
-                .isInstanceOf(IllegalStateException.class)
-                .hasRootCauseInstanceOf(SQLException.class)
-                .rootCause().hasMessageContaining("Private exact Stage intent has no qualified child admission");
-        try (var connection = db.getConnection(); var statement = connection.createStatement()) {
-            String metadata = connection.unwrap(PGConnection.class).escapeIdentifier(connection.getSchema());
-            statement.execute("CREATE SCHEMA IF NOT EXISTS shuffle");
-            connection.setSchema("shuffle");
-            assertThat(connection.getSchema()).isEqualTo("shuffle");
-            try (var insert = connection.prepareStatement("""
-                    INSERT INTO %s.execution_anchor(execution_id,owner_id,owner_incarnation,fencing_token,
-                            acquired_at,expires_at) VALUES(?,'owner','incarnation',1,now(),now()+INTERVAL '1 hour')
-                    """.formatted(metadata))) {
-                insert.setString(1, child);
-                assertThatThrownBy(insert::executeUpdate).isInstanceOf(SQLException.class)
-                        .hasMessageContaining("Private exact Stage intent has no qualified child admission");
-            }
-        }
-        StageExactIntentFixture.assertNoChild(db, id, frozen);
     }
 
     private static StageImportManifest.Source original(org.pangrova.filesystem.api.object.ObjectStoreAccessor accessor,
@@ -909,17 +794,8 @@ class StagePrivateOrchestrationIntegrationTest {
         return new BlobObjectId(Sha256Digests.sha256Hex("tenant"), Sha256Digests.sha256Hex(bytes), bytes.length);
     }
 
-    static StageImportJobService.Ownership actualOwnership(JdbcExecutionAnchorStore anchors) {
-        return new StageImportJobService.Ownership() {
-            @Override public Optional<ExecutionAnchor> acquire(String id) {
-                return anchors.current(id).or(() -> anchors.tryAcquire(id, "owner", "incarnation",
-                        Duration.ofMinutes(2)));
-            }
-            @Override public boolean release(ExecutionAnchor anchor) { return anchors.yield(anchor); }
-        };
-    }
-
-    static StageImportJobService privateService(StageImportJobStore jobs, StageImportStore store,
+    static StageImportJobService privateService(StageImportJobStore jobs,
+            org.pangrova.persistence.file.api.importing.ExactStagePreparation store,
             StageImportJobService.Ownership ownership, StageImportJobService.Preparation preparation,
             ManagedFileCapabilityKeyring keys) {
         // The fixture uses actual source SDK and durable target fixture, not public source eligibility or Native catalogue.

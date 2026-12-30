@@ -271,7 +271,7 @@ class WorkerNativeDatasetOperationsTest {
         var identity = SourceRetentionIdentity.from(snapshot);
         var requirements = new NativeDatasetReadReceiptPort.Requirements(identity, 3, 4,
                 List.of(new NativeDatasetReadReceiptPort.ObjectRequirement("data/example.lance", 10)));
-        // These are test-only values for forwarding semantics; the actual PostgreSQL receipt
+        // These are test-only values for forwarding semantics; the actual publishing service receipt
         // selection integration verifies the original durable accepted closure separately.
         var manifestReceipt = new CatalogObjectMembership.ExactReceipt(root + "/" + manifest,
                 new ExactObjectRevision(StorageType.S3, scope, "warehouse/example.lance/" + manifest, "m1", 7),

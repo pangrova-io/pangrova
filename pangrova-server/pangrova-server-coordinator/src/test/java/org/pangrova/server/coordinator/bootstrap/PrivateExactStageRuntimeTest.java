@@ -16,7 +16,6 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.FileCapabilityKeys;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
@@ -45,7 +44,6 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
 /** Actual installed storage SPI, cluster secret generation and current Coordinator repository graph; no public entry. */
 class PrivateExactStageRuntimeTest {
@@ -53,12 +51,11 @@ class PrivateExactStageRuntimeTest {
 
     static void verifyPrivateHost(Path directory, CoordinatorMetaRuntime meta, StageImportRuntime.Stores stores)
             throws Exception {
-        var catalog = new CatalogRegistry(memoryTableStores(), null);
         var files = QueryFileServices.fromMeta(meta);
         var access = files.accessControl(new CoordinatorMetaAccessControl(new CoordinatorMetaCatalogAuthority(meta)));
         var defaults = CoordinatorBootstrapConfig.withDefaults("private-fixture", 0);
         var config = new CoordinatorBootstrapConfig(defaults.core(), defaults.featureFlags(), defaults.query(),
-                defaults.transport(), defaults.workerHealth(), null,
+                defaults.transport(), defaults.workerHealth(),
                 new CoordinatorBootstrapConfig.SecurityConfig(Optional.empty(), "fixture-internal-secret", Map.of()),
                 null);
         var keys = keyReferences(directory);
@@ -72,7 +69,7 @@ class PrivateExactStageRuntimeTest {
                         "fixture-internal-secret");
                 var journal = new InMemoryQueryStateJournal();
                 var runtime = StageImportRuntime.createPrivateExact(new StageImportRuntime.Dependencies(
-                        Optional.of(stores), catalog,
+                        Optional.of(stores),
                         access, config, new WorkerManager(meta.workerRegistry()), new AuditEventEmitter(e -> {}),
                         owner, files),
                         file, keys, new FileSecretProvider(directory))) {
@@ -83,8 +80,6 @@ class PrivateExactStageRuntimeTest {
             assertThat(runtime.privateExactResource()).isNotNull();
             assertThatThrownBy(() -> runtime.start(null, journal, null, remote)).isInstanceOf(IllegalStateException.class);
             runtime.poll();
-        } finally {
-            catalog.shutdown();
         }
     }
 

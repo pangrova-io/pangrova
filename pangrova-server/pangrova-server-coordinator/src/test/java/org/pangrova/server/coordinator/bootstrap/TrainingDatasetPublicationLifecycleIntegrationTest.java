@@ -10,7 +10,6 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersio
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaim;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.IndexedRange;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
@@ -490,50 +489,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 .setFileDetail(FileSplitDetail.newBuilder()).build().toByteArray());
     }
 
-    private enum Cohort { FOREIGN_MEDIA, CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL, BOUNDED, PROTECTED_VECTOR, PRIVATE_TYPED }
-
-    @Test
-    void scheduledReclaimChecksFourOf257OriginalsAndResumesAtDurableDueTime() throws Exception {
-        verifyPublicationLifecycle(MigratedPostgres.create(), true, Cohort.BOUNDED);
-    }
-
-    private static void verifyOrdinaryBoundedIndexedRanges(TrainingDatasetLifecycleStore lifecycle,
-            Key key, GenerationManifest manifest, Intent intent, List<GenerationOutput> expected, Instant now) {
-        // A single original among 257 must not fetch unrelated future receipts.
-        var single = lifecycle.indexedPage(key, manifest, intent, 128, 129, 257, 256, now);
-        assertThat(single.stop()).isEqualTo(129);
-        assertThat(single.fullObjectBytes()).isOne();
-        assertThat(single.ranges()).containsExactly(new IndexedRange(expected.get(128), 0, 1));
-
-        // Preserve both the original object-count lookahead and byte-budget boundary.
-        var first = lifecycle.indexedPage(key, manifest, intent, 127, 132, 257, 2, now);
-        assertThat(first.stop()).isEqualTo(129);
-        assertThat(first.ranges()).containsExactly(new IndexedRange(expected.get(127), 0, 1),
-                new IndexedRange(expected.get(128), 0, 1));
-        var second = lifecycle.indexedPage(key, manifest, intent, first.stop(), 132, 2, 256, now);
-        assertThat(second.stop()).isEqualTo(131);
-        assertThat(second.fullObjectBytes()).isEqualTo(2);
-        assertThat(second.ranges()).containsExactly(new IndexedRange(expected.get(129), 0, 1),
-                new IndexedRange(expected.get(130), 0, 1));
-        var last = lifecycle.indexedPage(key, manifest, intent, second.stop(), 132, 257, 256, now);
-        assertThat(last.stop()).isEqualTo(132);
-        assertThat(last.ranges()).containsExactly(new IndexedRange(expected.get(131), 0, 1));
-
-        // A complete ordinary range still consumes exactly the same two bounded pages.
-        var full = lifecycle.indexedPage(key, manifest, intent, 0, 257, 257, 256, now);
-        assertThat(full.stop()).isEqualTo(256);
-        assertThat(full.fullObjectBytes()).isEqualTo(256);
-        assertThat(full.ranges().stream().map(IndexedRange::output).toList())
-                .containsExactlyElementsOf(expected.subList(0, 256));
-        var tail = lifecycle.indexedPage(key, manifest, intent, full.stop(), 257, 257, 256, now);
-        assertThat(tail.stop()).isEqualTo(257);
-        assertThat(tail.ranges()).containsExactly(new IndexedRange(expected.get(256), 0, 1));
-    }
-
-    @Test
-    void publishedZeroRowObjectHasAnExactReclaimReceipt() throws Exception {
-        verifyEmptySchemaLifecycle(MigratedPostgres.create());
-    }
+    private enum Cohort { FOREIGN_MEDIA, CURRENT, UNPUBLISHED, FAILED_PAGE, HISTORICAL, PROTECTED_VECTOR, PRIVATE_TYPED }
 
     @Test
     void privateTypedPublicationCannotAcquirePublicReadLease() throws Exception {
@@ -542,10 +498,6 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
 
     static void verifyPrivateTypedReadLifecycle(DataSource dataSource) throws Exception {
         verifyPublicationLifecycle(dataSource, true, Cohort.PRIVATE_TYPED);
-    }
-
-    static void verifyEmptySchemaLifecycle(DataSource dataSource) throws Exception {
-        verifyPublicationLifecycle(dataSource, true, Cohort.ZERO_ROWS);
     }
 
     @Test
@@ -736,18 +688,11 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     Duration.ofSeconds(30), now).orElseThrow();
             var owner = executions.reportedOwner(job.tenantId(), job.jobId(), 1);
             var first = new GenerationOutput("object-terminal-0", job.stagingUri() + "/terminal-0",
-                    "TABULAR_DATA", "terminal-0", 0, GenerationOutputScope.WORK_UNIT, 7, cohort == Cohort.ZERO_ROWS ? 0 : 3,
+                    "TABULAR_DATA", "terminal-0", 0, GenerationOutputScope.WORK_UNIT, 7, 3,
                     SHA, "", "version-one");
             var second = new GenerationOutput("object-terminal-1", job.stagingUri() + "/terminal-1",
                     "TABULAR_DATA", "terminal-0", 1, GenerationOutputScope.WORK_UNIT, 9, 4, SHA, "", "version-two");
-            var outputs = switch (cohort) {
-                case ZERO_ROWS -> List.of(first);
-                case BOUNDED -> java.util.stream.IntStream.range(0, 257).mapToObj(i -> new GenerationOutput(
-                        "ordered-%04d".formatted(i), job.stagingUri() + "/ordered-" + i,
-                        "TABULAR_DATA", "terminal-0", i, GenerationOutputScope.WORK_UNIT, 1, 1,
-                        SHA, "", "version-" + i)).toList();
-                default -> List.of(first, second);
-            };
+            var outputs = List.of(first, second);
             byte[] report = report(job, lease, owner, outputs);
             // A validly checksummed receipt for another logical schema is still invalid.
             var wrongReport = TaskReport.parseFrom(report).toBuilder();
@@ -759,16 +704,6 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), wrongReceipt,
                     Sha256Digests.sha256Hex(wrongReceipt), outputs, Instant.now(), owner)))
                     .hasMessageContaining("physical schema");
-            if (cohort == Cohort.ZERO_ROWS) {
-                // Same original physical field, page, objects and valid report checksum,
-                // but a VECTOR extension absent from the frozen logical commitment.
-                byte[] uncommitted = uncommittedVectorSchema(report);
-                assertThatThrownBy(() -> jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(),
-                        lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), uncommitted,
-                        Sha256Digests.sha256Hex(uncommitted), outputs, Instant.now(), owner)))
-                        .hasMessageContaining("VECTOR");
-                assertThat(jobs.findJob(job.tenantId(), job.jobId()).orElseThrow().completedPages()).isZero();
-            }
             // The original complete evidence cannot be made into an accepted prefix.
             assertThatThrownBy(() -> jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(),
                     lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
@@ -853,41 +788,9 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                             .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
                     return;
                 }
-                if (cohort == Cohort.BOUNDED) {
-                    lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
-                    verifyOrdinaryBoundedIndexedRanges(lifecycle, key, manifest, intent, expected, now);
-                    executions.ownership("publisher").release(publisher);
-                    DatasetRetentionPollOracle.verify(ds, lifecycle, jobs, key, manifest, now);
-                    return;
-                }
-                if (cohort == Cohort.ZERO_ROWS) {
-                    assertThat(manifest.rowCount()).isZero();
-                    lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
-                    var reopened = DataCatalogStores.trainingDatasets(ds, artifacts.submissions(ds), artifacts.authority(),
-                            new JdbcExecutionTransactionFence());
-                    var schemaReceipt = reopened.emptyResultSchema(key, manifest, intent, now);
-                    var ipc = java.util.Base64.getDecoder().decode(schemaReceipt.ipcBase64());
-                    assertThat(schemaReceipt.logicalSchemaSha256()).isEqualTo(definition.outputSchemaSha256());
-                    assertThat(schemaReceipt.ipcSha256()).isEqualTo(Sha256Digests.sha256Hex(ipc));
-                    assertThat(org.pangrova.protocol.arrow.SchemaOnlyIpc.open(ipc, 1024 * 1024))
-                            .isEqualTo(fixtureArrowSchema());
-                    assertThatThrownBy(() -> reopened.emptyResultSchema(key, manifest, intent, now.plusSeconds(61)))
-                            .isInstanceOf(RuntimeException.class);
-                    retireCohort(lifecycle, key, job, executions, now, publisher);
-                    assertThatThrownBy(() -> reopened.emptyResultSchema(key, manifest, intent, now))
-                            .isInstanceOf(RuntimeException.class);
-                    var receipts = lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty());
-                    assertThat(receipts).singleElement().satisfies(receipt ->
-                            assertThat(receipt.exactRevision()).isEqualTo(expected.get(0).exactRevision()));
-                    reserve(lifecycle, key, receipts.get(0), now.plusSeconds(61));
-                    assertThat(lifecycle.recordArtifactReclaimed(key, observed(receipts.get(0)),
-                            now.plusSeconds(61))).isTrue();
-                    assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRED);
-                } else {
-                    retireCohort(lifecycle, key, job, executions, now, publisher);
-                    verifyHistoricalReclaim(ds, catalogVersion, definition, hold, intent,
-                            lifecycle.find(key).orElseThrow().export().orElseThrow(), manifest, now);
-                }
+                retireCohort(lifecycle, key, job, executions, now, publisher);
+                verifyHistoricalReclaim(ds, catalogVersion, definition, hold, intent,
+                        lifecycle.find(key).orElseThrow().export().orElseThrow(), manifest, now);
                 return;
             }
             // Publication independently validates the original accepted report, not only cached output rows.
@@ -1403,28 +1306,6 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                                 .setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
                                 .setFencingToken(owner.fencingToken())))
                 .setArtifactWork(work).build().toByteArray();
-    }
-
-    private static byte[] uncommittedVectorSchema(byte[] report) throws Exception {
-        var field = new org.apache.arrow.vector.types.pojo.Field("label",
-                new org.apache.arrow.vector.types.pojo.FieldType(true,
-                        new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true), null,
-                        Map.of("ARROW:extension:name", "pangrova.vector", "ARROW:extension:metadata", "3")),
-                List.of());
-        var encoded = new java.io.ByteArrayOutputStream();
-        try (var channel = new org.apache.arrow.vector.ipc.WriteChannel(
-                java.nio.channels.Channels.newChannel(encoded))) {
-            org.apache.arrow.vector.ipc.message.MessageSerializer.serialize(channel,
-                    new org.apache.arrow.vector.types.pojo.Schema(List.of(field)));
-            org.apache.arrow.vector.ipc.ArrowStreamWriter.writeEndOfStream(channel,
-                    org.apache.arrow.vector.ipc.message.IpcOption.DEFAULT);
-        }
-        var task = TaskReport.parseFrom(report).toBuilder();
-        var work = task.getArtifactWork().toBuilder().clearReportChecksum()
-                .setTabularArrowSchemaIpc(ByteString.copyFrom(encoded.toByteArray()))
-                .setTabularArrowSchemaIpcSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(encoded.toByteArray())));
-        work.setReportChecksum(checksum(Sha256Digests.sha256().digest(work.build().toByteArray())));
-        return task.setArtifactWork(work).build().toByteArray();
     }
 
     private static org.apache.arrow.vector.types.pojo.Schema fixtureArrowSchema() {

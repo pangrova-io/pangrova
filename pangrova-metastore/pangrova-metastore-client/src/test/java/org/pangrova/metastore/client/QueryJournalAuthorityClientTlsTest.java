@@ -163,6 +163,7 @@ final class QueryJournalAuthorityClientTlsTest {
         var queued = QueryJournalAcceptedRecordCodec.decode(service.acceptedBody(), 65536);
         var finished = QueryJournalAcceptedRecordCodec.decode(service.acceptedBody(timestamp), 65536);
         var receipt = org.pangrova.protocol.meta.v1.QueryJournalWriteCommit.newBuilder()
+                .setSourceKind(org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_MANAGED_ICEBERG)
                 .setOperationId(bytes("31".repeat(32))).setIntentSha256(bytes("35".repeat(32)))
                 .setAbsoluteDeadline(at(Instant.ofEpochSecond(15))).setCommittedAt(log().toBuilder().setIndex(18))
                 .setAcceptanceSha256(bytes(EVENT_ACCEPTANCE)).setCommitFingerprint(bytes(CONTENT))
@@ -170,6 +171,19 @@ final class QueryJournalAuthorityClientTlsTest {
                 .setMetadataLocationSha256(bytes("c5".repeat(32))).setNamespaceRevision(11);
         var primary = QueryJournalAcceptanceObservation.newBuilder().setApplied(log())
                 .setExecutionRetired(false).setWriteCommit(receipt).setPrimaryRevision(18).build();
+        for (var kind : java.util.List.of(
+                org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT,
+                org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_PAIMON_PUBLICATION)) {
+            var mixed = receipt.clone().setSourceKind(kind).setPublicationSha256(bytes(CONTENT));
+            var invalid = primary.toBuilder().setWriteCommit(mixed).build();
+            assertThrows(StatusRuntimeException.class, () -> new QueryJournalWrite(invalid, queued));
+            mixed.clearMetadataLocationSha256().clearNamespaceRevision();
+            if (kind == org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_PAIMON_PUBLICATION) {
+                mixed.setCommittedHeadRevision(18);
+            }
+            var nativeCommit = primary.toBuilder().setWriteCommit(mixed).build();
+            assertEquals(CONTENT, new QueryJournalWrite(nativeCommit, queued).commitFingerprint());
+        }
         assertEquals(CONTENT, new QueryJournalWrite(primary, queued).commitFingerprint());
         var closed = primary.toBuilder().setExecutionRetired(true).setPrimaryRevision(19).build();
         assertEquals(CONTENT, new QueryJournalWrite(closed, finished).commitFingerprint());

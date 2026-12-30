@@ -98,7 +98,8 @@ final class HttpBootstrap {
             var httpDeps = new CoordinatorHttpServerContext(
                     taskStatusReceiver, queryManager, tracingFilter,
                     authenticationManager, healthEndpoint, workerManager,
-                    profilerEndpoint, cdcLifecycleManager, queryProfileService, catalogDeployments,
+                    profilerEndpoint, cdcLifecycleManager, queryProfileService,
+                    new CoordinatorHttpServerContext.CatalogRoutes(catalogDeployments, coordinatorBootstrap.restCatalog()),
                     config.internalAuthSecret(),
                     coordinatorBootstrap::currentCoordinatorEpoch,
                     coordinatorBootstrap.copySourceReadResource(),

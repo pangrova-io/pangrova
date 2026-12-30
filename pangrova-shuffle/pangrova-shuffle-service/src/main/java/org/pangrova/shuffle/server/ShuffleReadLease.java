@@ -63,7 +63,7 @@ final class ShuffleReadLease implements AutoCloseable {
     }
 
     private void setLocalDeadline(long startedNanos, long startedMillis, long protectedForMillis) {
-        // Start before the database round trip. Wall elapsed time also catches a suspended host.
+        // Start before the MetaServer round trip. Wall elapsed time also catches a suspended host.
         long allowance = Math.max(0, protectedForMillis - CLOCK_GUARD_MILLIS);
         validUntilNanos = startedNanos + TimeUnit.MILLISECONDS.toNanos(allowance);
         validUntilMillis = Math.addExact(startedMillis, allowance);

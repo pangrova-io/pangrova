@@ -2054,11 +2054,8 @@ public final class TrainingDatasetReadService {
         synchronized (pending) {
             var request = pending.request;
             verifyDrain(request, report);
-            // Use the store's version-row lock (the same lock as preparation),
-            // not an unlocked existence check. A lost commit response cannot
-            // hide a concurrently committing prepared lease from this proof.
-            // A false response means that no lease exists after serialization.
-            statements.acknowledgeReadDrain(request, clock.instant());
+            // The store serializes the original physical release against lease admission.
+            statements.acknowledgeReadDrain(request, report, clock.instant());
             pending.drained = true;
             localReads.remove(request.readId(), pending);
         }
@@ -2073,7 +2070,7 @@ public final class TrainingDatasetReadService {
 
     private void recordDrained(ReadRequest request, TaskReport report) {
         verifyDrain(request, report);
-        if (!statements.acknowledgeReadDrain(request, clock.instant())) {
+        if (!statements.acknowledgeReadDrain(request, report, clock.instant())) {
             throw new IllegalStateException("Exact training read drain was not persisted");
         }
     }

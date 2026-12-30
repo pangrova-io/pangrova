@@ -13,7 +13,7 @@ import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
-import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.importing.ExactStagePreparation;
 import org.pangrova.protocol.rest.file.StageExactPublicationHttp;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -31,10 +31,10 @@ import java.util.function.Function;
 @Consumes(MediaType.APPLICATION_JSON)
 @Produces(MediaType.APPLICATION_JSON)
 public final class StageExactPublicationResource {
-    private final StageImportStore store;
+    private final ExactStagePreparation store;
     private final Function<String, ExecutionAnchor> currentAnchor;
 
-    public StageExactPublicationResource(StageImportStore store,
+    public StageExactPublicationResource(ExactStagePreparation store,
             Function<String, ExecutionAnchor> currentAnchor) {
         CopySourceWireLoggingPolicy.requireSafeJettyLogging();
         this.store = Objects.requireNonNull(store);

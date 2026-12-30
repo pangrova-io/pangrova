@@ -1,7 +1,7 @@
 package org.pangrova.coordinator.metadata;
 
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
-import org.pangrova.protocol.catalog.PaimonInitialInsert;
+import org.pangrova.protocol.catalog.PaimonInsertContext;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
@@ -207,7 +207,7 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
 
     /** Open a statement-owned handle with no other catalog or mutation capabilities. */
     @Internal
-    public ConnectorCatalogHandle openInitialInsert(CatalogDescriptor descriptor, PaimonInitialInsert context) {
+    public ConnectorCatalogHandle openPaimonInsert(CatalogDescriptor descriptor, PaimonInsertContext context) {
         var initial = context.original();
         var declaration = initial.declaration();
         var deployment = declaration.deployment();

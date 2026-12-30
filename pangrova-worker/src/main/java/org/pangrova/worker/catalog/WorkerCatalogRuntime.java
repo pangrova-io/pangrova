@@ -497,8 +497,21 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     @Override
     public void bindManagedInsert(String taskId, TaskRequest request, Head head) {
-        if (MaterializationTaskContract.isPrivateOutput(request)) {
-            throw new SecurityException("A private refresh cannot borrow an ordinary INSERT");
+        if (request.hasCdcIngest() || MaterializationTaskContract.isPrivateOutput(request)) {
+            throw new SecurityException("A private or CDC write cannot borrow an ordinary INSERT");
+        }
+        bindManagedSink(taskId, request, head, Optional.empty());
+    }
+
+    @Override
+    public void bindManagedCdc(String taskId, TaskRequest request, Head head) {
+        var stream = request.getCdcIngest();
+        if (request.getTaskKind() != TaskKind.TASK_KIND_CDC_INGEST || stream.hasRealtimeOutput()
+                || !stream.getWrite().hasConnector() || stream.getRangesCount() != 1
+                || stream.getAllowedOperationsCount() != 1 || stream.getAllowedOperations(0)
+                        != org.pangrova.protocol.v2.CdcWriteOperation.CDC_WRITE_OPERATION_INSERT
+                || !stream.getTenantId().equals(request.getSecurity().getTenantId())) {
+            throw new SecurityException("Managed CDC requires its exact single-range append");
         }
         bindManagedSink(taskId, request, head, Optional.empty());
     }
@@ -511,7 +524,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     private void bindManagedSink(String taskId, TaskRequest request, Head head,
             Optional<QualifiedMaterializationRead> materialization) {
-        var output = request.getExecutionOptions().getWrite().getOutputBinding().getConnector();
+        var output = request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST
+                ? request.getCdcIngest().getWrite().getConnector()
+                : request.getExecutionOptions().getWrite().getOutputBinding().getConnector();
         var catalog = output.getCatalog();
         var tenant = request.getSecurity().getTenantId();
         if (!taskId.equals(request.getAttempt().getTaskId())) {

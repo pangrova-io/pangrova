@@ -10,12 +10,10 @@ import org.pangrova.governance.api.quality.QualityReadRequest;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor;
 
-import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.pangrova.testing.testkit.ContainerTestBase;
 
-import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -24,32 +22,30 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Actual PostgreSQL SQL oracle for the rule predicate and result contract.
- * This test does not substitute PostgreSQL for the production Pangrova query pipeline.
- */
-class QualityReadSqlIntegrationTest extends ContainerTestBase {
+/** SQL predicate semantics with the same qualified names rendered for production. */
+class QualityReadSqlIntegrationTest {
     private static final java.util.UUID TABLE_ID = java.util.UUID.fromString("00000000-0000-0000-0000-000000000001");
 
-    private final PostgresSqlOracle runner = new PostgresSqlOracle();
+    private final QualityRunner runner = new QualityRunner();
     private final SqlQualityRuleExecutor executor = new SqlQualityRuleExecutor(runner);
 
-    @BeforeAll
-    static void startDatabase() throws SQLException {
-        executeSql("CREATE SCHEMA schema");
-    }
+    private QualitySqlOracle db;
+    private QualitySqlOracle.Rows rows;
 
     @BeforeEach
     void createActualTable() throws SQLException {
-        executeSql("DROP TABLE IF EXISTS schema.test_table");
-        executeSql("CREATE TABLE schema.test_table "
-                + "(column_x INTEGER, col INTEGER, amount INTEGER, status TEXT, label TEXT)");
+        db = new QualitySqlOracle("schema");
+        rows = db.table("test_table", "column_x", "col", "amount", "status", "label");
+    }
+
+    @AfterEach
+    void close() throws SQLException {
+        if (db != null) db.close();
     }
 
     @Test
     void ruleColumnXGreaterThanZero_violatingRow_reportsFailure() throws SQLException {
-        executeSql("INSERT INTO schema.test_table(column_x,label) "
-                + "VALUES (-1,'row_a'),(0,'row_b'),(1,'row_c'),(2,'row_d'),(3,'row_e')");
+        for (int i = 0; i < 5; i++) rows.append(i - 1, null, null, null, "row_" + (char) ('a' + i));
         var result = executor.execute(rule(1, "positive_check", "column_x > 0"));
         assertThat(result.passed()).isFalse();
         assertThat(result.totalRows()).isEqualTo(5);
@@ -64,7 +60,7 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
 
     @Test
     void ruleWithAllRowsPassing_reportsSuccess() throws SQLException {
-        executeSql("INSERT INTO schema.test_table(col) SELECT generate_series(1,10)");
+        rows.column("col", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
         var result = executor.execute(rule(2, "not_null_check", "col IS NOT NULL"));
         assertThat(result.passed()).isTrue();
         assertThat(result.totalRows()).isEqualTo(10);
@@ -81,20 +77,20 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void queryRunnerFailurePropagatesWithTheOriginalSqlStateAndNoMeasurement() throws SQLException {
-        executeSql("DROP TABLE schema.test_table");
+    void queryRunnerPropagatesOriginalMissingTableErrorWithoutMeasurement() throws SQLException {
+        db.drop("test_table");
         assertThatThrownBy(() -> executor.execute(rule(4, "failing_query", "col > 0")))
                 .isInstanceOf(GovernanceQueryException.class)
                 .satisfies(failure -> assertThat(failure.getCause()).isSameAs(runner.lastFailure));
         assertThat((Throwable) runner.lastFailure).isNotNull();
-        assertThat(runner.lastFailure.getSQLState()).isEqualTo("42P01");
+        assertThat(runner.lastFailure.getMessage()).containsIgnoringCase("test_table").containsIgnoringCase("not found");
         assertThat(runner.results).isEmpty();
         assertThat(runner.queries).hasSize(1);
     }
 
     @Test
     void buildCountSql_constructsCorrectQuery() throws SQLException {
-        executeSql("INSERT INTO schema.test_table(amount) VALUES (101),(100),(NULL)");
+        rows.column("amount", 101, 100, null);
         var request = request("amount > 100", QualityQueryType.COUNTS);
         String sql = QualityReadSql.render(request);
         assertThat(sql).contains("COUNT(*)");
@@ -108,7 +104,7 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
 
     @Test
     void buildSampleSql_constructsCorrectQuery() throws SQLException {
-        executeSql("INSERT INTO schema.test_table(status) VALUES ('active'),('inactive'),(NULL)");
+        rows.column("status", "active", "inactive", null);
         var request = request("status = 'active'", QualityQueryType.SAMPLES);
         String sql = QualityReadSql.render(request);
         assertThat(sql).contains("SELECT *", "FROM \"catalog\".\"schema\".\"test_table\"");
@@ -123,7 +119,7 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
 
     @Test
     void noFailingRows_doesNotRunSampleQuery() throws SQLException {
-        executeSql("INSERT INTO schema.test_table(col) SELECT generate_series(1,10)");
+        rows.column("col", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
         var result = executor.execute(rule(7, "no_sample", "col > 0"));
         assertThat(result.passed()).isTrue();
         assertThat(runner.queries).hasSize(1);
@@ -132,8 +128,8 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
 
     @Test
     void unknownRowsFailAndActualSampleRemainsBounded() throws SQLException {
-        executeSql("INSERT INTO schema.test_table(column_x) SELECT NULL FROM generate_series(1,20)");
-        executeSql("INSERT INTO schema.test_table(column_x) VALUES (1),(0)");
+        rows.column("column_x", new Object[20]);
+        rows.column("column_x", 1, 0);
         var result = executor.execute(rule(8, "unknown_check", "column_x > 0"));
         assertThat(result.passed()).isFalse();
         assertThat(result.totalRows()).isEqualTo(22);
@@ -155,7 +151,7 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
 
     @Test
     void quotedKeywordsAndCommentCharactersInLiteralsAreOrdinaryData() throws SQLException {
-        executeSql("INSERT INTO schema.test_table(label) VALUES ('drop; -- /* union'),('other'),(NULL)");
+        rows.column("label", "drop; -- /* union", "other", null);
         var result = executor.execute(rule(10, "literal_check", "label = 'drop; -- /* union'"));
         assertThat(result.totalRows()).isEqualTo(3);
         assertThat(result.failedRows()).isEqualTo(2);
@@ -177,9 +173,8 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
 
     @Test
     void legitimateReadSubqueryRemainsInsideThePredicate() throws SQLException {
-        executeSql("CREATE TABLE schema.reference_values (value INTEGER)");
-        executeSql("INSERT INTO schema.reference_values VALUES (2)");
-        executeSql("INSERT INTO schema.test_table(col) VALUES (1),(2),(NULL)");
+        db.table("reference_values", "value").append(2);
+        rows.column("col", 1, 2, null);
         var result = executor.execute(rule(12, "reference_check",
                 "col IN (SELECT value FROM schema.reference_values)"));
         assertThat(result.totalRows()).isEqualTo(3);
@@ -189,8 +184,7 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
 
     @Test
     void QuotedIdentifiersDoNotBecomeSqlFragments() throws SQLException {
-        executeSql("CREATE TABLE schema.\"odd\"\"table\" (\"drop\" TEXT)");
-        executeSql("INSERT INTO schema.\"odd\"\"table\" VALUES ('delete'),('other'),(NULL)");
+        db.table("odd\"table", "drop").column("drop", "delete", "other", null);
         var now = Instant.now();
         var rule = new DataQualityRule(13, "quoted_rule", "catalog", "schema", "odd\"table", "\"drop\" = 'delete'",
                 Severity.WARNING, "message", true, null, now, now,
@@ -205,14 +199,6 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
                 expression, type, java.util.Map.of());
     }
 
-    private static void executeSql(String sql) throws SQLException {
-        try (var connection = DriverManager.getConnection(
-                QualityPostgres.jdbcUrl(), "pangrova", "pangrova_test");
-             var statement = connection.createStatement()) {
-            statement.execute(sql);
-        }
-    }
-
     private static DataQualityRule rule(long id, String name, String expression) {
         return new DataQualityRule(id, name, "catalog", "schema", "test_table",
                 expression, Severity.WARNING, "msg", true, null, Instant.now(), Instant.now(),
@@ -220,7 +206,7 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
     }
 
     /** Test-only independent engine; every returned count and row is read from the actual SQL result. */
-    private static final class PostgresSqlOracle implements GovernanceQueryRunner {
+    private final class QualityRunner implements GovernanceQueryRunner {
         private final List<String> queries = new ArrayList<>();
         private final List<QualityQueryResult> results = new ArrayList<>();
         private SQLException lastFailure;
@@ -233,9 +219,7 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
             QualityQueryType type = request.type();
             assertThat(identity).isEqualTo(new QualityExecutionIdentity("quality-test-user", "quality-test-tenant"));
             queries.add(sql);
-            try (var connection = DriverManager.getConnection(
-                    QualityPostgres.jdbcUrl(), "pangrova", "pangrova_test");
-                 var statement = connection.createStatement();
+            try (var statement = db.connection.createStatement();
                  var rows = statement.executeQuery(sql)) {
                 var metadata = rows.getMetaData();
                 QualityQueryResult result;

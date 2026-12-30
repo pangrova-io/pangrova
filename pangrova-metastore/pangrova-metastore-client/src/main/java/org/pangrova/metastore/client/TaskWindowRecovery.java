@@ -5,6 +5,10 @@ import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CompactionStageRequest;
+import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.metastore.client.task.ExternalWriteReservation;
 import org.pangrova.metastore.client.task.TaskWindowChecks;
@@ -23,9 +27,11 @@ import org.pangrova.protocol.meta.v1.TaskWindowServiceGrpc;
 import org.pangrova.protocol.meta.v1.TaskWindowUnavailable;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
@@ -80,8 +86,51 @@ public final class TaskWindowRecovery {
     public ReadTaskWindow readOutput(ReadTaskWindow.Source source,
             org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,
             org.pangrova.common.file.ExactObjectRevision revision, String verifiedSha256, Instant expiry) {
-        return new ReadTaskWindow(source, route, owner, seal, revision, verifiedSha256, expiry,
-                this::operation);
+        return new ReadTaskWindow(source, route, owner, seal, seal.toByteString(), revision,
+                verifiedSha256, expiry, this::operation);
+    }
+
+    /** Bind one exact admitted stage and the original producer time to the table group before dispatch. */
+    public ReadTaskWindow compaction(CompactionWindow group, TaskRequest task, long scheduledAt,
+            ExactObjectRevision revision, String verifiedSha256) {
+        var request = MetaWireCodec.snapshot(task, TaskRequest.parser());
+        var key = CompactionStageRequest.admitted(request).locator();
+        require(group.equals(new CompactionWindow(key.tableId(), key.run(), key.epoch(), key.page(), key.group()))
+                && scheduledAt > 0 && scheduledAt < request.getDeadlineEpochMs()
+                && request.getSerializedSize() <= CompactionWindow.MAX_ROSTER_BYTES - Long.BYTES,
+                "Foreign or oversized original compaction request");
+        var roster = ByteString.copyFrom(ByteBuffer.allocate(Long.BYTES).putLong(scheduledAt).flip())
+                .concat(request.toByteString());
+        return new ReadTaskWindow(ReadTaskWindow.Source.compaction(group), route, owner,
+                CanonicalTaskAdmissionSeals.create(request), roster, revision, verifiedSha256,
+                Instant.ofEpochMilli(request.getDeadlineEpochMs()), this::operation);
+    }
+
+    /** Physical exit is a cancellation of the planner's one credit, never a staged write or a plan result. */
+    public Operation releaseLancePlanner(CompactionWindow group,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal, byte[] drain,
+            ByteString operationId, Instant deadline) {
+        var attempt = seal.getAttempt();
+        require(group.planning() && group.runId().toString().equals(attempt.getQueryOrJobId())
+                && ("lance-recorded-planning-" + group.runId()).equals(attempt.getTaskId()), "Foreign planner exit");
+        var draft = TaskWindowMutationRequest.newBuilder().setRoute(route).setOwner(owner)
+                .setExecutionId(group.runId().toString()).setWindowId(group.id()).setWindowAttemptNumber(1)
+                .setOperationId(operationId).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
+        return cancel(CompactionSettlement.finish(draft, seal, attempt.getExecutionOwner().getFencingToken(),
+                drain.clone(), null));
+    }
+
+    /** A takeover can settle the original physical attempt, but cannot change its identity or issue work. */
+    public Operation settleCompaction(TaskRequest task, long token, byte[] drain, CompactionWindow.Output output,
+            ByteString operationId, Instant deadline) {
+        var request = MetaWireCodec.snapshot(task, TaskRequest.parser());
+        var key = CompactionStageRequest.admitted(request).locator();
+        var group = new CompactionWindow(key.tableId(), key.run(), key.epoch(), key.page(), key.group());
+        var draft = TaskWindowMutationRequest.newBuilder().setRoute(route).setOwner(owner)
+                .setExecutionId(group.runId().toString()).setWindowId(group.id()).setWindowAttemptNumber(1)
+                .setOperationId(operationId).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
+        var mutation = CompactionSettlement.finish(draft, request, token, drain.clone(), output);
+        return mutation.hasCancel() ? cancel(mutation) : complete(mutation, request.getAttempt().getTaskId());
     }
 
     /** Record the exact reserved attempt before sending any task bytes to its bound Worker. */
@@ -155,6 +204,17 @@ public final class TaskWindowRecovery {
 
     /** Select the sole live external-write group for a Worker control request. */
     public CompactionWindow.Dispatch dispatched(CompactionWindow group, String task, Instant deadline) {
+        return compaction(group, task, deadline, true).orElseThrow(
+                () -> new IllegalStateException("Missing original compaction window")).dispatch();
+    }
+
+    /** Only authoritative absence can allow an initial attempt. Recovery never grants a send. */
+    public Optional<CompactionWindow.History> compaction(CompactionWindow group, String task, Instant deadline) {
+        return compaction(group, task, deadline, false);
+    }
+
+    private Optional<CompactionWindow.History> compaction(CompactionWindow group, String task, Instant deadline,
+            boolean live) {
         var workflow = MetaCallDeadline.start(deadline, CAP);
         ExecutionOwnerIntentCodec.requireMicros(deadline);
         var selection = TaskWindowMutationRequest.newBuilder().setRoute(route).setOwner(owner)
@@ -166,16 +226,19 @@ public final class TaskWindowRecovery {
         if (response.hasUnavailable()) {
             throw new IllegalStateException("Compaction selection unavailable: " + reason(response.getUnavailable()));
         }
-        if (response.hasAbsent()) throw new IllegalStateException("Missing original compaction window");
+        if (response.hasAbsent()) {
+            workflow.requireLive();
+            return Optional.empty();
+        }
         try {
             require(response.hasObservation(), "Missing compaction selection");
             var view = response.getObservation();
             authority.requireApplied(view.getApplied());
             var observed = ExecutionOwnerClient.requireObserved(view.getObservedAt(), read.getAbsoluteDeadline());
-            var dispatch = CompactionWindow.select(selection, view, task, observed);
-            workflow.limit(dispatch.expiry());
+            var history = CompactionWindow.select(selection, view, task, observed, live);
+            if (live) workflow.limit(history.dispatch().expiry());
             workflow.requireLive();
-            return dispatch;
+            return Optional.of(history);
         } catch (IOException | IllegalArgumentException | DateTimeException malformed) {
             throw invalidResponse(malformed);
         }

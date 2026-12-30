@@ -90,7 +90,10 @@ public class NativeWriteCommitTracker {
         if (session.isPresent() && !queryId.equals(session.orElseThrow().queryId())) {
             throw new SecurityException("Write reservation belongs to another SQL session");
         }
-        if (inserts.isPresent() != (approval != null) || approval != null && session.isEmpty()) {
+        if (inserts.isPresent() != (approval != null)
+                || approval != null && session.isEmpty() != (approval instanceof ManagedInsertAuthority.StageApproval)
+                || approval instanceof ManagedInsertAuthority.StageApproval stage
+                        && !queryId.equals(stage.permit().childExecutionId())) {
             throw new SecurityException("Write reservation does not match its original authority");
         }
         candidate.approval = approval;

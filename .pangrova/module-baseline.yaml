@@ -686,13 +686,7 @@ artifacts:
       pangrova-filesystem-s3: test
       pangrova-metadata-api: test
       pangrova-metadata-catalog: test
-      pangrova-metastore-catalog-postgresql: test
-      pangrova-metastore-jdbc-api: test
-      pangrova-metastore-jdbc-support: test
       pangrova-metastore-query-api: test
-      pangrova-metastore-query-postgresql: test
-      pangrova-metastore-security-postgresql: test
-      pangrova-metastore-workflow-postgresql: test
       pangrova-protocol: compile
       pangrova-query: test
       pangrova-security-api: test
@@ -712,12 +706,7 @@ artifacts:
         - pangrova-filesystem-api
         - pangrova-metadata-api
         - pangrova-metadata-catalog
-        - pangrova-metastore-catalog-postgresql
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
         - pangrova-metastore-query-api
-        - pangrova-metastore-query-postgresql
-        - pangrova-metastore-security-postgresql
         - pangrova-protocol
         - pangrova-security-api
         - pangrova-security-codec
@@ -730,6 +719,8 @@ artifacts:
         - org.pangrova.connector.lance.LanceConnectorFactory
       "org.pangrova.protocol.catalog.LanceCompactionCatalogFormat":
         - org.pangrova.connector.lance.compaction.LanceSdkCompactionCatalogFormat
+      "org.pangrova.protocol.catalog.LanceDeclarationFormat":
+        - org.pangrova.connector.lance.LanceManagedDeclarationFormat
       "org.pangrova.protocol.catalog.LanceRecordedCompactionPlanningFormat":
         - org.pangrova.connector.lance.compaction.LanceSdkRecordedCompactionPlanning
   pangrova-connector-paimon:
@@ -975,33 +966,18 @@ artifacts:
       pangrova-materialization-strategies-builtin: test
       pangrova-metadata-api: compile
       pangrova-metadata-catalog: compile
-      pangrova-metastore-ai-postgresql: test
-      pangrova-metastore-catalog-postgresql: test
       pangrova-metastore-coordination-api: compile
       pangrova-metastore-coordination-memory: test
-      pangrova-metastore-coordination-postgresql: test
       pangrova-metastore-file-api: compile
-      pangrova-metastore-file-postgresql: test
       pangrova-metastore-generation-api: compile
-      pangrova-metastore-generation-postgresql: test
       pangrova-metastore-indexing-api: compile
-      pangrova-metastore-indexing-postgresql: test
-      pangrova-metastore-jdbc-api: test
-      pangrova-metastore-jdbc-support: test
-      pangrova-metastore-materialization-postgresql: test
-      pangrova-metastore-migrations: test
       pangrova-metastore-query-api: compile
       pangrova-metastore-query-memory: test
-      pangrova-metastore-query-postgresql: test
       pangrova-metastore-security-api: compile
       pangrova-metastore-security-memory: test
-      pangrova-metastore-security-postgresql: test
-      pangrova-metastore-streaming-postgresql: test
       pangrova-metastore-table-api: compile
       pangrova-metastore-table-memory: test
-      pangrova-metastore-table-postgresql: test
       pangrova-metastore-workflow-api: compile
-      pangrova-metastore-workflow-postgresql: test
       pangrova-observability-api: compile
       pangrova-observability-instrumentation: compile
       pangrova-observability-sdk: test
@@ -1115,32 +1091,18 @@ artifacts:
         - pangrova-materialization-strategies-builtin
         - pangrova-metadata-api
         - pangrova-metadata-catalog
-        - pangrova-metastore-ai-postgresql
-        - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-coordination-api
         - pangrova-metastore-coordination-memory
-        - pangrova-metastore-coordination-postgresql
         - pangrova-metastore-file-api
-        - pangrova-metastore-file-postgresql
         - pangrova-metastore-generation-api
-        - pangrova-metastore-generation-postgresql
         - pangrova-metastore-indexing-api
-        - pangrova-metastore-indexing-postgresql
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-materialization-postgresql
         - pangrova-metastore-query-api
         - pangrova-metastore-query-memory
-        - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-api
         - pangrova-metastore-security-memory
-        - pangrova-metastore-security-postgresql
-        - pangrova-metastore-streaming-postgresql
         - pangrova-metastore-table-api
         - pangrova-metastore-table-memory
-        - pangrova-metastore-table-postgresql
         - pangrova-metastore-workflow-api
-        - pangrova-metastore-workflow-postgresql
         - pangrova-observability-api
         - pangrova-observability-sdk
         - pangrova-parser
@@ -1833,13 +1795,8 @@ artifacts:
       pangrova-indexing-strategies-builtin: test
       pangrova-metadata-catalog: test
       pangrova-metastore-generation-api: test
-      pangrova-metastore-generation-postgresql: test
       pangrova-metastore-indexing-api: compile
-      pangrova-metastore-indexing-postgresql: test
-      pangrova-metastore-query-postgresql: test
-      pangrova-metastore-security-postgresql: test
       pangrova-metastore-workflow-api: test
-      pangrova-metastore-workflow-postgresql: test
       pangrova-observability-api: compile
       pangrova-protocol: compile
       pangrova-query: test
@@ -1865,10 +1822,7 @@ artifacts:
         - pangrova-indexing-api
         - pangrova-indexing-codec
         - pangrova-indexing-strategies-builtin
-        - pangrova-metadata-catalog
         - pangrova-metastore-indexing-api
-        - pangrova-metastore-indexing-postgresql
-        - pangrova-metastore-security-postgresql
         - pangrova-observability-api
         - pangrova-protocol
         - pangrova-security-access
@@ -2095,7 +2049,6 @@ artifacts:
       - org.pangrova.metadata.api.session
       - org.pangrova.persistence.catalog.api.catalog
       - org.pangrova.persistence.catalog.api.exception
-      - org.pangrova.persistence.catalog.api.invalidation
       - org.pangrova.persistence.catalog.api.projection
       - org.pangrova.persistence.catalog.api.source
       - org.pangrova.persistence.catalog.api.synchronization
@@ -2135,23 +2088,13 @@ artifacts:
       pangrova-governance-runtime: compile
       pangrova-metadata-api: compile
       pangrova-metadata-codec: compile
-      pangrova-metastore-catalog-postgresql: test
       pangrova-metastore-file-api: test
-      pangrova-metastore-file-postgresql: test
       pangrova-metastore-generation-api: test
-      pangrova-metastore-generation-postgresql: test
-      pangrova-metastore-jdbc-api: test
-      pangrova-metastore-jdbc-support: test
-      pangrova-metastore-migrations: runtime
       pangrova-metastore-query-api: test
-      pangrova-metastore-query-postgresql: test
       pangrova-metastore-security-api: compile
-      pangrova-metastore-security-postgresql: test
       pangrova-metastore-table-api: compile
       pangrova-metastore-table-memory: test
-      pangrova-metastore-table-postgresql: test
       pangrova-metastore-workflow-api: compile
-      pangrova-metastore-workflow-postgresql: test
       pangrova-observability-api: compile
       pangrova-protocol: test
       pangrova-query: test
@@ -2195,22 +2138,13 @@ artifacts:
         - pangrova-governance-runtime
         - pangrova-metadata-api
         - pangrova-metadata-codec
-        - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-file-api
-        - pangrova-metastore-file-postgresql
         - pangrova-metastore-generation-api
-        - pangrova-metastore-generation-postgresql
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
         - pangrova-metastore-query-api
-        - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-api
-        - pangrova-metastore-security-postgresql
         - pangrova-metastore-table-api
         - pangrova-metastore-table-memory
-        - pangrova-metastore-table-postgresql
         - pangrova-metastore-workflow-api
-        - pangrova-metastore-workflow-postgresql
         - pangrova-protocol
         - pangrova-query
         - pangrova-security-access
@@ -2253,69 +2187,6 @@ artifacts:
       - org.pangrova.metadata.codec.table
     providers:
       {}
-  pangrova-metastore-ai-postgresql:
-    path: pangrova-metastore/pangrova-metastore-ai-postgresql
-    mainPackages:
-      - org.pangrova.persistence.ai.postgresql.controlplane
-      - org.pangrova.persistence.ai.postgresql.embedding
-      - org.pangrova.persistence.ai.postgresql.enums
-      - org.pangrova.persistence.ai.postgresql.evaluation
-      - org.pangrova.persistence.ai.postgresql.feature
-    pomDependencies:
-      pangrova-ai-api: compile
-      pangrova-ai-control: compile
-      pangrova-common: compile
-      pangrova-connector-api: test
-      pangrova-execution-api: compile
-      pangrova-generation-api: compile
-      pangrova-generation-codec: compile
-      pangrova-governance-api: test
-      pangrova-metastore-jdbc-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-query-postgresql: test
-      pangrova-metastore-security-postgresql: compile
-      pangrova-protocol: compile
-      pangrova-query: test
-      pangrova-security-api: compile
-      pangrova-security-codec: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-ai-api
-        - pangrova-ai-control
-        - pangrova-common
-        - pangrova-execution-api
-        - pangrova-generation-api
-        - pangrova-generation-codec
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-security-postgresql
-        - pangrova-security-api
-        - pangrova-security-codec
-      test:
-        - pangrova-ai-api
-        - pangrova-ai-control
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-generation-api
-        - pangrova-governance-api
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-query-postgresql
-        - pangrova-metastore-security-postgresql
-        - pangrova-protocol
-        - pangrova-query
-        - pangrova-security-api
-        - pangrova-security-codec
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.ai.postgresql.controlplane
-      - org.pangrova.persistence.ai.postgresql.embedding
-      - org.pangrova.persistence.ai.postgresql.evaluation
-      - org.pangrova.persistence.ai.postgresql.feature
-    providers:
-      {}
   pangrova-metastore-api:
     path: pangrova-metastore/pangrova-metastore-api
     mainPackages:
@@ -2328,83 +2199,6 @@ artifacts:
       test: []
     exportedPackages:
       - org.pangrova.metastore.api
-    providers:
-      {}
-  pangrova-metastore-catalog-postgresql:
-    path: pangrova-metastore/pangrova-metastore-catalog-postgresql
-    mainPackages:
-      - org.pangrova.persistence.catalog.postgresql.catalog
-      - org.pangrova.persistence.catalog.postgresql.enums
-      - org.pangrova.persistence.catalog.postgresql.invalidation
-      - org.pangrova.persistence.catalog.postgresql.projection
-      - org.pangrova.persistence.catalog.postgresql.source
-      - org.pangrova.persistence.catalog.postgresql.source.exception
-      - org.pangrova.persistence.catalog.postgresql.synchronization
-      - org.pangrova.persistence.catalog.postgresql.transaction
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-connector-api: compile
-      pangrova-execution-api: compile
-      pangrova-filesystem-api: compile
-      pangrova-filesystem-oss: test
-      pangrova-filesystem-s3: test
-      pangrova-metadata-api: compile
-      pangrova-metadata-codec: compile
-      pangrova-metastore-jdbc-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-query-api: compile
-      pangrova-metastore-query-postgresql: compile
-      pangrova-metastore-security-postgresql: compile
-      pangrova-metastore-table-postgresql: test
-      pangrova-metastore-workflow-api: compile
-      pangrova-protocol: compile
-      pangrova-query: test
-      pangrova-security-api: compile
-      pangrova-security-codec: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-filesystem-api
-        - pangrova-metadata-api
-        - pangrova-metadata-codec
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-query-api
-        - pangrova-metastore-query-postgresql
-        - pangrova-metastore-security-postgresql
-        - pangrova-metastore-workflow-api
-        - pangrova-protocol
-        - pangrova-security-api
-        - pangrova-security-codec
-      test:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-filesystem-api
-        - pangrova-filesystem-oss
-        - pangrova-filesystem-s3
-        - pangrova-metadata-api
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-query-api
-        - pangrova-metastore-query-postgresql
-        - pangrova-metastore-security-postgresql
-        - pangrova-metastore-table-postgresql
-        - pangrova-metastore-workflow-api
-        - pangrova-protocol
-        - pangrova-query
-        - pangrova-security-api
-        - pangrova-security-codec
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.catalog.postgresql.catalog
-      - org.pangrova.persistence.catalog.postgresql.invalidation
-      - org.pangrova.persistence.catalog.postgresql.projection
-      - org.pangrova.persistence.catalog.postgresql.source
-      - org.pangrova.persistence.catalog.postgresql.synchronization
     providers:
       {}
   pangrova-metastore-client:
@@ -2423,6 +2217,7 @@ artifacts:
     imports:
       main:
         - pangrova-common
+        - pangrova-connector-api
         - pangrova-coordination-api
         - pangrova-execution-api
         - pangrova-metastore-api
@@ -2486,34 +2281,6 @@ artifacts:
       - org.pangrova.persistence.coordination.memory.membership
     providers:
       {}
-  pangrova-metastore-coordination-postgresql:
-    path: pangrova-metastore/pangrova-metastore-coordination-postgresql
-    mainPackages:
-      - org.pangrova.persistence.coordination.postgresql.lease
-      - org.pangrova.persistence.coordination.postgresql.membership
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-coordination-api: compile
-      pangrova-metastore-coordination-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-coordination-api
-        - pangrova-metastore-coordination-api
-        - pangrova-metastore-jdbc-support
-      test:
-        - pangrova-common
-        - pangrova-coordination-api
-        - pangrova-metastore-coordination-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.coordination.postgresql.lease
-      - org.pangrova.persistence.coordination.postgresql.membership
-    providers:
-      {}
   pangrova-metastore-file-api:
     path: pangrova-metastore/pangrova-metastore-file-api
     mainPackages:
@@ -2549,63 +2316,11 @@ artifacts:
     exportedPackages:
       - org.pangrova.persistence.file.api.claim
       - org.pangrova.persistence.file.api.copy
-      - org.pangrova.persistence.file.api.directory
       - org.pangrova.persistence.file.api.enums
       - org.pangrova.persistence.file.api.importing
       - org.pangrova.persistence.file.api.importing.enums
       - org.pangrova.persistence.file.api.profile
       - org.pangrova.persistence.file.api.space
-    providers:
-      {}
-  pangrova-metastore-file-postgresql:
-    path: pangrova-metastore/pangrova-metastore-file-postgresql
-    mainPackages:
-      - org.pangrova.persistence.file.postgresql.claim
-      - org.pangrova.persistence.file.postgresql.copy
-      - org.pangrova.persistence.file.postgresql.directory
-      - org.pangrova.persistence.file.postgresql.importing
-      - org.pangrova.persistence.file.postgresql.importing.enums
-      - org.pangrova.persistence.file.postgresql.profile
-      - org.pangrova.persistence.file.postgresql.space
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-execution-api: compile
-      pangrova-file: compile
-      pangrova-filesystem-api: compile
-      pangrova-metastore-file-api: compile
-      pangrova-metastore-jdbc-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-security-api: compile
-      pangrova-metastore-security-postgresql: compile
-      pangrova-security-api: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-execution-api
-        - pangrova-file
-        - pangrova-filesystem-api
-        - pangrova-metastore-file-api
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-security-api
-        - pangrova-metastore-security-postgresql
-        - pangrova-security-api
-      test:
-        - pangrova-common
-        - pangrova-file
-        - pangrova-filesystem-api
-        - pangrova-metastore-file-api
-        - pangrova-metastore-security-postgresql
-        - pangrova-security-api
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.file.postgresql.claim
-      - org.pangrova.persistence.file.postgresql.copy
-      - org.pangrova.persistence.file.postgresql.directory
-      - org.pangrova.persistence.file.postgresql.importing
-      - org.pangrova.persistence.file.postgresql.profile
-      - org.pangrova.persistence.file.postgresql.space
     providers:
       {}
   pangrova-metastore-generation-api:
@@ -2654,73 +2369,6 @@ artifacts:
       - org.pangrova.persistence.generation.api.publication
     providers:
       {}
-  pangrova-metastore-generation-postgresql:
-    path: pangrova-metastore/pangrova-metastore-generation-postgresql
-    mainPackages:
-      - org.pangrova.persistence.generation.postgresql.enums
-      - org.pangrova.persistence.generation.postgresql.exchange
-      - org.pangrova.persistence.generation.postgresql.execution
-      - org.pangrova.persistence.generation.postgresql.job
-      - org.pangrova.persistence.generation.postgresql.publication
-      - org.pangrova.persistence.generation.postgresql.publication.submission
-      - org.pangrova.persistence.generation.postgresql.query
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-connector-api: compile
-      pangrova-execution-api: compile
-      pangrova-generation-api: compile
-      pangrova-generation-codec: compile
-      pangrova-indexing-api: compile
-      pangrova-metadata-api: compile
-      pangrova-metastore-generation-api: compile
-      pangrova-metastore-jdbc-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-query-api: compile
-      pangrova-metastore-security-api: compile
-      pangrova-metastore-security-postgresql: compile
-      pangrova-observability-api: compile
-      pangrova-protocol: test
-      pangrova-query: compile
-      pangrova-security-api: compile
-      pangrova-security-codec: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-generation-api
-        - pangrova-generation-codec
-        - pangrova-indexing-api
-        - pangrova-metadata-api
-        - pangrova-metastore-generation-api
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-query-api
-        - pangrova-metastore-security-postgresql
-        - pangrova-query
-        - pangrova-security-api
-        - pangrova-security-codec
-      test:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-generation-api
-        - pangrova-metastore-generation-api
-        - pangrova-metastore-jdbc-api
-        - pangrova-protocol
-        - pangrova-security-api
-        - pangrova-security-codec
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.generation.postgresql.exchange
-      - org.pangrova.persistence.generation.postgresql.execution
-      - org.pangrova.persistence.generation.postgresql.job
-      - org.pangrova.persistence.generation.postgresql.publication
-      - org.pangrova.persistence.generation.postgresql.publication.submission
-      - org.pangrova.persistence.generation.postgresql.query
-    providers:
-      {}
   pangrova-metastore-indexing-api:
     path: pangrova-metastore/pangrova-metastore-indexing-api
     mainPackages:
@@ -2744,153 +2392,6 @@ artifacts:
       - org.pangrova.persistence.indexing.api.enums
       - org.pangrova.persistence.indexing.api.exception
       - org.pangrova.persistence.indexing.api.metadata
-    providers:
-      {}
-  pangrova-metastore-indexing-postgresql:
-    path: pangrova-metastore/pangrova-metastore-indexing-postgresql
-    mainPackages:
-      - org.pangrova.persistence.indexing.postgresql.build
-      - org.pangrova.persistence.indexing.postgresql.metadata
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-connector-api: compile
-      pangrova-execution-api: test
-      pangrova-generation-api: test
-      pangrova-generation-workflow: test
-      pangrova-indexing-api: compile
-      pangrova-metadata-api: compile
-      pangrova-metadata-catalog: test
-      pangrova-metastore-generation-api: test
-      pangrova-metastore-generation-postgresql: test
-      pangrova-metastore-indexing-api: compile
-      pangrova-metastore-jdbc-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-query-postgresql: test
-      pangrova-metastore-security-postgresql: compile
-      pangrova-metastore-workflow-postgresql: test
-      pangrova-query: test
-      pangrova-security-api: compile
-      pangrova-security-codec: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-indexing-api
-        - pangrova-metadata-api
-        - pangrova-metastore-indexing-api
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-security-postgresql
-        - pangrova-security-api
-        - pangrova-security-codec
-      test:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-generation-api
-        - pangrova-generation-workflow
-        - pangrova-indexing-api
-        - pangrova-metadata-api
-        - pangrova-metadata-catalog
-        - pangrova-metastore-generation-api
-        - pangrova-metastore-generation-postgresql
-        - pangrova-metastore-indexing-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-query-postgresql
-        - pangrova-security-api
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.indexing.postgresql.build
-      - org.pangrova.persistence.indexing.postgresql.metadata
-    providers:
-      {}
-  pangrova-metastore-jdbc-api:
-    path: pangrova-metastore/pangrova-metastore-jdbc-api
-    mainPackages:
-      - org.pangrova.persistence.jdbc.api
-      - org.pangrova.persistence.jdbc.api.generation
-      - org.pangrova.persistence.jdbc.api.query
-      - org.pangrova.persistence.jdbc.api.security.model
-      - org.pangrova.persistence.jdbc.api.security.policy
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-connector-api: test
-      pangrova-execution-api: compile
-      pangrova-generation-api: compile
-      pangrova-security-api: compile
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-execution-api
-        - pangrova-generation-api
-        - pangrova-security-api
-      test:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-generation-api
-        - pangrova-security-api
-    exportedPackages:
-      - org.pangrova.persistence.jdbc.api
-      - org.pangrova.persistence.jdbc.api.generation
-      - org.pangrova.persistence.jdbc.api.query
-      - org.pangrova.persistence.jdbc.api.security.model
-      - org.pangrova.persistence.jdbc.api.security.policy
-    providers:
-      {}
-  pangrova-metastore-jdbc-support:
-    path: pangrova-metastore/pangrova-metastore-jdbc-support
-    mainPackages:
-      - org.pangrova.persistence.jdbc.datasource
-      - org.pangrova.persistence.jdbc.migration
-      - org.pangrova.persistence.jdbc.operation
-    pomDependencies: []
-    imports:
-      main: []
-      test: []
-    exportedPackages:
-      - org.pangrova.persistence.jdbc.datasource
-      - org.pangrova.persistence.jdbc.migration
-      - org.pangrova.persistence.jdbc.operation
-    providers:
-      {}
-  pangrova-metastore-materialization-postgresql:
-    path: pangrova-metastore/pangrova-metastore-materialization-postgresql
-    mainPackages:
-      - org.pangrova.persistence.materialization.postgresql
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-connector-api: compile
-      pangrova-execution-api: compile
-      pangrova-materialization-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-materialization-api
-        - pangrova-metastore-jdbc-support
-      test:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-materialization-api
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.materialization.postgresql
-    providers:
-      {}
-  pangrova-metastore-migrations:
-    path: pangrova-metastore/pangrova-metastore-migrations
-    mainPackages:
-    pomDependencies: []
-    imports:
-      main: []
-      test: []
-    exportedPackages: []
     providers:
       {}
   pangrova-metastore-query-api:
@@ -2970,59 +2471,6 @@ artifacts:
       - org.pangrova.persistence.query.memory.transaction
     providers:
       {}
-  pangrova-metastore-query-postgresql:
-    path: pangrova-metastore/pangrova-metastore-query-postgresql
-    mainPackages:
-      - org.pangrova.persistence.query.postgresql.coordination
-      - org.pangrova.persistence.query.postgresql.exception
-      - org.pangrova.persistence.query.postgresql.journal
-      - org.pangrova.persistence.query.postgresql.shuffle
-      - org.pangrova.persistence.query.postgresql.state
-      - org.pangrova.persistence.query.postgresql.transaction
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-connector-api: compile
-      pangrova-execution-api: compile
-      pangrova-governance-api: compile
-      pangrova-metastore-jdbc-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-migrations: test
-      pangrova-metastore-query-api: compile
-      pangrova-protocol: compile
-      pangrova-query: compile
-      pangrova-security-api: test
-      pangrova-security-codec: compile
-      pangrova-shuffle-api: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-query-api
-        - pangrova-protocol
-        - pangrova-query
-        - pangrova-security-codec
-      test:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-query-api
-        - pangrova-protocol
-        - pangrova-query
-        - pangrova-security-api
-        - pangrova-security-codec
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.query.postgresql.coordination
-      - org.pangrova.persistence.query.postgresql.shuffle
-      - org.pangrova.persistence.query.postgresql.state
-      - org.pangrova.persistence.query.postgresql.transaction
-    providers:
-      {}
   pangrova-metastore-security-api:
     path: pangrova-metastore/pangrova-metastore-security-api
     mainPackages:
@@ -3052,7 +2500,6 @@ artifacts:
         - pangrova-types
     exportedPackages:
       - org.pangrova.persistence.security.api.audit
-      - org.pangrova.persistence.security.api.exception
       - org.pangrova.persistence.security.api.grant
       - org.pangrova.persistence.security.api.mask
       - org.pangrova.persistence.security.api.policy
@@ -3080,50 +2527,6 @@ artifacts:
       - org.pangrova.persistence.security.memory.tenant
     providers:
       {}
-  pangrova-metastore-security-postgresql:
-    path: pangrova-metastore/pangrova-metastore-security-postgresql
-    mainPackages:
-      - org.pangrova.persistence.security.postgresql.audit
-      - org.pangrova.persistence.security.postgresql.codec
-      - org.pangrova.persistence.security.postgresql.exception
-      - org.pangrova.persistence.security.postgresql.grant
-      - org.pangrova.persistence.security.postgresql.mask
-      - org.pangrova.persistence.security.postgresql.policy
-      - org.pangrova.persistence.security.postgresql.rowfilter
-      - org.pangrova.persistence.security.postgresql.store
-      - org.pangrova.persistence.security.postgresql.tenant
-      - org.pangrova.persistence.security.postgresql.transaction
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-connector-api: compile
-      pangrova-metastore-jdbc-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-security-api: compile
-      pangrova-security-api: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-security-api
-        - pangrova-security-api
-      test:
-        - pangrova-metastore-security-api
-        - pangrova-security-api
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.security.postgresql.audit
-      - org.pangrova.persistence.security.postgresql.grant
-      - org.pangrova.persistence.security.postgresql.mask
-      - org.pangrova.persistence.security.postgresql.policy
-      - org.pangrova.persistence.security.postgresql.rowfilter
-      - org.pangrova.persistence.security.postgresql.store
-      - org.pangrova.persistence.security.postgresql.tenant
-      - org.pangrova.persistence.security.postgresql.transaction
-    providers:
-      {}
   pangrova-metastore-streaming-memory:
     path: pangrova-metastore/pangrova-metastore-streaming-memory
     mainPackages:
@@ -3138,30 +2541,6 @@ artifacts:
       test: []
     exportedPackages:
       - org.pangrova.persistence.streaming.memory
-    providers:
-      {}
-  pangrova-metastore-streaming-postgresql:
-    path: pangrova-metastore/pangrova-metastore-streaming-postgresql
-    mainPackages:
-      - org.pangrova.persistence.streaming.postgresql
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-migrations: test
-      pangrova-streaming-api: compile
-      pangrova-streaming-pipeline: test
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-metastore-jdbc-support
-        - pangrova-streaming-api
-      test:
-        - pangrova-common
-        - pangrova-streaming-api
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.streaming.postgresql
     providers:
       {}
   pangrova-metastore-table-api:
@@ -3220,43 +2599,6 @@ artifacts:
     providers:
       "org.pangrova.persistence.table.api.provider.TableStoreFactory":
         - org.pangrova.persistence.table.memory.provider.MemoryTableStoreFactory
-  pangrova-metastore-table-postgresql:
-    path: pangrova-metastore/pangrova-metastore-table-postgresql
-    mainPackages:
-      - org.pangrova.persistence.table.postgresql.control
-      - org.pangrova.persistence.table.postgresql.maintenance
-      - org.pangrova.persistence.table.postgresql.policy
-      - org.pangrova.persistence.table.postgresql.provider
-      - org.pangrova.persistence.table.postgresql.statistics
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-connector-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-security-postgresql: compile
-      pangrova-metastore-table-api: compile
-      pangrova-table: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-security-postgresql
-        - pangrova-metastore-table-api
-        - pangrova-table
-      test:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-table
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.table.postgresql.control
-      - org.pangrova.persistence.table.postgresql.maintenance
-      - org.pangrova.persistence.table.postgresql.policy
-      - org.pangrova.persistence.table.postgresql.provider
-    providers:
-      "org.pangrova.persistence.table.api.provider.TableStoreFactory":
-        - org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory
   pangrova-metastore-workflow-api:
     path: pangrova-metastore/pangrova-metastore-workflow-api
     mainPackages:
@@ -3294,84 +2636,6 @@ artifacts:
       - org.pangrova.persistence.workflow.api.maintenance.enums
       - org.pangrova.persistence.workflow.api.projection
       - org.pangrova.persistence.workflow.api.security
-    providers:
-      {}
-  pangrova-metastore-workflow-postgresql:
-    path: pangrova-metastore/pangrova-metastore-workflow-postgresql
-    mainPackages:
-      - org.pangrova.persistence.workflow.postgresql.file
-      - org.pangrova.persistence.workflow.postgresql.maintenance
-      - org.pangrova.persistence.workflow.postgresql.projection
-      - org.pangrova.persistence.workflow.postgresql.security
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-connector-api: compile
-      pangrova-execution-api: compile
-      pangrova-file: compile
-      pangrova-filesystem-api: compile
-      pangrova-generation-api: compile
-      pangrova-metadata-api: compile
-      pangrova-metadata-codec: compile
-      pangrova-metastore-catalog-postgresql: compile
-      pangrova-metastore-file-api: compile
-      pangrova-metastore-generation-api: compile
-      pangrova-metastore-jdbc-api: compile
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-query-api: compile
-      pangrova-metastore-query-postgresql: compile
-      pangrova-metastore-security-api: compile
-      pangrova-metastore-security-postgresql: compile
-      pangrova-metastore-table-postgresql: compile
-      pangrova-metastore-workflow-api: compile
-      pangrova-protocol: compile
-      pangrova-query: compile
-      pangrova-security-access: compile
-      pangrova-security-api: compile
-      pangrova-table: compile
-      pangrova-testing-kit: test
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-execution-api
-        - pangrova-file
-        - pangrova-filesystem-api
-        - pangrova-metadata-api
-        - pangrova-metadata-codec
-        - pangrova-metastore-catalog-postgresql
-        - pangrova-metastore-file-api
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-query-api
-        - pangrova-metastore-query-postgresql
-        - pangrova-metastore-security-postgresql
-        - pangrova-metastore-table-postgresql
-        - pangrova-metastore-workflow-api
-        - pangrova-protocol
-        - pangrova-query
-        - pangrova-security-access
-        - pangrova-security-api
-        - pangrova-table
-      test:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-metadata-api
-        - pangrova-metastore-catalog-postgresql
-        - pangrova-metastore-query-api
-        - pangrova-metastore-query-postgresql
-        - pangrova-metastore-security-postgresql
-        - pangrova-metastore-table-postgresql
-        - pangrova-metastore-workflow-api
-        - pangrova-protocol
-        - pangrova-query
-        - pangrova-security-api
-        - pangrova-table
-        - pangrova-testing-kit
-    exportedPackages:
-      - org.pangrova.persistence.workflow.postgresql.file
-      - org.pangrova.persistence.workflow.postgresql.maintenance
-      - org.pangrova.persistence.workflow.postgresql.projection
-      - org.pangrova.persistence.workflow.postgresql.security
     providers:
       {}
   pangrova-observability-api:
@@ -4318,32 +3582,20 @@ artifacts:
       pangrova-materialization-strategies-builtin: runtime
       pangrova-metadata-api: compile
       pangrova-metadata-catalog: compile
-      pangrova-metastore-ai-postgresql: test
       pangrova-metastore-api: compile
-      pangrova-metastore-catalog-postgresql: compile
       pangrova-metastore-client: compile
       pangrova-metastore-coordination-api: compile
       pangrova-metastore-coordination-memory: test
-      pangrova-metastore-coordination-postgresql: test
       pangrova-metastore-file-api: compile
-      pangrova-metastore-file-postgresql: test
       pangrova-metastore-generation-api: compile
       pangrova-metastore-indexing-api: compile
-      pangrova-metastore-indexing-postgresql: test
-      pangrova-metastore-jdbc-api: test
-      pangrova-metastore-jdbc-support: test
       pangrova-metastore-query-api: compile
       pangrova-metastore-query-memory: compile
-      pangrova-metastore-query-postgresql: test
       pangrova-metastore-security-api: compile
       pangrova-metastore-security-memory: test
-      pangrova-metastore-security-postgresql: test
-      pangrova-metastore-streaming-postgresql: test
       pangrova-metastore-table-api: compile
       pangrova-metastore-table-memory: test
-      pangrova-metastore-table-postgresql: compile
       pangrova-metastore-workflow-api: compile
-      pangrova-metastore-workflow-postgresql: compile
       pangrova-observability-api: compile
       pangrova-observability-instrumentation: compile
       pangrova-observability-sdk: compile
@@ -4395,6 +3647,7 @@ artifacts:
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-generation-api
+        - pangrova-generation-codec
         - pangrova-generation-workflow
         - pangrova-governance-api
         - pangrova-governance-runtime
@@ -4405,7 +3658,6 @@ artifacts:
         - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-metastore-api
-        - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-client
         - pangrova-metastore-coordination-api
         - pangrova-metastore-file-api
@@ -4413,9 +3665,7 @@ artifacts:
         - pangrova-metastore-indexing-api
         - pangrova-metastore-query-api
         - pangrova-metastore-security-api
-        - pangrova-metastore-table-postgresql
         - pangrova-metastore-workflow-api
-        - pangrova-metastore-workflow-postgresql
         - pangrova-observability-api
         - pangrova-observability-instrumentation
         - pangrova-observability-sdk
@@ -4427,6 +3677,7 @@ artifacts:
         - pangrova-scheduler-policy
         - pangrova-security-access
         - pangrova-security-api
+        - pangrova-security-codec
         - pangrova-security-secrets
         - pangrova-semantic
         - pangrova-server-bootstrap
@@ -4465,31 +3716,19 @@ artifacts:
         - pangrova-materialization-api
         - pangrova-metadata-api
         - pangrova-metadata-catalog
-        - pangrova-metastore-ai-postgresql
         - pangrova-metastore-api
-        - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-client
         - pangrova-metastore-coordination-api
         - pangrova-metastore-coordination-memory
-        - pangrova-metastore-coordination-postgresql
         - pangrova-metastore-file-api
-        - pangrova-metastore-file-postgresql
         - pangrova-metastore-generation-api
         - pangrova-metastore-indexing-api
-        - pangrova-metastore-indexing-postgresql
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
         - pangrova-metastore-query-api
         - pangrova-metastore-query-memory
-        - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-api
         - pangrova-metastore-security-memory
-        - pangrova-metastore-security-postgresql
-        - pangrova-metastore-streaming-postgresql
         - pangrova-metastore-table-api
-        - pangrova-metastore-table-postgresql
         - pangrova-metastore-workflow-api
-        - pangrova-metastore-workflow-postgresql
         - pangrova-observability-api
         - pangrova-observability-instrumentation
         - pangrova-observability-sdk
@@ -4789,18 +4028,14 @@ artifacts:
       - org.pangrova.shuffle.security
       - org.pangrova.shuffle.security.enums
       - org.pangrova.shuffle.server
-      - org.pangrova.shuffle.server.authority
       - org.pangrova.shuffle.server.enums
       - org.pangrova.shuffle.server.exception
-      - org.pangrova.shuffle.server.persistence
       - org.pangrova.shuffle.transport
     pomDependencies:
       pangrova-common: compile
       pangrova-filesystem-api: compile
       pangrova-filesystem-oss: test
       pangrova-filesystem-s3: runtime
-      pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-migrations: runtime
       pangrova-protocol: compile
       pangrova-shuffle-api: compile
       pangrova-testing-kit: test
@@ -4808,7 +4043,6 @@ artifacts:
       main:
         - pangrova-common
         - pangrova-filesystem-api
-        - pangrova-metastore-jdbc-support
         - pangrova-protocol
         - pangrova-shuffle-api
       test:
@@ -5106,33 +4340,19 @@ artifacts:
       pangrova-materialization-strategies-builtin: compile
       pangrova-metadata-api: compile
       pangrova-metadata-catalog: compile
-      pangrova-metastore-ai-postgresql: test
-      pangrova-metastore-catalog-postgresql: test
       pangrova-metastore-coordination-api: test
       pangrova-metastore-coordination-memory: test
-      pangrova-metastore-coordination-postgresql: test
       pangrova-metastore-file-api: test
-      pangrova-metastore-file-postgresql: test
       pangrova-metastore-generation-api: test
-      pangrova-metastore-generation-postgresql: test
       pangrova-metastore-indexing-api: test
-      pangrova-metastore-indexing-postgresql: test
-      pangrova-metastore-jdbc-api: test
-      pangrova-metastore-jdbc-support: test
-      pangrova-metastore-materialization-postgresql: compile
       pangrova-metastore-query-api: test
       pangrova-metastore-query-memory: test
-      pangrova-metastore-query-postgresql: test
       pangrova-metastore-security-api: test
       pangrova-metastore-security-memory: test
-      pangrova-metastore-security-postgresql: test
       pangrova-metastore-streaming-memory: test
-      pangrova-metastore-streaming-postgresql: test
       pangrova-metastore-table-api: test
       pangrova-metastore-table-memory: test
-      pangrova-metastore-table-postgresql: test
       pangrova-metastore-workflow-api: test
-      pangrova-metastore-workflow-postgresql: test
       pangrova-observability-api: test
       pangrova-observability-instrumentation: test
       pangrova-observability-sdk: compile
@@ -5213,32 +4433,18 @@ artifacts:
         - pangrova-materialization-lifecycle
         - pangrova-metadata-api
         - pangrova-metadata-catalog
-        - pangrova-metastore-ai-postgresql
-        - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-coordination-api
         - pangrova-metastore-coordination-memory
-        - pangrova-metastore-coordination-postgresql
         - pangrova-metastore-file-api
-        - pangrova-metastore-file-postgresql
         - pangrova-metastore-generation-api
-        - pangrova-metastore-generation-postgresql
         - pangrova-metastore-indexing-api
-        - pangrova-metastore-indexing-postgresql
-        - pangrova-metastore-jdbc-api
-        - pangrova-metastore-jdbc-support
-        - pangrova-metastore-materialization-postgresql
         - pangrova-metastore-query-api
         - pangrova-metastore-query-memory
-        - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-api
         - pangrova-metastore-security-memory
-        - pangrova-metastore-security-postgresql
         - pangrova-metastore-streaming-memory
-        - pangrova-metastore-streaming-postgresql
         - pangrova-metastore-table-api
-        - pangrova-metastore-table-postgresql
         - pangrova-metastore-workflow-api
-        - pangrova-metastore-workflow-postgresql
         - pangrova-observability-api
         - pangrova-observability-sdk
         - pangrova-parser
@@ -5289,7 +4495,6 @@ artifacts:
       - org.pangrova.testing.testkit.lineage
       - org.pangrova.testing.testkit.metadata
       - org.pangrova.testing.testkit.network
-      - org.pangrova.testing.testkit.postgres
       - org.pangrova.testing.testkit.result
       - org.pangrova.testing.testkit.result.enums
       - org.pangrova.testing.testkit.security
@@ -5305,7 +4510,6 @@ artifacts:
       pangrova-metadata-api: compile
       pangrova-metastore-coordination-api: compile
       pangrova-metastore-file-api: compile
-      pangrova-metastore-migrations: runtime
       pangrova-metastore-security-api: compile
       pangrova-metastore-workflow-api: compile
       pangrova-observability-api: compile
@@ -5351,7 +4555,6 @@ artifacts:
       - org.pangrova.testing.testkit.lineage
       - org.pangrova.testing.testkit.metadata
       - org.pangrova.testing.testkit.network
-      - org.pangrova.testing.testkit.postgres
       - org.pangrova.testing.testkit.result
       - org.pangrova.testing.testkit.result.enums
       - org.pangrova.testing.testkit.security
@@ -5636,4 +4839,121 @@ unresolvedImports:
   main:
     []
   test:
-    []
+    - org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores
+    - org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores.jdbc
+    - org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores.trainingDatasets
+    - org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority
+    - org.pangrova.persistence.ai.postgresql.embedding.JdbcEmbeddingModelRegistry
+    - org.pangrova.persistence.ai.postgresql.evaluation.JdbcEvaluationStore
+    - org.pangrova.persistence.ai.postgresql.feature.JdbcFeatureCatalogStore
+    - org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore
+    - org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository
+    - org.pangrova.persistence.catalog.postgresql.invalidation.PostgresInvalidationPoller
+    - org.pangrova.persistence.catalog.postgresql.projection.PostgresSchemaProjectionRepository
+    - org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository
+    - org.pangrova.persistence.catalog.postgresql.source.ExternalIcebergInventoryFixture
+    - org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservation
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof.Expectation
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof.captureCurrentBase
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof.requireCommitted
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcExternalLanceEvidence
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionRecoveryRetirement
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionSuccessor
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads.Prepared
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergRetainedSnapshots
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergRetainedSnapshots.load
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcLanceOrdinaryAcknowledgements
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCatalogAuthority
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcRealtimeEventPublicationAuthority
+    - org.pangrova.persistence.catalog.postgresql.source.JdbcWriteCommitObjectAuthority
+    - org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository
+    - org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease
+    - org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry
+    - org.pangrova.persistence.file.postgresql.claim.JdbcCopyFileClaimStore
+    - org.pangrova.persistence.file.postgresql.directory.JdbcFileDirectoryIndex
+    - org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore
+    - org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore
+    - org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry
+    - org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority
+    - org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry
+    - org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore
+    - org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority
+    - org.pangrova.persistence.generation.postgresql.execution.PostgresGenerationExecutionFence
+    - org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore
+    - org.pangrova.persistence.generation.postgresql.job.PostgresGenerationMultipartJournal
+    - org.pangrova.persistence.generation.postgresql.job.PostgresGenerationStageExecutionStore
+    - org.pangrova.persistence.generation.postgresql.publication.JdbcGeneratedValuePublicationStore
+    - org.pangrova.persistence.generation.postgresql.publication.JdbcIndexGenerationPublicationStore
+    - org.pangrova.persistence.generation.postgresql.publication.JdbcTabularExportPublicationStore
+    - org.pangrova.persistence.generation.postgresql.publication.submission.JdbcGeneratedValueBuildSubmissionStore
+    - org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries
+    - org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository
+    - org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore
+    - org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence
+    - org.pangrova.persistence.jdbc.api.generation.GenerationJobSubmissionTransactions
+    - org.pangrova.persistence.jdbc.api.generation.GenerationPublicationCandidates
+    - org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority
+    - org.pangrova.persistence.jdbc.api.generation.GenerationTransactionInputs
+    - org.pangrova.persistence.jdbc.api.generation.GenerationTransactionInputs.StoredDispatch
+    - org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence
+    - org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority
+    - org.pangrova.persistence.jdbc.api.security.policy.AuthorizationPublicationLock
+    - org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory
+    - org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory.create
+    - org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner
+    - org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence
+    - org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.ObjectVersion
+    - org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.PackRegistration
+    - org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.VersionPin
+    - org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.lockExtentPackPaths
+    - org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.requireAvailable
+    - org.pangrova.persistence.jdbc.operation.JdbcOperations.canonicalInstant
+    - org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant
+    - org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog
+    - org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions
+    - org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository
+    - org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds
+    - org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadReleases
+    - org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits
+    - org.pangrova.persistence.materialization.postgresql.JdbcOrdinarySourceHoldEvidence
+    - org.pangrova.persistence.query.postgresql.coordination.JdbcCoordinatorWorkRecovery
+    - org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore
+    - org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionRetirement
+    - org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence
+    - org.pangrova.persistence.query.postgresql.shuffle.JdbcShuffleCleanupIntentStore
+    - org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal
+    - org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore
+    - org.pangrova.persistence.query.postgresql.transaction.JdbcObservedWriteStaging
+    - org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal
+    - org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitQuarantineStore
+    - org.pangrova.persistence.security.postgresql.audit.JdbcAuditEventWriter
+    - org.pangrova.persistence.security.postgresql.grant.JdbcPrivilegeMutationRepository
+    - org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore
+    - org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader
+    - org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore
+    - org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore
+    - org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore
+    - org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore
+    - org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority
+    - org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate
+    - org.pangrova.persistence.streaming.postgresql.JdbcRunningStreamFeed
+    - org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore
+    - org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore
+    - org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore
+    - org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority
+    - org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore
+    - org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository
+    - org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory
+    - org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority
+    - org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader
+    - org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority
+    - org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions
+    - org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority
+    - org.pangrova.persistence.workflow.postgresql.security.PostgresTableReadPolicyAuthority

@@ -1240,6 +1240,11 @@ pub enum ExecutionAction {
         lease_millis: i64,
         max_batch: u32,
     },
+    RecoverCoordinatorWork {
+        old: ExpectedExecution,
+        domain_id: String,
+        reservation_operation_id: String,
+    },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionOwnerIntent {
@@ -1423,6 +1428,24 @@ impl ExecutionOwnerIntent {
                 old.append(p, &self.execution_id)?;
                 framed(p, domain_id.as_bytes())?;
             }
+            ExecutionAction::RecoverCoordinatorWork {
+                old,
+                domain_id,
+                reservation_operation_id,
+            } => {
+                CoordinatorWork::require_domain(domain_id)?;
+                if !crate::command::canonical_uuid(reservation_operation_id)
+                    || old.owner_id != self.owner.identity.coordinator_id
+                    || old.owner_incarnation == self.owner.identity.incarnation
+                    || self.operation_id == reservation_operation_id.as_bytes()
+                {
+                    return Err(bad());
+                }
+                p.push(22);
+                old.append(p, &self.execution_id)?;
+                framed(p, domain_id.as_bytes())?;
+                framed(p, reservation_operation_id.as_bytes())?;
+            }
             ExecutionAction::ReplaceExpired { old, lease_millis } => {
                 if *lease_millis <= 0 {
                     return Err(bad());
@@ -1522,6 +1545,11 @@ impl ExecutionOwnerIntent {
             10 => ExecutionAction::ExitCoordinatorWork {
                 old: ExpectedExecution::read(c, &execution_id)?,
                 domain_id: crate::command::read_text(c)?,
+            },
+            22 => ExecutionAction::RecoverCoordinatorWork {
+                old: ExpectedExecution::read(c, &execution_id)?,
+                domain_id: crate::command::read_text(c)?,
+                reservation_operation_id: crate::command::read_text(c)?,
             },
             2 => ExecutionAction::ReplaceExpired {
                 old: ExpectedExecution::read(c, &execution_id)?,
@@ -1683,6 +1711,7 @@ pub enum ExecutionOwnerOutcome {
         coordinator_work: Option<CoordinatorWork>,
         quality_parent: Option<(String, i64)>,
         query_tenant: Option<String>,
+        publication_revision: Option<u64>,
     },
     RenewedOwned {
         anchors: Vec<AnchorReceipt>,
@@ -1742,6 +1771,7 @@ impl ExecutionOwnerReceipt {
                 coordinator_work,
                 quality_parent,
                 query_tenant,
+                publication_revision,
             } => {
                 self.require_anchor_owner(anchor)?;
                 p.push(1);
@@ -1757,6 +1787,15 @@ impl ExecutionOwnerReceipt {
                     }
                     .payload()?,
                 );
+                match (query_tenant.is_some() && *anchor_version == 1, publication_revision) {
+                    (true, Some(revision))
+                        if *revision < self.applied_revision && *revision <= i64::MAX as u64 =>
+                    {
+                        p.extend(revision.to_be_bytes());
+                    }
+                    (false, None) => {}
+                    _ => return Err(bad()),
+                }
             }
             ExecutionOwnerOutcome::RenewedOwned { anchors }
             | ExecutionOwnerOutcome::ClaimedExpired { anchors } => {
@@ -1853,6 +1892,11 @@ impl ExecutionOwnerReceipt {
                     retired: state.retired,
                     coordinator_work: state.coordinator_work,
                     quality_parent: state.quality_parent,
+                    publication_revision: if state.query_tenant.is_some() && state.version == 1 {
+                        Some(c.u64()?)
+                    } else {
+                        None
+                    },
                     query_tenant: state.query_tenant,
                 }
             }
@@ -1932,11 +1976,37 @@ impl ExecutionOwnerReceipt {
                 ExecutionOwnerOutcome::Anchor {
                     anchor,
                     anchor_version,
+                    recovery_drain_state: 2,
+                    retired: true,
+                    coordinator_work: Some(work),
+                    quality_parent: None,
+                    query_tenant: Some(_),
+                    publication_revision: None,
+                },
+                ExecutionAction::RecoverCoordinatorWork { old, domain_id, .. },
+            ) if anchor.execution_id == intent.execution_id
+                && anchor.owner_id == old.owner_id
+                && anchor.owner_incarnation == self.owner.identity.incarnation
+                && anchor.fencing_token > old.token
+                && anchor.acquired_at == anchor.expires_at
+                && Some(*anchor_version) == old.version.checked_add(1)
+                && work.domain_id == *domain_id
+                && work.incarnation_id == old.owner_incarnation
+                && work.token == old.token
+                && work.exited =>
+            {
+                Ok(())
+            }
+            (
+                ExecutionOwnerOutcome::Anchor {
+                    anchor,
+                    anchor_version,
                     recovery_drain_state: 0,
                     retired: false,
                     coordinator_work: Some(work),
                     quality_parent: None,
                     query_tenant: Some(_),
+                    publication_revision: None,
                 },
                 ExecutionAction::ReserveCoordinatorWork { old, domain_id }
                 | ExecutionAction::ExitCoordinatorWork { old, domain_id },
@@ -1963,10 +2033,13 @@ impl ExecutionOwnerReceipt {
                     coordinator_work: None,
                     quality_parent,
                     query_tenant,
+                    publication_revision,
                 },
                 action,
             ) if anchor.execution_id == intent.execution_id
                 && anchor.expires_at > anchor.acquired_at
+                && (publication_revision.is_some() == query_tenant.is_some())
+                && publication_revision.is_none_or(|v| v < self.applied_revision && v <= i64::MAX as u64)
                 && match action {
                     ExecutionAction::AcquireFresh { .. } => {
                         quality_parent.is_none() && query_tenant.is_none()
@@ -2387,6 +2460,7 @@ mod tests {
                 retired: false,
                 coordinator_work: None,
                 query_tenant: Some("tenant".into()),
+                publication_revision: Some(9),
                 quality_parent: Some(("parent".into(), 7)),
             },
         };
@@ -2394,12 +2468,13 @@ mod tests {
         let restored = ExecutionOwnerReceipt::decode(&raw, 32768, 1).unwrap();
         assert_eq!(restored, r);
         restored.require_replay(&i).unwrap();
-        for test in 0..7 {
+        for test in 0..10 {
             let mut bad = r.clone();
             let ExecutionOwnerOutcome::Anchor {
                 anchor,
                 query_tenant,
                 quality_parent,
+                publication_revision,
                 ..
             } = &mut bad.outcome
             else {
@@ -2412,7 +2487,10 @@ mod tests {
                 3 => anchor.expires_at = t(7),
                 4 => *quality_parent = Some(("parent".into(), 8)),
                 5 => *query_tenant = None,
-                _ => *quality_parent = Some((i.execution_id.clone(), 7)),
+                6 => *quality_parent = Some((i.execution_id.clone(), 7)),
+                7 => *publication_revision = None,
+                8 => *publication_revision = Some(10),
+                _ => *publication_revision = Some(u64::MAX),
             }
             if test < 4 {
                 bad.encode(32768).unwrap();
@@ -2518,6 +2596,7 @@ mod tests {
                 coordinator_work: Some(work),
                 quality_parent: None,
                 query_tenant: Some("tenant".into()),
+                publication_revision: None,
             },
         };
         let accepted = receipt(marker.clone());

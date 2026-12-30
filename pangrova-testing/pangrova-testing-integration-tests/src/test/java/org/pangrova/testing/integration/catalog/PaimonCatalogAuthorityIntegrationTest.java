@@ -71,12 +71,17 @@ class PaimonCatalogAuthorityIntegrationTest {
         exercise(MigratedPostgres.create());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"s3", "oss"})
+    void retainedSdkFilesUseTheOriginalMetaExecution(String provider) throws Exception {
+        PaimonSdkSessionTests.exerciseProvider(provider);
+    }
+
     static void exercise(DataSource db) throws Exception {
         installSecurity(db);
         for (String provider : List.of("s3", "oss")) {
             exerciseProvider(db, provider);
             exerciseStaged(db, provider);
-            PaimonSdkSessionTests.exerciseProvider(db, provider);
         }
     }
 

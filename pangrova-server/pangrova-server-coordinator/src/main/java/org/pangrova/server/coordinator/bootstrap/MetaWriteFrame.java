@@ -7,6 +7,7 @@ import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedRec
 import org.pangrova.metastore.client.QueryJournalIntentCodec.WriteFields;
 import org.pangrova.metastore.client.QueryJournalWrite;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
+import org.pangrova.persistence.query.api.commit.CdcPreparedExecution;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 
@@ -19,6 +20,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Optional;
 
 /** Versioned payloads in the authenticated journal provider. No in-process SDK handle is serialized. */
 final class MetaWriteFrame {
@@ -28,15 +30,22 @@ final class MetaWriteFrame {
     private MetaWriteFrame() {}
 
     static byte[] redo(WriteFields event, WriteCommitEntry entry) {
+        return redo(event, entry, Optional.empty());
+    }
+
+    static byte[] redo(WriteFields event, WriteCommitEntry entry, Optional<CdcPreparedExecution> cohort) {
+        if (cohort.isPresent() && cohort.orElseThrow().intent() != entry) {
+            throw new SecurityException("Different CDC Worker intent");
+        }
         if (event.sourceIntentSha256().isPresent() || entry.copyFile() != null
                 || entry.publication() != null || entry.state() != WriteCommitState.PENDING
                 || !event.commitFingerprint().equals(entry.commitFingerprint())) {
             throw new IllegalArgumentException("Expected one pending managed write");
         }
-        return redo(event.canonicalBytes(), entry);
+        return redo(event.canonicalBytes(), entry, cohort);
     }
 
-    private static byte[] redo(byte[] prefix, WriteCommitEntry entry) {
+    private static byte[] redo(byte[] prefix, WriteCommitEntry entry, Optional<CdcPreparedExecution> cohort) {
         var declaration = entry.authorizationReceipt().declaration();
         return encode(prefix, out -> {
             text(out, entry.queryId());
@@ -63,11 +72,22 @@ final class MetaWriteFrame {
             for (byte[] fragment : fragments) bytes(out, fragment);
             if (entry.cdcSource() != null) {
                 bytes(out, MetaWriteJournal.evidence(entry).orElseThrow().transcript().toByteArray());
+                if (cohort.isPresent()) MetaCdcCohort.write(out, cohort.orElseThrow());
             }
         });
     }
 
     static WriteCommitEntry readRedo(WriteFields event, byte[] content) throws IOException {
+        return readFrame(event, content).entry();
+    }
+
+    static CdcPreparedExecution readCdc(WriteFields event, byte[] content) throws IOException {
+        return readFrame(event, content).cohort().orElseThrow(() -> new IOException("Missing original CDC cohort"));
+    }
+
+    record Frame(WriteCommitEntry entry, Optional<CdcPreparedExecution> cohort) {}
+
+    private static Frame readFrame(WriteFields event, byte[] content) throws IOException {
         var owner = event.owner().anchor();
         return readRedo(event.canonicalBytes(), content, event.commitFingerprint(), owner.executionId(),
                 owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken());
@@ -76,9 +96,11 @@ final class MetaWriteFrame {
     static void requireOriginals(AcceptedRecord record, QueryJournalWrite.Originals selected,
             byte[] redo, byte[] proposal) throws IOException {
         var owner = record.owner();
-        var entry = readRedo(selected.redo().canonicalEvent().toByteArray(), redo,
+        var frame = readRedo(selected.redo().canonicalEvent().toByteArray(), redo,
                 selected.receipt().commitFingerprint(), owner.queryId(), owner.coordinatorId(),
                 owner.coordinatorIncarnation(), owner.originalFence());
+        var entry = frame.entry();
+        if (entry.cdcSource() != null && frame.cohort().isEmpty()) throw new IOException("Missing CDC cohort");
         if (!entry.tenantId().equals(record.subject().tenant())
                 || !entry.principal().equals(record.subject().principal())) {
             throw new IOException("Write redo differs from the authenticated subject");
@@ -99,7 +121,7 @@ final class MetaWriteFrame {
         }
     }
 
-    private static WriteCommitEntry readRedo(byte[] expected, byte[] content, String fingerprint,
+    static Frame readRedo(byte[] expected, byte[] content, String fingerprint,
             String executionId, String ownerId, String processId, long fence) throws IOException {
         try (var in = new DataInputStream(new ByteArrayInputStream(content))) {
             if (!Arrays.equals(in.readNBytes(expected.length), expected) || in.readInt() != FORMAT) {
@@ -131,10 +153,12 @@ final class MetaWriteFrame {
             var entry = new WriteCommitEntry(query, catalog, table, WriteCommitState.PENDING, timestamp,
                     fragments, mode, fingerprint, tenant, principal, receipt, base, binding,
                     fingerprint, owner, process, token, null, null, source);
-            if (in.read() != -1 || !Arrays.equals(redo(expected, entry), content)) {
+            var cohort = in.available() == 0 ? Optional.<CdcPreparedExecution>empty()
+                    : Optional.of(MetaCdcCohort.read(in, entry));
+            if (in.read() != -1 || !Arrays.equals(redo(expected, entry, cohort), content)) {
                 throw new IOException("Noncanonical write redo");
             }
-            return entry;
+            return new Frame(entry, cohort);
         }
     }
 

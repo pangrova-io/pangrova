@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Managed Lance declaration. The original column document and physical
+//! schema fingerprint have distinct hashes and are never interchangeable.
+use super::{
+    acl::TableIdentity,
+    publication::{DdlExecutionOwner, SourceHead, SourceIdentity},
+    session::{hash, require_hash, SqlOwner},
+};
+use crate::{
+    command::{canonical_uuid, framed, opaque, read_frame, InstantValue},
+    index::Hash,
+    root::directory::{RootActorRole, SECURITY_SOURCE_PUBLICATION_SCOPE},
+    state::generation_prefix,
+    storage::{CodecError, Cursor},
+};
+use sha2::{Digest, Sha256};
+
+pub mod namespace;
+
+pub const TAG: u8 = 102;
+const MAX_DECLARATION: usize = 48 * 1024;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Declaration {
+    pub source: SourceIdentity,
+    pub schema_sha256: Hash,
+    pub declaration_sha256: Hash,
+    pub document: Vec<u8>,
+}
+impl Declaration {
+    pub fn initial(&self) -> SourceHead {
+        SourceHead {
+            source: self.source.clone(),
+            schema_sha256: self.schema_sha256,
+            head_revision: 1,
+            version: 0,
+            rows: 0,
+            ordinary: None,
+            accepted: None,
+        }
+    }
+    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.source.append(p)?;
+        require_hash(&self.schema_sha256)?;
+        if !canonical_uuid(&self.source.table_id)
+            || !self
+                .source
+                .dataset_uri
+                .ends_with(&format!("/{}.lance", self.source.table_id))
+            || self.document.is_empty()
+            || self.document.len() > MAX_DECLARATION
+            || Hash::from(Sha256::digest(&self.document)) != self.declaration_sha256
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        p.extend(self.schema_sha256);
+        p.extend(self.declaration_sha256);
+        framed(p, &self.document)
+    }
+    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            source: SourceIdentity::read(r)?,
+            schema_sha256: hash(r)?,
+            declaration_sha256: hash(r)?,
+            document: read_frame(r, MAX_DECLARATION)?,
+        })
+    }
+}
+
+pub fn declaration_key(g: u64, id: [u8; 16]) -> Result<Vec<u8>, CodecError> {
+    let mut key = generation_prefix(g)?;
+    key.extend([TAG, 1]);
+    framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+    key.extend(id);
+    Ok(key)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Slot {
+    Document(Declaration),
+    Physical(SourceIdentity),
+}
+impl Slot {
+    pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
+        match self {
+            Self::Document(d) => declaration_key(g, d.source.table_uuid()?),
+            Self::Physical(s) => {
+                let mut key = generation_prefix(g)?;
+                key.extend([TAG, 2]);
+                framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+                key.extend(Sha256::digest(s.dataset_uri.as_bytes()));
+                Ok(key)
+            }
+        }
+    }
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        match self {
+            Self::Document(d) => {
+                p.push(1);
+                d.append(p)
+            }
+            Self::Physical(s) => {
+                p.push(2);
+                s.append(p)
+            }
+        }
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        match r.u8()? {
+            1 => Ok(Self::Document(Declaration::read(r)?)),
+            2 => Ok(Self::Physical(SourceIdentity::read(r)?)),
+            _ => Err(CodecError::NonCanonical),
+        }
+    }
+}
+
+/// Original worker run selected by the independently authenticated maintenance RPC.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Maintenance {
+    pub run: [u8; 16],
+    pub epoch: i64,
+    pub fence: i64,
+    pub catalog: Hash,
+    pub table: Hash,
+    pub security: Hash,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Query {
+    pub original: Option<(u64, Hash)>,
+    pub maintenance: Option<Maintenance>,
+    pub coordinator: String,
+    pub incarnation: String,
+    pub table: TableIdentity,
+    pub table_uuid: [u8; 16],
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
+    pub physical_id: String,
+    pub dataset_uri: String,
+    pub principal: String,
+    pub authorization_revision: u64,
+}
+
+impl Query {
+    /// The request either names the deployment or pins all three original physical selectors.
+    pub fn by_name(&self) -> bool {
+        self.table_uuid == [0; 16] && self.physical_id.is_empty() && self.dataset_uri.is_empty()
+    }
+}
+
+pub struct Observation {
+    pub data: Vec<crate::object::ImmutableObjectRef>,
+    pub valid_through: InstantValue,
+    pub declaration: Declaration,
+    pub head: SourceHead,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BlobOriginal {
+    Fingerprint(Hash),
+    Execution(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobQuery {
+    pub selection: Query,
+    pub version: u64,
+    pub original: BlobOriginal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobAcceptance {
+    pub valid_through: InstantValue,
+    pub fingerprint: Hash,
+    pub execution_id: String,
+    pub rows: u64,
+    pub blob_field_id: u32,
+    pub dataset_uri: String,
+    pub storage_scope_sha256: Hash,
+    pub manifest_sha256: Hash,
+    pub current_head: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Command {
+    pub owner: DdlExecutionOwner,
+    pub acceptance_sha256: Hash,
+    pub actor: SqlOwner,
+    pub authorization_revision: u64,
+    pub namespace_generation: u64,
+    pub declaration: Declaration,
+}
+fn revision(value: u64) -> Result<(), CodecError> {
+    if value == 0 || value > i64::MAX as u64 {
+        return Err(CodecError::Bounds);
+    }
+    Ok(())
+}
+
+fn physical_id(execution: &str, acceptance: &Hash) -> Result<String, CodecError> {
+    let mut bytes = b"PANGROVA-META-LANCE-PHYSICAL-ID-V17\0".to_vec();
+    framed(&mut bytes, execution.as_bytes())?;
+    bytes.extend(acceptance);
+    let mut id = [0; 16];
+    id.copy_from_slice(&Sha256::digest(bytes)[..16]);
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    let id = format!("{:032x}", u128::from_be_bytes(id));
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &id[..8],
+        &id[8..12],
+        &id[12..16],
+        &id[16..20],
+        &id[20..]
+    ))
+}
+
+impl Command {
+    pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {
+        let mut bytes = b"PANGROVA-META-ORIGINAL-LANCE-CREATE-OP-V17\0".to_vec();
+        let query = self.owner.execution_id.as_bytes();
+        opaque(query)?;
+        framed(&mut bytes, query)?;
+        Ok(Sha256::digest(bytes).to_vec())
+    }
+
+    pub fn statement_sha256(&self) -> Result<Hash, CodecError> {
+        let mut bytes = b"PANGROVA-META-ORIGINAL-LANCE-CREATE-DDL-V17\0".to_vec();
+        self.append(&mut bytes)?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    pub(crate) fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
+        (
+            RootActorRole::Coordinator,
+            self.owner.coordinator_certificate_sha256,
+            Some(self.owner.coordinator_enrollment_revision),
+        )
+    }
+
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.owner.append(p)?;
+        require_hash(&self.acceptance_sha256)?;
+        p.extend(self.acceptance_sha256);
+        self.actor.append(p)?;
+        revision(self.authorization_revision)?;
+        p.extend(self.authorization_revision.to_be_bytes());
+        if self.namespace_generation > i64::MAX as u64 { return Err(CodecError::Bounds); }
+        p.extend(self.namespace_generation.to_be_bytes());
+        let d = &self.declaration;
+        if self.actor.tenant != d.source.table.tenant
+            || d.source.generation != 1
+            || d.source.table_id != physical_id(&self.owner.execution_id, &self.acceptance_sha256)?
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        d.append(p)
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            owner: DdlExecutionOwner::read(r)?,
+            acceptance_sha256: hash(r)?,
+            actor: SqlOwner::read(r)?,
+            authorization_revision: r.u64()?,
+            namespace_generation: r.u64()?,
+            declaration: Declaration::read(r)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::publication::{hex, SourceCell};
+
+    fn command() -> Command {
+        let id = physical_id("query", &[2; 32]).unwrap();
+        let document = b"original".to_vec();
+        Command {
+            owner: DdlExecutionOwner {
+                execution_id: "query".into(),
+                owner_id: "c".into(),
+                owner_incarnation: "i".into(),
+                fence: 1,
+                coordinator_certificate_sha256: [1; 32],
+                coordinator_enrollment_revision: 1,
+            },
+            acceptance_sha256: [2; 32],
+            actor: SqlOwner {
+                tenant: "tenant".into(),
+                principal: "actor".into(),
+            },
+            authorization_revision: 9,
+            namespace_generation: 5,
+            declaration: Declaration {
+                source: SourceIdentity {
+                    table: TableIdentity {
+                        tenant: "tenant".into(),
+                        catalog: "lake".into(),
+                        schema: "sales".into(),
+                        table: "files".into(),
+                    },
+                    dataset_uri: format!("s3://bucket/{id}.lance"),
+                    table_id: id,
+                    generation: 1,
+                    deployment_incarnation: "ci".into(),
+                    deployment_revision: 2,
+                    exact_storage_scope_sha256: [3; 32],
+                },
+                schema_sha256: [4; 32],
+                declaration_sha256: Sha256::digest(&document).into(),
+                document,
+            },
+        }
+    }
+
+    #[test]
+    fn lance_declaration_binds_java_statement_and_rejects_substitution() {
+        let mut cmd = command();
+        assert_eq!(
+            cmd.declaration.source.table_id,
+            "5b0d0ca0-ad30-8ea4-95e9-faf24d1b0741"
+        );
+        assert_eq!(
+            hex(&cmd.statement_sha256().unwrap()),
+            "d5263184d3a3462422ceb212e97d0439f6e85e15feab4aab561d441c5e2d1b92"
+        );
+        cmd.acceptance_sha256[0] ^= 1;
+        assert!(cmd.statement_sha256().is_err());
+        cmd.acceptance_sha256[0] ^= 1;
+        cmd.declaration.document.push(0);
+        assert!(cmd.statement_sha256().is_err());
+    }
+
+    #[test]
+    fn lance_declaration_survives_generation_relocation_and_excludes_physical_aliases() {
+        let d = command().declaration;
+        let claim = Slot::Physical(d.source.clone());
+        let mut foreign = d.source.clone();
+        foreign.table.tenant = "other".into();
+        assert_ne!(
+            d.source.table_uuid().unwrap(),
+            foreign.table_uuid().unwrap()
+        );
+        assert_eq!(
+            claim.key(1).unwrap(),
+            Slot::Physical(foreign).key(1).unwrap()
+        );
+        for row in [Slot::Document(d), claim] {
+            let original = SourceCell::LanceDeclaration(Box::new(row.clone()));
+            let raw = original.encode(9).unwrap();
+            assert_eq!(SourceCell::decode(&raw).unwrap().1, original);
+            assert_ne!(row.key(1).unwrap(), row.key(2).unwrap());
+            assert!(SourceCell::decode(&raw[..raw.len() - 1]).is_err());
+        }
+    }
+}

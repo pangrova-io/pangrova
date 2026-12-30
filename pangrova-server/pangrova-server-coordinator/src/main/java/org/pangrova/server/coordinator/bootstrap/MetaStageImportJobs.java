@@ -8,6 +8,7 @@ import org.pangrova.metastore.client.StageImportAuthorityClient.Head;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Step;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.importing.StageImportPublication;
 import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.persistence.file.api.importing.enums.StoredStageSourcePhase;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -23,23 +24,22 @@ import java.util.function.Consumer;
 final class MetaStageImportJobs implements StageImportJobStore {
     private static final int PAGE = 8;
     private final MetaStageImportIntents requests;
-    private final Publication publication;
+    private final Delivery publication;
     private final long[] cursors = new long[StagePublicationMode.values().length];
 
     /** Only the physical owner may attest child admission, copy progress and post-seal terminal outcomes. */
-    interface Publication extends StageImportStore {
-        /** Excludes physical terminals and frozen bindings without an independently admitted writer. */
+    interface Publication extends StageImportStore, Delivery {
         boolean eligible(UUID id, boolean includeFrozenWrites);
         Job withPublication(Job sealed);
+    }
+
+    interface Delivery extends StageImportPublication {
         Optional<SourcePage> sources(Job sealed, int offset, int limit);
         boolean allowChildSubmission(Job sealed, ExecutionAnchor anchor);
         Job finish(Job sealed, StageImportTerminal terminal, ExecutionAnchor anchor);
-        int expireUnsealedIntakes(int limit);
-        IntakeReceipt intake(Submission submission, IntakePage page, Runnable reauthorize);
-        Job sealIntake(UUID id, String tenant, String principal, Consumer<Submission> reauthorize);
     }
 
-    MetaStageImportJobs(MetaStageImportIntents requests, Publication publication) {
+    MetaStageImportJobs(MetaStageImportIntents requests, Delivery publication) {
         this.requests = Objects.requireNonNull(requests);
         this.publication = Objects.requireNonNull(publication);
     }
@@ -60,7 +60,8 @@ final class MetaStageImportJobs implements StageImportJobStore {
     }
 
     private Job complete(Job job) {
-        return job.manifest().isEmpty() ? job : checked(job, publication.withPublication(job));
+        return job.manifest().isPresent() && publication instanceof Publication exact
+                ? checked(job, exact.withPublication(job)) : job;
     }
 
     private static Job checked(Job original, Job result) {
@@ -86,7 +87,8 @@ final class MetaStageImportJobs implements StageImportJobStore {
         int index = mode.ordinal();
         var page = requests.pending(mode == StagePublicationMode.EXACT_VERSIONED,
                         cursors[index], Math.min(limit, PAGE));
-        var eligible = page.ids().stream().filter(id -> publication.eligible(id, includeFrozenWrites)).toList();
+        var eligible = publication instanceof Publication exact
+                ? page.ids().stream().filter(id -> exact.eligible(id, includeFrozenWrites)).toList() : page.ids();
         cursors[index] = page.next();
         return eligible;
     }
@@ -98,13 +100,13 @@ final class MetaStageImportJobs implements StageImportJobStore {
 
     @Override
     public PollState poll(UUID id, ExecutionAnchor anchor) {
-        var job = owned(id, anchor);
-        if (job.manifest().isPresent() || job.terminal().isPresent()) return job;
-        var paths = job.submission().relativePaths();
-        int cursor = job.discovered().size();
-        Optional<String> next = job.cancelRequested() || cursor == paths.size()
-                ? Optional.empty() : Optional.of(paths.get(cursor));
-        return new DiscoveryStep(job.submission(), next, job.cancelRequested());
+        var row = requests.discovery(id, anchor);
+        var cursor = row.position();
+        if (cursor.settled()) return owned(id, anchor);
+        var paths = row.submission().relativePaths();
+        Optional<String> next = cursor.cancelled() || cursor.ordinal() == paths.size()
+                ? Optional.empty() : Optional.of(paths.get(cursor.ordinal()));
+        return new DiscoveryStep(row.submission(), next, cursor.cancelled());
     }
 
     @Override
@@ -145,14 +147,14 @@ final class MetaStageImportJobs implements StageImportJobStore {
     }
 
     private void observe(UUID id, String path, Head head, ExecutionAnchor anchor, Step step, Runnable reauthorize) {
-        var row = requests.owned(id, anchor);
-        var paths = row.job().submission().relativePaths();
-        int next = row.job().discovered().size();
+        var row = requests.discovery(id, anchor);
+        var paths = row.submission().relativePaths();
+        int next = row.position().ordinal();
         if (next >= paths.size() || !paths.get(next).equals(path)) {
             throw new IllegalStateException("Stage HEAD does not match the next undiscovered source");
         }
         reauthorize.run();
-        requests.advance(row, anchor, step, head);
+        requests.checkpoint(row, anchor, step, head);
     }
 
     @Override
@@ -182,6 +184,7 @@ final class MetaStageImportJobs implements StageImportJobStore {
     public Job sealDiscovery(UUID id, ExecutionAnchor anchor, Runnable reauthorize) {
         var row = requests.owned(id, anchor);
         reauthorize.run();
+        if (row.job().manifest().isPresent()) return row.job();
         requests.advance(row, anchor, Step.SEAL, null);
         var sealed = requests.owned(id, anchor).job();
         if (sealed.manifest().isEmpty()) throw new IllegalStateException("Stage seal is unconfirmed");
@@ -224,16 +227,16 @@ final class MetaStageImportJobs implements StageImportJobStore {
 
     @Override
     public int expireUnsealedIntakes(int limit) {
-        return publication.expireUnsealedIntakes(limit);
+        return requests.intake().expire(limit);
     }
 
     @Override
     public IntakeReceipt intake(Submission submission, IntakePage page, Runnable reauthorize) {
-        return publication.intake(submission, page, reauthorize);
+        return requests.intake().append(submission, page, reauthorize);
     }
 
     @Override
     public Job sealIntake(UUID id, String tenant, String principal, Consumer<Submission> reauthorize) {
-        return publication.sealIntake(id, tenant, principal, reauthorize);
+        return requests.intake().activate(id, tenant, principal, reauthorize);
     }
 }

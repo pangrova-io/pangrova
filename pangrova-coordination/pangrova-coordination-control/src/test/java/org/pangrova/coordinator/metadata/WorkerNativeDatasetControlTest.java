@@ -199,7 +199,7 @@ class WorkerNativeDatasetControlTest extends ContainerTestBase {
         return RuntimeCommandResponse.newBuilder().setSuccess(true).setPayload(Any.pack(result)).build();
     }
 
-    /** Mutation is solely a negative codec input, never an inserted PG authority or accepted reference. */
+    /** Mutation is solely a negative codec input, never an persisted authority or accepted reference. */
     private static WriteCommitEntry changedBinding(WriteCommitEntry original, LanceWriteBinding binding) {
         var bytes = WriteOutputBinding.newBuilder().setLance(binding).build().toByteArray();
         var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(original.queryId(), original.tenantId(),

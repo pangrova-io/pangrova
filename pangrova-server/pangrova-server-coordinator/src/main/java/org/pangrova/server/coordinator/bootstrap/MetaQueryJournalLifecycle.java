@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.coordinator.file.importing.StageImportWriteAdmission;
 import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -34,13 +35,27 @@ import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /** Authenticated HTTP and session queries publish their initial and terminal facts to the same authority. */
 final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
     record Authority(MetaQueryJournalPublisher publisher,
             Function<String, Optional<ExecutionAnchor>> currentGrant, AuthenticationManager authentication,
             BiPredicate<ExecutionAnchor, Instant> reserveCoordinatorStatement,
-            Consumer<ExecutionAnchor> recordCoordinatorExit) {
+            Consumer<ExecutionAnchor> recordCoordinatorExit, Supplier<StageImportWriteAdmission> stages) {
+        Authority(MetaQueryJournalPublisher publisher,
+                Function<String, Optional<ExecutionAnchor>> currentGrant, AuthenticationManager authentication,
+                BiPredicate<ExecutionAnchor, Instant> reserveCoordinatorStatement,
+                Consumer<ExecutionAnchor> recordCoordinatorExit) {
+            this(publisher, currentGrant, authentication, reserveCoordinatorStatement, recordCoordinatorExit,
+                    () -> { throw new SecurityException("Stage write admission is unavailable"); });
+        }
+
+        Authority withStages(Supplier<StageImportWriteAdmission> selected) {
+            return new Authority(publisher, currentGrant, authentication, reserveCoordinatorStatement,
+                    recordCoordinatorExit, Objects.requireNonNull(selected));
+        }
+
         Authority {
             Objects.requireNonNull(reserveCoordinatorStatement, "reserveCoordinatorStatement");
             Objects.requireNonNull(recordCoordinatorExit, "recordCoordinatorExit");
@@ -50,7 +65,12 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         }
 
         MetaQueryJournalLifecycle open(QueryJournalLifecyclePort local, OperatorStatsSource stats) {
-            return new MetaQueryJournalLifecycle(local, this, stats);
+            return open(local, stats, null);
+        }
+
+        MetaQueryJournalLifecycle open(QueryJournalLifecyclePort local, OperatorStatsSource stats,
+                MetaReadCheckpoints checkpoints) {
+            return new MetaQueryJournalLifecycle(local, this, stats, checkpoints);
         }
     }
 
@@ -62,10 +82,15 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
     private final BiPredicate<ExecutionAnchor, Instant> reserveStatement;
     private final Consumer<ExecutionAnchor> recordExit;
 
+    private final MetaReadCheckpoints checkpoints;
     private final OperatorStatsSource stats;
+    private final Supplier<StageImportWriteAdmission> stages;
 
-    private MetaQueryJournalLifecycle(QueryJournalLifecyclePort local, Authority authority, OperatorStatsSource stats) {
+    private MetaQueryJournalLifecycle(QueryJournalLifecyclePort local, Authority authority, OperatorStatsSource stats,
+            MetaReadCheckpoints checkpoints) {
+        this.checkpoints = checkpoints;
         this.stats = stats;
+        this.stages = authority.stages();
         this.currentGrant = authority.currentGrant();
         this.local = Objects.requireNonNull(local, "local");
         this.authentication = authority.authentication();
@@ -79,7 +104,36 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs,
             ExecutionAnchor anchor) {
         requireOrdinary(session);
+        if (session.stageImportWrite().isPresent()) {
+            requireGrant(queryId, state, anchor);
+            return acceptStage(sql, session, state, request, retentionMs, anchor);
+        }
         return local.accept(queryId, sql, session, state, request, retentionMs, anchor);
+    }
+
+    private QueryAcceptanceAdmission acceptStage(String sql, QuerySession session, QueryStateMachine state,
+            QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
+        if (!session.queryId().equals(anchor.executionId()) || !sql.equals(state.getSql())) {
+            throw new SecurityException("Stage query does not own this child");
+        }
+        var authority = stages.get();
+        Runnable current = () -> authority.requireOriginal(session, sql, request);
+        current.run();
+        var subject = new SourceIssuerIntentCodec.Owner(session.tenantId(), request.principal());
+        var scoped = MetaQueryJournalPublisher.stageRequest(subject, request);
+        var previous = accepted.retainedOrdinary(subject, scoped);
+        if (previous.isPresent()) {
+            current.run();
+            if (!session.queryId().equals(previous.orElseThrow().receipt().queryId())) {
+                throw new SecurityException("Stage key belongs to another execution");
+            }
+            return new QueryAcceptanceAdmission(false, previous.orElseThrow());
+        }
+        var receipt = QueryAcceptance.pending(scoped, session.queryId(), retentionMs);
+        var initial = accepted.publishOrdinary(subject, request.requestFingerprint(), scoped, anchor,
+                retentionMs, current);
+        bind(state, initial, scoped, receipt);
+        return new QueryAcceptanceAdmission(true, receipt);
     }
 
     @Override
@@ -113,13 +167,14 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         original.bindAdmission(binding);
         var scoped = new QueryAcceptanceRequest(request.principal(), request.idempotencyKeyDigest(),
                 fingerprint, request.ownerEndpoint(), request.explicitKey());
-        var admission = new Foreground(session, original, binding, scoped, subject);
+        var admission = new Foreground(session, original, binding, scoped, subject, recoverable);
         admission.requireIssued();
         return admission;
     }
 
     /** Bound to the original parsed request, including the temporary query ID on a retry. */
     private final class Foreground implements OrdinaryAdmission {
+        private final boolean recoverable;
         private final QuerySession session;
         private final ForegroundAuthenticationProof proof;
         private final ForegroundQueryAdmission binding;
@@ -128,7 +183,8 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
 
         private Foreground(QuerySession session, ForegroundAuthenticationProof proof,
                 ForegroundQueryAdmission binding, QueryAcceptanceRequest scoped,
-                SourceIssuerIntentCodec.Owner subject) {
+                SourceIssuerIntentCodec.Owner subject, boolean recoverable) {
+            this.recoverable = recoverable;
             this.session = session;
             this.proof = proof;
             this.binding = binding;
@@ -171,6 +227,13 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
             var initial = accepted.publishOrdinary(subject, binding.request().rawSha256(), scoped, anchor,
                     retentionMs, current);
             bind(state, initial, scoped, receipt);
+            if (recoverable && scoped.explicitKey() && checkpoints != null) {
+                var event = initial.eventId();
+                state.bindLiveReadCheckpointPermit(new QueryStateMachine.LiveReadCheckpointPermit(event,
+                        bytes -> checkpoints.freezeLiveReadCheckpoint(anchor, event, bytes),
+                        (stage, epoch, registration, publication) -> checkpoints.recordOriginalShuffle(
+                                anchor, event, stage, epoch, registration, publication)));
+            }
             return new QueryAcceptanceAdmission(true, receipt);
         }
     }

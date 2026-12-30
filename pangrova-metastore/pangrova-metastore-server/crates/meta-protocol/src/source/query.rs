@@ -15,7 +15,9 @@ use crate::{
 };
 use meta_common::{digest::sha256 as digest, hex::encode_lower};
 
+mod cdc;
 mod scheduled;
+pub use cdc::ScheduledCdc;
 pub use scheduled::{scheduled_query_id, scheduled_run_key, ScheduledRun};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,6 +28,7 @@ pub enum QueryOrigin {
     },
     Ordinary,
     ScheduledRun(ScheduledRun),
+    ScheduledCdc(ScheduledCdc),
     ScheduledQuality {
         epoch: i64,
         holder_generation: u64,
@@ -41,11 +44,13 @@ impl QueryOrigin {
                 holder_token,
             } => Some((epoch, holder_generation, holder_token)),
             Self::ScheduledRun(run) => Some((run.epoch, run.holder_generation, run.holder_token)),
+            Self::ScheduledCdc(run) => Some((run.term, run.holder_generation, run.holder_token)),
             _ => None,
         }
     }
     fn require_query(self, owner: &SqlOwner, query: &[u8]) -> Result<(), CodecError> {
         if matches!(self, Self::ScheduledRun(run) if run.query_id(&owner.tenant).as_bytes()!=query)
+            || matches!(self, Self::ScheduledCdc(run) if run.query_id(&owner.tenant).as_bytes()!=query)
         {
             return Err(CodecError::Inconsistent);
         }
@@ -63,6 +68,10 @@ impl QueryOrigin {
                 out.extend(revision.to_be_bytes());
             }
             Self::Ordinary => out.push(2),
+            Self::ScheduledCdc(run) => {
+                out.push(5);
+                run.append(out)?;
+            }
             Self::ScheduledRun(run) => {
                 out.push(4);
                 run.append(out)?;
@@ -94,6 +103,7 @@ impl QueryOrigin {
                 revision: input.u64()?,
             }),
             2 => Ok(Self::Ordinary),
+            5 => Ok(Self::ScheduledCdc(ScheduledCdc::read(input)?)),
             4 => Ok(Self::ScheduledRun(ScheduledRun::read(input)?)),
             3 => Ok(Self::ScheduledQuality {
                 epoch: input.u64()? as i64,
@@ -121,6 +131,7 @@ impl QueryOrigin {
                 "pangrova-scheduled-quality-v1\0{}\0{}\0{}\0{}\0{}\0{}",
                 owner.tenant, owner.principal, epoch, holder_generation, holder_token, request
             ),
+            Self::ScheduledCdc(run) => run.scoped(owner, &request),
             Self::ScheduledRun(r) => format!(
                 "pangrova-scheduled-run-v1\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
                 owner.tenant,
@@ -350,7 +361,8 @@ pub fn plan_freeze(
         (
             QueryOrigin::Ordinary
             | QueryOrigin::ScheduledQuality { .. }
-            | QueryOrigin::ScheduledRun(_),
+            | QueryOrigin::ScheduledRun(_)
+            | QueryOrigin::ScheduledCdc(_),
             None,
         ) => deadline,
         (QueryOrigin::Session { id, revision }, Some((head, cell))) => {

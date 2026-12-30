@@ -487,7 +487,15 @@ pub fn qualify_source_transport(
             if !live_query_issuer(&mut selected, i, target, now)? {
                 no!()
             }
-            let expires_at = if let meta_protocol::source::query::QueryOrigin::ScheduledRun(run) =
+            let expires_at = if let meta_protocol::source::query::QueryOrigin::ScheduledCdc(run) =
+                i.origin
+            {
+                let Some(until) = selected.scheduled_cdc_until(run, &i.actor.owner, None, now)?
+                else {
+                    no!()
+                };
+                Some(until)
+            } else if let meta_protocol::source::query::QueryOrigin::ScheduledRun(run) =
                 i.origin
             {
                 let Some(until) = selected.scheduled_run_until(run, &i.actor.owner, None, now)?
@@ -528,6 +536,57 @@ pub fn qualify_source_transport(
                 no!()
             }
             SourceAuthorization { expires_at: None }
+        }
+        SourceIntent::IndexPublication(i) => {
+            let Some((auth, _)) = apply::index_publication::authorize(&mut selected, i, target, now)?
+            else { no!() };
+            auth
+        }
+        SourceIntent::IndexBuild(i) => {
+            let Some((auth, _)) = apply::index_build::authorize(&mut selected, i, target, now)?
+            else {
+                no!()
+            };
+            auth
+        }
+        SourceIntent::Generation(i) => {
+            let Some(auth) = apply::generation::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
+        SourceIntent::CompactionPage(i) => {
+            let Some(until) = selected.compaction_authority(i, target, now)? else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(until),
+            }
+        }
+        SourceIntent::TableMaintenance(i) => {
+            let Some(until) = selected.maintenance_authority(i, target, now)? else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(until),
+            }
+        }
+        SourceIntent::TrainingDataset(i) => {
+            let Some(expires) = apply::training::authorize(&mut selected, i, target, now)? else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(expires),
+            }
+        }
+        SourceIntent::FeatureCatalog(i) => {
+            let Some(expires) = apply::feature::authorize(&mut selected, i, target, now)? else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(expires),
+            }
         }
         SourceIntent::LineageDelivery(_) | SourceIntent::SecurityAudit(_) => {
             let Some(until) =
@@ -634,6 +693,14 @@ pub fn qualify_source_transport(
             };
             auth
         }
+        SourceIntent::EventPublication(i) => {
+            let Some(auth) =
+                apply::event_publication::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
         SourceIntent::EventSlot(i) => {
             let Some((until, _)) = apply::event_slot::authorize(&mut selected, i, target, now)?
             else {
@@ -642,6 +709,44 @@ pub fn qualify_source_transport(
             SourceAuthorization {
                 expires_at: Some(until),
             }
+        }
+        SourceIntent::LanceOrdinarySlot(i) => {
+            let Some((until, _)) =
+                apply::lance_ordinary_slot::authorize(&mut selected, i, target, now)?
+            else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(until),
+            }
+        }
+        SourceIntent::PaimonPublication(i) => {
+            let Some((auth, _)) = apply::paimon_publication::authorize(&mut selected, i, target, now, provider)? else {
+                no!()
+            };
+            auth
+        }
+        SourceIntent::GeneratedPublication(i) => {
+            let Some((auth, _)) = apply::generated::authorize(&mut selected, i, target, now)? else {
+                no!()
+            };
+            auth
+        }
+        SourceIntent::LanceDeclaration(i) => {
+            let Some(auth) =
+                apply::lance_declaration::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
+        SourceIntent::LanceNamespace(i) => {
+            let Some(auth) =
+                apply::lance_namespace::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
         }
         SourceIntent::StreamCheckpoint(i) => {
             let Some(until) = apply::checkpoint::authorize(&mut selected, i, target, now)? else {

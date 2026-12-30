@@ -96,10 +96,25 @@ fn require_grant_history(
         coordinator_work,
         quality_parent,
         query_tenant,
+        publication_revision,
     } = &receipt.outcome
     else {
         return Ok(());
     };
+    if let Some(observed) = publication_revision {
+        use meta_protocol::source::materialization::{clock_key, clock_revision};
+        let tenant = query_tenant
+            .as_deref()
+            .ok_or_else(|| err("missing grant tenant"))?;
+        let key = clock_key(g, tenant).map_err(err)?;
+        let raw = view.read(Family::State, &key).map_err(err)?;
+        let latest = clock_revision(tenant, raw.as_deref()).map_err(err)?;
+        if latest < *observed || (latest <= receipt.applied_revision && latest != *observed) {
+            return Err(err(
+                "materialization clock contradicts retained query admission",
+            ));
+        }
+    }
     let (revision, current) = selected_anchor(view, g, manifest, &anchor.execution_id)?;
     if &current.quality_parent != quality_parent
         || &current.query_tenant != query_tenant
@@ -517,8 +532,11 @@ impl ExecutionAccounting {
                         let (_, anchor) = primary(view, g, manifest, &root.identity.execution_id)?;
                         if anchor.retired
                             || anchor.quality_parent.is_some()
-                            || anchor.recovery_drain_state != 0
-                            || root.owner_fence.require_anchor(&anchor).is_err()
+                            || ((anchor.recovery_drain_state != 0
+                                || root.owner_fence.require_anchor(&anchor).is_err())
+                                && !meta_state_machine::task::window::compaction_successor(
+                                    &selected, &anchor,
+                                ))
                         {
                             return Err(err(
                                 "live task window without its original execution fence",

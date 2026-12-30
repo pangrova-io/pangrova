@@ -56,7 +56,7 @@ final class MetaRejectedInsert {
         Runnable requireOwner = () -> {
             current.access().requireLive();
             var active = grant.get();
-            if (!MetaWriteQualityGate.currentGrant(owner, active) || !active.expiresAt().isAfter(Instant.now())) {
+            if (!MetaExecutionGrants.sameOrRenewed(owner, active) || !active.expiresAt().isAfter(Instant.now())) {
                 throw new SecurityException("Rejected INSERT lost its original grant");
             }
         };

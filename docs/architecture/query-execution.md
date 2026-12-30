@@ -1762,20 +1762,30 @@ dependent cleanup are available, the owner
 releases pins, execution ownership, tenant admission, and the local query
 lifetime. Failures and rejected dispatch remain eligible for bounded retry.
 
-Remote Shuffle freezes the verified nonempty output counts, bytes, and rows
-with each winning producer attempt. A replacement changes the winner, its
-statistics, and the allocation version in the same transaction. Finalization
-uses the paged batch inventory once to build the ordered manifest. Publication
-then checks contiguous producer coverage and partition totals from the frozen
-winner rows in one statement. Empty outputs are still explicitly published.
+Remote Shuffle stores the accepted batch inventory in MetaServer. Each write
+window covers one exact producer attempt for up to one second and up to 128
+batches. Immutable object writes run outside the metadata transaction. Publishing
+a complete window consumes the original reservation and appends its contiguous
+batches in one conditional update. Replaying an accepted batch must reproduce its
+length, row count and checksum. Changed attempts, sequence gaps and expired
+reservations cannot advance the inventory.
+
+The inventory records the selected attempt for each producer partition. Replacing
+a winner requires a higher attempt number and fencing token. The allocation
+version advances with the winner change. Finalization checks the selected version,
+all expected producers and the precise manifest of each partition, including
+empty outputs. Manifest objects need matching acknowledgements. Readers derive
+the ordered manifest from the same frozen batch metadata after a restart. The
+encoded inventory is limited to 8 MiB per allocation. An over-budget update
+leaves the prior revision visible.
 
 Large outputs also publish contiguous intervals of complete batches. The
 manifest writer targets 64 MiB per interval and retains at most 32 intervals,
 with remaining batches included in the final interval. Each interval records
 its absolute start and exclusive end, bytes, rows, and canonical digest.
 Small outputs that fit before the first split or manifest leaf boundary build
-only the whole-partition digest. Publication and replay retain the same range
-index in the partition row.
+only the whole-partition digest. Publication and replay derive the same range
+index from the immutable sequence of winning batches.
 
 The gRPC reader can request an exact published interval alongside its resume
 cursor. Admission checks that evidence in the same partition lookup, before

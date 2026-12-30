@@ -44,7 +44,7 @@ class PangrovaCoordinatorMainTest {
         CoordinatorBootstrapConfig result = PangrovaCoordinatorMain.buildBootstrapConfig(config);
 
         assertThat(result.query().placementProvider()).isEqualTo("load-balanced");
-        assertThat(result.metadataEnabled()).isFalse();
+        assertThat(result.core().metadataCache()).isNotNull();
         assertThat(result.governanceEnabled()).isTrue();
         assertThat(result.resilienceEnabled()).isTrue();
         assertThat(result.streamingEnabled()).isTrue();
@@ -62,8 +62,9 @@ class PangrovaCoordinatorMainTest {
                 PangrovaConfiguration.fromYaml(Map.of("embedding.enabled", "true")));
         assertThat(enabled.embeddingEnabled()).isTrue();
         assertThat(enabled.indexingEnabled()).isFalse();
-        assertThat(enabled.metadataJdbcConfig()).isNull();
-        assertThat(enabled.metadataEnabled()).isFalse();
+        assertThat(enabled.getClass().getRecordComponents()).extracting(java.lang.reflect.RecordComponent::getName)
+                .doesNotContain("metadataJdbcConfig");
+        assertThat(enabled.core().metadataCache()).isNotNull();
     }
 
     @Test
@@ -119,7 +120,7 @@ class PangrovaCoordinatorMainTest {
         assertThat(result.httpPort()).isEqualTo(9090);
         assertThat(result.httpHost()).isEqualTo("127.0.0.1");
         assertThat(result.securityEnabled()).isTrue();
-        assertThat(result.metadataEnabled()).isFalse();
+        assertThat(result.core().metadataCache()).isNotNull();
     }
 
     @Test
@@ -225,11 +226,12 @@ class PangrovaCoordinatorMainTest {
     }
 
     @Test
-    void buildBootstrapConfig_metadataJdbcConfigNullWhenNoUrl() {
+    void buildBootstrapConfig_doesNotExposeAnyJdbcBackend() {
         PangrovaConfiguration config = PangrovaConfiguration.fromYaml(Map.of());
         CoordinatorBootstrapConfig result = PangrovaCoordinatorMain.buildBootstrapConfig(config);
 
-        assertThat(result.metadataJdbcConfig()).isNull();
+        assertThat(result.getClass().getRecordComponents()).extracting(java.lang.reflect.RecordComponent::getName)
+                .doesNotContain("metadataJdbcConfig");
     }
 
     @Test

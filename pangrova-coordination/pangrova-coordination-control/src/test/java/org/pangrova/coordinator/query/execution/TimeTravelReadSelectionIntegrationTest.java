@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.coordinator.metadata.TestMetadataBootstrap;
+
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
 
@@ -21,7 +23,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Actual parser/session/PG/plugin/SDK/schema/plan/split path, not a Native execution proof. */
+/** Actual parser/session/catalog/plugin/SDK/schema/plan/split path, not a Native execution proof. */
 class TimeTravelReadSelectionIntegrationTest extends ContainerTestBase {
     @TempDir Path warehouse;
 
@@ -39,7 +41,7 @@ class TimeTravelReadSelectionIntegrationTest extends ContainerTestBase {
             var session = PlanningSnapshotSelectors.bind(fixture.session, extracted.snapshotOverrides());
             var owner = new PlanningReadBindingResolver(fixture.bootstrap.catalogRegistry(), session);
             var schema = new MetadataSchemaBuilder(
-                    fixture.bootstrap.metadataService(), fixture.bootstrap.catalogRegistry())
+                    TestMetadataBootstrap.metadataService(fixture.bootstrap), fixture.bootstrap.catalogRegistry())
                     .buildRootSchema(session, owner);
             var compiler = new SqlCompiler().withSessionPlanner(
                     (ignored, revision) -> new PangrovaPlanner(schema, List.of("bound", "db")));
@@ -60,7 +62,7 @@ class TimeTravelReadSelectionIntegrationTest extends ContainerTestBase {
                 }
             });
             var current = new MetadataSchemaBuilder(
-                    fixture.bootstrap.metadataService(), fixture.bootstrap.catalogRegistry())
+                    TestMetadataBootstrap.metadataService(fixture.bootstrap), fixture.bootstrap.catalogRegistry())
                     .buildRootSchema(fixture.session,
                     new PlanningReadBindingResolver(fixture.bootstrap.catalogRegistry(), fixture.session));
             assertThatThrownBy(() -> new PangrovaPlanner(current, List.of("bound", "db"))

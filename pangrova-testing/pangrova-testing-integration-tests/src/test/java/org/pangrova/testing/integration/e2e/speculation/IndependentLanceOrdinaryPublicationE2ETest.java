@@ -102,7 +102,8 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         var log = directory.resolve("ordinary-native-worker.log");
         boolean mutation = "oss-stable-mutation".equals(scenario) || "oss-stable-delete".equals(scenario);
         boolean scalar = "oss-index".equals(scenario);
-        boolean packaged = "oss-compaction".equals(scenario) || mutation || scalar;
+        boolean s3 = "s3".equals(scenario);
+        boolean packaged = "oss-compaction".equals(scenario) || mutation || scalar || s3;
         var command = new java.util.ArrayList<>(java.util.List.of(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Xms128m", "-Xmx768m", "-XX:MaxDirectMemorySize=256m", "-Dio.netty.maxDirectMemory=0",
@@ -119,7 +120,8 @@ class IndependentLanceOrdinaryPublicationE2ETest {
                 command.add("-D" + property + "=" + java.util.Objects.requireNonNull(System.getProperty(property)));
             }
         }
-        Class<?> launcher = packaged ? PackagedLanceOssCompactionQualification.class
+        Class<?> launcher = s3 ? PackagedLanceS3Publication.class
+                : packaged ? PackagedLanceOssCompactionQualification.class
                 : scenario.startsWith("s3") ? S3OrdinaryPublicationNativeQualification.class
                         : OrdinaryPublicationNativeQualification.class;
         command.addAll(java.util.List.of(launcher.getName(), directory.toString(), roles.nativeSha256(),

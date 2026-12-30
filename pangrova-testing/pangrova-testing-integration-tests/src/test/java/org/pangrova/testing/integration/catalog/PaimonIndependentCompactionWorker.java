@@ -191,7 +191,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
     private static StageControl startStageAuthority(HttpsServer collector, DataSource db,
             java.util.concurrent.atomic.AtomicReference<IssuedCompactionStages.Peer> peer,
             String stageCredential) {
-        var stages = new PaimonWorkerStageOperations(new JdbcCompactionWorkerAuthority(db),
+        var stages = new PaimonWorkerStageOperations(CompactionFixtureOriginals.issued(new JdbcCompactionWorkerAuthority(db)),
                 revision -> new JdbcPaimonCompactionAuthority(db, revision)::openIssuedStage);
         var originalReads = new ConcurrentHashMap<CompactionStageLocator, Set<PaimonStageOperation>>();
         try {

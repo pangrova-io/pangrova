@@ -15,15 +15,14 @@ class CoordinatorIndexStorageConfigurationTest {
     @Test
     void enabledIndexingUsesTheConfiguredDurableRoot() {
         var flags = new CoordinatorBootstrapConfig.FeatureFlags(
-                false, false, true, false, false, false, false, false,
+                false, false, false, false, false, false, false,
                 false, false, true);
         var config = new CoordinatorBootstrapConfig(
                 CoordinatorBootstrapConfig.withDefaults("coordinator", 8080).core(),
                 flags,
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, null, null, "s3a://bucket/pangrova/indexes", null,
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null, "s3a://bucket/pangrova/indexes", null,
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                         java.time.Duration.ofMinutes(2), java.time.Duration.ofSeconds(5), 32),
                 org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings());
@@ -37,15 +36,14 @@ class CoordinatorIndexStorageConfigurationTest {
     @Test
     void enabledIndexingRejectsAMissingDurableRoot() {
         var flags = new CoordinatorBootstrapConfig.FeatureFlags(
-                false, false, true, false, false, false, false, false,
+                false, false, false, false, false, false, false,
                 false, false, true);
         var config = new CoordinatorBootstrapConfig(
                 CoordinatorBootstrapConfig.withDefaults("coordinator", 8080).core(),
                 flags,
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, null, null, null, null,
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null, null, null,
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                         java.time.Duration.ofMinutes(2), java.time.Duration.ofSeconds(5), 32),
                 org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings());

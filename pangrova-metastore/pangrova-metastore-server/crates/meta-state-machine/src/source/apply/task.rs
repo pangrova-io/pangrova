@@ -80,6 +80,11 @@ impl Transition<'_> {
             {
                 return Err(PlanError::Denied);
             }
+            if !matches!(i.action, SourceTaskAction::Finish { .. }) {
+                stage_import::require_parent(
+                    selected, route, clock, &p.execution, lance, &p.principal, p.base_version,
+                )?;
+            }
             if let SourceTaskAction::Register { task: registered } = &i.action {
                 let stable = lance.stable_scope(&p.base_schema_sha256).map_err(err)?;
                 let Some(qualification) = selected.qualification(stable, provider)? else {

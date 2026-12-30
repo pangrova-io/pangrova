@@ -16,8 +16,7 @@ import java.time.Instant;
  *     <li>Group → role mappings (see {@link GroupRoleMapping})</li>
  * </ul>
  *
- * <p>Persisted in {@code pangrova_roles} via {@link org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore}.
- * </p>
+ * <p>Role assignments and grants are evaluated together at the selected authorization revision.</p>
  *
  * @param name        canonical role name (case-sensitive); primary key
  * @param description optional human-readable description

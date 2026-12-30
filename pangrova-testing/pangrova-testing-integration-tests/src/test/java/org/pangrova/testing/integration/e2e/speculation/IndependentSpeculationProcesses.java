@@ -105,7 +105,6 @@ final class IndependentSpeculationProcesses implements AutoCloseable {
     ProcessStatusReportRelay reports() { return local.reports(); }
     ProcessInputSnapshot input() { return Objects.requireNonNull(input, "Processes have not started"); }
     java.nio.file.Path warehouse() { return local.warehouse(); }
-    javax.sql.DataSource metadataDataSource() { return local.metadataDataSource(); }
     List<WorkerNetwork> workers() { return List.copyOf(networks); }
     URI coordinator() { return URI.create("http://127.0.0.1:" + local.coordinatorPort()); }
     long pid(String workerId) { return local.pid(workerId); }

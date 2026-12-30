@@ -36,7 +36,11 @@ record MetaWorkerCatalogLookup(CoordinatorMetaRuntime runtime, MetaCatalogDeploy
     private boolean eligible(CatalogDescriptor descriptor) {
         if (MetaCatalogDeploymentProjection.managedIceberg(descriptor)) return referencesOnly(descriptor);
         if (!MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
-            return externalReferences(descriptor, externalRegistrationProviders);
+            if (descriptor.properties().containsKey("external_read_root")) {
+                return externalReferences(descriptor, externalRegistrationProviders);
+            }
+            return ordinaryReferences(descriptor, runtime.ordinaryLanceEnrolled())
+                    && projection.getCatalogDescriptor(descriptor.name()).filter(descriptor::equals).isPresent();
         }
         if (!paimonReferences(descriptor, paimon)) return false;
         projection.requirePaimonNamespace(descriptor);
@@ -53,6 +57,22 @@ record MetaWorkerCatalogLookup(CoordinatorMetaRuntime runtime, MetaCatalogDeploy
         var binding = CatalogExecutionBindingFactory.from(descriptor);
         var qualification = role.orElseThrow().qualification();
         return descriptor.allowedTenants().stream().anyMatch(tenant -> qualification.test(binding, tenant));
+    }
+
+    /** Only the current ordinary deployment may furnish unresolved routing to a signed write task. */
+    static boolean ordinaryReferences(CatalogDescriptor descriptor, boolean enrolled) {
+        if (!enrolled || !"lance".equals(descriptor.provider())
+                || !MetaCatalogDeploymentProjection.supportsNameListing(descriptor)) return false;
+        var properties = descriptor.properties();
+        if (properties.containsKey("external_read_root") || !unresolvedCredentials(properties)
+                || properties.keySet().stream().anyMatch(key -> key.startsWith("external.storage."))) return false;
+        var warehouse = properties.getOrDefault("warehouse", "");
+        CatalogStorageRoutingContract.validateRaw(descriptor.storageContract(), properties);
+        if (warehouse.startsWith("s3://")) return referencesOnly(descriptor);
+        if (!warehouse.startsWith("oss://")) return false;
+        CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties);
+        return SecretTemplates.isReference(properties.get("native.storage.oss.access-key"))
+                && SecretTemplates.isReference(properties.get("native.storage.oss.secret-key"));
     }
 
     static boolean externalReferences(CatalogDescriptor descriptor, Set<StorageType> providers) {

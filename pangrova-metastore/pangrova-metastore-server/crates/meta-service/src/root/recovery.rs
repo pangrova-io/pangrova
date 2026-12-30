@@ -416,6 +416,13 @@ fn decode(w: wire::RootRecoveryMutationRequest) -> Result<RootRecoveryControlReq
                             },
                     }
                 }
+                Policy::ShuffleCustody(b) => RegistryProvisionPolicy::ShuffleCustody(
+                    meta_protocol::shuffle::budget::ShuffleBudget::new(
+                        required(b.max_records, "shuffle maximum records")?,
+                        required(b.max_bytes, "shuffle maximum bytes")?,
+                    )
+                    .map_err(|_| invalid("shuffle custody limits"))?,
+                ),
                 Policy::SecuritySourcePublication(b) => {
                     use meta_protocol::{
                         source::input::FrameProviderPolicy,

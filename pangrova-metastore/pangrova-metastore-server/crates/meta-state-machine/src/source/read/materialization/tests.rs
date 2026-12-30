@@ -75,6 +75,7 @@ fn directory_observes_one_complete_cut_and_requires_every_generation_index() {
             nano: 0,
         };
         let query = PublicationQuery {
+            history: None,
             tenant: "tenant".into(),
             principal: "alice".into(),
             authorization_revision: 7,
@@ -244,4 +245,42 @@ fn key_order_and_immutable_binding_are_canonical() {
     head.sources[0].tenant = "tenant".into();
     head.publication.version_id = "null".into();
     assert!(invalid(&head));
+}
+
+#[test]
+fn query_admission_joins_the_exact_committed_tenant_clock() {
+    let (root, db, bounds) = source_test_db("query-publication-cut");
+    let clock = Cell::Clock("tenant".into());
+    let foreign = Cell::Clock("other".into());
+    let key = clock.key(2).unwrap();
+    let foreign_key = foreign.key(2).unwrap();
+    let read = |tenant: &str, prev, batch: &mut AtomicBatch| {
+        select_publication_revision(&db.read_view().unwrap(), 2, prev, tenant, batch)
+    };
+    let observe = |tenant: &str| read(tenant, 1, &mut AtomicBatch::new(bounds)).unwrap();
+    let first = observe("tenant");
+    assert_eq!(first, Some(0));
+    let mut publish = AtomicBatch::new(bounds);
+    publish
+        .put(Family::State, &key, &clock.encode(1).unwrap())
+        .unwrap();
+    let mut pending = AtomicBatch::new(bounds);
+    assert_eq!(read("tenant", 0, &mut pending).unwrap(), Some(0));
+    pending
+        .put(Family::State, &foreign_key, &foreign.encode(1).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(publish).unwrap(), CommitOutcome::Applied);
+    assert_eq!(db.commit(pending).unwrap(), CommitOutcome::CompareFailed);
+    assert_eq!(observe("tenant"), Some(1));
+    assert_eq!(observe("other"), Some(0));
+    assert_eq!(first, Some(0));
+    assert!(read("tenant", 0, &mut AtomicBatch::new(bounds)).is_err());
+    let mut corrupt = AtomicBatch::new(bounds);
+    corrupt
+        .put(Family::State, &key, &foreign.encode(1).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(corrupt).unwrap(), CommitOutcome::Applied);
+    assert!(read("tenant", 1, &mut AtomicBatch::new(bounds)).is_err());
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
 }

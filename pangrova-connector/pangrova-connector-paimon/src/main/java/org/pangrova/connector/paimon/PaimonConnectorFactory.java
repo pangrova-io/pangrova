@@ -113,7 +113,7 @@ public class PaimonConnectorFactory implements ConnectorFactory {
                 : context.externalSourceRegistration();
         if ("pangrova".equals(config.get(METASTORE_KEY))) {
             var managed = context.managedSourceCatalog();
-            var host = context instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.InitialInsert initial
+            var host = context instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.InsertContext initial
                     ? java.util.Optional.<org.pangrova.protocol.catalog.PaimonServingCatalog>of(initial)
                     : managed.map(source -> {
                         if (!(source instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.Provider provider)) {

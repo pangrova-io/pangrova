@@ -21,12 +21,13 @@ pub struct Preparation {
     pub epoch: u64,
     pub deadline: u64,
     pub cleanup: bool,
-    ordinal: usize,
+    pub ordinal: usize,
     host: String,
     port: u16,
     tls_port: u16,
     seal: TaskAdmissionSealRequest,
     original: Vec<u8>,
+    pub completed: Option<Completion>,
 }
 
 fn bad() -> CodecError {
@@ -55,6 +56,25 @@ impl Preparation {
     }
     pub fn bytes(&self) -> &[u8] {
         &self.original
+    }
+    pub(crate) fn store(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        let mut bare = self.clone();
+        bare.completed = None;
+        bare.append(p)?;
+        if let Some(done) = &self.completed {
+            p.push(1);
+            done.append(p, self)?
+        } else {
+            p.push(0)
+        }
+        Ok(())
+    }
+    pub(crate) fn restore(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let mut task = Self::read(r)?;
+        if flag(r)? {
+            task.completed = Some(Completion::read(r, &task)?)
+        }
+        Ok(task)
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         if Self::decode(self.original.clone())? != *self {
@@ -130,6 +150,7 @@ impl Preparation {
             deadline,
             seal,
             original,
+            completed: None,
         })
     }
     /// Descriptor identity gates a *new* dispatch only. Recovery verifies the
@@ -175,6 +196,13 @@ impl Preparation {
             || self.cleanup && o.exact
             || job.progress.discovered.len() != o.paths.len()
         {
+            return Err(bad());
+        }
+        if let Some(done) = &self.completed {
+            if done.require_source(self, job)? && !job.progress.joined(self.ordinal) {
+                return Err(bad());
+            }
+        } else if job.progress.joined(self.ordinal) {
             return Err(bad());
         }
         let mode = if o.exact {
@@ -273,7 +301,7 @@ fn mime(path: &str) -> &'static str {
     }
 }
 
-fn manifest(
+pub(super) fn manifest(
     job: &Job,
     at: InstantValue,
     mode: &str,
@@ -358,4 +386,144 @@ fn utc(t: InstantValue) -> String {
         s % 3600 / 60,
         s % 60
     )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Open {
+    pub task: String,
+    pub nonce: Hash,
+    pub redeemed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Completion {
+    Joined(Vec<u8>),
+    Drained(Vec<u8>),
+}
+impl Completion {
+    pub fn require(&self, task: &Preparation) -> Result<bool, CodecError> {
+        use meta_capability::original_v2::pangrova::protocol::v2::{
+            SourcePreparationResult, TaskReport,
+        };
+        match self {
+            Self::Joined(raw) => {
+                let v = SourcePreparationResult::decode(raw.as_slice()).map_err(|_| bad())?;
+                if v.encode_to_vec() != *raw
+                    || v.attempt != task.seal.attempt
+                    || v.request_sha256 != task.seal.canonical_request_checksum
+                    || !v.io_joined
+                    || v.source.is_some() == v.error.is_some()
+                    || v.source.is_some() && task.cleanup
+                    || v.usage.is_none()
+                {
+                    return Err(bad());
+                }
+                Ok(v.source.is_some())
+            }
+            Self::Drained(raw) => {
+                let v = TaskReport::decode(raw.as_slice()).map_err(|_| bad())?;
+                if v.encode_to_vec() != *raw
+                    || v.attempt != task.seal.attempt
+                    || v.report_origin != 2
+                    || !matches!(v.state, 5 | 6)
+                    || v.error.is_none()
+                    || v.native_task_stats.is_some()
+                    || !matches!(v.execution_drain_state, 2 | 3)
+                    || v.cdc_event_time.is_some()
+                    || v.coverage.is_some() || v.usage.is_some() || v.approximation.is_some()
+                    || v.artifact_work.is_some() || v.native_object_reads.is_some() || v.native_result_delivery.is_some()
+                    || v.compaction_stage_receipt.is_some() || v.output_manifest_checksum.is_some()
+                    || !v.winning_attempt_id.is_empty()
+                    || v.error.as_ref().is_none_or(|e|e.code.trim().is_empty() || e.message.trim().is_empty()
+                        || e.failed_component.trim().is_empty() || !e.failed_partition_ids.is_empty() || e.error_class()==meta_capability::original_v2::pangrova::protocol::v2::ErrorClass::Unspecified
+                        || v.execution_drain_state==3 && (v.state!=6 || e.code!="WORKER_INCARNATION_RETIRED"))
+                {
+                    return Err(bad());
+                }
+                Ok(false)
+            }
+        }
+    }
+    /// Validate the result against the sealed source independently of the caller's success flag.
+    pub fn require_source(&self, task: &Preparation, job: &Job) -> Result<bool, CodecError> {
+        use meta_capability::original_v2::pangrova::protocol::v2::SourcePreparationResult;
+        if !self.require(task)? {
+            return Ok(false);
+        }
+        let Self::Joined(raw) = self else {
+            return Err(bad());
+        };
+        let source = SourcePreparationResult::decode(raw.as_slice())
+            .map_err(|_| bad())?
+            .source
+            .ok_or_else(bad)?;
+        let o = &job.original;
+        let head = job.progress.discovered.get(task.ordinal).ok_or_else(bad)?;
+        let path = o.paths.get(task.ordinal).ok_or_else(bad)?;
+        let digest = |v: &str| {
+            v.len() == 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        };
+        if source.source_version_id != *head.version.as_ref().ok_or_else(bad)?
+            || source.content_size != head.size
+            || source.mime_type != mime(&path.name)
+            || source.tenant_scope != encode_lower(&Sha256::digest(o.table.tenant.as_bytes()))
+            || source.exact_managed_publication.is_some() != o.exact
+            || !digest(&source.content_sha256)
+            || head.size == 0 && source.content_sha256 != encode_lower(&Sha256::digest([]))
+        {
+            return Err(bad());
+        }
+        if let Some(selected) = source.exact_managed_publication {
+            let r = selected.revision.ok_or_else(bad)?;
+            if !crate::command::canonical_uuid(&selected.publication_id)
+                || !source.managed_object_uri.is_empty()
+                || !source.governed_file_uri.is_empty()
+                || r.provider == 0
+                || r.scope_sha256 != o.backend
+                || r.object_key.is_empty()
+                || r.version_id.trim().is_empty()
+                || r.version_id == "null"
+                || r.size_bytes != Some(head.size)
+            {
+                return Err(bad());
+            }
+        } else {
+            let prefix = format!("pangrova-blob://v2/{}/", source.tenant_scope);
+            let suffix = format!("/{}", source.content_sha256);
+            let cap = source
+                .governed_file_uri
+                .strip_prefix(&prefix)
+                .and_then(|v| v.strip_suffix(&suffix))
+                .ok_or_else(bad)?;
+            if !digest(cap) || !source.managed_object_uri.starts_with("s3://") {
+                return Err(bad());
+            }
+        }
+        Ok(true)
+    }
+    pub(super) fn append(&self, p: &mut Vec<u8>, task: &Preparation) -> Result<(), CodecError> {
+        self.require(task)?;
+        let (kind, bytes) = match self {
+            Self::Joined(b) => (1, b),
+            Self::Drained(b) => (2, b),
+        };
+        if bytes.len() > 12 * 1024 {
+            return Err(CodecError::Bounds);
+        }
+        p.push(kind);
+        framed(p, bytes)
+    }
+    pub(super) fn read(r: &mut Cursor<'_>, task: &Preparation) -> Result<Self, CodecError> {
+        let kind = r.u8()?;
+        let raw = read_frame(r, 12 * 1024)?;
+        let v = match kind {
+            1 => Self::Joined(raw),
+            2 => Self::Drained(raw),
+            _ => return Err(CodecError::Kind),
+        };
+        v.require(task)?;
+        Ok(v)
+    }
 }

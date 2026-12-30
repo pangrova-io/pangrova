@@ -16,6 +16,7 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.importing.ExactStagePreparation;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.io.IOException;
@@ -34,10 +35,10 @@ public final class StageDisplacedObjectRetirement {
         void requireCurrent(ObjectLocation destination);
     }
 
-    private final StageImportStore imports;
+    private final ExactStagePreparation imports;
     private final DeploymentAuthority deployment;
 
-    public StageDisplacedObjectRetirement(StageImportStore imports, DeploymentAuthority deployment) {
+    public StageDisplacedObjectRetirement(ExactStagePreparation imports, DeploymentAuthority deployment) {
         this.imports = Objects.requireNonNull(imports);
         this.deployment = Objects.requireNonNull(deployment);
     }

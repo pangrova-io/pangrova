@@ -1,6 +1,9 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.connector.api.write.CommittedWrite;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
+import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Outcome;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Receipt;
@@ -11,6 +14,7 @@ import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.WriteFields;
 import org.pangrova.metastore.client.WriteQualityRules;
+import org.pangrova.persistence.query.api.commit.CdcPreparedExecution;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 
@@ -32,6 +36,15 @@ final class MetaWriteJournal implements ManagedWriteJournal {
 
     @Override
     public Selected recordIntent(WriteCommitEntry entry, Publication publication) {
+        if (entry.cdcSource() != null) throw new SecurityException("CDC requires original Worker receipts");
+        return record(entry, publication, Optional.empty());
+    }
+
+    Selected recordCdc(CdcPreparedExecution cohort, Publication authorization) {
+        return record(cohort.intent(), authorization, Optional.of(cohort));
+    }
+
+    private Selected record(WriteCommitEntry entry, Publication publication, Optional<CdcPreparedExecution> cohort) {
         if (!(publication instanceof MetaWriteQualityGate.Authorization authorization)
                 || entry.state() != WriteCommitState.PENDING || entry.copyFile() != null
                 || entry.publication() != null) {
@@ -49,9 +62,9 @@ final class MetaWriteJournal implements ManagedWriteJournal {
         }
         var stream = evidence(entry);
         var event = event(original, Optional.empty());
-        journal.publishWrite(event, MetaWriteFrame.redo(event, entry));
+        journal.publishWrite(event, MetaWriteFrame.redo(event, entry, cohort));
         authorization.paimon().ifPresent(readback -> readback.verify(entry));
-        return new Selected(authorization, stream);
+        return new Selected(authorization, stream, entry);
     }
 
     static Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> evidence(WriteCommitEntry entry) {
@@ -74,15 +87,18 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                 original.commitFingerprint(), proposal);
     }
 
-    final class Selected implements Prepared {
+    final class Selected implements Original {
         private final MetaWriteQualityGate.Authorization authorization;
+        private final WriteCommitEntry redo;
+        private final AtomicBoolean originalStarted = new AtomicBoolean();
         private final AtomicBoolean entered = new AtomicBoolean();
         private volatile boolean committed;
 
         private final Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> stream;
 
         private Selected(MetaWriteQualityGate.Authorization authorization,
-                Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> stream) {
+                Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> stream, WriteCommitEntry redo) {
+            this.redo = redo;
             this.stream = stream;
             this.authorization = authorization;
         }
@@ -108,6 +124,62 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             authorization.requireCommit(context);
         }
 
+        @Override
+        public CommittedWrite commitOriginal(ManagedInsertAuthority.Approval approval, WriteCommitEntry entry) {
+            requireCommit(entry.commitContext());
+            if (!originalStarted.compareAndSet(false, true) || entry.cdcSource() != null || entry.copyFile() != null
+                    || !approval.receipt().equals(entry.authorizationReceipt())) {
+                throw new SecurityException("Original managed publication changed or already started");
+            }
+            if (approval instanceof MetaPaimonInsert.Selected selected) {
+                var readback = authorization.paimon().orElseThrow();
+                if (selected != readback.selected()) throw new SecurityException("Paimon allocation changed");
+                return readback.commit(entry, this);
+            }
+            if (approval instanceof ManagedInsertAuthority.LanceApproval selected) {
+                var readback = authorization.lance().orElseThrow();
+                if (selected != readback.selected()) throw new SecurityException("Lance allocation changed");
+                return readback.runtime().lancePublication().publish(permit(), selected, entry, this);
+            }
+            throw new SecurityException("Unknown managed original writer");
+        }
+
+        void beginEvents(DistributedWriteCommitContext context) {
+            requireCommit(context);
+            if (stream.isEmpty() || authorization.paimon().isPresent() || authorization.lance().isPresent()
+                    || authorization.generated().isPresent() || context.publication() != this
+                    || !originalStarted.compareAndSet(false, true)) {
+                throw new SecurityException("Original stream publication changed or already started");
+            }
+        }
+
+        WriteCommitEntry eventRedo(DistributedWriteCommitContext context) {
+            requireCommit(context);
+            if (context.publication() != this || !originalStarted.get() || committed || stream.isEmpty()) {
+                throw new SecurityException("No original event publication in progress");
+            }
+            return redo;
+        }
+
+        void eventCandidate(EncodedIntent proposal, Instant deadline, MetaCallDeadline workflow) {
+            if (proposal.discriminator() != org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_EVENT_SLOT_VALUE
+                    || !originalStarted.get() || stream.isEmpty() || !proposal.originalDeadline().equals(deadline)) {
+                throw new SecurityException("Foreign realtime proposal");
+            }
+            recordCandidate(proposal, deadline, workflow);
+        }
+
+        void candidate(EncodedIntent proposal, Instant deadline, MetaCallDeadline workflow) {
+            int expected = authorization.lance().isPresent()
+                    ? org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT_VALUE
+                    : org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_PAIMON_PUBLICATION_VALUE;
+            if (!originalStarted.get() || proposal.discriminator() != expected
+                    || !proposal.originalDeadline().equals(deadline)) {
+                throw new SecurityException("Foreign managed publication proposal");
+            }
+            recordCandidate(proposal, deadline, workflow);
+        }
+
         void candidate(ManagedIcebergCatalogIntentCodec.Intent intent, ByteString operation, Instant deadline,
                 MetaCallDeadline workflow) {
             if (!(intent.action() instanceof ManagedIcebergCatalogIntentCodec.CommitTable write)
@@ -115,10 +187,16 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                     || write.generated().isPresent() != authorization.generated().isPresent()) {
                 throw new SecurityException("Original stream projection changed during publication");
             }
+            if (authorization.paimon().isPresent() || authorization.lance().isPresent()) {
+                throw new SecurityException("Native publication cannot propose an Iceberg mutation");
+            }
+            recordCandidate(ManagedIcebergCatalogIntentCodec.original(intent, operation, deadline), deadline, workflow);
+        }
+
+        private void recordCandidate(EncodedIntent proposal, Instant deadline, MetaCallDeadline workflow) {
             if (!entered.compareAndSet(false, true)) {
                 throw new IllegalStateException("The original managed proposal has already entered");
             }
-            var proposal = ManagedIcebergCatalogIntentCodec.original(intent, operation, deadline);
             var event = event(permit().original(),
                     Optional.of(HexFormat.of().formatHex(proposal.intentSha256().toByteArray())));
             journal.publishWrite(event, MetaWriteFrame.candidate(event, proposal), deadline, workflow);

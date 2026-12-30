@@ -23,7 +23,6 @@ import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.testinfra.SourceFreeQueryFixture;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.scheduler.strategies.placement.LoadBalancedStrategy;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.scheduler.api.resource.AdmissionRequest;
 import org.pangrova.scheduler.api.resource.AdmissionRequest.TenantLimits;
@@ -38,7 +37,7 @@ import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerReg
 import org.pangrova.testing.testkit.constants.TestObservability;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Real compiler/policy/control owners and PostgreSQL metadata; no task or Native completion is simulated. */
+/** Real compiler/policy/control owners and the file-backed event fixture; no task or Native completion is simulated. */
 final class QueryManagerJournalFixture implements AutoCloseable {
     private static final long RETRY_STEP_NANOS = TimeUnit.SECONDS.toNanos(31);
 
@@ -54,7 +53,7 @@ final class QueryManagerJournalFixture implements AutoCloseable {
     final HighAvailabilityCoordinationService foreignAuthority;
     private final RemoteTaskDispatcher transport = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING);
 
-    QueryManagerJournalFixture(int capacity) throws java.sql.SQLException {
+    QueryManagerJournalFixture(int capacity) throws java.io.IOException {
         tenantLimits = new TenantLimits(Long.MAX_VALUE, capacity);
         var tenant = new Tenant("fixture-tenant", "journal-test", TenantStatus.ACTIVE,
                 new ResourceQuota(Long.MAX_VALUE, capacity, 0, Long.MAX_VALUE, Long.MAX_VALUE,
@@ -62,7 +61,7 @@ final class QueryManagerJournalFixture implements AutoCloseable {
                 List.of(), List.of(), "default", Map.of(), Instant.EPOCH, "test");
         var resolved = new ResolvedTenantContext(tenant, TenantRole.OWNER);
         admission = new TenantQuotaAdmissionController(null, slots);
-        var backend = new JdbcExecutionAnchorStore(store.administrator());
+        var backend = store.anchors();
         authority = new HighAvailabilityCoordinationService(new InMemoryDistributedLease(), backend);
 
         foreignAuthority = new HighAvailabilityCoordinationService(new InMemoryDistributedLease(), backend);
@@ -103,10 +102,9 @@ final class QueryManagerJournalFixture implements AutoCloseable {
         return state;
     }
 
-    @Override public void close() throws java.sql.SQLException {
+    @Override public void close() throws java.io.IOException {
         try (store; foreignAuthority; authority; transport) {
             store.allowQueryInsert();
-            store.allowQueryDelete();
             manager.getActiveQueryIds().forEach(manager::cancelQuery);
             clock.addAndGet(RETRY_STEP_NANOS);
             assertThat(manager.awaitAllQueries(5000)).isTrue();

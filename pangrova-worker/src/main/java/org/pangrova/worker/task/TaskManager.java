@@ -7,6 +7,7 @@ import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.IcebergReadTaskContract;
 import org.pangrova.protocol.catalog.IcebergWriteTaskContract;
+import org.pangrova.protocol.catalog.PaimonReadTaskContract;
 import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.pangrova.protocol.catalog.TableFreeReadTaskContract;
 import org.pangrova.protocol.enums.ReportedTaskState;
@@ -374,7 +375,16 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         }
         var task = request.taskRequest();
         var approval = request.taskApproval();
+        if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(request.taskRequest())
+                != approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Remote Shuffle requires its own partition approval");
+        }
         TaskAdmissionProof proof;
+        if (PaimonReadTaskContract.isCandidate(task) != approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Paimon reads need their exclusive Meta approval");
+        }
         if (task.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.catalog.ExternalLanceReadQualification::isCandidate)
                 != approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)) {
@@ -386,12 +396,67 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Private generation requires its original materialization approval");
         }
+        if (org.pangrova.protocol.catalog.LanceOrdinaryAdmission.isOrdinary(task)
+                != approval.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Ordinary Lance files require their own Meta approval");
+        }
+        if ((task.hasCdcIngest() && !task.getCdcIngest().hasRealtimeOutput())
+                != approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Iceberg CDC requires its own original approval");
+        }
+        if (task.getCdcIngest().hasRealtimeOutput()
+                != approval.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Events require their exclusive Meta approval");
+        }
         if (approval.isEmpty()) {
             requireUnsignedAllowed(task);
             var seal = CanonicalTaskAdmissionSeals.create(task);
             CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = authority.verify(seal);
+        } else if (approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.RemoteShuffle exchange)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Missing remote Shuffle authority");
+            }
+            var seal = org.pangrova.protocol.catalog.RemoteShuffleAdmission.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = exchange.verifyRemoteShuffle(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.IcebergCdc events)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Missing Iceberg CDC authority");
+            }
+            var seal = org.pangrova.protocol.catalog.IcebergCdcAdmission.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = events.verifyIcebergCdc(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.RealtimeEvent events)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Missing realtime event authority");
+            }
+            var seal = org.pangrova.protocol.catalog.RealtimeEventAdmission.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = events.verifyRealtimeEvent(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.LanceOrdinary files)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Missing ordinary Lance authority");
+            }
+            var seal = org.pangrova.protocol.catalog.LanceOrdinaryAdmission.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = files.verifyLanceOrdinary(seal, approval);
         } else if (approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.PaimonWrite writes)
                     || request.copySourceRead() != null) {
@@ -440,6 +505,15 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = reads.verifyQuality(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.PaimonRead reads) || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Paimon reads require the independent Meta read authority");
+            }
+            var seal = PaimonReadTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyPaimonRead(seal, approval);
         } else if (approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.ExternalLance reads)
                     || request.copySourceRead() != null) {
@@ -472,6 +546,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         }
         if (proof != null && proof.writeHead().isPresent()
                 != (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
+                    || approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)
                     || approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX))) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Worker metadata evidence differs from the selected task purpose");
@@ -481,6 +556,18 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     }
 
     private static void requireUnsignedAllowed(TaskRequest task) {
+        if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Remote Shuffle needs an original, signed partition approval");
+        }
+        if (org.pangrova.protocol.catalog.LanceOrdinaryAdmission.isOrdinary(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Ordinary Lance files require the original signed Meta approval");
+        }
+        if (PaimonReadTaskContract.isCandidate(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Paimon managed reads require the original signed Meta approval");
+        }
         if (PaimonWriteTaskContract.isPaimonWrite(task)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Paimon INSERT requires the original signed Meta write approval");

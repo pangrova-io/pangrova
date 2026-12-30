@@ -1,0 +1,345 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Channel;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.meta.v1.LanceDeclarationObservation;
+import org.pangrova.metastore.client.StageImportAuthorityClient.Destination;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.ReadLanceBlobAcceptanceRequest;
+import org.pangrova.protocol.meta.v1.ReadLanceBlobAcceptanceResponse;
+import org.pangrova.protocol.meta.v1.ReadLanceDeclarationRequest;
+import org.pangrova.protocol.meta.v1.ReadLanceDeclarationResponse;
+import org.pangrova.protocol.meta.v1.ReadLanceMaintenanceSourceRequest;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
+
+import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
+
+/** Read the original format bytes only under the current INSERT authority for one physical table. */
+@Internal
+public final class LanceDeclarationClient {
+    private static final int MAX_FRAME = 96 * 1024;
+    private static final int MAX_MAINTENANCE_FRAME = 4 * 1024 * 1024;
+    private static final int MAX_MEMBERS = 256;
+    private static final long MAX_DATA_BYTES = 64L * 1024 * 1024;
+    private static final int MAX_DOCUMENT = 48 * 1024;
+    private static final String ERROR = "Invalid Lance declaration";
+    private static final int MAX_NAME = 3 * 255;
+    private static final int MAX_PRINCIPAL = 3 * 512;
+    private static final int MAX_EXECUTION = 128;
+    private static final byte[] STATEMENT = ascii("PANGROVA-META-ORIGINAL-LANCE-CREATE-DDL-V17\0");
+    private static final byte[] OPERATION = ascii("PANGROVA-META-ORIGINAL-LANCE-CREATE-OP-V17\0");
+    private static final byte[] PHYSICAL = ascii("PANGROVA-META-LANCE-PHYSICAL-ID-V17\0");
+    private static final long VERSION_MASK = 0xf000L;
+    private static final long VERSION_EIGHT = 0x8000L;
+    private static final long VARIANT_PAYLOAD = 0x3fff_ffff_ffff_ffffL;
+    private final Channel channel;
+    private final ReadRoute route;
+
+    LanceDeclarationClient(Channel channel, ReadRoute route) {
+        this.channel = channel;
+        this.route = route;
+    }
+
+    /** Select the same fresh physical root on every reconstruction of this exact DDL. */
+    public static String physicalId(String execution, String acceptanceSha256) {
+        var id = ByteBuffer.wrap(hash(PHYSICAL, encode(out -> {
+            text(out, execution, MAX_EXECUTION);
+            out.write(digestBytes(acceptanceSha256));
+        })));
+        return new UUID(id.getLong() & ~VERSION_MASK | VERSION_EIGHT,
+                id.getLong() & VARIANT_PAYLOAD | Long.MIN_VALUE).toString();
+    }
+
+    /** Exact declaration produced by the format and fingerprinted by the native schema owner. */
+    public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, String actor,
+                         long authorizationRevision, long namespaceGeneration,
+                         SourcePublicationIntentCodec.SourceIdentity source,
+                         ByteString schema, ByteString document) {
+        public Intent {
+            if (namespaceGeneration < 0 || document.isEmpty() || document.size() > MAX_DOCUMENT || authorizationRevision <= 0
+                    || !source.tableId().equals(physicalId(owner.anchor().executionId(), acceptanceSha256))
+                    || source.generation() != 1 || !source.datasetUri().endsWith("/" + source.tableId() + ".lance")) {
+                throw invalid(ERROR);
+            }
+            SourceAuthorityChecks.copyDigest(schema.toByteArray(), "Lance physical schema");
+        }
+
+        private byte[] body() {
+            return encode(out -> {
+                SourceCatalogIntentCodec.writeOwner(out, owner);
+                out.write(digestBytes(acceptanceSha256));
+                text(out, source.tenant(), MAX_NAME);
+                text(out, actor, MAX_PRINCIPAL);
+                out.writeLong(authorizationRevision);
+                out.writeLong(namespaceGeneration);
+                SourcePublicationIntentCodec.writeSourceIdentity(out, source);
+                out.write(schema.toByteArray());
+                out.write(Sha256Digests.sha256().digest(document.toByteArray()));
+                SourceCatalogIntentCodec.frame(out, document.toByteArray());
+            });
+        }
+
+        public String statementSha256() {
+            return HexFormat.of().formatHex(hash(STATEMENT, body()));
+        }
+
+        SourceAuthorityMutationRequest request(ReadRoute route, Instant deadline) {
+            var operation = ByteString.copyFrom(hash(OPERATION, encode(out -> text(out, owner.anchor().executionId(),
+                    MAX_EXECUTION))));
+            var command = SourcePublicationIntentCodec.command(
+                    SourceIntentKind.SOURCE_INTENT_KIND_LANCE_DECLARATION_VALUE, operation, body(), deadline);
+            return SourceAuthorityChecks.original(route, operation, command.intentSha256(), deadline)
+                    .setLanceDeclaration(command.envelope()).build();
+        }
+    }
+
+    /** Resolve a lost response with the original command, never a second CREATE. */
+    public long create(Intent intent, Instant deadline, MetaCallDeadline workflow) {
+        var request = intent.request(route, deadline);
+        var receipt = SourceMutation.submit(channel, request, deadline, workflow, MAX_FRAME);
+        SourceAuthorityChecks.requireReceipt(request, receipt);
+        if (!request.getOperationId().equals(receipt.getLanceDeclarationSha256())) throw invalid(ERROR);
+        return receipt.getAppliedRevision();
+    }
+
+    public record Name(String tenant, String principal, long authorizationRevision, String catalog,
+                       String catalogIncarnation, long catalogRevision, String schema, String table) {}
+
+    /** The original declaration and the current head are observed in the same read view. */
+    public record Observed(long generation, long revision, long version, long rows, ByteString schema,
+                           ByteString document, UUID uuid, String physicalId, String uri, String storageScope,
+                           String payloadSha256, Optional<Parent> parent) {}
+
+    public record Parent(String fingerprint, ExactReceipt manifest) {}
+
+    private static Optional<Parent> parent(LanceDeclarationObservation row, String scope) {
+        if (row.getVersion() == 0) {
+            if (row.hasManifest() || !row.getCommitFingerprint().isEmpty()
+                    || !row.getDeclarationSha256().equals(row.getHeadPayloadSha256())) throw invalid(ERROR);
+            return Optional.empty();
+        }
+        if (!row.hasManifest()) throw invalid(ERROR);
+        var closed = row.getManifest();
+        var fingerprint = HexFormat.of().formatHex(SourceAuthorityChecks.copyDigest(
+                row.getCommitFingerprint().toByteArray(), "Lance original publication"));
+        var uri = row.getDatasetUri() + "/_pangrova/prepared/" + fingerprint + ".manifest";
+        var revision = new ExactObjectRevision(StorageObjectScope.remoteProvider(uri).orElseThrow(), scope,
+                closed.getObjectKey(), closed.getVersionId(), closed.getSizeBytes());
+        if (!revision.matchesLocation(uri, closed.getSizeBytes())) throw invalid(ERROR);
+        var digest = SourceAuthorityChecks.copyDigest(closed.getSha256().toByteArray(), "Lance manifest");
+        return Optional.of(new Parent(fingerprint, new ExactReceipt(uri, revision, HexFormat.of().formatHex(digest))));
+    }
+
+    /** A Stage permit already identifies the exact table. Never resolve a replacement under its old name. */
+    public Observed read(SourceCoordinatorActor actor, Destination target, Instant deadline,
+            MetaCallDeadline workflow) {
+        var name = new Name(target.tenant(), target.principal(), target.authorizationRevision(), target.catalog(),
+                target.catalogIncarnation(), target.catalogRevision(), target.schema(), target.table());
+        var uuid = ByteBuffer.allocate(16).putLong(target.tableId().getMostSignificantBits())
+                .putLong(target.tableId().getLeastSignificantBits());
+        var request = request(actor, name, deadline).setTableUuid(ByteString.copyFrom(uuid.array()))
+                .setPhysicalId(target.physicalId()).setDatasetUri(target.datasetUri()).build();
+        return read(request, deadline, workflow);
+    }
+
+    /** Resolve the originally authorized name before opening a statement-local metadata lease. */
+    public Observed read(SourceCoordinatorActor actor, Name name, Instant deadline, MetaCallDeadline workflow) {
+        return read(request(actor, name, deadline).build(), deadline, workflow);
+    }
+
+    ReadLanceDeclarationRequest.Builder request(SourceCoordinatorActor actor, Name target, Instant deadline) {
+        return ReadLanceDeclarationRequest.newBuilder().setRoute(route).setCoordinatorId(actor.coordinatorId())
+                .setIncarnation(actor.coordinatorIncarnation()).setTenant(target.tenant()).setPrincipal(target.principal())
+                .setAuthorizationRevision(target.authorizationRevision()).setCatalog(target.catalog())
+                .setCatalogIncarnation(target.catalogIncarnation()).setCatalogRevision(target.catalogRevision())
+                .setSchema(target.schema()).setTable(target.table())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
+    }
+
+    public record BlobAcceptance(String queryId, String commitFingerprint, long version, long rows, int fieldId,
+                                 String uri, String storageScope, String manifestSha256, boolean currentHead) {}
+
+    /** Resolve a single accepted original in its current catalog generation, without disclosing other publications. */
+    public BlobAcceptance acceptedBlob(SourceCoordinatorActor actor, Name name, long version,
+            Optional<String> execution, Optional<String> fingerprint, Instant deadline, MetaCallDeadline workflow) {
+        if (version <= 0 || execution.isPresent() == fingerprint.isPresent()) throw invalid(ERROR);
+        var selected = request(actor, name, deadline).build();
+        var call = ReadLanceBlobAcceptanceRequest.newBuilder().setSelection(selected).setVersion(version);
+        execution.ifPresent(call::setExecutionId);
+        fingerprint.ifPresent(value -> call.setFingerprint(ByteString.copyFrom(digestBytes(value))));
+        var original = call.build();
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceBlobAcceptanceMethod(),
+                ReadLanceBlobAcceptanceResponse.parser(), MAX_FRAME);
+        workflow.limit(deadline);
+        var response = MetaClient.unary(channel, method, original, MAX_FRAME, workflow);
+        if (response.hasUnavailable()) {
+            throw new IllegalStateException("Lance accepted Blob refused "
+                    + SourceAuthorityChecks.requireReason(response.getUnavailable()));
+        }
+        var row = response.getObservation();
+        if (!response.hasObservation() || !row.getOriginal().equals(original)
+                || row.getRows() <= 0 || !row.hasBlobFieldId() || row.getBlobFieldId() < 0
+                || row.getDatasetUri().isBlank() || row.getExecutionId().isBlank()
+                || execution.isPresent() && !row.getExecutionId().equals(original.getExecutionId())
+                || fingerprint.isPresent() && !row.getFingerprint().equals(original.getFingerprint())) {
+            throw invalid(ERROR);
+        }
+        var observed = ReadObservationChecks.requireReadCut(route, selected.getRoute(),
+                row.getApplied(), row.getObservedAt(), deadline);
+        workflow.limit(ReadObservationChecks.requireExpiry(observed, row.getObservationExpiresAt(), deadline, ERROR));
+        var hex = HexFormat.of();
+        return new BlobAcceptance(row.getExecutionId(), hex.formatHex(SourceAuthorityChecks.copyDigest(
+                row.getFingerprint().toByteArray(), "Lance original fingerprint")), version, row.getRows(),
+                row.getBlobFieldId(), row.getDatasetUri(), hex.formatHex(SourceAuthorityChecks.copyDigest(
+                row.getStorageScopeSha256().toByteArray(), "Lance original storage")),
+                hex.formatHex(SourceAuthorityChecks.copyDigest(row.getManifestSha256().toByteArray(),
+                        "Lance original manifest")), row.getCurrentHead());
+    }
+
+    /** Only the admitted table, task owner, current ACL and original run may borrow physical members. */
+    public record Maintenance(Name name, UUID table, String physicalId, String datasetUri,
+                              UUID run, long epoch, long fence,
+                              String catalogSha256, String tableSha256, String securitySha256) {
+        public Maintenance {
+            if (epoch <= 0 || fence <= 0 || physicalId.isBlank() || datasetUri.isBlank()) throw invalid(ERROR);
+        }
+    }
+
+    public record Source(Observed head, List<ExactReceipt> data) {
+        public Source {
+            data = List.copyOf(data);
+            if (head.parent().isEmpty() || data.isEmpty() || data.size() > MAX_MEMBERS) throw invalid(ERROR);
+        }
+    }
+
+    private static ByteString id(UUID value) {
+        return ByteString.copyFrom(ByteBuffer.allocate(16).putLong(value.getMostSignificantBits())
+                .putLong(value.getLeastSignificantBits()).array());
+    }
+
+    public Source maintenance(SourceCoordinatorActor actor, Maintenance original, Instant deadline,
+            MetaCallDeadline workflow) {
+        var selected = request(actor, original.name(), deadline).setTableUuid(id(original.table()))
+                .setPhysicalId(original.physicalId()).setDatasetUri(original.datasetUri()).build();
+        var call = ReadLanceMaintenanceSourceRequest.newBuilder().setSelection(selected)
+                .setRunUuid(id(original.run())).setTableEpoch(original.epoch()).setExecutionFence(original.fence())
+                .setCatalogSha256(ByteString.copyFrom(digestBytes(original.catalogSha256())))
+                .setTableSha256(ByteString.copyFrom(digestBytes(original.tableSha256())))
+                .setSecuritySha256(ByteString.copyFrom(digestBytes(original.securitySha256()))).build();
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceMaintenanceSourceMethod(),
+                ReadLanceDeclarationResponse.parser(), MAX_MAINTENANCE_FRAME);
+        workflow.limit(deadline);
+        var response = MetaClient.unary(channel, method, call, MAX_MAINTENANCE_FRAME, workflow);
+        var head = decode(response, selected, deadline, workflow);
+        var row = response.getObservation();
+        if (!row.hasMaintenance() || !call.equals(row.getMaintenance()) || row.getDataFilesCount() == 0
+                || row.getDataFilesCount() > MAX_MEMBERS) throw invalid(ERROR);
+        var members = members(head, row);
+        workflow.requireLive();
+        return new Source(head, members);
+    }
+
+    /** Same principal, same authorization cut and original writer for every member of a sealed append chain. */
+    public Source originalMembers(SourceCoordinatorActor actor, Name name, Observed expected, Instant deadline,
+            MetaCallDeadline workflow) {
+        var fingerprint = expected.parent().orElseThrow().fingerprint();
+        var selected = request(actor, name, deadline).setTableUuid(id(expected.uuid()))
+                .setPhysicalId(expected.physicalId()).setDatasetUri(expected.uri())
+                .setOriginalVersion(expected.version()).setOriginalFingerprint(ByteString.copyFrom(digestBytes(fingerprint)))
+                .build();
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),
+                ReadLanceDeclarationResponse.parser(), MAX_MAINTENANCE_FRAME);
+        workflow.limit(deadline);
+        var response = MetaClient.unary(channel, method, selected, MAX_MAINTENANCE_FRAME, workflow);
+        var head = decode(response, selected, deadline, workflow);
+        var row = response.getObservation();
+        if (!head.equals(expected) || row.hasMaintenance() || row.getDataFilesCount() == 0
+                || row.getDataFilesCount() > MAX_MEMBERS) throw invalid(ERROR);
+        var result = new Source(head, members(head, row));
+        workflow.requireLive();
+        return result;
+    }
+
+    private static List<ExactReceipt> members(Observed head, LanceDeclarationObservation row) {
+        var base = java.net.URI.create(head.uri());
+        var prefix = base.getRawPath().substring(1) + "/data/";
+        var provider = StorageObjectScope.remoteProvider(head.uri()).orElseThrow();
+        var items = new java.util.TreeMap<String, ExactReceipt>();
+        for (var file : row.getDataFilesList()) {
+            var key = file.getObjectKey();
+            if (!key.startsWith(prefix) || !key.substring(prefix.length()).matches("attempt-[a-f0-9]{64}(-[0-9]{3})?\\.lance")
+                    || file.getSizeBytes() <= 0 || file.getSizeBytes() > MAX_DATA_BYTES) throw invalid(ERROR);
+            var uri = head.uri() + "/data/" + key.substring(prefix.length());
+            var version = new ExactObjectRevision(provider, head.storageScope(), key, file.getVersionId(),
+                    file.getSizeBytes());
+            var digest = SourceAuthorityChecks.copyDigest(file.getSha256().toByteArray(), "Lance data member");
+            if (!version.matchesLocation(uri, file.getSizeBytes())
+                    || items.putIfAbsent(uri, new ExactReceipt(uri, version, HexFormat.of().formatHex(digest)))
+                    != null) throw invalid(ERROR);
+        }
+        return List.copyOf(items.values());
+    }
+
+    private Observed read(ReadLanceDeclarationRequest request, Instant deadline, MetaCallDeadline workflow) {
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),
+                ReadLanceDeclarationResponse.parser(), MAX_FRAME);
+        workflow.limit(deadline);
+        var response = MetaClient.unary(channel, method, request, MAX_FRAME, workflow);
+        var row = response.getObservation();
+        if (row.hasMaintenance() || row.getDataFilesCount() != 0) throw invalid(ERROR);
+        return decode(response, request, deadline, workflow);
+    }
+
+    private Observed decode(ReadLanceDeclarationResponse response, ReadLanceDeclarationRequest request,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (response.hasUnavailable()) {
+            throw new IllegalStateException("Lance declaration refused "
+                    + SourceAuthorityChecks.requireReason(response.getUnavailable()));
+        }
+        var row = response.getObservation();
+        if (!response.hasObservation() || !row.getSelection().equals(request)
+                || row.getDeclaration().isEmpty() || row.getDeclaration().size() > MAX_DOCUMENT
+                || !row.getDeclarationSha256().equals(ByteString.copyFrom(
+                        Sha256Digests.sha256().digest(row.getDeclaration().toByteArray())))
+                || row.getGeneration() <= 0 || row.getHeadRevision() <= 0 || row.getVersion() < 0
+                || row.getRowCount() < 0 || row.getVersion() == 0 && row.getRowCount() != 0) throw invalid(ERROR);
+        SourceAuthorityChecks.copyDigest(row.getSchemaSha256().toByteArray(), "Lance schema");
+        var observed = ReadObservationChecks.requireReadCut(route, row.getSelection().getRoute(),
+                row.getApplied(), row.getObservedAt(), deadline);
+        workflow.limit(ReadObservationChecks.requireExpiry(observed, row.getObservationExpiresAt(), deadline, ERROR));
+        var id = row.getTableUuid();
+        if (id.size() != 16 || row.getPhysicalId().isBlank() || row.getDatasetUri().isBlank()
+                || !row.getDatasetUri().endsWith("/" + row.getPhysicalId() + ".lance")
+                || !request.getTableUuid().isEmpty() && (!request.getTableUuid().equals(id)
+                    || !request.getPhysicalId().equals(row.getPhysicalId())
+                    || !request.getDatasetUri().equals(row.getDatasetUri()))) throw invalid(ERROR);
+        var uuid = id.asReadOnlyByteBuffer();
+        var storage = SourceAuthorityChecks.copyDigest(row.getExactStorageScopeSha256().toByteArray(), "Lance storage");
+        var scope = HexFormat.of().formatHex(storage);
+        var payload = SourceAuthorityChecks.copyDigest(row.getHeadPayloadSha256().toByteArray(), "Lance head payload");
+        if (row.getGeneration() != 1 || row.getHeadRevision() - 1 != row.getVersion()) throw invalid(ERROR);
+        return new Observed(row.getGeneration(), row.getHeadRevision(), row.getVersion(), row.getRowCount(),
+                row.getSchemaSha256(), row.getDeclaration(), new UUID(uuid.getLong(), uuid.getLong()),
+                row.getPhysicalId(), row.getDatasetUri(), scope, HexFormat.of().formatHex(payload), parent(row, scope));
+    }
+}

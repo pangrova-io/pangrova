@@ -1,18 +1,11 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import java.nio.file.Path;
 import org.pangrova.config.PangrovaConfiguration;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
-import org.pangrova.security.api.policy.Role;
-import org.pangrova.security.api.policy.UserRoleAssignment;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
-import org.pangrova.testing.testkit.ContainerTestBase;
 
 import java.util.Map;
 
@@ -20,22 +13,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Production configuration and bootstrap with real signed JWKS and PostgreSQL policy storage. */
-class SignedOidcSecurityBootstrapIntegrationTest extends ContainerTestBase {
+/** Production configuration and bootstrap with real signed JWKS and live Meta policy changes. */
+class SignedOidcSecurityBootstrapIntegrationTest {
     @Test
-    void signedIdentityAndNamedGrantAreEffectiveAndShutdownFailsClosed() throws Exception {
-        var dataSource = SharedPostgresContainer.migratedDataSource("signed_oidc");
-        var roles = new JdbcRoleStore(dataSource);
-        roles.createRole(Role.of("reader"));
-        roles.grantRoleToUser(UserRoleAssignment.of("alice", "reader"));
-        var grants = new JdbcGrantStore(dataSource);
-        grants.addGrant(PrivilegeGrant.of("reader", Privilege.SELECT, "TABLE", "lake", "public", "facts", null));
-        try (var issuer = new org.pangrova.coordinator.testinfra.SignedOidcIssuer()) {
+    void signedIdentityAndNamedGrantAreEffectiveAndShutdownFailsClosed(@TempDir Path directory) throws Exception {
+        try (var fixture = new ProfileGrantFixture(directory);
+             var issuer = new org.pangrova.coordinator.testinfra.SignedOidcIssuer()) {
+            assertThat(fixture.create("incoming", "incoming-bucket")).isTrue();
+            fixture.meta.change("incoming", true);
             var security = SecurityConfigurationLoader.load(PangrovaConfiguration.fromYaml(Map.of(
                     "security.enabled", "true", "security.auth.type", "OAUTH2",
                     "security.auth.properties.issuer-uri", issuer.uri(),
                     "security.auth.properties.audience", "pangrova")));
-            var bootstrap = PostgresGrantFixture.bootstrap(configWith(security), dataSource);
+            var bootstrap = new SecurityBootstrap(configWith(security), fixture.meta::authorization);
             try {
                 bootstrap.start();
                 assertThat(bootstrap.isHealthy()).isTrue();
@@ -44,14 +34,14 @@ class SignedOidcSecurityBootstrapIntegrationTest extends ContainerTestBase {
                 assertThat(result.success()).isTrue();
                 assertThat(result.userIdentity().principal()).isEqualTo("alice");
                 assertThat(result.userIdentity().groups()).containsExactly("directory-analysts");
-                assertThatCode(() -> bootstrap.accessControl().checkCanSelectFromTable(
-                        result.userIdentity(), "lake", "public", "facts")).doesNotThrowAnyException();
-                assertThatThrownBy(() -> bootstrap.accessControl().checkCanInsertIntoTable(
-                        result.userIdentity(), "lake", "public", "facts"))
+                assertThatCode(() -> bootstrap.accessControl().checkCanReadStorageProfile(
+                        result.userIdentity(), "incoming")).doesNotThrowAnyException();
+                assertThatThrownBy(() -> bootstrap.accessControl().checkCanManageStorageProfile(
+                        result.userIdentity(), "incoming"))
                         .isInstanceOf(AuthorizationDeniedException.class);
-                grants.revokeGrants("reader", Privilege.SELECT, "lake", "public", "facts");
-                assertThatThrownBy(() -> bootstrap.accessControl().checkCanSelectFromTable(
-                        result.userIdentity(), "lake", "public", "facts"))
+                fixture.meta.change("incoming", false);
+                assertThatThrownBy(() -> bootstrap.accessControl().checkCanReadStorageProfile(
+                        result.userIdentity(), "incoming"))
                         .isInstanceOf(AuthorizationDeniedException.class);
                 assertThat(manager.authenticate(request(issuer.token("another-audience", true))).success()).isFalse();
                 for (int attempt = 0; attempt < 8; attempt++) {
@@ -74,9 +64,9 @@ class SignedOidcSecurityBootstrapIntegrationTest extends ContainerTestBase {
     private static CoordinatorBootstrapConfig configWith(CoordinatorBootstrapConfig.SecurityConfig security) {
         return new CoordinatorBootstrapConfig(
                 new CoordinatorBootstrapConfig.CoreConfig("signed-oidc", 0, 30_000, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
-                new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, false, false, false),
+                new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(), CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), security, null);
     }
 
 }

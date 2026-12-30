@@ -66,3 +66,91 @@ pub(super) fn authorize(
     }
     Ok(Some(authorization))
 }
+
+pub(super) enum TableIntent<'a> {
+    Lance(&'a meta_protocol::source::lance::Command),
+    Create(&'a meta_protocol::source::paimon::CreateIntent),
+    Add(&'a meta_protocol::source::paimon::AddColumnIntent),
+}
+
+pub(super) fn admit_table(
+    selected: &mut Selected<'_, '_>,
+    intent: TableIntent<'_>,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<
+    Option<(
+        SourceAuthorization,
+        u64,
+        meta_protocol::source::catalog::CatalogDescriptor,
+    )>,
+> {
+    let (table, owner, actor, acceptance, digest, privilege) = match intent {
+        TableIntent::Lance(i) => (
+            &i.declaration.source.table,
+            &i.owner,
+            &i.actor,
+            i.acceptance_sha256,
+            i.statement_sha256().ok(),
+            "CREATE_TABLE",
+        ),
+        TableIntent::Create(i) => (
+            &i.declaration.table,
+            &i.owner,
+            &i.actor,
+            i.acceptance_sha256,
+            i.statement_sha256().ok(),
+            "CREATE_TABLE",
+        ),
+        TableIntent::Add(i) => (
+            &i.table,
+            &i.owner,
+            &i.actor,
+            i.acceptance_sha256,
+            i.statement_sha256().ok(),
+            "ALTER",
+        ),
+    };
+    if table.schema == meta_protocol::managed::iceberg::VisibleNames::RESERVED
+        || meta_protocol::managed::iceberg::VisibleNames::reserved_table(&table.table)
+    {
+        return Ok(None);
+    }
+    let query = owner.execution_id.as_bytes();
+    let Some(subject) = selected.subject(query)? else {
+        return Ok(None);
+    };
+    if subject.principal != actor.principal
+        || subject.tenant != actor.tenant
+        || subject.query_operation_id != query
+        || digest != Some(subject.statement_sha256)
+    {
+        return Ok(None);
+    }
+    let Some(AclCell::AuthorizationRevision(current)) =
+        selected.acl(AclIdentity::AuthorizationRevision)?
+    else {
+        return Ok(None);
+    };
+    let Some(CatalogCell::Current(descriptor)) = selected
+        .catalog(catalog::catalog_current_key(selected.generation, &table.catalog).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    let Some(acl) = load_acl(selected, &subject.tenant, &subject.principal)? else {
+        return Ok(None);
+    };
+    let refs = acl.refs();
+    let view = acl.view(&refs);
+    let Ok(privileges) = view.scope_privileges(&subject.principal, &subject.tenant) else {
+        return Ok(None);
+    };
+    if !iceberg::covers_tables(&privileges, &table.catalog, Some(&table.schema), privilege) {
+        return Ok(None);
+    }
+    let auth = authorize(
+        selected, owner, acceptance, subject, current, route, now, provider,
+    )?;
+    Ok(auth.map(|auth| (auth, current, descriptor)))
+}

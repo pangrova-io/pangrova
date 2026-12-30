@@ -3,7 +3,7 @@ package org.pangrova.testing.integration.e2e.write;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.server.coordinator.bootstrap.MetaElectionFixture;
 
 import com.google.protobuf.Any;
 import org.junit.jupiter.api.Test;
@@ -140,18 +140,16 @@ class NativeDatasetControlServiceTest extends DatasetControlTestBase {
 
     @Test
     void recoveryKeepsOriginalWinnerOwnerSeparateFromCurrentPublicationAuthority() throws Exception {
-        try (var fixture = controlFixture()) {
+        try (var fixture = controlFixture(); var owners = new MetaElectionFixture(tempDir)) {
             var tasks = fixture.tasks();
             var control = fixture.control();
             tasks.requireControlEpochHandshake();
             tasks.observeControlEpoch(2);
-            var anchors = new JdbcExecutionAnchorStore(stateStoreDataSource());
             String execution = "control-recovery-" + java.util.UUID.randomUUID();
-            var previous = anchors.tryAcquire(execution, "control-original", java.util.UUID.randomUUID().toString(),
-                    java.time.Duration.ofSeconds(60)).orElseThrow();
-            assertThat(anchors.yield(previous)).isTrue();
-            var recovered = anchors.tryAcquire(execution, "control-current", java.util.UUID.randomUUID().toString(),
-                    java.time.Duration.ofSeconds(60)).orElseThrow();
+            var duration = java.time.Duration.ofSeconds(60);
+            var previous = owners.acquireExecution("coordinator-1", execution, "tenant-a", duration);
+            assertThat(owners.anchors("coordinator-1").yield(previous)).isTrue();
+            var recovered = owners.takeOver("coordinator-2", execution, duration);
             try {
                 assertThat(recovered.fencingToken()).isGreaterThan(previous.fencingToken());
                 var original = owner(previous);
@@ -166,7 +164,7 @@ class NativeDatasetControlServiceTest extends DatasetControlTestBase {
                         .isInstanceOf(SecurityException.class).hasMessageContaining("Tenant");
                 assertThat(fixture.fetchCount()).isEqualTo(1);
             } finally {
-                assertThat(anchors.release(recovered)).isTrue();
+                assertThat(owners.anchors("coordinator-2").release(recovered)).isTrue();
             }
         }
     }

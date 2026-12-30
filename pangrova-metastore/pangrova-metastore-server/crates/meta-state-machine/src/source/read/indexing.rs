@@ -5,7 +5,7 @@ use meta_protocol::{
     command::InstantValue,
     managed::iceberg::ManagedTableTarget,
     source::{
-        indexing::{self, Observation, Query},
+        indexing::{self, publication, Observation, Query},
         transport::SourceTransportActor,
     },
     storage::{PersistedLogId, PersistedStoredMembership},
@@ -52,7 +52,7 @@ pub fn read_index_directory(
         table_uuid,
     };
     let key = indexing::key(generation, &target).map_err(err)?;
-    let (revision, rows) = match selected.source(key)? {
+    let (revision, rows): (u64, Vec<indexing::Entry>) = match selected.source(key)? {
         Some(SourceCell::Index(row)) if row.root_sha256 == binding.root_sha256 => (
             row.revision,
             row.rows
@@ -64,10 +64,104 @@ pub fn read_index_directory(
         None => (0, vec![]),
         _ => return Err(err("index directory key mismatch")),
     };
+    let mut active = Vec::new();
+    let mut publication = None;
+    let mut until = valid_through;
+    let mut table_input = None;
+    for row in &rows {
+        if matches!(row.definition.kind, 2 | 11) {
+            continue;
+        }
+        let k = publication::head_key(generation, &row.identity.index_id).map_err(err)?;
+        let Some(head) = selected.source(k)? else {
+            continue;
+        };
+        let SourceCell::IndexHead(head) = head else {
+            return Err(err("wrong index head"));
+        };
+        if head.id.index != row.identity.index_id || head.id.generation > row.identity.generation {
+            return Err(err("stale index directory"));
+        }
+        if table_input.is_none() {
+            let request = meta_protocol::managed::iceberg::IcebergInputRequest {
+                tenant: target.tenant.clone(),
+                principal: q.principal.clone(),
+                authorization_revision: q.authorization_revision,
+                catalog: target.catalog.clone(),
+                catalog_incarnation: target.catalog_incarnation.clone(),
+                catalog_revision: q.catalog_revision,
+                schema: target.schema.clone(),
+                table: target.table.clone(),
+                table_uuid: Some(table_uuid),
+                snapshot: None,
+                purpose: meta_protocol::managed::iceberg::IcebergReadPurpose::Select,
+            };
+            table_input = Some(super::select_iceberg_input(
+                &mut selected,
+                &request,
+                now,
+                valid_through,
+                false,
+            )?);
+        }
+        let Some(Some(input)) = &table_input else {
+            continue;
+        };
+        if input.table.column_tags.requires_mask()
+            || input.policy.row_filter.is_some()
+            || row.definition.columns.iter().any(|name| {
+                !input
+                    .policy
+                    .columns
+                    .iter()
+                    .any(|c| c.name == *name && c.readable && c.mask.is_none())
+            })
+        {
+            continue;
+        }
+        until = until.min(input.valid_through);
+        if head.id.generation == row.identity.generation
+            && input.snapshot == row.definition.snapshot
+        {
+            active.push(head.clone());
+        }
+        let Some(id) = q
+            .detail
+            .as_ref()
+            .filter(|id| id.index == row.identity.index_id)
+        else {
+            continue;
+        };
+        if (!active.iter().any(|h| &h.id == id))
+            && crate::source::table::identity::binding(&mut selected, &target, &q.principal, true)?
+                .is_none()
+        {
+            continue;
+        }
+        let key = publication::history_key(generation, id).map_err(err)?;
+        let Some(item) = selected.source(key)? else {
+            if id == &head.id {
+                return Err(err("missing active generation"));
+            }
+            continue;
+        };
+        let SourceCell::IndexHistory(record) = item else {
+            return Err(err("invalid publication history"));
+        };
+        if record.intent.id != *id
+            || id.generation > head.id.generation
+            || (id == &head.id && record.head().map_err(err)? != head)
+        {
+            return Err(err("incorrect generation in publication history"));
+        }
+        publication = Some(*record);
+    }
     Ok((!selected.exhausted).then_some(Observation {
+        active,
+        publication,
         table_uuid,
         revision,
         rows,
-        valid_through,
+        valid_through: until,
     }))
 }

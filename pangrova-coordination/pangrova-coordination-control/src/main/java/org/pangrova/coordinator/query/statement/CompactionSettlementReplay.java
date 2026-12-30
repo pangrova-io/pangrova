@@ -10,6 +10,7 @@ import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -68,6 +69,41 @@ public final class CompactionSettlementReplay {
      */
     public Sealed seal(CompactionPageAuthority authority) {
         Objects.requireNonNull(authority, "authority");
+        return bind(authority::loadWindow);
+    }
+
+    /** A successor can only read the original run. It cannot issue a page or settle another attempt. */
+    @FunctionalInterface
+    public interface WindowReader {
+        List<CompactionPageAuthority.State> loadWindow(CompactionPlanPage.Cursor first, int maxPages);
+    }
+
+    /** Verify the complete original chain before opening SDK work, then check it on every repeat traversal. */
+    public static BoundedSource reopen(CompactionPlan plan, WindowReader pages, Runnable requireLease) {
+        Objects.requireNonNull(pages, "pages");
+        Objects.requireNonNull(requireLease, "lease fence");
+        var replay = new CompactionSettlementReplay(plan);
+        while (replay.next.isPresent()) {
+            requireLease.run();
+            var states = window(pages, replay.next.orElseThrow(), 16);
+            requireLease.run();
+            for (var state : states) replay.append(state);
+        }
+        requireLease.run();
+        return replay.bind(pages).open(requireLease);
+    }
+
+    private static List<CompactionPageAuthority.State> window(WindowReader reader, CompactionPlanPage.Cursor first,
+            int requested) {
+        int limit = CompactionPageAuthority.windowPageLimit(first, requested);
+        var states = reader.loadWindow(first, limit);
+        if (states.isEmpty() || states.size() > limit) {
+            throw new IllegalStateException("Compaction settlement missing during publication replay");
+        }
+        return states;
+    }
+
+    private Sealed bind(WindowReader authority) {
         String expected = finish();
         long expectedCount = count;
         return requireLease -> {
@@ -104,14 +140,14 @@ public final class CompactionSettlementReplay {
     /** Retains at most one admitted metadata window and validates the digest before returning the last page. */
     public static final class Cursor {
         private final CompactionSettlementReplay replay;
-        private final CompactionPageAuthority authority;
+        private final WindowReader authority;
         private final String expected;
         private final long expectedCount;
         private final Runnable requireLease;
         private final ArrayDeque<CompactionPageAuthority.State> window = new ArrayDeque<>();
         private boolean failed;
 
-        private Cursor(CompactionPlan plan, CompactionPageAuthority authority, String expected, long expectedCount,
+        private Cursor(CompactionPlan plan, WindowReader authority, String expected, long expectedCount,
                 Runnable requireLease) {
             this.replay = new CompactionSettlementReplay(plan);
             this.authority = authority;
@@ -119,6 +155,9 @@ public final class CompactionSettlementReplay {
             this.expectedCount = expectedCount;
             this.requireLease = requireLease;
         }
+
+        /** Digest of the complete sequence independently replayed when this cursor was sealed. */
+        public String settlementSha256() { return expected; }
 
         /** Reads only the next ordinal; no seeking, skipped page or early terminal acknowledgement is possible. */
         public synchronized Optional<CompactionMaintenance.Settlement> next(long ordinal) {
@@ -148,13 +187,8 @@ public final class CompactionSettlementReplay {
         private void fillWindow() {
             var cursor = replay.next.orElseThrow(() ->
                     new IllegalStateException("Compaction settlement sequence ended early"));
-            int requested = CompactionPageAuthority.windowPageLimit(cursor,
-                    (int) Math.min(16, expectedCount - replay.count));
-            var states = authority.loadWindow(cursor, requested);
-            if (states.isEmpty() || states.size() > requested) {
-                throw new IllegalStateException("Compaction settlement missing during publication replay");
-            }
-            window.addAll(states);
+            int requested = (int) Math.min(16, expectedCount - replay.count);
+            window.addAll(window(authority, cursor, requested));
         }
     }
 

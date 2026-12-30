@@ -75,11 +75,13 @@ public final class LiveMetaQueryHost {
             || "--iceberg-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean PAIMON_CREATE = PAIMON_EVOLVE
             || "--paimon-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean MATERIALIZATION_REFRESH =
+            "--materialization-refresh".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean MATERIALIZATION =
             "--materialization".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean INDEX = "--index".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     private static final boolean TABLE_CREATE = ICEBERG_CREATE || PAIMON_CREATE;
-    public static final boolean STREAM = "--stream".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean STREAM = LiveStreamAppend.ENABLED || "--stream".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean LANCE_QUALITY = "--lance-quality".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     static final String TENANT = LANCE_QUALITY ? "tenant" : "tenant-a";
     private static final String SESSIONS = "/v1/sql-sessions";
@@ -89,6 +91,10 @@ public final class LiveMetaQueryHost {
     public static final ObjectLocation FRAMES = location("source-frame");
 
     private LiveMetaQueryHost() {}
+
+    public static String paimonFingerprint(String warehouse) {
+        return LiveManagedCreateSql.paimonFingerprint(warehouse);
+    }
 
     public static String generatedDeclaration() {
         return LiveManagedCreateSql.declaration();
@@ -188,7 +194,8 @@ public final class LiveMetaQueryHost {
             assertThat(beforeDispatch).hasSize(alter ? 6 : 4).containsAll(journal.versions());
             assertThat(beforeDispatch).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             boolean remote = coordinatorPort != 0;
-            assertEquals(remote && setup.routes().quality(), setup.identity().qualityResultProvider().isPresent());
+            boolean measurement = remote && setup.routes().quality() && !MATERIALIZATION_REFRESH;
+            assertEquals(measurement, setup.identity().qualityResultProvider().isPresent());
             if (remote) {
                 checkWorker.accept(worker);
                 // A Ready identity alone has no placement capacity before its exact telemetry sample.
@@ -218,10 +225,10 @@ public final class LiveMetaQueryHost {
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             if (EMBEDDING) LiveEmbeddingSql.verify(issuer, port, false);
             if (TABLE_CREATE) LiveManagedCreateSql.verify(issuer, port, false, setup.directory());
-            if (STREAM) verifyStream(issuer, port, false, stream.orElseThrow().endpoint());
+            if (STREAM) verifyStream(issuer, host, false, stream.orElseThrow().endpoint());
             else if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             boolean scheduled = remote && setup.routes().quality() && setup.identity().catalogConfigProvider().isEmpty();
-            if (MATERIALIZATION) {
+            if (MATERIALIZATION || MATERIALIZATION_REFRESH) {
                 LiveMaterializationSql.verify(issuer, port, setup.directory(), false);
             } else if (INDEX) {
                 LiveIndexSql.verify(issuer, port, setup.directory(), false);
@@ -231,12 +238,12 @@ public final class LiveMetaQueryHost {
             }
             var witnessed = storage.versions();
             int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
-                    : EMBEDDING || GENERATED_APPEND ? 16 : GENERATED_CREATE ? 12 : INDEX || MATERIALIZATION ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
+                    : EMBEDDING || GENERATED_APPEND ? 16 : GENERATED_CREATE ? 12 : MATERIALIZATION_REFRESH ? 8 : INDEX || MATERIALIZATION ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
             assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
                     journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection(), journal.audit(),
-                    remote && setup.routes().quality()
+                    measurement
                             ? Optional.of(Files.readString(setup.directory().resolve("audit-count-id")))
                             : Optional.empty());
             var alteration = session.alteration().map(receipt -> {
@@ -394,7 +401,7 @@ public final class LiveMetaQueryHost {
             removeVersion.run();
             if (EMBEDDING) LiveEmbeddingSql.verify(issuer, host.getHttpPort(), true);
             if (TABLE_CREATE) LiveManagedCreateSql.verify(issuer, host.getHttpPort(), true, setup.directory());
-            if (MATERIALIZATION) {
+            if (MATERIALIZATION || MATERIALIZATION_REFRESH) {
                 LiveMaterializationSql.verify(issuer, host.getHttpPort(), setup.directory(), true);
             } else if (INDEX) {
                 LiveIndexSql.verify(issuer, host.getHttpPort(), setup.directory(), true);
@@ -402,7 +409,7 @@ public final class LiveMetaQueryHost {
                 LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true, false, null,
                         setup.routes().write());
             }
-            if (STREAM) verifyStream(issuer, host.getHttpPort(), true, null);
+            if (STREAM) verifyStream(issuer, host, true, null);
             else if (setup.routes().semantic()) {
                 var after = bearer(HttpRequest.newBuilder(URI.create(base + "submit")), member)
                         .header("Idempotency-Key", "semview-after-restart").header("Content-Type", "application/json")
@@ -454,8 +461,10 @@ public final class LiveMetaQueryHost {
         var selected = setup.identity();
         var storage = setup.routes();
         var ledger = setup.directory().resolve(id);
+        var previous = Files.exists(ledger) ? ProcessIncarnationStore.readPublishedIdentity(ledger) : null;
         var config = dedicatedQueryConfig(issuer, id, receipts.peerKey(), httpPort, internalKey,
-                selected.qualityResultProvider().isPresent() && selected.catalogConfigProvider().isEmpty(),
+                (LiveStreamAppend.ENABLED && READER.equals(id))
+                        || selected.qualityResultProvider().isPresent() && selected.catalogConfigProvider().isEmpty(),
                 setup.routes().quality());
         var host = new CoordinatorBootstrap(config, ledger);
         host.configureMetaDeployment(selected);
@@ -469,6 +478,7 @@ public final class LiveMetaQueryHost {
                         .orElseGet(storage.unusedProvider()));
         ProcessIncarnationStore.Identity process;
         T result;
+        Runnable disconnectedClaims = null;
         var starter = ManagedExecutorFactory.newSingleThreadExecutor("rust-meta-query-host");
         // Preserve the first assertion if draining this process also fails.
         try (AutoCloseable shutdown = host::shutdown;
@@ -482,7 +492,8 @@ public final class LiveMetaQueryHost {
                     started.get();
                     throw new AssertionError("Host started without enrollment");
                 }
-                return ProcessIncarnationStore.readPublishedIdentity(ledger);
+                var published = ProcessIncarnationStore.readPublishedIdentity(ledger);
+                return published.equals(previous) ? null : published;
             }, Objects::nonNull);
             assertThat(host.isStarted()).isFalse();
             var identity = CoordinatorProcessIdentity.newBuilder().setCoordinatorId(id)
@@ -493,7 +504,8 @@ public final class LiveMetaQueryHost {
                     PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
             started.get(45, TimeUnit.SECONDS);
             assertThat(host.isStarted()).isTrue();
-            assertThat(host.metadataDataSource()).isNull();
+            assertThat(host.getClass().getDeclaredFields()).noneMatch(field ->
+                    javax.sql.DataSource.class.isAssignableFrom(field.getType()));
             assertThat(host.metaRuntime().currentProcessFence().getIdentity().getIncarnation())
                     .isEqualTo(process.incarnationId());
             assertThat(host.getQueryManager()).isNotNull();
@@ -508,8 +520,15 @@ public final class LiveMetaQueryHost {
             System.out.println("PASS real CoordinatorBootstrap Ready, Rust discovery and no JDBC authority");
             if (WRITER.equals(id)) verifyActiveTenant(host, config, issuer);
             result = verification.run(host, identity, issuer);
+            if (INDEX && WRITER.equals(id)) {
+                var claims = new LiveIndexBuildClaimOwnership(new MetaIndexBuildClaims(host.metaRuntime()),
+                        Files.readString(setup.directory().resolve("index-id")));
+                claims.verify();
+                disconnectedClaims = claims.disconnected();
+            }
         }
         assertThat(host.isStarted()).isFalse();
+        if (disconnectedClaims != null) disconnectedClaims.run();
         var next = ProcessIncarnationStore.open(ledger);
         try {
             assertThat(next.isRetired(process)).isTrue();
@@ -745,8 +764,11 @@ public final class LiveMetaQueryHost {
         System.out.println("PASS CDC authenticated heartbeat, restarted=" + resume);
     }
 
-    private static void verifyStream(SignedOidcIssuer issuer, int port, boolean restarted, String endpoint)
-            throws Exception {
+    private static void verifyStream(SignedOidcIssuer issuer, CoordinatorBootstrap host, boolean restarted,
+            String endpoint) throws Exception {
+        int port = host.getHttpPort();
+        var lifecycle = new LiveStreamCheckpoint.Lifecycle(host.metaRuntime(), PRINCIPAL);
+        if (!restarted) assertThat(lifecycle.selected()).isEmpty();
         var client = HttpClient.newHttpClient();
         var member = issuer.token("pangrova", true, PRINCIPAL);
         var outsider = issuer.token("pangrova", true, "lake-owne");
@@ -758,7 +780,8 @@ public final class LiveMetaQueryHost {
         var commands = restarted ? List.of("SHOW STREAMS", "DROP STREAM order_changes") : List.of(
                 "CREATE STREAM order_changes FROM kafka ('bootstrap.servers'='" + endpoint + "'"
                         + ", 'topic'='orders', 'auto.offset.reset'='earliest')"
-                        + " FORMAT 'debezium-json' INTO lake.sales.orders",
+                        + " FORMAT 'debezium-json' INTO lake.sales.orders"
+                        + (LiveStreamAppend.ENABLED ? " WITH ('cdc.write.privileges'='INSERT')" : ""),
                 "ALTER STREAM order_changes SUSPEND", "DESCRIBE STREAM order_changes",
                 "ALTER STREAM order_changes RESUME", "SHOW STREAMS");
         for (int i = 0; i < commands.size(); i++) {
@@ -788,7 +811,10 @@ public final class LiveMetaQueryHost {
             }
             awaitDrain(client, state, member);
             assertEquals("FINISHED", readState(client, state, member).state());
+            var observed = lifecycle.selected();
+            lifecycle.verify(sql, accepted.queryId(), observed);
             assertEquals(accepted, json.readValue(execute(client, original, 200), SubmitQueryResponse.class));
+            assertEquals(observed, lifecycle.selected());
             System.out.println("PASS Stream SQL " + key + i + " 401/403, original and exact replay");
         }
     }
@@ -1089,10 +1115,10 @@ public final class LiveMetaQueryHost {
                 CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                 combined ? CoordinatorDeploymentRole.COMBINED : CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, true, governance, false, true, false,
+                        false, true, true, governance, false, true, false,
                         false, false, false, EMBEDDING || GENERATED_CREATE, false, org.pangrova.config.enums.ShuffleMode.NATIVE, List.of()),
                 budgets,
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), security, null);
     }
 }

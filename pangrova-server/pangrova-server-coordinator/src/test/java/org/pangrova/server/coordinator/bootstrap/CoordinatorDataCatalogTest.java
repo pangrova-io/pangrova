@@ -3,7 +3,6 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.CatalogExportBuildStore;
 import org.pangrova.ai.control.feature.FeatureCatalogStore;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -77,7 +76,7 @@ class CoordinatorDataCatalogTest {
 
     private static CoordinatorDataCatalog.Stores stores() {
         return new CoordinatorDataCatalog.Stores(unopened(FeatureCatalogStore.class),
-                unopened(CatalogExportBuildStore.class), unopened(TrainingDatasetLifecycleStore.class));
+                unopened(CatalogExportBuildStore.class), unopened(CoordinatorDataCatalog.DatasetOwner.class));
     }
 
     private static <T> T unopened(Class<T> type) {

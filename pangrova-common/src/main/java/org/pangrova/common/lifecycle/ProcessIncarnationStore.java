@@ -198,21 +198,31 @@ public final class ProcessIncarnationStore {
      */
     public Path claimOriginalStagePositiveAckDirectory() throws IOException {
         claimAuthority("original-stage-positive-ack-custody");
-        Path custody = directory.resolve("original-stage-positive-ack");
+        return privateDirectory("original-stage-positive-ack");
+    }
+
+    /** Original operation locators live only under the exclusive coordinator ledger lock. */
+    public Path claimCoordinatorReservationDirectory() throws IOException {
+        claimAuthority("coordinator-reservation-operations");
+        return privateDirectory("coordinator-reservations");
+    }
+
+    private Path privateDirectory(String name) throws IOException {
+        Path custody = directory.resolve(name);
         try {
             Files.createDirectory(custody, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
                     java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
             syncDirectory(directory);
         } catch (java.nio.file.FileAlreadyExistsException existing) {
             if (!Files.isDirectory(custody, LinkOption.NOFOLLOW_LINKS)) {
-                throw new IOException("Invalid original Stage custody directory", existing);
+                throw new IOException("Invalid process directory " + name, existing);
             }
         }
         if (!Files.isDirectory(custody, LinkOption.NOFOLLOW_LINKS)
                 || !directory.equals(custody.toRealPath().getParent())
                 || !Files.getPosixFilePermissions(custody, LinkOption.NOFOLLOW_LINKS).equals(
                         java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))) {
-            throw new IOException("Original Stage custody directory changed ownership");
+            throw new IOException("Process directory changed ownership " + name);
         }
         return custody;
     }

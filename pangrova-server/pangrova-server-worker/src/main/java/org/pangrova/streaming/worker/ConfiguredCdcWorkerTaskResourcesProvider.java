@@ -1,5 +1,6 @@
 package org.pangrova.streaming.worker;
 
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head;
 import org.pangrova.protocol.v2.CdcIngestBinding;
 import org.pangrova.protocol.v2.CdcSourceRange;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -51,6 +52,16 @@ public final class ConfiguredCdcWorkerTaskResourcesProvider
 
     @Override
     public CdcWorkerTaskResources open(TaskRequest request, CdcRangeIngestSpec spec) {
+        return acquire(request, spec, java.util.Optional.empty());
+    }
+
+    @Override
+    public CdcWorkerTaskResources openManaged(TaskRequest request, CdcRangeIngestSpec spec, Head head) {
+        return acquire(request, spec, java.util.Optional.of(head));
+    }
+
+    private CdcWorkerTaskResources acquire(TaskRequest request, CdcRangeIngestSpec spec,
+            java.util.Optional<Head> head) {
         CdcIngestBinding binding = request.getCdcIngest();
         String taskId = request.getAttempt().getTaskId();
         String topic = requireSingleTopic(binding);
@@ -61,7 +72,11 @@ public final class ConfiguredCdcWorkerTaskResourcesProvider
         CdcRangeBatchWriter writer;
         boolean bound = false;
         try {
-            catalogs.bindTask(taskId, request);
+            if (head.isPresent()) {
+                catalogs.bindManagedCdc(taskId, request, head.orElseThrow());
+            } else {
+                catalogs.bindTask(taskId, request);
+            }
             bound = true;
             if (binding.hasRealtimeOutput()) {
                 var resources = catalogs.realtimeResources(taskId).orElseThrow(() ->

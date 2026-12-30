@@ -24,6 +24,65 @@ fn wire_head(head: meta_protocol::source::file::import::Head) -> wire::StageImpo
         size_bytes: Some(head.size),
     }
 }
+fn wire_import(
+    cut: wire::FileRegistryCut,
+    revision: u64,
+    job: meta_protocol::source::file::import::Job,
+    copies: Option<wire::StageImportCopies>,
+    state: Option<meta_protocol::source::file::import::Child>,
+    progress: Vec<wire::StageImportCopyProgress>,
+) -> wire::StageImportObservation {
+    use meta_protocol::source::file::import::Child;
+    let life = &job.progress.lifecycle;
+    let child = life.binding.as_ref().map(|b| {
+        let receipt = match state.as_ref() {
+            Some(Child::Accepted(a)) => Some(a),
+            _ => life.published.as_ref(),
+        };
+        wire::StageImportChild {
+            execution_id: b.child.clone(),
+            base_version: Some(b.base),
+            rows_sha256: b.rows.to_vec(),
+            sql_sha256: b.sql.to_vec(),
+            started: Some(life.started),
+            published: life.published.is_some(),
+            write_state: state.as_ref().map(|s| match s {
+                Child::Missing => 0,
+                Child::Pending => 1,
+                Child::Accepted(_) => 2,
+                Child::Aborted => 3,
+            }),
+            commit_fingerprint: receipt.map_or_else(Vec::new, |v| v.fingerprint.to_vec()),
+            snapshot_manifest_sha256: receipt.map_or_else(Vec::new, |v| v.snapshot.to_vec()),
+        }
+    });
+    wire::StageImportObservation {
+        child,
+        stopped: Some(life.stopped),
+        intake: job.progress.intake.map(|v| wire::StageImportIntake {
+            source_count: u32::from(v.total),
+            selection_sha256: v.digest.to_vec(),
+            expires_at: Some(wire_time(v.expires)),
+        }),
+        progress,
+        cut: Some(cut),
+        canonical_submission: job.original.bytes().to_vec(),
+        revision,
+        cancel_requested: Some(job.cancelled),
+        discovery_count: None,
+        exact_ordinal: None,
+        exact_publication: vec![],
+        original_joined_result: vec![],
+        discovered: job.progress.discovered.into_iter().map(wire_head).collect(),
+        rejected: job.progress.rejected.map(wire_head),
+        sealed_at: job.progress.sealed.map(wire_time),
+        aborted: job.progress.aborted,
+        original_preparation: vec![],
+        open_preparation: job.progress.open.map(|v| v.task),
+        joined_sources: job.progress.joined,
+        copies,
+    }
+}
 fn decode_file_query(
     query: wire::read_file_registry_request::Query,
 ) -> Result<FileRegistryQuery, Status> {
@@ -72,6 +131,26 @@ fn decode_file_query(
                 schema: v.schema,
             }
         }
+        Q::StageDirectory(body) => {
+            use meta_protocol::source::file::import::{directory::Query, Work};
+            let q =
+                Query::decode(&body).map_err(|_| invalid("invalid Stage directory selection"))?;
+            FileRegistryQuery::StageWork(Box::new(Work::Directory(Box::new(q))))
+        }
+        Q::CopySource(body) => {
+            use meta_protocol::source::file::import::{CopyOwner, CopyRequest, Work};
+            let bad = || invalid("COPY source selection");
+            let work = match body.split_first() {
+                Some((1, request)) => {
+                    Work::Copy(Box::new(CopyRequest::decode(request).map_err(|_| bad())?))
+                }
+                Some((2, request)) => Work::CopyRecovery(Box::new(
+                    CopyOwner::decode_recovery(request).map_err(|_| bad())?,
+                )),
+                _ => return Err(bad()),
+            };
+            FileRegistryQuery::StageWork(Box::new(work))
+        }
         Q::StageWork(v) => {
             use meta_protocol::source::file::import::{Work, MAX_POLL};
             use wire::stage_import_work::Selection;
@@ -87,6 +166,13 @@ fn decode_file_query(
                         limit: p.limit as usize,
                     }
                 }
+                Selection::ExpiredLimit(n) => Work::Expired(n as usize),
+                Selection::Lookup(t) => Work::Lookup {
+                    tenant: t.tenant,
+                    principal: t.principal,
+                    acl: t.authorization_revision,
+                    id: t.table_uuid.try_into().map_err(|_| bad())?,
+                },
                 Selection::Target(t) => {
                     use meta_protocol::source::{
                         acl::TableIdentity,
@@ -123,6 +209,23 @@ fn decode_file_query(
                         incarnation: o.owner_incarnation,
                         fence: o.fence,
                         task: o.preparation_task_id,
+                        discovery_only: o.discovery_only,
+                        joined_result_only: o.joined_result_only,
+                        candidate: o
+                            .exact_candidate
+                            .map(|id| id.try_into().map_err(|_| bad()))
+                            .transpose()?,
+                        exact: match (o.exact_ordinal, o.exact_after_part) {
+                            (None, None) => None,
+                            (Some(n), after) if n < 4096 && after.is_none_or(|i| i < 10000) => {
+                                Some((n as u16, after.map(|i| i as u16)))
+                            }
+                            _ => return Err(bad()),
+                        },
+                        nonce: o
+                            .redeemed_nonce_sha256
+                            .map(|v| v.try_into().map_err(|_| bad()))
+                            .transpose()?,
                     }
                 }
                 _ => return Err(bad()),
@@ -240,6 +343,37 @@ pub(super) async fn read(
             .await?;
         let cut = wire_cut(v.applied, v.observed);
         let result = match v.value {
+            FileRegistryObservation::Directory(v, digest, entries) => {
+                R::StageDirectory(wire::StageDirectoryObservation {
+                    cut: Some(cut),
+                    request_sha256: digest.to_vec(),
+                    generation: v.generation.to_vec(),
+                    complete: v.complete,
+                    observed_count: v.changed,
+                    entries,
+                })
+            }
+            FileRegistryObservation::CopySource(row, digest, expiry) => {
+                let t = row.target;
+                R::CopySource(wire::CopySourceObservation {
+                    cut: Some(cut),
+                    request_sha256: digest.to_vec(),
+                    profile: t.name,
+                    profile_incarnation: t.incarnation.to_vec(),
+                    profile_revision: t.revision,
+                    source_url: t.url,
+                    managed_root: t.root,
+                    backend_sha256: t.backend.to_vec(),
+                    source_version: row.proof.as_ref().map(|p| p.version.clone()),
+                    content_sha256: row
+                        .proof
+                        .as_ref()
+                        .map(|p| p.content.to_vec())
+                        .unwrap_or_default(),
+                    size: row.proof.map(|p| p.size),
+                    expires_at: Some(wire_time(expiry)),
+                })
+            }
             FileRegistryObservation::FileSpace(Some(space)) => {
                 R::FileSpace(wire::FileRegistryFileSpaceObservation {
                     space: Some(wire_file_space(&space)),
@@ -291,28 +425,87 @@ pub(super) async fn read(
                 next: page.next,
             }),
             FileRegistryObservation::StageImport(Some((revision, job))) => {
-                R::StageImport(wire::StageImportObservation {
-                    cut: Some(cut),
-                    canonical_submission: job.original.bytes().to_vec(),
-                    revision,
-                    cancel_requested: Some(job.cancelled),
-                    discovered: job.progress.discovered.into_iter().map(wire_head).collect(),
-                    rejected: job.progress.rejected.map(wire_head),
-                    sealed_at: job.progress.sealed.map(wire_time),
-                    aborted: job.progress.aborted,
-                    original_preparation: vec![],
-                })
+                R::StageImport(wire_import(cut, revision, *job, None, None, vec![]))
             }
-            FileRegistryObservation::Preparation(revision, job, original) => {
+            FileRegistryObservation::StageProgress(revision, job, rows) => {
+                let progress = rows
+                    .into_iter()
+                    .map(|(ordinal, content)| wire::StageImportCopyProgress {
+                        ordinal: Some(u32::from(ordinal)),
+                        verified_content_sha256: content.map(|digest| digest.to_vec()),
+                    })
+                    .collect();
+                R::StageImport(wire_import(cut, revision, *job, None, None, progress))
+            }
+            FileRegistryObservation::StageCandidate(revision, n) => {
                 R::StageImport(wire::StageImportObservation {
                     cut: Some(cut),
-                    canonical_submission: job.original.bytes().to_vec(),
                     revision,
-                    cancel_requested: Some(job.cancelled),
-                    original_preparation: original,
+                    exact_ordinal: n.map(u32::from),
                     ..Default::default()
                 })
             }
+            FileRegistryObservation::StageExact(revision, ordinal, body) => {
+                R::StageImport(wire::StageImportObservation {
+                    cut: Some(cut),
+                    revision,
+                    exact_ordinal: Some(u32::from(ordinal)),
+                    exact_publication: body,
+                    ..Default::default()
+                })
+            }
+            FileRegistryObservation::StageDiscovery(revision, job) => {
+                R::StageImport(wire::StageImportObservation {
+                    cut: Some(cut),
+                    canonical_submission: job.original.bytes().to_vec(),
+                    revision,
+                    cancel_requested: Some(job.cancelled),
+                    discovery_count: Some(job.progress.discovered.len() as u32),
+                    sealed_at: job.progress.sealed.map(wire_time),
+                    aborted: job.progress.aborted,
+                    ..Default::default()
+                })
+            }
+            FileRegistryObservation::StageOwned(revision, job, rows, child, frozen_exact_rows) => {
+                let pending = job.progress.lifecycle.pending();
+                let pending_ordinal = pending.map(|u| u32::from(u.ordinal));
+                let pending_upload = pending.map(|u| u.id.clone());
+                let entries = rows
+                    .into_iter()
+                    .map(|entry| wire::StageImportCopy {
+                        ordinal: Some(u32::from(entry.ordinal)),
+                        content_sha256: entry.evidence.content.to_vec(),
+                        capability_sha256: entry.evidence.capability.map(|v| v.to_vec()),
+                    })
+                    .collect();
+                R::StageImport(wire_import(
+                    cut,
+                    revision,
+                    *job,
+                    Some(wire::StageImportCopies {
+                        entries,
+                        pending_ordinal,
+                        pending_upload,
+                        frozen_exact_rows,
+                    }),
+                    child,
+                    vec![],
+                ))
+            }
+            FileRegistryObservation::Preparation(
+                revision,
+                job,
+                original,
+                original_joined_result,
+            ) => R::StageImport(wire::StageImportObservation {
+                cut: Some(cut),
+                canonical_submission: job.original.bytes().to_vec(),
+                revision,
+                cancel_requested: Some(job.cancelled),
+                original_preparation: original,
+                original_joined_result,
+                ..Default::default()
+            }),
             FileRegistryObservation::StageImport(None) => {
                 R::Missing(wire::FileRegistryMissing { cut: Some(cut) })
             }

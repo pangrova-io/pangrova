@@ -20,10 +20,9 @@ import org.pangrova.metadata.schema.SchemaEvolutionValidator;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.parser.api.ast.statement.CreateSchemaStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.coordinator.testinfra.TestCatalogDeployments;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
 import java.nio.file.Path;
@@ -43,12 +42,12 @@ public class IcebergNamespaceConfirmationIntegrationTest {
 
     @Test
     void sqlAndMetadataApiConfirmSdkNamespacesS3() throws Exception {
-        exerciseS3(MigratedPostgres.create(), directory);
+        exerciseS3(ExternalIcebergCatalog.open(), directory);
     }
 
     @Test
     void sqlAndMetadataApiConfirmSdkNamespacesOss() throws Exception {
-        exerciseOss(MigratedPostgres.create(), directory);
+        exerciseOss(ExternalIcebergCatalog.open(), directory);
     }
 
     static void exerciseS3(DataSource db, Path scratch) throws Exception {
@@ -78,7 +77,7 @@ public class IcebergNamespaceConfirmationIntegrationTest {
         }
 
         var factory = new IcebergConnectorFactory();
-        var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(db),
+        var registry = new CatalogRegistry(memoryTableStores(), new TestCatalogDeployments(),
                 descriptor -> new ConnectorCatalogHandle(descriptor,
                         factory.create(descriptor.name(), descriptor.properties(), Optional::empty)), null, null);
         try {

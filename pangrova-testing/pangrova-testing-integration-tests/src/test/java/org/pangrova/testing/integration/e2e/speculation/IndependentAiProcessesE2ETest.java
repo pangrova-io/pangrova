@@ -4,12 +4,9 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
 import org.pangrova.common.client.enums.ResultProtocol;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.ai.SharedAiProvider;
@@ -48,17 +45,12 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
                     requireUsageDenied(processes, provider, table);
                     // The provider deployment permits inference. The SQL principal must independently
                     // acquire usage on this model, without embedding registration or management rights.
-                    var grants = new JdbcGrantStore(processes.metadataDataSource());
-                    String role = "spec_process_operator";
-                    grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_MODEL, "MODEL",
-                            SharedAiProvider.LOGICAL_MODEL, null, null, null));
-                    var models = grants.listGrantsForRoles(Set.of(role)).stream()
-                            .filter(grant -> "MODEL".equals(grant.objectType())).toList();
-                    assertThat(models).singleElement().satisfies(grant -> {
-                        assertThat(grant.privilege()).isEqualTo(Privilege.USAGE_MODEL);
-                        assertThat(grant.catalog()).isEqualTo(SharedAiProvider.LOGICAL_MODEL);
-                        assertThat(grant.withGrantOption()).isFalse();
-                    });
+                    String model = "\"" + SharedAiProvider.LOGICAL_MODEL + "\"";
+                    String grant = "USAGE_MODEL ON MODEL " + model;
+                    assertThat(processes.modelGrants()).isEmpty();
+                    processes.stagePrivilege("GRANT " + grant + " TO ROLE spec_process_operator");
+                    assertThat(processes.modelGrants()).containsExactly(new ProcessMetaAuthority.ModelGrant(
+                            SharedAiProvider.LOGICAL_MODEL, "USAGE_MODEL", false));
                     verifySingleWorkerModelCalls(processes, provider, table, "local-worker-1");
                     processes.startSecondWorker();
                     assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
@@ -71,7 +63,8 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
                             verifySingleWorkerModelCalls(processes, provider, table, "local-worker-2"));
                     assertThat(processes.pid("local-worker-1")).isNotEqualTo(previous);
                     executeAndVerify(processes, provider, table);
-                    assertThat(grants.revokeGrant(models.get(0).id())).isTrue();
+                    processes.stagePrivilege("REVOKE " + grant + " FROM ROLE spec_process_operator CASCADE");
+                    assertThat(processes.modelGrants()).isEmpty();
                     requireUsageDenied(processes, provider, table);
                     Awaitility.await("AI task owners released their tenant reservation")
                             .atMost(Duration.ofSeconds(60))

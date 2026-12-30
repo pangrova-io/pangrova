@@ -22,6 +22,14 @@ import java.util.Objects;
 public final class RealtimeEventInitializationEvidence {
     private RealtimeEventInitializationEvidence() {}
 
+    /** Verify the original empty CREATE and return both immutable object receipts. */
+    public static Verified emptyCreate(PrepareRealtimeEventInitializationRequest request) {
+        var source = NativeRealtimeEventInitializationCodec.requireRequest(request);
+        return new Verified(NativeDatasetReadReceiptCodec.decodeObject(source.datasetUri(),
+                request.getSource().getExactReceipts().getManifest()),
+                NativeDatasetReadReceiptCodec.decodeObject(source.datasetUri(), request.getBaseTransaction()));
+    }
+
     /** Authenticated registered-worker projection used only by the existing catalog owner. */
     public static final class CommandProof {
         private final RealtimeInitializationOperation operation;
@@ -132,6 +140,7 @@ public final class RealtimeEventInitializationEvidence {
             this.outputs = outputs;
         }
 
+        public ObserveRealtimeEventInitializationRequest request() { return wire; }
         public byte[] bytes() { return wire.toByteArray(); }
         public byte[] digest() { return Sha256Digests.sha256().digest(bytes()); }
         public String ownerId() { return wire.getExecutionOwner().getOwnerId(); }

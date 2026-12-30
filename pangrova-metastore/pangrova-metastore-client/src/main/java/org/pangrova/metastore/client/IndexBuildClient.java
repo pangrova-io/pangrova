@@ -1,0 +1,124 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Channel;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
+
+import java.time.Instant;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
+
+/** A new attempt operation is sent once. Lost replies resolve only the original receipt. */
+@Internal
+public final class IndexBuildClient {
+    public enum Action {
+        ACQUIRE(1), HEARTBEAT(2), RELEASE(3), INSPECT(4);
+
+        private final int code;
+
+        Action(int code) {
+            this.code = code;
+        }
+    }
+
+    public record Result(boolean accepted, Optional<Instant> heartbeat, long revision) {}
+
+    private final Channel channel;
+    private final ReadRoute route;
+    private final ByteString certificate;
+
+    IndexBuildClient(Channel channel, MetaRoute route, ByteString certificate) {
+        this.channel = Objects.requireNonNull(channel);
+        this.route = MetaWireCodec.encodeRoute(route);
+        this.certificate = Objects.requireNonNull(certificate);
+        SourceAuthorityChecks.requireNonzeroDigest(certificate.toByteArray(), "Coordinator certificate");
+        if (!this.route.getScopeId().equals(ByteString.copyFromUtf8("system/security-source-publication/v1"))) {
+            throw invalid("Invalid index build source route");
+        }
+    }
+
+    public Result apply(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, String owner,
+            Action action, Instant deadline, MetaCallDeadline budget) {
+        if (!enrollment.hasIdentity() || !enrollment.getCertificateSha256().equals(certificate)
+                || enrollment.getEnrollmentRevision() <= 0 || generation < 0 || index.equals(new UUID(0, 0))) {
+            throw invalid("Invalid index build authority");
+        }
+        var nonce = UUID.randomUUID();
+        var body = encode(out -> {
+            out.writeLong(index.getMostSignificantBits());
+            out.writeLong(index.getLeastSignificantBits());
+            out.writeInt(generation);
+            text(out, enrollment.getIdentity().getCoordinatorId(), 512);
+            text(out, enrollment.getIdentity().getIncarnation(), 256);
+            out.write(certificate.toByteArray());
+            out.writeLong(enrollment.getEnrollmentRevision());
+            text(out, owner, 512);
+            out.writeByte(action.code);
+            out.writeLong(nonce.getMostSignificantBits());
+            out.writeLong(nonce.getLeastSignificantBits());
+        });
+        var operation = ByteString.copyFrom(hash(ascii("PANGROVA-INDEX-BUILD-V1\0"), body));
+        var command = SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_INDEX_BUILD_VALUE, operation, body, deadline);
+        var request = SourceAuthorityChecks.original(route, operation, command.intentSha256(), deadline)
+                .setIndexBuild(command.envelope()).build();
+        var receipt = SourceMutation.submit(channel, request, deadline, budget, 64 * 1024);
+        SourceAuthorityChecks.requireReceipt(request, receipt);
+        var result = receipt.getIndexBuild();
+        if (!operation.equals(result.getOperationSha256())
+                || result.hasHeartbeat() != (result.getAccepted() && action != Action.RELEASE)) {
+            throw invalid("Index build receipt differs from the original operation");
+        }
+        return new Result(result.getAccepted(), result.hasHeartbeat()
+                ? Optional.of(MetaWireCodec.decodeInstant(result.getHeartbeat())) : Optional.empty(), receipt.getAppliedRevision());
+    }
+
+    /** The expected claim revision is the receipt of this holder's last acquire or heartbeat. */
+    public long publish(CurrentCoordinatorEnrollment enrollment, String attempt, long claimRevision,
+            IndexAuthorityClient.Directory directory, IndexPublication.Content selected,
+            Instant deadline, MetaCallDeadline budget) {
+        var row = directory.rows().stream().filter(r -> r.id().equals(selected.id())).findFirst().orElseThrow();
+        if (!enrollment.hasIdentity() || !enrollment.getCertificateSha256().equals(certificate)
+                || enrollment.getEnrollmentRevision() <= 0 || !directory.expires().isAfter(Instant.now())
+                || claimRevision <= 0 || directory.revision() <= 0 || row.generation() != selected.generation()
+                || row.definition().type() != selected.kind() || !row.definition().snapshot().equals(selected.snapshot())) {
+            throw invalid("Index publication differs from the authorized declaration");
+        }
+        var bytes = encode(out -> {
+            selected.identity(out);
+            text(out, enrollment.getIdentity().getCoordinatorId(), 512);
+            text(out, enrollment.getIdentity().getIncarnation(), 256);
+            out.write(certificate.toByteArray());
+            out.writeLong(enrollment.getEnrollmentRevision());
+            text(out, attempt, 512);
+            out.writeLong(claimRevision);
+            out.writeLong(directory.scope().authorizationRevision());
+            out.writeLong(directory.scope().catalogRevision());
+            out.writeLong(directory.revision());
+            out.writeLong(row.updated().getEpochSecond());
+            out.writeInt(row.updated().getNano());
+            selected.append(out);
+        });
+        var operation = ByteString.copyFrom(hash(ascii("PANGROVA-META-INDEX-PUBLICATION-V1\0"), bytes));
+        var command = SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_INDEX_PUBLICATION_VALUE, operation, bytes, deadline);
+        var request = SourceAuthorityChecks.original(route, operation, command.intentSha256(), deadline)
+                .setIndexPublication(command.envelope()).build();
+        var receipt = SourceMutation.submit(channel, request, deadline, budget, 64 * 1024);
+        SourceAuthorityChecks.requireReceipt(request, receipt);
+        if (!operation.equals(receipt.getIndexPublicationSha256())) throw invalid("Wrong publication receipt");
+        return receipt.getAppliedRevision();
+    }
+}

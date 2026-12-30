@@ -24,10 +24,25 @@ authority. The connector never opens its own JDBC connection.
 
 The packaged Lance SDK enables its S3 provider for dataset operations. Workers pass the storage settings captured for the catalog revision when opening and writing S3 datasets.
 
-For ordinary scalar INSERT on versioned S3, configure the [Worker receipt channel](../../configuration/security.md#private-native-file-receipts)
-and grant the task enough spill space for its bounded data files. Each Worker reports the exact versions
-of its closed data and transaction files. The Coordinator claims the write journal and enrolls its
-reservation in the same PostgreSQL transaction. A subsequent append opens the accepted manifest version.
+For the first ordinary scalar `INSERT` into an empty managed table on versioned S3, configure the
+[Worker receipt channel](../../configuration/security.md#private-native-file-receipts) and grant the
+task enough spill space for its bounded data files. Each Worker reports the exact versions of
+its closed data and transaction files. The Coordinator checks the elected attempts and their
+files against MetaServer, then registers one Native preparation on an active winning Worker.
+
+The selected Worker reopens the original preparation over that private channel and returns the
+SDK transaction and manifest. The Coordinator writes them in that order and verifies each exact
+object version and SHA-256 before submitting the journaled publication to MetaServer. A Worker
+acknowledgement alone cannot publish the table. If the command reply is lost, the Coordinator
+can proceed only with the same verified, sealed pair. An unresolved preparation must not be
+redispatched.
+
+A later ordinary `INSERT` must reopen the exact parent manifest recorded by MetaServer. The
+Coordinator reads the original table declaration, current version, cumulative row count and
+manifest receipt together. The Lance connector reconstructs the table handle and checks its
+digest before allocating the append. Each elected task must reference the same object version
+and digest. A missing version, changed parent or recreated table blocks the write. A successful
+append advances both the version and head revision once and adds the elected rows to the total.
 
 ### Physical cleanup after commit or abort
 

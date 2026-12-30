@@ -65,7 +65,13 @@ public final class StageImportCurrentAuthority implements StageImportJobService.
 
     private final Dependencies deps;
     private final StageImportDestinationBaseReader bases;
-    private final CatalogReadAccess catalogs;
+
+    @FunctionalInterface
+    public interface Declaration {
+        ConnectorTableMetadata resolve(TableControlRecord table, UserIdentity actor);
+    }
+
+    private final Declaration declaration;
     private final String managedBackendSha256;
     private final StagePublicationMode publicationMode;
     private final boolean exactConfigured;
@@ -73,7 +79,7 @@ public final class StageImportCurrentAuthority implements StageImportJobService.
     /** Uses current file, table, catalog and backend authorities; no caller-supplied provider credentials. */
     public StageImportCurrentAuthority(Dependencies deps, StageImportDestinationBaseReader bases,
             CatalogReadAccess catalogs, String managedBackendSha256, StagePublicationMode publicationMode) {
-        this(deps, bases, catalogs, managedBackendSha256, publicationMode, false);
+        this(deps, bases, declaration(catalogs), managedBackendSha256, publicationMode, false);
     }
 
     /** Explicit private qualification owner; does not retain the installed signing key. */
@@ -81,16 +87,30 @@ public final class StageImportCurrentAuthority implements StageImportJobService.
             CatalogReadAccess catalogs, ObjectLocation destination, ManagedFileCapabilityKeyring keys) {
         String backend = destination.revisionScopeSha256();
         Objects.requireNonNull(keys);
-        return new StageImportCurrentAuthority(deps, bases, catalogs, backend,
+        return new StageImportCurrentAuthority(deps, bases, declaration(catalogs), backend,
+                StagePublicationMode.EXACT_VERSIONED, true);
+    }
+
+    /** Uses one exact Meta target and its authoritative FILE declaration. */
+    public static StageImportCurrentAuthority governed(Dependencies deps, StageImportDestinationBaseReader bases,
+            Declaration declaration, String backend) {
+        return new StageImportCurrentAuthority(deps, bases, declaration, backend,
+                StagePublicationMode.GOVERNED_CONTENT, false);
+    }
+
+    public static StageImportCurrentAuthority exact(Dependencies deps, StageImportDestinationBaseReader bases,
+            Declaration declaration, ObjectLocation destination, ManagedFileCapabilityKeyring keys) {
+        Objects.requireNonNull(keys);
+        return new StageImportCurrentAuthority(deps, bases, declaration, destination.revisionScopeSha256(),
                 StagePublicationMode.EXACT_VERSIONED, true);
     }
 
     private StageImportCurrentAuthority(Dependencies deps, StageImportDestinationBaseReader bases,
-            CatalogReadAccess catalogs, String managedBackendSha256, StagePublicationMode publicationMode,
+            Declaration declaration, String managedBackendSha256, StagePublicationMode publicationMode,
             boolean exactConfigured) {
         this.deps = Objects.requireNonNull(deps);
         this.bases = Objects.requireNonNull(bases);
-        this.catalogs = Objects.requireNonNull(catalogs);
+        this.declaration = Objects.requireNonNull(declaration);
         if (!Sha256Digests.isSha256Hex(managedBackendSha256)) throw denied();
         this.managedBackendSha256 = managedBackendSha256;
         this.publicationMode = Objects.requireNonNull(publicationMode);
@@ -162,13 +182,7 @@ public final class StageImportCurrentAuthority implements StageImportJobService.
     private StageImportJobStore.Destination destination(TableControlRecord target, UserIdentity actor,
             boolean captureBase, long baseVersion) {
         String tenantId = actor.attributes().get("tenant_id");
-        var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext(actor.principal(),
-                target.catalog(), target.schema(), null, null, java.util.Map.of(), tenantId, null, null));
-        var metadata = catalogs.getCatalog(target.catalog()).getMetadata(session);
-        var key = new SchemaTableName(target.schema(), target.table());
-        var handle = metadata.getTableHandle(session, key);
-        if (handle == null) throw denied();
-        var actual = metadata.getTableMetadata(session, handle);
+        var actual = declaration.resolve(target, actor);
         var fileColumns = managedFileColumns(actual);
         // The public operation addresses one unambiguous managed FILE column.
         if (fileColumns.size() != 1) throw denied();
@@ -179,6 +193,20 @@ public final class StageImportCurrentAuthority implements StageImportJobService.
         return new StageImportJobStore.Destination(target.tableId().toString(),
                 new StageImportRows.Target(target.catalog(), target.schema(), target.table(), fileColumns.get(0)),
                 target.formatTableUuid(), target.catalogIncarnationId(), target.catalogRevision(), version);
+    }
+
+    private static Declaration declaration(CatalogReadAccess catalogs) {
+        Objects.requireNonNull(catalogs);
+        return (target, actor) -> {
+            String tenantId = actor.attributes().get("tenant_id");
+            var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext(actor.principal(),
+                    target.catalog(), target.schema(), null, null, java.util.Map.of(), tenantId, null, null));
+            var metadata = catalogs.getCatalog(target.catalog()).getMetadata(session);
+            var key = new SchemaTableName(target.schema(), target.table());
+            var handle = metadata.getTableHandle(session, key);
+            if (handle == null) throw denied();
+            return metadata.getTableMetadata(session, handle);
+        };
     }
 
     private static java.util.List<String> managedFileColumns(ConnectorTableMetadata metadata) {

@@ -32,6 +32,15 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
             + "PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet','bucket'='1')";
     private static final String DESCRIBE = "DESCRIBE TABLE lake.sales.orders";
 
+    static String paimonFingerprint(String warehouse) {
+        var statement = (org.pangrova.parser.api.ast.statement.CreateTableStatement)
+                new org.pangrova.parser.syntax.AntlrSqlParser().parse(LiveMetaQueryHost.PAIMON_EVOLVE ? PRIMARY : CREATE);
+        var declaration = org.pangrova.planner.metadata.TableDeclarationCompiler.compile(
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("sales", "orders"), statement);
+        return PaimonSchema.installed(java.util.Optional.empty(), format ->
+                format.initialSchema(declaration, warehouse + "/sales/orders").fingerprint());
+    }
+
     static String declaration() {
         var statement = (org.pangrova.parser.api.ast.statement.CreateTableStatement)
                 new org.pangrova.parser.syntax.AntlrSqlParser().parse(CREATE);

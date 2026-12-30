@@ -9,6 +9,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.server.coordinator.bootstrap.CoordinatorStatementCrashRecoveryTest;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost;
 import org.pangrova.server.coordinator.http.endpoint.LiveReceiptRecovery;
 
@@ -92,6 +93,45 @@ public final class LiveHistoryProcess {
         }
     }
 
+    static String crash(LiveMetaQueryHost.Configuration owner) throws Exception {
+        var directory = owner.directory();
+        var input = new Input(directory, owner.identity().deployment(), owner.sessions(),
+                owner.routes().location(), null, null, false, owner.routes().write(),
+                java.util.UUID.randomUUID().toString(), null, null, null);
+        var id = CoordinatorStatementCrashRecoveryTest.OWNER;
+        var waiting = directory.resolve(PUBLISHED);
+        var ready = directory.resolve(CHECKED);
+        assertTrue(Files.notExists(waiting) && Files.notExists(ready));
+        String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xmx512m", "-XX:MaxDirectMemorySize=256m", "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "--add-opens=java.base/java.util=ALL-UNNAMED", "-Djava.io.tmpdir=" + System.getProperty("java.io.tmpdir"),
+                "-cp", cp, LiveHistoryProcess.class.getName(), "--query-recovery")
+                .redirectOutput(ProcessBuilder.Redirect.INHERIT).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        try (var pipe = new DataOutputStream(process.getOutputStream())) {
+            pipe.writeUTF(JsonMapperFactory.shared().writeValueAsString(input));
+            pipe.flush();
+            await().atMost(Duration.ofSeconds(30)).until(() -> Files.exists(waiting) || !process.isAlive());
+            assertTrue(process.isAlive());
+            var published = ProcessIncarnationStore.readPublishedIdentity(directory.resolve(id));
+            var identity = CoordinatorProcessIdentity.newBuilder().setCoordinatorId(id)
+                    .setIncarnation(published.incarnationId()).build();
+            owner.enroll().accept(identity);
+            identity.writeDelimitedTo(pipe);
+            pipe.flush();
+            await().atMost(Duration.ofSeconds(90)).until(() -> Files.exists(ready) || !process.isAlive());
+            assertTrue(process.isAlive());
+            process.destroyForcibly();
+            assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+            return Files.readString(ready);
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                assertTrue(process.waitFor(10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         try (var pipe = new DataInputStream(System.in)) {
             var input = JsonMapperFactory.shared().readValue(pipe.readUTF(), Input.class);
@@ -102,6 +142,10 @@ public final class LiveHistoryProcess {
                     java.util.Optional.ofNullable(input.catalog()), input.quality(), input.write());
             var setup = new LiveMetaQueryHost.Configuration(input.directory(), selected, input.sessions(), routes,
                     identity -> requireEnrollment(pipe, input.directory(), identity));
+            if (args.length == 1 && args[0].equals("--query-recovery")) {
+                CoordinatorStatementCrashRecoveryTest.awaitCrash(setup, input.peerKey(), input.directory().resolve(CHECKED));
+                throw new AssertionError("Crash host returned normally");
+            }
             LiveMetaQueryHost.verifyHistory(setup, new LiveReceiptRecovery(input.peerKey()),
                     input.queryId(), input.owner(), input.assignment(),
                     () -> awaitVersionLoss(pipe, input.directory()));

@@ -101,7 +101,7 @@ final class QueryRuntimeFactory {
                     dependencies.operatorStats());
             QueryJournalLifecyclePort journal = org.pangrova.coordinator.query.QueryManagerCollaborators
                     .journal(stateJournal, audit);
-            journal = selected.open(journal, dependencies.operatorStats());
+            journal = selected.open(journal, dependencies.operatorStats(), sql);
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
                     tenant, admission, audit, journal,

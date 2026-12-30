@@ -63,6 +63,7 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
 import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
+import org.pangrova.persistence.generation.api.job.GenerationPageControl;
 import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.authorization.AccessControl;
@@ -84,7 +85,7 @@ public final class TrainingDatasetStatementService {
     private static final Logger LOG = LoggerFactory.getLogger(TrainingDatasetStatementService.class);
     private final FeatureCatalogStore catalog;
     private final TrainingDatasetLifecycleStore lifecycle;
-    private final GenerationJobStore jobs;
+    private final ExportOwner exports;
     private final AccessControl access;
     private final FeatureSourceCompiler compiler;
     private final DurableTabularExportPlanner planner;
@@ -163,12 +164,12 @@ public final class TrainingDatasetStatementService {
                 List<SourceHoldStatus> members);
     }
 
-    /** Borrowed V215/V180 authority for accepted Paimon metadata and durable Dataset owners. */
+    /** Accepted Meta Paimon versions and the Dataset holds bound to their original publication. */
     @org.pangrova.common.api.annotation.Internal
     public interface PaimonSourceAuthority {
         PaimonRetainedPublication.ObservedMetadata observe(
                 SourceCatalogDeployment deployment,
-                String tenant, String schema, String table, long snapshot);
+                String tenant, String principal, String schema, String table, long snapshot);
 
         void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner);
 
@@ -284,7 +285,7 @@ public final class TrainingDatasetStatementService {
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority,
             org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver generated,
             org.pangrova.coordinator.scheduler.placement.WorkerSelector workers) {
-        this(catalog, lifecycle, jobs, access, compiler, splitPlanner, storage, catalogs, secrets,
+        this(catalog, lifecycle, ExportOwner.from(jobs), access, compiler, splitPlanner, storage, catalogs, secrets,
                 paimonSourceAuthority, Clock.systemUTC(),
                 Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(generated, workers)));
     }
@@ -294,12 +295,39 @@ public final class TrainingDatasetStatementService {
             SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage, CatalogRegistry catalogs,
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock) {
-        this(catalog, lifecycle, jobs, access, compiler, splitPlanner, storage, catalogs, secrets,
+        this(catalog, lifecycle, ExportOwner.from(jobs), access, compiler, splitPlanner, storage, catalogs, secrets,
                 paimonSourceAuthority, clock, Optional.empty());
     }
 
+    /** The retained export is looked up only through its original Dataset binding. */
+    public record ExportOwner(GenerationPageControl jobs,
+            java.util.function.Function<Version, Optional<GenerationManifest>> manifest) {
+        public ExportOwner {
+            Objects.requireNonNull(jobs);
+            Objects.requireNonNull(manifest);
+        }
+
+        static ExportOwner from(GenerationJobStore jobs) {
+            return new ExportOwner(jobs, version -> {
+                var binding = version.export().orElseThrow();
+                var definition = version.definition();
+                return jobs.findPublishedGeneration(definition.key().id().tenantId(), binding.artifactId(),
+                        binding.generation(), definition.source().snapshot());
+            });
+        }
+    }
+
+    public static TrainingDatasetStatementService catalogExports(FeatureCatalogStore catalog,
+            TrainingDatasetLifecycleStore lifecycle, ExportOwner exports, AccessControl access,
+            FeatureSourceCompiler compiler, SnapshotGenerationSplitPlanner splitPlanner,
+            ExportStorage storage, CatalogRegistry catalogs,
+            org.pangrova.security.api.secret.SecretResolver secrets, Optional<PaimonSourceAuthority> paimon) {
+        return new TrainingDatasetStatementService(catalog, lifecycle, exports, access, compiler,
+                splitPlanner, storage, catalogs, secrets, paimon, Clock.systemUTC(), Optional.empty());
+    }
+
     private TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
-            GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
+            ExportOwner exports, AccessControl access, FeatureSourceCompiler compiler,
             SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage, CatalogRegistry catalogs,
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock,
@@ -307,15 +335,19 @@ public final class TrainingDatasetStatementService {
         Objects.requireNonNull(catalogs);
         this.catalog = Objects.requireNonNull(catalog);
         this.lifecycle = Objects.requireNonNull(lifecycle);
-        this.jobs = Objects.requireNonNull(jobs);
+        this.exports = Objects.requireNonNull(exports);
         this.access = Objects.requireNonNull(access);
         this.compiler = Objects.requireNonNull(compiler);
         servingPolicy = storage.servingPolicy();
         publicOssBlobRest = storage.publicOssBlobRest();
         publicOssTensor = storage.publicOssTensor();
         externalMediaProofs = storage.externalMediaProofs();
-        nativeGeneratedValues = storage.generatedValues().map(metadata ->
-                new DatasetNativeGeneratedValueAuthority(jobs, metadata, splitPlanner));
+        nativeGeneratedValues = storage.generatedValues().map(metadata -> {
+            if (!(exports.jobs() instanceof GenerationJobStore owner)) {
+                throw invalid("Generated exports require their own retained source authority");
+            }
+            return new DatasetNativeGeneratedValueAuthority(owner, metadata, splitPlanner);
+        });
         planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles(),
                 storage.sourceReadBytesPerComputeTask(), generatedExports);
         validator = new TrainingDatasetDefinitionValidator(generatedExports.isPresent());
@@ -333,7 +365,7 @@ public final class TrainingDatasetStatementService {
                 ? describeSingletonManifest(version, logical, members.get(0), catalogs, lifecycle, clock)
                 : DatasetVectorPhysicalManifest.describe(version, logical, members, catalogs, lifecycle, clock);
         this.clock = Objects.requireNonNull(clock);
-        retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
+        retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, exports.jobs(), this::releaseSources,
                 this::manifest,
                 new TrainingDatasetArtifactReclaimer(catalogs, secrets, lifecycle, clock, catalog)::reclaim,
                 clock);
@@ -342,6 +374,16 @@ public final class TrainingDatasetStatementService {
     /** Read dispatch borrows precisely the release policy already owned by this Dataset service. */
     DatasetPhysicalServingPolicy servingPolicy() {
         return servingPolicy;
+    }
+
+    /** Metadata-only qualification evidence from the same authority that admitted the statement. */
+    public List<SourceHoldStatus> retainedSourceReceipts(Key key) {
+        return lifecycle.sourceHolds(key);
+    }
+
+    /** The immutable read receipt does not authorize a new read or close. */
+    public Optional<TrainingDatasetLifecycleStore.ReadLease> retainedReadReceipt(String tenant, String readId) {
+        return lifecycle.findRead(tenant, readId);
     }
 
     // The original authority provides exact operations rather than exporting its writable store.
@@ -417,8 +459,12 @@ public final class TrainingDatasetStatementService {
         return lifecycle.requestClose(tenant, executionId, principal, now);
     }
 
-    boolean acknowledgeReadDrain(TrainingDatasetLifecycleStore.ReadRequest request, Instant now) {
-        return lifecycle.recordDrained(request, now);
+    boolean acknowledgeReadDrain(TrainingDatasetLifecycleStore.ReadRequest request,
+            org.pangrova.protocol.v2.TaskReport report, Instant now) {
+        // Metrics, error details and output data are not part of the physical retirement authority.
+        var proof = org.pangrova.protocol.v2.TaskReport.newBuilder().setAttempt(report.getAttempt())
+                .setExecutionDrainState(report.getExecutionDrainState()).build();
+        return lifecycle.recordDrained(request, proof.toByteArray(), now);
     }
 
     DatasetRealtimeHistoryManifest.Stored reopenHistoryManifest(
@@ -966,7 +1012,7 @@ public final class TrainingDatasetStatementService {
         if (version.export().isPresent()
                 && (version.state() == TrainingDatasetState.PUBLISHING
                     || version.state() == TrainingDatasetState.PUBLISHED)) {
-            jobs.loadAuthorizedDispatchSpec(key.id().tenantId(), version.export().orElseThrow().jobId());
+            exports.jobs().loadAuthorizedDispatchSpec(key.id().tenantId(), version.export().orElseThrow().jobId());
             checkOwner.run();
             return refresh(version);
         }
@@ -2138,7 +2184,7 @@ public final class TrainingDatasetStatementService {
                     && (version.state() == TrainingDatasetState.PUBLISHING
                         || version.state() == TrainingDatasetState.PUBLISHED)) {
                 DatasetRetainedSourceAuthority.requireCandidateCaller(key, version.intent().orElseThrow(), session);
-                jobs.loadAuthorizedDispatchSpec(key.id().tenantId(), version.export().orElseThrow().jobId());
+                exports.jobs().loadAuthorizedDispatchSpec(key.id().tenantId(), version.export().orElseThrow().jobId());
                 validateRetainedSource(version);
                 if (owner.isClosed()) throw invalid("Private Dataset export lost its query owner");
                 return refresh(version);
@@ -2770,7 +2816,7 @@ public final class TrainingDatasetStatementService {
         if (version.export().isPresent()
                 && (version.state() == TrainingDatasetState.PUBLISHING
                     || version.state() == TrainingDatasetState.PUBLISHED)) {
-            jobs.loadAuthorizedDispatchSpec(key.id().tenantId(), version.export().orElseThrow().jobId());
+            exports.jobs().loadAuthorizedDispatchSpec(key.id().tenantId(), version.export().orElseThrow().jobId());
         }
         var sourceVersions = members.stream().map(member -> SourceVersion.from(member.hold().source())).toList();
         Version current = refresh(version);
@@ -2800,7 +2846,7 @@ public final class TrainingDatasetStatementService {
         requireOwner(key, session);
         authorizeTarget(key, session);
         Version version = lifecycle.retire(key, clock.instant());
-        version.export().ifPresent(export -> jobs.cancelJob(key.id().tenantId(), export.jobId(),
+        version.export().ifPresent(export -> exports.jobs().cancelJob(key.id().tenantId(), export.jobId(),
                 "Training Dataset retired", clock.instant()));
         return version;
     }
@@ -2825,7 +2871,7 @@ public final class TrainingDatasetStatementService {
                 || !export.generation().equals(job.stagingGeneration())) {
             throw new IllegalStateException("Training Dataset export source identity mismatch");
         }
-        jobs.loadAuthorizedDispatchSpec(job.tenantId(), job.jobId());
+        exports.jobs().loadAuthorizedDispatchSpec(job.tenantId(), job.jobId());
         storageAuthority.requireCurrent(version);
         var retained = validateRetainedSource(version);
         if (typedJob(job)) requireTypedVersionInventory(version, sources(retained));
@@ -3103,7 +3149,7 @@ public final class TrainingDatasetStatementService {
         }
         var key = version.definition().key();
         var export = version.export().orElseThrow();
-        var job = jobs.findJob(key.id().tenantId(), export.jobId()).orElseThrow();
+        var job = exports.jobs().findJob(key.id().tenantId(), export.jobId()).orElseThrow();
         if (job.state() == GenerationJobState.PUBLISHED) {
             var retained = validateRetainedSource(version);
             if (typedJob(job)) requireTypedVersionInventory(version, sources(retained));
@@ -3555,10 +3601,13 @@ public final class TrainingDatasetStatementService {
 
     private GenerationManifest manifest(Version version) {
         var export = version.export().orElseThrow();
-        var manifest = jobs.findPublishedGeneration(version.definition().key().id().tenantId(), export.artifactId(),
-                export.generation(), version.definition().source().snapshot()).orElseThrow(
-                        () -> invalid("Training Dataset durable export manifest is unavailable"));
+        var manifest = exports.manifest().apply(version).orElseThrow(
+                () -> invalid("Training Dataset durable export manifest is unavailable"));
         if (!manifest.jobId().equals(export.jobId())
+                || !manifest.tenantId().equals(version.definition().key().id().tenantId())
+                || !manifest.artifactId().equals(export.artifactId())
+                || !manifest.generation().equals(export.generation())
+                || !manifest.sourceSnapshot().equals(version.definition().source().snapshot())
                 || !manifest.sourceId().equals(version.definition().source().id())) {
             throw invalid("Training Dataset durable export manifest identity differs");
         }

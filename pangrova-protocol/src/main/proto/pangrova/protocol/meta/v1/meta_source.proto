@@ -133,10 +133,24 @@ service SourceAuthorityService {
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
   rpc ReadEmbeddingModels(ReadEmbeddingModelsRequest) returns (ReadEmbeddingModelsResponse);
+  rpc ReadRealtimeEventPublication(ReadRealtimeEventPublicationRequest) returns (ReadRealtimeEventPublicationResponse);
   rpc ReadRealtimeEventSlot(ReadRealtimeEventSlotRequest) returns (ReadRealtimeEventSlotResponse);
+  rpc ReadLanceOrdinarySlot(ReadLanceOrdinarySlotRequest) returns (ReadLanceOrdinarySlotResponse);
+  rpc ReadLanceNamespace(ReadLanceNamespaceRequest) returns (ReadLanceNamespaceResponse);
+  rpc ReadLanceBlobAcceptance(ReadLanceBlobAcceptanceRequest) returns (ReadLanceBlobAcceptanceResponse);
+  rpc ReadLanceDeclaration(ReadLanceDeclarationRequest) returns (ReadLanceDeclarationResponse);
+  // A live compaction run, exact execution fence and table term authorize the complete source.
+  rpc ReadLanceMaintenanceSource(ReadLanceMaintenanceSourceRequest) returns (ReadLanceDeclarationResponse);
+  rpc ReadTrainingDataset(ReadTrainingDatasetRequest) returns (ReadTrainingDatasetResponse);
+  rpc ReadFeatureCatalog(ReadFeatureCatalogRequest) returns (ReadFeatureCatalogResponse);
   rpc ReadRunningStreams(ReadRunningStreamsRequest) returns (ReadRunningStreamsResponse);
+  // Maintenance-only. A discovery response is never a grant to issue an external effect.
+  rpc ReadGeneratedWork(ReadGeneratedWorkRequest) returns (ReadGeneratedWorkResponse);
   rpc ReadStreamDefinitions(ReadStreamDefinitionsRequest) returns (ReadStreamDefinitionsResponse);
   rpc ReadSecurityAudit(ReadSecurityAuditRequest) returns (ReadSecurityAuditResponse);
+  rpc ReadGeneration(ReadGenerationRequest) returns (ReadGenerationResponse);
+  rpc ReadCompactionPage(ReadCompactionPageRequest) returns (ReadCompactionPageResponse);
+  rpc ReadTableMaintenance(ReadTableMaintenanceRequest) returns (ReadTableMaintenanceResponse);
   rpc ReadFileRegistry(ReadFileRegistryRequest) returns (ReadFileRegistryResponse);
 }
 
@@ -193,13 +207,26 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_QUALITY_AUDIT = 46;
   SOURCE_INTENT_KIND_LINEAGE_DELIVERY = 48;
   SOURCE_INTENT_KIND_TENANT_MEMBERSHIP = 49;
+  SOURCE_INTENT_KIND_EVENT_PUBLICATION = 68;
   SOURCE_INTENT_KIND_EVENT_SLOT = 65;
+  SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT = 67;
+  SOURCE_INTENT_KIND_LANCE_DECLARATION = 72;
+  SOURCE_INTENT_KIND_LANCE_NAMESPACE = 80;
+  SOURCE_INTENT_KIND_TRAINING_DATASET = 75;
+  SOURCE_INTENT_KIND_FEATURE_CATALOG = 76;
   SOURCE_INTENT_KIND_STREAM_CHECKPOINT = 60;
+  SOURCE_INTENT_KIND_GENERATED_PUBLICATION = 69;
   SOURCE_INTENT_KIND_MATERIALIZATION = 61;
   SOURCE_INTENT_KIND_MATERIALIZATION_REFRESH = 63;
   SOURCE_INTENT_KIND_MATERIALIZATION_SEED = 66;
   SOURCE_INTENT_KIND_STREAM = 56;
   SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
+  SOURCE_INTENT_KIND_INDEX_BUILD = 79;
+  SOURCE_INTENT_KIND_INDEX_PUBLICATION = 95;
+  SOURCE_INTENT_KIND_GENERATION = 78;
+  SOURCE_INTENT_KIND_COMPACTION_PAGE = 70;
+  SOURCE_INTENT_KIND_TABLE_MAINTENANCE = 71;
+  SOURCE_INTENT_KIND_PAIMON_PUBLICATION = 74;
   SOURCE_INTENT_KIND_PAIMON_CREATE = 55;
   SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN = 59;
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
@@ -238,8 +265,15 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope quality_audit = 27;
     IntentEnvelope lineage_delivery = 29;
     IntentEnvelope tenant_membership = 30;
+    IntentEnvelope event_publication = 49;
     IntentEnvelope event_slot = 46;
+    IntentEnvelope lance_ordinary_slot = 48;
+    IntentEnvelope lance_declaration = 53;
+    IntentEnvelope lance_namespace = 61;
+    IntentEnvelope training_dataset = 56;
+    IntentEnvelope feature_catalog = 57;
     IntentEnvelope stream_checkpoint = 41;
+    IntentEnvelope generated_publication = 50;
     IntentEnvelope materialization = 42;
     IntentEnvelope materialization_refresh = 44;
     // A single original Coordinator stages private SDK metadata before freeze.
@@ -247,6 +281,12 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope materialization_seed = 47;
     IntentEnvelope stream = 37;
     IntentEnvelope security_audit = 33;
+    IntentEnvelope index_build = 60;
+    IntentEnvelope index_publication = 75;
+    IntentEnvelope generation = 59;
+    IntentEnvelope compaction_page = 51;
+    IntentEnvelope table_maintenance = 52;
+    IntentEnvelope paimon_publication = 55;
     IntentEnvelope paimon_create = 36;
     IntentEnvelope paimon_add_column = 40;
     IntentEnvelope privilege = 31;
@@ -497,6 +537,8 @@ message ReadIndexDirectoryRequest {
   uint64 catalog_revision = 8;
   string schema = 9;
   string table = 10;
+  optional bytes publication_index = 11;
+  optional uint32 publication_generation = 12;
 }
 
 message IndexDefinitionObservation {
@@ -509,6 +551,14 @@ message IndexDefinitionObservation {
   optional uint32 generation = 7;
   AnchorInstant created_at = 8;
   AnchorInstant updated_at = 9;
+  optional uint64 active_revision = 10;
+}
+
+message IndexPublicationObservation {
+  bytes publication_body = 1;
+  uint64 revision = 2;
+  AnchorInstant published_at = 3;
+  bool active = 4;
 }
 
 message IndexProperty {
@@ -533,6 +583,7 @@ message IndexDirectoryObservation {
   bytes table_uuid = 13;
   optional uint64 directory_revision = 14;
   repeated IndexDefinitionObservation rows = 15;
+  IndexPublicationObservation publication = 16;
 }
 
 message ReadIndexDirectoryResponse {
@@ -574,12 +625,25 @@ message SourceAuthorityMutationReceipt {
     SourceQualityAuditOutcome quality_audit = 30;
     SourceLineageDeliveryOutcome lineage_delivery = 32;
     SourceTenantMembershipOutcome tenant_membership = 33;
+    bytes event_publication_sha256 = 51;
     bytes event_slot_sha256 = 49;
+    bytes lance_ordinary_slot_sha256 = 50;
+    bytes lance_declaration_sha256 = 55;
+    bytes lance_namespace_sha256 = 63;
+    bytes training_dataset_sha256 = 58;
+    bytes feature_catalog_sha256 = 59;
     bytes stream_checkpoint_sha256 = 44;
+    bytes generated_publication_sha256 = 52;
     SourceMaterializationOutcome materialization = 45;
     bytes materialization_refresh_sha256 = 47;
     SourceStreamOutcome stream = 40;
     SourceSecurityAuditOutcome security_audit = 36;
+    SourceIndexBuildOutcome index_build = 62;
+    bytes index_publication_sha256 = 77;
+    bytes generation_sha256 = 61;
+    bytes compaction_page_sha256 = 53;
+    bytes table_maintenance_sha256 = 54;
+    bytes paimon_publication_sha256 = 57;
     SourcePaimonCreateOutcome paimon_create = 39;
     SourcePaimonAddColumnOutcome paimon_add_column = 43;
     SourcePrivilegeOutcome privilege = 34;
@@ -598,7 +662,12 @@ message SourceAuthorityEntered {
     CATALOG_CONFIG = 3;
     NATIVE_PROVIDER = 4;
     MATERIALIZATION = 8;
+    EVENT_PUBLICATION = 11;
     EVENT_SLOT = 9;
+    LANCE_ORDINARY_SLOT = 10;
+    TRAINING_DATASET = 16;
+    PAIMON_PUBLICATION = 15;
+    GENERATED_PUBLICATION = 12;
     STREAM = 7;
     SEMANTIC = 5;
     QUALITY_RESULT = 6;
@@ -685,6 +754,7 @@ enum SourceQueryOrigin {
   SOURCE_QUERY_ORIGIN_ORDINARY = 2;
   SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY = 3;
   SOURCE_QUERY_ORIGIN_SCHEDULED_RUN = 4;
+  SOURCE_QUERY_ORIGIN_SCHEDULED_CDC = 5;
 }
 
 message SourceQueryAdmissionObservation {
@@ -712,6 +782,18 @@ message SourceQueryAdmissionObservation {
   optional int64 holder_token = 19;
   // Only a scheduled RUN binds an immutable rule, ACL and exact UTC occurrence.
   ScheduledRunSelection scheduled_run = 20;
+  ScheduledCdcSelection scheduled_cdc = 21;
+}
+
+message ScheduledCdcSelection {
+  bytes checkpoint = 1;
+  uint64 stream_epoch = 2;
+  bytes definition_sha256 = 3;
+  uint64 authorization_revision = 4;
+  bytes topic_sha256 = 5;
+  optional uint32 partition = 6;
+  optional uint64 start_offset = 7;
+  uint64 end_offset = 8;
 }
 
 message ScheduledRunSelection {
@@ -877,6 +959,9 @@ message ReadSourceCatalogAclRequest {
   // Projection for a unique current membership. Requires principal resolution
   // and excludes every catalog, privilege and FILE target.
   bool membership_only = 12;
+  // Only a Ready Coordinator admitted to execution as well as source may
+  // request the slot count, and only for this principal's active tenant.
+  optional string execution_count_tenant = 13;
 }
 
 message SourceCatalogAclGrant {
@@ -944,6 +1029,8 @@ message SourceTenantMembershipObservation {
   optional uint32 max_queued_queries = 9;
   optional uint64 max_daily_query_count = 10;
   optional uint64 max_daily_scan_bytes = 11;
+  // Charged query slots at applied. Absent for ordinary membership reads.
+  optional uint64 active_execution_count = 12;
 }
 
 message ReadSourceCatalogAclResponse {
@@ -1085,6 +1172,34 @@ message ManagedPaimonSchemaQuery {
   bool for_alter = 3;
   // Schema observation for the first INSERT, never a write authority.
   bool for_append = 4;
+  ManagedPaimonPageQuery publication = 5;
+  bool for_read = 6;
+  // Exact Dataset source version. Requires for_read and the current table/role grant.
+  uint64 retained_snapshot = 7;
+}
+
+// Each continuation pins its original table, authorization and published reference.
+message ManagedPaimonPageQuery {
+  bytes table_uuid = 1;
+  uint64 authorization_revision = 2;
+  uint32 ordinal = 3;
+  bytes published_reference = 4;
+}
+
+message ManagedPaimonPage {
+  bytes published_reference = 1;
+  uint64 applied_revision = 2;
+  bytes commit_fingerprint = 3;
+  bytes request_sha256 = 4;
+  bytes membership_sha256 = 5;
+  uint32 request_size = 6;
+  uint32 member_count = 7;
+  uint32 ordinal = 8;
+  bytes request_chunk = 9;
+  repeated bytes immutable_members = 10;
+  bytes parent_reference = 11;
+  uint64 snapshot_id = 12;
+  bool compact = 13;
 }
 
 message ManagedPaimonSchemaObservation {
@@ -1104,6 +1219,8 @@ message ManagedPaimonSchemaObservation {
   bytes reference_revision = 13;
   // Applied DDL revision of the observed schema, including an unpublished initial schema.
   uint64 schema_revision = 14;
+  ManagedPaimonPage publication = 15;
+  bool raw_read = 16;
 }
 
 message ManagedIcebergTableByIdQuery { bytes table_uuid = 1; }
@@ -1195,6 +1312,11 @@ message ReadFileRegistryRequest {
     ExternalRegistrationQuery external_registration = 17;
     StageImportQuery stage_import = 18;
     StageImportWork stage_work = 19;
+    // The exact command with the nonce digest. Never the bearer itself.
+    // 1 + exact admission request, or 2 + recovery owner and original source attempt.
+    // The second form returns an existing proof only and cannot issue a ticket.
+    bytes copy_source = 20;
+    bytes stage_directory = 21;
   }
 }
 
@@ -1204,6 +1326,31 @@ message StageImportQuery {
   string tenant = 1;
   string principal = 2;
   bytes import_id = 3;
+}
+
+// Sorted metadata from one published Stage generation, selected under the current ACL.
+message StageDirectoryObservation {
+  FileRegistryCut cut = 1;
+  bytes request_sha256 = 2;
+  bytes generation = 3;
+  bool complete = 4;
+  uint64 observed_count = 5;
+  repeated bytes entries = 6;
+}
+
+message CopySourceObservation {
+  FileRegistryCut cut = 1;
+  bytes request_sha256 = 2;
+  string profile = 3;
+  bytes profile_incarnation = 4;
+  uint64 profile_revision = 5;
+  string source_url = 6;
+  string managed_root = 7;
+  bytes backend_sha256 = 8;
+  optional string source_version = 9;
+  bytes content_sha256 = 10;
+  optional uint64 size = 11;
+  AnchorInstant expires_at = 12;
 }
 
 message StageImportObservation {
@@ -1217,6 +1364,60 @@ message StageImportObservation {
   bool aborted = 8;
   // Only returned to the fenced parent requesting a specific preparation.
   bytes original_preparation = 9;
+  optional string open_preparation = 10;
+  // Bitmap of verified source ordinals, committed with the physical receipt.
+  bytes joined_sources = 11;
+  // Only the fenced owner may read the content roster. Presence distinguishes
+  // an authorized empty roster from a response without access to these facts.
+  StageImportCopies copies = 12;
+  StageImportChild child = 13;
+  optional bool stopped = 14;
+  repeated StageImportCopyProgress progress = 15;
+  StageImportIntake intake = 16;
+  // Only set for discovery_only. The previous source receipts remain private.
+  optional uint32 discovery_count = 17;
+  // Restricted to an owned exact projection at the selected job revision.
+  optional uint32 exact_ordinal = 18;
+  bytes exact_publication = 19;
+  // Only for a completed preparation. This observation cannot be used for a fresh admission.
+  bytes original_joined_result = 20;
+}
+
+message StageImportIntake {
+  uint32 source_count = 1;
+  bytes selection_sha256 = 2;
+  AnchorInstant expires_at = 3;
+}
+
+message StageImportChild {
+  string execution_id = 1;
+  optional uint64 base_version = 2;
+  bytes rows_sha256 = 3;
+  bytes sql_sha256 = 4;
+  optional bool started = 5;
+  // Original journal and reservation, only as seen by the current owner.
+  optional uint32 write_state = 6;
+  bytes commit_fingerprint = 7;
+  bytes snapshot_manifest_sha256 = 8;
+  bool published = 9;
+}
+
+message StageImportCopyProgress {
+  optional uint32 ordinal = 1;
+  optional bytes verified_content_sha256 = 2;
+}
+
+message StageImportCopies {
+  repeated StageImportCopy entries = 1;
+  optional uint32 pending_ordinal = 2;
+  optional string pending_upload = 3;
+  bytes frozen_exact_rows = 4;
+}
+
+message StageImportCopy {
+  optional uint32 ordinal = 1;
+  bytes content_sha256 = 2;
+  optional bytes capability_sha256 = 3;
 }
 
 message StageImportHead {
@@ -1230,7 +1431,16 @@ message StageImportWork {
     StageImportPoll poll = 1;
     StageImportOwned owned = 2;
     StageImportTarget target = 3;
+    StageImportLookup lookup = 4;
+    uint32 expired_limit = 5;
   }
+}
+
+message StageImportLookup {
+  string tenant = 1;
+  string principal = 2;
+  uint64 authorization_revision = 3;
+  bytes table_uuid = 4;
 }
 
 message StageImportTarget {
@@ -1265,6 +1475,13 @@ message StageImportOwned {
   string owner_incarnation = 3;
   int64 fence = 4;
   optional string preparation_task_id = 5;
+  optional bytes redeemed_nonce_sha256 = 6;
+  bool discovery_only = 7;
+  optional uint32 exact_ordinal = 8;
+  optional uint32 exact_after_part = 9;
+  bool joined_result_only = 10;
+  // Reverse lookup, never an unscoped publication read.
+  optional bytes exact_candidate = 11;
 }
 
 message StageImportQueue {
@@ -1370,6 +1587,8 @@ message ReadFileRegistryResponse {
     StageImportObservation stage_import = 10;
     StageImportQueue stage_queue = 11;
     StageImportBase stage_base = 12;
+    CopySourceObservation copy_source = 13;
+    StageDirectoryObservation stage_directory = 14;
     FileRegistryMissing missing = 5;
     SourceAuthorityUnavailable unavailable = 6;
   }
@@ -1406,6 +1625,49 @@ message ReadMaterializationPublicationsRequest {
   uint64 expected_authorization_revision = 4;
   uint64 minimum_publication_revision = 5;
   AnchorInstant absolute_deadline = 6;
+  MaterializationHistoryRequest history = 7;
+}
+
+message MaterializationHistoryRequest {
+  enum Kind {
+    UNSPECIFIED = 0;
+    REFRESH = 1;
+    DEPENDENCIES = 2;
+    GC = 3;
+  }
+  Kind kind = 1;
+  string catalog = 2;
+  string schema = 3;
+  string name = 4;
+  uint32 limit = 5;
+}
+message MaterializationRefreshEvent {
+  bytes incarnation = 1;
+  bytes attempt_id = 2;
+  uint64 definition_revision = 3;
+  string refresh_kind = 4;
+  string trigger = 5;
+  string state = 6;
+  optional string error_code = 7;
+  string requesting = 8;
+  string definer = 9;
+  AnchorInstant created_at = 10;
+  AnchorInstant updated_at = 11;
+}
+message MaterializationGcEvent {
+  bytes incarnation = 1;
+  bytes entry_id = 2;
+  bytes generation_id = 3;
+  string decision = 4;
+  string state = 5;
+  string evidence = 6;
+  AnchorInstant created_at = 7;
+  AnchorInstant updated_at = 8;
+}
+message MaterializationHistoryPage {
+  MaterializationHistoryRequest selection = 1;
+  repeated MaterializationRefreshEvent refreshes = 2;
+  repeated MaterializationGcEvent gc_entries = 3;
 }
 
 message MaterializationSourceTable {
@@ -1446,11 +1708,18 @@ message MaterializationDeclaration {
   optional bool dynamic_table = 12;
   uint64 catalog_revision = 13;
   MaterializationGeneration active = 14;
+  // A successful SET TARGET_LAG supersedes the protected definition value.
+  optional uint64 target_lag_override_ms = 15;
 }
 message MaterializationGeneration {
   bytes generation_id = 1;
   uint64 revision = 2;
   AnchorInstant published_at = 3;
+  // From the same verified native capture. No private locations or object credentials.
+  bytes physical_table_uuid = 4;
+  bytes commit_fingerprint = 5;
+  bytes metadata_location_sha256 = 6;
+  repeated uint64 source_head_revisions = 7;
 }
 message SourceMaterializationOutcome {
   uint32 action = 1;
@@ -1469,6 +1738,7 @@ message MaterializationDirectory {
   uint64 authorization_revision = 7;
   uint64 publication_revision = 8;
   repeated MaterializationDeclaration declarations = 10;
+  MaterializationHistoryPage history = 11;
   repeated MaterializationHead rows = 9;
 }
 
@@ -1817,6 +2087,227 @@ message ReadEmbeddingModelsResponse {
 
 message SourceSecurityAuditOutcome { bytes event_sha256 = 1; }
 
+// Exact selection in the original maintenance run. Absence is distinct
+// from a failed observation or an outstanding page.
+message ReadTableMaintenanceRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  oneof lookup {
+    bytes run_id = 3;
+    bytes policy_table_id = 4;
+    bytes summary_table_id = 5;
+    // Empty starts discovery. A continuation is the last inspected run UUID.
+    bytes after_run_id = 6;
+    // Select the run and its execution, lease and last page at one committed read cut.
+    bytes worker_run_id = 8;
+  }
+  optional uint32 limit = 7;
+}
+message TableMaintenanceObservation {
+  ReadTableMaintenanceRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  optional bytes original = 5;
+}
+message ReadTableMaintenanceResponse {
+  oneof result {
+    TableMaintenanceObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// Exact immutable input or one bounded, ordered internal scheduler sweep.
+message SourceIndexBuildOutcome {
+  bytes operation_sha256 = 1;
+  bool accepted = 2;
+  AnchorInstant heartbeat = 3;
+}
+
+message GenerationIdentity {
+  string tenant = 1;
+  string job = 2;
+}
+message GenerationCursor {
+  GenerationIdentity identity = 1;
+  uint64 created_micros = 2;
+}
+message GenerationSchedule {
+  bool ready_to_publish = 1;
+  uint32 limit = 2;
+  uint64 available_memory = 3;
+  GenerationCursor after = 4;
+}
+message GenerationMultipartSelector {
+  GenerationCompletionSelector page = 1;
+  uint64 fence = 2;
+  uint64 epoch = 3;
+  uint32 ordinal = 4;
+  uint32 after_part = 5;
+}
+message GenerationMultipartReceipts {
+  bytes state = 1;
+  uint64 reserved_bytes = 2;
+  repeated string etags = 3;
+}
+message GenerationCompletionSelector {
+  GenerationIdentity identity = 1;
+  bytes original_sha256 = 2;
+  uint32 position = 3;
+}
+message GenerationCompletionEvidence {
+  AnchorInstant acquired_at = 1;
+  AnchorInstant issued_at = 2;
+  AnchorInstant expires_at = 3;
+  AnchorInstant completed_at = 4;
+  bytes native_report = 5;
+  bytes issued_attempt = 6;
+}
+message GenerationPublicationProof {
+  bytes manifest_sha256 = 1;
+  bytes reports_sha256 = 2;
+  AnchorInstant published_at = 3;
+  uint64 revision = 4;
+}
+message ReadGenerationRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  oneof selector {
+    GenerationIdentity identity = 3;
+    GenerationSchedule schedule = 4;
+    bytes execution_sha256 = 5;
+    GenerationCompletionSelector completion = 6;
+    GenerationMultipartSelector multipart = 7;
+  }
+}
+message GenerationCandidate {
+  GenerationCursor position = 1;
+  bytes sha256 = 2;
+  uint64 required_memory = 3;
+}
+message GenerationDispatchGrant {
+  bytes authority_sha256 = 1;
+  repeated string current_direct_roles = 2;
+}
+message GenerationObservation {
+  ReadGenerationRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  optional bytes original = 5;
+  repeated GenerationCandidate candidates = 6;
+  GenerationCursor next = 7;
+  optional uint32 next_page = 8; // First unclaimed position in (stage, ordinal) order.
+  GenerationCompletionEvidence completion = 9;
+  GenerationPublicationProof publication = 10;
+  GenerationDispatchGrant grant = 11;
+  AnchorInstant cancelled_at = 12;
+  GenerationMultipartReceipts multipart = 13;
+}
+message ReadGenerationResponse {
+  oneof result {
+    GenerationObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+message ReadCompactionPageRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  bytes table_id = 3;
+  bytes run_id = 4;
+  uint64 epoch = 5;
+  uint64 page_ordinal = 6;
+  optional uint64 group_ordinal = 7;
+  bool object_ledger = 8; // Format-bound output roster or run-level metadata slots.
+  optional uint32 paimon_part = 9; // Sealed proposal (0) or a bounded original SDK request chunk (1..86).
+}
+
+message CompactionPageObservation {
+  ReadCompactionPageRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  optional bytes original = 5;
+}
+
+message ReadCompactionPageResponse {
+  oneof result {
+    CompactionPageObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// Internal Coordinator lookup of one catalog version and its complete ordered source holds.
+// A successful missing observation carries revision zero and no payload.
+message ReadTrainingDatasetRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string tenant = 3;
+  string catalog = 4;
+  string schema = 5;
+  string dataset = 6;
+  uint64 version = 7;
+  // Exactly one selector. A sweep cursor is the previous full primary key.
+  oneof selector {
+    string read_id = 8;
+    string export_job = 9;
+    bool next_row = 10;
+    string paimon_owner = 11;
+  }
+}
+message TrainingDatasetObservation {
+  ReadTrainingDatasetRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  uint64 revision = 5;
+  bytes canonical_row = 6;
+  bytes row_sha256 = 7;
+  // Only qualified for the exact read_id selector at this cut.
+  bool read_authorized = 8;
+  bool execution_retired = 9;
+  uint64 authorization_revision = 10;
+  // Only for an exact retained media release, independently of any read_id.
+  bool lineage_available = 11;
+  // Exact releasing or retired version only. Absent if any issued page still lacks drain.
+  // A present zero proves cancellation before issuing any page.
+  optional uint32 cancelled_receipt_count = 12;
+}
+message ReadTrainingDatasetResponse {
+  oneof result {
+    TrainingDatasetObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// Exact Feature version, publication head (version zero), or export generation.
+message ReadFeatureCatalogRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string tenant = 3;
+  string catalog = 4;
+  string schema = 5;
+  string name = 6;
+  uint64 version = 7;
+  optional string export_generation = 8;
+}
+message FeatureCatalogObservation {
+  ReadFeatureCatalogRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  uint64 revision = 5;
+  bytes canonical_row = 6;
+  bytes row_sha256 = 7;
+}
+message ReadFeatureCatalogResponse {
+  oneof result {
+    FeatureCatalogObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
 message ReadSecurityAuditRequest {
   ReadRoute route = 1;
   AnchorInstant absolute_deadline = 2;
@@ -1884,6 +2375,18 @@ message StreamCommitSelection {
   optional uint64 before = 4;
   uint64 progress_revision = 5;
 }
+// Only present in the actor-owned event_execution_id selection. No storage
+// locations, credentials or live posting permits are disclosed.
+message StreamEventTerminal {
+  bytes template_sha256 = 1;
+  bytes stage_sha256 = 2;
+  bytes native_request_sha256 = 3;
+  bytes shard_id = 4;
+  uint64 version = 5;
+  uint64 writer_epoch = 6;
+  uint64 inserted = 7;
+  uint64 rows = 8;
+}
 message StreamEventPublication {
   uint64 source_version = 1;
   uint64 committed_rows = 2;
@@ -1891,6 +2394,7 @@ message StreamEventPublication {
   uint64 committed_bytes = 4;
   bytes source_digest = 5;
   optional bytes previous_event = 6;
+  repeated StreamEventTerminal terminals = 7;
 }
 message StreamEventBase {
   uint64 version = 1;
@@ -1922,6 +2426,77 @@ message ReadStreamDefinitionsRequest {
   optional string event_execution_id = 8;
 }
 // Exact original task fingerprint plus fragment. Observation grants no permission to PUT.
+// Independent publication authority. The optional claim additionally requires
+// the live CDC journal, drained task and immutable verified fragment roster.
+message ReadRealtimeEventPublicationRequest {
+  ReadRoute route = 1;
+  string coordinator_id = 2;
+  string incarnation = 3;
+  AnchorInstant absolute_deadline = 4;
+  string principal = 5;
+  string tenant = 6;
+  string catalog = 7;
+  string schema = 8;
+  string table = 9;
+  string table_id = 10;
+  string catalog_incarnation = 11;
+  uint64 catalog_revision = 12;
+  bytes membership = 13;
+  bytes manifest_sha256 = 14;
+  message Claim {
+    string execution_id = 1;
+    bytes commit_fingerprint = 2;
+  }
+  Claim claim = 15;
+  // Positive only for an INSERT-authorized name lookup. No assignment or stages are returned.
+  uint64 resolve_authorization_revision = 16;
+}
+message RealtimePublicationStage {
+  bytes template_sha256 = 1;
+  string version_id = 2;
+  message Terminal {
+    bytes stage_sha256 = 1;
+    string worker_id = 2;
+    string domain = 3;
+    string incarnation = 4;
+    bytes request_sha256 = 5;
+    uint64 version = 6;
+    uint64 epoch = 7;
+    uint64 inserted = 8;
+  }
+  Terminal terminal = 3;
+  bytes pending_request_sha256 = 4;
+}
+message RealtimeEventPublicationObservation {
+  ReadRealtimeEventPublicationRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  uint64 generation = 5;
+  string uri = 6;
+  bytes scope_sha256 = 7;
+  bytes schema_sha256 = 8;
+  LanceClosedDataFile manifest = 9;
+  LanceClosedDataFile merged_data = 10;
+  string store = 11;
+  bytes seal = 12;
+  repeated RealtimePublicationStage stages = 13;
+  uint64 maximum_bytes = 14;
+  string allocation = 15;
+  uint64 term = 16;
+  string table_id = 17;
+  bytes table_uuid = 18;
+  bytes membership = 19;
+  uint64 rows = 20;
+  LanceClosedDataFile transaction = 21;
+}
+message ReadRealtimeEventPublicationResponse {
+  oneof result {
+    RealtimeEventPublicationObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
 message ReadRealtimeEventSlotRequest {
   ReadRoute route = 1;
   string coordinator_id = 2;
@@ -1949,6 +2524,227 @@ message RealtimeEventSlotObservation {
 message ReadRealtimeEventSlotResponse {
   oneof result {
     RealtimeEventSlotObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+// Exact ordinary file within its original external-write task. Observation never admits I/O.
+message ReadLanceOrdinarySlotRequest {
+  ReadRoute route = 1;
+  string coordinator_id = 2;
+  string incarnation = 3;
+  bytes seal_sha256 = 4;
+  bytes template_sha256 = 5;
+  AnchorInstant absolute_deadline = 6;
+  uint32 allocation_index = 7;
+  bool include_data = 8;
+}
+message LanceClosedDataFile {
+  string object_key = 1;
+  uint64 size_bytes = 2;
+  string version_id = 3;
+  bytes sha256 = 4;
+}
+message LanceOrdinarySlotObservation {
+  ReadLanceOrdinarySlotRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  bytes reservation = 5;
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    RESERVED = 1;
+    STARTED = 2;
+    ACKNOWLEDGED = 3;
+    VERIFIED = 4;
+  }
+  Phase phase = 6;
+  optional string version_id = 7;
+  repeated LanceClosedDataFile data = 8;
+}
+message ReadLanceOrdinarySlotResponse {
+  oneof result {
+    LanceOrdinarySlotObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+// Exclusive cursor by stable table UUID and head revision, or an exact original query.
+message ReadGeneratedWorkRequest {
+  ReadRoute route = 1;
+  CoordinatorProcessFence holder = 2;
+  optional int64 epoch = 3;
+  string tenant = 4;
+  optional bytes after = 5;
+  optional string query = 6;
+  AnchorInstant absolute_deadline = 7;
+}
+message GeneratedPublication {
+  // 1 reserved, 2 transfer entered, 3 acknowledged, 4 verified, 5 published.
+  uint32 phase = 1;
+  uint64 revision = 2;
+  bytes build_sha256 = 3;
+  uint32 provider = 4;
+  bytes scope_sha256 = 5;
+  string object_key = 6;
+  int64 size_bytes = 7;
+  bytes content_sha256 = 8;
+  optional bytes start_sha256 = 9;
+  optional string version = 10;
+}
+message GeneratedWorkEntry {
+  string query = 1;
+  string principal = 2;
+  string catalog = 3;
+  string catalog_incarnation = 4;
+  uint64 catalog_revision = 5;
+  string schema = 6;
+  string table = 7;
+  bytes table_uuid = 8;
+  uint64 head_revision = 9;
+  bytes proposal_sha256 = 10;
+  bytes fingerprint = 11;
+  bytes declaration_sha256 = 12;
+  bytes metadata_sha256 = 13;
+  uint64 snapshot_id = 14;
+  GeneratedPublication publication = 15;
+}
+message GeneratedWorkPage {
+  ReadGeneratedWorkRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  uint64 authorization_revision = 5;
+  repeated GeneratedWorkEntry entries = 6;
+  optional bytes next = 7;
+}
+message ReadGeneratedWorkResponse {
+  oneof result {
+    GeneratedWorkPage page = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// Resolve one exact managed Lance column declaration under the current tenant ACL.
+message ReadLanceDeclarationRequest {
+  ReadRoute route = 1;
+  string coordinator_id = 2;
+  string incarnation = 3;
+  string tenant = 4;
+  string principal = 5;
+  uint64 authorization_revision = 6;
+  string catalog = 7;
+  string catalog_incarnation = 8;
+  uint64 catalog_revision = 9;
+  string schema = 10;
+  string table = 11;
+  // Omit all three identity fields to resolve the current authorized name.
+  // Supplying any requires an exact match on all three in the same read view.
+  bytes table_uuid = 12;
+  string physical_id = 13;
+  string dataset_uri = 14;
+  AnchorInstant absolute_deadline = 15;
+  // Both fields pin a previously observed physical head. Selects the issuing writer's
+  // authorized immutable DATA members only. Not accepted by namespace or maintenance calls.
+  uint64 original_version = 16;
+  bytes original_fingerprint = 17;
+}
+message ReadLanceMaintenanceSourceRequest {
+  ReadLanceDeclarationRequest selection = 1;
+  bytes run_uuid = 2;
+  int64 table_epoch = 3;
+  int64 execution_fence = 4;
+  bytes catalog_sha256 = 5;
+  bytes table_sha256 = 6;
+  bytes security_sha256 = 7;
+}
+message LanceDeclarationObservation {
+  ReadLanceDeclarationRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  bytes declaration = 5;
+  uint64 generation = 6;
+  uint64 head_revision = 7;
+  uint64 version = 8;
+  uint64 row_count = 9;
+  bytes schema_sha256 = 10;
+  bytes declaration_sha256 = 11;
+  bytes table_uuid = 12;
+  string physical_id = 13;
+  string dataset_uri = 14;
+  bytes exact_storage_scope_sha256 = 15;
+  // Present together on an ordinary SDK head, absent on an empty declaration.
+  LanceClosedDataFile manifest = 16;
+  bytes commit_fingerprint = 17;
+  // Format payload rebuilt from the original declaration and this exact head.
+  bytes head_payload_sha256 = 18;
+  // Present only for the dedicated maintenance method. No partial pages.
+  ReadLanceMaintenanceSourceRequest maintenance = 19;
+  repeated LanceClosedDataFile data_files = 20;
+}
+// Exact owner lookup. Neither a guessed fingerprint nor a current table name is a grant.
+message ReadLanceBlobAcceptanceRequest {
+  ReadLanceDeclarationRequest selection = 1;
+  oneof original {
+    bytes fingerprint = 2;
+    string execution_id = 3;
+  }
+  uint64 version = 4;
+}
+message LanceBlobAcceptance {
+  ReadLanceBlobAcceptanceRequest original = 1;
+  bytes fingerprint = 2;
+  string execution_id = 3;
+  uint64 rows = 4;
+  optional uint32 blob_field_id = 5;
+  string dataset_uri = 6;
+  bytes storage_scope_sha256 = 7;
+  bytes manifest_sha256 = 8;
+  bool current_head = 9;
+  RaftLogId applied = 10;
+  AnchorInstant observed_at = 11;
+  AnchorInstant observation_expires_at = 12;
+}
+message ReadLanceBlobAcceptanceResponse {
+  oneof result {
+    LanceBlobAcceptance observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+// An exact namespace precondition. The table field must be empty for schema operations.
+message ReadLanceNamespaceRequest {
+  ReadLanceDeclarationRequest selection = 1;
+  enum Purpose {
+    UNSPECIFIED = 0;
+    CREATE_SCHEMA = 1;
+    DROP_SCHEMA = 2;
+    DROP_EMPTY_TABLE = 3;
+    CREATE_TABLE = 4;
+  }
+  Purpose purpose = 2;
+}
+message LanceNamespaceObservation {
+  ReadLanceNamespaceRequest original = 1;
+  uint64 generation = 2;
+  bool live = 3;
+  message Table {
+    bytes uuid = 1;
+    bytes declaration_sha256 = 2;
+    uint64 version = 3;
+  }
+  Table table = 4;
+  RaftLogId applied = 5;
+  AnchorInstant observed_at = 6;
+  AnchorInstant observation_expires_at = 7;
+}
+message ReadLanceNamespaceResponse {
+  oneof result {
+    LanceNamespaceObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+message ReadLanceDeclarationResponse {
+  oneof result {
+    LanceDeclarationObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
   }
 }

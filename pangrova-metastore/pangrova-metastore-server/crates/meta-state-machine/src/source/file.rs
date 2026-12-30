@@ -2,6 +2,8 @@
 //! Only the existing source-publication transaction owns these bounded cells;
 //! no provider I/O, credentials or per-object facts are recorded here.
 use super::{err, Selected};
+mod directory;
+mod identity;
 pub(super) mod registry;
 use meta_protocol::{
     command::InstantValue,
@@ -139,11 +141,10 @@ fn plan_file_space(
                 name: name.clone(),
                 file_space_id: id,
             };
+            let mut cells = identity::assign(selected, index, true)?;
+            cells.push(SourceCell::FileSpace(Box::new(state.clone())));
             Ok(Ok(FileRegistryPlan {
-                cells: vec![
-                    SourceCell::FileSpace(Box::new(state.clone())),
-                    SourceCell::FileSpaceName(Box::new(index)),
-                ],
+                cells,
                 deletes: Vec::new(),
                 outcome: SourceOutcome::FileSpace {
                     action: action.tag(),
@@ -209,7 +210,17 @@ fn plan_file_space(
             }
             Ok(Ok(FileRegistryPlan {
                 cells: vec![SourceCell::FileSpace(Box::new(current.clone()))],
-                deletes: Vec::new(),
+                deletes: if current.space_type == FileSpaceType::Stage
+                    && matches!(
+                        mutation,
+                        FileSpaceMutation::SetLocation(_)
+                            | FileSpaceMutation::SetStorageProfile(_)
+                            | FileSpaceMutation::SetDirectoryEnabled(false)
+                    ) {
+                    directory::remove(selected, &current.id)?
+                } else {
+                    Vec::new()
+                },
                 outcome: SourceOutcome::FileSpace {
                     action: action.tag(),
                     space: Some(Box::new(current)),
@@ -258,11 +269,11 @@ fn plan_file_space(
                 name: new_name.clone(),
                 file_space_id: current.id,
             };
+            identity::live(selected, &current)?;
+            let mut cells = identity::assign(selected, index, false)?;
+            cells.push(SourceCell::FileSpace(Box::new(current.clone())));
             Ok(Ok(FileRegistryPlan {
-                cells: vec![
-                    SourceCell::FileSpace(Box::new(current.clone())),
-                    SourceCell::FileSpaceName(Box::new(index)),
-                ],
+                cells,
                 deletes: vec![old_name_key],
                 outcome: SourceOutcome::FileSpace {
                     action: action.tag(),
@@ -303,9 +314,13 @@ fn plan_file_space(
             {
                 return Err(err("dropped file space lacks selected preimages"));
             }
+            let mut deletes = vec![state_key, name_key];
+            if current.space_type == FileSpaceType::Stage {
+                deletes.extend(directory::remove(selected, &current.id)?);
+            }
             Ok(Ok(FileRegistryPlan {
-                cells: Vec::new(),
-                deletes: vec![state_key, name_key],
+                cells: vec![identity::retire(selected, &current)?],
+                deletes,
                 outcome: SourceOutcome::FileSpace {
                     action: action.tag(),
                     space: Some(Box::new(current)),

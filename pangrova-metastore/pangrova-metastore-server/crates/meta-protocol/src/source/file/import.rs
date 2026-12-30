@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The immutable Stage request is never a provider observation or an execution grant.
 use super::*;
+mod copies;
+mod copy;
+pub mod directory;
+pub mod exact;
+pub use copy::*;
+mod intake;
+pub use intake::*;
 mod discovery;
+pub use copies::*;
 mod preparation;
+mod publication;
 use crate::index::Hash;
 use crate::source::{
     acl::TableIdentity,
@@ -10,6 +19,7 @@ use crate::source::{
 };
 pub use discovery::*;
 pub use preparation::*;
+pub use publication::*;
 
 pub const TAG: u8 = 83;
 pub const MAX_SUBMISSION: usize = 48 * 1024;
@@ -103,6 +113,7 @@ pub struct Submission {
     pub paths: Vec<Path>,
     /// Includes exact managed column, physical identity, backend, publication mode and ordered selection.
     canonical: Vec<u8>,
+    header: usize,
 }
 impl Submission {
     pub fn bytes(&self) -> &[u8] {
@@ -136,6 +147,7 @@ impl Submission {
         let backend = hash(&mut r)?;
         require_hash(&backend)?;
         let exact = flag(&mut r)?;
+        let header = canonical.len() - r.rest.len() + 1;
         let paths = selection(&mut r)?;
         r.finish()?;
         Ok(Self {
@@ -156,6 +168,7 @@ impl Submission {
             backend,
             paths,
             canonical,
+            header,
         })
     }
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -193,7 +206,12 @@ impl Intent {
             framed(p, value.as_bytes())?;
         }
         let encoded = if self.change.is_some() {
-            if self.expected == 0 {
+            if self.expected == 0
+                && !matches!(
+                    self.change.as_ref().map(|c| &c.action),
+                    Some(Action::Intake(..))
+                )
+            {
                 return Err(CodecError::Bounds);
             }
             self.expected | (1 << 63)

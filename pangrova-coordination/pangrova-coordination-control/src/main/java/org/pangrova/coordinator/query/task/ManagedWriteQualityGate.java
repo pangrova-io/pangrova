@@ -20,6 +20,12 @@ public interface ManagedWriteQualityGate {
         }
     }
 
+    /** A child import proves its durable parent and never assumes a foreground SQL session. */
+    interface Stage {
+        Publication authorizeStage(ExecutionAnchor anchor, WriteCommitEntry intent, SchemaTableName table,
+                org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.StageApproval child);
+    }
+
     boolean managed(CatalogDescriptor descriptor);
 
     Publication authorize(ExecutionAnchor anchor, SqlSessionAdmission session, WriteCommitEntry intent,

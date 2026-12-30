@@ -46,11 +46,10 @@ class CoordinatorObservabilityBootstrapTest {
                 new CoordinatorBootstrapConfig.CoreConfig(
                         "coord-obs-2", 0, CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        true, false, false, false, false, false, false, false),
+                        true, false, false, false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, null, null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
         bootstrap = new CoordinatorBootstrap(withAuthority(config));
         bootstrap.start();
 
@@ -83,11 +82,10 @@ class CoordinatorObservabilityBootstrapTest {
                 new CoordinatorBootstrapConfig.CoreConfig(
                         "coord-obs-4", 0, CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        true, false, false, false, false, false, false, false),
+                        true, false, false, false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, null, obsCfg);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, obsCfg);
         bootstrap = new CoordinatorBootstrap(withAuthority(config));
         bootstrap.start();
 

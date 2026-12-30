@@ -25,8 +25,6 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `coordinator.shuffle.endpoints` | `""` | Comma-separated `host:port`; required for `REMOTE` |
 | `coordinator.worker.heartbeat-timeout` | `"30s"` | Worker liveness timeout |
 | `coordinator.worker.max-retry` | `3` | Task dispatch retries per worker |
-| `metadata.enabled` | `true` | Enable the metadata module |
-| `metadata.jdbc-url` | — | Metadata catalog JDBC store |
 | `metadata.cache.l1-max-size` | `10000` | L1 metadata cache entries |
 | `metadata.cache.l1-ttl` | `"60s"` | L1 metadata cache TTL |
 | `meta.client.*` | — | Coordinator Meta hard membership, authoritative Worker discovery and dedicated AuthenticationIssuer/QueryJournalProvider TLS material; see [Coordinator Meta mode](coordinator.md#meta-mode) |

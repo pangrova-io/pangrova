@@ -41,8 +41,11 @@ public final class MetaCdcPartitionVector {
      * Project persisted Meta data only. Initial positions survive a later commit; progress
      * replaces only the next offset for a partition already present in the enrollment.
      */
-    static MetaCdcPartitionVector from(Optional<StreamEnrollment> enrollment,
+    public static MetaCdcPartitionVector from(Optional<StreamEnrollment> enrollment,
             Optional<StreamCommitProgress> progress) {
+        if (progress.isPresent() && (enrollment.isEmpty() || progress.orElseThrow().getPointsCount() == 0)) {
+            throw new IllegalStateException("Invalid CDC committed checkpoint");
+        }
         var originalRows = new HashMap<TopicPartitionOffset, StreamInitialOffset>();
         var initial = new HashMap<TopicPartitionOffset, CdcInitialPosition>();
         var next = new HashMap<TopicPartitionOffset, Long>();

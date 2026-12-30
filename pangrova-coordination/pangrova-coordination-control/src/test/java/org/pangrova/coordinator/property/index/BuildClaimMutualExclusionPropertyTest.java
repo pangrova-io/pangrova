@@ -26,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * at most one tryClaim returns true. After release, a new tryClaim succeeds.</p>
  *
  * <p>Checks the concurrency semantics of a test-only claim implementation.
- * PostgreSQL ownership is verified separately against the real backend.</p>
+ * This fixture measures process-local contention.</p>
  *
  * <p><b>Validates: Requirement 1.5 (Design Property 1)</b></p>
  */

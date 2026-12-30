@@ -17,7 +17,9 @@
 #   Velox in-memory cache          32 GB   (worker.native.cache.memory-bytes)
 #   Velox SSD cache               200 GB  (worker.native.cache.ssd-bytes)
 #
-# All keys below are defined in WorkerOptions (pangrova-config).
+# Configure the required MetaServer Root route and dedicated Worker identity
+# before launch. Use meta.client.worker.certificate-chain, private-key and
+# enrollment-ready-directory for this Worker only.
 # See docs/configuration/worker.md for the full reference.
 # ============================================================
 
@@ -44,7 +46,7 @@ worker:
   # the load balancer VIP (Coordinator HA handles leader routing).
   coordinator-url: "${PANGROVA_COORDINATOR_URL}"
 
-  # How often this Worker sends a heartbeat to the Coordinator.
+  # Interval for Worker telemetry. MetaServer owns membership and lease renewal.
   # Must be < Coordinator.worker.heartbeat-timeout (typically ÷ 3).
   heartbeat-interval: "10s"
 

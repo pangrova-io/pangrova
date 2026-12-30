@@ -21,11 +21,7 @@ import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.coordinator.testinfra.QueryManagerTestContexts;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
-import org.pangrova.persistence.query.api.state.StateJournalConfig;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
@@ -219,15 +215,14 @@ class QueryManagerLineageTest {
 
     @Test
     @org.junit.jupiter.api.Tag("integration")
-    void internalExecutionFailureBeforeDispatchPersistsLineageAndDrains() throws java.sql.SQLException {
+    void internalExecutionFailureBeforeDispatchPersistsLineageAndDrains() throws java.io.IOException {
         var capturedEvents = new CopyOnWriteArrayList<LineageEvent>();
         emitter = new LineageEventEmitter(new CapturingLineageBackend(capturedEvents));
         var session = session("mat-refresh-missing-catalog");
-        var db = SharedPostgresContainer.migratedDataSource("lineage_internal");
-        try (var owner = new HighAvailabilityCoordinationService(
-                new InMemoryDistributedLease(), new JdbcExecutionAnchorStore(db));
-                var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(10, 16, 1024))) {
-            var manager = buildQueryManagerWithLineage(emitter, journal);
+        try (var store = new QueryTerminalJournalFixture();
+                var owner = new HighAvailabilityCoordinationService(
+                        new InMemoryDistributedLease(), store.anchors())) {
+            var manager = buildQueryManagerWithLineage(emitter, store.journal());
             owner.start("lineage-local");
             manager.setLocalCoordinatorId("lineage-local");
             orchestrator.setOwnershipTracking(owner, "lineage-local");

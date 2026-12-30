@@ -66,7 +66,7 @@ class TransportServerTlsOwnerIntegrationTest {
                     identity.certificateChain(), identity.privateKey(), authority.root(), "localhost");
             var configuration = new CoordinatorBootstrapConfig(base.core(), base.featureFlags(), base.query(),
                     new CoordinatorBootstrapConfig.TransportConfig(0, 1024 * 1024, "localhost", tls),
-                    base.workerHealth(), base.metadataJdbcConfig(), base.securityConfig(),
+                    base.workerHealth(), base.securityConfig(),
                     base.observabilityBootstrapConfig());
             var started = ControlPlaneResultTransportBootstrap.start(configuration, null, scheduler,
                     ignored -> () -> { });

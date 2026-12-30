@@ -261,10 +261,13 @@ fn child_mutate_and_resolve_bind_the_charged_parent_fence_and_tenant() {
             coordinator_work: None,
             quality_parent: Some(("parent".into(), 7)),
             query_tenant: Some(child.tenant_id.clone()),
+            publication_revision: Some(7),
         },
     };
     original.require_replay(&expected).unwrap();
-    let Some(Outcome::Anchor(value)) = receipt(original, || Ok(())).unwrap().outcome else {
+    let response = receipt(original, || Ok(())).unwrap();
+    assert_eq!(response.publication_revision, Some(7));
+    let Some(Outcome::Anchor(value)) = response.outcome else {
         panic!("missing quality ownership");
     };
     assert_eq!(value.query_tenant, Some(child.tenant_id));

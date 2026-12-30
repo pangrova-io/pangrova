@@ -4,10 +4,12 @@ import com.google.protobuf.ByteString;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
 import org.pangrova.metastore.client.MetadataConfirmedWriteRequest;
+import org.pangrova.metastore.client.StageImportAuthorityClient.Discovery;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Head;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Owner;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Page;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Step;
+import org.pangrova.metastore.client.StageImportAuthorityClient.TicketStep;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Found;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Missing;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Refused;
@@ -28,6 +30,7 @@ import java.util.UUID;
 /** Request state only. The checkpoint owner must join physical progress before reporting a runnable job. */
 final class MetaStageImportIntents implements StageImportIntents {
     private final CoordinatorMetaRuntime runtime;
+    private final java.util.concurrent.atomic.LongAdder ownedRosterReads = new java.util.concurrent.atomic.LongAdder();
 
     MetaStageImportIntents(CoordinatorMetaRuntime runtime) {
         this.runtime = Objects.requireNonNull(runtime);
@@ -45,7 +48,8 @@ final class MetaStageImportIntents implements StageImportIntents {
             if (refused.reason() == Reason.CONFLICT) {
                 // Only an already committed, byte-identical request satisfies a concurrent submission.
                 return current(submission.importId(), submission.tenantId(), submission.principal())
-                        .filter(row -> row.stored().original().equals(original)).map(Request::job)
+                        .filter(row -> row.stored().publication().intake() == null
+                                && row.stored().original().equals(original)).map(Request::job)
                         .orElseThrow(MetaStageImportIntents::denied);
             }
             throw refusal(refused.reason());
@@ -55,14 +59,16 @@ final class MetaStageImportIntents implements StageImportIntents {
 
     @Override
     public Optional<Job> find(UUID id, String tenant, String principal) {
-        return current(id, tenant, principal).map(Request::job);
+        return current(id, tenant, principal).filter(row -> row.stored().publication().intake() == null)
+                .map(Request::job);
     }
 
     @Override
     public Job cancel(UUID id, String tenant, UserIdentity identity) {
         requireActor(identity, tenant, identity.principal());
         var row = current(id, tenant, identity.principal()).orElseThrow(MetaStageImportIntents::denied);
-        if (row.stored().cancelRequested() || row.stored().aborted()) return row.job();
+        if (row.stored().publication().intake() != null) throw denied();
+        if (row.stored().cancelRequested() || row.job().terminal().isPresent()) return row.job();
         var outcome = MetaFileRegistryCall.invoke(runtime, "cancel Stage import",
                 (client, actor, deadline, workflow) -> client.stageImports().cancel(
                         actor, row.stored(), deadline, workflow));
@@ -77,6 +83,35 @@ final class MetaStageImportIntents implements StageImportIntents {
         return new Owner(anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());
     }
 
+    record Cursor(Discovery position, Submission submission) {}
+
+    Cursor discovery(UUID id, ExecutionAnchor anchor) {
+        var owner = owner(id, anchor);
+        var selected = MetaFileRegistryCall.invoke(runtime, "read Stage discovery cursor",
+                (client, actor, deadline, workflow) -> client.stageImports().discovery(
+                        id, actor, owner, deadline, workflow));
+        if (selected instanceof Rejected<Discovery> rejected) throw refusal(rejected.reason());
+        if (!(selected instanceof Found<Discovery> found)) throw denied();
+        var cursor = found.value();
+        var original = MetaStageImportSubmission.decode(cursor.original());
+        if (!original.importId().equals(id) || cursor.ordinal() > original.relativePaths().size()) throw denied();
+        return new Cursor(cursor, original);
+    }
+
+    void checkpoint(Cursor cursor, ExecutionAnchor anchor, Step step, Head head) {
+        var owner = owner(cursor.submission().importId(), anchor);
+        var changed = MetaFileRegistryCall.invoke(runtime, "checkpoint Stage discovery",
+                (client, actor, deadline, workflow) -> client.stageImports().checkpoint(
+                        actor, owner, cursor.position(), step, head, deadline, workflow));
+        if (changed instanceof Refused<Long> refused) throw refusal(refused.reason());
+    }
+
+    private final java.util.concurrent.atomic.LongAdder exactReads = new java.util.concurrent.atomic.LongAdder();
+
+    long exactReads() { return exactReads.sum(); }
+
+    long ownedRosterReads() { return ownedRosterReads.sum(); }
+
     Request owned(UUID id, ExecutionAnchor anchor) {
         var owner = owner(id, anchor);
         var selected = MetaFileRegistryCall.invoke(runtime, "read owned Stage import",
@@ -85,6 +120,7 @@ final class MetaStageImportIntents implements StageImportIntents {
         if (selected instanceof Rejected<Stored> rejected) throw refusal(rejected.reason());
         if (!(selected instanceof Found<Stored> found)) throw denied();
         var row = found.value();
+        ownedRosterReads.increment();
         var original = MetaStageImportSubmission.decode(row.original());
         if (!original.importId().equals(id)) throw denied();
         return new Request(row, MetaStageImportProgress.job(original, row, row.cancelRequested()));
@@ -98,22 +134,72 @@ final class MetaStageImportIntents implements StageImportIntents {
         if (changed instanceof Refused<Long> refused) throw refusal(refused.reason());
     }
 
-    void reserve(Request row, ExecutionAnchor anchor, ByteString preparation) {
+    MetaStageIntake intake() {
+        return new MetaStageIntake(runtime, this);
+    }
+
+    void publication(Request row, ExecutionAnchor anchor,
+            org.pangrova.metastore.client.StageImportAuthorityClient.Phase phase, ByteString evidence) {
         var owner = owner(row.job().submission().importId(), anchor);
-        var changed = MetaFileRegistryCall.invoke(runtime, "reserve Stage preparation",
-                (client, actor, deadline, workflow) -> client.stageImports().reserve(
-                        actor, owner, row.stored(), preparation, deadline, workflow));
+        var changed = MetaFileRegistryCall.invoke(runtime, "advance Stage publication",
+                (client, actor, deadline, workflow) -> client.stageImports().publication(
+                        actor, owner, row.stored(), phase, evidence, deadline, workflow));
         if (changed instanceof Refused<Long> refused) throw refusal(refused.reason());
     }
 
-    ByteString preparation(Request row, ExecutionAnchor anchor, String taskId) {
+    void ticket(Request row, ExecutionAnchor anchor, TicketStep step, ByteString preparation, ByteString evidence) {
+        var owner = owner(row.job().submission().importId(), anchor);
+        var changed = MetaFileRegistryCall.invoke(runtime, "advance Stage preparation",
+                (client, actor, deadline, workflow) -> client.stageImports().ticket(
+                        actor, owner, row.stored(), step, preparation, evidence, deadline, workflow));
+        if (changed instanceof Refused<Long> refused) throw refusal(refused.reason());
+    }
+
+    java.util.Optional<Integer> candidate(Request row, ExecutionAnchor anchor, UUID publication) {
+        var id = row.job().submission().importId();
+        var owner = owner(id, anchor);
+        var result = MetaFileRegistryCall.invoke(runtime, "find Stage candidate",
+                (client, actor, deadline, workflow) -> client.stageImports().candidate(
+                        id, actor, owner, row.stored(), publication, deadline, workflow));
+        if (result instanceof Rejected<?> rejected) throw refusal(rejected.reason());
+        if (!(result instanceof Found<java.util.Optional<Integer>> found)) throw denied();
+        return found.value();
+    }
+
+    ByteString exact(Request row, ExecutionAnchor anchor, int ordinal, Integer after) {
+        var id = row.job().submission().importId();
+        var owner = owner(id, anchor);
+        var result = MetaFileRegistryCall.invoke(runtime, "read exact Stage publication",
+                (client, actor, deadline, workflow) -> client.stageImports().exact(
+                        id, actor, owner, row.stored(), ordinal, after, deadline, workflow));
+        if (result instanceof Rejected<ByteString> rejected) throw refusal(rejected.reason());
+        if (!(result instanceof Found<ByteString> found)) throw denied();
+        exactReads.increment();
+        return found.value();
+    }
+
+    ByteString preparation(Request row, ExecutionAnchor anchor, String taskId, ByteString redeemed) {
         var id = row.job().submission().importId();
         var owner = owner(id, anchor);
         var result = MetaFileRegistryCall.invoke(runtime, "read original Stage preparation",
                 (client, actor, deadline, workflow) -> client.stageImports().preparation(
-                        id, actor, owner, row.stored(), taskId, deadline, workflow));
+                        id, actor, owner, row.stored(), taskId, redeemed, deadline, workflow));
         if (result instanceof Rejected<ByteString> rejected) throw refusal(rejected.reason());
         if (!(result instanceof Found<ByteString> found)) throw denied();
+        return found.value();
+    }
+
+    org.pangrova.metastore.client.StageImportAuthorityClient.Preparation joined(
+            Request row, ExecutionAnchor anchor, String taskId) {
+        var id = row.job().submission().importId();
+        var owner = owner(id, anchor);
+        var result = MetaFileRegistryCall.invoke(runtime, "confirm original Stage join",
+                (client, actor, deadline, workflow) -> client.stageImports().joined(
+                        id, actor, owner, row.stored(), taskId, deadline, workflow));
+        if (result instanceof Rejected<?> rejected) throw refusal(rejected.reason());
+        if (!(result instanceof Found<org.pangrova.metastore.client.StageImportAuthorityClient.Preparation> found)) {
+            throw denied();
+        }
         return found.value();
     }
 
@@ -126,7 +212,7 @@ final class MetaStageImportIntents implements StageImportIntents {
         return found.value();
     }
 
-    private Optional<Request> current(UUID id, String tenant, String principal) {
+    Optional<Request> current(UUID id, String tenant, String principal) {
         var selected = MetaFileRegistryCall.invoke(runtime, "read Stage import",
                 (client, actor, deadline, workflow) -> client.stageImports().find(
                         id, tenant, principal, deadline, workflow));
@@ -152,7 +238,7 @@ final class MetaStageImportIntents implements StageImportIntents {
         return new AccessDeniedException("Stage import requires the original authorized subject and request");
     }
 
-    private static RuntimeException refusal(Reason reason) {
+    static RuntimeException refusal(Reason reason) {
         if (reason == Reason.PERMISSION_DENIED) return denied();
         return new FileStorageException("Stage import refused by Meta: " + reason);
     }

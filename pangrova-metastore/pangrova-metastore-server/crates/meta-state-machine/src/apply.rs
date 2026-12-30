@@ -153,6 +153,7 @@ pub fn validate_command(command: &TypedCommand) -> Result<(), &'static str> {
                     .map_err(invalid)
             }
         },
+        TypedCommand::Shuffle(c) => c.intent().map(|_| ()).map_err(invalid),
         TypedCommand::TaskWindow(c) => c
             .intent()
             .and_then(|intent| intent.validate())
@@ -258,6 +259,9 @@ pub(crate) fn dispatch_command(
             batch,
             capacity,
             provider()?,
+        )),
+        TypedCommand::Shuffle(c) => corrupt(crate::shuffle::stage(
+            view, generation, previous_id, applied, c, batch, capacity,
         )),
         TypedCommand::TaskWindow(c) => corrupt(crate::task::window::stage(
             view,

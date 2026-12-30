@@ -155,6 +155,25 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
     }
 
     @Override
+    public RetainedWrite retainedWrite(UUID uuid, String root, long snapshot, Map<Integer, String> fields,
+            MetadataObject metadata, String tenant, String versionBefore) {
+        var table = original(uuid, root, metadata);
+        requireHead(table, uuid, root, snapshot, fields);
+        var current = table.currentSnapshot();
+        var marker = current.summary();
+        if (!IcebergReadBinder.currentVersion(table).token().equals(versionBefore)
+                || !tenant.equals(marker.get(IcebergDistributedCommitMarker.TENANT_ID))) {
+            throw new IllegalArgumentException("Iceberg parent belongs to a different version or tenant");
+        }
+        long base = Long.parseLong(marker.get(IcebergDistributedCommitMarker.BASE_SNAPSHOT_ID));
+        if (base != (current.parentId() == null ? -1L : current.parentId())) {
+            throw new IllegalArgumentException("Iceberg parent snapshot differs from the original write");
+        }
+        return new RetainedWrite(marker.get(IcebergDistributedCommitMarker.EXECUTION_ID),
+                marker.get(IcebergDistributedCommitMarker.FINGERPRINT), base, current.sequenceNumber());
+    }
+
+    @Override
     public long snapshotSequence(ConnectorReadSelection selected) {
         if (!(selected.handle() instanceof Declaration declaration)) {
             throw new IllegalArgumentException("Not an original managed Iceberg declaration");

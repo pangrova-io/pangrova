@@ -93,11 +93,13 @@ public final class IndexAuthorityClient {
         }
     }
 
-    public record Row(UUID id, int generation, Definition definition, Instant created, Instant updated) {}
+    public record Row(UUID id, int generation, Definition definition, Instant created, Instant updated,
+            Optional<Long> activeRevision) {}
 
     public sealed interface Selection permits Directory, Refused {}
 
-    public record Directory(Scope scope, UUID tableUuid, long revision, List<Row> rows, Instant expires)
+    public record Directory(Scope scope, UUID tableUuid, long revision, List<Row> rows, Instant expires,
+            Optional<IndexPublication> publication)
             implements Selection {
         public Directory {
             rows = List.copyOf(rows);
@@ -130,13 +132,27 @@ public final class IndexAuthorityClient {
 
     /** Read one table-scoped, authorization-bound directory from a single Meta view. */
     public Selection read(Scope scope, Instant deadline, MetaCallDeadline workflow) {
+        return read(scope, Optional.empty(), deadline, workflow);
+    }
+
+    public record Generation(UUID index, int generation) {
+        public Generation {
+            if (generation < 0 || index.equals(new UUID(0, 0))) throw invalid("Invalid index generation");
+        }
+    }
+
+    public Selection read(Scope scope, Optional<Generation> detail, Instant deadline, MetaCallDeadline workflow) {
         workflow.limit(deadline);
         var request = ReadIndexDirectoryRequest.newBuilder().setRoute(route)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setTenant(scope.tenant())
                 .setPrincipal(scope.principal()).setAuthorizationRevision(scope.authorizationRevision())
                 .setCatalog(scope.catalog()).setCatalogIncarnation(scope.incarnation())
-                .setCatalogRevision(scope.catalogRevision()).setSchema(scope.schema()).setTable(scope.table()).build();
-        var response = MetaClient.unary(channel, READ, request, 64 * 1024, workflow);
+                .setCatalogRevision(scope.catalogRevision()).setSchema(scope.schema()).setTable(scope.table());
+        detail.ifPresent(id -> request.setPublicationIndex(ByteString.copyFrom(encode(out -> {
+            out.writeLong(id.index().getMostSignificantBits());
+            out.writeLong(id.index().getLeastSignificantBits());
+        }))).setPublicationGeneration(id.generation()));
+        var response = MetaClient.unary(channel, READ, request.build(), 64 * 1024, workflow);
         if (response.hasUnavailable()) {
             return new Refused(SourceAuthorityChecks.requireReason(response.getUnavailable()));
         }
@@ -156,10 +172,31 @@ public final class IndexAuthorityClient {
         var names = new HashSet<String>();
         var rows = observed.getRowsList().stream().map(raw -> {
             var row = decode(raw, at);
+            if (row.activeRevision().isPresent() && (row.activeRevision().orElseThrow() <= 0
+                    || row.activeRevision().orElseThrow() > observed.getApplied().getIndex())) {
+                throw invalid("Index publication outside observed revision");
+            }
             if (!ids.add(row.id()) || !names.add(row.definition().name())) throw invalid("Duplicate index identity");
             return row;
         }).toList();
-        return new Directory(scope, uuid(observed.getTableUuid()), observed.getDirectoryRevision(), rows, expiry);
+        Optional<IndexPublication> selected = Optional.empty();
+        if (observed.hasPublication()) {
+            var expected = detail.orElseThrow(() -> invalid("Unrequested publication"));
+            var proof = observed.getPublication();
+            var content = IndexPublication.decode(proof.getPublicationBody());
+            var published = MetaWireCodec.decodeInstant(proof.getPublishedAt());
+            var row = rows.stream().filter(r -> r.id().equals(content.id())).findFirst().orElseThrow();
+            if (!content.id().equals(expected.index()) || content.generation() != expected.generation()
+                    || content.generation() > row.generation() || content.kind() != row.definition().type()
+                    || proof.getRevision() <= 0 || proof.getRevision() > observed.getApplied().getIndex()
+                    || !proof.hasPublishedAt() || published.isAfter(at) || published.isBefore(row.created())
+                    || proof.getActive() != row.activeRevision().filter(v -> v == proof.getRevision()).isPresent()
+                    || proof.getActive() && !row.definition().snapshot().equals(content.snapshot())) {
+                throw invalid("Wrong publication identity or read cut");
+            }
+            selected = Optional.of(new IndexPublication(content, proof.getRevision(), published, proof.getActive()));
+        }
+        return new Directory(scope, uuid(observed.getTableUuid()), observed.getDirectoryRevision(), rows, expiry, selected);
     }
 
     private static Row decode(IndexDefinitionObservation value, Instant at) {
@@ -175,7 +212,8 @@ public final class IndexAuthorityClient {
         var updated = MetaWireCodec.decodeInstant(value.getUpdatedAt());
         if (!value.hasGeneration() || value.getGeneration() < 0 || !value.hasCreatedAt() || !value.hasUpdatedAt()
                 || created.isAfter(updated) || updated.isAfter(at)) throw invalid("Invalid index timestamps");
-        return new Row(uuid(value.getIndexId()), value.getGeneration(), definition, created, updated);
+        return new Row(uuid(value.getIndexId()), value.getGeneration(), definition, created, updated,
+                value.hasActiveRevision() ? Optional.of(value.getActiveRevision()) : Optional.empty());
     }
 
     private static UUID uuid(ByteString value) {

@@ -511,7 +511,7 @@ final class TrainingDatasetSourceRetention {
         var descriptor = deployment.descriptor();
         var exact = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(), descriptor.revision());
         String tenant = connector.getProperties().get("tenant_id");
-        var observed = requirePaimonAuthority().observe(exact, tenant, selector.name().schema(),
+        var observed = requirePaimonAuthority().observe(exact, tenant, connector.getUser(), selector.name().schema(),
                 selector.name().table(), Long.parseLong(selector.snapshot()));
         if (!exact.equals(observed.publication().root().deployment())
                 || !tenant.equals(observed.publication().root().tenant())) {
@@ -698,9 +698,6 @@ final class TrainingDatasetSourceRetention {
         var authority = requirePaimonAuthority();
         var owner = SnapshotPinOwner.fromId(hold.owner());
         authority.pin(publication, owner);
-        if (!publication.equals(authority.restore(publication.reference(), owner))) {
-            throw new IllegalStateException("Paimon retained publication changed after owner admission");
-        }
         context.deployment().verifyCurrent();
     }
 

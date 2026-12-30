@@ -49,7 +49,7 @@ fn request_and_receipt_bind_every_original_byte() {
         meta_common::hex::encode_lower(&hash),
         "bc0552286fd208053a4d67a3c9efed529088a23a13e955a89f65bda6bf090e0f"
     );
-    let request = SourceIntent::StageImport(Box::new(i.clone()));
+    let request = SourceIntent::StageImport(Box::new(import::Request::Mutation(i.clone())));
     let mut body = request.encode_body().unwrap();
     assert_eq!(SourceIntent::decode_body(64, &body).unwrap(), request);
     body.push(0);
@@ -136,7 +136,7 @@ fn only_ordered_immutable_heads_can_seal_and_cancellation_cannot_publish() {
             owner.execution_id,
             "stage-import:01010101-0101-0101-0101-010101010101"
         );
-        let q = SourceIntent::StageImport(Box::new(x.clone()));
+        let q = SourceIntent::StageImport(Box::new(import::Request::Mutation(x.clone())));
         assert_eq!(
             SourceIntent::decode_body(64, &q.encode_body().unwrap()).unwrap(),
             q
@@ -416,7 +416,7 @@ fn preparation_binds_the_original_worker_source_and_committed_endpoint() {
         epoch_second: 10,
         nano: 0,
     });
-    let mut body = SourceIntent::StageImport(Box::new(i.clone()))
+    let mut body = SourceIntent::StageImport(Box::new(import::Request::Mutation(i.clone())))
         .encode_body()
         .unwrap();
     let at = body.len() - i.original.bytes().len() - 10;
@@ -425,10 +425,14 @@ fn preparation_binds_the_original_worker_source_and_committed_endpoint() {
     body.push(6);
     body.extend((data.len() as u16).to_be_bytes());
     body.extend(data.clone());
+    body.extend([7; 32]);
     let decoded = SourceIntent::decode_body(64, &body).unwrap();
     assert_eq!(decoded.encode_body().unwrap(), body);
     let SourceIntent::StageImport(intent) = decoded else {
         panic!("lost original")
+    };
+    let import::Request::Mutation(intent) = *intent else {
+        panic!("lost change")
     };
     let task = preparation(&intent).unwrap();
     assert_eq!(task.require_manifest(&job), Ok(9));
@@ -438,12 +442,225 @@ fn preparation_binds_the_original_worker_source_and_committed_endpoint() {
         SourceCell::decode(&cell.encode(13).unwrap()).unwrap(),
         (13, cell)
     );
-    let mut worker=registry::WorkerRegistration{
-        host:"worker-host".into(),identity:task.identity.clone(),http_port:8080,copy_tls_port:8443,
-        data_locality:vec![],rack_id:None,transport_port:8081,protocol_version:2,result_port:8082,
-        shuffle:None,cdc_ingest_supported:false,
-        stage:Some(registry::StagePreparation{mode:registry::StageMode::GovernedContent,backend_scope:[5;32],max_source_bytes:9,allowed_mime_types:vec!["application/octet-stream".into()]}),
-        capability_inventory:hex("0a4408021a20f2c3a8c15e062f0d6cb82aaf8d9a5753040f11fe358a0773b4d90546ddf0ed1d221e61692d6e61746976652d66756e6374696f6e2d7265736f757263652d7233"),
+    let Ok(issued) = step(Some((12, job.clone())), &intent, [7; 32], 0) else {
+        panic!("issue refused")
+    };
+    assert!(step(Some((12, issued.clone())), &intent, [7; 32], 0).is_err());
+    let row = SourceCell::StageImport(issued);
+    let (_, SourceCell::StageImport(recovered)) =
+        SourceCell::decode(&row.encode(13).unwrap()).unwrap()
+    else {
+        panic!("open lost")
+    };
+    let mut redeem = intent.clone();
+    redeem.expected = 13;
+    let change = |nonce| {
+        Some(import::Change {
+            fence: 11,
+            action: import::Action::Redeem(Box::new(task.clone()), nonce),
+        })
+    };
+    redeem.change = change([8; 32]);
+    assert!(step(Some((13, recovered.clone())), &redeem, [7; 32], 0).is_err());
+    redeem.change = change([7; 32]);
+    let Ok(redeemed) = step(Some((13, recovered)), &redeem, [7; 32], 0) else {
+        panic!("redemption refused")
+    };
+    assert!(redeemed.progress.open.as_ref().unwrap().redeemed);
+    redeem.expected = 14;
+    assert!(step(Some((14, redeemed.clone())), &redeem, [7; 32], 0).is_err());
+    redeem.change = Some(import::Change {
+        fence: 11,
+        action: import::Action::Finish(Box::new(task.clone()), import::Completion::Drained(vec![])),
+    });
+    assert!(step(Some((14, redeemed.clone())), &redeem, [7; 32], 0).is_err());
+
+    // Java V2 result generated with the original seal. There is no separate
+    // physical "joined" commit to lose between the task row and the job.
+    let result=hex(concat!(
+        "0ad2010a3173746167652d696d706f72743a30313031303130312d303130312d303130312d303130312d3031303130",
+        "3130313031303120013081808080103a3173746167652d736f757263652d31313131313131312d313131312d313131",
+        "312d313131312d31313131313131313131313140064a120a05636f6f7264120770726f63657373180b524c0a243232",
+        "3232323232322d323232322d323232322d323232322d323232323232323232323232122433333333333333332d3333",
+        "33332d333333332d333333332d333333333333333333333333122408011220159a160aa19d5e0543cbc74f4c1e9ba8",
+        "5f3101a30dba2759573f118f4fcd899e1a0020012a8d030a027631120f73333a2f2f6275636b65742f6b65791a4061",
+        "6261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616220092a40653964613836643335316366396137363432643863353031393563",
+        "3366343636323230393131613135633137373830396264313136316135316538633566323432d50170616e67726f76",
+        "612d626c6f623a2f2f76322f6539646138366433353163663961373634326438633530313935633366343636323230",
+        "39313161313563313737383039626431313631613531653863356632342f6364636463646364636463646364636463",
+        "6463646364636463646364636463646364636463646364636463646364636463646364636463646364636463646364",
+        "2f61626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261623a186170706c69636174696f6e2f6f637465742d73747265616d",
+
+    ));
+    let finish = |raw: Vec<u8>| {
+        let mut commit = redeem.clone();
+        commit.change = Some(import::Change {
+            fence: 11,
+            action: import::Action::Finish(Box::new(task.clone()), import::Completion::Joined(raw)),
+        });
+        commit
+    };
+    let mut changed = result.clone();
+    let index = changed.windows(2).position(|w| w == b"v1").unwrap();
+    changed[index + 1] = b'2';
+    assert!(step(Some((14, redeemed.clone())), &finish(changed), [7; 32], 0).is_err());
+    let commit = finish(result.clone());
+    assert!(step(Some((14, redeemed.clone())), &commit, [7; 32], 0).is_err());
+    let receipt = import::CopyEvidence {
+        content: [0xab; 32],
+        capability: None,
+    };
+    let proof = import::CopyEvidence {
+        content: [0xab; 32],
+        capability: Some([0xcd; 32]),
+    };
+    let mut page = import::CopyPage::empty(task.import_id, 0);
+    assert!(page.record(&task, &proof).is_err());
+    let record = |nonce, copy| {
+        let mut i = redeem.clone();
+        i.change = Some(import::Change {
+            fence: 11,
+            action: import::Action::Record(Box::new(task.clone()), nonce, copy),
+        });
+        i
+    };
+    assert!(step(
+        Some((14, redeemed.clone())),
+        &record([8; 32], receipt.clone()),
+        [7; 32],
+        0
+    )
+    .is_err());
+    let prepared = step(
+        Some((14, redeemed)),
+        &record([7; 32], receipt.clone()),
+        [7; 32],
+        0,
+    )
+    .unwrap_or_else(|_| panic!("prepare refused"));
+    page.record(&task, &receipt).unwrap();
+    page.require_job(&prepared).unwrap();
+    let done = import::Completion::Joined(result.clone());
+    assert!(page.require_join(&task, &done).is_err());
+    let mut altered = proof.clone();
+    altered.content = [8; 32];
+    assert!(page.record(&task, &altered).is_err());
+    page.record(&task, &proof).unwrap();
+    altered = proof.clone();
+    altered.capability = Some([4; 32]);
+    assert!(page.record(&task, &altered).is_err());
+    let verified = step(Some((14, prepared)), &record([7; 32], proof), [7; 32], 0)
+        .unwrap_or_else(|_| panic!("verify refused"));
+    page.require_job(&verified).unwrap();
+    page.require_join(&task, &done).unwrap();
+    let mut other = task.clone();
+    other.task.push('x');
+    assert!(page.require_join(&other, &done).is_err());
+    let Ok(closed) = step(Some((14, verified)), &commit, [7; 32], 0) else {
+        panic!("valid join refused")
+    };
+    assert!(closed.progress.open.is_none());
+    assert_eq!(closed.progress.joined, [1]);
+    page.require_job(&closed).unwrap();
+    let copies = SourceCell::StageCopyPage(Box::new(page));
+    assert_eq!(
+        SourceCell::decode(&copies.encode(15).unwrap()).unwrap(),
+        (15, copies)
+    );
+    let binding = import::Binding {
+        child: "11111111-1111-1111-1111-111111111111".to_owned(),
+        rows: [5; 32],
+        sql: [6; 32],
+        base: 2,
+    };
+    let mut delivery = closed.clone();
+    let now = InstantValue {
+        epoch_second: 21,
+        nano: 0,
+    };
+    let bind = import::Action::Bind(binding);
+    assert!(work::advance(&mut delivery, &import::Action::Start, now).is_err());
+    assert!(work::advance(&mut delivery, &bind, now).is_ok());
+    assert!(work::advance(&mut delivery, &bind, now).is_err());
+    assert!(work::advance(&mut delivery, &import::Action::Start, now).is_ok());
+    assert!(work::advance(&mut delivery, &import::Action::Start, now).is_err());
+    let owner = commit.owner().unwrap();
+    let edge = import::ChildOwner::selected(&delivery, owner.clone()).unwrap();
+    let mut wrong = owner.clone();
+    wrong.execution_id = import::execution(&[3; 16]);
+    assert!(import::ChildOwner::selected(&delivery, wrong).is_err());
+    let mut changed_rows = delivery.clone();
+    changed_rows
+        .progress
+        .lifecycle
+        .binding
+        .as_mut()
+        .unwrap()
+        .rows = [2; 32];
+    let changed = import::ChildOwner::selected(&changed_rows, owner).unwrap();
+    assert_ne!(edge.request, changed.request);
+    assert_eq!(edge.key(1), changed.key(1));
+    let cell = SourceCell::StageChild(Box::new(edge));
+    assert_eq!(
+        SourceCell::decode(&cell.encode(19).unwrap()).unwrap(),
+        (19, cell)
+    );
+    let root = import::Accepted {
+        fingerprint: [3; 32],
+        snapshot: [8; 32],
+    };
+    assert!(work::advance(&mut delivery, &import::Action::Publish(root), now).is_ok());
+    assert!(delivery.pending(20).is_none());
+    let published = SourceCell::StageImport(delivery);
+    assert_eq!(
+        SourceCell::decode(&published.encode(20).unwrap()).unwrap(),
+        (20, published)
+    );
+    let row = SourceCell::StageImport(closed);
+    let (_, SourceCell::StageImport(recovered)) =
+        SourceCell::decode(&row.encode(15).unwrap()).unwrap()
+    else {
+        panic!("lost confirmation")
+    };
+    assert!(recovered.progress.joined(0));
+    let mut retry = intent.clone();
+    retry.expected = 15;
+    assert!(step(Some((15, recovered.clone())), &retry, [7; 32], 0).is_err());
+    assert!(step(Some((15, recovered.clone())), &commit, [7; 32], 0).is_err());
+    let mut complete = task.clone();
+    complete.completed = Some(import::Completion::Joined(result));
+    assert!(complete.require_manifest(&job).is_err());
+    assert_eq!(complete.require_manifest(&recovered), Ok(9));
+    let row = SourceCell::StagePreparation(Box::new(complete));
+    assert_eq!(
+        SourceCell::decode(&row.encode(15).unwrap()).unwrap(),
+        (15, row)
+    );
+
+    let mut worker = registry::WorkerRegistration {
+        host: "worker-host".into(),
+        identity: task.identity.clone(),
+        http_port: 8080,
+        copy_tls_port: 8443,
+        data_locality: vec![],
+        rack_id: None,
+        transport_port: 8081,
+        protocol_version: 2,
+        result_port: 8082,
+        shuffle: None,
+        cdc_ingest_supported: false,
+        stage: Some(registry::StagePreparation {
+            mode: registry::StageMode::GovernedContent,
+            backend_scope: [5; 32],
+            max_source_bytes: 9,
+            allowed_mime_types: vec!["application/octet-stream".into()],
+        }),
+        capability_inventory: hex(concat!(
+            "0a4408021a20f2c3a8c15e062f0d6cb82aaf8d9a5753040f11fe358a0773b4d90546ddf0ed",
+            "1d221e61692d6e61746976652d66756e6374696f6e2d7265736f757263652d7233"
+        )),
     };
     assert!(task.eligible(&job.original, &worker, 9));
     worker.copy_tls_port += 1;
@@ -457,4 +674,275 @@ fn preparation_binds_the_original_worker_source_and_committed_endpoint() {
     assert!(step(Some((12, job)), &intent, [7; 32], 0).is_err());
     body.pop();
     assert!(SourceIntent::decode_body(64, &body).is_err());
+}
+
+#[test]
+fn intake_deadline_and_prefix_survive_replay_without_dispatch() {
+    let mut i = command();
+    let digest = i.original.selection_digest();
+    assert_eq!(
+        meta_common::hex::encode_lower(&digest),
+        "4c5a4535796bdfa7a881c5d8db484871b66f50e89a7ee5ee89306f4b98b7f493"
+    );
+    i.change = Some(import::Change {
+        fence: 0,
+        action: import::Action::Intake(1, digest),
+    });
+    let req = SourceIntent::StageImport(Box::new(import::Request::Mutation(i.clone())));
+    assert_eq!(
+        SourceIntent::decode_body(64, &req.encode_body().unwrap()).unwrap(),
+        req
+    );
+    let Ok(row) = step(None, &i, [7; 32], 0) else {
+        panic!("draft refused")
+    };
+    assert!(row.pending(12).is_none());
+    let deadline = row.expiration().unwrap();
+    assert_eq!(deadline.expires.epoch_second, 86410);
+    let expiry = SourceCell::StageExpiration(deadline.clone());
+    let cell = SourceCell::StageImport(row.clone());
+    for value in [expiry, cell] {
+        assert_eq!(
+            SourceCell::decode(&value.encode(12).unwrap()).unwrap(),
+            (12, value)
+        );
+    }
+    i.expected = 12;
+    assert!(step(Some((12, row.clone())), &i, [7; 32], 0).is_err());
+    i.change = None;
+    assert!(step(Some((12, row.clone())), &i, [7; 32], 0).is_err());
+    i.change = Some(import::Change {
+        fence: 0,
+        action: import::Action::Activate,
+    });
+    assert!(transition(Some((12, row.clone())), &i, [7; 32], 0, deadline.expires).is_err());
+    // Later appends on the same stable target cannot rebase the original intake.
+    let advanced = step(Some((12, row.clone())), &i, [7; 32], 2).ok().unwrap();
+    assert_eq!(advanced.original.base_version, 0);
+    assert!(step(Some((12, row.clone())), &i, [9; 32], 2).is_err());
+    let Ok(sealed) = step(Some((12, row)), &i, [7; 32], 0) else {
+        panic!("activation refused")
+    };
+    assert!(sealed.expiration().is_none());
+    assert!(sealed.pending(13).is_some());
+    let request = SourceIntent::StageImport(Box::new(import::Request::Expire {
+        certificate: i.certificate,
+        enrollment: i.enrollment,
+        coordinator: i.coordinator,
+        incarnation: i.incarnation,
+        id: i.original.import_id,
+    }));
+    assert_eq!(
+        SourceIntent::decode_body(64, &request.encode_body().unwrap()).unwrap(),
+        request
+    );
+}
+
+#[test]
+fn expiration_cannot_commit_with_a_concurrent_seal_or_reuse_the_closed_identity() {
+    use crate::source::tests::source_test_db;
+    use import::{Action, Change as Step};
+    use meta_storage::CommitOutcome;
+    let (path, db, limits) = source_test_db("stage-expiry");
+    let mut request = command();
+    request.change = Some(Step {
+        fence: 0,
+        action: Action::Intake(1, request.original.selection_digest()),
+    });
+    let draft = step(None, &request, [7; 32], 0).ok().unwrap();
+    let expiry = draft.expiration().unwrap();
+    let id = expiry.id;
+    let mut previous = expiry.expires;
+    previous.epoch_second -= 1;
+    let row = work::Row(12, draft.clone());
+    let stage = |select: Selected<'_, '_>, changes: Vec<Change>| {
+        let mut batch = AtomicBatch::new(limits);
+        select.compare(&mut batch).unwrap();
+        for change in changes {
+            match change {
+                Change::Put(k, v) => batch.put(Family::State, &k, &v).unwrap(),
+                Change::Delete(k) => batch.delete(Family::State, &k).unwrap(),
+            }
+        }
+        batch
+    };
+    let before = db.read_view().unwrap();
+    let mut selected = cut(&before, 11);
+    let create = selected.plan_row(None, Some(&row), 12).unwrap().unwrap();
+    assert_eq!(
+        db.commit(stage(selected, create)).unwrap(),
+        CommitOutcome::Applied
+    );
+    let view = db.read_view().unwrap();
+    assert!(intake::expired_changes(&mut cut(&view, 12), &id, previous, 13).is_err());
+    let due = |now| {
+        let Some(FileRegistryObservation::StageWork(page)) =
+            intake::due(&mut cut(&view, 12), 1, now).unwrap()
+        else {
+            panic!("missing expiration view")
+        };
+        page.ids
+    };
+    assert!(due(previous).is_empty());
+    assert_eq!(due(expiry.expires), vec![id]);
+    let expire = || {
+        let mut selected = cut(&view, 12);
+        let changes = intake::expired_changes(&mut selected, &id, expiry.expires, 13)
+            .ok()
+            .unwrap();
+        stage(selected, changes)
+    };
+    request.expected = 12;
+    request.change = Some(Step {
+        fence: 0,
+        action: Action::Activate,
+    });
+    let sealed = step(Some((12, draft)), &request, [7; 32], 0).ok().unwrap();
+    let mut selected = cut(&view, 12);
+    let activation = selected
+        .plan_row(Some(&row), Some(&work::Row(13, sealed)), 13)
+        .unwrap()
+        .unwrap();
+    let commit = stage(selected, activation);
+    let competing = expire();
+    assert_eq!(db.commit(expire()).unwrap(), CommitOutcome::Applied);
+    assert_eq!(db.commit(competing).unwrap(), CommitOutcome::CompareFailed);
+    assert_eq!(db.commit(commit).unwrap(), CommitOutcome::CompareFailed);
+    let after = db.read_view().unwrap();
+    let mut selected = cut(&after, 13);
+    assert!(current(&mut selected, &id).unwrap().is_none());
+    assert!(selected.source(expiry.key(2).unwrap()).unwrap().is_none());
+    assert!(intake::expired_changes(&mut selected, &id, expiry.expires, 14).is_err());
+    let key = import::key(2, &id).unwrap();
+    assert!(matches!(selected.source(key).unwrap(),
+        Some(SourceCell::StageExpiration(value)) if value.closed && value.id == id));
+    drop((selected, after, view, before));
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn displaced_stage_retirement_and_foreign_media_claim_one_version() {
+    use crate::source::tests::source_test_db;
+    use import::exact::{Cell, Slot, Target, Winner};
+    use meta_protocol::source::training;
+    use meta_storage::CommitOutcome;
+    let (path, db, limits) = source_test_db("stage-retirement");
+    let Ok(mut job) = step(None, &command(), [7; 32], 0) else {
+        panic!("missing Stage job")
+    };
+    job.original.exact = true;
+    job.progress.sealed = Some(InstantValue {
+        epoch_second: 10,
+        nano: 0,
+    });
+    job.progress.discovered.push(import::Head {
+        version: Some("src".into()),
+        etag: "etag".into(),
+        size: 9,
+    });
+    job.progress.copied = vec![1];
+    job.progress.mark_joined(0).unwrap();
+    job.progress.lifecycle.stopped = true;
+    let root = "publications/e9da86d351cf9a7642d8c50195c3f466220911a15c177809bd1161a51e8c5f24";
+    let loser = Slot {
+        job: job.original.import_id,
+        ordinal: 0,
+        task: "stage-source-11111111-1111-1111-1111-111111111111".into(),
+        nonce: [4; 32],
+        predecessors: vec![],
+        target: Target {
+            id: [0x33; 16],
+            provider: 1,
+            content: [8; 32],
+            key: format!("{root}/33333333-3333-3333-3333-333333333333"),
+        },
+        upload: None,
+        count: 0,
+        pending: false,
+        frozen: false,
+        version: Some("v2".into()),
+        selected: true,
+        late: None,
+    };
+    let candidate = loser.target.id;
+    let mut winner = Winner::from_slot(&job, &loser).unwrap();
+    let digest = winner.physical(job.original.backend).unwrap();
+    assert_eq!(
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "4a56b75e84ad79bd40af2be97464e7105fcc317f4a497f8010ed87599eea6baf"
+    );
+    winner.target.id = [0x22; 16];
+    winner.target.key = format!("{root}/22222222-2222-2222-2222-222222222222");
+    let mut batch = AtomicBatch::new(limits);
+    for cell in [
+        Cell::Owner(candidate, loser.job, 0),
+        Cell::Slot(loser),
+        Cell::Winner(winner),
+    ] {
+        let k = cell.key(2).unwrap();
+        let raw = SourceCell::StageExact(Box::new(cell)).encode(11).unwrap();
+        batch.put(Family::State, &k, &raw).unwrap();
+    }
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    let id = training::Key {
+        tenant: "tenant".into(),
+        catalog: "c".into(),
+        schema: "s".into(),
+        dataset: "media".into(),
+        version: 1,
+    };
+    let pin = training::Cell::Pin(id.clone(), digest);
+    let pin_key = pin.key(2).unwrap();
+    let marker = training::Cell::Reservation(id, digest).key(2).unwrap();
+    let retire = |at| {
+        let view = db.read_view().unwrap();
+        let mut s = cut(&view, at);
+        let mut batch = AtomicBatch::new(limits);
+        let result = exact::retire(&mut s, &job, candidate, digest, at + 1);
+        s.compare(&mut batch).unwrap();
+        if let Ok(Some(Change::Put(key, value))) = result {
+            assert_eq!(key, marker);
+            batch.put(Family::State, &key, &value).unwrap();
+            Some(batch)
+        } else {
+            None
+        }
+    };
+    // Drop the uncommitted retirement, then let the Dataset pin win.
+    drop(retire(11).unwrap());
+    let mut pin_batch = AtomicBatch::new(limits);
+    pin_batch.compare(Family::State, &marker, None).unwrap();
+    let raw = SourceCell::TrainingDataset(Box::new(pin))
+        .encode(12)
+        .unwrap();
+    pin_batch.put(Family::State, &pin_key, &raw).unwrap();
+    assert_eq!(db.commit(pin_batch).unwrap(), CommitOutcome::Applied);
+    assert!(retire(12).is_none());
+    let mut release = AtomicBatch::new(limits);
+    release.delete(Family::State, &pin_key).unwrap();
+    assert_eq!(db.commit(release).unwrap(), CommitOutcome::Applied);
+    // Conversely, a durable handoff rejects a pin prepared against the same old cut.
+    let mut stale = AtomicBatch::new(limits);
+    stale.compare(Family::State, &marker, None).unwrap();
+    stale.put(Family::State, &pin_key, &raw).unwrap();
+    assert_eq!(
+        db.commit(retire(13).unwrap()).unwrap(),
+        CommitOutcome::Applied
+    );
+    assert_eq!(db.commit(stale).unwrap(), CommitOutcome::CompareFailed);
+    let view = db.read_view().unwrap();
+    let mut s = cut(&view, 14);
+    assert!(matches!(
+        exact::retire(&mut s, &job, candidate, digest, 15),
+        Ok(None)
+    ));
+    assert!(exact::retire(&mut s, &job, candidate, [8; 32], 15).is_err());
+    assert!(exact::retire(&mut s, &job, [0x22; 16], digest, 15).is_err());
+    drop((s, view));
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
 }

@@ -10,24 +10,12 @@ import org.pangrova.common.client.metadata.MetadataColumnInfo;
 import org.pangrova.common.client.metadata.MetadataTableIdentifier;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
-import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.enums.TenantRole;
-import org.pangrova.security.api.enums.TenantStatus;
-import org.pangrova.security.api.policy.PrivilegeGrant;
-import org.pangrova.security.api.policy.Role;
-import org.pangrova.security.api.policy.UserRoleAssignment;
-import org.pangrova.security.api.tenant.ResourceQuota;
-import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap;
+import org.pangrova.server.coordinator.bootstrap.MetaCoordinatorFixture;
+import org.pangrova.server.coordinator.testinfra.SignedOidcCoordinatorTestBase;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
-import org.postgresql.ds.PGSimpleDataSource;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -36,7 +24,6 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -45,14 +32,13 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * REST catalog acceptance against real PostgreSQL and a real Iceberg connector: every namespace and
+ * REST catalog acceptance against a signed MetaServer deployment and a real Iceberg connector: every namespace and
  * table mutation must be observable from a second Coordinator and after a full restart, with the
  * connector's own table identity and schema preserved byte for byte.
  */
 class RestCatalogPersistenceIntegrationTest extends ContainerTestBase {
     private static final String AUDIENCE = "rest-catalog-persistence-tests";
-    private static final String PRINCIPAL = "alice";
-    private static final String ROLE = "rest_catalog_admin";
+    private static final String PRINCIPAL = "lake-owner";
     private static final String CATALOG = "rest_iceberg";
     private static final String SCHEMA = "analytics";
     private static final String TABLE = "events";
@@ -70,7 +56,7 @@ class RestCatalogPersistenceIntegrationTest extends ContainerTestBase {
         String prior = System.getProperty(RATE_LIMIT_PROPERTY);
         System.setProperty(RATE_LIMIT_PROPERTY, "100000");
         try {
-            verify((PGSimpleDataSource) MigratedPostgres.create(), temporary);
+            verify(temporary);
         } finally {
             if (prior == null) {
                 System.clearProperty(RATE_LIMIT_PROPERTY);
@@ -80,32 +66,17 @@ class RestCatalogPersistenceIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private static void verify(PGSimpleDataSource source, Path temporary) throws Exception {
-        SchemaMigrationRunner.migrate(source);
-        var tenants = new JdbcTenantStore(source);
-        String tenantId = "rest-catalog-" + UUID.randomUUID();
-        var quota = new ResourceQuota(1L << 30, 16, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
-        tenants.createTenant(new Tenant(tenantId, "REST catalog persistence fixture", TenantStatus.ACTIVE,
-                quota, List.of(), List.of(), null, Map.of(), Instant.EPOCH, "test"));
-        tenants.addUserToTenant(tenantId, PRINCIPAL, TenantRole.ADMIN);
-
-        var roles = new JdbcRoleStore(source);
-        roles.createRole(Role.of(ROLE));
-        roles.grantRoleToUser(UserRoleAssignment.of(PRINCIPAL, ROLE));
-        new JdbcGrantStore(source).addGrant(PrivilegeGrant.of(ROLE, Privilege.ALL, "CATALOG", "*", null, null, null));
-
-        var jdbc = new CoordinatorBootstrapConfig.MetadataJdbcConfig(
-                source.getURL(), source.getUser(), source.getPassword());
+    private static void verify(Path temporary) throws Exception {
+        String tenantId = "tenant-a";
+        var peer = UUID.randomUUID().toString();
         String warehouse = temporary.resolve("warehouse").toString();
-        try (var issuer = new SignedOidcIssuer()) {
-            var first = new CoordinatorBootstrap(configuration("rest-catalog-first", issuer.uri(), jdbc),
-                    temporary.resolve("first"));
-            var second = new CoordinatorBootstrap(configuration("rest-catalog-second", issuer.uri(), jdbc),
-                    temporary.resolve("second"));
+        try (var issuer = new SignedOidcIssuer(); var authority = new MetaCoordinatorFixture(temporary, 16, true)) {
+            var first = authority.start(configuration("rest-catalog-first", issuer.uri(), peer));
+            var second = authority.start(configuration("rest-catalog-second", issuer.uri(), peer));
             JsonNode onFirst;
-            first.start();
+
             try {
-                second.start();
+
                 try {
                     createOnFirst(first, issuer, warehouse, tenantId);
                     onFirst = assertReadableAndCapture(first, issuer, warehouse);
@@ -120,10 +91,8 @@ class RestCatalogPersistenceIntegrationTest extends ContainerTestBase {
             }
 
             // Both Coordinators are gone; a fresh process must still read the same durable state.
-            var restarted = new CoordinatorBootstrap(
-                    configuration("rest-catalog-restarted", issuer.uri(), jdbc),
-                    temporary.resolve("restarted"));
-            restarted.start();
+            var restarted = authority.start(configuration("rest-catalog-restarted", issuer.uri(), peer));
+
             try {
                 assertThat(assertReadableAndCapture(restarted, issuer, warehouse)).isEqualTo(onFirst);
                 assertThat(namespaceProperties(restarted, issuer).get("owner").asText()).isEqualTo("data-team");
@@ -270,7 +239,7 @@ class RestCatalogPersistenceIntegrationTest extends ContainerTestBase {
         var builder = HttpRequest.newBuilder(
                         URI.create("http://127.0.0.1:" + coordinator.getHttpPort() + path))
                 .timeout(Duration.ofSeconds(30))
-                .header("Authorization", "Bearer " + issuer.token(AUDIENCE, true));
+                .header("Authorization", "Bearer " + issuer.token(AUDIENCE, true, PRINCIPAL));
         if (body == null) {
             builder.method(method, HttpRequest.BodyPublishers.noBody());
         } else {
@@ -284,21 +253,19 @@ class RestCatalogPersistenceIntegrationTest extends ContainerTestBase {
             throws Exception {
         return PangrovaRestClient.builder().coordinatorHost("127.0.0.1")
                 .coordinatorPort(coordinator.getHttpPort())
-                .authentication(ClientAuthentication.bearer(issuer.token(AUDIENCE, true))).build();
+                .authentication(ClientAuthentication.bearer(issuer.token(AUDIENCE, true, PRINCIPAL))).build();
     }
 
-    private static CoordinatorBootstrapConfig configuration(String label, String issuer,
-            CoordinatorBootstrapConfig.MetadataJdbcConfig jdbc) {
+    private static CoordinatorBootstrapConfig configuration(String label, String issuer, String peer) {
         var core = new CoordinatorBootstrapConfig.CoreConfig(label + "-" + UUID.randomUUID(), 0,
                 CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.QUERY, "127.0.0.1");
         var base = CoordinatorBootstrapConfig.FeatureFlags.allDisabled();
-        var flags = new CoordinatorBootstrapConfig.FeatureFlags(false, true, true, false, false,
+        var flags = new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false,
                 false, true, false, false, false, false, false, false,
                 base.shuffleMode(), List.of(), base.shuffleProvider(), Map.of());
-        var security = new CoordinatorBootstrapConfig.SecurityConfig("OAUTH2",
-                "rest-catalog-internal-secret", Map.of("issuerUri", issuer, "audience", AUDIENCE));
+        var security = SignedOidcCoordinatorTestBase.oauth(issuer, AUDIENCE, peer);
         return new CoordinatorBootstrapConfig(core, flags, CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), jdbc, security, null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), security, null);
     }
 }

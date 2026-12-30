@@ -681,7 +681,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         return original;
     }
 
-    private static List<LanceColumn> createColumns(ConnectorTableMetadata metadata) {
+    static List<LanceColumn> createColumns(ConnectorTableMetadata metadata) {
         if (metadata.typedColumns().isEmpty() || metadata.columns().size() != metadata.typedColumns().size()) {
             throw new IllegalArgumentException("Lance CREATE requires exact ordered typed columns");
         }
@@ -696,7 +696,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     }
 
     /** CREATE allocates a fresh managed dataset, never attaches existing files. */
-    private static void requireManagedDeclaration(ConnectorTableMetadata metadata) {
+    static void requireManagedDeclaration(ConnectorTableMetadata metadata) {
         if (LanceManagedBlobDeclaration.declared(metadata.properties())) {
             throw new UnsupportedOperationException(
                     "Managed Blob CREATE requires the qualified original-input and source-publication host");
@@ -1418,18 +1418,21 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         if (table.version() == 0 && operation == NativeWriteOperation.CREATE
                 && exactFiles && ("INSERT".equals(mode) || ordinaryS3 && "OVERWRITE".equals(mode))
                 && !LanceManagedBlobDeclaration.declared(table.properties())) {
-            return new LanceOutputHandle(
-                    table, allocation, mode, null, null, null, LanceOutputHandle.newOrdinaryLimits());
+            return initialOutput(table, allocation, mode);
         }
         return new LanceOutputHandle(table, allocation, mode,
                 table.version() == 0 ? null : store.get().loadSnapshot(table).reference());
     }
-    private static NativeWriteAllocation newAllocation(LanceTableHandle table, NativeWriteOperation operation) {
+    static LanceOutputHandle initialOutput(LanceTableHandle table, NativeWriteAllocation allocation, String mode) {
+        return new LanceOutputHandle(table, allocation, mode, null, null, null, LanceOutputHandle.newOrdinaryLimits());
+    }
+
+    static NativeWriteAllocation newAllocation(LanceTableHandle table, NativeWriteOperation operation) {
         String writeId = UUID.randomUUID().toString();
         return new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
                 table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId, UUID.randomUUID().toString(),
                 table.columns().stream().map(LanceColumn::name).toList());
     }
 
-    private record LanceColumnHandle(String columnName) implements ColumnHandle {}
+    record LanceColumnHandle(String columnName) implements ColumnHandle {}
 }

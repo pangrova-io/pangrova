@@ -12,6 +12,7 @@ import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.importing.StageImportPublication;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -39,16 +40,32 @@ import java.util.UUID;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
+import static org.pangrova.persistence.file.api.importing.ExactStagePreparation.preparationOwner;
+
 /** One durable source admission, one private Worker owner, one actual I/O joined receipt. */
 public final class StageImportPreparationDispatcher implements StageImportJobService.Preparation {
     private static final java.time.Duration PREPARATION_DEADLINE = java.time.Duration.ofMinutes(10);
-    private final StageImportStore imports;
+    private final StageImportPublication imports;
     private final PreparationJournal journal;
 
     /** Persist the original before issuing a private capability. Read it under the recovering parent. */
     public interface PreparationJournal {
-        void reserve(StageImportManifest manifest, StageImportManifest.Source source, StageImportAccess.Attempt attempt,
+        StageImportStore.State confirmed(StageImportStore.State state, UserIdentity actor, ExecutionAnchor anchor);
+
+        List<StageImportManifest.JoinedExactCopy> confirmedExact(StageImportManifest manifest,
+                List<StageImportManifest.JoinedExactCopy> copies, UserIdentity actor, ExecutionAnchor anchor);
+
+        StageImportAccess.Ticket reserve(StageImportManifest manifest, StageImportManifest.Source source,
+                StageImportAccess.Attempt attempt,
                 TaskStateEvent event, int copyTlsPort, UserIdentity actor, ExecutionAnchor anchor);
+
+        List<StageImportAccess.Attempt> open(StageImportManifest manifest, UserIdentity actor, ExecutionAnchor anchor);
+
+        void joined(StageImportAccess.Request request, byte[] result, boolean success,
+                UserIdentity actor, ExecutionAnchor anchor);
+
+        void drained(StageImportManifest manifest, StageImportAccess.Attempt attempt, byte[] receipt,
+                UserIdentity actor, ExecutionAnchor anchor);
 
         StageImportAccess.PredecessorIssuance predecessor(StageImportManifest manifest,
                 StageImportAccess.Attempt attempt, UserIdentity actor, ExecutionAnchor anchor);
@@ -69,29 +86,61 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
     public StageImportPreparationDispatcher(StageImportStore imports, QueryStateJournal journal,
             WorkerManager workers, ManagedFilePreparationTransport dispatcher, LongSupplier epoch,
             Optional<ExactStagePreparationQualification> exactQualification) {
-        this(imports, workers, dispatcher, epoch, exactQualification, ordinary(imports, journal));
+        this(imports, workers, dispatcher, epoch, exactQualification, new Ordinary(imports, journal));
     }
 
-    private static PreparationJournal ordinary(StageImportStore imports, QueryStateJournal journal) {
-        Objects.requireNonNull(journal);
-        return new PreparationJournal() {
-            @Override
-            public void reserve(StageImportManifest manifest, StageImportManifest.Source source,
-                    StageImportAccess.Attempt attempt, TaskStateEvent event, int copyTlsPort,
-                    UserIdentity actor, ExecutionAnchor anchor) {
-                journal.appendTaskIssuancesSync(List.of(event));
-            }
+    private record Ordinary(StageImportStore imports, QueryStateJournal journal) implements PreparationJournal {
+        private Ordinary {
+            Objects.requireNonNull(journal);
+        }
 
-            @Override
-            public StageImportAccess.PredecessorIssuance predecessor(StageImportManifest manifest,
-                    StageImportAccess.Attempt attempt, UserIdentity actor, ExecutionAnchor anchor) {
-                return imports.predecessorIssuance(manifest.importId(), manifest.sha256(), attempt, actor, anchor);
-            }
-        };
+        @Override
+        public StageImportStore.State confirmed(StageImportStore.State state, UserIdentity actor,
+                ExecutionAnchor anchor) {
+            return state;
+        }
+
+        @Override
+        public List<StageImportManifest.JoinedExactCopy> confirmedExact(StageImportManifest manifest,
+                List<StageImportManifest.JoinedExactCopy> copies, UserIdentity actor, ExecutionAnchor anchor) {
+            return copies;
+        }
+
+        @Override
+        public StageImportAccess.Ticket reserve(StageImportManifest manifest, StageImportManifest.Source source,
+                StageImportAccess.Attempt attempt, TaskStateEvent event, int copyTlsPort,
+                UserIdentity actor, ExecutionAnchor anchor) {
+            journal.appendTaskIssuancesSync(List.of(event));
+            return imports.issue(manifest.importId(), manifest.sha256(), source.sha256(), attempt, actor, anchor);
+        }
+
+        @Override
+        public List<StageImportAccess.Attempt> open(StageImportManifest manifest,
+                UserIdentity actor, ExecutionAnchor anchor) {
+            return imports.openAttempts(manifest.importId(), manifest.sha256(), actor, anchor);
+        }
+
+        @Override
+        public void joined(StageImportAccess.Request request, byte[] result, boolean success,
+                UserIdentity actor, ExecutionAnchor anchor) {
+            imports.join(request, result, success, actor, anchor);
+        }
+
+        @Override
+        public void drained(StageImportManifest manifest, StageImportAccess.Attempt attempt, byte[] receipt,
+                UserIdentity actor, ExecutionAnchor anchor) {
+            imports.closePredecessor(manifest.importId(), manifest.sha256(), attempt, receipt, actor, anchor);
+        }
+
+        @Override
+        public StageImportAccess.PredecessorIssuance predecessor(StageImportManifest manifest,
+                StageImportAccess.Attempt attempt, UserIdentity actor, ExecutionAnchor anchor) {
+            return imports.predecessorIssuance(manifest.importId(), manifest.sha256(), attempt, actor, anchor);
+        }
     }
 
     /** Private preparation uses its own durable original and the existing Worker transport. */
-    public StageImportPreparationDispatcher(StageImportStore imports, WorkerManager workers,
+    public StageImportPreparationDispatcher(StageImportPublication imports, WorkerManager workers,
             ManagedFilePreparationTransport dispatcher, LongSupplier epoch,
             Optional<ExactStagePreparationQualification> exactQualification, PreparationJournal journal) {
         this.exactQualification = Objects.requireNonNull(exactQualification);
@@ -100,6 +149,17 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
         this.activeWorkers = Objects.requireNonNull(workers)::getActiveWorkers;
         this.dispatcher = Objects.requireNonNull(dispatcher);
         this.epoch = Objects.requireNonNull(epoch);
+    }
+
+    @Override
+    public StageImportStore.State confirmed(StageImportStore.State state, UserIdentity actor, ExecutionAnchor anchor) {
+        return journal.confirmed(state, actor, anchor);
+    }
+
+    @Override
+    public List<StageImportManifest.JoinedExactCopy> confirmedExact(StageImportManifest manifest,
+            List<StageImportManifest.JoinedExactCopy> copies, UserIdentity actor, ExecutionAnchor anchor) {
+        return journal.confirmedExact(manifest, copies, actor, anchor);
     }
 
     @Override
@@ -114,14 +174,14 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
 
     private void recover(StageImportManifest manifest, UserIdentity actor, ExecutionAnchor anchor,
             boolean includeCleanup) {
-        for (var attempt : imports.openAttempts(manifest.importId(), manifest.sha256(), actor, anchor)) {
+        for (var attempt : journal.open(manifest, actor, anchor)) {
             if (!includeCleanup && attempt.cleanupOnly()) continue;
             var original = journal.predecessor(manifest, attempt, actor, anchor);
             if (!attempt.equals(original.attempt())) throw new IllegalStateException("Stage predecessor changed");
             var issued = issuance(original);
             var drain = dispatcher.recoverTaskDrain(issued).join();
             if (!drain.isSuccess()) throw new IllegalStateException("Stage preparation remains owned");
-            imports.closePredecessor(manifest.importId(), manifest.sha256(), attempt,
+            journal.drained(manifest, attempt,
                     drain.executionDrainReceipt().toByteArray(), actor, anchor);
         }
     }
@@ -130,7 +190,8 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
     public StageImportManifest.VerifiedCopy prepare(StageImportManifest manifest, StageImportManifest.Source source,
             UserIdentity actor, ExecutionAnchor anchor) {
         dispatch(manifest, source, actor, anchor, StagePublicationMode.GOVERNED_CONTENT, false);
-        return imports.read(manifest.importId(), manifest.sha256(), actor, anchor).verified().stream()
+        var state = imports.read(manifest.importId(), manifest.sha256(), actor, anchor);
+        return journal.confirmed(state, actor, anchor).verified().stream()
                 .filter(copy -> copy.receipt().sourceSha256().equals(source.sha256())).findFirst()
                 .orElseThrow(() -> new IllegalStateException("Joined Stage receipt is not durable"));
     }
@@ -140,7 +201,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
     public ManagedFileRevision prepareExact(StageImportManifest manifest, StageImportManifest.Source source,
             UserIdentity actor, ExecutionAnchor anchor) {
         var request = dispatch(manifest, source, actor, anchor, StagePublicationMode.EXACT_VERSIONED, false);
-        return imports.requireJoinedExactFile(request, actor, anchor);
+        return preparationOwner(imports).requireJoinedExactFile(request, actor, anchor);
     }
 
     @Override
@@ -187,14 +248,13 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
                 new TaskIssuance(target.host(), worker.httpPort(), anchor.ownerIncarnation(),
                         anchor.fencingToken(), seal.toByteArray()));
         // No HTTP admission until both original journal issuance and the private nonce are durably committed.
-        journal.reserve(manifest, source, attempt, event, target.copyTaskTlsPort(), actor, anchor);
-        var ticket = imports.issue(manifest.importId(), manifest.sha256(), source.sha256(), attempt, actor, anchor);
+        var ticket = journal.reserve(manifest, source, attempt, event, target.copyTaskTlsPort(), actor, anchor);
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source.sha256(),
                 attempt, ticket);
         var response = dispatcher.prepareManagedFile(PrepareStageImportRequest.from(command,
                 new StageImportSourceHttp.Request(ticket.bearer(), scope, attempt.admissionSha256())), target);
         if (!response.getIoJoined()) throw new IllegalStateException("Stage preparation has not joined I/O");
-        imports.join(request, response.toByteArray(), response.hasSource(), actor, anchor);
+        journal.joined(request, response.toByteArray(), response.hasSource(), actor, anchor);
         if (cleanupOnly) {
             if (response.hasSource() || imports.pendingMultipart(manifest.importId(), manifest.sha256(), actor, anchor)
                     .stream().anyMatch(value -> value.sourceSha256().equals(source.sha256()))) {

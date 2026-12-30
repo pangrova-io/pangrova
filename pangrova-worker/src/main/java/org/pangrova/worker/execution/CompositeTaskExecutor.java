@@ -88,12 +88,28 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
                 ? createWorkerTask(request) : nativeExecutor.createAdmittedTask(admission);
     }
 
+    /** Preserve the exact Worker-selected Iceberg metadata through JVM task creation. */
+    public long createManagedCdc(ValidatedTaskSubmission admission,
+            org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head head) {
+        var request = admission.submission().taskRequest();
+        if (request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST
+                || request.getCdcIngest().hasRealtimeOutput()
+                || !(backendsByKind.get(request.getTaskKind()) instanceof WorkerExecutedTaskBackend.ManagedCdc owner)
+                || !owner.supportsRequest(request)) {
+            throw new IllegalStateException("Missing original managed CDC backend");
+        }
+        return publishWorkerTask(owner, owner.createManaged(request, java.util.Objects.requireNonNull(head)));
+    }
+
     private long createWorkerTask(TaskRequest request) {
         var owner = backendsByKind.get(request.getTaskKind());
         if (owner == null || !owner.supportsRequest(request)) {
             throw new IllegalStateException("No qualified Worker backend owns this task request");
         }
-        long backendHandle = owner.create(request);
+        return publishWorkerTask(owner, owner.create(request));
+    }
+
+    private long publishWorkerTask(WorkerExecutedTaskBackend owner, long backendHandle) {
         if (backendHandle <= 0) {
             throw new IllegalStateException("Worker-executed backend returned no positive handle");
         }

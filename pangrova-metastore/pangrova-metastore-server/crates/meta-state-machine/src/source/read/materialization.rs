@@ -8,12 +8,34 @@ use meta_protocol::{
         acl::ScopePrivileges,
         materialization::{
             clock_key, heads_prefix, Declaration, MaterializationCell as Cell, MaterializationHead,
-            PublicationQuery, PublicationRead, MAX_HEADS,
+            PublicationQuery, PublicationRead, PublishedCommit, PublishedDeclaration, MAX_HEADS,
         },
         transport::SourceTransportActor,
     },
     storage::{PersistedLogId, PersistedStoredMembership},
 };
+
+/// Join the tenant clock to the execution grant, including a conditional
+/// absence when the tenant has never published a generation.
+pub(crate) fn select_publication_revision(
+    view: &ReadView<'_>,
+    generation: u64,
+    previous: u64,
+    tenant: &str,
+    batch: &mut meta_storage::AtomicBatch,
+) -> io::Result<Option<u64>> {
+    let Ok(key) = clock_key(generation, tenant) else {
+        return Ok(None);
+    };
+    let raw = view.read(meta_storage::Family::State, &key).map_err(err)?;
+    let revision = meta_protocol::source::materialization::clock_revision(tenant, raw.as_deref())
+        .map_err(err)?;
+    crate::preimage::prior(revision, previous)?;
+    batch
+        .compare(meta_storage::Family::State, &key, raw.as_deref())
+        .map_err(err)?;
+    Ok(Some(revision))
+}
 
 pub fn read_materialization_publications(
     view: &ReadView<'_>,
@@ -126,7 +148,7 @@ fn directory(
                     && row.identity.subject.tenant == query.tenant
                     && declaration_visible(selected, &row)?
                 {
-                    if let Some(active)=&row.active {
+                    let commit = if let Some(active)=&row.active {
                         let key=meta_protocol::source::materialization::capture_key(generation,&active.id).map_err(err)?;
                         let Some((cut,Cell::Capture(capture)))=selected.table_cell(key)? else {
                             return Err(err("active generation is missing"));
@@ -138,8 +160,16 @@ fn directory(
                         if !matches!(selected.source(physical)?,Some(SourceCell::ManagedIcebergTable(native)) if capture.matches_table(&native)) {
                             return Err(err("generation has no native table"));
                         }
-                    }
-                    declarations.push(*row);
+                        Some(PublishedCommit {
+                            table_uuid: capture.table_uuid,
+                            fingerprint: capture.commit_fingerprint,
+                            metadata_location_sha256: capture.metadata_location_sha256,
+                            source_heads: capture.refresh.source_heads,
+                        })
+                    } else {
+                        None
+                    };
+                    declarations.push(PublishedDeclaration { definition: *row, commit });
                 }
                 continue;
             }
@@ -162,14 +192,107 @@ fn directory(
         }
         Ok(())
     })?;
-    Ok(
-        (complete && !selected.exhausted).then_some(PublicationRead {
-            valid_through,
-            revision,
-            declarations,
-            rows,
-        }),
-    )
+    if !complete || selected.exhausted {
+        return Ok(None);
+    }
+    let mut refreshes = Vec::new();
+    let mut gc = Vec::new();
+    if let Some(history) = &query.history {
+        use meta_protocol::source::materialization::{
+            history::selection::{HistoryScope, HistoryWindow},
+            Attempt, Deferral, HistoryKind,
+        };
+        if rows.iter().any(|h| {
+            history
+                .object
+                .as_ref()
+                .is_none_or(|object| object == &h.id.name)
+        }) {
+            return Ok(None);
+        }
+        let mut found = false;
+        for row in declarations.iter().map(|d| &d.definition) {
+            let id = &row.identity;
+            if history
+                .object
+                .as_ref()
+                .is_some_and(|object| object != &id.name)
+            {
+                continue;
+            }
+            if found && history.object.is_some() {
+                return Err(err("ambiguous materialization name"));
+            }
+            found = true;
+            let prefix = match history.kind {
+                HistoryKind::Refresh => Attempt::prefix(generation, &query.tenant, id.incarnation),
+                HistoryKind::Gc => Deferral::prefix(generation, &query.tenant, id.incarnation),
+            }
+            .map_err(err)?;
+            let mut count = 0;
+            let complete = selected.table_range::<Cell>(&prefix, history.limit, |_, page| {
+                for (at, cell) in page.rows {
+                    let (object, time) = match (&cell, history.kind) {
+                        (Cell::Attempt(attempt), HistoryKind::Refresh)
+                            if attempt.fact.requesting == query.principal
+                                && attempt.fact.definer == id.subject.principal =>
+                        {
+                            (&attempt.fact.object, attempt.fact.time)
+                        }
+                        (Cell::Deferral(entry), HistoryKind::Gc)
+                            if entry.successor.is_some()
+                                && row.active.as_ref().is_some_and(|active| {
+                                    active.id != entry.fact.generation_id
+                                        && active.revision >= at
+                                        && active.published_at >= entry.fact.time.created
+                                }) =>
+                        {
+                            (&entry.fact.object, entry.fact.time)
+                        }
+                        _ => return Err(err("history index has incompatible type or owner")),
+                    };
+                    if at > revision
+                        || object.name != id.name
+                        || object.catalog_incarnation != id.catalog_incarnation
+                        || object.incarnation != id.incarnation
+                        || time.created < row.created
+                        || time.updated > now
+                    {
+                        return Err(err("history does not match selected declaration"));
+                    }
+                    match cell {
+                        Cell::Attempt(attempt) => refreshes.push(attempt.fact),
+                        Cell::Deferral(entry) => gc.push(entry.fact),
+                        _ => return Err(err("changed history kind")),
+                    }
+                    count += 1;
+                }
+                Ok(())
+            })?;
+            // Each prefix is already newest first. Its first N rows contain every
+            // possible contributor to the global newest N. Exhaustion is never EOF.
+            if selected.exhausted || !complete && count != history.limit {
+                return Ok(None);
+            }
+        }
+        if !found && history.object.is_some() {
+            return Ok(None);
+        }
+        let scope = HistoryScope::tenant(query.tenant.clone()).map_err(err)?;
+        let window = HistoryWindow::new(scope, history.limit).map_err(err)?;
+        match history.kind {
+            HistoryKind::Refresh => refreshes = window.refresh(refreshes).map_err(err)?,
+            HistoryKind::Gc => gc = window.gc(gc).map_err(err)?,
+        }
+    }
+    Ok(Some(PublicationRead {
+        valid_through,
+        revision,
+        declarations,
+        rows,
+        refreshes,
+        gc,
+    }))
 }
 
 #[cfg(test)]

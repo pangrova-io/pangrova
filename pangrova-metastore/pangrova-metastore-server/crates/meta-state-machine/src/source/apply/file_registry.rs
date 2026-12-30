@@ -60,14 +60,18 @@ impl Transition<'_> {
                 if matches!(
                     &receipt.outcome,
                     SourceOutcome::StorageProfile {
-                        action: _,
                         profile: Some(_),
-                        changed: true
+                        changed: true,
+                        ..
+                    } | SourceOutcome::FileSpace {
+                        space: Some(_),
+                        changed: true,
+                        ..
                     }
                 ) && !deletes.is_empty()
                 {
-                    // The profile index and stale read grants disappear on one
-                    // cut. Fence a previously captured ACL in this same batch.
+                    // DROP and RENAME invalidate the captured name projection.
+                    // Revoke the old ACL revision on this same cut.
                     let Some(AclCell::AuthorizationRevision(current)) =
                         selected.acl(AclIdentity::AuthorizationRevision)?
                     else {

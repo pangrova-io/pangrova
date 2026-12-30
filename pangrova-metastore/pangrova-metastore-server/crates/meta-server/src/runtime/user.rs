@@ -292,6 +292,7 @@ impl RunningHost {
             seal,
             Arc::new(Semaphore::new(cfg.admission.query_journal_requests)),
         );
+        let shuffle = meta_service::execution::ShuffleService::new(&service);
         let task_windows = meta_service::execution::TaskWindowService::new(
             &service,
             cfg.admission.task_window_requests,
@@ -356,6 +357,7 @@ impl RunningHost {
             .add_service(admission.guard(coordinators.into_server()))
             .add_service(admission.guard(journal.into_server()))
             .add_service(admission.guard(task_windows.into_server()))
+            .add_service(admission.guard(shuffle.into_server()))
             .add_service(admission.guard(source.into_server()))
             .add_service(admission.guard(bootstrap.into_server()))
             .add_service(admission.guard(groups.into_server()));

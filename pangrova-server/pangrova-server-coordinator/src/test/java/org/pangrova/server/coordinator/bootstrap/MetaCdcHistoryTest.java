@@ -146,11 +146,38 @@ class MetaCdcHistoryTest {
                 java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
+    @Test
+    void lateAcknowledgementReadsItsOriginalReceiptWithoutRewindingNewerOffsets() throws IOException {
+        var rows = receipts(11, 5);
+        var fingerprint = HexFormat.of().formatHex(rows.get(1).getFingerprint().toByteArray());
+        var history = history(rows);
+        var accepted = history.committed(fingerprint);
+        assertEquals("q2", accepted.queryId());
+        assertEquals(accepted, history.committed(fingerprint));
+        assertEquals(Map.of(new org.pangrova.streaming.api.checkpoint.TopicPartitionOffset("orders", 0), 11L),
+                MetaStreamCheckpoints.vector(definition(rows)));
+        assertThrows(SecurityException.class, () -> history.committed("09".repeat(32)));
+    }
+
+    @Test
+    void acknowledgementRequiresContinuousHistoryAtTheSelectedHead() {
+        var rows = receipts(11, 5);
+        var wanted = HexFormat.of().formatHex(rows.get(0).getFingerprint().toByteArray());
+        var changed = new MetaCdcHistory(SCOPE, definition(rows), (id, before) -> {
+            var page = pages(rows).read(id, before);
+            return before == 0 ? page : page.toBuilder().setTotal(12).build();
+        });
+        assertThrows(IOException.class, () -> changed.committed(wanted));
+        var gap = new ArrayList<>(rows);
+        gap.set(3, rows.get(2).toBuilder().setOrdinal(4).setApplied(104).build());
+        assertThrows(IOException.class, () -> history(gap).committed(wanted));
+    }
+
     private static MetaCdcHistory history(List<StreamCommitReceipt> rows) {
         return new MetaCdcHistory(SCOPE, definition(rows), pages(rows));
     }
 
-    private static Definition definition(List<StreamCommitReceipt> rows) {
+    static Definition definition(List<StreamCommitReceipt> rows) {
         var tip = rows.get(rows.size() - 1);
         var enrollment = StreamEnrollment.newBuilder().setProvider("kafka").setIncarnation("cluster/topic")
                 .addPartitions(StreamInitialOffset.newBuilder().setTopic("orders").setOrigin(1).setEnd(100)).build();
@@ -162,7 +189,7 @@ class MetaCdcHistoryTest {
                 "42".repeat(32), Instant.EPOCH, Instant.EPOCH, Optional.of(enrollment), Optional.of(progress));
     }
 
-    private static MetaCdcHistory.Pages pages(List<StreamCommitReceipt> rows) {
+    static MetaCdcHistory.Pages pages(List<StreamCommitReceipt> rows) {
         return (query, before) -> {
             int end = before == 0 ? rows.size() : Math.toIntExact(before) - 1;
             if (query.isPresent()) {
@@ -175,7 +202,7 @@ class MetaCdcHistoryTest {
         };
     }
 
-    private static List<StreamCommitReceipt> receipts(int count, int lastData) {
+    static List<StreamCommitReceipt> receipts(int count, int lastData) {
         var rows = new ArrayList<StreamCommitReceipt>();
         var auth = new WriteAuthorizationReceipt(new byte[]{1}, new WriteDeclarationSnapshot(
                 new QualifiedTableName("lake", "sales", "orders"), "01".repeat(32), "02".repeat(32), false));

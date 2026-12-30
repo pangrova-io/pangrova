@@ -38,12 +38,16 @@ pub fn refresh_key(g: u64, execution: &str) -> Result<Vec<u8>, CodecError> {
     Ok(p)
 }
 
+pub(super) fn execution_generation(execution: &str) -> [u8; 16] {
+    let h = Sha256::digest(execution.as_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&h[..16]);
+    id
+}
+
 impl Request {
     fn generation(&self) -> [u8; 16] {
-        let h = Sha256::digest(self.owner.execution_id.as_bytes());
-        let mut id = [0; 16];
-        id.copy_from_slice(&h[..16]);
-        id
+        execution_generation(&self.owner.execution_id)
     }
 
     fn candidate(&self) -> String {
@@ -441,6 +445,33 @@ mod tests {
         }
     }
     #[test]
+    fn target_lag_is_part_of_the_signed_control() {
+        let change = |millis| Intent {
+            request: refresh().request,
+            action: Action::SetTargetLag(millis),
+        };
+        let first = change(1);
+        let next = change(31_536_000_000);
+        assert_eq!(first.number(), 9);
+        assert_eq!(first.operation_id().unwrap(), next.operation_id().unwrap());
+        assert_ne!(
+            first.statement_sha256().unwrap(),
+            next.statement_sha256().unwrap()
+        );
+        let mut bytes = Vec::new();
+        next.append(&mut bytes).unwrap();
+        let mut reader = Cursor::new(&bytes);
+        assert_eq!(Intent::read(&mut reader).unwrap(), next);
+        reader.finish().unwrap();
+        for millis in [0_u64, 31_536_000_001] {
+            assert!(change(millis).statement_sha256().is_err());
+            let offset = bytes.len() - 8;
+            bytes[offset..].copy_from_slice(&millis.to_be_bytes());
+            assert!(Intent::read(&mut Cursor::new(&bytes)).is_err());
+        }
+    }
+
+    #[test]
     fn only_the_reserved_writer_and_seed_can_share_the_original_subject() {
         use crate::source::quality::{QualityScope, WriteQualityQuery};
         let r = refresh();
@@ -551,6 +582,57 @@ mod tests {
         }
     }
     #[test]
+    fn accepted_index_keeps_original_identity_and_latest_first_order() {
+        let r = refresh();
+        let at = |epoch_second| InstantValue {
+            epoch_second,
+            nano: 0,
+        };
+        let accepted = Attempt::selected(&r, at(10), None);
+        let published = Attempt::selected(&r, at(10), Some(at(11)));
+        let key = accepted.key(1).unwrap();
+        assert_eq!(key, published.key(1).unwrap());
+        assert_ne!(key, published.key(2).unwrap());
+        assert!(Attempt::selected(&r, at(11), None).key(1).unwrap() < key);
+        let mut other = r.clone();
+        other.request.identity.incarnation[0] ^= 1;
+        assert_ne!(Attempt::selected(&other, at(10), None).key(1).unwrap(), key);
+        for entry in [accepted.clone(), published] {
+            let cell = MaterializationCell::Attempt(Box::new(entry));
+            assert_eq!(
+                MaterializationCell::decode(&cell.encode(12).unwrap()).unwrap(),
+                (12, cell)
+            );
+        }
+        let reject = |mutate: fn(&mut Attempt)| {
+            let mut changed = accepted.clone();
+            mutate(&mut changed);
+            assert!(MaterializationCell::Attempt(Box::new(changed))
+                .encode(12)
+                .is_err());
+        };
+        reject(|v| v.execution.push('x'));
+        reject(|v| v.fact.attempt_id[0] ^= 1);
+        reject(|v| v.fact.definition_revision = 2);
+        reject(|v| v.fact.definer.push('x'));
+        reject(|v| v.fact.time.updated.epoch_second += 1);
+        reject(|v| v.fact.error_code = Some("error".into()));
+        reject(|v| v.fact.trigger = history::Trigger::Repair);
+        reject(|v| v.fact.kind = history::RefreshKind::Cdc);
+        let mut query = HistoryQuery {
+            kind: HistoryKind::Refresh,
+            object: Some(r.request.identity.name.clone()),
+            limit: 1000,
+        };
+        assert!(query.validate("tenant").is_ok());
+        assert!(query.validate("other").is_err());
+        for limit in [0, 1001] {
+            query.limit = limit;
+            assert!(query.validate("tenant").is_err());
+        }
+    }
+
+    #[test]
     fn capture_binds_declaration_and_commit_but_survives_suspend() {
         use crate::object::{transfer::OriginalTransferCuts, ObjectProvider};
         let at = |epoch_second| InstantValue {
@@ -576,6 +658,7 @@ mod tests {
             identity: request.request.identity.clone(),
             epoch: 0,
             suspended: false,
+            target_lag_override_ms: None,
             created: at(100),
             updated: at(100),
             original: reference("definition", 0x26),
@@ -629,6 +712,12 @@ mod tests {
         assert!(capture.matches(&row, 12));
         assert!(!capture.matches(&row, 13));
         row.epoch = 2;
+        row.target_lag_override_ms = Some(10_000);
+        for invalid in [0, 31_536_000_001, u64::MAX] {
+            let mut wrong = row.clone();
+            wrong.target_lag_override_ms = Some(invalid);
+            assert!(MaterializationCell::Declared(Box::new(wrong)).encode(13).is_err());
+        }
         row.suspended = true;
         row.updated = at(110);
         assert!(capture.matches(&row, 12));
@@ -674,6 +763,27 @@ mod tests {
             Err(CodecError::Inconsistent)
         );
 
+        assert!(Deferral::retiring(&capture.declaration, None, at(120)).is_none());
+        for successor in [None, Some(uuid(9, 10))] {
+            let pending = Deferral::retiring(&row, successor, at(120)).unwrap();
+            assert_eq!(pending.fact.generation_id, request.generation());
+            assert_eq!(pending.fact.decision, history::GcDecision::Defer);
+            let cell = MaterializationCell::Deferral(Box::new(pending.clone()));
+            assert_eq!(
+                MaterializationCell::decode(&cell.encode(15).unwrap()).unwrap(),
+                (15, cell)
+            );
+            let mut tampered = pending.clone();
+            tampered.fact.state = history::GcState::Applied;
+            assert!(MaterializationCell::Deferral(Box::new(tampered))
+                .encode(15)
+                .is_err());
+            let mut forged = pending;
+            forged.successor = Some(request.generation());
+            assert!(MaterializationCell::Deferral(Box::new(forged))
+                .encode(15)
+                .is_err());
+        }
         row.identity.incarnation = uuid(5, 6);
         assert!(!capture.matches(&row, 12));
         let mut torn = capture.clone();

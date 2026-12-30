@@ -2270,7 +2270,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.QUERY,
                     "127.0.0.1");
             var defaults = CoordinatorBootstrapConfig.FeatureFlags.allDisabled();
-            var flags = new CoordinatorBootstrapConfig.FeatureFlags(false, true, true, false, false, false,
+            var flags = new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false,
                     true, false, false, false, false, false, false, defaults.shuffleMode(), List.of(),
                     defaults.shuffleProvider(), Map.of());
             var security = new CoordinatorBootstrapConfig.SecurityConfig(
@@ -2279,7 +2279,7 @@ final class MetaSqlSessionEndToEndTlsTest {
                     peerKey);
             return new CoordinatorBootstrapConfig(core, flags, CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null);
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), security, null);
         }
 
         QueryRuntimeFactory queryRuntime(SignedOidcIssuer issuer, String peerKey) {

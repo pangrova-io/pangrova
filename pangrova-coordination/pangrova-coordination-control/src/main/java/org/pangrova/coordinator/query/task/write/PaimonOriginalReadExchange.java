@@ -16,7 +16,6 @@ import org.pangrova.protocol.v2.TaskRequest;
 
 import java.io.IOException;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.function.Function;
 
 /** Original registered Worker check, all retained reads remain transactions of the same format-owned task. */
@@ -25,31 +24,17 @@ public final class PaimonOriginalReadExchange {
     private final Function<String, SubmitTaskRequest> tasks;
     private final Function<String, String> assignedWorkers;
     private final Function<TaskRequest, OriginalSdkWriteAdmission.PaimonAppend> reopen;
-    private final Optional<PaimonTaskReadAccess> retainedAccess;
+    private final PaimonTaskReadAccess authority;
 
     /** Borrow the actual request/assignment tracker and its existing format-owned read port. */
     public PaimonOriginalReadExchange(Function<String, SubmitTaskRequest> tasks,
             Function<String, String> assignedWorkers,
             Function<TaskRequest, OriginalSdkWriteAdmission.PaimonAppend> reopen,
             PaimonTaskReadAccess authority) {
-        this(tasks, assignedWorkers, reopen, Optional.of(authority));
-    }
-
-    /** An unpublished table can only confirm the original active claim. No parent bytes exist. */
-    public static PaimonOriginalReadExchange initial(Function<String, SubmitTaskRequest> tasks,
-            Function<String, String> assignedWorkers,
-            Function<TaskRequest, OriginalSdkWriteAdmission.PaimonAppend> requireActive) {
-        return new PaimonOriginalReadExchange(tasks, assignedWorkers, requireActive, Optional.empty());
-    }
-
-    private PaimonOriginalReadExchange(Function<String, SubmitTaskRequest> tasks,
-            Function<String, String> assignedWorkers,
-            Function<TaskRequest, OriginalSdkWriteAdmission.PaimonAppend> reopen,
-            Optional<PaimonTaskReadAccess> retainedAccess) {
         this.tasks = Objects.requireNonNull(tasks);
         this.assignedWorkers = Objects.requireNonNull(assignedWorkers);
         this.reopen = Objects.requireNonNull(reopen);
-        this.retainedAccess = retainedAccess;
+        this.authority = Objects.requireNonNull(authority);
     }
 
     /** Reopen only the registered process’s exact active original task, then perform its typed read. */
@@ -73,13 +58,6 @@ public final class PaimonOriginalReadExchange {
         if (!original.original().matchesCanonicalSeal(exact)) {
             throw new IllegalStateException("Paimon source differs from its authentic original task");
         }
-        if (retainedAccess.isEmpty()) {
-            if (!request.hasActive() || original.selection().parent().isPresent()) {
-                throw new IllegalStateException("An initial Paimon append has no readable parent or members");
-            }
-            return PaimonOriginalReadWire.activeReply(request);
-        }
-        var authority = retainedAccess.orElseThrow();
         if (request.hasActive()) {
             original.requireOriginal(authority);
             return PaimonOriginalReadWire.activeReply(request);

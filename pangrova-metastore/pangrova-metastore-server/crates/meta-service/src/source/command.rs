@@ -51,15 +51,45 @@ pub(super) async fn mutate(
                     receipt: Some(receipt(r)?),
                 }))
             }
+            TypedResponse::GeneratedPublicationEntered { receipt: r } => {
+                Ok(R::Entered(wire::SourceAuthorityEntered {
+                    kind: wire::source_authority_entered::Kind::GeneratedPublication as i32,
+                    receipt: Some(receipt(r)?),
+                }))
+            }
             TypedResponse::MaterializationEntered { receipt: r } => {
                 Ok(R::Entered(wire::SourceAuthorityEntered {
                     kind: wire::source_authority_entered::Kind::Materialization as i32,
                     receipt: Some(receipt(r)?),
                 }))
             }
+            TypedResponse::EventPublicationEntered { receipt: r } => {
+                Ok(R::Entered(wire::SourceAuthorityEntered {
+                    kind: wire::source_authority_entered::Kind::EventPublication as i32,
+                    receipt: Some(receipt(r)?),
+                }))
+            }
             TypedResponse::EventSlotEntered { receipt: r } => {
                 Ok(R::Entered(wire::SourceAuthorityEntered {
                     kind: wire::source_authority_entered::Kind::EventSlot as i32,
+                    receipt: Some(receipt(r)?),
+                }))
+            }
+            TypedResponse::PaimonPublicationEntered { receipt: r } => {
+                Ok(R::Entered(wire::SourceAuthorityEntered {
+                    kind: wire::source_authority_entered::Kind::PaimonPublication as i32,
+                    receipt: Some(receipt(r)?),
+                }))
+            }
+            TypedResponse::TrainingDatasetEntered { receipt: r } => {
+                Ok(R::Entered(wire::SourceAuthorityEntered {
+                    kind: wire::source_authority_entered::Kind::TrainingDataset as i32,
+                    receipt: Some(receipt(r)?),
+                }))
+            }
+            TypedResponse::LanceOrdinarySlotEntered { receipt: r } => {
+                Ok(R::Entered(wire::SourceAuthorityEntered {
+                    kind: wire::source_authority_entered::Kind::LanceOrdinarySlot as i32,
                     receipt: Some(receipt(r)?),
                 }))
             }

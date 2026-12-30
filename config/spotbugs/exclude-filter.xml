@@ -525,14 +525,6 @@
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
 
-    <!-- Drift validation samples a fraction of synchronized tables; the sample has no
-         security meaning. -->
-    <Match>
-        <Class name="org.pangrova.metadata.outbox.MetadataSyncService"/>
-        <Method name="validateSyncedSample"/>
-        <Bug pattern="PREDICTABLE_RANDOM"/>
-    </Match>
-
     <!-- The record constructors store OrderedMaps.immutableCopy results; the accessors
          return those unmodifiable, insertion-ordered maps. -->
     <Match>
@@ -825,108 +817,6 @@
         <Bug pattern="COMMAND_INJECTION"/>
     </Match>
 
-    <!--
-        SQL_INJECTION_JDBC: Pangrova's SQL execution always goes through the
-        parser (ANTLR4) and planner (Calcite). Raw JDBC calls in the metadata
-        layer use parameterised PreparedStatements. The remaining raw-string
-        SQL appears only in DDL that is constructed from validated catalog
-        metadata — not from user input.
-    -->
-    <Match>
-        <Bug pattern="SQL_INJECTION_JDBC,SQL_PREPARED_STATEMENT_GENERATED_FROM_NONCONSTANT_STRING"/>
-        <Package name="~org\.pangrova\.metadata\..*"/>
-    </Match>
-
-    <!-- Same contract as the metadata JDBC layer: every statement binds values
-         through PreparedStatement parameters; the only interpolated fragments are
-         constant column lists and boolean-selected WHERE clauses, never request data. -->
-    <Match>
-        <Bug pattern="SQL_INJECTION_JDBC,SQL_PREPARED_STATEMENT_GENERATED_FROM_NONCONSTANT_STRING"/>
-        <Package name="~org\.pangrova\.persistence\.materialization\.postgresql(\..*)?"/>
-    </Match>
-    <Match>
-        <Bug pattern="SQL_INJECTION_JDBC,SQL_PREPARED_STATEMENT_GENERATED_FROM_NONCONSTANT_STRING"/>
-        <Package name="~org\.pangrova\.persistence\.catalog\.postgresql\.source(\..*)?"/>
-    </Match>
-
-    <!-- The IN-list is exactly that many "?" placeholder characters joined with commas,
-         derived from executionIds.size(); no caller text reaches the statement. Every
-         execution id itself is bound. -->
-    <Match>
-        <Class name="org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal"/>
-        <Method name="replayPendingEntries" params="java.util.Set" returns="java.util.List"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-
-    <!-- Artifact statements migrated out of the historical Metadata package classification.
-         These exact methods concatenate only boolean-selected fixed lock/coordinate clauses,
-         the closed registration/finalization table names, or comma-joined question marks.
-         The two private page readers receive placeholders only from loadDependencies(size).
-         Tenant/job/page/source identifiers and evidence bytes always use JDBC parameters.
-         No caller SQL or identifier enters a query fragment. Real PostgreSQL build/exchange
-         tests cover the queries; the Filter API test rejects altered owners/signatures/bugs. -->
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries"/>
-        <Method name="loadOutputsForPages" params="java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.lang.String" returns="java.util.List"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries"/>
-        <Method name="loadPublishedSourceSplits" params="java.sql.Connection,java.lang.String,java.lang.String,java.util.List" returns="java.util.Map"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries"/>
-        <Method name="loadSourceOutputs" params="java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.util.List" returns="void"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries"/>
-        <Method name="loadStoredSplits" params="java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.util.Map" returns="void"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries"/>
-        <Method name="loadSucceededPages" params="java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.lang.String" returns="java.util.Set"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection"/>
-        <Method name="findPage" params="java.sql.Connection,java.lang.String,java.lang.String,java.lang.String,boolean" returns="java.util.Optional"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection"/>
-        <Method name="selectClaimablePage" params="java.sql.Connection,org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection$Selection" returns="java.util.Optional"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <!-- Both variants use fixed SQL, with page and stage identities bound as parameters. -->
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection"/>
-        <Method name="selectClaimableCohort" params="java.sql.Connection,java.util.List,boolean" returns="java.util.List"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore"/>
-        <Method name="readLockedEvidence" params="java.sql.Connection,org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority,java.lang.Integer,boolean" returns="java.util.List"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStoreMappings"/>
-        <Method name="findJob" params="java.sql.Connection,java.lang.String,java.lang.String,boolean" returns="java.util.Optional"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore"/>
-        <Method name="findEvidence" params="java.sql.Connection,org.pangrova.generation.api.identity.GenerationJobKey,java.lang.String,boolean,boolean" returns="java.util.Optional"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore"/>
-        <Method name="insertEvidence" params="java.sql.Connection,org.pangrova.generation.api.identity.GenerationJobKey,java.lang.String,byte[],java.lang.String,boolean" returns="void"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-
     <!-- DefinitionSnapshot sorts and List.copyOf-freezes immutable ModelSnapshot records;
          DeferredAuthorizationScopeTest proves caller mutation and getter mutation isolation. -->
     <Match>
@@ -934,16 +824,6 @@
         <Method name="models"/>
         <Field name="models"/>
         <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- This private executor receives only constant lock/function DDL and trigger DDL
-         built from the immutable AUTHORITY_TABLES allowlist, checked before interpolation.
-         No public gate API accepts SQL or identifiers; real PostgreSQL authority tests
-         verify direct revocation/publication ordering and trigger installation. -->
-    <Match>
-        <Class name="org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate"/>
-        <Method name="execute"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
     </Match>
 
     <!-- LDAP substitutions are escaped with the RFC 4515 filter-value encoder before search. -->
@@ -958,15 +838,6 @@
     -->
     <Match>
         <Class name="~org\.pangrova\.(security\.audit\.AuditEventEmitter|security\.authentication\.AuthenticationManager|security\.policy\.authorization\.DynamicRbacAccessControl)"/>
-        <Bug pattern="CT_CONSTRUCTOR_THROW"/>
-    </Match>
-
-    <!-- Borrowed DataSource validation happens before assignment. This abstract helper opens
-         no resource during construction, publishes no object and has no finalizer.
-         Keep only the exact constructor classification after the persistence owner move. -->
-    <Match>
-        <Class name="org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase"/>
-        <Method name="&lt;init&gt;" params="javax.sql.DataSource" returns="void"/>
         <Bug pattern="CT_CONSTRUCTOR_THROW"/>
     </Match>
 
@@ -1365,13 +1236,6 @@
     <Match>
         <Class name="org.pangrova.planner.stability.PlanCaptureRegistry"/>
         <Method name="record"/>
-        <Bug pattern="UNSAFE_HASH_EQUALS"/>
-    </Match>
-    <!-- Stage graph SHA-256 values are public graph and plan identities.
-         These checks only compare immutable metadata admitted by the transaction. -->
-    <Match>
-        <Class name="org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore"/>
-        <Method name="~require(RegistrationIdentity|GraphEdge)"/>
         <Bug pattern="UNSAFE_HASH_EQUALS"/>
     </Match>
     <!-- These are public allocation and producer-cohort identities read from durable exchange records.
@@ -1801,51 +1665,6 @@
         <Field name="catalogRegistry" type="org.pangrova.metadata.catalog.registry.CatalogRegistry"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.catalog.postgresql.transaction.PostgresCatalogPersistenceBase"/>
-        <Method name="&lt;init&gt;" params="javax.sql.DataSource" returns="void"/>
-        <Field name="dataSource" type="javax.sql.DataSource"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <!-- Table-control and materialization stores borrow the assembly-owned connection
-         source; replacing it would detach them from the real owner. Only the exact
-         constructor assignment is classified; queries and payloads remain checked. -->
-    <Match>
-        <Class name="org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore"/>
-        <Method name="&lt;init&gt;" params="javax.sql.DataSource" returns="void"/>
-        <Field name="dataSource" type="javax.sql.DataSource"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore"/>
-        <Method name="&lt;init&gt;" params="javax.sql.DataSource" returns="void"/>
-        <Field name="dataSource" type="javax.sql.DataSource"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.table.postgresql.statistics.JdbcTableControlStatisticsStore"/>
-        <Method name="&lt;init&gt;" params="javax.sql.DataSource" returns="void"/>
-        <Field name="dataSource" type="javax.sql.DataSource"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository"/>
-        <Method name="&lt;init&gt;" params="javax.sql.DataSource" returns="void"/>
-        <Field name="dataSource" type="javax.sql.DataSource"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog"/>
-        <Method name="&lt;init&gt;" params="javax.sql.DataSource" returns="void"/>
-        <Field name="dataSource" type="javax.sql.DataSource"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository"/>
-        <Method name="&lt;init&gt;" params="javax.sql.DataSource" returns="void"/>
-        <Field name="dataSource" type="javax.sql.DataSource"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
     <!-- CatalogRegistry exposes assembly-owned services by identity so callers share the
          same authority instance; copying them would split state. -->
     <Match>
@@ -1857,35 +1676,6 @@
         <Class name="org.pangrova.metadata.outbox.TableVersionObserver"/>
         <Method name="&lt;init&gt;" params="org.pangrova.metadata.catalog.registry.CatalogRegistry,org.pangrova.metadata.event.MetadataEventDispatcher,java.time.Clock" returns="void"/>
         <Field name="~(catalogRegistry|eventDispatcher)"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.metadata.outbox.MetadataSyncService"/>
-        <Method name="&lt;init&gt;" params="org.pangrova.persistence.catalog.api.projection.TableProjectionRepository,org.pangrova.persistence.workflow.api.projection.MetadataProjectionTransactions,org.pangrova.persistence.catalog.api.synchronization.MetadataSyncRepository,org.pangrova.metadata.api.cache.MetadataCache,org.pangrova.metadata.event.MetadataEventDispatcher" returns="void"/>
-        <Field name="cache" type="org.pangrova.metadata.api.cache.MetadataCache"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.metadata.outbox.MetadataSyncService"/>
-        <Method name="&lt;init&gt;" params="org.pangrova.persistence.catalog.api.projection.TableProjectionRepository,org.pangrova.persistence.workflow.api.projection.MetadataProjectionTransactions,org.pangrova.persistence.catalog.api.synchronization.MetadataSyncRepository,org.pangrova.metadata.api.cache.MetadataCache,org.pangrova.metadata.event.MetadataEventDispatcher" returns="void"/>
-        <Field name="eventDispatcher" type="org.pangrova.metadata.event.MetadataEventDispatcher"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <!-- This precise sample selector chooses schema-drift verification only, not secrets or authority. -->
-    <Match>
-        <Class name="org.pangrova.metadata.outbox.MetadataSyncService"/>
-        <Method name="validateSyncedSample" params="org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity,org.pangrova.metadata.api.catalog.FederatedCatalog,java.util.List" returns="void"/>
-        <Bug pattern="PREDICTABLE_RANDOM"/>
-    </Match>
-    <!-- Managed source authority intentionally borrows the assembly-owned connection source.
-         Only this exact constructor assignment is classified; hash comparisons and all
-         mutable source payloads remain checked. This does not establish owner termination. -->
-    <Match>
-        <Class name="org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog"/>
-        <Method name="&lt;init&gt;"
-                params="javax.sql.DataSource,org.pangrova.connector.api.metadata.SourceCatalogDeployment,java.util.function.Function,org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence,org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority,org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority,org.pangrova.protocol.catalog.IcebergCompactionAdmission$FinalPublicationVerifier"
-                returns="void"/>
-        <Field name="dataSource" type="javax.sql.DataSource"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
 
@@ -3128,26 +2918,6 @@
         <Field name="dependencies" />
         <Bug pattern="EI_EXPOSE_REP" />
     </Match>
-    <!--
-        Test-only facilities. PostgresCommitWireFault is a loopback proxy in front
-        of a Testcontainers PostgreSQL instance; plaintext TCP is the protocol under
-        test. SharedPostgres issues a constant CREATE SCHEMA whose suffix is a
-        dash-stripped UUID, so no caller-controlled text reaches the statement.
-    -->
-    <Match>
-        <Class name="org.pangrova.testing.testkit.PostgresCommitWireFault"/>
-        <Bug pattern="UNENCRYPTED_SERVER_SOCKET,UNENCRYPTED_SOCKET"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.testing.testkit.postgres.SharedPostgres"/>
-        <Method name="isolatedDataSource"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.testing.testkit.postgres.SharedPostgresContainer"/>
-        <Method name="isolatedDataSource"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
-    </Match>
 
     <!-- TagBasedSecurityPolicy is an event listener that must apply masks through the
          assembly-owned ColumnMaskStore; a copy would diverge from the live authority. -->
@@ -3164,13 +2934,6 @@
         <Method name="files"/>
         <Field name="files"/>
         <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-    <!-- PostgreSQL LISTEN requires an identifier. The name consists only of a validated
-         lowercase identifier prefix and the numeric OID returned by PostgreSQL. -->
-    <Match>
-        <Class name="org.pangrova.persistence.streaming.postgresql.PostgresChangeSubscription"/>
-        <Method name="open" params="java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.String" returns="org.pangrova.persistence.streaming.postgresql.PostgresChangeSubscription"/>
-        <Bug pattern="SQL_INJECTION_JDBC"/>
     </Match>
 
     <!-- ResultBatch.Data is the zero-copy columnar IPC handoff: the ByteBuffer is the
@@ -3198,14 +2961,6 @@
         <Class name="org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler"/>
         <Field name="metadataStore" type="org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-
-    <!-- Same contract as the metadata and materialization JDBC layers: identifiers never
-         reach SQL; every value is bound and the only interpolated fragments are the
-         "?" placeholder lists derived from list sizes. -->
-    <Match>
-        <Bug pattern="SQL_INJECTION_JDBC,SQL_PREPARED_STATEMENT_GENERATED_FROM_NONCONSTANT_STRING"/>
-        <Package name="~org\.pangrova\.indexing\.store\.jdbc(\..*)?"/>
     </Match>
 
     <!-- Query cleanup/retention borrow the single authoritative state and registry. The lifecycle
@@ -3272,7 +3027,6 @@
         <Method name="columns" params="" returns="java.util.List"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
-
 
     <!-- Split source borrows the assembly-owned catalog registry; the query owner
          controls its lifecycle and never transfers or closes it here. -->

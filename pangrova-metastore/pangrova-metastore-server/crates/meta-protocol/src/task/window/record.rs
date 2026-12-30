@@ -36,6 +36,34 @@ pub fn execution_roots_range(
     Ok((lower, upper))
 }
 
+/// The only roots allowed to coexist for an exchange are its stage/partition siblings.
+pub const SHUFFLE_WINDOW_PREFIX: &[u8] = b"remote-shuffle/v1/";
+
+pub fn shuffle_roots_range(
+    generation: u64,
+    execution: &str,
+) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
+    let (mut prefix, _) = execution_roots_range(generation, execution)?;
+    let mut window = SHUFFLE_WINDOW_PREFIX.to_vec();
+    window.extend([0; 8]);
+    framed(&mut prefix, &window)?;
+    prefix.truncate(prefix.len() - 8);
+    let upper = state::prefix_upper_bound(&prefix)?;
+    Ok((prefix, upper))
+}
+
+/// Includes every attempt, even after a predecessor is released.
+pub fn task_window_attempts_range(
+    generation: u64,
+    identity: &TaskWindowIdentity,
+) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
+    identity.validate()?;
+    let (mut prefix, _) = execution_roots_range(generation, &identity.execution_id)?;
+    framed(&mut prefix, &identity.window_id)?;
+    let upper = state::prefix_upper_bound(&prefix)?;
+    Ok((prefix, upper))
+}
+
 pub fn task_window_root_key(
     generation: u64,
     identity: &TaskWindowIdentity,

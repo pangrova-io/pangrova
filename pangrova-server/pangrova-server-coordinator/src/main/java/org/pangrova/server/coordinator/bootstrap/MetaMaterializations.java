@@ -8,10 +8,13 @@ import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction;
 import org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory;
 import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
+import org.pangrova.materialization.api.domain.TargetLag;
+import org.pangrova.metastore.client.MaterializationDefinitionClient.SetTargetLag;
 import org.pangrova.parser.api.ast.CreateContinuousQueryStatement;
 import org.pangrova.parser.api.ast.CreateDynamicTableStatement;
 import org.pangrova.parser.api.ast.CreateMaterializedViewStatement;
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.statement.AlterDynamicTableAction;
 import org.pangrova.parser.api.ast.statement.AlterDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.AlterMaterializedViewAction;
@@ -58,28 +61,44 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                 (s, c) -> select(c).show(Optional.of(true), null, s.name()));
         factory.registerTask(DescribeMaterializedViewStatement.class,
                 (s, c) -> select(c).show(Optional.of(false), null, s.name()));
-        factory.registerTask(AlterDynamicTableStatement.class, (s, c) -> alter(c, s.name(), s.action(), true));
-        factory.registerTask(AlterMaterializedViewStatement.class, (s, c) -> alter(c, s.name(), s.action(), false));
+        factory.registerTask(AlterDynamicTableStatement.class, new RefreshTask<>(this, plans));
+        factory.registerTask(AlterMaterializedViewStatement.class, new RefreshTask<>(this, plans));
         factory.registerTask(DropDynamicTableStatement.class, (s, c) -> drop(c, s.name(), true, s.cascade(), false));
         factory.registerTask(DropMaterializedViewStatement.class,
                 (s, c) -> drop(c, s.name(), false, s.cascade(), s.ifExists()));
-        factory.registerTask(RefreshMaterializedViewStatement.class, new RefreshTask(plans));
-        factory.registerTask(ShowMaterializationRefreshHistoryStatement.class, (s, c) -> { throw unavailable(); });
+        factory.registerTask(RefreshMaterializedViewStatement.class, new RefreshTask<>(this, plans));
+        factory.registerTask(ShowMaterializationRefreshHistoryStatement.class,
+                (s, c) -> select(c).refreshHistory(s.object()));
         factory.registerTask(ShowMaterializationDependenciesStatement.class, (s, c) -> { throw unavailable(); });
-        factory.registerTask(ShowMaterializationGcHistoryStatement.class, (s, c) -> { throw unavailable(); });
+        factory.registerTask(ShowMaterializationGcHistoryStatement.class, (s, c) -> select(c).gcHistory(s.object()));
     }
 
     /** The original Coordinator reservation covers preparation and remains live until Native completion. */
-    private record RefreshTask(Optional<PlanExecutionFactory> plans)
-            implements MetadataTask<RefreshMaterializedViewStatement> {
+    private record RefreshTask<T extends Statement>(MetaMaterializations owner, Optional<PlanExecutionFactory> plans)
+            implements MetadataTask<T> {
+        private boolean control(T statement) {
+            return statement instanceof AlterDynamicTableStatement dynamic
+                    && !(dynamic.action() instanceof AlterDynamicTableAction.Refresh)
+                    || statement instanceof AlterMaterializedViewStatement view
+                    && !(view.action() instanceof AlterMaterializedViewAction.Refresh);
+        }
+
         @Override
-        public StatementResult execute(RefreshMaterializedViewStatement statement, StatementExecutionContext context) {
+        public StatementResult execute(T statement, StatementExecutionContext context) {
+            if (control(statement)) {
+                if (statement instanceof AlterDynamicTableStatement dynamic) {
+                    return owner.alter(context, dynamic.name(), dynamic.action(), true);
+                }
+                var view = (AlterMaterializedViewStatement) statement;
+                return owner.alter(context, view.name(), view.action(), false);
+            }
             return plans.orElseThrow(MetaMaterializations::unavailable).executeRefresh(statement, context);
         }
 
         @Override
         public java.util.concurrent.CompletionStage<StatementResult> start(
-                RefreshMaterializedViewStatement statement, StatementExecutionContext context) {
+                T statement, StatementExecutionContext context) {
+            if (control(statement)) return MetadataTask.super.start(statement, context);
             return plans.orElseThrow(MetaMaterializations::unavailable).startRefresh(statement, context);
         }
     }
@@ -103,6 +122,12 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
     }
 
     private StatementResult alter(StatementExecutionContext context, Identifier name, Object action, boolean dynamic) {
+        if (action instanceof AlterDynamicTableAction.SetTargetLag change) {
+            return setLag(context, name, true, new TargetLag(change.newLag()));
+        }
+        if (action instanceof AlterMaterializedViewAction.SetTargetLag change) {
+            return setLag(context, name, false, new TargetLag(change.newLag()));
+        }
         if (action instanceof AlterDynamicTableAction.Suspend
                 || action instanceof AlterMaterializedViewAction.Suspend) {
             return select(context).control(name, dynamic, Control.SUSPEND, false);
@@ -111,6 +136,10 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
             return select(context).control(name, dynamic, Control.RESUME, false);
         }
         throw unavailable();
+    }
+
+    private StatementResult setLag(StatementExecutionContext context, Identifier name, boolean dynamic, TargetLag lag) {
+        return select(context).control(name, dynamic, new SetTargetLag(lag.value().toMillis()), false);
     }
 
     private StatementResult drop(StatementExecutionContext context, Identifier name, boolean dynamic,

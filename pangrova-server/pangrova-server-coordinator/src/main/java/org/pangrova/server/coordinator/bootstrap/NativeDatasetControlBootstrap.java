@@ -24,7 +24,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final NativeDatasetControlClient client;
     private final java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> readyForPrivateControl;
     private final WorkerNativeDatasetControl.Dependencies dependencies;
-    private final NativeDatasetAuthorities authorities;
+    private final Optional<NativeDatasetAuthorities> privateSources;
+    private final Optional<MetaNativeDatasetAuthorities> meta;
     private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
     private TrustedScalarIndexCoordinatorRelease scalarIndexRelease;
@@ -44,7 +45,20 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
             Supplier<HighAvailabilityCoordinationService> coordination, NativeDatasetAuthorities authorities,
             org.pangrova.security.api.secret.SecretResolver secrets) {
-        this.authorities = java.util.Objects.requireNonNull(authorities);
+        this(secret, queries, coordination, Optional.of(authorities), Optional.empty(), secrets);
+    }
+
+    NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
+            Supplier<HighAvailabilityCoordinationService> coordination, MetaNativeDatasetAuthorities owners,
+            org.pangrova.security.api.secret.SecretResolver secrets) {
+        this(secret, queries, coordination, Optional.empty(), Optional.of(owners), secrets);
+    }
+
+    private NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
+            Supplier<HighAvailabilityCoordinationService> coordination, Optional<NativeDatasetAuthorities> privateSources,
+            Optional<MetaNativeDatasetAuthorities> meta, org.pangrova.security.api.secret.SecretResolver secrets) {
+        this.privateSources = privateSources;
+        this.meta = meta;
         this.secrets = java.util.Objects.requireNonNull(secrets, "secrets");
         client = new NativeDatasetControlClient(secret);
         readyForPrivateControl = worker ->
@@ -57,10 +71,21 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 this::currentScalarIndexQualification, this::currentBlobExtentQualification, readyForPrivateControl);
     }
 
+    synchronized MetaNativeDatasetAuthorities meta() {
+        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
+        return meta.orElseThrow(() -> new IllegalStateException("Missing Meta dataset authority"));
+    }
+
+    private NativeDatasetAuthorities requirePrivateSources() {
+        return privateSources.orElseThrow(() -> new IllegalStateException(
+                "The requested private publication needs its own signed source authority"));
+    }
+
     synchronized Optional<NativeDatasetControlPlane> forCatalog(CatalogDescriptor catalog) {
         if (closed) {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
+        if (privateSources.isEmpty()) return Optional.empty();
         var source = sourceCatalog(catalog);
         var control = new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
                 Optional.ofNullable(realtimeEvents), Optional.empty(), Optional.ofNullable(realtimeInitializer),
@@ -494,7 +519,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 return Optional.empty();
             }
             var owner = query.queryAuthority().orElseThrow();
-            var catalog = requireAuthority(source.deployment(), NativeDatasetAuthorities.ObservedIndexes.class);
+            var catalog = requireAuthority(source.deployment(), org.pangrova.protocol.catalog.NativeObservedIndexPins.class);
             return dependencies.indexReads().acquire(owner, key, source, catalog,
                     pin -> catalog.pinObservedSearchIndex(key, source, intent.getFieldName(), owner.queryId(), pin))
                     .filter(held -> held.fieldId() == intent.getFieldId())
@@ -522,7 +547,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             if (worker.isEmpty()) return Optional.empty();
             var reader = worker.orElseThrow();
             var owner = query.queryAuthority().orElseThrow();
-            var catalog = requireAuthority(source.deployment(), NativeDatasetAuthorities.ObservedIndexes.class);
+            var catalog = requireAuthority(source.deployment(), org.pangrova.protocol.catalog.NativeObservedIndexPins.class);
             var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
                     id, reader.workerExecutionIdentity().toProto(), reader.capabilityInventory(), profile);
             if (profile == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL) {
@@ -663,7 +688,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         if (closed || realtimeEvents != null) {
             throw new IllegalStateException("Original realtime event release cannot be replaced");
         }
-        var authority = authorities.eventPublication();
+        var authority = meta().eventPublication();
         realtimeEvents = new org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher(
                 runningArtifact, proof, dependencies, client, authority, readyForPrivateControl);
     }
@@ -734,7 +759,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     synchronized Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> sourceForCatalog(
             CatalogDescriptor catalog) {
         if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-        return Optional.of(sourceCatalog(catalog));
+        return privateSources.map(ignored -> sourceCatalog(catalog));
     }
 
     private ManagedSourceCatalog sourceCatalog(CatalogDescriptor catalog) {
@@ -744,7 +769,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     synchronized ManagedSourceCatalog catalogAuthority(SourceCatalogDeployment deployment) {
         if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-        var selected = authorities.catalog(deployment, new NativeDatasetAuthorities.EligibleReads(
+        var selected = requirePrivateSources().catalog(deployment, new NativeDatasetAuthorities.EligibleReads(
                 this::supportsPaimonOssLogicalRoot, this::supportsPaimonHistorySource,
                 this::supportsIcebergEqualityRoot, this::supportsIcebergMixedRoot));
         if (!deployment.equals(selected.deployment())) {

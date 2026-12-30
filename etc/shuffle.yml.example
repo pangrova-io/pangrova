@@ -17,11 +17,26 @@ server:
       partition-start: 8
       partition-end: 16
 
-database:
-  jdbc-url: "jdbc:postgresql://localhost:5432/pangrova_meta"
-  username: pangrova
-  password-file: /etc/pangrova-shuffle/secrets/db/password
-  maximum-pool-size: 16
+# Provision the execution owner and custody scopes in the same group.
+# The route and enrollment revisions below are examples. Use the receipts
+# for this exact process and include the MetaServer CA in the trust bundle.
+meta:
+  # Supply the exact active routes and this process's enrolled mTLS identity.
+  host: meta.internal
+  port: 8443
+  tls-identity: meta.internal
+  cluster-incarnation: cluster-incarnation
+  group-id: root
+  custody-epoch: 1
+  custody-revision: 96
+  custody-authority-epoch: 1
+  execution-epoch: 1
+  execution-revision: 74
+  execution-authority-epoch: 1
+  actor-id: shuffle-1
+  process-incarnation: shuffle-process-1
+  enrollment-revision: 119
+  request-timeout-ms: 5000
 
 object-storage:
   bucket: pangrova-shuffle

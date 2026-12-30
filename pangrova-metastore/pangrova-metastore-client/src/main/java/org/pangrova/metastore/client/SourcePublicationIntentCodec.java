@@ -355,8 +355,7 @@ public final class SourcePublicationIntentCodec {
         writeSourceSubject(out, write.source(), write.owner(), write.principal());
     }
 
-    static void writeSourceSubject(DataOutputStream out, SourceIdentity source, DdlOwner owner, String principal)
-            throws IOException {
+    static void writeSourceIdentity(DataOutputStream out, SourceIdentity source) throws IOException {
         for (String value : Arrays.asList(source.tenant(), source.catalog(), source.schema(), source.table())) {
             text(out, value, 1024);
         }
@@ -366,6 +365,11 @@ public final class SourcePublicationIntentCodec {
         out.writeLong(source.generation());
         out.writeLong(source.deploymentRevision());
         out.write(digestBytes(source.exactStorageScopeSha256()));
+    }
+
+    static void writeSourceSubject(DataOutputStream out, SourceIdentity source, DdlOwner owner, String principal)
+            throws IOException {
+        writeSourceIdentity(out, source);
         frame(out, EXECUTION_SCOPE);
         var anchor = owner.anchor();
         for (String value : Arrays.asList(anchor.executionId(), principal, anchor.ownerId(),

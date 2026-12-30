@@ -33,6 +33,23 @@ final class IndexAuthorityClientTest {
     private static final Definition DEF = new Definition("idx", 1, List.of("x"), Map.of("a", "b"), HEAD);
 
     @Test
+    void scalarMappingsRetainOnlyOneOrderedPhysicalResult() {
+        var file = new IndexPublication.Mapping("data/a", "index/a", 3, 16, "aa".repeat(32), "25", 1);
+        var value = new IndexPublication.Content(INDEX, 2, "11".repeat(32), "22".repeat(32), HEAD, 1,
+                "33".repeat(32), List.of(file));
+        var bytes = ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            value.identity(out);
+            value.append(out);
+        }));
+        assertEquals(value, IndexPublication.decode(bytes));
+        assertThrows(StatusRuntimeException.class, () -> IndexPublication.decode(bytes.concat(ByteString.copyFromUtf8("x"))));
+        assertThrows(StatusRuntimeException.class, () -> new IndexPublication.Content(INDEX, 2,
+                value.source(), value.physical(), HEAD, 1, value.manifest(), List.of(file, file)));
+        assertThrows(StatusRuntimeException.class, () -> new IndexPublication.Mapping(
+                "data/a", "s3://bucket/index/a", 3, 16, file.checksum(), "25", 1));
+    }
+
+    @Test
     void matchesRustDeclarationAndBindsTheSelectedHeadAndRevision() {
         var create = intent(0, Optional.of(DEF));
         assertEquals("434a162960d05cd0c369c63dcb132e1011ef7fbcdcb681e41ff62f92f46d67ae", create.statementSha256());
@@ -80,7 +97,7 @@ final class IndexAuthorityClientTest {
     private static Intent intent(long revision, Optional<Definition> definition) {
         var owner = new DdlOwner(new ExecutionAnchor("quality", "coord", "inc", 3,
                 Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "19".repeat(32), 1);
-        var directory = new Directory(SCOPE, TABLE, revision, List.of(), DEADLINE);
+        var directory = new Directory(SCOPE, TABLE, revision, List.of(), DEADLINE, java.util.Optional.empty());
         return new Intent(owner, "21".repeat(32), directory, INDEX, 0, definition);
     }
 }

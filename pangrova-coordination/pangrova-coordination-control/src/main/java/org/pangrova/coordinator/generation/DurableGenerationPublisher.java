@@ -3,6 +3,7 @@ package org.pangrova.coordinator.generation;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
+import org.pangrova.persistence.generation.api.job.GenerationScheduling;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.persistence.generation.api.publication.GenerationPublicationStore;
 import org.slf4j.Logger;
@@ -36,6 +37,7 @@ public final class DurableGenerationPublisher implements AutoCloseable {
     private static final int DEFAULT_BATCH_SIZE = 64;
 
     private final GenerationJobStore buildStore;
+    private final GenerationScheduling scheduling;
     private final GenerationPublicationStore publicationStore;
     private final String owner;
     private final GenerationExecutionOwnership executionOwnership;
@@ -76,6 +78,20 @@ public final class DurableGenerationPublisher implements AutoCloseable {
             Consumer<GenerationJob> snapshotValidator,
             PollSettings settings,
             ScheduledExecutorService scheduler) {
+        this(buildStore, publicationStore, executionOwnership, snapshotValidator, settings, scheduler, buildStore);
+    }
+
+    public DurableGenerationPublisher(GenerationScheduling scheduling, GenerationJobStore buildStore,
+            GenerationPublicationStore publicationStore, GenerationExecutionOwnership executionOwnership,
+            Consumer<GenerationJob> snapshotValidator, PollSettings settings) {
+        this(buildStore, publicationStore, executionOwnership, snapshotValidator, settings,
+                ManagedExecutorFactory.newSingleThreadScheduledExecutor("artifact-publication"), scheduling);
+    }
+
+    private DurableGenerationPublisher(GenerationJobStore buildStore, GenerationPublicationStore publicationStore,
+            GenerationExecutionOwnership executionOwnership, Consumer<GenerationJob> snapshotValidator,
+            PollSettings settings, ScheduledExecutorService scheduler, GenerationScheduling scheduling) {
+        this.scheduling = Objects.requireNonNull(scheduling, "scheduling");
         this.buildStore = Objects.requireNonNull(buildStore, "buildStore must not be null");
         this.publicationStore = Objects.requireNonNull(publicationStore, "publicationStore");
         this.executionOwnership = Objects.requireNonNull(executionOwnership, "executionOwnership");
@@ -116,7 +132,7 @@ public final class DurableGenerationPublisher implements AutoCloseable {
 
     void publishAvailable() {
         Instant now = clock.instant();
-        for (var jobKey : buildStore.listReadyForPublication(batchSize, now)) {
+        for (var jobKey : scheduling.listReadyForPublication(batchSize, now)) {
             publishOne(jobKey.tenantId(), jobKey.jobId(), now);
         }
     }

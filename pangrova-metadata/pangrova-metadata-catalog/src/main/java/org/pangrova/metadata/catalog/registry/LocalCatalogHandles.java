@@ -241,14 +241,14 @@ abstract class LocalCatalogHandles implements VerifiedCatalogRoster {
 
     private void requireSameImmutableDefinitions(Map<String, CatalogDescriptor> selected) {
         for (var descriptor : selected.values()) {
-            var priorPrivate = privateMetadata.get(descriptor.name());
-            if (priorPrivate != null && descriptor.identity().equals(priorPrivate.identity())
-                    && !descriptor.equals(priorPrivate)) {
-                throw new IllegalStateException("Private catalog changed without a new selected revision");
-            }
             var local = catalogs.get(descriptor.name());
-            if (local != null && descriptor.identity().equals(local.getDescriptor().identity())
-                    && !descriptor.equals(local.getDescriptor())) {
+            var before = local == null ? privateMetadata.get(descriptor.name()) : local.getDescriptor();
+            if (before == null) continue;
+            if (before.incarnationId().equals(descriptor.incarnationId())
+                    && descriptor.revision() < before.revision()) {
+                throw new IllegalStateException("Stale revision of an installed catalog");
+            }
+            if (descriptor.identity().equals(before.identity()) && !descriptor.equals(before)) {
                 throw new IllegalStateException("Local immutable catalog definition differs from verified baseline");
             }
         }

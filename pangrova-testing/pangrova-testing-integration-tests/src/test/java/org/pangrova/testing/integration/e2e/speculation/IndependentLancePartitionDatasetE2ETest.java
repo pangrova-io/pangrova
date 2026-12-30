@@ -1770,7 +1770,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                                     .isEqualTo(extentFixtureRoot(db, prior.membershipId()).getPackSha256());
                         }
                     }
-                    PublishedLanceSchemaOracle.verifyBlob(db, CATALOG, s3, oracle);
+                    PublishedLanceSchemaOracle.verifyBlob(processes, db, CATALOG, s3, oracle);
                     ManagedBlobRetentionOracle.requireProtectedHistory(processes, CATALOG, original);
                     rejectFilteredBlobSource(processes, db, insert);
                 }
@@ -2256,7 +2256,6 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
 
     private static void requireBlobCopy(IndependentLocalProcesses processes, javax.sql.DataSource db,
             String insert, byte[] original) throws Exception {
-        OriginalBlobAdmissionEvidence.install(db);
         String copy = insert + "CAST(505 AS BIGINT), BLOB_SLICE('payload', ";
         for (String invalid : List.of("3, 3, 17, 98275)", "4, 3, 98303, 2)", "4, 2, 0, 1)")) {
             assertThat(processes.executeSql(copy + invalid, FLIGHT).exitCode()).isNotZero();
@@ -2672,8 +2671,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         assertThat(readId).isNotBlank();
         assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode()).isEqualTo(204);
         await("unconsumed Native partition endpoint closes and drains").atMost(Duration.ofSeconds(60))
-                .untilAsserted(() -> assertThat(IndependentPaimonDatasetSnapshotE2ETest.readState(
-                        processes.metadataDataSource(), ProcessSecurityAuthority.TENANT, readId)).isEqualTo("DRAINED"));
+                .untilAsserted(() -> assertThat(processes.status(readId).drained()).isTrue());
     }
 
     private static List<String> verifyScalarClients(IndependentLocalProcesses processes, long probeId,

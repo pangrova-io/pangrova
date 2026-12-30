@@ -26,7 +26,22 @@ impl Selection {
                 .is_none_or(|v| execution_owner_scope(v).is_ok())
     }
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Terminal {
+    pub template: Hash,
+    pub stage: Hash,
+    pub request: Hash,
+    pub shard: Id,
+    pub version: u64,
+    pub epoch: u64,
+    pub inserted: u64,
+    pub rows: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Page {
+    // Only an exact execution lookup projects its original published slots.
+    pub terminals: Vec<Terminal>,
     pub total: u64,
     pub rows: Vec<Receipt>,
     pub base: Option<(u64, u64, Hash)>,

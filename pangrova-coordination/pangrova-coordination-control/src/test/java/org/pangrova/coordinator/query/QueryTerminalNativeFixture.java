@@ -36,7 +36,7 @@ import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.security.api.enums.AuditEventType;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
 import org.pangrova.testing.testkit.constants.TestObservability;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -50,7 +50,7 @@ final class QueryTerminalNativeFixture implements AutoCloseable {
     private final ExecutorService submissions = Executors.newSingleThreadExecutor();
     private final AuditEventEmitter audit = new AuditEventEmitter(events::add);
     private final CoordinatorTaskTracker tracker = new CoordinatorTaskTracker();
-    private final JdbcExecutionAnchorStore anchors;
+    private final InMemoryExecutionAnchorStore anchors;
     private ExecutionAnchor anchor;
     private SourceFreeNativeWorkerFixture worker;
     private RemoteTaskDispatcher transport;
@@ -60,7 +60,7 @@ final class QueryTerminalNativeFixture implements AutoCloseable {
 
     QueryTerminalNativeFixture(Path directory) throws Exception {
         store = new QueryTerminalJournalFixture();
-        anchors = new JdbcExecutionAnchorStore(store.administrator());
+        anchors = store.anchors();
         try { initialize(directory); }
         catch (Exception | Error failure) {
             try { close(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
@@ -225,7 +225,6 @@ final class QueryTerminalNativeFixture implements AutoCloseable {
     private void drainOwners() throws Exception {
         store.allowFinishedQueryInsert();
         store.allowQueryInsert();
-        store.allowQueryDelete();
         if (operation != null) operation.close();
         if (manager != null) {
             manager.getActiveQueryIds().forEach(manager::cancelQuery);

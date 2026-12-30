@@ -14,8 +14,8 @@ class GovernanceStoreInitializationIntegrationTest {
     void durableDeliveryNeverStartsAnUnownedLineageConsumer() {
         var defaults = CoordinatorBootstrapConfig.withDefaults("governance-init", 0);
         var config = new CoordinatorBootstrapConfig(defaults.core(),
-                new CoordinatorBootstrapConfig.FeatureFlags(false, false, false, false, true, false, false, false),
-                defaults.query(), defaults.transport(), defaults.workerHealth(), null, null, null);
+                new CoordinatorBootstrapConfig.FeatureFlags(false, false, false, true, false, false, false),
+                defaults.query(), defaults.transport(), defaults.workerHealth(), null, null);
         var providers = ServiceLoader.load(LineageBackendFactory.class);
         try (var modules = new ModuleIntegrationBootstrap()) {
             assertThatThrownBy(() -> modules.startGovernance(config, () ->

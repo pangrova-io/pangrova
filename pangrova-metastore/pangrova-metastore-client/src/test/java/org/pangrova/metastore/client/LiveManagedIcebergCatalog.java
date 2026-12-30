@@ -45,18 +45,18 @@ final class LiveManagedIcebergCatalog {
     private LiveManagedIcebergCatalog() {}
 
     static List<Row> rows() throws IOException {
-        return rows(true);
+        return rows(true, 32);
     }
 
     static List<Row> emptyCatalogRows() throws IOException {
-        return rows(false);
+        return rows(false, 32);
     }
 
-    private static List<Row> rows(boolean includeDescriptors) throws IOException {
+    static List<Row> rows(boolean includeDescriptors, int concurrent) throws IOException {
         var rows = new ArrayList<Row>();
         rows.add(SourceBootstrapCodec.aclAuthorizationRevision(1));
         rows.add(SourceBootstrapCodec.aclTenant(TENANT, true, List.of(), List.of(),
-                        new TenantQueryLimits(32, 64, 10_000, 1L << 40)));
+                        new TenantQueryLimits(concurrent, 64, 10_000, 1L << 40)));
         rows.add(SourceBootstrapCodec.sessionTenantRoster(TENANT));
         // Rust generates the exact four original ACL records and the two catalog descriptors.
         try (var input = LiveManagedIcebergCatalog.class.getResourceAsStream("/bootstrap/managed-iceberg.hex")) {

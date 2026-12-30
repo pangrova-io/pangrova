@@ -30,14 +30,21 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
         this.registrar = registrar;
     }
 
+    CoordinatorMetaRuntime selectedRuntime() {
+        return Objects.requireNonNull(runtime.get());
+    }
+
     /** Commit the admission seal and reserve its durable slot before the dispatch cohort can send. */
     void reserve(TaskStateEvent event, WorkerInfo worker) {
         var request = approvalIssuer.tasks().getTaskRequest(event.taskId());
-        if (worker == null || request == null || event.issuance().drainIdentity().remoteShuffle()
+        if (worker == null || request == null || event.issuance() == null
+                || event.issuance().drainIdentity() == null
                 || !usesWindow(request)) {
-            throw new IllegalStateException("SQL issuance requires the original bound local-output task");
+            throw new IllegalStateException("SQL issuance requires the original bound output task");
         }
-        if (!event.equals(approvalIssuer.issuance(request, worker))) {
+        if (event.issuance().drainIdentity().remoteShuffle()
+                != org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(request.taskRequest())
+                || !event.equals(approvalIssuer.issuance(request, worker))) {
             throw new IllegalStateException("SQL issuance differs from the original task allocation");
         }
         var selection = select(request, worker);
@@ -78,7 +85,8 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
     private boolean usesWindow(SubmitTaskRequest request) {
         var task = request.taskRequest();
         return task.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
-                || approvalIssuer != null && approvalIssuer.managedInsert(task);
+                || approvalIssuer != null && (approvalIssuer.managedInsert(task)
+                        || task.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST);
     }
 
     private record Selection(CoordinatorMetaRuntime runtime, TaskAdmissionSealRequest seal) { }

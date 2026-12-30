@@ -17,7 +17,7 @@ import org.pangrova.file.api.space.FileSpace;
 /** Refreshes directory metadata through authorized Worker pages, without opening file bytes. */
 public final class StageDirectoryRefreshService {
     private static final long MAX_REFRESH_PAGES = 1_000_000;
-    private final DirectoryRefresh index;
+    private final java.util.function.Function<UserIdentity, DirectoryRefresh> indexes;
     private final FileSpaceAccessService access;
     private final FileListingClient listings;
     private final FileSpaceAccessControl authorization;
@@ -25,7 +25,14 @@ public final class StageDirectoryRefreshService {
     /** Wires the durable index to the authorized Worker listing client. */
     public StageDirectoryRefreshService(DirectoryRefresh index, FileSpaceAccessService access,
             FileListingClient listings, FileSpaceAccessControl authorization) {
-        this.index = Objects.requireNonNull(index, "index");
+        this(user -> index, access, listings, authorization);
+        Objects.requireNonNull(index, "index");
+    }
+
+    /** Bind the effective subject before selecting a generation. */
+    public StageDirectoryRefreshService(java.util.function.Function<UserIdentity, DirectoryRefresh> indexes,
+            FileSpaceAccessService access, FileListingClient listings, FileSpaceAccessControl authorization) {
+        this.indexes = Objects.requireNonNull(indexes, "indexes");
         this.access = Objects.requireNonNull(access, "access");
         this.listings = Objects.requireNonNull(listings, "listings");
         this.authorization = Objects.requireNonNull(authorization, "authorization");
@@ -35,11 +42,12 @@ public final class StageDirectoryRefreshService {
     public long refresh(UserIdentity user, FileSpace stage, String subpath) {
         String prefix = DirectoryRefresh.normalizeSubpath(subpath);
         authorize(user, stage);
-        // One immutable storage descriptor for the whole scan. Expiry fails the scan;
-        // changing a profile mid-scan must never splice different roots together.
-        var grant = access.grant(user, "stages", stage.catalog(), stage.schema(), stage.name(), prefix, "list");
+        var index = indexes.apply(user);
         var token = index.begin(stage, prefix);
         try {
+            // Capture the profile revision before issuing the listing grant. If the
+            // profile rotates afterwards, Meta rejects the page under this token.
+            var grant = access.grant(user, "stages", stage.catalog(), stage.schema(), stage.name(), prefix, "list");
             // Store fixed-size fingerprints so long opaque tokens cannot dominate scan memory.
             var seen = new HashSet<ByteBuffer>();
             var digest = Sha256Digests.sha256();

@@ -293,6 +293,41 @@ final class SemanticViewAuthorityClientTlsTest {
             assertEquals(new java.util.UUID(7, 9), observed.declarations().get(0).incarnation());
             assertEquals("exact-version", observed.declarations().get(0).original().versionId());
 
+            assertThrows(IllegalStateException.class, observed::refreshHistory);
+            var name = new MaterializationAuthorityClient.Name("lake", "sales", "next_view");
+            var history = MetadataListRequest.materializationRefreshHistory(schema, scope, Optional.of(name), 1000);
+            dataLoss(() -> selected.readList(history, deadline, workflow(deadline)));
+            var selection = new MaterializationAuthorityClient.HistorySelection(Optional.of(name), 1000,
+                org.pangrova.protocol.meta.v1.MaterializationHistoryRequest.Kind.REFRESH);
+            assertEquals(selection.request(), f.service.lastMaterialization.getHistory());
+            var page = org.pangrova.protocol.meta.v1.MaterializationHistoryPage.newBuilder()
+                    .setSelection(selection.request()).build();
+            f.service.materializationDirectory = directory -> directory.addDeclarations(declaration).setHistory(page);
+            var emptyHistory = assertInstanceOf(MaterializationAuthorityClient.Observation.class,
+                    selected.readList(history, deadline, workflow(deadline)));
+            assertEquals(List.of(), emptyHistory.refreshHistory());
+            dataLoss(() -> selected.readList(request, deadline, workflow(deadline)));
+            var event = org.pangrova.protocol.meta.v1.MaterializationRefreshEvent.newBuilder()
+                    .setIncarnation(declaration.getIncarnation()).setAttemptId(head.getGenerationId())
+                    .setDefinitionRevision(1).setRefreshKind("FULL").setTrigger("MANUAL").setState("BUILDING")
+                    .setRequesting("alice").setDefiner("alice")
+                    .setCreatedAt(head.getPublishedAt()).setUpdatedAt(head.getPublishedAt()).build();
+            f.service.materializationDirectory = directory -> directory.addDeclarations(declaration)
+                    .setHistory(page.toBuilder().addRefreshes(event));
+            var loaded = assertInstanceOf(MaterializationAuthorityClient.Observation.class,
+                    selected.readList(history, deadline, workflow(deadline)));
+            assertEquals(name, loaded.refreshHistory().get(0).declaration().name());
+            assertEquals("BUILDING", loaded.refreshHistory().get(0).state());
+            for (var other : List.<Consumer<MaterializationDirectory.Builder>>of(
+                    value -> value.setTenant("other"),
+                    value -> value.setPrincipal("other"), value -> value.setAuthorizationRevision(8))) {
+                f.service.materializationDirectory = directory -> {
+                    directory.addDeclarations(declaration).setHistory(page.toBuilder().addRefreshes(event));
+                    other.accept(directory);
+                };
+                dataLoss(() -> selected.readList(history, deadline, workflow(deadline)));
+            }
+
             f.service.materializationUnavailable = true;
             var unavailable = assertInstanceOf(MaterializationAuthorityClient.Unavailable.class,
                     selected.readList(request, deadline, workflow(deadline)));
@@ -338,11 +373,13 @@ final class SemanticViewAuthorityClientTlsTest {
         volatile boolean streamUnavailable;
         volatile Consumer<MaterializationDirectory.Builder> materializationDirectory = directory -> {};
         volatile boolean materializationUnavailable;
+        volatile ReadMaterializationPublicationsRequest lastMaterialization;
 
         @Override
         public void readMaterializationPublications(ReadMaterializationPublicationsRequest request,
                 StreamObserver<ReadMaterializationPublicationsResponse> out) {
             var now = Instant.now();
+            lastMaterialization = request;
             var result = ReadMaterializationPublicationsResponse.newBuilder();
             if (materializationUnavailable) {
                 result.setUnavailable(SourceAuthorityUnavailable.newBuilder()

@@ -23,6 +23,20 @@ class MetaMaterializationProjectionTest {
     private static final IcebergInputReader.Column PRICE = grant(2, "price");
 
     @Test
+    void declarationBindsOnlyMissingNamePartsAndNeverDropsTableQualifiers() {
+        var parser = new AntlrSqlParser();
+        var exact = (Query) parser.parse("SELECT id FROM lake.sales.orders");
+        for (String source : List.of("orders", "sales.orders", "lake.sales.orders")) {
+            var query = (Query) parser.parse("SELECT id FROM " + source);
+            var bound = MetaMaterializationProjection.bind(query, "lake", "sales");
+            assertEquals(exact, bound);
+            assertEquals(exact, MetaMaterializationProjection.bind(bound, "another", "shadow"));
+        }
+        var aliased = (Query) parser.parse("SELECT id FROM orders AS changed");
+        assertThrows(PangrovaException.class, () -> MetaMaterializationProjection.bind(aliased, "lake", "sales"));
+    }
+
+    @Test
     void explicitOrderAndStarUseTheCorrectSourcesOfOrder() {
         assertEquals(List.of("price", "id"), select("price, id", List.of(ID, PRICE)));
         assertEquals(List.of("id", "price"), select("*", List.of(PRICE, ID)));

@@ -15,7 +15,7 @@ import java.util.HashSet;
 
 /**
  * Private original publication and selected immutable object receipt; this is neither a query
- * admission nor owner/drain proof. The SDK selects the file, PG confirms its ordinal, and the
+ * admission nor owner/drain proof. The SDK selects the file, Meta confirms its ordinal, and the
  * receiving Worker must independently reconstitute the exact admitted table-root storage route.
  */
 @Internal

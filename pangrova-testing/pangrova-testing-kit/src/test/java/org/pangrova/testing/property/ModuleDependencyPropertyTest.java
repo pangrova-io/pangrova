@@ -47,12 +47,31 @@ class ModuleDependencyPropertyTest {
     private static final Model MODEL = Model.load(ROOT);
 
     @Test
-    void catalogPersistenceConsumesOnlyCanonicalCatalogContractsFromProtocol() {
-        String storage = "pangrova-metastore-catalog-postgresql";
-        String protocol = "pangrova-protocol";
-        var policy = MODEL.policies().get(storage);
-        assertThat(policy.friendExports().get(protocol)).containsExactly("org.pangrova.protocol.catalog");
-        assertFriendExport(MODEL, policy, protocol); // Includes fully qualified source references, not just imports.
+    void canonicalCatalogWireContractsAreConsumedByTheMetaClient() {
+        String client = "pangrova-metastore-client";
+        assertThat(MODEL.pomDependencies(client)).containsEntry("pangrova-protocol", "compile");
+        var protocols = MODEL.importedTypes(client, "main").stream()
+                .filter(name -> isUnder(name, "org.pangrova.protocol")).toList();
+        assertThat(protocols).anyMatch(name -> isUnder(name, "org.pangrova.protocol.catalog"))
+                .anyMatch(name -> isUnder(name, "org.pangrova.protocol.meta.v1"));
+        assertThat(protocols).allMatch(name -> List.of("catalog", "execution.identity", "meta.v1", "rest.task",
+                "rest.worker", "shuffle.codec", "source", "task", "v2").stream()
+                .anyMatch(scope -> isUnder(name, "org.pangrova.protocol." + scope)));
+    }
+
+    @Test
+    void retiredMetastoreModulesCannotReturnThroughAnotherRoleOrTestScope() {
+        var retired = Pattern.compile("pangrova-metastore-(?:.*-postgresql|jdbc-.*|migrations)");
+        assertThat(MODEL.policies().keySet()).noneMatch(name -> retired.matcher(name).matches());
+        for (var artifact : MODEL.policies().keySet()) {
+            assertThat(MODEL.pomDependencies(artifact).keySet()).as("%s direct dependency", artifact)
+                    .noneMatch(name -> retired.matcher(name).matches());
+            for (String kind : List.of("main", "test")) {
+                assertThat(MODEL.importedTypes(artifact, kind)).as("%s %s", artifact, kind)
+                        .noneMatch(name -> isUnder(name, "org.pangrova.persistence.jdbc")
+                                || name.startsWith("org.pangrova.persistence.") && name.contains(".postgresql."));
+            }
+        }
     }
 
     @Test
@@ -106,9 +125,7 @@ class ModuleDependencyPropertyTest {
         var backends = new TreeSet<String>();
         for (Policy policy : MODEL.policies().values()) {
             String artifact = policy.artifactId();
-            // Migration resources are not a selectable backend, even under the same reactor.
-            if (artifact.startsWith("pangrova-metastore-") && !policy.resourceOnly() && !artifact.endsWith("-api")
-                    && !artifact.equals("pangrova-metastore-jdbc-support")) {
+            if (artifact.startsWith("pangrova-metastore-") && !policy.resourceOnly() && !artifact.endsWith("-api")) {
                 backends.add(artifact);
             }
         }
@@ -129,21 +146,13 @@ class ModuleDependencyPropertyTest {
         Set<String> crossDomain = Set.of("pangrova-table", "pangrova-metastore-workflow-api",
                 "pangrova-metastore-workflow-postgresql");
         assertProductionClosureExcludes("pangrova-metastore-file-api", crossDomain);
-        assertProductionClosureExcludes("pangrova-metastore-file-postgresql", crossDomain);
-        assertThat(MODEL.pomDependencies("pangrova-metastore-file-postgresql"))
-                .containsEntry("pangrova-metastore-file-api", "compile")
-                .doesNotContainKeys("pangrova-metastore-workflow-api", "pangrova-metastore-workflow-postgresql");
         assertThat(MODEL.pomDependencies("pangrova-metastore-workflow-api"))
                 .containsEntry("pangrova-file", "compile")
                 .containsEntry("pangrova-metastore-file-api", "compile")
                 .containsEntry("pangrova-table", "compile");
-        assertThat(MODEL.pomDependencies("pangrova-metastore-workflow-postgresql"))
-                .containsEntry("pangrova-metastore-file-api", "compile")
-                .doesNotContainKeys("pangrova-metastore-file-postgresql", "pangrova-coordination-control",
-                        "pangrova-server-coordinator");
         assertThat(MODEL.pomDependencies("pangrova-coordination-control"))
                 .containsEntry("pangrova-metastore-workflow-api", "compile")
-                .containsEntry("pangrova-metastore-workflow-postgresql", "test");
+                .doesNotContainKey("pangrova-metastore-workflow-postgresql");
         assertThat(MODEL.imports("pangrova-coordination-control").get("main"))
                 .doesNotContain("pangrova-metastore-workflow-postgresql");
     }
@@ -152,13 +161,14 @@ class ModuleDependencyPropertyTest {
     void metadataCatalogProductionClosureExcludesGenerationAndIndexingFixtureDependencies() {
         String catalog = "pangrova-metadata-catalog";
         Set<String> fixtureDependencies = Set.of("pangrova-security-codec", "pangrova-generation-api",
-                "pangrova-metastore-jdbc-api", "pangrova-metastore-query-api", "pangrova-generation-codec",
-                "pangrova-metastore-jdbc-support", "pangrova-metastore-generation-api", "pangrova-generation-workflow");
+                "pangrova-metastore-query-api", "pangrova-generation-codec",
+                "pangrova-metastore-generation-api", "pangrova-generation-workflow");
         for (String fixture : fixtureDependencies) {
             assertThat(MODEL.pomDependencies(catalog)).containsEntry(fixture, "test");
         }
         assertThat(MODEL.pomDependencies(catalog)).doesNotContainKey("pangrova-indexing-api")
-                .containsEntry("pangrova-metastore-migrations", "runtime");
+                .doesNotContainKeys("pangrova-metastore-migrations", "pangrova-metastore-jdbc-api",
+                        "pangrova-metastore-jdbc-support");
         // Query persistence remains reachable through Governance Runtime; it is not a direct catalog contract.
         assertProductionClosureExcludes(catalog, Set.of("pangrova-function-api", "pangrova-generation-api",
                 "pangrova-generation-codec", "pangrova-generation-workflow", "pangrova-indexing-api",
@@ -180,7 +190,7 @@ class ModuleDependencyPropertyTest {
                 metastoreArtifacts.add(artifact.artifactId());
             }
         }
-        assertThat(metastoreArtifacts).contains("pangrova-metastore-query-api", "pangrova-metastore-migrations");
+        assertThat(metastoreArtifacts).contains("pangrova-metastore-query-api", "pangrova-metastore-client");
         for (String connector : List.of("pangrova-connector-api", "pangrova-connector-runtime",
                 "pangrova-connector-iceberg", "pangrova-connector-paimon", "pangrova-connector-lance")) {
             assertProductionClosureExcludes(connector, metastoreArtifacts);
@@ -380,13 +390,11 @@ class ModuleDependencyPropertyTest {
     void domainStorePortsStayPrivateToTheirExistingProductionOwners() {
         assertMainPortConsumers("org.pangrova.persistence.materialization.api",
                 Set.of("pangrova-materialization-api", "pangrova-materialization-lifecycle",
-                        "pangrova-metastore-materialization-postgresql", "pangrova-coordination-control",
+                        "pangrova-coordination-control",
                         "pangrova-server-coordinator"));
         assertMainPortConsumers("org.pangrova.persistence.catalog.api",
                 Set.of("pangrova-metadata-api", "pangrova-metadata-catalog", "pangrova-coordination-control",
-                        "pangrova-metastore-catalog-postgresql", "pangrova-metastore-generation-postgresql",
-                        "pangrova-metastore-indexing-postgresql", "pangrova-metastore-workflow-api",
-                        "pangrova-metastore-workflow-postgresql", "pangrova-server-coordinator",
+                        "pangrova-metastore-workflow-api", "pangrova-server-coordinator",
                         "pangrova-testing-kit"));
         assertProductionClosureExcludes("pangrova-materialization-api",
                 Set.of("pangrova-metastore-materialization-postgresql", "pangrova-materialization-lifecycle"));

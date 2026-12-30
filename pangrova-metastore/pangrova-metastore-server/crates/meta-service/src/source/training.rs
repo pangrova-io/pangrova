@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::{codec::failure, SourceAuthorityService};
+use crate::codec::{invalid, required, route, time, wire_log, wire_time};
+use meta_protocol::{rpc as wire, source::training::Key};
+use meta_raft::replica::{ReadDeadline, ReadFailure};
+use sha2::{Digest, Sha256};
+use tonic::{Response, Status};
+
+pub(super) async fn read(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    request: wire::ReadTrainingDatasetRequest,
+) -> Result<Response<wire::ReadTrainingDatasetResponse>, Status> {
+    use wire::read_training_dataset_response::Result as R;
+    let target = route(required(request.route.clone(), "dataset route")?)?;
+    let absolute = time(required(request.absolute_deadline, "dataset deadline")?)?;
+    let key = Key {
+        tenant: request.tenant.clone(),
+        catalog: request.catalog.clone(),
+        schema: request.schema.clone(),
+        dataset: request.dataset.clone(),
+        version: request.version,
+    };
+    use meta_protocol::source::training::Selection;
+    use wire::read_training_dataset_request::Selector;
+    let empty = key.version == 0
+        && key.catalog.is_empty()
+        && key.schema.is_empty()
+        && key.dataset.is_empty();
+    let key = match request.selector.as_ref() {
+        None => Selection::Exact(key),
+        Some(Selector::NextRow(true)) => Selection::Next(if empty && key.tenant.is_empty() {
+            None
+        } else {
+            Some(key)
+        }),
+        Some(Selector::ReadId(id)) if empty && key.tenant.is_empty() => Selection::Read(id.clone()),
+        Some(Selector::PaimonOwner(id)) if empty && key.tenant.is_empty() => Selection::PaimonOwner(id.clone()),
+        Some(Selector::ExportJob(job)) if empty => Selection::Job(key.tenant, job.clone()),
+        _ => return Err(invalid("invalid Training Dataset selector")),
+    };
+    key.validate()
+        .map_err(|_| invalid("invalid Training Dataset key"))?;
+    let result = async {
+        let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        let v = service
+            .root
+            .read_training_dataset(target, key, certificate, d, service.clock.clone())
+            .await?;
+        let (
+            revision,
+            canonical_row,
+            row_sha256,
+            read_authorized,
+            execution_retired,
+            authorization_revision,
+            lineage_available,
+            cancelled_receipt_count,
+        ) = match v.value {
+            Some(observed) => {
+                let data = observed.row.canonical().map_err(|_| ReadFailure::Unavailable)?;
+                let digest = Sha256::digest(&data).to_vec();
+                (
+                    observed.revision,
+                    data,
+                    digest,
+                    observed.read_authorized,
+                    observed.execution_retired,
+                    observed.authorization_revision,
+                    observed.lineage_available,
+                    observed.cancelled_receipt_count,
+                )
+            }
+            None => (0, Vec::new(), Vec::new(), false, false, 0, false, None),
+        };
+        let observation = wire::TrainingDatasetObservation {
+            selection: Some(request),
+            applied: Some(wire_log(v.applied)),
+            observed_at: Some(wire_time(v.observed)),
+            observation_expires_at: Some(wire_time(v.expires_at)),
+            revision,
+            canonical_row,
+            row_sha256,
+            read_authorized,
+            execution_retired,
+            authorization_revision,
+            lineage_available,
+            cancelled_receipt_count,
+        };
+        v.publication.check(service.clock.as_ref())?;
+        Ok(R::Observation(observation))
+    }
+    .await
+    .unwrap_or_else(|e| R::Unavailable(failure(e)));
+    Ok(Response::new(wire::ReadTrainingDatasetResponse {
+        result: Some(result),
+    }))
+}

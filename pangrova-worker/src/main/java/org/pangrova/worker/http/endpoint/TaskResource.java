@@ -192,6 +192,11 @@ public final class TaskResource implements Closeable {
                 return CompletableFuture.completedFuture(
                         rejectSubmit(Response.Status.BAD_REQUEST.getStatusCode(), reason));
             }
+            if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(request.taskRequest())
+                    && !authenticatedExchange(request.taskApproval(), transport)) {
+                return CompletableFuture.completedFuture(rejectSubmit(Response.Status.FORBIDDEN.getStatusCode(),
+                        "Remote Shuffle requires its original Coordinator TLS identity"));
+            }
             return submitTask(request, admission, transport != null && transport.isSecure());
         } catch (TaskBodyTooLargeException overflow) {
             return rejectOversizedTask();
@@ -199,6 +204,13 @@ public final class TaskResource implements Closeable {
             return CompletableFuture.completedFuture(
                     rejectSubmit(Response.Status.SERVICE_UNAVAILABLE.getStatusCode(), capacity.getMessage()));
         }
+    }
+
+    private static boolean authenticatedExchange(ByteString approval, HttpServletRequest transport) {
+        return transport != null && transport.isSecure()
+                && transport.getAttribute("jakarta.servlet.request.X509Certificate")
+                        instanceof java.security.cert.X509Certificate[] chain && chain.length > 0
+                && org.pangrova.protocol.catalog.RemoteShuffleAdmission.transportMatches(approval, chain[0]);
     }
 
     private static CompletionStage<Response> rejectOversizedTask() {

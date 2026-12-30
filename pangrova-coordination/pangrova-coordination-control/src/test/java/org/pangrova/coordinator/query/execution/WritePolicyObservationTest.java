@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.coordinator.metadata.TestMetadataBootstrap;
+
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
@@ -16,7 +18,6 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
 import org.pangrova.coordinator.query.security.AccessControlEnforcer;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.pangrova.planner.analysis.SqlCompiler;
@@ -33,10 +34,10 @@ import org.pangrova.security.api.mask.ColumnMask;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.rowfilter.RowPolicy;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.testing.testkit.security.mask.InMemoryEnrichedColumnMaskStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.metadata.testinfra.CatalogPolicyRecords;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -47,17 +48,14 @@ import java.util.Optional;
 import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository;
-import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
-import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository;
 
-/** Actual SQL compilation and PostgreSQL policies, not Native execution or a synthetic observed plan. */
+/** Actual SQL compilation and live policy updates, not Native execution or a synthetic observed plan. */
 class WritePolicyObservationTest extends ContainerTestBase {
     private SqlCompiler compiler;
     private SecurityPolicyApplier security;
-    private JdbcRowPolicyStore rowPolicies;
-    private JdbcColumnMaskStore masks;
-    private JdbcGrantStore grants;
+    private CatalogPolicyRecords rowPolicies;
+    private InMemoryEnrichedColumnMaskStore masks;
+    private MutableGrantStore grants;
     @TempDir private java.nio.file.Path warehouse;
     private org.pangrova.coordinator.metadata.MetadataBootstrap metadata;
     private org.pangrova.coordinator.metadata.PluginConnectorHandleFactory connectorFactory;
@@ -70,19 +68,18 @@ class WritePolicyObservationTest extends ContainerTestBase {
 
     @BeforeEach
     void initializeCurrentAuthority() throws Exception {
-        var dataSource = SharedPostgresContainer.migratedDataSource("write_observation");
-        var roles = new JdbcRoleStore(dataSource);
+        var roles = new InMemoryRoleStore();
         roles.createRole(Role.of("writer"));
         roles.grantRoleToUser(UserRoleAssignment.of("alice", "writer"));
-        grants = new JdbcGrantStore(dataSource);
+        grants = new MutableGrantStore();
         for (String table : List.of("target_rows", "source_rows")) {
             grants.addGrant(PrivilegeGrant.of("writer", Privilege.SELECT, "TABLE", "default", "default", table, null));
         }
-        rowPolicies = new JdbcRowPolicyStore(dataSource);
-        masks = new JdbcColumnMaskStore(dataSource);
+        rowPolicies = new CatalogPolicyRecords();
+        masks = new InMemoryEnrichedColumnMaskStore();
         var authority = new org.pangrova.security.policy.authorization.DynamicRbacAccessControl(grants, roles,
                 new RowLevelSecurityFilter(rowPolicies), new ColumnMaskingProcessor(masks));
-        compiler = compiler(dataSource);
+        compiler = compiler();
         security = new SecurityPolicyApplier(compiler, new AccessControlEnforcer(authority),
                 new ColumnMaskApplier(authority), new RowFilterApplier(authority));
     }
@@ -231,7 +228,7 @@ class WritePolicyObservationTest extends ContainerTestBase {
                 "score", "0", List.of("writer"), List.of(), true, null));
     }
 
-    private SqlCompiler compiler(javax.sql.DataSource dataSource) throws java.io.IOException {
+    private SqlCompiler compiler() throws java.io.IOException {
         try (var catalog = new org.apache.iceberg.hadoop.HadoopCatalog(
                 new org.apache.hadoop.conf.Configuration(), warehouse.toString())) {
             catalog.createNamespace(org.apache.iceberg.catalog.Namespace.of("default"));
@@ -246,7 +243,7 @@ class WritePolicyObservationTest extends ContainerTestBase {
                 catalog.createTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name), columns);
             }
         }
-        var directory = new org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository(dataSource);
+        var directory = new org.pangrova.coordinator.testinfra.TestCatalogDeployments();
         directory.saveCatalogDescriptor(new org.pangrova.metadata.api.catalog.CatalogDescriptor(
                 "default", org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "iceberg",
                 org.pangrova.metadata.api.enums.CatalogState.ACTIVE, Map.of("warehouse", warehouse.toString()),
@@ -254,9 +251,9 @@ class WritePolicyObservationTest extends ContainerTestBase {
         connectorFactory = new org.pangrova.coordinator.metadata.PluginConnectorHandleFactory(
                 getClass().getClassLoader(), new org.pangrova.security.secret.resolution.SecretResolverRegistry(),
                 ignored -> Optional.empty());
-        metadata = org.pangrova.coordinator.metadata.MetadataBootstrap.initialize(memoryTableStores(), directory, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource), new PostgresMetadataSyncRepository(dataSource), connectorFactory);
+        metadata = TestMetadataBootstrap.connector(memoryTableStores(), directory, connectorFactory);
         var root = new MetadataSchemaBuilder(
-                metadata.metadataService(), metadata.catalogRegistry())
+                TestMetadataBootstrap.metadataService(metadata), metadata.catalogRegistry())
                 .buildRootSchema(
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(actor));
         return new SqlCompiler(new PangrovaPlanner(root, List.of("default", "default")),

@@ -4,6 +4,11 @@ use crate::CommittedCapacity;
 pub(crate) mod activation;
 pub(crate) mod admission;
 mod apply;
+mod generation;
+pub use generation::read_generation;
+pub(crate) use generation::authorize_generation_execution;
+mod compaction;
+pub(crate) mod maintenance;
 mod embedding;
 mod event;
 mod external;
@@ -29,10 +34,18 @@ pub mod snapshot;
 pub use admission::{
     prepare_original_task_selection, qualify_source_transport, SourceAuthorization,
 };
+pub use apply::lance_ordinary_slot::read_lance_ordinary_slot;
+pub use apply::lance_namespace::read_lance_namespace;
+pub use apply::lance_declaration::{read_lance_blob_acceptance, read_lance_declaration};
+pub use apply::training::read_training_dataset;
+pub use apply::feature::read_feature_catalog;
 pub use apply::stage_import::work::read_stage_work;
 pub use bootstrap::page::SourceImportView;
+pub use compaction::read_compaction_page;
+pub use maintenance::read_table_maintenance;
 pub use embedding::read_embedding_models;
 pub use event::read_realtime_event_slot;
+pub use apply::event_posting::read_realtime_event_publication;
 pub use file::registry::read_authorized_registry as read_file_registry;
 pub use journal::{
     list_query_terminal_audits, qualify_query_journal_start, qualify_query_journal_transport,
@@ -47,6 +60,7 @@ pub use journal::{
 };
 pub use lineage::{read_lineage_delivery, DeliveryQuery, DeliveryRead};
 pub use meta_protocol::source::acl::{FileAclCheck, FileAclObject};
+pub use read::read_generated_work;
 pub use read::{
     read_catalog_acl, read_catalog_config_transfer, read_file_acl, read_iceberg_input,
     read_index_directory, read_managed_iceberg_catalog, read_materialization_publications,
@@ -793,8 +807,28 @@ pub(crate) fn stage_source_authority(
             Ok(TypedResponse::MaterializationEntered {
                 receipt: mutation.receipt,
             })
+        } else if matches!(cmd.intent, SourceIntent::EventPublication(_)) {
+            Ok(TypedResponse::EventPublicationEntered {
+                receipt: mutation.receipt,
+            })
+        } else if matches!(cmd.intent, SourceIntent::GeneratedPublication(_)) {
+            Ok(TypedResponse::GeneratedPublicationEntered {
+                receipt: mutation.receipt,
+            })
         } else if matches!(cmd.intent, SourceIntent::EventSlot(_)) {
             Ok(TypedResponse::EventSlotEntered {
+                receipt: mutation.receipt,
+            })
+        } else if matches!(cmd.intent, SourceIntent::PaimonPublication(_)) {
+            Ok(TypedResponse::PaimonPublicationEntered {
+                receipt: mutation.receipt,
+            })
+        } else if matches!(cmd.intent, SourceIntent::TrainingDataset(_)) {
+            Ok(TypedResponse::TrainingDatasetEntered {
+                receipt: mutation.receipt,
+            })
+        } else if matches!(cmd.intent, SourceIntent::LanceOrdinarySlot(_)) {
+            Ok(TypedResponse::LanceOrdinarySlotEntered {
                 receipt: mutation.receipt,
             })
         } else if matches!(cmd.intent, SourceIntent::Stream(_)) {

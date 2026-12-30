@@ -42,7 +42,8 @@ class MetaRefreshDispatchTest {
     @Test
     void configuredRefreshRequiresTheOriginalSessionBeforePreparingOrWriting() {
         var writer = new MetaManagedInsert(null, null, null, Optional.empty(), Optional.empty(), Optional.empty(),
-                () -> { throw new AssertionError("Unexpected Worker selection"); });
+                () -> { throw new AssertionError("Unexpected Worker selection"); },
+                () -> { throw new AssertionError("Unexpected Stage admission"); });
         var plans = statements.plans((state, session, insert) -> {
             throw new AssertionError("Unexpected Worker dispatch");
         }, writer);

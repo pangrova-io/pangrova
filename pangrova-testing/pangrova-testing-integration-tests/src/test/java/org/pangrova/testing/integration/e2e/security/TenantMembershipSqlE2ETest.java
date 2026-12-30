@@ -1,63 +1,50 @@
 package org.pangrova.testing.integration.e2e.security;
 
-import org.pangrova.security.api.enums.TenantRole;
-import org.pangrova.security.api.enums.TenantStatus;
-
 import org.junit.jupiter.api.Test;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
-import org.pangrova.security.api.tenant.*;
+import org.pangrova.query.lifecycle.TenantAdmissionPort;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
+import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
+
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
-import static org.assertj.core.api.Assertions.assertThat;
 
-/** Real authenticated HTTP SQL, production adapter, canonical membership and current authorization. */
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** A committed membership change is observed by the same tenant admission port used for queries. */
 class TenantMembershipSqlE2ETest extends SqlE2ETestBase {
     @Override
-    protected List<org.pangrova.testing.integration.e2e.config.ConnectorTestConfig> connectorConfigs() {
-        return List.of(org.pangrova.testing.integration.e2e.config.ConnectorTestConfig.icebergLocal(
-                "iceberg_catalog", "default", icebergWarehouse().toString()));
+    protected List<ConnectorTestConfig> connectorConfigs() {
+        return List.of(ConnectorTestConfig.icebergLocal("iceberg_catalog", "default", icebergWarehouse().toString()));
     }
 
     @Test
-    void tenantSqlChangesMembershipAndNeverNamespaceRestrictions() {
-        installTenantSqlRuntime();
-        var store = new JdbcTenantStore(stateStoreDataSource());
-        String owner = e2eUserIdentity().principal();
-        var previous = store.getTenantForUser(owner);
-        String tenant = "Tenant." + UUID.randomUUID().toString().replace("-", "");
-        String principal = "User." + UUID.randomUUID().toString().replace("-", "");
-        new org.pangrova.security.tenant.TenantLifecycleManager(store).onboard(tenant, tenant, owner);
-        var definition = store.getTenant(tenant).orElseThrow();
-        var persisted = definition;
-        store.addUserToTenant(tenant, owner, TenantRole.OWNER);
-        String grant = "GRANT TENANT \"" + tenant + "\" TO \"" + principal + "\"";
-        String revoke = "REVOKE TENANT \"" + tenant + "\" FROM \"" + principal + "\"";
+    void signedMembershipChangesDoNotModifyActiveTenantLimits() throws Exception {
+        var authority = fileAuthorityFixture();
+        var admission = authority.tenantAdmission();
+        String principal = "newcomer" + UUID.randomUUID().toString().replace("-", "");
+        var user = new UserIdentity(principal, Set.of(), Map.of("tenant_id", e2eTenantId()), Instant.now());
+        var usage = new TenantAdmissionPort.LocalUsage(0, 0);
+        var prior = admission.resolveTenant(e2eUserIdentity(), ignored -> usage);
+        assertThatThrownBy(() -> admission.resolveTenant(user, ignored -> usage))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        authority.change(true, "TENANT", principal, "file-sql-user", "MEMBER");
         try {
-            assertThat(sqlRunner.execute(grant).get(0).getBoolean("changed")).isTrue();
-            assertThat(sqlRunner.execute(grant).get(0).getBoolean("changed")).isFalse();
-            assertThat(store.getTenantForUser(principal)).hasValueSatisfying(value -> {
-                assertThat(value.tenantId()).isEqualTo(tenant);
-                assertThat(value.role()).isEqualTo(TenantRole.MEMBER);
-            });
-            assertThat(store.getTenant(tenant)).contains(persisted);
-            store.addUserToTenant(tenant, owner, TenantRole.MEMBER);
-            assertThat(sqlRunner.executeExpectingError(revoke).message()).contains("Current OWNER or ADMIN");
-            assertThat(store.getTenantForUser(principal)).isPresent();
-            store.addUserToTenant(tenant, owner, TenantRole.OWNER);
-            assertThat(sqlRunner.execute(revoke).get(0).getBoolean("changed")).isTrue();
-            assertThat(sqlRunner.execute(revoke).get(0).getBoolean("changed")).isFalse();
-            assertThat(store.getTenantForUser(principal)).isEmpty();
-            assertThat(store.getTenant(tenant)).contains(persisted);
+            var member = admission.resolveTenant(user, ignored -> usage);
+            assertThat(member.tenantId()).isEqualTo(prior.tenantId());
+            assertThat(member.maxConcurrentQueries()).isEqualTo(prior.maxConcurrentQueries());
+            member.requireQuota();
         } finally {
-            store.removeUserFromTenant(tenant, principal);
-            if (previous.isPresent()) {
-                var old = previous.orElseThrow();
-                store.addUserToTenant(old.tenantId(), owner, old.role());
-            } else store.removeUserFromTenant(tenant, owner);
-            store.updateTenant(new Tenant(tenant, tenant, TenantStatus.DELETED, null, List.of(), List.of(),
-                    null, Map.of(), definition.createdAt(), owner));
+            authority.change(false, "TENANT", principal, "file-sql-user", "MEMBER");
         }
+        assertThatThrownBy(() -> admission.resolveTenant(user, ignored -> usage))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThat(admission.resolveTenant(e2eUserIdentity(), ignored -> usage).maxConcurrentQueries())
+                .isEqualTo(prior.maxConcurrentQueries());
     }
 }

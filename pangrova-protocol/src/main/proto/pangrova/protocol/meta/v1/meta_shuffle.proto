@@ -1,0 +1,151 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+
+// S33. Only the exact enrolled Shuffle process controls allocations.
+// Client identity comes from the transport. Neither a task nor a claim on
+// this wire can replace its live execution anchor or original task issuance.
+service ShuffleCustodyService {
+  rpc ApplyShuffleCustody(ApplyShuffleCustodyRequest) returns (ShuffleCustodyReceipt);
+  rpc ReadOriginalShuffleCustody(ReadOriginalShuffleCustodyRequest) returns (ShuffleCustodyReceipt);
+  rpc ReadShuffleCustody(ReadShuffleCustodyRequest) returns (ShuffleCustodyObservation);
+}
+
+message ShuffleCustodyRoute {
+  ReadRoute custody = 1;
+  ReadRoute execution = 2;
+  string actor_id = 3;
+  optional uint64 enrollment_revision = 4;
+  bytes namespace_sha256 = 5;
+  AnchorInstant absolute_deadline = 6;
+  string process_incarnation = 7;
+}
+
+message ShuffleCustodyOwner {
+  string query_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional uint64 fencing_token = 4;
+}
+
+// Commands carry the versioned canonical intent including actor, operation
+// and deadline. Pages contain metadata only, never external result bytes.
+message ApplyShuffleCustodyRequest {
+  bytes canonical_intent = 1;
+  bytes intent_sha256 = 2;
+}
+message ReadOriginalShuffleCustodyRequest {
+  ShuffleCustodyRoute authority = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3;
+}
+message ShuffleCustodyCut {
+  ReadRoute custody = 1;
+  ReadRoute execution = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  bytes namespace_sha256 = 5;
+}
+message ShuffleCustodyReceipt {
+  ShuffleCustodyCut cut = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3;
+  optional uint64 committed_revision = 4;
+}
+message ShuffleCustodyPage {
+  string query_id = 1;
+  bytes sha256 = 2;
+}
+message ReadShuffleCustodyRequest {
+  ShuffleCustodyRoute authority = 1;
+  oneof query {
+    ShuffleCustodyOwner live_owner = 2;
+    string allocation_id = 3;
+    string query_id = 4;
+    string next_after = 5;
+    ShuffleCustodyPage page = 6;
+    ShuffleProofRequest proof = 7;
+  }
+}
+message ShuffleCustodyObservation {
+  ShuffleCustodyCut cut = 1;
+  oneof result {
+    AnchorInstant owner_expires_at = 2;
+    bool missing = 3;
+    bytes binding = 4;
+    ShuffleCustodyScope scope = 5;
+    string next_query_id = 6;
+    bytes page = 7;
+    ShuffleProof proof = 9;
+  }
+  optional uint32 recovery_state = 8;
+}
+message ShuffleCustodyScope {
+  ShuffleCustodyOwner owner = 1;
+  optional uint64 revision = 2;
+  optional uint64 expires_ms = 3;
+  repeated string allocation_id = 4;
+  bytes root_sha256 = 5;
+  enum Phase {
+    UNSPECIFIED = 0;
+    ACTIVE = 1;
+    CLEANING = 2;
+    CLEANED = 3;
+  }
+  Phase phase = 6;
+}
+
+// Coordinator requests carry their own live execution identity, rechecked
+// against the same QueryJournal event for each page and publication.
+// The Shuffle process may observe a recovery proof, never create it.
+message ShuffleProofRequest {
+  ShuffleCustodyOwner owner = 1;
+  bool coordinator = 2;
+  bytes page_sha256 = 3;
+}
+message ShuffleProof {
+  bytes event_id = 1;
+  bytes admission_sha256 = 2;
+  uint64 revision = 3;
+  bytes root_sha256 = 4;
+  bytes page = 5;
+  AnchorInstant expires_at = 6;
+  uint32 recovery_state = 7;
+  bool terminal = 8;
+  bytes roster_sha256 = 9;
+  bool recoverable = 10;
+}
+
+// Capability-free body of the publication. Merkle leaves carry only these
+// bytes. Each admission_seal is the canonical TaskAdmissionSealRequest.
+message ShuffleRecoveryEvidence {
+  bytes checkpoint = 1;
+  repeated RetainedShuffleAttempt allocations = 2;
+  repeated RetainedShuffleTask tasks = 3;
+  bytes result_intent = 4;
+  bytes adaptive_layout = 5;
+  bytes adaptive_intent = 6;
+  bytes adaptive_registration = 7;
+}
+message RetainedShuffleAttempt {
+  int32 stage = 1;
+  int64 epoch = 2;
+  bytes registration = 3;
+  bytes publication = 4;
+}
+message RetainedShuffleTask {
+  bytes event_id = 1;
+  int64 timestamp_ms = 2;
+  string worker_id = 3;
+  string worker_host = 4;
+  int32 worker_http_port = 5;
+  bytes admission_seal = 6;
+  bytes exit_receipt = 7;
+  bytes attempt_sha256 = 8;
+  bool remote_shuffle = 9;
+  bytes managed_source_reads = 10;
+}

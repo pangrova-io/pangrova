@@ -373,8 +373,11 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
                         table_uuid: w.table_uuid.to_vec(),
                         expected_head_revision: Some(w.expected_head_revision),
                         committed_head_revision: Some(w.committed_head_revision),
-                        namespace_revision: Some(w.namespace_revision),
-                        metadata_location_sha256: w.metadata_location_sha256.to_vec(),
+                        namespace_revision: w.namespace_revision,
+                        metadata_location_sha256: w.metadata_location_sha256.map(Vec::from).unwrap_or_default(),
+                        source_kind: i32::from(w.source_kind),
+                        empty_append: w.empty_append,
+                        publication_sha256: w.publication_sha256.map(Vec::from).unwrap_or_default(),
                     }),
             });
             check_publication(sealed_deadline, self.clock.as_ref(), now, cut.expires)?;

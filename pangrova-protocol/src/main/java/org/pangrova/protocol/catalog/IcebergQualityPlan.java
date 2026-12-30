@@ -115,7 +115,7 @@ final class IcebergQualityPlan {
         var project = Rel.newBuilder().setProject(ProjectRel.newBuilder().setInput(scan)
                 .setCommon(RelCommon.newBuilder().setEmit(RelCommon.Emit.newBuilder().addOutputMapping(1)))
                 .addExpressions(Expression.newBuilder().setIfThen(violation)));
-        AggregateFunction first = IcebergReadTaskContract.COUNT_ALL.toBuilder().setFunctionReference(5).build();
+        AggregateFunction first = ManagedReadPlan.COUNT_ALL.toBuilder().setFunctionReference(5).build();
         var second = first.toBuilder().setArguments(0, FunctionArgument.newBuilder().setValue(field()));
         return Rel.newBuilder().setAggregate(AggregateRel.newBuilder().setCommon(DIRECT).setInput(project)
                 .addGroupings(AggregateRel.Grouping.getDefaultInstance())

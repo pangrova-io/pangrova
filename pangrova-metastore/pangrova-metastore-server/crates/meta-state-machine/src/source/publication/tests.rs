@@ -323,6 +323,7 @@ impl OriginalSource {
                 version: 0,
                 rows: 0,
                 schema_sha256: [12; 32],
+                ordinary: None,
                 accepted: None,
             },
             reservation: OriginalPublicationReservation {

@@ -147,6 +147,20 @@ impl Selected<'_, '_> {
         let Some(AclCell::IcebergRead(policy)) = self.acl(id)? else {
             return Ok(None);
         };
+        // An SDK REPLACE may move only the exact original principal's physical
+        // projection. Re-read its signed grant on every selection, never cache
+        // authorization or substitute an unrelated newer catalog head.
+        let policy = if policy.head_revision != table.head_revision {
+            if policy.head_revision > table.head_revision || table.column_tags.requires_mask() {
+                return Ok(None);
+            }
+            let Some(value) = self.compaction_projection(table, &policy)? else {
+                return Ok(None);
+            };
+            value
+        } else {
+            policy
+        };
         // A signed roster derives its allowed keys from the final metadata directory.
         // A nested table under the same prefix must never borrow its parent's identity.
         let root = table.location.trim_end_matches('/');

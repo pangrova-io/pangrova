@@ -1,5 +1,10 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
+import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
+import org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -56,10 +61,21 @@ class RegisteredWorkerCertificatesTest {
             var leaf = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(input);
             var pin = Sha256Digests.sha256Hex(leaf.getEncoded());
             var registry = new Registry(pin);
-            var initial = org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange.initial(
-                    id -> null, id -> { throw new AssertionError(); }, task -> { throw new AssertionError(); });
+            var exchange = new PaimonOriginalReadExchange(id -> null, id -> { throw new AssertionError(); },
+                    task -> { throw new AssertionError(); }, new PaimonTaskReadAccess() {
+                        @Override public void requireOriginal(OriginalSdkWriteAdmission.Paimon admission) {
+                            throw new AssertionError();
+                        }
+                        @Override public PaimonAcceptedRequest taskParent(OriginalSdkWriteAdmission.Paimon admission) {
+                            throw new AssertionError();
+                        }
+                        @Override public java.util.List<CatalogObjectMembership.Receipt> taskMembers(
+                                OriginalSdkWriteAdmission.Paimon admission, long start, int limit) {
+                            throw new AssertionError();
+                        }
+                    });
             var custody = CoordinatorTaskResource.FileCustody.services(Map.of(pin, registry.identity), registry,
-                    Duration.ofMillis(MAX_AGE_MS), Optional.empty(), Optional.empty(), Optional.of(initial),
+                    Duration.ofMillis(MAX_AGE_MS), Optional.empty(), Optional.empty(), Optional.of(exchange),
                     Optional.empty(), Optional.empty());
             assertThat(custody.files()).isEmpty();
             assertThat(custody.multipart()).isEmpty();

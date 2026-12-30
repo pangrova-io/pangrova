@@ -37,7 +37,8 @@ final class RealtimeEventWindowFixture {
         var output = RealtimeEventOutputAllocation.newBuilder().setAcceptedBase(base)
                 .setEventStoreIncarnation("official-event-directory")
                 .setAllocationId("12345678-1234-4234-9234-123456789001").setQualifiedTarget("lake.db.events")
-                .setCheckpointId("checkpoint").setAuthorizationScopeSha256(
+                .setCheckpointId("stream:12345678-1234-4234-9234-123456789002")
+                .setAuthorizationScopeSha256(
                         ProtocolChecksums.sha256(new byte[]{5}).getDigest());
         var payload = ByteString.copyFromUtf8("fixture event handle");
         var handle = SerializedConnectorOutputHandle.newBuilder().setTypeUrl("fixture-event").setCodecVersion(1)
@@ -47,7 +48,8 @@ final class RealtimeEventWindowFixture {
                 .setSourceIncarnation("source-incarnation").setFormatId("canal-json")
                 .setWrite(WriteOutputBinding.newBuilder().setConnector(
                         ConnectorWriteBinding.newBuilder().setCatalog(catalog).setOutputHandle(handle)))
-                .setCommitIntentId("intent").setCommitIdentitySha256(ProtocolChecksums.sha256(new byte[]{6}))
+                .setCommitIntentId(original.getAttempt().getTaskId() + ":" + original.getAttempt().getPlanEpoch())
+                .setCommitIdentitySha256(ProtocolChecksums.sha256(new byte[]{6}))
                 .setTargetTableUuid(base.getTableId()).setBaseSnapshotId(base.getVersion())
                 .addAllowedOperations(CdcWriteOperation.CDC_WRITE_OPERATION_INSERT).setRealtimeOutput(output)
                 .addRanges(CdcSourceRange.newBuilder().setTopic("orders").setPartition(0)

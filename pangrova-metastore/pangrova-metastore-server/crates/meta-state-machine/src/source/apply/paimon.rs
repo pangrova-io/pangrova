@@ -5,10 +5,7 @@ use crate::source::table::LogicalRow;
 use meta_protocol::{
     command::InstantValue,
     managed::format::{ManagedFormat, NativeNameIndex},
-    source::{
-        catalog::{catalog_current_key, CatalogCell},
-        paimon::{AddColumnIntent, CreateIntent, PaimonCell},
-    },
+    source::paimon::{AddColumnIntent, CreateIntent, PaimonCell},
 };
 
 struct DeclarationRow(Vec<SourceCell>);
@@ -26,8 +23,9 @@ pub(in crate::source) fn authorize(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<(SourceAuthorization, u64)>> {
     let d = &intent.declaration;
-    let input = Admission::Create(intent);
-    let Some((auth, current, descriptor)) = admission(selected, input, route, now, provider)?
+    let input = statement::TableIntent::Create(intent);
+    let Some((auth, current, descriptor)) =
+        statement::admit_table(selected, input, route, now, provider)?
     else {
         return Ok(None);
     };
@@ -47,8 +45,13 @@ pub(in crate::source) fn authorize_add(
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<(SourceAuthorization, bool)>> {
-    let Some((auth, current, descriptor)) =
-        admission(selected, Admission::Add(intent), route, now, provider)?
+    let Some((auth, current, descriptor)) = statement::admit_table(
+        selected,
+        statement::TableIntent::Add(intent),
+        route,
+        now,
+        provider,
+    )?
     else {
         return Ok(None);
     };
@@ -66,87 +69,13 @@ pub(in crate::source) fn authorize_add(
     }
     Ok(Some((
         auth,
-        current == intent.authorization_revision && previous.schema_id == 0,
+        current == intent.authorization_revision
+            && previous.schema_id == 0
+            && crate::source::table::declaration::unpublished(
+                selected,
+                &previous.declaration.uuid,
+            )?,
     )))
-}
-
-enum Admission<'a> {
-    Create(&'a CreateIntent),
-    Add(&'a AddColumnIntent),
-}
-
-fn admission(
-    selected: &mut Selected<'_, '_>,
-    intent: Admission<'_>,
-    route: &MetaScopeRoute,
-    now: InstantValue,
-    provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<
-    Option<(
-        SourceAuthorization,
-        u64,
-        meta_protocol::source::catalog::CatalogDescriptor,
-    )>,
-> {
-    let (table, owner, actor, acceptance, digest, privilege) = match intent {
-        Admission::Create(i) => (
-            &i.declaration.table,
-            &i.owner,
-            &i.actor,
-            i.acceptance_sha256,
-            i.statement_sha256().ok(),
-            "CREATE_TABLE",
-        ),
-        Admission::Add(i) => (
-            &i.table,
-            &i.owner,
-            &i.actor,
-            i.acceptance_sha256,
-            i.statement_sha256().ok(),
-            "ALTER",
-        ),
-    };
-    if table.schema == meta_protocol::managed::iceberg::VisibleNames::RESERVED
-        || meta_protocol::managed::iceberg::VisibleNames::reserved_table(&table.table)
-    {
-        return Ok(None);
-    }
-    let query = owner.execution_id.as_bytes();
-    let Some(subject) = selected.subject(query)? else {
-        return Ok(None);
-    };
-    if subject.principal != actor.principal
-        || subject.tenant != actor.tenant
-        || subject.query_operation_id != query
-        || digest != Some(subject.statement_sha256)
-    {
-        return Ok(None);
-    }
-    let Some(AclCell::AuthorizationRevision(current)) =
-        selected.acl(AclIdentity::AuthorizationRevision)?
-    else {
-        return Ok(None);
-    };
-    let Some(CatalogCell::Current(descriptor)) =
-        selected.catalog(catalog_current_key(selected.generation, &table.catalog).map_err(err)?)?
-    else {
-        return Ok(None);
-    };
-    let Some(acl) = load_acl(selected, &subject.tenant, &subject.principal)? else {
-        return Ok(None);
-    };
-    let refs = acl.refs();
-    let view = acl.view(&refs);
-    let Ok(privileges) = view.scope_privileges(&subject.principal, &subject.tenant) else {
-        return Ok(None);
-    };
-    if !iceberg::covers_tables(&privileges, &table.catalog, Some(&table.schema), privilege) {
-        return Ok(None);
-    }
-    let auth = statement::authorize(
-        selected, owner, acceptance, subject, current, route, now, provider,
-    )?;
-    Ok(auth.map(|auth| (auth, current, descriptor)))
 }
 
 impl Transition<'_> {
@@ -225,9 +154,22 @@ impl Transition<'_> {
                 .map(|c| SourceCell::Paimon(Box::new(c)))
                 .collect(),
         );
-        let changes = selected
+        let mut changes = selected
             .plan_row(None, Some(&row), self.applied.index)?
             .ok_or(PlanError::Rejected(SourceAuthorityRejection::Conflict))?;
+        // Even a different first occupant consumes this signed slot. Reusing the
+        // name or changing the schema must not move an old raw read permission.
+        use meta_protocol::source::acl::{AclCell, AclIdentity};
+        let id = AclIdentity::PaimonRead(d.table.clone(), d.incarnation.clone());
+        if let Some(AclCell::PaimonRead(mut policy)) = selected.acl(id.clone())? {
+            if policy.claimed.is_none() {
+                policy.claimed = Some((d.uuid, d.schema_sha256));
+                changes.push(Change::Put(
+                    id.key(selected.generation).map_err(err)?,
+                    AclCell::PaimonRead(policy).encode(self.applied.index).map_err(err)?,
+                ));
+            }
+        }
         Ok(Mutation {
             changes,
             receipt: SourceAuthorityReceipt {

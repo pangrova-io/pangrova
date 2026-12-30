@@ -40,6 +40,7 @@ mod source {
     pub(super) mod authority;
     pub(super) mod bootstrap;
 }
+mod shuffle;
 mod task {
     pub(super) mod window;
 }

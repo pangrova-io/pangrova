@@ -212,11 +212,10 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
                 new CoordinatorBootstrapConfig.CoreConfig(
                         "coord-sec", 0, CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, false, false, false, false, false),
+                        false, true, false, false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
         bootstrap = startAuthorizedCoordinator(config);
 
         assertThat(bootstrap.isStarted()).isTrue();
@@ -351,11 +350,10 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
                         "coord-all-modules", 0,
                         CoordinatorBootstrapConfig.CoreConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, true, true, true, true, true),
+                        false, true, true, true, true, true, true),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, new CoordinatorBootstrapConfig.SecurityConfig(
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), new CoordinatorBootstrapConfig.SecurityConfig(
                         "OAUTH2",
                         "bootstrap-test-internal-secret", java.util.Map.of("issuerUri", issuerUri())), null);
     }

@@ -50,7 +50,8 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         SecretResolver secrets, Optional<Path> pluginDirectory,
         Optional<IcebergOriginalSdkWriteDeployment> privateRole,
         Optional<PaimonOriginalSdkWriteDeployment> paimonRole,
-        java.util.function.Supplier<org.pangrova.coordinator.scheduler.placement.WorkerSelector> workers)
+        java.util.function.Supplier<org.pangrova.coordinator.scheduler.placement.WorkerSelector> workers,
+        java.util.function.Supplier<org.pangrova.coordinator.file.importing.StageImportWriteAdmission> stages)
         implements ManagedInsertAuthority {
 
     record Original(Target target, Input input, SqlSessionAdmission admission, WriteAuthorizationReceipt authorization,
@@ -162,22 +163,42 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         return selected.lease().originals();
     }
 
-    sealed interface StatementLease extends ConnectorMetadataLease permits Writer, MetaPaimonInsert {
+    sealed interface StatementLease extends ConnectorMetadataLease permits Writer, MetaPaimonInsert, MetaLanceInsert {
         void verify(SqlSessionAdmission session, QualifiedTableName table);
         Approval select(WriteAuthorizationReceipt receipt);
     }
 
     private StatementLease borrow(QuerySession session, ConnectorSession connector, QualifiedTableName name) {
-        var admission = session.sqlSessionAdmission().orElseThrow();
         var owner = ConnectorMetadataScope.require(connector.getQueryAuthority().orElseThrow());
         if (owner.isClosed() || !session.queryId().equals(owner.queryId())
-                || !session.queryId().equals(admission.queryId()) || session.internalMaterializationExecution()
-                || session.stageImportWrite().isPresent()
+                || session.internalMaterializationExecution() || session.userIdentity() == null
                 || !session.userIdentity().principal().equals(connector.getUser())
                 || !session.tenantId().equals(connector.getProperties().get("tenant_id"))) {
             throw new SecurityException("Managed INSERT lost its authenticated parent");
         }
-        var selected = owner.acquireMetadata(name.catalog(), () -> open(admission, connector, name));
+        if (session.stageImportWrite().isPresent()) {
+            if (session.sqlSessionAdmission().isPresent()
+                    || !session.stageImportWrite().orElseThrow().equals(stages.get().requireCurrent(session))) {
+                throw new SecurityException("Stage INSERT has no authorized original permit");
+            }
+            var stage = owner.acquireMetadata(name.catalog(), () -> {
+                var access = catalogs.insertAccess(session.userIdentity(), session.tenantId(),
+                        name.catalog(), name.schema());
+                var catalog = access.catalog(name.catalog()).orElseThrow();
+                var descriptor = projection.getCatalogDescriptor(name.catalog()).filter(catalog::matches).orElseThrow();
+                if (!"lance".equals(descriptor.provider()) || InternalNamespace.isReservedSchema(name.schema())
+                        || InternalNamespace.isReservedTable(name.table())) {
+                    throw new SecurityException("Stage target requires a managed Lance deployment");
+                }
+                return MetaLanceInsert.open(this, session, connector, name, descriptor, access);
+            });
+            if (!(stage instanceof MetaLanceInsert lease)) throw new SecurityException("Stage INSERT lease changed");
+            lease.verifyStage(session, name);
+            return lease;
+        }
+        var admission = session.sqlSessionAdmission().orElseThrow();
+        if (!session.queryId().equals(admission.queryId())) throw new SecurityException("Changed SQL creator");
+        var selected = owner.acquireMetadata(name.catalog(), () -> open(session, admission, connector, name));
         if (!(selected instanceof StatementLease lease)) {
             throw new SecurityException("Managed INSERT lease changed");
         }
@@ -185,7 +206,8 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         return lease;
     }
 
-    private StatementLease open(SqlSessionAdmission admission, ConnectorSession connector, QualifiedTableName name) {
+    private StatementLease open(QuerySession session, SqlSessionAdmission admission, ConnectorSession connector,
+            QualifiedTableName name) {
         var access = authorize(admission, name);
         var catalog = access.catalog(name.catalog()).orElseThrow();
         projection.requireCurrent(access.tenant(), List.of(catalog));
@@ -194,6 +216,10 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         if (refresh.isEmpty() && (InternalNamespace.isReservedSchema(name.schema())
                 || InternalNamespace.isReservedTable(name.table()))) {
             throw new SecurityException("Missing refresh authority for private table");
+        }
+        if (refresh.isEmpty() && "lance".equals(descriptor.provider())
+                && MetaCatalogDeploymentProjection.supportsNameListing(descriptor)) {
+            return MetaLanceInsert.open(this, session, connector, name, descriptor, access);
         }
         if (refresh.isEmpty() && MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
             return MetaPaimonInsert.open(this, admission, connector, name, descriptor, access);
@@ -242,13 +268,15 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                 input, sequence, generated, handle, handle.getMetadata(connector), factory));
     }
 
-    private Writer openConnector(CoordinatorMetaCatalogAuthority.Access access, CatalogDescriptor descriptor,
-            java.util.function.BiFunction<ConnectorCatalogHandle, PluginConnectorHandleFactory, Writer> open) {
+    <T> T openConnector(CoordinatorMetaCatalogAuthority.Access access, CatalogDescriptor descriptor,
+            java.util.function.BiFunction<ConnectorCatalogHandle, PluginConnectorHandleFactory, T> open) {
         access.requireLive();
         var factory = new PluginConnectorHandleFactory(getClass().getClassLoader(), secrets,
                 ignored -> Optional.empty(), ignored -> Optional.empty(), pluginDirectory,
                 ignored -> Optional.empty(), ignored -> Optional.empty(), ignored -> Optional.empty(),
-                ignored -> Optional.of(new CoordinatorMetaIcebergCatalogAuthority(access.runtime(), descriptor)));
+                ignored -> MetaCatalogDeploymentProjection.managedIceberg(descriptor)
+                        ? Optional.of(new CoordinatorMetaIcebergCatalogAuthority(access.runtime(), descriptor))
+                        : Optional.empty());
         ConnectorCatalogHandle handle = null;
         try {
             handle = (ConnectorCatalogHandle) factory.create(descriptor);

@@ -497,6 +497,15 @@ impl Transition<'_> {
             }
             use meta_protocol::source::query::QueryOrigin;
             let session = match i.origin {
+                QueryOrigin::ScheduledCdc(run) => {
+                    if selected
+                        .scheduled_cdc_until(run, &i.actor.owner, None, clock)?
+                        .is_none()
+                    {
+                        return Err(PlanError::Denied);
+                    }
+                    None
+                }
                 QueryOrigin::ScheduledRun(run) => {
                     if selected
                         .scheduled_run_until(run, &i.actor.owner, None, clock)?

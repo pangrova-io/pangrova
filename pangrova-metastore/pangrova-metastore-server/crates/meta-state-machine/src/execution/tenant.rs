@@ -61,6 +61,27 @@ pub(super) struct SelectedSlots<'a, 'db> {
     pub budget: ExecutionOwnerBudget,
 }
 
+/// Reuse admission's tenant prefix and anchor validation at the caller's pinned cut.
+pub(crate) fn charged_queries(
+    view: &ReadView<'_>,
+    generation: u64,
+    previous: PersistedLogId,
+    tenant: &str,
+) -> io::Result<u64> {
+    let key = meta_protocol::execution::owner::budget_key(generation).map_err(err)?;
+    let (revision, budget) =
+        ExecutionOwnerBudget::decode(&need(view, Family::State, &key)?).map_err(err)?;
+    prior(revision, previous.index)?;
+    SelectedSlots {
+        view,
+        generation,
+        previous,
+        capacity: CommittedCapacity::from_view(view, generation)?,
+        budget,
+    }
+    .count_slots(tenant, None)
+}
+
 impl SelectedSlots<'_, '_> {
     /// The single Raft apply writer evaluates the selected tenant prefix before
     /// committing this command. A replacement owner keeps the existing charge.
@@ -146,8 +167,15 @@ impl SelectedSlots<'_, '_> {
                     .map_err(err)?;
                 Ok(Ok(SlotChange::Unchanged))
             }
-            ExecutionAction::ReplaceExpired { .. } | ExecutionAction::Retire { .. } => {
-                if !self.execution_drained(id, Some(batch))? {
+            ExecutionAction::ReplaceExpired { .. }
+            | ExecutionAction::Retire { .. }
+            | ExecutionAction::RecoverCoordinatorWork { .. } => {
+                let original = if matches!(action, ExecutionAction::ReplaceExpired { .. }) {
+                    before
+                } else {
+                    None
+                };
+                if !self.execution_eligible(id, original, Some(batch))? {
                     return Ok(Err(Reject::Protected));
                 }
                 if matches!(action, ExecutionAction::ReplaceExpired { .. }) {
@@ -250,6 +278,15 @@ impl SelectedSlots<'_, '_> {
     pub(super) fn execution_drained(
         &self,
         id: &str,
+        batch: Option<&mut AtomicBatch>,
+    ) -> io::Result<bool> {
+        self.execution_eligible(id, None, batch)
+    }
+
+    pub(super) fn execution_eligible(
+        &self,
+        id: &str,
+        original: Option<&AnchorState>,
         mut batch: Option<&mut AtomicBatch>,
     ) -> io::Result<bool> {
         // Expiry or recorded parent exit is not proof that a child stopped.
@@ -265,6 +302,17 @@ impl SelectedSlots<'_, '_> {
         if let Some(b) = batch.as_deref_mut() {
             b.compare(Family::Auxiliary, &key, None).map_err(err)?;
         }
+        if original.is_none()
+            && !crate::source::maintenance::permits_retirement(
+                self.view,
+                self.generation,
+                self.previous.index,
+                id,
+                batch.as_deref_mut(),
+            )?
+        {
+            return Ok(false);
+        }
         if !crate::source::journal::permits_retirement(
             self.view,
             self.generation,
@@ -275,20 +323,22 @@ impl SelectedSlots<'_, '_> {
         )? {
             return Ok(false);
         }
-        crate::task::window::execution_drained(
+        crate::task::window::execution_windows(
             self.view,
             self.generation,
             id,
             self.previous.index,
             self.capacity,
             self.budget.bytes,
+            original,
         )
     }
 
     fn has_capacity(&self, tenant: &str, limit: u32) -> io::Result<bool> {
-        if limit == 0 {
-            return Ok(false);
-        }
+        Ok(limit != 0 && self.count_slots(tenant, Some(limit))? < u64::from(limit))
+    }
+
+    fn count_slots(&self, tenant: &str, stop_at: Option<u32>) -> io::Result<u64> {
         let g = self.generation;
         let (lo, hi) = slot_range(g, tenant).map_err(err)?;
         let mut cursor = self
@@ -320,12 +370,12 @@ impl SelectedSlots<'_, '_> {
                 if count > self.budget.anchors {
                     return Err(err("more tenant slots than execution anchors"));
                 }
-                if count >= u64::from(limit) {
-                    return Ok(false);
+                if stop_at.is_some_and(|limit| count >= u64::from(limit)) {
+                    return Ok(count);
                 }
             }
             if !page.has_more {
-                return Ok(true);
+                return Ok(count);
             }
         }
     }
@@ -390,4 +440,112 @@ pub(crate) fn quality_task_allowed(
         .compare(Family::Auxiliary, &duplicate, None)
         .map_err(err)?;
     Ok(true)
+}
+
+impl SelectedSlots<'_, '_> {
+    /// The retiring process is already authenticated by the live registry. Its
+    /// predecessor's tombstone proves only replacement, not physical exit. Join
+    /// the exclusive directory's original reservation with the exact closed
+    /// statement and the original credential under the same selected cut.
+    pub(super) fn retired_process(
+        &self,
+        previous: &AnchorState,
+        reservation: &str,
+        limits: state::ReceiptBudget,
+        batch: &mut AtomicBatch,
+    ) -> io::Result<bool> {
+        use meta_protocol::{
+            coordinator::{self, CoordinatorIdentity, RetiredCoordinatorIdentity},
+            execution::owner::ExecutionOwnerOutcome,
+            root::directory::EXECUTION_OWNER_SCOPE,
+            state::OperationReceipt,
+        };
+        let a = &previous.anchor;
+        let identity = CoordinatorIdentity {
+            coordinator_id: a.owner_id.clone(),
+            incarnation: a.owner_incarnation.clone(),
+        };
+        let key = coordinator::retired_key(self.generation, &identity).map_err(err)?;
+        let Some(raw) = self.view.read(Family::Auxiliary, &key).map_err(err)? else {
+            return Ok(false);
+        };
+        let retired = RetiredCoordinatorIdentity::decode(&raw).map_err(err)?;
+        prior(retired.retired_revision, self.previous.index)?;
+        if retired.fence.identity != identity {
+            return Err(err("retired Coordinator key mismatch"));
+        }
+        batch
+            .compare(Family::Auxiliary, &key, Some(&raw))
+            .map_err(err)?;
+        let op = reservation.as_bytes();
+        let key = state::receipt_key(self.generation, EXECUTION_OWNER_SCOPE, op).map_err(err)?;
+        let Some(raw) = self.view.read(Family::Auxiliary, &key).map_err(err)? else {
+            return Ok(false);
+        };
+        let OperationReceipt::ExecutionOwner(r) = state::decode_operation_receipt(
+            &raw,
+            limits.max_receipt_payload as usize,
+            limits.max_roster_anchors as usize,
+        )
+        .map_err(err)?
+        else {
+            return Ok(false);
+        };
+        prior(r.applied_revision, self.previous.index)?;
+        if r.operation_id != op
+            || r.owner != retired.fence
+            || r.applied_revision >= retired.retired_revision
+        {
+            return Ok(false);
+        }
+        let ExecutionOwnerOutcome::Anchor {
+            anchor,
+            anchor_version,
+            recovery_drain_state: 0,
+            retired: false,
+            coordinator_work,
+            quality_parent: None,
+            query_tenant,
+            ..
+        } = r.outcome
+        else {
+            return Ok(false);
+        };
+        if anchor.execution_id != a.execution_id
+            || anchor.owner_id != a.owner_id
+            || anchor.owner_incarnation != a.owner_incarnation
+            || anchor.acquired_at != a.acquired_at
+            || anchor.fencing_token != a.fencing_token
+            || anchor_version > previous.version
+            || coordinator_work != previous.coordinator_work
+            || query_tenant != previous.query_tenant
+        {
+            return Ok(false);
+        }
+        batch
+            .compare(Family::Auxiliary, &key, Some(&raw))
+            .map_err(err)?;
+        // execution_eligible already compared this same journal primary in the batch.
+        let Some((_, record)) = crate::source::journal::execution_journal(
+            self.view,
+            self.generation,
+            self.previous,
+            &a.execution_id,
+            self.budget.max_journal_event_bytes,
+            None,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(accepted) = record.accepted() else {
+            return Ok(false);
+        };
+        let original = &accepted.original_owner;
+        Ok(accepted.terminal.is_some()
+            && previous.query_tenant.as_deref() == Some(accepted.subject.tenant.as_str())
+            && original.owner_id == a.owner_id
+            && original.owner_incarnation == a.owner_incarnation
+            && original.fence == a.fencing_token
+            && original.coordinator_certificate_sha256 == retired.certificate_sha256)
+    }
 }

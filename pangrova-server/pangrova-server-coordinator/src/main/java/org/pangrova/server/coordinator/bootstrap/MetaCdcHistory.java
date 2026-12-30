@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.connector.api.commit.CdcWriteTranscript;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService.HistoryReceipt;
+import org.pangrova.coordinator.streaming.MetaCdcPartitionVector;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.StreamDefinitionClient.Definition;
 import org.pangrova.metastore.client.StreamDefinitionClient.Scope;
@@ -145,6 +146,33 @@ final class MetaCdcHistory {
         }
     }
 
+    /**
+     * Match the original commit even when another owner already advanced the checkpoint.
+     * Every page is selected at the same progress revision. Nothing is written on acknowledgement.
+     */
+    CdcWriteCheckpoint committed(String fingerprint) throws IOException {
+        if (!fingerprint.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Invalid CDC fingerprint");
+        var chain = new Chain();
+        MetaCdcPartitionVector.from(definition.enrollment(), definition.progress())
+                .checkpoint().nextOffsets().forEach((partition, next) ->
+                chain.offsets.put(new Partition(partition.topic(), partition.partition()), next));
+        var first = pages.read(Optional.empty(), 0);
+        long ordinal = first.getTotal();
+        var page = first;
+        while (ordinal > 0) {
+            requireSameCut(first, page);
+            require(page.getRowsCount() > 0);
+            for (var row : page.getRowsList()) {
+                require(ordinal > 0 && row.getOrdinal() == ordinal);
+                var checkpoint = chain.original(row, ordinal == first.getTotal(), true);
+                if (fingerprint.equals(checkpoint.commitFingerprint())) return checkpoint;
+                ordinal--;
+            }
+            if (ordinal > 0) page = pages.read(Optional.empty(), ordinal + 1);
+        }
+        throw new SecurityException("No exact committed CDC receipt");
+    }
+
     private record Partition(String topic, int partition) {}
 
     /** Walk backwards. A control batch carries the last data fingerprint without becoming its successor. */
@@ -157,8 +185,16 @@ final class MetaCdcHistory {
         private ByteString source;
 
         CdcWriteCheckpoint accept(StreamCommitReceipt row, boolean tip) throws IOException {
+            require(row.hasEvent());
+            var checkpoint = original(row, tip, false);
+            publication(row, checkpoint);
+            return checkpoint;
+        }
+
+        private CdcWriteCheckpoint original(StreamCommitReceipt row, boolean tip, boolean anchored)
+                throws IOException {
             var progress = definition.progress().orElseThrow();
-            require(row.hasEvent() && digest(row.getFingerprint()) && !row.getQueryId().isBlank()
+            require(digest(row.getFingerprint()) && !row.getQueryId().isBlank()
                     && queries.add(row.getQueryId()) && row.getApplied() > 0
                     && (revision == 0 || row.getApplied() < revision)
                     && (tip ? progress.getAppliedRevision() == row.getApplied()
@@ -180,12 +216,9 @@ final class MetaCdcHistory {
                 var range = identity.ranges().get(i);
                 var key = new Partition(range.topic(), range.partition());
                 var next = offsets.put(key, range.startOffset());
-                require(next == null || next == range.endOffset());
+                require(next == null ? !anchored : next == range.endOffset());
             }
-            var checkpoint = new CdcWriteCheckpoint(row.getQueryId(), fingerprint,
-                    WriteCommitState.COMMITTED, identity);
-            publication(row, checkpoint);
-            return checkpoint;
+            return new CdcWriteCheckpoint(row.getQueryId(), fingerprint, WriteCommitState.COMMITTED, identity);
         }
 
         private void publication(StreamCommitReceipt row, CdcWriteCheckpoint checkpoint) throws IOException {

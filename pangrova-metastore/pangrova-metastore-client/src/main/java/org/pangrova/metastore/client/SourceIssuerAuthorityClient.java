@@ -559,6 +559,23 @@ public final class SourceIssuerAuthorityClient {
     }
 
     private static boolean matchesOrigin(FreezeQuery query, SourceQueryAdmissionObservation value) {
+        if (query.origin() instanceof SourceIssuerIntentCodec.ScheduledCdc run) {
+            var row = value.getScheduledCdc();
+            return value.getOrigin() == SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_CDC
+                    && value.hasScheduledCdc() && !value.hasScheduledRun()
+                    && value.getSessionId().isEmpty() && !value.hasSessionRevision()
+                    && value.hasMaintenanceEpoch() && value.getMaintenanceEpoch() == run.term()
+                    && value.hasHolderGeneration() && value.getHolderGeneration() == run.generation()
+                    && value.hasHolderToken() && value.getHolderToken() == run.token()
+                    && SourceIssuerIntentCodec.sessionId(run.checkpoint()).equals(row.getCheckpoint())
+                    && row.getStreamEpoch() == run.streamEpoch()
+                    && SourceAuthorityChecks.digestMatches(run.definition(), row.getDefinitionSha256())
+                    && row.getAuthorizationRevision() == run.authorizationRevision()
+                    && SourceAuthorityChecks.digestMatches(run.topicDigest(), row.getTopicSha256())
+                    && row.hasPartition() && row.getPartition() == run.partition()
+                    && row.hasStartOffset() && row.getStartOffset() == run.start() && row.getEndOffset() == run.end();
+        }
+        if (value.hasScheduledCdc()) return false;
         if (query.origin() instanceof SourceIssuerIntentCodec.ScheduledRun run) {
             var row = value.getScheduledRun();
             return value.getOrigin() == SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_RUN

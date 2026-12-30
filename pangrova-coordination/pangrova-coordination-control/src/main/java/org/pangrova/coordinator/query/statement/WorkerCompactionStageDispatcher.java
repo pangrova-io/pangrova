@@ -6,11 +6,8 @@ import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.task.TaskJournalEventContext;
 import org.pangrova.coordinator.task.CompactionTaskDispatch;
 import org.pangrova.common.lifecycle.ResourceCloser;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
-import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -23,11 +20,9 @@ import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.scheduler.api.exception.TaskDispatchException;
 
 import com.google.protobuf.InvalidProtocolBufferException;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -37,29 +32,13 @@ import java.util.function.Supplier;
  */
 public final class WorkerCompactionStageDispatcher {
     private final TaskDispatcher dispatcher;
-    private final Consumer<TaskStateEvent> appendStage;
-    private final JoinedDrainRetention retainDrain;
-    private final RecoveredTaskDrainJournal recovered;
-    private final CompactionWorkerTaskAuthority authority;
+    private final CompactionStageJournal authority;
     private final CompactionTaskDispatch tracker;
 
-    /** Same durable journal owner for the joined physical exit, without its mutation/lifecycle API. */
-    @FunctionalInterface
-    private interface JoinedDrainRetention {
-        void retain(String executionId, String taskId, String ownerIncarnation, long fencingToken,
-                String attemptSha256, byte[] receipt);
-    }
-
-
     /** Connects stage-only dispatch and recovery to the admitted durable authority. */
-    public WorkerCompactionStageDispatcher(TaskDispatcher dispatcher, QueryStateJournal journal,
-            RecoveredTaskDrainJournal recovered, CompactionWorkerTaskAuthority authority,
+    public WorkerCompactionStageDispatcher(TaskDispatcher dispatcher, CompactionStageJournal authority,
             CompactionTaskDispatch tracker) {
         this.dispatcher = Objects.requireNonNull(dispatcher);
-        Objects.requireNonNull(journal);
-        appendStage = journal::appendTaskEventSync;
-        retainDrain = journal::retainJoinedTaskDrain;
-        this.recovered = Objects.requireNonNull(recovered);
         this.authority = Objects.requireNonNull(authority);
         this.tracker = Objects.requireNonNull(tracker);
     }
@@ -146,13 +125,15 @@ public final class WorkerCompactionStageDispatcher {
         }
         tracker.prepareTaskDispatch(frozen, worker);
         try {
-            var event = tracker.issuanceFact(frozen, worker);
+            var issuance = CompactionIssuance.prepare(tracker.issuanceFact(frozen, worker),
+                    frozen.canonicalBytes());
+            var event = issuance.event();
             if (!eventId.equals(event.context().eventId())) {
                 throw new IllegalStateException("Compaction scheduled fact differs from the original group");
             }
             // The existing durable workflow transaction commits both the journal fact and its
             // exact canonical request before the first transport entry; never split those writes.
-            if (!authority.enroll(event, frozen.canonicalBytes())) {
+            if (!authority.enroll(issuance)) {
                 tracker.unregisterUndispatchedTask(anchor.executionId(), attempt.getTaskId());
                 return find(work).filter(CompactionWorkerTaskAuthority.Original::drained).isPresent()
                         ? Status.ORIGINAL_DRAIN_RETAINED : Status.ORIGINAL_REMAINS_OWNED;
@@ -177,9 +158,7 @@ public final class WorkerCompactionStageDispatcher {
         var issued = original.issuance().orElseThrow();
         if (!sameOwner(issued, anchor)) return Status.ORIGINAL_REMAINS_OWNED;
         try {
-            var attempt = work.attempt();
-            var retainedRequest = authority.originalRequest(attempt.plan().run().runId(),
-                    work.pageOrdinal(), attempt.group().ordinal(), attempt.attemptId());
+            var retainedRequest = authority.originalRequest(work);
             if (retainedRequest.isEmpty()) return Status.ORIGINAL_REMAINS_OWNED;
             var request = SubmitTaskRequest.from(TaskRequest.parseFrom(retainedRequest.orElseThrow().bytes()));
             var canonical = request.taskRequest();
@@ -260,8 +239,7 @@ public final class WorkerCompactionStageDispatcher {
             var seal = TaskAdmissionSealRequest.parseFrom(issued.issuance().admissionSeal());
             var body = result.executionDrainReceipt().toByteArray();
             CanonicalExecutionDrainReports.decode(body, seal.getAttempt());
-            if (!recovered.retainTaskDrains(successor,
-                    List.of(new RecoveredTaskDrainJournal.DrainReceipt(original.rowId(), body)))) {
+            if (!authority.recover(work, successor, original.rowId(), body)) {
                 return Status.ORIGINAL_REMAINS_OWNED;
             }
             return find(work).filter(CompactionWorkerTaskAuthority.Original::drained).isPresent()
@@ -290,7 +268,7 @@ public final class WorkerCompactionStageDispatcher {
             var evidence = new TaskStateEvent.CompactionOutput(work.attempt().attemptId(),
                     receipt.outputInventorySha256(), receipt.receiptReference(), receipt.outputFiles(),
                     receipt.outputBytes(), canonicalReport);
-            appendStage.accept(new TaskStateEvent(
+            authority.stage(request, new TaskStateEvent(
                     TaskJournalEventContext.create(attempt, sequence, timestampMs),
                     attempt.getQueryOrJobId(), attempt.getTaskId(), workerId, "FINISHED", attempt.getStageId(),
                     sequence, null, new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(),
@@ -314,13 +292,9 @@ public final class WorkerCompactionStageDispatcher {
                     CanonicalTaskAdmissionSeals.create(request).toByteArray())) {
             throw new IllegalArgumentException("Drain report differs from its original physical Worker issuance");
         }
-        var attempt = request.getAttempt();
-        var owner = attempt.getExecutionOwner();
-        var drain = CanonicalExecutionDrainReports.decode(canonicalReport, attempt);
+        var drain = CanonicalExecutionDrainReports.decode(canonicalReport, request.getAttempt());
         var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(drain);
-        retainDrain.retain(attempt.getQueryOrJobId(), attempt.getTaskId(),
-                owner.getOwnerIncarnation(), owner.getFencingToken(),
-                Sha256Digests.sha256Hex(attempt.toByteArray()), compact.toByteArray());
+        authority.drain(request, compact.toByteArray());
         if (find(work).filter(CompactionWorkerTaskAuthority.Original::drained).isEmpty()) {
             throw new IllegalStateException("Original compaction drain is not durable");
         }
@@ -339,9 +313,7 @@ public final class WorkerCompactionStageDispatcher {
 
     /** Recovers actual stage output independently of a physical drain or current Worker selection. */
     public Optional<CompactionStage.Receipt> recoverStageReceipt(CompactionStageCodec.Work work) {
-        var attempt = work.attempt();
-        return authority.stageEvidence(attempt.plan().run().runId(), work.pageOrdinal(),
-                attempt.group().ordinal(), attempt.attemptId()).map(evidence -> decodeStageEvidence(work, evidence));
+        return authority.stageEvidence(work).map(evidence -> decodeStageEvidence(work, evidence));
     }
 
     private static CompactionStage.Receipt decodeStageEvidence(CompactionStageCodec.Work work,
@@ -359,9 +331,7 @@ public final class WorkerCompactionStageDispatcher {
     }
 
     private java.util.Optional<CompactionWorkerTaskAuthority.Original> find(CompactionStageCodec.Work work) {
-        var attempt = work.attempt();
-        return authority.original(attempt.plan().run().runId(), work.pageOrdinal(),
-                attempt.group().ordinal(), attempt.attemptId());
+        return authority.original(work);
     }
 
     private static void requireRun(CompactionStageCodec.Work work, ExecutionAnchor anchor) {

@@ -15,6 +15,7 @@ import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
+import org.pangrova.protocol.meta.v1.StreamCommitProgress;
 import org.pangrova.protocol.meta.v1.StreamEnrollment;
 import org.pangrova.protocol.meta.v1.StreamInitialOffset;
 
@@ -56,6 +57,18 @@ public final class StreamCheckpointClient {
     private static final io.grpc.MethodDescriptor<ReadRunningStreamsRequest, ReadRunningStreamsResponse> READ =
             MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadRunningStreamsMethod(),
                     ReadRunningStreamsResponse.parser(), MAX_FRAME);
+
+    /** Reject a same-name replacement before allocating an execution or issuing any external write. */
+    public static void requireTable(Optional<StreamCommitProgress> progress, java.util.UUID expected) {
+        if (expected == null || expected.equals(new java.util.UUID(0, 0))) throw invalid(INVALID);
+        progress.ifPresent(value -> {
+            var bytes = value.getTableUuid().asReadOnlyByteBuffer();
+            if (bytes.remaining() != UUID_BYTES || bytes.getLong() != expected.getMostSignificantBits()
+                    || bytes.getLong() != expected.getLeastSignificantBits()) {
+                throw new SecurityException("CDC target table has been replaced");
+            }
+        });
+    }
 
     public record Current(Scope scope, String name, java.util.UUID checkpoint, long epoch) {
         public ByteString cursor() {

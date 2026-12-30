@@ -190,8 +190,21 @@ impl Transition<'_> {
         let value = SourceCell::Index(Box::new(next))
             .encode(revision)
             .map_err(|_| PlanError::Rejected(SourceAuthorityRejection::Capacity))?;
+        let mut changes = vec![Change::Put(key, value)];
+        if let Some(build) = indexing::build::Build::issued(i, root) {
+            let key = build.id.key(selected.generation).map_err(err)?;
+            if selected.source(key.clone())?.is_some() {
+                return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+            }
+            if selected.exhausted {
+                return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+            }
+            let value = SourceCell::IndexBuild(Box::new(build)).encode(revision)
+                .map_err(|_| PlanError::Rejected(SourceAuthorityRejection::Capacity))?;
+            changes.push(Change::Put(key, value));
+        }
         Ok(Mutation {
-            changes: vec![Change::Put(key, value)],
+            changes,
             entered_now: false,
             receipt: SourceAuthorityReceipt {
                 operation_id: cmd.operation_id.clone(),

@@ -165,6 +165,12 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
 
         /** Return only the indexed locator from a canonical read identity, never a read authorization. */
         static UUID revisionFromReadIdentity(String readIdentity) {
+            return locator(readIdentity).revision();
+        }
+
+        public record Locator(UUID revision, String fingerprint) {}
+
+        public static Locator locator(String readIdentity) {
             if (readIdentity == null || !readIdentity.startsWith(PREFIX)) {
                 throw new IllegalArgumentException("Expected a retained publication identity");
             }
@@ -176,7 +182,7 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
             if (!revision.toString().equals(parts[0])) {
                 throw new IllegalArgumentException("Noncanonical retained publication identity");
             }
-            return revision;
+            return new Locator(revision, parts[1]);
         }
 
         /** Reconstruct the exact locator using the separately retained physical and deployment identities. */

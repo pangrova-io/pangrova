@@ -1,6 +1,8 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
+import org.pangrova.protocol.meta.v1.QueryJournalWriteCommit;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CommitTable;
@@ -22,10 +24,12 @@ import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 /** The historical source CAS selected with its original accepted query and receipt. */
 @Internal
 public final class QueryJournalWrite {
+    private final AcceptedRecord record;
     private final String queryId;
     private final String acceptance;
     private final String fingerprint;
     private final UUID table;
+    private final SourceIntentKind kind;
     private final String metadata;
     private final long expectedHead;
     private final long committedHead;
@@ -35,14 +39,14 @@ public final class QueryJournalWrite {
     private final Instant deadline;
 
     QueryJournalWrite(QueryJournalAcceptanceObservation selected, AcceptedRecord accepted) {
+        record = accepted;
         var write = selected.getWriteCommit();
+        kind = write.getSourceKind();
         if (!write.hasCommittedAt() || !write.hasAbsoluteDeadline()
                 || !write.hasExpectedHeadRevision() || !write.hasCommittedHeadRevision()
-                || !write.hasNamespaceRevision() || write.getNamespaceRevision() <= 0
+                || !validProjection(write)
                 || write.getOperationId().isEmpty() || write.getOperationId().size() > 128
                 || write.getTableUuid().size() != 16 || write.getExpectedHeadRevision() <= 0
-                || !SourceAuthorityChecks.nextRevision(write.getExpectedHeadRevision(),
-                        write.getCommittedHeadRevision())
                 || write.getCommittedAt().getIndex() <= 0
                 || Long.compareUnsigned(write.getCommittedAt().getIndex(), selected.getPrimaryRevision()) > 0
                 || !MetaWireCodec.covers(write.getCommittedAt(), selected.getApplied())
@@ -59,7 +63,8 @@ public final class QueryJournalWrite {
         queryId = accepted.owner().queryId();
         acceptance = accepted.accepted().acceptanceSha256();
         fingerprint = digest(write.getCommitFingerprint());
-        metadata = digest(write.getMetadataLocationSha256());
+        metadata = digest(kind == SourceIntentKind.SOURCE_INTENT_KIND_MANAGED_ICEBERG
+                ? write.getMetadataLocationSha256() : write.getPublicationSha256());
         expectedHead = write.getExpectedHeadRevision();
         committedHead = write.getCommittedHeadRevision();
         namespace = write.getNamespaceRevision();
@@ -67,6 +72,25 @@ public final class QueryJournalWrite {
         SourceAuthorityChecks.requireNonzeroDigest(write.getIntentSha256().toByteArray(), "source intent digest");
         intentDigest = MetaWireCodec.snapshot(write.getIntentSha256());
         deadline = MetaWireCodec.decodeInstant(write.getAbsoluteDeadline());
+    }
+
+    private static boolean validProjection(QueryJournalWriteCommit write) {
+        var next = !write.getEmptyAppend() && SourceAuthorityChecks.nextRevision(write.getExpectedHeadRevision(),
+                write.getCommittedHeadRevision());
+        boolean nativeProof = !write.hasNamespaceRevision() && write.getMetadataLocationSha256().isEmpty()
+                && write.getPublicationSha256().size() == 32;
+        return switch (write.getSourceKind()) {
+            case SOURCE_INTENT_KIND_MANAGED_ICEBERG -> next && write.hasNamespaceRevision()
+                    && write.getNamespaceRevision() > 0 && write.getPublicationSha256().isEmpty();
+            case SOURCE_INTENT_KIND_EVENT_SLOT -> nativeProof && !write.getEmptyAppend()
+                    && write.getCommittedHeadRevision() == write.getExpectedHeadRevision();
+            case SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT -> next && nativeProof;
+            case SOURCE_INTENT_KIND_PAIMON_PUBLICATION -> nativeProof
+                    && (write.getEmptyAppend()
+                        ? write.getCommittedHeadRevision() == write.getExpectedHeadRevision()
+                        : write.getCommittedHeadRevision() == write.getCommittedAt().getIndex());
+            default -> false;
+        };
     }
 
     public record Frame(UUID eventId, TransferObject reference, ByteString canonicalEvent) {}
@@ -99,11 +123,15 @@ public final class QueryJournalWrite {
 
     /** Recompute the retained command digest without an SDK or live coordinator identity. */
     public void requireProposal(int kind, byte[] operationId, Instant originalDeadline, byte[] body) {
-        if (kind != org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_MANAGED_ICEBERG_VALUE
+        if (kind != this.kind.getNumber()
                 || !operation.equals(ByteString.copyFrom(operationId)) || !deadline.equals(originalDeadline)
                 || !intentDigest.equals(SourcePublicationIntentCodec.command(kind, operation, body, deadline)
                         .intentSha256())) {
             throw invalid("Write proposal differs from the committed original");
+        }
+        if (this.kind == SourceIntentKind.SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT) {
+            new LancePublicationReceipt(record, fingerprint, table, expectedHead, metadata)
+                    .require(operationId, body);
         }
     }
 
@@ -114,7 +142,8 @@ public final class QueryJournalWrite {
     /** Validate the complete original command, including its historical certificate, without resubmitting it. */
     public ManagedIcebergCatalogAuthorityClient.Receipt requireOriginal(Intent intent,
             ByteString operationId, Instant absoluteDeadline) {
-        if (!(intent.action() instanceof CommitTable commit) || commit.permit().isEmpty()
+        if (kind != SourceIntentKind.SOURCE_INTENT_KIND_MANAGED_ICEBERG
+                || !(intent.action() instanceof CommitTable commit) || commit.permit().isEmpty()
                 || !operation.equals(operationId) || !deadline.equals(absoluteDeadline)) {
             throw invalid("Guarded table write belongs to a different proposal");
         }

@@ -37,6 +37,11 @@ final class MetaExecutionGrants {
                 && before.fencingToken() == after.fencingToken() && before.acquiredAt().equals(after.acquiredAt());
     }
 
+    /** A renewal may extend this exact grant. A changed identity or shortened lease cannot replace it. */
+    static boolean sameOrRenewed(ExecutionAnchor original, ExecutionAnchor current) {
+        return current != null && sameGrant(original, current) && !current.expiresAt().isBefore(original.expiresAt());
+    }
+
     static List<CurrentExecutionAnchor> granted(ExecutionOwnerMutationReceipt receipt) {
         if (receipt.hasClaimedExpired()) return receipt.getClaimedExpired().getAnchorsList();
         if (receipt.hasAnchor()) return List.of(receipt.getAnchor().getAnchor());

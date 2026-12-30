@@ -29,38 +29,27 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.api.parallel.Isolated;
-import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.coordinator.query.statement.CompactionSettlementReplay;
+import org.pangrova.server.coordinator.bootstrap.MetaElectionFixture;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
-import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.connector.iceberg.write.IcebergCompactionDataStage;
 import org.pangrova.connector.iceberg.write.IcebergCompactionGroupCodec;
-import org.pangrova.coordinator.query.statement.CompactionPlanPreparation;
-import org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
-import org.pangrova.persistence.query.api.state.StateJournalConfig;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
-import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
-import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
 import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
-import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
-import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
@@ -69,15 +58,7 @@ import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.query.api.journal.JournalEventContext;
-import org.pangrova.query.api.journal.TaskIssuance;
-import org.pangrova.query.api.journal.TaskStateEvent;
-import org.pangrova.table.api.enums.MaintenanceOperation;
-import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
-import org.pangrova.table.api.maintenance.TableMaintenanceRun;
-import org.pangrova.table.maintenance.TableControlMaintenanceService;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -98,7 +79,7 @@ import org.postgresql.ds.PGSimpleDataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Actual ordinary SDK/HTTP Worker/PG qualification, not production retained storage or Native installation. */
+/** Independent SDK and HTTP Worker with Meta execution and table leases. */
 @Isolated
 class IcebergIndependentCompactionWireTest {
     private static final long MIB = IcebergIndependentCompactionWorker.MIB;
@@ -107,7 +88,7 @@ class IcebergIndependentCompactionWireTest {
             Types.NestedField.optional(2, "name", Types.StringType.get()));
     private static final TableIdentifier ID = TableIdentifier.of("compact_db", "independent_items");
     private static final SecurityContext ACTOR = SecurityContext.newBuilder()
-            .setTenantId("tenant").setPrincipal("alice").build();
+            .setTenantId("tenant-a").setPrincipal("alice").build();
     private static final CompactionPlan.Budget BUDGET =
             new CompactionPlan.Budget(1, 65_536, 2, 4 * MIB, 4 * MIB, 1, 4 * MIB);
 
@@ -116,39 +97,39 @@ class IcebergIndependentCompactionWireTest {
     @Test
     @Timeout(180)
     void independentOfficialIcebergWorkerSettlesOriginalPagesBeforeAtomicPublication() throws Exception {
-        exercise(MigratedPostgres.create(), directory);
+        exercise(directory);
     }
 
     @Test
     @Timeout(180)
     void independentOfficialIcebergWorkerUsesTheOriginalOrcOutputPolicy() throws Exception {
-        exercise(MigratedPostgres.create(), directory, FileFormat.ORC);
+        exercise(directory, FileFormat.ORC);
     }
 
     @Test
     @Timeout(180)
     void independentOfficialIcebergWorkerCompactsPreviouslyWrittenOrcFiles() throws Exception {
-        exercise(MigratedPostgres.create(), directory, FileFormat.ORC, InputCohort.ROWS,
+        exercise(directory, FileFormat.ORC, InputCohort.ROWS,
                 List.of(FileFormat.ORC, FileFormat.ORC, FileFormat.ORC, FileFormat.ORC));
     }
 
     @Test
     @Timeout(180)
     void independentOfficialIcebergWorkerCompactsMixedPlainFileFormats() throws Exception {
-        exercise(MigratedPostgres.create(), directory, FileFormat.ORC, InputCohort.ROWS,
+        exercise(directory, FileFormat.ORC, InputCohort.ROWS,
                 List.of(FileFormat.PARQUET, FileFormat.ORC, FileFormat.ORC, FileFormat.PARQUET));
     }
 
     @Test
     @Timeout(180)
     void independentOfficialS3SdkWorkerSettlesOriginalPagesBeforeAtomicPublication() throws Exception {
-        exerciseS3(MigratedPostgres.create(), directory);
+        exerciseS3(ExternalIcebergCatalog.open(), directory);
     }
 
     @Test
     @Timeout(180)
     void independentOfficialS3SdkWorkerCompactsMixedFormatsIntoOrc() throws Exception {
-        exerciseS3Orc(MigratedPostgres.create(), directory);
+        exerciseS3Orc(ExternalIcebergCatalog.open(), directory);
     }
 
     static void exerciseS3Orc(DataSource db, Path directory) throws Exception {
@@ -165,10 +146,10 @@ class IcebergIndependentCompactionWireTest {
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> {
             fixture.wire().allowOrdinaryCurrentReads("warehouse/compact_db/independent_items/");
             var properties = storageProperties(db, fixture.wire().endpoint(), "s3", "us-west-1");
-            var catalog = declareCatalog(db, properties);
+            var catalog = declareCatalog(properties);
             Path trust = directory.resolve("s3-worker-trust.jks");
             fixture.wire().writeTrustStore(trust, "test-fixture".toCharArray());
-            exercise(db, output, InputCohort.ROWS, inputs, catalog,
+            exercise(directory, output, InputCohort.ROWS, inputs, catalog,
                     () -> IcebergIndependentCompactionWorker.scopedCatalog(properties),
                     location -> IcebergIndependentCompactionWorker.startScoped(directory.resolve("worker"),
                             properties, trust, location, catalog));
@@ -182,13 +163,13 @@ class IcebergIndependentCompactionWireTest {
     @Test
     @Timeout(180)
     void independentOfficialOssV1SdkWorkerSettlesOriginalPagesBeforeAtomicPublication() throws Exception {
-        exerciseOss(MigratedPostgres.create(), directory);
+        exerciseOss(ExternalIcebergCatalog.open(), directory);
     }
 
     @Test
     @Timeout(180)
     void independentOfficialOssV1SdkWorkerCompactsMixedFormatsIntoOrc() throws Exception {
-        exerciseOssOrc(MigratedPostgres.create(), directory);
+        exerciseOssOrc(ExternalIcebergCatalog.open(), directory);
     }
 
     static void exerciseOssOrc(DataSource db, Path directory) throws Exception {
@@ -205,9 +186,9 @@ class IcebergIndependentCompactionWireTest {
         IcebergOrdinaryOssV1WireFixture.exercise(directory,
                 "/fixture-bucket/warehouse/compact_db/independent_items/", fixture -> {
                     var properties = storageProperties(db, fixture.endpoint(), "oss", "cn-hangzhou");
-                    var catalog = declareCatalog(db, properties);
+                    var catalog = declareCatalog(properties);
                     Path trust = directory.resolve("ordinary-oss-v1-trust.jks");
-                    exercise(db, output, InputCohort.ROWS, inputs, catalog,
+                    exercise(directory, output, InputCohort.ROWS, inputs, catalog,
                             () -> IcebergIndependentCompactionWorker.scopedCatalog(properties),
                             location -> IcebergIndependentCompactionWorker.startScoped(directory.resolve("worker"),
                                     properties, trust, location, catalog));
@@ -219,20 +200,20 @@ class IcebergIndependentCompactionWireTest {
                 });
     }
 
-    static void exercise(DataSource db, Path directory) throws Exception {
-        exercise(db, directory, FileFormat.PARQUET);
+    static void exercise(Path directory) throws Exception {
+        exercise(directory, FileFormat.PARQUET);
     }
 
     @Test
     @Timeout(180)
     void independentOfficialIcebergWorkerPublishesAZeroRowOriginalGroup() throws Exception {
-        exercise(MigratedPostgres.create(), directory, FileFormat.PARQUET, InputCohort.EMPTY_ONLY);
+        exercise(directory, FileFormat.PARQUET, InputCohort.EMPTY_ONLY);
     }
 
     @Test
     @Timeout(180)
     void independentOfficialIcebergWorkerConservesRowsAcrossMixedAndEmptyGroups() throws Exception {
-        exercise(MigratedPostgres.create(), directory, FileFormat.ORC, InputCohort.MIXED);
+        exercise(directory, FileFormat.ORC, InputCohort.MIXED);
     }
 
     enum InputCohort {
@@ -256,22 +237,22 @@ class IcebergIndependentCompactionWireTest {
         }
     }
 
-    static void exercise(DataSource db, Path directory, FileFormat outputFormat) throws Exception {
-        exercise(db, directory, outputFormat, InputCohort.ROWS);
+    static void exercise(Path directory, FileFormat outputFormat) throws Exception {
+        exercise(directory, outputFormat, InputCohort.ROWS);
     }
 
-    static void exercise(DataSource db, Path directory, FileFormat outputFormat, InputCohort cohort)
+    static void exercise(Path directory, FileFormat outputFormat, InputCohort cohort)
             throws Exception {
-        exercise(db, directory, outputFormat, cohort,
+        exercise(directory, outputFormat, cohort,
                 Collections.nCopies(cohort.rows ? 4 : 0, FileFormat.PARQUET));
     }
 
-    static void exercise(DataSource db, Path directory, FileFormat outputFormat, InputCohort cohort,
+    static void exercise(Path directory, FileFormat outputFormat, InputCohort cohort,
             List<FileFormat> rowFileFormats) throws Exception {
         var warehouse = Files.createDirectory(directory.resolve("warehouse"));
-        var catalog = declareCatalog(db, Map.of("warehouse", warehouse.toUri().toString(),
+        var catalog = declareCatalog(Map.of("warehouse", warehouse.toUri().toString(),
                 "catalog-type", "hadoop"));
-        exercise(db, outputFormat, cohort, rowFileFormats, catalog,
+        exercise(directory, outputFormat, cohort, rowFileFormats, catalog,
                 () -> IcebergIndependentCompactionWorker.localCatalog(warehouse),
                 location -> IcebergIndependentCompactionWorker.start(directory.resolve("worker"),
                         warehouse, location, catalog));
@@ -282,11 +263,11 @@ class IcebergIndependentCompactionWireTest {
         IcebergIndependentCompactionWorker start(String location) throws Exception;
     }
 
-    private static void exercise(DataSource db, FileFormat outputFormat, InputCohort cohort,
+    private static void exercise(Path directory, FileFormat outputFormat, InputCohort cohort,
             List<FileFormat> rowFileFormats, CatalogExecutionBinding catalog,
             Supplier<IcebergIndependentCompactionWorker.FixtureCatalog> openCatalog, WorkerStarter workerStarter)
             throws Exception {
-        try (var owner = openCatalog.get()) {
+        try (var cluster = new MetaElectionFixture(directory); var owner = openCatalog.get()) {
             var sdk = owner.catalog();
             ((SupportsNamespaces) sdk).createNamespace(Namespace.of("compact_db"));
             var table = sdk.createTable(ID, SCHEMA, PartitionSpec.builderFor(SCHEMA).identity("name").build(),
@@ -309,34 +290,32 @@ class IcebergIndependentCompactionWireTest {
             var version = IcebergTableIdentity.currentVersion(metadata).token();
             var runId = UUID.randomUUID();
             var tableId = UUID.randomUUID();
-            var anchors = new JdbcExecutionAnchorStore(db);
-            var leases = new JdbcDistributedLease(db);
-            var deadline = Instant.now().plus(Duration.ofMinutes(5));
-            var lease = leases.tryAcquire("table-maintenance:" + tableId, "leader", Duration.ofMinutes(5))
+            var leader = "coordinator-1";
+            var anchors = cluster.anchors(leader);
+            var leases = cluster.tableLeases(leader);
+            var ttl = Duration.ofSeconds(60);
+            var anchor = cluster.acquireExecution(leader, runId.toString(), ACTOR.getTenantId(), ttl);
+            var lease = leases.tryAcquire("table-maintenance:" + tableId, leader + ":" + runId, ttl)
                     .orElseThrow();
-            var anchor = anchors.tryAcquireQuery(runId.toString(), "leader", "coordinator-incarnation",
-                    Duration.ofMinutes(5), ACTOR.getTenantId()).orElseThrow().anchor();
+            var deadline = anchor.expiresAt();
+            Runnable live = () -> {
+                assertThat(anchors.current(anchor.executionId())).contains(anchor);
+                assertThat(leases.currentHolder(lease.leaseKey())).contains(lease);
+            };
             var run = new ConnectorMaintenanceRun(tableId, runId, lease.holderId(), lease.epoch(), version);
-            var admission = WorkerCompactionRunAdmission.capture(BUDGET, deadline, catalog, identity,
-                    ID.namespace().toString(), ID.name(), anchor, ACTOR);
-            var original = new TableMaintenanceRun(runId, tableId, MaintenanceOperation.COMPACT, "MANUAL",
-                    MaintenanceRunState.RUNNING, version, "", admission.details(ACTOR.getTenantId(), lease),
-                    ACTOR.getPrincipal(), Instant.now(), null);
-            var store = new JdbcTableControlMaintenanceStore(db);
-            store.createRun(original);
-
-            var plan = maintenance(sdk, run).plan(run, identity, BUDGET, () -> {});
+            var plan = maintenance(sdk, run).plan(run, identity, BUDGET, live);
             assertConfiguredPlanIdentity(sdk, table, plan, outputFormat);
-            prepare(db, sdk, plan, cohort.pages());
+            var transcript = new IcebergWorkerTranscript(Files.createDirectory(directory.resolve("transcript")));
             var completed = new ArrayList<CompactionPageAuthority.State>();
             try (var worker = workerStarter.start(table.location())) {
-                register(db, worker.endpoint());
+                assertThat(worker.endpoint().identity().getIncarnationId()).isNotBlank();
                 var cursor = CompactionPlanPage.Cursor.start(plan);
                 while (true) {
-                    var page = new JdbcCompactionPageAuthority(db).planPreparation(plan).orElseThrow().page(cursor);
+                    var page = maintenance(sdk, run).nextPage(cursor, live);
                     assertThat(page.groups()).hasSize(1);
                     assertThat(page.groups().get(0).workingSetBytes()).isEqualTo(4 * MIB);
-                    var settled = executePage(db, worker, anchor, catalog, page, deadline,
+                    live.run();
+                    var settled = executePage(transcript, worker, anchor, catalog, page, deadline,
                             plannedRows(table, originalSnapshot, page.groups().get(0)));
                     completed.add(settled);
                     table.refresh();
@@ -346,45 +325,53 @@ class IcebergIndependentCompactionWireTest {
                 }
             }
             assertThat(completed).hasSize(cohort.pages());
-            // A separate SDK catalog and fresh persistence objects consume only the
-            // original settled Worker receipts. The actual Worker JVM has exited.
+            // The Worker has exited. An independently enrolled Coordinator now owns both fences.
+            assertThat(anchors.yield(anchor)).isTrue();
+            var next = cluster.anchors("coordinator-2");
+            var replacement = next.claimExpired("coordinator-2", "incarnation-2", ttl, 8).stream()
+                    .filter(candidate -> candidate.executionId().equals(anchor.executionId())).findFirst().orElseThrow();
+            assertThat(replacement.fencingToken()).isGreaterThan(anchor.fencingToken());
+            assertThat(leases.release(lease.leaseKey(), lease.holderId(), lease.epoch())).isTrue();
+            var nextLeases = cluster.tableLeases("coordinator-2");
+            var second = nextLeases.tryAcquire(lease.leaseKey(), "coordinator-2:" + runId, ttl).orElseThrow();
+            assertThat(second.epoch()).isGreaterThan(lease.epoch());
+            assertThat(leases.release(lease.leaseKey(), lease.holderId(), lease.epoch())).isFalse();
+            Runnable requireSuccessor = () -> {
+                assertThat(next.current(replacement.executionId())).contains(replacement);
+                assertThat(nextLeases.currentHolder(second.leaseKey())).contains(second);
+            };
             try (var successorOwner = openCatalog.get()) {
                 var successor = successorOwner.catalog();
                 var reopened = successor.loadTable(ID);
-                var pages = new JdbcCompactionPageAuthority(db);
-                var replay = new org.pangrova.coordinator.query.statement.CompactionSettlementReplay(plan);
+                var reopenedPages = new IcebergWorkerTranscript(transcript.directory());
                 for (var settled : completed) {
-                    var persisted = pages.load(settled.issued().page().cursor()).orElseThrow();
-                    assertThat(persisted).isEqualTo(settled);
-                    replay.append(persisted);
+                    assertThat(reopenedPages.loadWindow(settled.issued().page().cursor(), 1))
+                            .containsExactly(settled);
                 }
-                var source = replay.seal(pages).open(() -> {});
-                var publication = maintenance(successor, run).publish(plan, source, () -> {});
+                var source = CompactionSettlementReplay.reopen(plan, reopenedPages, requireSuccessor);
+                var publication = maintenance(successor, run).publish(plan, source, requireSuccessor);
                 assertThat(publication).isEqualTo(cohort.publication(false));
-                assertThat(maintenance(successor, run).publish(plan, source, () -> {}).alreadyPublished()).isTrue();
+                assertThat(maintenance(successor, run).publish(plan, source, requireSuccessor).alreadyPublished()).isTrue();
                 // An ordinary later table policy update does not erase an already accepted REPLACE.
                 reopened.updateProperties().set(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
                         Long.toString(8 * MIB)).commit();
-                assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
+                assertThat(maintenance(successor, run).publish(plan, source, requireSuccessor))
                         .isEqualTo(cohort.publication(true));
                 reopened.updateProperties().set(TableProperties.DEFAULT_FILE_FORMAT,
                         alternate(outputFormat).name().toLowerCase(Locale.ROOT)).commit();
-                assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
+                assertThat(maintenance(successor, run).publish(plan, source, requireSuccessor))
                         .isEqualTo(cohort.publication(true));
                 reopened.updateSpec().addField("id").commit();
-                assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
+                assertThat(maintenance(successor, run).publish(plan, source, requireSuccessor))
                         .isEqualTo(cohort.publication(true));
                 assertPublishedOutput(reopened, originalSnapshot, outputFormat, cohort, rowFileFormats);
                 var after = IcebergTableIdentity.currentVersion(((HasTableOperations) reopened)
                         .operations().current()).token();
-                var history = new TableControlMaintenanceService(store);
-                var terminal = history.finishRun(original, MaintenanceRunState.SUCCEEDED, after,
-                        CompactionPublicationMetrics.acknowledged(publication).details());
-                assertThat(history.confirmedTerminal(original)).contains(terminal);
+                assertThat(after).isNotEqualTo(version);
             }
-            assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
+            assertThat(next.releaseDrainedQuery(replacement, false)).isTrue();
             assertThat(anchors.isQueryRetired(runId.toString())).isTrue();
-            assertThat(leases.release(lease.leaseKey(), lease.holderId(), lease.epoch())).isTrue();
+            assertThat(nextLeases.release(second.leaseKey(), second.holderId(), second.epoch())).isTrue();
         }
     }
 
@@ -449,40 +436,15 @@ class IcebergIndependentCompactionWireTest {
         return outputFormat == FileFormat.PARQUET ? FileFormat.ORC : FileFormat.PARQUET;
     }
 
-    private static void prepare(DataSource db, Catalog sdk, CompactionPlan plan, int expectedPages) {
-        var authority = new JdbcCompactionPageAuthority(db);
-        var start = CompactionPlanPage.Cursor.start(plan);
-        try (var preparation = new CompactionPlanPreparation(plan, maintenance(sdk, plan.run()), authority)) {
-            int visits = 0;
-            while (preparation.prepareVisit(start, 1, Duration.ofSeconds(30), () -> {})) {
-                visits++;
-                assertThat(authority.load(start)).isEmpty();
-            }
-            assertThat(visits).isEqualTo(expectedPages);
-        }
-        assertThat(authority.planPreparation(plan).orElseThrow().sealed()).isTrue();
-    }
-
-    private static CompactionPageAuthority.State executePage(DataSource db,
+    private static CompactionPageAuthority.State executePage(IcebergWorkerTranscript transcript,
             IcebergIndependentCompactionWorker worker, ExecutionAnchor anchor, CatalogExecutionBinding catalog,
             CompactionPlanPage page, Instant deadline, long expectedRows) throws Exception {
-        var physical = new JdbcCompactionPageAuthority(db);
-        var issued = physical.issue(page).issued();
-        var attempt = issued.attempts().get(0);
+        var attempt = new CompactionStage.Attempt(page.cursor().plan(), page.groups().get(0), UUID.randomUUID());
         var work = new CompactionStageCodec.Work(catalog, ID.namespace().toString(), ID.name(),
                 page.cursor().ordinal(), attempt);
         var request = taskRequest(work, worker.endpoint(), anchor, deadline);
         worker.preflight(request);
-        var seal = CanonicalTaskAdmissionSeals.create(request);
-        var event = new TaskStateEvent(new JournalEventContext(attempt.attemptId(), System.currentTimeMillis(),
-                anchor.ownerId()), anchor.executionId(), request.getAttempt().getTaskId(),
-                IcebergIndependentCompactionWorker.WORKER, "SCHEDULED", 0, 0,
-                new TaskIssuance("127.0.0.1", worker.endpoint().port(), anchor.ownerIncarnation(),
-                        anchor.fencingToken(), seal.toByteArray(), null, null,
-                        new TaskIssuance.DrainIdentity(
-                                Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
-        var authority = new JdbcCompactionWorkerAuthority(db);
-        assertThat(authority.enroll(event, request.toByteArray())).isTrue();
+        transcript.record(page, request);
         var report = worker.stage(request);
         var receipt = CompactionStageCodec.requireStageReport(request, report);
         if (expectedRows == 0) {
@@ -495,26 +457,16 @@ class IcebergIndependentCompactionWireTest {
         }
         assertThat(report.getExecutionDrainState())
                 .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
-        assertThat(physical.load(page.cursor()).orElseThrow().settled()).isEmpty();
+        transcript.result(page, report);
+        assertThat(transcript.loadWindow(page.cursor(), 1).get(0).settled()).isEmpty();
 
         byte[] drained = worker.drain(request);
         var drain = CanonicalExecutionDrainReports.decode(drained, request.getAttempt());
         assertThat(drain.getExecutionDrainState())
                 .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
-        var output = new TaskStateEvent.CompactionOutput(attempt.attemptId(), receipt.outputInventorySha256(),
-                receipt.receiptReference(), receipt.outputFiles(), receipt.outputBytes(), report.toByteArray());
-        var terminal = new TaskStateEvent(new JournalEventContext(UUID.randomUUID(), System.currentTimeMillis(),
-                anchor.ownerId()), event.queryId(), event.taskId(), event.workerId(), "FINISHED", 0, 1,
-                null, new TaskStateEvent.ReportAuthority(anchor.ownerIncarnation(), anchor.fencingToken(), output));
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
-            journal.appendTaskEventSync(terminal);
-            journal.retainJoinedTaskDrain(event.queryId(), event.taskId(), anchor.ownerIncarnation(),
-                    anchor.fencingToken(), Sha256Digests.sha256Hex(request.getAttempt().toByteArray()), drained);
-        }
-        var state = new JdbcCompactionPageAuthority(db).settleAfterDrains(issued, List.of(receipt));
+        transcript.drained(page, drained);
+        var state = transcript.loadWindow(page.cursor(), 1).get(0);
         assertThat(state.settled()).contains(List.of(receipt));
-        assertThat(authority.original(attempt.plan().run().runId(), page.cursor().ordinal(), attempt.group().ordinal(),
-                attempt.attemptId()).orElseThrow().drained()).isTrue();
         return state;
     }
 
@@ -544,26 +496,18 @@ class IcebergIndependentCompactionWireTest {
                 .setDeadlineEpochMs(deadline.toEpochMilli()).setCompactionStage(CompactionStageCodec.encode(work)).build();
     }
 
-    private static CatalogExecutionBinding declareCatalog(DataSource db, Map<String, String> properties)
-            throws Exception {
-        // Real fixture tenant and durable deployment; not production Worker inventory.
-        try (var conn = db.getConnection(); var sql = conn.createStatement()) {
-            sql.executeUpdate("INSERT INTO tenants(tenant_id,name,status,created_at,updated_at)"
-                    + " VALUES('tenant','tenant','ACTIVE',now(),now())");
-            sql.executeUpdate("INSERT INTO tenant_user_memberships(user_principal,tenant_id) VALUES('alice','tenant')");
-        }
+    private static CatalogExecutionBinding declareCatalog(Map<String, String> properties) {
         var descriptor = new CatalogDescriptor("iceberg_local", CatalogType.CONNECTOR, "iceberg",
-                CatalogState.ACTIVE, properties, "", Set.of("tenant"));
-        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+                CatalogState.ACTIVE, properties, "", Set.of("tenant-a"));
         var declaration = new SourceCatalogDeclaration(
                 new SourceCatalogDeployment("iceberg_local", descriptor.incarnationId(), 1),
-                "iceberg", properties, Set.of("tenant"));
+                "iceberg", properties, Set.of("tenant-a"));
         return CatalogExecutionBinding.newBuilder().setCatalogName("iceberg_local").setConnectorProvider("iceberg")
                 .setCatalogIncarnationId(descriptor.incarnationId()).setCatalogRevision(1)
                 .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration)).build();
     }
 
-    private static Map<String, String> storageProperties(DataSource db, String endpoint, String scheme, String region)
+    static Map<String, String> storageProperties(DataSource db, String endpoint, String scheme, String region)
             throws Exception {
         String prefix = "native.storage." + scheme + ".";
         var properties = new java.util.HashMap<>(Map.ofEntries(
@@ -584,24 +528,6 @@ class IcebergIndependentCompactionWireTest {
             }
         }
         return Map.copyOf(properties);
-    }
-
-    private static void register(DataSource db, IcebergIndependentCompactionWorker.Endpoint endpoint) throws Exception {
-        try (var conn = db.getConnection(); var insert = conn.prepareStatement("""
-                INSERT INTO worker_registry(worker_id,host,http_port,transport_port,last_heartbeat_ms,registered_at_ms,
-                    admission_domain_id,incarnation_id,capability_inventory_proto) VALUES (?,?,?,8082,?,?,?,?,?)
-                """)) {
-            insert.setString(1, IcebergIndependentCompactionWorker.WORKER);
-            insert.setString(2, "127.0.0.1");
-            insert.setInt(3, endpoint.port());
-            insert.setLong(4, System.currentTimeMillis());
-            insert.setLong(5, System.currentTimeMillis());
-            insert.setString(6, endpoint.identity().getAdmissionDomainId());
-            insert.setString(7, endpoint.identity().getIncarnationId());
-            // Issuance-only fixture records the actual process identity, not Native inventory.
-            insert.setString(8, "fixture-unqualified-no-native-inventory");
-            assertThat(insert.executeUpdate()).isOne();
-        }
     }
 
     private static CompactionMaintenance maintenance(Catalog sdk, ConnectorMaintenanceRun run) {

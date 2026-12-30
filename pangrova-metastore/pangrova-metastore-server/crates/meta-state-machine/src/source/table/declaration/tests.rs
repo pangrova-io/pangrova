@@ -67,6 +67,7 @@ fn read(
         &acl,
         "raw",
         "events",
+        &owned.direct_roles,
         purpose,
     )
 }
@@ -151,6 +152,9 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
     assert!(read(&original, &catalog, Alter, 11).unwrap().is_none());
     assert!(read(&original, &catalog, Append, 11).unwrap().is_none());
     let zero = read(&original, &catalog, Describe, 11).unwrap().unwrap();
+    assert!(!zero.raw_read);
+    assert!(zero.publication.is_none());
+    assert!(read(&original, &catalog, PaimonSchemaPurpose::Read, 32).unwrap().is_none());
     assert_eq!(zero.reference_revision.sequence().unwrap(), Some(9));
     assert_eq!(zero.schema_id, 0);
     assert_eq!(zero.schema_revision, 2);

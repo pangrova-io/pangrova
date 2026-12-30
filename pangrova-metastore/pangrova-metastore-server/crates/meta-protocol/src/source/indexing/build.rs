@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Scalar work ownership is local to one issued (index UUID, generation).
+//! Losing a heartbeat cannot drop a replacement or authorize publication.
+use super::*;
+use crate::root::directory::RootActorRole;
+
+pub const TAG: u8 = 113;
+type Result<T> = std::result::Result<T, CodecError>;
+type Hash = [u8; 32];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Id {
+    pub index: [u8; 16],
+    pub generation: u32,
+}
+impl Id {
+    pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
+        if self.index == [0; 16] || self.generation > i32::MAX as u32 {
+            return Err(CodecError::Bounds);
+        }
+        p.extend(self.index);
+        p.extend(self.generation.to_be_bytes());
+        Ok(())
+    }
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        Ok(Self {
+            index: bytes(r)?,
+            generation: r.u32()?,
+        })
+    }
+    pub fn key(&self, g: u64) -> Result<Vec<u8>> {
+        let mut p = generation_prefix(g)?;
+        p.extend([TAG, 1]);
+        framed(&mut p, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+        self.append(&mut p)?;
+        Ok(p)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Owner {
+    pub coordinator: String,
+    pub incarnation: String,
+    pub certificate: Hash,
+    pub enrollment: u64,
+    pub attempt: String,
+}
+impl Owner {
+    pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
+        field(p, &self.coordinator, 512)?;
+        field(p, &self.incarnation, 256)?;
+        require_hash(&self.certificate)?;
+        p.extend(self.certificate);
+        if self.enrollment == 0 {
+            return Err(CodecError::Bounds);
+        }
+        p.extend(self.enrollment.to_be_bytes());
+        field(p, &self.attempt, 512)
+    }
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        Ok(Self {
+            coordinator: text(r, 512)?,
+            incarnation: text(r, 256)?,
+            certificate: hash(r)?,
+            enrollment: r.u64()?,
+            attempt: text(r, 512)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Claim {
+    pub owner: Owner,
+    pub heartbeat: InstantValue,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Build {
+    pub id: Id,
+    pub target: ManagedTableTarget,
+    pub root: Hash,
+    pub principal: String,
+    pub definition: Definition,
+    pub claim: Option<Claim>,
+}
+impl Build {
+    pub fn issued(i: &super::Intent, root: Hash) -> Option<Self> {
+        let definition = i.definition.as_ref()?;
+        if matches!(definition.kind, 2 | 11) {
+            return None;
+        }
+        Some(Self {
+            id: Id {
+                index: i.index_id,
+                generation: i.generation,
+            },
+            target: i.target.clone(),
+            root,
+            principal: i.principal.clone(),
+            definition: definition.clone(),
+            claim: None,
+        })
+    }
+    pub fn matches(&self, d: &Directory) -> bool {
+        d.root_sha256 == self.root
+            && d.target.tenant == self.target.tenant
+            && d.target.catalog == self.target.catalog
+            && d.target.catalog_incarnation == self.target.catalog_incarnation
+            && d.target.table_uuid == self.target.table_uuid
+            && d.rows.iter().any(|r| {
+                r.identity.index_id == self.id.index
+                    && r.identity.generation >= self.id.generation
+                    && r.definition.kind == self.definition.kind
+                    && r.definition.name == self.definition.name
+                    && r.definition.columns == self.definition.columns
+                    && r.definition.properties == self.definition.properties
+                    && (r.identity.generation != self.id.generation
+                        || r.definition == self.definition && r.principal == self.principal)
+            })
+    }
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
+        self.id.append(p)?;
+        self.target.append(p)?;
+        require_hash(&self.root)?;
+        p.extend(self.root);
+        field(p, &self.principal, 1024)?;
+        if matches!(self.definition.kind, 2 | 11) {
+            return Err(CodecError::Inconsistent);
+        }
+        self.definition.append(p)?;
+        p.push(u8::from(self.claim.is_some()));
+        if let Some(c) = &self.claim {
+            c.owner.append(p)?;
+            c.heartbeat.validate()?;
+            c.heartbeat.append(p);
+        }
+        Ok(())
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        Ok(Self {
+            id: Id::read(r)?,
+            target: ManagedTableTarget::read(r)?,
+            root: hash(r)?,
+            principal: text(r, 1024)?,
+            definition: Definition::read(r)?,
+            claim: match r.u8()? {
+                0 => None,
+                1 => Some(Claim {
+                    owner: Owner::read(r)?,
+                    heartbeat: InstantValue::read(r)?,
+                }),
+                _ => return Err(CodecError::Kind),
+            },
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Acquire,
+    Heartbeat,
+    Release,
+    Inspect,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Intent {
+    pub id: Id,
+    pub owner: Owner,
+    pub action: Action,
+    pub nonce: [u8; 16],
+}
+impl Intent {
+    pub fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
+        (
+            RootActorRole::Coordinator,
+            self.owner.certificate,
+            Some(self.owner.enrollment),
+        )
+    }
+    pub fn digest(&self) -> Result<Hash> {
+        let mut p = b"PANGROVA-INDEX-BUILD-V1\0".to_vec();
+        self.append(&mut p)?;
+        Ok(Sha256::digest(p).into())
+    }
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
+        self.id.append(p)?;
+        self.owner.append(p)?;
+        p.push(match self.action {
+            Action::Acquire => 1,
+            Action::Heartbeat => 2,
+            Action::Release => 3,
+            Action::Inspect => 4,
+        });
+        if self.nonce == [0; 16] {
+            return Err(CodecError::Bounds);
+        }
+        p.extend(self.nonce);
+        Ok(())
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        Ok(Self {
+            id: Id::read(r)?,
+            owner: Owner::read(r)?,
+            action: match r.u8()? {
+                1 => Action::Acquire,
+                2 => Action::Heartbeat,
+                3 => Action::Release,
+                4 => Action::Inspect,
+                _ => return Err(CodecError::Kind),
+            },
+            nonce: bytes(r)?,
+        })
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Outcome {
+    pub operation: Hash,
+    pub accepted: bool,
+    pub heartbeat: Option<InstantValue>,
+}
+impl Outcome {
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
+        require_hash(&self.operation)?;
+        p.extend(self.operation);
+        p.push(u8::from(self.accepted));
+        p.push(u8::from(self.heartbeat.is_some()));
+        if let Some(time) = self.heartbeat {
+            if !self.accepted {
+                return Err(CodecError::Inconsistent);
+            }
+            time.validate()?;
+            time.append(p);
+        }
+        Ok(())
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        Ok(Self {
+            operation: hash(r)?,
+            accepted: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(CodecError::Kind),
+            },
+            heartbeat: match r.u8()? {
+                0 => None,
+                1 => Some(InstantValue::read(r)?),
+                _ => return Err(CodecError::Kind),
+            },
+        })
+    }
+}

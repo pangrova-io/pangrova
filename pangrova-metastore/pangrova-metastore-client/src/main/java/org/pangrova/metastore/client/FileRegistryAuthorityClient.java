@@ -72,7 +72,7 @@ public final class FileRegistryAuthorityClient {
     private static final int MAX_SNAPSHOT_REGISTRATIONS = 512;
     private static final int MAX_REQUEST = 64 * 1024;
     // The exact original can occupy the entire request limit. Allow framing and the status timestamp.
-    private static final int MAX_RESOLVE_REQUEST = MAX_REQUEST + 32;
+    private static final int MAX_STAGE_REQUEST = 512 * 1024;
     private static final int MAX_RESPONSE = 4 * 1024 * 1024 + 64 * 1024;
     // The server emits a strictly increasing UTF-8 tuple within one space type.
     private static final Comparator<ByteString> UTF8_ORDER = ByteString.unsignedLexicographicalComparator();
@@ -303,6 +303,11 @@ public final class FileRegistryAuthorityClient {
         };
     }
 
+    /** Select the current execution and original COPY proof on this Coordinator. */
+    public StageDirectoryClient directories() { return new StageDirectoryClient(this, route); }
+
+    public CopySourceAuthorityClient copySources() { return new CopySourceAuthorityClient(this, route); }
+
     /** Bind the durable Stage request journal to this enrolled Coordinator. */
     public StageImportAuthorityClient stageImports() {
         return new StageImportAuthorityClient(this, route);
@@ -320,7 +325,8 @@ public final class FileRegistryAuthorityClient {
         SourceAuthorityMutationResponse result;
         var dispatched = new AtomicBoolean();
         try {
-            result = MetaUnaryInvoker.invoke(channel, MUTATE, original, MAX_REQUEST, workflow,
+            result = MetaUnaryInvoker.invoke(channel, MUTATE, original,
+                    original.hasStageImport() ? MAX_STAGE_REQUEST : MAX_REQUEST, workflow,
                     () -> dispatched.set(true));
         } catch (StatusRuntimeException failure) {
             if (!dispatched.get()) throw failure;
@@ -357,7 +363,8 @@ public final class FileRegistryAuthorityClient {
                 .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build();
         ResolveSourceAuthorityResponse status;
         try {
-            status = MetaClient.unary(channel, RESOLVE, request, MAX_RESOLVE_REQUEST, workflow);
+            status = MetaClient.unary(channel, RESOLVE, request,
+                    (original.hasStageImport() ? MAX_STAGE_REQUEST : MAX_REQUEST) + 32, workflow);
         } catch (StatusRuntimeException failure) {
             switch (failure.getStatus().getCode()) {
                 case DATA_LOSS, CANCELLED, DEADLINE_EXCEEDED -> throw failure;

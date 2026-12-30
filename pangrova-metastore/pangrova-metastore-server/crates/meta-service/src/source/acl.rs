@@ -83,6 +83,11 @@ pub(super) async fn read(
     }
     let has_metadata_target =
         w.privilege != 0 || !w.catalog.is_empty() || !w.schema.is_empty() || !w.table.is_empty();
+    if w.execution_count_tenant.as_ref().is_some_and(|tenant| {
+        !w.membership_only || tenant.is_empty() || tenant.len() > 1024 || tenant.contains('\0')
+    }) {
+        return Err(invalid("tenant execution count requires a membership projection"));
+    }
     if w.membership_only && (!resolve_tenant || w.file_check.is_some() || has_metadata_target) {
         return Err(invalid(
             "membership projection requires an unqualified principal",
@@ -152,6 +157,7 @@ pub(super) async fn read(
                 .read_tenant_membership(
                     target,
                     w.principal.clone(),
+                    w.execution_count_tenant,
                     expected,
                     certificate,
                     d,
@@ -166,6 +172,7 @@ pub(super) async fn read(
                 observation_expires_at: Some(wire_time(v.expires_at)),
                 authorization_revision: v.value.authorization_revision,
                 principal: w.principal,
+                active_execution_count: v.value.active_execution_count,
                 tenant,
                 max_concurrent_queries: limits.map(|l| l.max_concurrent_queries),
                 max_queued_queries: limits.map(|l| l.max_queued_queries),

@@ -2,11 +2,23 @@ server:
   port: 7443
   advertised-host: shuffle.internal
   tls-identity: shuffle.internal
-database:
-  # Must be the Coordinator execution-anchor database; Shuffle uses its own schema.
-  jdbc-url: jdbc:postgresql://postgres.internal:5432/pangrova_metadata
-  username: pangrova_shuffle
-  password-file: /run/secrets/postgres-password
+meta:
+  # Supply the exact active routes and this process's enrolled mTLS identity.
+  host: meta.internal
+  port: 8443
+  tls-identity: meta.internal
+  cluster-incarnation: cluster-incarnation
+  group-id: root
+  custody-epoch: 1
+  custody-revision: 96
+  custody-authority-epoch: 1
+  execution-epoch: 1
+  execution-revision: 74
+  execution-authority-epoch: 1
+  actor-id: shuffle-1
+  process-incarnation: shuffle-process-1
+  enrollment-revision: 119
+  request-timeout-ms: 5000
 object-storage:
   bucket: pangrova-shuffle
   prefix: production/shuffle

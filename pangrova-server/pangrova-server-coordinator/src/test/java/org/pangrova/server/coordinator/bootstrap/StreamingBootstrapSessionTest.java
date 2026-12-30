@@ -13,7 +13,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class StreamingBootstrapSessionTest {
     @Test
     void usesThePersistedStreamCreatorAndTenantForConnectorWrites() {
-        var session = StreamingBootstrap.sessionFor(stream("stream-owner"));
+        var session = StreamConnectorSession.sessionFor(stream("stream-owner"));
 
         assertThat(session.getUser()).isEqualTo("stream-owner");
         assertThat(session.getCatalog()).contains("iceberg");
@@ -24,7 +24,7 @@ class StreamingBootstrapSessionTest {
 
     @Test
     void rejectsAStreamWithoutACreatorIdentity() {
-        assertThatThrownBy(() -> StreamingBootstrap.sessionFor(stream(null)))
+        assertThatThrownBy(() -> StreamConnectorSession.sessionFor(stream(null)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("creator identity");
     }
 

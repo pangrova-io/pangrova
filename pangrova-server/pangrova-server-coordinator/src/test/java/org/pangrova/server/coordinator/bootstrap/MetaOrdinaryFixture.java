@@ -1,0 +1,508 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.concurrency.ManagedExecutorFactory;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.lance.LanceConnectorFactory;
+import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
+import org.pangrova.coordinator.query.task.ManagedWriteJournal;
+import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
+import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient;
+import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec;
+import org.pangrova.metastore.client.WorkerHardMembership;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
+import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.catalog.LanceOrdinaryFilePlan;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.meta.v1.WorkerProcessFence;
+import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
+import org.pangrova.protocol.meta.v1.WorkerRegistration;
+import org.pangrova.protocol.meta.v1.WorkerShuffleDeployment;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.journal.QueryAcceptance;
+import org.pangrova.query.api.journal.QueryAcceptanceRequest;
+import org.pangrova.query.api.journal.QueryTerminalOutcome;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionAdmission;
+import org.pangrova.query.api.session.SqlSessionState;
+import org.pangrova.security.api.authentication.AuthenticationRequest;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
+import org.pangrova.server.bootstrap.MetaClientDeployment;
+import org.pangrova.server.coordinator.bootstrap.catalog.CatalogConfigPublication;
+import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
+import org.pangrova.server.coordinator.testinfra.SignedOidcCoordinatorTestBase;
+import org.pangrova.testing.testkit.MinioContainer;
+import org.testcontainers.containers.GenericContainer;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.URI;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.awaitility.Awaitility.await;
+
+/** A shared signed directory, independent Coordinator identities and original versioned query objects. */
+public final class MetaOrdinaryFixture implements AutoCloseable {
+    private static final Duration LEASE = Duration.ofSeconds(30);
+    private static final Duration CALL = Duration.ofSeconds(5);
+    private static final ByteString REGISTRY = ByteString.copyFromUtf8("system/worker-registry/v1");
+    private final Fleet fleet;
+    private final CoordinatorBootstrap coordinator;
+    private final boolean owner;
+
+    public static MetaOrdinaryFixture open(Path directory) throws Exception {
+        var fleet = new Fleet();
+        try {
+            fleet.start(directory);
+            return new MetaOrdinaryFixture(fleet, true);
+        } catch (Exception | Error failure) {
+            try {
+                fleet.close();
+            } catch (Exception cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
+    private MetaOrdinaryFixture(Fleet fleet, boolean owner) throws Exception {
+        this.fleet = fleet;
+        this.owner = owner;
+        var id = "ordinary-" + UUID.randomUUID();
+        var config = new CoordinatorBootstrapConfig(
+                new CoordinatorBootstrapConfig.CoreConfig(id, 0, 30_000, CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
+                new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, true, false),
+                CoordinatorBootstrapConfig.QueryConfig.defaults(), CoordinatorBootstrapConfig.TransportConfig.defaults(),
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
+                SignedOidcCoordinatorTestBase.oauth(fleet.issuer.uri(), "pangrova", fleet.peerKey), null);
+        coordinator = fleet.authority.start(config);
+    }
+
+    CoordinatorBootstrap host() { return coordinator; }
+    CoordinatorMetaRuntime runtime() { return coordinator.metaRuntime(); }
+    MetaWriteJournal managedJournal() { return coordinator.runningQuery().managedJournal(); }
+
+    public ManagedWriteJournal journal() { return managedJournal(); }
+    public ExecutionAnchorStore anchors() { return coordinator.originalAnchors(); }
+    public String ownerId() { return runtime().currentProcessFence().getIdentity().getCoordinatorId(); }
+    public String incarnation() { return runtime().currentProcessFence().getIdentity().getIncarnation(); }
+    public long controlEpoch() { return runtime().executionAuthorityEpoch(); }
+    public WorkerRegistry registry() { return runtime().workerRegistry(); }
+
+    public ExecutionAnchor acquireQuery(String execution, Duration lease) {
+        return anchors().tryAcquireLimitedQuery(execution, ownerId(), incarnation(), lease, "tenant", 8)
+                .orElseThrow(() -> new IllegalStateException("Original tenant execution not acquired")).anchor();
+    }
+
+    public CatalogDescriptor deploy(CatalogDescriptor request) {
+        if (!"lake".equals(request.name()) || !"lance".equals(request.provider()) || request.revision() != 1
+                || request.type() != CatalogType.CONNECTOR || request.state() != CatalogState.ACTIVE
+                || request.deploymentUse() != CatalogDeploymentUse.SERVING
+                || !request.allowedTenants().equals(Set.of("tenant")) || !request.comment().isEmpty()) {
+            throw new IllegalArgumentException("Expected the original tenant-local serving Lance catalog");
+        }
+        var installed = new LanceConnectorFactory();
+        installed.validateConfiguration(request.providerProperties());
+        var descriptor = request.withStorageContract(installed.storageContract());
+        var proof = authenticate();
+        var id = UUID.randomUUID().toString();
+        var principal = coordinator.originalAuthentication().reserveCatalogQuery(proof, id, "tenant");
+        var selected = new MetaTenantMembership(runtime().sourceCatalogAuthority(), runtime()::requireTenantReady)
+                .resolve(principal, Duration.ofSeconds(10));
+        if (!"tenant".equals(selected.active().tenant())) {
+            throw new SecurityException("Catalog subject has changed tenants");
+        }
+        var access = new CoordinatorMetaCatalogAuthority(runtime()).requireCreate(principal, descriptor.name());
+        if (!access.tenant().equals(selected.active().tenant()) || !access.principal().equals(principal.principal())) {
+            throw new SecurityException("Catalog authority changed during enrollment");
+        }
+        var sessions = new MetaSqlSessionStore(runtime().sourceIssuerAuthority(), ignored -> Optional.empty());
+        var session = sessions.open(new SqlSessionState.Owner(access.tenant(), access.principal()), Map.of(),
+                Duration.ofMinutes(2));
+        try {
+            return publish(new Creation(id, descriptor, session, proof, access, selected), sessions);
+        } finally {
+            sessions.close(session.owner(), session.selection().sessionId());
+        }
+    }
+
+    private record Creation(String id, CatalogDescriptor descriptor, SqlSessionState session,
+            ForegroundAuthenticationProof proof, CoordinatorMetaCatalogAuthority.Access access,
+            MetaTenantMembership.Selection selected) {}
+
+    private ForegroundAuthenticationProof authenticate() {
+        String token;
+        try {
+            token = fleet.issuer.token("pangrova", true, "alice");
+        } catch (Exception failure) {
+            throw new IllegalStateException("Cannot authenticate catalog owner", failure);
+        }
+        try (var bearer = new AuthenticationRequest(null, null, token, null, Map.of(), "127.0.0.1")) {
+            var proof = coordinator.originalAuthentication().authenticateForeground(bearer).proof().orElseThrow();
+            if (!"alice".equals(proof.identity().principal())) throw new SecurityException("Wrong catalog owner");
+            return proof;
+        }
+    }
+
+    private CatalogDescriptor publish(Creation create, MetaSqlSessionStore sessions) {
+        var selected = create.session().selection();
+        if (selected.revision() != 0 || !create.session().properties().isEmpty()) {
+            throw new SecurityException("Catalog creation requires a fresh SQL session");
+        }
+        String id = create.id();
+        var proof = create.proof();
+        var access = create.access();
+        var descriptor = create.descriptor();
+        var identity = proof.identity();
+        var query = new QuerySession(id, Map.of(), identity, access.tenant(), Optional.empty(),
+                new OtelExecutionTraceContextFactory().capture(), new QuerySession.SourceSelection(Map.of(),
+                Map.of(), Map.of()), Map.of(), false, OptionalLong.empty(), Optional.empty(), Optional.empty());
+        // Bind the complete typed input without copying catalog configuration into SQL, audit or diagnostics.
+        var digest = CatalogDeploymentFingerprint.checksum(descriptor.sourceDeclaration()).getDigest();
+        String command = "catalog.create/v1/" + HexFormat.of().formatHex(digest.toByteArray());
+        String raw = Sha256Digests.sha256Hex(command);
+        var revision = new ForegroundAuthenticationProof.ForegroundSessionRevision(selected.sessionId(), 0);
+        coordinator.originalAuthentication().bindCatalogSession(proof, id, revision);
+        proof.bindRequest(new ForegroundAuthenticationProof.ForegroundQueryRequest(
+                id, identity.principal(), Optional.of(revision), raw));
+        var request = new SqlSessionAdmission.Request(query, selected, Optional.of(proof), raw);
+        Runnable current = () -> {
+            access.requireLive();
+            create.selected().requireCurrent().run();
+            if (!identity.equals(coordinator.originalAuthentication().requireIssuedForegroundProof(
+                    proof, request.foregroundBinding()))) {
+                throw new SecurityException("Catalog query lost original authentication");
+            }
+        };
+        var admission = request.freeze(sessions);
+        var ticket = new QueryAcceptanceRequest(identity.principal(), Sha256Digests.sha256Hex(id),
+                admission.scopedRequestFingerprint(), null, false);
+        var anchor = acquireQuery(id, Duration.ofSeconds(60));
+        var publisher = coordinator.runningQuery().originalPublisher();
+        long started = System.nanoTime();
+        publisher.accept(id, command, query.withSqlSessionAdmission(admission), ticket,
+                QueryAcceptance.DEFAULT_RETENTION_MS, anchor, current);
+        var initial = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
+        var grants = coordinator.originalAnchors();
+        if (!grants.reserveCoordinatorStatement(anchor, initial.admissionExpiry())) {
+            throw new IllegalStateException("Catalog publication lacks an original statement reservation");
+        }
+        var end = access.deadline().isBefore(initial.admissionExpiry()) ? access.deadline() : initial.admissionExpiry();
+        var workflow = access.workflow();
+        workflow.limit(end);
+        var publication = new CatalogConfigPublication.Request(access.tenant(), access.principal(), initial.owner(),
+                end, workflow, draft -> {
+                    current.run();
+                    if (!initial.owner().equals(draft.owner()) || !initial.subject().tenant().equals(draft.tenant())
+                            || !initial.subject().principal().equals(draft.principal())) {
+                        throw new SecurityException("Catalog draft is bound to another admission");
+                    }
+                    return CoordinatorMetaSqlSessionAdmission.attestCatalog(admission,
+                            runtime().sourceIssuerAuthority(), draft, end, workflow);
+                });
+        try {
+            runtime().catalogWriter().create(descriptor, publication, runtime().sourceCatalogAuthority(),
+                    runtime().catalogConfigProviderAuthority());
+            runtime().refreshPublishedCatalog(false);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Original catalog publication is unconfirmed", failure);
+        }
+        requireCurrent(descriptor);
+        var finished = Instant.now();
+        var audit = new MetaQueryAudit(command, 0, null, null, null, null,
+                Duration.ofNanos(System.nanoTime() - started).toMillis(), finished, null);
+        publisher.terminal(initial, anchor, TerminalState.FINISHED, UUID.randomUUID(), finished.toEpochMilli(),
+                new QueryTerminalOutcome(ResultDisposition.NONE, null, null), audit,
+                new QueryJournalAuthorityClient.ReservationAttempt());
+        grants.recordCoordinatorExit(anchor);
+        if (!grants.releaseLocallyDrainedQuery(anchor)) {
+            throw new IllegalStateException("Original catalog command still owns execution resources");
+        }
+        return coordinator.originalCatalogs().requireLancePublication(descriptor.sourceDeclaration().deployment(),
+                "tenant");
+    }
+
+    public void requireCurrent(CatalogDescriptor descriptor) {
+        access(descriptor).requireLive();
+    }
+
+    CoordinatorMetaCatalogAuthority.Access access(CatalogDescriptor descriptor) {
+        var user = authenticate().identity();
+        var access = new CoordinatorMetaCatalogAuthority(runtime()).insertAccess(user, "tenant", "lake", "db");
+        var snapshot = access.catalog("lake").filter(entry -> entry.matches(descriptor)).orElseThrow();
+        var catalogs = coordinator.originalCatalogs();
+        catalogs.requireCurrent("tenant", List.of(snapshot));
+        if (!descriptor.equals(catalogs.requireLancePublication(descriptor.sourceDeclaration().deployment(), "tenant"))) {
+            throw new SecurityException("Catalog deployment was replaced");
+        }
+        access.requireLive();
+        return access;
+    }
+
+    /** Freeze the real native request on the authenticated sessionless route before any task is issued. */
+    MetaQueryJournalPublisher.InitialQueryEvent accept(ExecutionAnchor owner, TaskRequest task) {
+        var attempt = task.getAttempt();
+        var actor = attempt.getExecutionOwner();
+        var security = task.getSecurity();
+        var write = task.getExecutionOptions().getWrite();
+        if (!owner.executionId().equals(attempt.getQueryOrJobId()) || !owner.ownerId().equals(actor.getOwnerId())
+                || !owner.ownerIncarnation().equals(actor.getOwnerIncarnation())
+                || owner.fencingToken() != actor.getFencingToken() || owner.fencingToken() != attempt.getFencingToken()
+                || !"tenant".equals(security.getTenantId()) || !"alice".equals(security.getPrincipal())
+                || task.getTaskKind() != TaskKind.TASK_KIND_WRITE || !"INSERT".equals(write.getWriteMode())
+                || !"lake.db.docs".equals(write.getTargetTable()) || write.getFileFormat() != FileFormat.FILE_FORMAT_LANCE
+                || !write.getOutputBinding().getLance().hasOrdinaryFile() || task.getSubstraitPlan().isEmpty()
+                || !ProtocolChecksums.sha256(task.getSubstraitPlan()).equals(task.getSubstraitPlanChecksum())) {
+            throw new SecurityException("Native command differs from its original ordinary Lance execution");
+        }
+        var inventory = LanceOrdinaryFilePlan.inventory(task);
+        var deployment = new SourceCatalogDeployment(inventory.catalogName(), inventory.catalogIncarnation(),
+                inventory.catalogRevision());
+        var descriptor = coordinator.originalCatalogs().requireLancePublication(deployment, security.getTenantId());
+        var expected = CatalogDeploymentFingerprint.checksum(descriptor.sourceDeclaration());
+        if (attempt.getControlEpoch() != controlEpoch()
+                || !expected.equals(write.getOutputBinding().getLance().getCatalog().getConfigurationFingerprint())) {
+            throw new SecurityException("Native command references a different control epoch or catalog");
+        }
+        var allowed = access(descriptor);
+        var subject = new SourceIssuerIntentCodec.Owner(allowed.tenant(), allowed.principal());
+        var worker = attempt.getWorkerExecutionIdentity();
+        Runnable current = () -> {
+            allowed.requireLive();
+            requireCurrent(owner, worker.getAdmissionDomainId(), worker.getIncarnationId());
+        };
+        current.run();
+        String raw = Sha256Digests.sha256Hex(task.toByteArray());
+        var request = new QueryAcceptanceRequest(subject.principal(),
+                Sha256Digests.sha256Hex("ordinary-lance/insert/v1/" + owner.executionId()),
+                SourceIssuerIntentCodec.scopedRequestCommitment(subject, new SourceIssuerIntentCodec.Ordinary(), raw));
+        var publisher = coordinator.runningQuery().originalPublisher();
+        if (publisher.retainedOrdinary(subject, request).isPresent()) {
+            throw new IllegalStateException("This native command already owns an acceptance");
+        }
+        var initial = publisher.publishOrdinary(subject, raw, request, owner, QueryAcceptance.DEFAULT_RETENTION_MS,
+                current);
+        if (!coordinator.originalAnchors().reserveCoordinatorStatement(owner, initial.admissionExpiry())) {
+            throw new IllegalStateException("Native command lost its original execution");
+        }
+        return initial;
+    }
+
+    public Optional<QueryState> history(String execution) {
+        return coordinator.runningQuery().originalPublisher().history(execution, "alice", "tenant");
+    }
+
+    private void requireCurrent(ExecutionAnchor owner, String domain, String process) {
+        var live = anchors().current(owner.executionId()).orElseThrow();
+        if (!ownerId().equals(live.ownerId()) || !incarnation().equals(live.ownerIncarnation())
+                || live.fencingToken() != owner.fencingToken()) {
+            throw new SecurityException("Native query owner is no longer current");
+        }
+        var workers = fleet.workers.values().stream().filter(entry ->
+                domain.equals(entry.identity().admissionDomainId()) && process.equals(entry.identity().incarnationId()))
+                .toList();
+        if (workers.size() != 1 || workers.get(0).fenced().get()) {
+            throw new SecurityException("Original command lacks a unique enrolled Worker");
+        }
+        var worker = workers.get(0);
+        worker.membership().requireLive();
+        var id = worker.identity();
+        if (!id.equals(registry().getWorker(id.workerId()).orElseThrow().registrationIdentity())) {
+            throw new SecurityException("Execution references a displaced Worker");
+        }
+    }
+
+    public MetaOrdinaryFixture successor(ExecutionAnchor previous) throws Exception {
+        var reply = runtime().executionOwner(8).read(previous.executionId(), MetaCallDeadline.absoluteAfter(CALL));
+        var cut = reply.getObservation();
+        if (!cut.hasOwner() || cut.getOwner().getRetired() || !ownerId().equals(previous.ownerId())
+                || !incarnation().equals(previous.ownerIncarnation())
+                || cut.getOwner().getAnchor().getFencingToken() != previous.fencingToken()
+                || anchors().current(previous.executionId()).isPresent()) {
+            throw new IllegalStateException("Expected the original yielded, unretired execution");
+        }
+        return new MetaOrdinaryFixture(fleet, false);
+    }
+
+    public void enroll(WorkerRegistrationIdentity identity) {
+        register(identity, Optional.empty());
+    }
+
+    public void replaceWorker(WorkerRegistrationIdentity previous) {
+        var prior = fleet.workers.get(previous.workerId());
+        if (prior == null || !prior.identity().equals(previous)) {
+            throw new IllegalArgumentException("Replacement must identify the original enrolled process");
+        }
+        var fence = prior.membership().currentReadyLease().getFence();
+        prior.close();
+        fleet.workers.remove(previous.workerId());
+        register(new WorkerRegistrationIdentity(previous.workerId(), previous.admissionDomainId(),
+                UUID.randomUUID().toString()), Optional.of(fence));
+    }
+
+    private void register(WorkerRegistrationIdentity identity, Optional<WorkerProcessFence> predecessor) {
+        if (fleet.workers.containsKey(identity.workerId())) {
+            throw new IllegalArgumentException("A new registration needs its exact predecessor");
+        }
+        var process = WorkerProcessIdentity.newBuilder().setWorkerId(identity.workerId())
+                .setAdmissionDomainId(identity.admissionDomainId()).setIncarnationId(identity.incarnationId()).build();
+        try {
+            var selected = fleet.authority.enroll(process);
+            var deployment = new MetaClientDeployment(selected.deployment());
+            try {
+                var client = deployment.client();
+                client.requireLocalLeafSha256(selected.leafSha256());
+                var route = deployment.rootScope().resolve(REGISTRY, MetaCallDeadline.absoluteAfter(CALL));
+                // Only the mTLS membership and custody identity are under test here. The caller owns
+                // the physical execution transport. Never route fixture work to an unrelated local service.
+                var registration = WorkerRegistration.newBuilder().setIdentity(process)
+                        .setHost(process.getIncarnationId() + ".worker.invalid")
+                        .setHttpPort(8090).setTransportPort(8091).setResultPort(0)
+                        .setCopyTlsPort(0).setProtocolVersion(CanonicalProtocolIdentity.PROTOCOL_MAJOR)
+                        .setCdcIngestSupported(false).setShuffle(WorkerShuffleDeployment.newBuilder()
+                                .setMode(WorkerShuffleDeployment.Mode.NATIVE))
+                        .setCapabilityInventory(TestWorkerInfoBuilder.canonicalInventory().toByteString()).build();
+                var session = client.workerMembership(MetaWireCodec.decodeRoute(route.wire()), registration, LEASE);
+                var membership = new WorkerHardMembership(session, LEASE, CALL, Duration.ofSeconds(8), fleet.renewal);
+                var worker = new Worker(identity, deployment, membership, new AtomicBoolean());
+                fleet.workers.put(identity.workerId(), worker);
+                var ready = membership.registerReady(predecessor);
+                if (!process.equals(ready.getFence().getIdentity())) {
+                    throw new IllegalStateException("Actual lease belongs to another Worker process");
+                }
+                membership.startRenewal(() -> worker.fenced().set(true));
+            } finally {
+                if (!fleet.workers.containsKey(identity.workerId())) deployment.close();
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Worker enrollment could not be confirmed", failure);
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted during Worker enrollment", failure);
+        }
+        await().atMost(Duration.ofSeconds(15)).until(() -> {
+            if (fleet.workers.get(identity.workerId()).fenced().get()) {
+                throw new IllegalStateException("Worker lost its registered lease");
+            }
+            return registry().getWorker(identity.workerId()).filter(
+                    worker -> worker.registrationIdentity().equals(identity)).isPresent();
+        });
+    }
+
+    @Override
+    public void close() throws Exception {
+        if (owner) fleet.close();
+        else if (coordinator.isStarted()) coordinator.shutdown();
+    }
+
+    private record Worker(WorkerRegistrationIdentity identity, MetaClientDeployment deployment,
+            WorkerHardMembership membership, AtomicBoolean fenced) implements AutoCloseable {
+        @Override
+        public void close() {
+            try (deployment; membership) {
+                membership.beginDrain();
+                membership.unregisterAfterDrain();
+            }
+        }
+    }
+
+    private static final class Fleet implements AutoCloseable {
+        private final String peerKey = UUID.randomUUID().toString();
+        private final String secret = UUID.randomUUID().toString();
+        private final String key = "ordinary-test";
+        private final String bucket = "ordinary-" + UUID.randomUUID();
+        private final Map<String, Worker> workers = new HashMap<>();
+        private final ScheduledExecutorService renewal =
+                ManagedExecutorFactory.newSingleThreadScheduledExecutor("ordinary-worker-renew");
+        private final GenericContainer<?> objects = MinioContainer.create()
+                .withEnv("MINIO_ROOT_USER", key).withEnv("MINIO_ROOT_PASSWORD", secret)
+                .withCommand("server", "/data");
+        private SignedOidcIssuer issuer;
+        private MetaCoordinatorFixture authority;
+
+        private ObjectLocation route(String purpose) {
+            return ObjectLocation.forRoot(purpose, StorageType.S3, "s3://" + bucket + "/private/" + purpose,
+                    "http://" + objects.getHost() + ":" + objects.getMappedPort(9000), "us-east-1",
+                    Map.of("access-key-id", key, "secret-access-key", secret), Map.of("path-style-access", "true"));
+        }
+
+        void start(Path directory) throws Exception {
+            objects.start();
+            var journal = route("query-journal");
+            try (var client = S3Client.builder().endpointOverride(URI.create(journal.profile().endpoint()))
+                    .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
+                            AwsBasicCredentials.create(key, secret)))
+                    .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build()).build()) {
+                client.createBucket(request -> request.bucket(bucket));
+                client.putBucketVersioning(request -> request.bucket(bucket).versioningConfiguration(
+                        config -> config.status(BucketVersioningStatus.ENABLED)));
+                if (client.getBucketVersioning(request -> request.bucket(bucket)).status()
+                        != BucketVersioningStatus.ENABLED) {
+                    throw new IllegalStateException("Original writes require exact version retention");
+                }
+            }
+            issuer = new SignedOidcIssuer();
+            authority = new MetaCoordinatorFixture(directory,
+                    new MetaCoordinatorFixture.Storage(route("source-frame"), route("catalog-config"), journal));
+        }
+
+        @Override
+        public void close() throws Exception {
+            try (objects; var signer = issuer; var group = authority) {
+                RuntimeException failure = null;
+                for (var worker : workers.values()) {
+                    try {
+                        worker.close();
+                    } catch (RuntimeException refusal) {
+                        if (failure == null) failure = refusal;
+                        else failure.addSuppressed(refusal);
+                    }
+                }
+                if (failure != null) throw failure;
+            } finally {
+                renewal.shutdownNow();
+                if (!renewal.awaitTermination(10, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Worker lease executor failed to stop");
+                }
+            }
+        }
+    }
+}

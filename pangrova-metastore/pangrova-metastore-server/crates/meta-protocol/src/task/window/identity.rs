@@ -17,33 +17,8 @@ impl TaskWindowIdentity {
     /// A compaction group uses its original run as both execution and lease holder.
     /// Page and group are part of the key; a successor never issues another group.
     pub fn compaction_term(&self) -> Result<Option<(LeadershipPurpose, i64)>, CodecError> {
-        let Some(raw) = self.window_id.strip_prefix(b"table-compaction/v1\0") else {
-            return Ok(None);
-        };
-        let mut c = Cursor::new(raw);
-        let table_id = c.take(16)?.try_into().map_err(|_| CodecError::Bounds)?;
-        let attempt_id: [u8; 16] = c.take(16)?.try_into().map_err(|_| CodecError::Bounds)?;
-        let epoch = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
-        let page = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
-        let group = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
-        c.finish()?;
-        if table_id == [0; 16]
-            || attempt_id == [0; 16]
-            || epoch == 0
-            || group < page
-            || self.attempt_number != 1
-            || !crate::command::canonical_uuid(&self.execution_id)
-            || meta_common::hex::encode_lower(&attempt_id) != self.execution_id.replace('-', "")
-        {
-            return Err(CodecError::Inconsistent);
-        }
-        Ok(Some((
-            LeadershipPurpose::TableMaintenance {
-                table_id,
-                attempt_id,
-            },
-            epoch,
-        )))
+        Ok(crate::source::compaction::PageId::from_window(self)?
+            .map(|(page, _)| (page.term(), page.epoch)))
     }
     pub fn validate(&self) -> Result<(), CodecError> {
         self.compaction_term()?;
@@ -209,6 +184,32 @@ impl TaskWindowScopeFence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lance_planning_window_is_distinct_and_only_for_the_original_run() {
+        use crate::source::compaction::PageId;
+        let mut key = b"lance-planning/v1\0".to_vec();
+        key.extend([1; 16]);
+        key.extend([2; 16]);
+        for number in [7i64, 0, 0] {
+            key.extend(number.to_be_bytes());
+        }
+        let mut id = TaskWindowIdentity {
+            execution_id: "02020202-0202-0202-0202-020202020202".into(),
+            window_id: key,
+            attempt_number: 1,
+        };
+        let (page, ordinal) = PageId::from_window(&id).unwrap().unwrap();
+        assert!(PageId::is_planning(&id));
+        let rewrite = page.window(ordinal).unwrap();
+        assert_ne!(id.window_id, rewrite.window_id);
+        assert_eq!(id.compaction_term().unwrap(), rewrite.compaction_term().unwrap());
+        id.attempt_number = 2;
+        assert!(id.validate().is_err());
+        id.attempt_number = 1;
+        *id.window_id.last_mut().unwrap() = 1;
+        assert!(id.validate().is_err());
+    }
 
     #[test]
     fn compaction_group_requires_the_original_run_and_term() {

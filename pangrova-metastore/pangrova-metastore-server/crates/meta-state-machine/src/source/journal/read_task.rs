@@ -22,6 +22,11 @@ pub(in crate::source) use quality::quality_expiry;
 /// WorkerExecutionProofIntent and the selected purpose, including all three digests.
 #[derive(Clone, Debug)]
 pub struct ReadTaskApproval {
+    /// Signed original stage and physical partition, both in network byte order.
+    pub remote_shuffle: Option<([u8; 8], u16)>,
+    pub realtime_event: Option<i64>,
+    pub iceberg_cdc: bool,
+    pub lance_ordinary: Option<Box<meta_protocol::source::ordinary::Allocation>>,
     /// Name plus digest of the exact deployment, incarnation and configuration version.
     pub embedding: Option<(String, [u8; 32])>,
     pub tenant: String,
@@ -33,6 +38,7 @@ pub struct ReadTaskApproval {
     pub expires_at: InstantValue,
     pub external_lance: Option<meta_protocol::source::external::TaskSelection>,
     pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
+    pub paimon_read: Option<Box<meta_protocol::source::paimon::PaimonReadTarget>>,
     pub paimon: Option<Box<meta_protocol::source::paimon::PaimonAppendTarget>>,
     /// Digest of the exact output binding and of the original INSERT authorization.
     pub materialization: Option<meta_protocol::source::materialization::TaskSelection>,
@@ -46,6 +52,47 @@ impl ReadTaskApproval {
         intent: &WorkerExecutionProofIntent,
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
+        if self.paimon_read.is_some()
+            && (self.iceberg.is_some()
+                || self.remote_shuffle.is_some()
+                || self.iceberg_cdc
+                || self.realtime_event.is_some()
+                || self.lance_ordinary.is_some()
+                || self.quality.is_some()
+                || self.paimon.is_some()
+                || self.external_lance.is_some()
+                || self.embedding.is_some()
+                || self.insert.is_some()
+                || self.materialization.is_some())
+        {
+            return false;
+        }
+        if (self.remote_shuffle.is_some() || self.iceberg_cdc)
+            && (self.iceberg.is_none()
+                || self.remote_shuffle.is_some() && self.iceberg_cdc
+                || self.realtime_event.is_some()
+                || self.lance_ordinary.is_some()
+                || self.quality.is_some()
+                || self.paimon.is_some()
+                || self.external_lance.is_some()
+                || self.embedding.is_some()
+                || self.insert.is_some()
+                || self.materialization.is_some())
+        {
+            return false;
+        }
+        if self.lance_ordinary.is_some()
+            && (self.realtime_event.is_some()
+                || self.embedding.is_some()
+                || self.iceberg.is_some()
+                || self.external_lance.is_some()
+                || self.paimon.is_some()
+                || self.insert.is_some()
+                || self.materialization.is_some()
+                || self.quality.is_some())
+        {
+            return false;
+        }
         if self.external_lance.is_some()
             && (self.insert.is_some() || self.quality.is_some() || self.iceberg.is_some())
         {
@@ -194,14 +241,19 @@ fn no_other_work(
     let g = selected.generation;
     let query = &intent.execution;
     let refresh = matches!(issued, window::Issued::Materialization(_));
+    let needs_work = refresh
+        || matches!(
+            issued,
+            window::Issued::RealtimeEvent(_) | window::Issued::IcebergCdc(_)
+        );
     let local = match &anchor.coordinator_work {
         Some(work) => {
-            refresh
+            needs_work
                 && !work.exited
                 && work.token == intent.fencing_token
                 && work.incarnation_id == intent.owner_incarnation
         }
-        None => !refresh,
+        None => !needs_work,
     };
     if anchor.retired
         || anchor.recovery_drain_state != 0
@@ -281,6 +333,139 @@ pub fn read_accepted_task_authority(
     else {
         return Ok(None);
     };
+    if let Some((coordinates, port)) = approval.remote_shuffle {
+        use meta_protocol::root::directory::SHUFFLE_CUSTODY_SCOPE;
+        let Ok(attempt) =
+            decode_canonical_attempt(&intent.canonical_attempt_body, &intent.attempt_sha256)
+        else {
+            return Ok(None);
+        };
+        let issued = meta_protocol::shuffle::proof::Issuance {
+            stage: attempt.stage_id as u32,
+            partition: attempt.partition_id as u32,
+            seal: intent.seal_sha256,
+            owner_token: intent.fencing_token as u64,
+            exited: false,
+        };
+        if coordinates[..4] != attempt.stage_id.to_be_bytes()
+            || coordinates[4..] != attempt.partition_id.to_be_bytes()
+            || port == 0
+            || worker.registration.copy_tls_port != port
+            || !matches!(
+                &worker.registration.shuffle,
+                Some(meta_protocol::worker::WorkerShuffle::Remote(provider)) if provider == "pangrova"
+            )
+            || selected.active_route(SHUFFLE_CUSTODY_SCOPE)?.is_none()
+            || !selected.current_scope_clock(SHUFFLE_CUSTODY_SCOPE, now)?
+            || !crate::shuffle::dispatched(view, g, selected.previous, &intent.execution, &issued)?
+        {
+            return Ok(None);
+        }
+    }
+    if let Some(term) = approval.realtime_event {
+        if approval.remote_shuffle.is_some()
+            || approval.lance_ordinary.is_some()
+            || approval.insert.is_some()
+            || approval.paimon.is_some()
+            || approval.iceberg.is_some()
+            || approval.materialization.is_some()
+            || approval.quality.is_some()
+            || approval.embedding.is_some()
+            || approval.paimon_read.is_some()
+            || approval.external_lance.is_some()
+        {
+            return Ok(None);
+        }
+        let key = meta_protocol::source::event::dispatch::key(g, &intent.execution).map_err(err)?;
+        let Some((revision, SourceCell::EventDispatch(task))) = selected.table_cell(key)? else {
+            return Ok(None);
+        };
+        let seal = task.original().map_err(err)?;
+        let Some(attempt) = seal.attempt else {
+            return Ok(None);
+        };
+        let Some(owner) = attempt.execution_owner else {
+            return Ok(None);
+        };
+        if term != task.term
+            || task.principal != approval.principal
+            || task.tenant != approval.tenant
+            || task.seal_hash() != intent.seal_sha256
+            || task.commitment().map_err(err)? != approval.acceptance_sha256
+            || attempt.task_id != intent.task_id
+            || owner.owner_id != intent.owner_id
+            || owner.owner_incarnation != intent.owner_incarnation
+            || owner.fencing_token as i64 != intent.fencing_token
+            || !seal
+                .canonical_request_checksum
+                .is_some_and(|v| v.digest == intent.request_sha256)
+        {
+            return Ok(None);
+        }
+        let Some(lease) = selected.coordinator_owner_purpose(
+            approval.coordinator_certificate_sha256,
+            approval.coordinator_enrollment_revision,
+            &intent.owner_id,
+            &intent.owner_incarnation,
+            &source,
+            now,
+            CoordinatorPurpose::NewQuery,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some((until, anchor)) =
+            crate::source::apply::event_dispatch::live(&mut selected, &task, &source, now)?
+        else {
+            return Ok(None);
+        };
+        let issued = window::Issued::RealtimeEvent(revision);
+        if !no_other_work(&mut selected, &anchor, intent, &issued)? {
+            return Ok(None);
+        }
+        let Some(dispatch) = window::select(
+            &mut selected,
+            &anchor,
+            &execution,
+            intent,
+            (
+                worker_sha256,
+                &meta_protocol::worker::WorkerEndpoint::from(&worker.registration),
+            ),
+            issued,
+            now,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(policy) = selected.source_policy()? else {
+            return Ok(None);
+        };
+        let expires_at = lease
+            .min(until)
+            .min(floor)
+            .min(worker.expires_at)
+            .min(dispatch.expiry)
+            .min(approval.expires_at);
+        if selected.exhausted
+            || expires_at <= now
+            || policy
+                .frame_provider
+                .require_task_roster(&task.tenant, &intent.execution, &dispatch.roster)
+                .is_err()
+        {
+            return Ok(None);
+        }
+        return Ok(Some(SelectedWorkerExecutionProof {
+            write_head: None,
+            expires_at,
+            task_revision: dispatch.revision,
+            worker_enrollment_revision: transport.enrollment_revision,
+            worker_registration_revision: worker.registration_revision,
+            execution_route: execution,
+            worker_fence: worker.fence,
+        }));
+    }
     let Some((policy, _)) = selected_journal_policy(&mut selected, provider)? else {
         return Ok(None);
     };
@@ -340,7 +525,24 @@ pub fn read_accepted_task_authority(
         None
     };
     let task_anchor = borrowed.as_ref().unwrap_or(&owner.anchor);
-    let issued = window::Issued::new(revision, approval);
+    let issued = if let Some(plan) = &approval.lance_ordinary {
+        if plan.fingerprint() != intent.seal_sha256
+            || plan.principal != approval.principal
+            || plan.source.table.tenant != approval.tenant
+            || !crate::source::apply::lance_ordinary_slot::current(&mut selected, plan)?
+            || !crate::source::apply::lance_ordinary_slot::parent(
+                &mut selected,
+                plan,
+                &source,
+                now,
+            )?
+        {
+            return Ok(None);
+        }
+        window::Issued::LanceOrdinary(revision, plan.commitment().map_err(err)?)
+    } else {
+        window::Issued::new(revision, approval)
+    };
     if task_anchor.query_tenant.as_deref() != Some(&accepted.subject.tenant)
         || !no_other_work(&mut selected, task_anchor, intent, &issued)?
     {
@@ -392,7 +594,15 @@ pub fn read_accepted_task_authority(
         .min(worker.expires_at)
         .min(approval.expires_at)
         .min(floor);
-    if let QueryOrigin::ScheduledRun(run) = admission.origin {
+    if approval.iceberg_cdc {
+        let Some(input) = approval.iceberg.as_ref() else {
+            return Ok(None);
+        };
+        let Some(until) = iceberg::cdc(&mut selected, approval, input, query, now)? else {
+            return Ok(None);
+        };
+        expires_at = expires_at.min(until);
+    } else if let QueryOrigin::ScheduledRun(run) = admission.origin {
         let (Some(q), Some(input)) = (&approval.quality, &approval.iceberg) else {
             return Ok(None);
         };
@@ -415,7 +625,9 @@ pub fn read_accepted_task_authority(
     } else if !foreground_origin(
         admission.origin,
         approval.iceberg.is_some()
+            || approval.paimon_read.is_some()
             || approval.external_lance.is_some()
+            || approval.lance_ordinary.is_some()
             || approval.paimon.is_some(),
     ) {
         return Ok(None);
@@ -425,6 +637,11 @@ pub fn read_accepted_task_authority(
         || record.require_original_admission(&admission).is_err()
     {
         return Ok(None);
+    }
+    if let Some(target) = &approval.paimon_read {
+        if !paimon::read_allowed(&mut selected, approval, target)? {
+            return Ok(None);
+        }
     }
     if let Some(input) = &approval.external_lance {
         if !crate::source::external::authorized_task(
@@ -471,7 +688,8 @@ pub fn read_accepted_task_authority(
         expires_at = expires_at.min(until);
         write_head = head;
     }
-    if write_head.is_some() != (approval.insert.is_some() || approval.materialization.is_some())
+    if write_head.is_some()
+        != (approval.insert.is_some() || approval.materialization.is_some() || approval.iceberg_cdc)
         || expires_at <= now
     {
         return Ok(None);
@@ -493,7 +711,9 @@ fn foreground_origin(origin: QueryOrigin, managed: bool) -> bool {
     match origin {
         QueryOrigin::Ordinary => true,
         QueryOrigin::Session { .. } => managed,
-        QueryOrigin::ScheduledQuality { .. } | QueryOrigin::ScheduledRun(_) => false,
+        QueryOrigin::ScheduledQuality { .. }
+        | QueryOrigin::ScheduledRun(_)
+        | QueryOrigin::ScheduledCdc(_) => false,
     }
 }
 

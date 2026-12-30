@@ -294,6 +294,16 @@ pub(super) fn receipt(
         SourceOutcome::Embedding(d) => O::Embedding(wire::SourceEmbeddingOutcome {
             model_sha256: d.to_vec(),
         }),
+        SourceOutcome::IndexBuild(o) => O::IndexBuild(wire::SourceIndexBuildOutcome {
+            operation_sha256: o.operation.to_vec(),
+            accepted: o.accepted,
+            heartbeat: o.heartbeat.map(wire_time),
+        }),
+        SourceOutcome::IndexPublication(d) => O::IndexPublicationSha256(d.to_vec()),
+        SourceOutcome::Generation(d) => O::GenerationSha256(d.to_vec()),
+        SourceOutcome::CompactionPage(d) => O::CompactionPageSha256(d.to_vec()),
+        SourceOutcome::PaimonPublication(d) => O::PaimonPublicationSha256(d.to_vec()),
+        SourceOutcome::TableMaintenance(d) => O::TableMaintenanceSha256(d.to_vec()),
         SourceOutcome::SecurityAudit(d) => O::SecurityAudit(wire::SourceSecurityAuditOutcome {
             event_sha256: d.to_vec(),
         }),
@@ -311,7 +321,14 @@ pub(super) fn receipt(
             generation: Some(o.generation),
             dropped: Some(o.dropped),
         }),
+        SourceOutcome::EventPublication(d) => O::EventPublicationSha256(d.to_vec()),
         SourceOutcome::EventSlot(d) => O::EventSlotSha256(d.to_vec()),
+        SourceOutcome::LanceOrdinarySlot(d) => O::LanceOrdinarySlotSha256(d.to_vec()),
+        SourceOutcome::GeneratedPublication(d) => O::GeneratedPublicationSha256(d.to_vec()),
+        SourceOutcome::LanceDeclaration(d) => O::LanceDeclarationSha256(d.to_vec()),
+        SourceOutcome::LanceNamespace(d) => O::LanceNamespaceSha256(d.to_vec()),
+        SourceOutcome::TrainingDataset(d) => O::TrainingDatasetSha256(d.to_vec()),
+        SourceOutcome::FeatureCatalog(d) => O::FeatureCatalogSha256(d.to_vec()),
         SourceOutcome::StreamCheckpoint(d) => O::StreamCheckpointSha256(d.to_vec()),
         SourceOutcome::MaterializationRefresh(d) => O::MaterializationRefreshSha256(d.to_vec()),
         SourceOutcome::Materialization(o) => {

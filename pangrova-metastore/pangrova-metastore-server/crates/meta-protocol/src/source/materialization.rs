@@ -23,6 +23,8 @@ pub use refresh::*;
 mod declaration;
 pub use declaration::*;
 pub mod history;
+pub use history::index::{Attempt, Deferral, HistoryKind, HistoryQuery};
+use history::index::{ATTEMPT, DEFERRAL};
 const REFRESH: u8 = 7;
 const CAPTURE: u8 = 8;
 const SEED: u8 = 9;
@@ -65,6 +67,17 @@ fn scoped(generation: u64, kind: u8, tenant: &str) -> Result<Vec<u8>, CodecError
 
 pub fn clock_key(generation: u64, tenant: &str) -> Result<Vec<u8>, CodecError> {
     scoped(generation, CLOCK, tenant)
+}
+
+/// No history exists before the tenant's first publication. A present record
+/// must be that tenant's clock, including after the last live head is dropped.
+pub fn clock_revision(tenant: &str, raw: Option<&[u8]>) -> Result<u64, CodecError> {
+    let Some(raw) = raw else { return Ok(0) };
+    let (revision, row) = MaterializationCell::decode(raw)?;
+    if !matches!(row, MaterializationCell::Clock(id) if id == tenant) {
+        return Err(CodecError::Inconsistent);
+    }
+    Ok(revision)
 }
 
 pub fn heads_prefix(generation: u64, tenant: &str) -> Result<Vec<u8>, CodecError> {
@@ -228,6 +241,8 @@ impl MaterializationHead {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MaterializationCell {
     Clock(String),
+    Attempt(Box<Attempt>),
+    Deferral(Box<Deferral>),
     Head(Box<MaterializationHead>),
     Seed(Box<SeedSlot>),
     SeedClaim(SeedClaim),
@@ -245,6 +260,8 @@ pub enum MaterializationCell {
 impl MaterializationCell {
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
+            Self::Attempt(v) => v.key(generation),
+            Self::Deferral(v) => v.key(generation),
             Self::Clock(tenant) => clock_key(generation, tenant),
             Self::Head(head) => head.id.head_key(generation),
             Self::SeedClaim(claim) => claim.key(generation),
@@ -265,6 +282,14 @@ impl MaterializationCell {
         }
         let mut p = Vec::new();
         match self {
+            Self::Deferral(v) => {
+                p.push(DEFERRAL);
+                v.append(&mut p)?;
+            }
+            Self::Attempt(v) => {
+                p.push(ATTEMPT);
+                v.append(&mut p)?;
+            }
             Self::Clock(tenant) => {
                 identifier(tenant)?;
                 p.push(CLOCK);
@@ -326,6 +351,8 @@ impl MaterializationCell {
         )?;
         let mut r = Cursor::new(payload);
         let value = match r.u8()? {
+            DEFERRAL => Self::Deferral(Box::new(Deferral::read(&mut r)?)),
+            ATTEMPT => Self::Attempt(Box::new(Attempt::read(&mut r)?)),
             CLOCK => Self::Clock(string(&mut r)?),
             HEAD => Self::Head(Box::new(MaterializationHead::read(&mut r)?)),
             tag @ (SEED_ROOT | SEED_UUID) => Self::SeedClaim(SeedClaim::read(tag, &mut r)?),
@@ -352,6 +379,7 @@ impl MaterializationCell {
 
 #[derive(Clone, Debug)]
 pub struct PublicationQuery {
+    pub history: Option<HistoryQuery>,
     pub tenant: String,
     pub principal: String,
     pub authorization_revision: u64,
@@ -360,6 +388,9 @@ pub struct PublicationQuery {
 
 impl PublicationQuery {
     pub fn validate(&self) -> Result<(), CodecError> {
+        if let Some(history) = &self.history {
+            history.validate(&self.tenant)?;
+        }
         identifier(&self.tenant)?;
         text(&self.principal)?;
         if self.principal.contains('\0')
@@ -374,10 +405,27 @@ impl PublicationQuery {
     }
 }
 
+/// A read projection only. The source records remain the immutable capture and its declaration.
+#[derive(Clone, Debug)]
+pub struct PublishedDeclaration {
+    pub definition: Declaration,
+    pub commit: Option<PublishedCommit>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PublishedCommit {
+    pub table_uuid: [u8; 16],
+    pub fingerprint: [u8; 32],
+    pub metadata_location_sha256: [u8; 32],
+    pub source_heads: Vec<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PublicationRead {
+    pub refreshes: Vec<history::RefreshHistory>,
+    pub gc: Vec<history::GcHistory>,
     pub valid_through: InstantValue,
     pub revision: u64,
-    pub declarations: Vec<Declaration>,
+    pub declarations: Vec<PublishedDeclaration>,
     pub rows: Vec<MaterializationHead>,
 }

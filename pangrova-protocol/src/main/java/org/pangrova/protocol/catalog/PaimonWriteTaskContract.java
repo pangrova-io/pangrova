@@ -15,7 +15,7 @@ import static org.pangrova.protocol.catalog.LiteralInsertTask.PREFIX_BYTES;
 import static org.pangrova.protocol.catalog.LiteralInsertTask.digest;
 import static org.pangrova.protocol.catalog.LiteralInsertTask.text;
 
-/** One literal INSERT into an unpublished Paimon schema selected by Meta for the original SQL user. */
+/** One literal INSERT into the current Paimon parent selected by Meta for the original SQL user. */
 @Internal
 public final class PaimonWriteTaskContract {
     private static final long REFERENCE_PREFIX = 0x50414e47524f8000L;
@@ -52,13 +52,13 @@ public final class PaimonWriteTaskContract {
 
     /** The selection is evidence only. Execution additionally requires the live Meta proof and SDK role. */
     public record Target(UUID uuid, String schema, String table, long schemaId, String declarationSha256,
-            String schemaSha256, UUID reference) {
-        /** Compare the decoded private allocation to the original task and signed unpublished declaration. */
+            String schemaSha256, UUID reference, long parentSnapshot) {
+        /** Compare the decoded private allocation to the original task and signed parent declaration. */
         public void requireOriginal(TaskRequest task, OriginalSdkWriteAdmission.PaimonAppend admission) {
             var selection = admission.selection();
             var root = selection.root();
             var catalog = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
-            if (selection.parent().isPresent() || selection.snapshot() != 0 || selection.workerBaseSnapshot() != -1
+            if (selection.snapshot() != parentSnapshot || selection.parent().isEmpty() != (parentSnapshot == 0)
                     || !uuid.equals(root.tableUuid()) || !schema.equals(root.schema()) || !table.equals(root.table())
                     || !root.tenant().equals(task.getSecurity().getTenantId())
                     || !root.deployment().catalog().equals(catalog.getCatalogName())
@@ -77,6 +77,7 @@ public final class PaimonWriteTaskContract {
         }
         var bytes = approval.asReadOnlyByteBuffer();
         bytes.position(PREFIX_BYTES);
+        long parentSnapshot = number(bytes);
         long authorization = number(bytes);
         String catalog = text(bytes);
         String incarnation = text(bytes);
@@ -93,7 +94,7 @@ public final class PaimonWriteTaskContract {
         digest(bytes); // Meta verifies the original write authorization against its own record.
         var write = task.getExecutionOptions().getWrite();
         var deployment = write.getOutputBinding().getConnector().getCatalog();
-        if (authorization <= 0 || uuid.equals(new UUID(0, 0)) || schemaId < 0 || schemaId > 1
+        if (authorization <= 0 || parentSnapshot<0 || parentSnapshot==Long.MAX_VALUE || uuid.equals(new UUID(0, 0)) || schemaId < 0 || schemaId > 1
                 || revision != deployment.getCatalogRevision() || !catalog.equals(deployment.getCatalogName())
                 || !incarnation.equals(deployment.getCatalogIncarnationId())
                 || !String.join(".", catalog, schema, table).equals(write.getTargetTable())
@@ -102,7 +103,7 @@ public final class PaimonWriteTaskContract {
                 || !text(bytes).equals(task.getSecurity().getPrincipal())) throw denied();
         digest(bytes); // The accepted SQL request belongs to the signed subject.
         if (!bytes.hasRemaining()) throw denied();
-        return new Target(uuid, schema, table, schemaId, declaration, schemaDigest, reference);
+        return new Target(uuid, schema, table, schemaId, declaration, schemaDigest, reference, parentSnapshot);
     }
 
     private static long number(ByteBuffer bytes) {
@@ -111,6 +112,6 @@ public final class PaimonWriteTaskContract {
     }
 
     private static IllegalArgumentException denied() {
-        return new IllegalArgumentException("Expected one approved initial Paimon literal INSERT");
+        return new IllegalArgumentException("Expected one approved Paimon literal INSERT");
     }
 }

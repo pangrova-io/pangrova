@@ -21,10 +21,16 @@ record TaskWindowCustody(Path directory, Object fileKey, ProcessIncarnationStore
     private static final int MAX_INTENT = 64 * 1024;
 
     static TaskWindowCustody begin(Path admission, String incarnation, String execution) throws IOException {
+        return begin(admission, incarnation, execution, com.google.protobuf.ByteString.EMPTY);
+    }
+
+    static TaskWindowCustody begin(Path admission, String incarnation, String execution,
+            com.google.protobuf.ByteString partition) throws IOException {
         Path root = admission.toRealPath();
         var process = ProcessIncarnationStore.readPublishedIdentity(root);
         if (!incarnation.equals(process.incarnationId())) throw new IOException("Foreign task window process");
-        var directory = root.resolve("task-window-" + Sha256Digests.sha256Hex(execution));
+        String suffix = partition.isEmpty() ? "" : "-" + Sha256Digests.sha256Hex(partition.toByteArray());
+        var directory = root.resolve("task-window-" + Sha256Digests.sha256Hex(execution) + suffix);
         Files.createDirectory(directory, PosixFilePermissions.asFileAttribute(
                 PosixFilePermissions.fromString("rwx------")));
         sync(root);

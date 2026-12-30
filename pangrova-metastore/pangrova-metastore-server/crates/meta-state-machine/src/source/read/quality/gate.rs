@@ -58,7 +58,7 @@ impl Selected<'_, '_> {
             return Ok(None);
         };
         if row.declaration.uuid != t.table_uuid
-            || row.schema_revision != schema_revision
+            || row.head_revision() != schema_revision
             || row.authorization_revision != scope.authorization_revision
             || !self.has_no_quality_rules(&t.tenant, t.table_uuid)?
         {
@@ -87,6 +87,23 @@ impl Selected<'_, '_> {
         let Ok(digest) = query.statement_sha256() else {
             return Ok(None);
         };
+        use crate::source::apply::stage_import::{self, Writer};
+        if let Writer::Child(until) = stage_import::writer(self, target, query, now, provider)? {
+            let Some(until) = until else { return Ok(None) };
+            let scope = &query.scope;
+            let t = &scope.target;
+            if !self.has_no_quality_rules(&t.tenant, t.table_uuid)? {
+                return Ok(None);
+            }
+            let rule_revision = self.quality_revision(t)?;
+            return Ok((!self.exhausted && until > now).then(|| QualityRead {
+                scope: scope.clone(),
+                rule_revision,
+                rows: Vec::new(),
+                next_name: None,
+                valid_through: until,
+            }));
+        }
         if query.scope.target.schema == meta_protocol::source::materialization::CANDIDATE_SCHEMA {
             let scope = &query.scope;
             let Some(until) =
@@ -103,28 +120,33 @@ impl Selected<'_, '_> {
             return Ok(select_roster(self, scope, &table, now, until)?
                 .filter(|roster| roster.rows.is_empty() && !self.exhausted));
         }
-        let Some(subject) = self.subject(owner.execution_id.as_bytes())? else {
-            return Ok(None);
-        };
         let scope = &query.scope;
-        if subject.statement_sha256 != digest
-            || subject.tenant != scope.target.tenant
-            || subject.principal != scope.principal
-        {
-            return Ok(None);
-        }
-        let Some(expires) = statement::authorize(
-            self,
-            owner,
-            query.acceptance_sha256,
-            subject,
-            scope.authorization_revision,
-            target,
-            now,
-            provider,
-        )?
-        .and_then(|auth| auth.expires_at) else {
-            return Ok(None);
+        let expires = if let Some(subject) = self.subject(owner.execution_id.as_bytes())? {
+            if subject.statement_sha256 != digest
+                || subject.tenant != scope.target.tenant
+                || subject.principal != scope.principal
+            {
+                return Ok(None);
+            }
+            let Some(until) = statement::authorize(
+                self,
+                owner,
+                query.acceptance_sha256,
+                subject,
+                scope.authorization_revision,
+                target,
+                now,
+                provider,
+            )?
+            .and_then(|auth| auth.expires_at) else {
+                return Ok(None);
+            };
+            until
+        } else {
+            let Some(until) = self.cdc_writer_deadline(query, target, now)? else {
+                return Ok(None);
+            };
+            until
         };
         let t = &scope.target;
         let Some(table) = binding(self, t, &scope.principal, true)? else {
@@ -132,23 +154,39 @@ impl Selected<'_, '_> {
             // exposed as active tables by the general read or rule bindings.
             return self.paimon_initial_roster(scope, query.expected_head_revision, now, expires);
         };
-        if scope.catalog_revision != table.catalog_revision || table.lance.is_some() {
+        if scope.catalog_revision != table.catalog_revision {
             return Ok(None);
         }
-        let Some(head) = iceberg::identity::resolve(
-            self,
-            &t.tenant,
-            &t.catalog,
-            &t.catalog_incarnation,
-            table.catalog_revision,
-            &t.schema,
-            &t.table,
-            Some(t.table_uuid),
-        )?
-        else {
-            return Ok(None);
+        let revision = if let Some(source) = &table.lance {
+            let key = published::source_head_identity_key(
+                self.generation,
+                &source.table,
+                &source.deployment_incarnation,
+            )
+            .map_err(err)?;
+            match self.source(key)? {
+                Some(SourceCell::Head(head)) if head.source == **source => head.head_revision,
+                Some(SourceCell::EventHead(head)) if head.source == **source
+                    && self.cdc_writer_deadline(query, target, now)?.is_some() => head.version(),
+                _ => return Ok(None),
+            }
+        } else {
+            let Some(head) = iceberg::identity::resolve(
+                self,
+                &t.tenant,
+                &t.catalog,
+                &t.catalog_incarnation,
+                table.catalog_revision,
+                &t.schema,
+                &t.table,
+                Some(t.table_uuid),
+            )?
+            else {
+                return Ok(None);
+            };
+            head.head_revision
         };
-        if head.head_revision != query.expected_head_revision {
+        if revision != query.expected_head_revision {
             return Ok(None);
         }
         let Some(page) = select_roster(self, scope, &table, now, expires)? else {
@@ -329,5 +367,47 @@ impl Selected<'_, '_> {
             Ok(())
         })?;
         Ok(empty && complete && !self.exhausted)
+    }
+}
+
+impl Selected<'_, '_> {
+    fn cdc_writer_deadline(
+        &mut self,
+        query: &WriteQualityQuery,
+        route: &MetaScopeRoute,
+        now: InstantValue,
+    ) -> io::Result<Option<InstantValue>> {
+        let scope = &query.scope;
+        let t = &scope.target;
+        let Some(window) = crate::source::journal::cdc::active(
+            self,
+            &query.owner.execution_id,
+            &t.tenant,
+            &scope.principal,
+            now,
+            Some(query),
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(owner) = self.ddl_owner_purpose(
+            &query.owner,
+            route,
+            now,
+            CoordinatorPurpose::ExistingExecutionRead,
+        )?
+        else {
+            return Ok(None);
+        };
+        let table = &window.enrollment.identity.table;
+        if table.tenant != t.tenant
+            || table.catalog != t.catalog
+            || table.schema != t.schema
+            || table.table != t.table
+            || self.exhausted
+        {
+            return Ok(None);
+        }
+        Ok(Some(window.until.min(owner.member_expires_at)))
     }
 }

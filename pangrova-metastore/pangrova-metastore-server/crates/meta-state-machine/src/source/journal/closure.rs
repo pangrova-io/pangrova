@@ -64,6 +64,9 @@ pub(crate) fn verified_scheduled(
     let (ar, admission) = OriginalQueryAdmission::decode(&av).map_err(err)?;
     prior(ar, before.index)?;
     record.require_original_admission(&admission).map_err(err)?;
+    if matches!(admission.origin, query::QueryOrigin::ScheduledCdc(_)) {
+        return Ok(None);
+    }
     let Some((epoch, _, _)) = admission.origin.maintenance_term() else {
         return Ok(None);
     };

@@ -20,7 +20,6 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.testing.integration.e2e.SharedTestContainers;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
-import org.pangrova.testing.testkit.PostgresCommitWireFault;
 import org.pangrova.transport.client.exception.TransportException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -82,16 +81,12 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
     }
 
     @Test
-    void resolvesTenantLimitsOnceAndChecksMembershipAgainOnTheNextSubmission() throws Exception {
-        String membershipLookup = "SELECT t.*, m.role AS membership_role FROM tenants t "
-                + "JOIN tenant_user_memberships m ON m.tenant_id=t.tenant_id WHERE m.user_principal=$1";
-        String tenantLookup = "SELECT * FROM tenants WHERE tenant_id = $1";
-        String placementLookup = "SELECT status, resource_pool FROM tenants WHERE tenant_id = $1";
-        String lineageLookup = "SELECT payload::text FROM query_lineage_outbox WHERE event_id = $1";
+    void checksMembershipAgainOnTheNextSubmission() throws Exception {
+        var deliveries = new java.util.concurrent.ConcurrentLinkedQueue<com.fasterxml.jackson.databind.JsonNode>();
         var collector = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         collector.createContext("/", exchange -> {
             try (exchange) {
-                exchange.getRequestBody().transferTo(java.io.OutputStream.nullOutputStream());
+                deliveries.add(JsonMapperFactory.shared().readTree(exchange.getRequestBody()));
                 exchange.sendResponseHeaders(204, -1);
             }
         });
@@ -100,58 +95,31 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
                 var processes = new IndependentLocalProcesses()) {
             processes.configureDurableLineage(URI.create("http://127.0.0.1:" + collector.getAddress().getPort()));
             processes.startCoordinatorAndFirstWorker();
-            processes.enableMetadataStatementCounters();
             try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
-                long initialMembership = processes.metadataStatementCalls(membershipLookup);
-                long initialTenant = processes.metadataStatementCalls(tenantLookup);
-                long initialPlacement = processes.metadataStatementCalls(placementLookup);
-                long initialLineage = processes.metadataStatementCalls(lineageLookup);
                 long deadline = System.currentTimeMillis() + TIMEOUT.toMillis();
                 var query = client.beginQuery("SELECT CAST(42 AS BIGINT)", Map.of());
                 consumeAndDrain(client, query, awaitResult(query, deadline), List.of(42L), deadline);
                 assertThat(processes.activeTenantReservations()).isZero();
-                long membershipReads = processes.metadataStatementCalls(membershipLookup) - initialMembership;
-                long tenantReads = processes.metadataStatementCalls(tenantLookup) - initialTenant;
-                long placementReads = processes.metadataStatementCalls(placementLookup) - initialPlacement;
-                LOG.info("event=tenant_admission_reads membership={} tenantById={} placement={}",
-                        membershipReads, tenantReads, placementReads);
-                assertThat(membershipReads).as("authorization membership lookups").isOne();
-                assertThat(tenantReads).as("full tenant reads for placement").isZero();
-                assertThat(placementReads).as("current placement read for one cohort").isOne();
-                assertThat(processes.metadataStatementCalls(lineageLookup) - initialLineage)
-                        .as("duplicate durable lineage payload SELECTs").isZero();
                 await("both durable lineage facts delivered")
-                        .atMost(TIMEOUT).untilAsserted(() -> assertOwnedLineage(processes, query.submission().queryId()));
+                        .atMost(TIMEOUT).untilAsserted(() -> assertOwnedLineage(deliveries, query.submission().queryId()));
 
                 processes.revokeTenantMembership();
                 var revoked = catchThrowableOfType(() -> client.beginQuery("SELECT CAST(43 AS BIGINT)", Map.of()),
                         PangrovaClientException.class);
                 assertThat(revoked).isNotNull().isNotInstanceOf(PangrovaServerException.class);
                 assertThat(revoked.errorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED.getCode());
-                assertThat(processes.metadataStatementCalls(membershipLookup) - initialMembership).isEqualTo(2L);
-                assertThat(processes.metadataStatementCalls(tenantLookup) - initialTenant).isZero();
-                assertThat(processes.metadataStatementCalls(placementLookup) - initialPlacement).isOne();
                 assertThat(processes.activeTenantReservations()).isZero();
             }
         }
     }
 
-    private static void assertOwnedLineage(IndependentLocalProcesses processes, String queryId) throws Exception {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement(
-                        """
-                        SELECT category FROM query_lineage_outbox
-                        WHERE query_id=? AND delivered_at IS NOT NULL ORDER BY category
-                        """)) {
-            statement.setString(1, queryId);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo("START");
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo("TERMINAL");
-                assertThat(rows.next()).isFalse();
-            }
-        }
+    private static void assertOwnedLineage(java.util.Collection<com.fasterxml.jackson.databind.JsonNode> deliveries,
+            String queryId) {
+        var runId = queryId.matches("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+                ? UUID.fromString(queryId) : UUID.nameUUIDFromBytes(queryId.getBytes(StandardCharsets.UTF_8));
+        assertThat(deliveries.stream()
+                .filter(row -> row.path("run").path("runId").asText().equals(runId.toString()))
+                .map(row -> row.path("eventType").asText()).toList()).containsExactly("START", "COMPLETE");
     }
 
     @Test
@@ -244,10 +212,9 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
             throws Exception {
         try (var first = primary.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build();
                 var second = peer.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build();
-                var blocker = primary.metadataDataSource().getConnection();
+                var blocker = externalCatalogConnection(primary);
                 var statement = blocker.createStatement()) {
             complete(second, WORKLOADS.get(0), System.nanoTime());
-            primary.enableMetadataStatementCounters();
             blocker.setAutoCommit(false);
             statement.execute("LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE");
             var stalled = first.beginQuery(WORKLOADS.get(1).sql(), Map.of());
@@ -258,11 +225,6 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
                 assertThat(before.resultEndpoint()).isNull();
                 assertThat(before.drained()).isFalse();
                 assertThat(primary.activeTenantReservations()).isOne();
-                String journalSelect = "SELECT%FROM query_state_journal%";
-                String keyedLookup = "SELECT%FROM query_state_journal accepted%"
-                        + "WHERE principal = $1 AND idempotency_key_digest = $2%";
-                long journalBefore = primary.metadataStatementCalls(journalSelect);
-                long keyedBefore = primary.metadataStatementCalls(keyedLookup);
                 var successes = new AtomicInteger();
                 var http = HttpClient.newHttpClient();
                 String largeSql = "SELECT 42 /*" + "x".repeat(1024 * 1024) + "*/";
@@ -282,13 +244,6 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
                 assertThat(largeReply.statusCode()).isEqualTo(413);
                 assertThat(largeReply.body()).contains("PAYLOAD_TOO_LARGE");
                 assertThat(successes.get()).isPositive();
-                int rejected = 24 - successes.get();
-                long journalReads = primary.metadataStatementCalls(journalSelect) - journalBefore;
-                long keyedReads = primary.metadataStatementCalls(keyedLookup) - keyedBefore;
-                assertThat(keyedReads).isEqualTo(rejected);
-                assertThat(journalReads).isEqualTo(keyedReads);
-                LOG.info("event=blocked_catalog_journal_reads drained={} rejected={} keyedReads={} otherReads={}",
-                        successes.get(), rejected, keyedReads, journalReads - keyedReads);
                 assertThat(waitsForIcebergCatalog(primary)).isTrue();
                 assertThat(stalled.cancel()).isEqualTo(CancelOutcome.CANCEL_ACCEPTED);
                 assertThat(primary.status(stalled.submission().queryId()).state()).isEqualTo("CANCELLED");
@@ -303,8 +258,15 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
         }
     }
 
+    private static java.sql.Connection externalCatalogConnection(IndependentLocalProcesses process)
+            throws java.sql.SQLException {
+        var external = SharedTestContainers.externalCatalog();
+        return java.sql.DriverManager.getConnection(process.hostJdbcUrl(), external.getUsername(),
+                external.getPassword());
+    }
+
     private static boolean waitsForIcebergCatalog(IndependentLocalProcesses primary) throws java.sql.SQLException {
-        try (var connection = primary.metadataDataSource().getConnection();
+        try (var connection = externalCatalogConnection(primary);
                 var statement = connection.createStatement();
                 var rows = statement.executeQuery("""
                         SELECT EXISTS (
@@ -427,49 +389,38 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
     }
 
     @Test
-    void reconcilesTheSameDurableAcceptanceAcrossCoordinatorsAfterLosingTheCommitResponse() throws Exception {
-        var postgres = SharedTestContainers.POSTGRES;
-        try (var wire = new PostgresCommitWireFault(postgres.getHost(), postgres.getMappedPort(5432));
-                var primary = new IndependentLocalProcesses()) {
-            primary.routeCoordinatorDatabaseThrough(wire.port());
+    void losingTheClientReceiptRetainsOneAcceptanceAcrossCoordinators() throws Exception {
+        try (var primary = new IndependentLocalProcesses()) {
             primary.startCoordinatorAndFirstWorker();
             try (var peer = primary.startPeer()) {
-                try {
-                    verifyCommitResponseLoss(primary, peer, wire);
-                } catch (Exception | Error failure) {
-                    failure.addSuppressed(new IllegalStateException(
-                            "Commit replay diagnostics retained at " + primary.retainDiagnostics()
-                                    + " and " + peer.retainDiagnostics()));
-                    throw failure;
-                } finally {
-                    wire.allowReconciliation();
-                }
+                verifyResponseLoss(primary, peer);
             }
         }
     }
 
-    private static void verifyCommitResponseLoss(IndependentLocalProcesses primary, IndependentLocalProcesses peer,
-            PostgresCommitWireFault wire) throws Exception {
+    private static void verifyResponseLoss(IndependentLocalProcesses primary, IndependentLocalProcesses peer)
+            throws Exception {
         String sql = "SELECT CAST(4242 AS BIGINT)";
-        installAcceptanceMarker(primary);
         var mapper = JsonMapperFactory.shared();
         String body = mapper.writeValueAsString(Map.of("query", sql));
         String key = UUID.randomUUID().toString();
         var http = HttpClient.newHttpClient();
-        wire.armCommitResponseLoss("test targeted query acceptance");
-        var original = http.sendAsync(authorizedSubmission(primary, key, body), HttpResponse.BodyHandlers.ofString());
-        assertThat(wire.awaitActualCommit()).as("PostgreSQL committed and JDBC received no acknowledgement").isTrue();
-        var frozen = durableAcceptance(primary, sql);
-        var replay = http.sendAsync(authorizedSubmission(peer, key, body), HttpResponse.BodyHandlers.ofString());
-        wire.allowReconciliation();
-
-        var originalResponse = original.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
-        assertThat(originalResponse.statusCode()).as("%s", originalResponse.body()).isEqualTo(200);
-        var replayResponse = replay.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        // Lose the accepted response before parsing any receipt. Only the original request and key survive.
+        var original = http.send(authorizedSubmission(primary, key, body), HttpResponse.BodyHandlers.ofInputStream());
+        try (var unread = original.body()) {
+            assertThat(original.statusCode()).isEqualTo(200);
+        }
+        var replayResponse = http.send(authorizedSubmission(peer, key, body), HttpResponse.BodyHandlers.ofString());
         assertThat(replayResponse.statusCode()).as("%s", replayResponse.body()).isEqualTo(200);
         var receipt = mapper.readValue(replayResponse.body(), SubmitQueryResponse.class);
-        assertThat(receipt).isEqualTo(mapper.readValue(originalResponse.body(), SubmitQueryResponse.class));
-        assertThat(receipt.queryId()).isEqualTo(frozen.queryId());
+        var originalReceipt = http.send(authorizedSubmission(primary, key, body), HttpResponse.BodyHandlers.ofString());
+        assertThat(originalReceipt.statusCode()).isEqualTo(200);
+        assertThat(receipt).isEqualTo(mapper.readValue(originalReceipt.body(), SubmitQueryResponse.class));
+        var frozen = primary.history(receipt.queryId());
+        assertThat(frozen.retired()).contains(false);
+        assertThat(frozen.admission().keyDigest()).isEqualTo(
+                org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.keyDigest(key));
+        assertThat(frozen.admission().coordinator()).isEqualTo(primary.coordinatorId());
         assertThat(receipt.ownerEndpoint().coordinatorId()).isEqualTo(primary.coordinatorId());
         assertThat(receipt.ownerEndpoint().routeTicket()).isNotBlank();
         assertThat(primary.activeTenantReservations()).isOne();
@@ -482,48 +433,11 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
         }
         assertThat(peer.reports().deliveries()).noneMatch(delivery ->
                 receipt.queryId().equals(delivery.report().queryId()));
-        assertThat(durableAcceptance(primary, sql)).isEqualTo(frozen);
+        var terminal = peer.history(receipt.queryId());
+        assertThat(terminal.admission()).isEqualTo(frozen.admission());
+        assertThat(terminal.state()).isEqualTo("FINISHED");
+        assertThat(terminal.retired()).contains(true);
         assertThat(primary.activeTenantReservations()).isZero();
-    }
-
-    private static void installAcceptanceMarker(IndependentLocalProcesses primary) throws java.sql.SQLException {
-        try (var connection = primary.metadataDataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("""
-                    CREATE FUNCTION mark_targeted_acceptance() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                      RAISE NOTICE 'test targeted query acceptance';
-                      RETURN NEW;
-                    END
-                    $$
-                    """);
-            statement.execute("""
-                    CREATE TRIGGER mark_targeted_acceptance AFTER INSERT ON query_state_journal
-                    FOR EACH ROW WHEN (NEW.idempotency_key_digest IS NOT NULL
-                        AND NEW.sql_text = 'SELECT CAST(4242 AS BIGINT)')
-                    EXECUTE FUNCTION mark_targeted_acceptance()
-                    """);
-        }
-    }
-
-    private record DurableAcceptanceRow(long order, UUID eventId, String queryId) {}
-
-    private static DurableAcceptanceRow durableAcceptance(IndependentLocalProcesses process, String sql)
-            throws java.sql.SQLException {
-        try (var connection = process.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT id, event_id, query_id FROM query_state_journal
-                        WHERE sql_text = ? AND idempotency_key_digest IS NOT NULL
-                        """)) {
-            statement.setString(1, sql);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                var accepted = new DurableAcceptanceRow(rows.getLong(1), rows.getObject(2, UUID.class),
-                        rows.getString(3));
-                assertThat(rows.next()).isFalse();
-                return accepted;
-            }
-        }
     }
 
     private static HttpRequest authorizedSubmission(IndependentLocalProcesses process, String key, String body) {
@@ -564,7 +478,13 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
         var owner = primary.coordinatorId().equals(receipt.ownerEndpoint().coordinatorId()) ? primary : peer;
         var ingress = owner == primary ? peer : primary;
         assertThat(primary.activeTenantReservations()).isOne();
-        assertSingleDurableAcceptance(primary, receipt.queryId());
+        var frozen = primary.history(receipt.queryId());
+        assertThat(frozen.admission()).isEqualTo(peer.history(receipt.queryId()).admission());
+        assertThat(frozen.admission().coordinator()).isEqualTo(owner.coordinatorId());
+        assertThat(frozen.admission().explicitKey()).isTrue();
+        assertThat(frozen.admission().keyDigest()).isEqualTo(
+                org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.keyDigest(key));
+        assertThat(frozen.retired()).contains(false);
 
         try (var client = ingress.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
             var query = client.resumeQuery(receipt);
@@ -574,22 +494,10 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
         }
         assertThat(ingress.reports().deliveries()).noneMatch(delivery ->
                 receipt.queryId().equals(delivery.report().queryId()));
+        var terminal = ingress.history(receipt.queryId());
+        assertThat(terminal.admission()).isEqualTo(frozen.admission());
+        assertThat(terminal.retired()).contains(true);
         assertThat(primary.activeTenantReservations()).isZero();
-    }
-
-    private static void assertSingleDurableAcceptance(IndependentLocalProcesses process, String queryId)
-            throws java.sql.SQLException {
-        try (var connection = process.metadataDataSource().getConnection();
-             var statement = connection.prepareStatement("""
-                     SELECT COUNT(*) FROM query_state_journal
-                     WHERE query_id = ? AND idempotency_key_digest IS NOT NULL
-                     """)) {
-            statement.setString(1, queryId);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getLong(1)).isOne();
-            }
-        }
     }
 
     private static void verifySharedQuota(IndependentLocalProcesses primary, IndependentLocalProcesses peer)
@@ -597,7 +505,6 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
         assertThat(peer.coordinatorPid()).isNotEqualTo(primary.coordinatorPid());
         assertThat(peer.coordinatorPort()).isNotEqualTo(primary.coordinatorPort());
         assertThat(peer.hostJdbcUrl()).isEqualTo(primary.hostJdbcUrl());
-        primary.enableMetadataStatementCounters();
         try (var first = primary.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build();
              var second = peer.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
             var clients = List.of(first, second);
@@ -611,12 +518,8 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
             var secondEndpoint = awaitResult(secondQuery, deadline);
             assertThat(peer.activeTenantReservations()).isEqualTo(2);
 
-            String journal = "SELECT%FROM query_state_journal%";
-            long snapshot = primary.metadataStatementCalls(journal);
             verifyReconnectedStatus(primary, firstQuery);
             verifyReconnectedStatus(peer, secondQuery);
-            assertThat(primary.metadataStatementCalls(journal) - snapshot)
-                    .as("journal SELECTs for authenticated status reads on live owners").isZero();
 
             offer(clients, 40, Duration.ofMillis(25), 8, PersistentTenantOverloadE2ETest::reject);
             assertThat(primary.activeTenantReservations()).isEqualTo(2);

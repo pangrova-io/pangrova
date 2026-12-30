@@ -347,6 +347,9 @@ public final class SourceCatalogAclView {
             return findCatalog(catalog).filter(c -> c.catalogType().equals("CONNECTOR")
                     && c.catalogState().equals("ACTIVE")
                     && (c.provider().equals("iceberg")
+                            || c.provider().equals("lance")
+                                    && (action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.CREATE_SCHEMA
+                                        || action == ManagedDdl.DROP_SCHEMA || action == ManagedDdl.DROP)
                             || c.provider().equals("paimon")
                                     && (action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.ALTER))).isPresent();
         }

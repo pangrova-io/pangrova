@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap.catalog;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -50,37 +51,42 @@ final class MetaCatalogBaselineInstallerTest {
                 "https://fixture.invalid", "region", Map.of(), Map.of());
         var reads = new AtomicInteger();
         var projection = new MetaCatalogDeploymentProjection();
-        try (var cache = new TieredMetadataCache()) {
-            var registry = new CatalogRegistry(memoryTableStores(), projection,
-                    d -> new ConnectorCatalogHandle(d, new NoOpConnector()), null, null);
-            registry.initialize();
-            try {
-                var installer = new MetaCatalogBaselineInstaller(projection, registry, cache, location,
-                        provider(exactAccessor(config, reads)));
-                var policy = CatalogConfigProviderPolicy.fromConfiguredLocation(location);
-                var initial = installer.install(baseline(record(config, location)), policy, 8);
-                assertThat(registry.listCatalogNames()).containsExactly(descriptor.name());
-                assertThat(projection.getCatalogDescriptor(descriptor.name())).isEmpty();
-                assertThat(projection.findCatalogDescriptorRevision(descriptor.name(),
-                        descriptor.incarnationId(), descriptor.revision())).isEmpty();
-                assertThat(initial.publish()).isTrue();
-                assertThat(reads.get()).isEqualTo(2);
-                assertThat(projection.getCatalogDescriptor(descriptor.name())).contains(descriptor);
-                assertThat(projection.findCatalogDescriptorRevision(descriptor.name(),
-                        descriptor.incarnationId(), descriptor.revision())).contains(descriptor);
-                assertThat(registry.listCatalogNames()).containsExactly(descriptor.name());
-
-                var removal = installer.install(emptyBaseline(), policy, 8);
-                assertThat(registry.listCatalogNames()).isEmpty();
-                assertThat(projection.getCatalogDescriptor(descriptor.name())).contains(descriptor);
-                assertThat(removal.publish()).isTrue();
-                assertThat(projection.getCatalogDescriptor(descriptor.name())).isEmpty();
-                assertThat(projection.findCatalogDescriptorRevision(descriptor.name(),
-                        descriptor.incarnationId(), descriptor.revision())).contains(descriptor);
-                assertThat(registry.listCatalogNames()).isEmpty();
-            } finally {
-                registry.shutdown();
-            }
+        var cache = new TieredMetadataCache();
+        var bootstrap = MetadataBootstrap.verified(projection, d -> new ConnectorCatalogHandle(d, new NoOpConnector()),
+                memoryTableStores().maintenance(), Optional.empty(), cache);
+        var registry = bootstrap.catalogRegistry();
+        try {
+            registry.requireDeploymentOwner(projection);
+            assertThatThrownBy(() -> registry.requireDeploymentOwner(new MetaCatalogDeploymentProjection()))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(bootstrap.metadataCache()).isSameAs(cache);
+            assertThat(registry.tableMaintenance()).isNotNull();
+            assertThatThrownBy(registry::tableControl).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(registry::tableStatistics).isInstanceOf(IllegalStateException.class);
+            var installer = new MetaCatalogBaselineInstaller(projection, registry, cache, location,
+                    provider(exactAccessor(config, reads)));
+            var policy = CatalogConfigProviderPolicy.fromConfiguredLocation(location);
+            var initial = installer.install(baseline(record(config, location)), policy, 8);
+            assertThat(registry.listCatalogNames()).containsExactly(descriptor.name());
+            assertThat(projection.getCatalogDescriptor(descriptor.name())).isEmpty();
+            assertThat(projection.findCatalogDescriptorRevision(descriptor.name(),
+                    descriptor.incarnationId(), descriptor.revision())).isEmpty();
+            assertThat(initial.publish()).isTrue();
+            assertThat(reads.get()).isEqualTo(2);
+            assertThat(projection.getCatalogDescriptor(descriptor.name())).contains(descriptor);
+            assertThat(projection.findCatalogDescriptorRevision(descriptor.name(),
+                    descriptor.incarnationId(), descriptor.revision())).contains(descriptor);
+            assertThat(registry.listCatalogNames()).containsExactly(descriptor.name());
+            var removal = installer.install(emptyBaseline(), policy, 8);
+            assertThat(registry.listCatalogNames()).isEmpty();
+            assertThat(projection.getCatalogDescriptor(descriptor.name())).contains(descriptor);
+            assertThat(removal.publish()).isTrue();
+            assertThat(projection.getCatalogDescriptor(descriptor.name())).isEmpty();
+            assertThat(projection.findCatalogDescriptorRevision(descriptor.name(),
+                    descriptor.incarnationId(), descriptor.revision())).contains(descriptor);
+            assertThat(registry.listCatalogNames()).isEmpty();
+        } finally {
+            bootstrap.shutdown();
         }
     }
 

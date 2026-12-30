@@ -65,7 +65,7 @@ class TpcHReferenceOracleTest extends ContainerTestBase {
     }
 
     private static Connection connection() throws Exception {
-        var pg = SharedTestContainers.POSTGRES;
+        var pg = SharedTestContainers.externalCatalog();
         return DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
     }
 }

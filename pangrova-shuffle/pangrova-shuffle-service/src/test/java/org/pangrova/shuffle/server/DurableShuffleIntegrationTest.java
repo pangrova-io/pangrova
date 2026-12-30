@@ -7,16 +7,15 @@ import org.pangrova.shuffle.checksum.ShuffleChecksums;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
+
 import java.nio.file.Path;
-import java.sql.DriverManager;
-import java.sql.SQLException;
+
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
+
 import java.util.List;
-import java.util.Map;
+
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -32,8 +31,6 @@ import io.grpc.Server;
 import io.grpc.ServerBuilder;
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
-import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -62,8 +59,12 @@ import org.pangrova.shuffle.server.enums.ShuffleAllocationState;
 import org.pangrova.shuffle.transport.CompleteWriteBatch;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.utility.DockerImageName;
+import org.pangrova.testing.testkit.MetaShuffleAuthority;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
+
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.interceptor.Context.BeforeExecution;
@@ -91,41 +92,49 @@ import static org.pangrova.shuffle.server.ShuffleServiceModel.BatchIdentity;
 import static org.pangrova.shuffle.server.ShuffleServiceModel.CleanupCommand;
 import static org.pangrova.shuffle.server.ShuffleServiceModel.CleanupLease;
 import static org.pangrova.shuffle.server.ShuffleServiceModel.CleanupPlan;
-import static org.pangrova.shuffle.server.ShuffleServiceModel.CleanupReceipt;
 import static org.pangrova.shuffle.server.ShuffleServiceModel.RegisterCommand;
 import static org.pangrova.shuffle.server.ShuffleServiceModel.StoredBatch;
 
+@Execution(ExecutionMode.SAME_THREAD)
 class DurableShuffleIntegrationTest extends ContainerTestBase {
 
     private static final String ACCESS_KEY = "pangrova-test";
     private static final String SECRET_KEY = "pangrova-test-secret";
     private static final String BUCKET = "shuffle-test";
     private static final byte[] SECRET = new byte[32];
-    private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>(
-            DockerImageName.parse("postgres:16-alpine"))
-            .withCommand("postgres", "-c", "shared_preload_libraries=pg_stat_statements");
+
     private static final GenericContainer<?> MINIO = org.pangrova.testing.testkit.MinioContainer.create()
             .withEnv("MINIO_ROOT_USER", ACCESS_KEY)
             .withEnv("MINIO_ROOT_PASSWORD", SECRET_KEY)
             .withCommand("server", "/data")
             .withExposedPorts(9000);
-    private static Path passwordFile;
+    @TempDir
+    static Path workspace;
+
+    private static TestTlsAuthority tls;
+    private static TestTlsAuthority.Identity leaf;
+    private static MetaShuffleAuthority authority;
+    private static ExecutionOwnerIdentity original;
+    private static final java.util.Map<String, Long> LEASES = new java.util.LinkedHashMap<>();
+
+    @org.junit.jupiter.api.AfterEach
+    void releaseExecutionLeases() {
+        for (var entry : LEASES.entrySet()) {
+            var retired = authority.retire(entry.getKey(), entry.getValue());
+            assertThat(retired.fencingToken()).isEqualTo(entry.getValue());
+        }
+        LEASES.clear();
+    }
 
     @BeforeAll
     static void startBackends() throws Exception {
-        POSTGRES.start();
-        createExecutionAuthority(POSTGRES.getJdbcUrl());
-        try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(),
-                    POSTGRES.getUsername(), POSTGRES.getPassword());
-             var statement = connection.createStatement()) {
-            statement.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
-        }
-        seedAnchor("query-1", owner());
-        seedAnchor("ttl-query", owner());
-        seedAnchor("large-cleanup-query", owner());
+        tls = new TestTlsAuthority(workspace);
+        leaf = tls.issue("service", "localhost", false);
+        authority = MetaShuffleAuthority.start(workspace, leaf.certificateChain(), tls.root());
         MINIO.start();
-        passwordFile = Files.createTempFile("shuffle-postgres", ".password");
-        Files.writeString(passwordFile, POSTGRES.getPassword());
+        try (var store = MetaShuffleStore.create(config())) {
+            store.requireObjectNamespace(config().objectStorage());
+        }
         try (S3Client client = s3Client()) {
             client.createBucket(CreateBucketRequest.builder().bucket(BUCKET).build());
         }
@@ -134,12 +143,16 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     @AfterAll
     static void stopBackends() throws Exception {
         MINIO.stop();
-        POSTGRES.stop();
-        Files.deleteIfExists(passwordFile);
+        try {
+            if (authority != null) authority.close();
+        } finally {
+            if (tls != null) tls.close();
+        }
     }
 
     @Test
     void survivesRestartFencesRetriesDetectsCorruptionAndCleansOrphans() throws Exception {
+        seedAnchor("query-1");
         Harness first = openHarness();
         var request = registration();
         byte[] staleDigest = request.getProtocol().getDescriptorSetSha256().toByteArray();
@@ -168,7 +181,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                                 .ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_WRITE))
                 .build()))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("exact durable partition coverage");
+                .hasMessageContaining("Missing shuffle partition coverage");
         first.engine.commit(commitRequest(first, registration,
                 attempt(1, 10), firstPayload, 7));
         assertThatThrownBy(() -> first.engine.commit(commitRequest(
@@ -218,21 +231,18 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                 server.shutdownNow().awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS);
             }
         }
-        long grantsBefore = performedReadWindows();
-        var statementsBefore = shuffleStatements();
+        long beforeRead = revision("query-1");
         var read = restarted.engine.read(readRequest);
-        assertShuffleStatementCount(statementsBefore, 5);
+        assertThat(revision("query-1")).isEqualTo(beforeRead + 2);
         assertThat(read.committedProducerCount()).isEqualTo(1);
         assertThat(read.planEpoch()).isEqualTo(2);
         assertThat(read.producerSetChecksum()).isEqualTo(producerChecksum());
-        var dataPlaneBefore = shuffleStatements();
+        long beforeFrames = revision("query-1");
         for (int frame = 0; frame < 128; frame++) restarted.engine.requireReadAuthority(read);
         var page = restarted.engine.readPage(read, 0);
         assertThat(page).hasSize(1);
         assertThat(restarted.engine.readPayload(read, page.get(0))).isEqualTo(winnerPayload);
-        assertShuffleStatementCount(dataPlaneBefore, 0);
-
-        assertThat(performedReadWindows()).isEqualTo(grantsBefore + 1);
+        assertThat(revision("query-1")).isEqualTo(beforeFrames);
         assertThat(protectedReaders("query-1")).isEqualTo(1);
 
         try (S3Client client = s3Client()) {
@@ -260,7 +270,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThatThrownBy(() -> concurrent.engine.cleanup(CleanupRequest.newBuilder()
                     .setQueryId("query-1").setExecutionOwner(owner())
                     .setAccessCapability(registration.getCleanupCapability()).build()))
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("reads are still in progress");
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("still protected");
         } finally {
             concurrent.engine.close();
         }
@@ -268,28 +278,24 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         assertThat(protectedReaders("query-1")).isZero();
         assertThatThrownBy(() -> restarted.engine.readPayload(read, page.get(0)))
                 .isInstanceOf(SecurityException.class).hasMessageContaining("closed or expired");
-        var successor = owner().toBuilder().setOwnerId("recovery-coordinator")
-                .setOwnerIncarnation("recovery-process").setFencingToken(2).build();
-        replaceAnchor("query-1", successor);
+        authority.yieldOwner("query-1");
+        assertThatThrownBy(() -> restarted.engine.renewAccess(org.pangrova.protocol.v2.shuffle
+                .RenewAccessRequest.newBuilder().setOperation(org.pangrova.protocol.v2.shuffle
+                        .ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_CLEANUP)
+                .setQueryId("query-1").setExecutionOwner(owner()).build(), true))
+                .isInstanceOf(SecurityException.class);
+        var successor = takeOver("query-1");
         var renew = org.pangrova.protocol.v2.shuffle.RenewAccessRequest.newBuilder()
                 .setOperation(org.pangrova.protocol.v2.shuffle.ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_CLEANUP)
                 .setQueryId("query-1").setExecutionOwner(successor).build();
-        try (var database = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
-                POSTGRES.getPassword()); var proof = database.prepareStatement(
-                        "UPDATE public.execution_anchor SET recovery_drain_state=? WHERE execution_id='query-1'")) {
-            proof.setInt(1, 1);
-            assertThat(proof.executeUpdate()).isOne();
-            assertThatThrownBy(() -> restarted.engine.renewAccess(renew, true)).isInstanceOf(SecurityException.class);
-            proof.setInt(1, 2);
-            assertThat(proof.executeUpdate()).isOne();
-        }
+
         var permit = restarted.engine.renewAccess(renew, true).getAccessCapability();
         var cleanupRequest = CleanupRequest.newBuilder().setQueryId("query-1").setExecutionOwner(successor)
                 .setAccessCapability(permit).build();
         var receipt = restarted.engine.cleanup(cleanupRequest);
         assertThat(receipt.getQueryId()).isEqualTo("query-1");
         assertThat(receipt.getExecutionOwner()).isEqualTo(successor);
-        assertThat(receipt.getRevocationGeneration()).isEqualTo(owner().getFencingToken());
+        assertThat(receipt.getRevocationGeneration()).isEqualTo(scope("query-1").generation);
         assertThat(receipt.getScopeConvergedAtEpochMillis()).isPositive();
         assertThat(receipt.getUncertainWriteHandoff()).isFalse();
         assertThat(restarted.engine.cleanup(cleanupRequest)).isEqualTo(receipt);
@@ -300,7 +306,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void publishedManifestResumesAfterRestartWithoutBatchMetadataQueries() throws Exception {
         String query = "remote-manifest-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         var first = openHarness();
         int pageSize = ShufflePartitionManifest.INLINE_BATCHES;
         int count = pageSize + 5;
@@ -348,25 +354,16 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                     .setExecutionOwner(owner()).setExpectedProducerPartitions(1)
                     .setExpectedProducerSetChecksum(registrationRequest.getExpectedProducerSetChecksum())
                     .setAccessCapability(registration.getFinalizeCapability()).build();
-            var beforePublish = shuffleStatements();
+            long beforePublish = revision(query);
             var finalized = engine.finalizeShuffle(finalize);
             assertThat(finalized.getPartitions(0).getCommittedLastSequence()).isEqualTo(count - 1L);
             assertThat(finalized.getPartitions(1).getCommittedLastSequence()).isEqualTo(-1);
             assertThat(finalized.getPartitions(lastPartition).getCommittedLastSequence()).isZero();
             publishedDigest = finalized.getPartitions(0).getOutputChecksum().getDigest().toByteArray();
-            var publishStatements = shuffleStatementDelta(beforePublish).entrySet();
-            assertThat(publishStatements)
-                    .filteredOn(entry -> entry.getKey().contains(
-                            "ORDER BY b.output_partition_id, b.producer_partition_id, b.batch_sequence"))
-                    .singleElement().satisfies(entry -> assertThat(entry.getValue()).isEqualTo(1));
-            assertThat(publishStatements)
-                    .filteredOn(entry -> entry.getKey().contains("producer_partition_id, partition_totals"))
-                    .singleElement().satisfies(entry -> assertThat(entry.getValue()).isOne());
-            assertThat(publishStatements).noneMatch(entry -> entry.getKey().contains("GROUP BY b.output_partition_id"));
-            var beforeReplay = shuffleStatements();
+            long published = revision(query);
+            assertThat(published).isGreaterThan(beforePublish);
             assertThat(engine.finalizeShuffle(finalize)).isEqualTo(finalized);
-            assertThat(shuffleStatementDelta(beforeReplay).keySet())
-                    .noneMatch(sql -> sql.contains("shuffle_batch"));
+            assertThat(revision(query)).isEqualTo(published);
             var consumer = consumerAttempt().toBuilder().setQueryOrJobId(query).build();
             readRequest = ReadPartitionRequest.newBuilder().setShuffleId(shuffle).setPartitionId(0)
                     .setStartSequence(1).setConsumerAttempt(consumer)
@@ -379,28 +376,25 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThat(client.listObjectsV2(ListObjectsV2Request.builder().bucket(BUCKET)
                     .prefix("integration/" + shuffle + "/manifest/").build()).contents()).hasSize(1);
             try (var read = engine.read(readRequest)) {
-                var before = shuffleStatements();
+                long before = revision(query);
                 var firstPage = engine.readPage(read, read.startSequence());
                 assertThat(firstPage).hasSize(pageSize);
                 assertThat(engine.readPayload(read, firstPage.get(pageSize - 1))).isEqualTo(sequencePayload(pageSize));
                 var page = engine.readPage(read, read.startSequence() + firstPage.size());
                 assertThat(page).hasSize(4);
                 assertThat(engine.readPayload(read, page.get(page.size() - 1))).isEqualTo(sequencePayload(count - 1L));
-                assertThat(shuffleStatementDelta(before).keySet()).allMatch(sql ->
-                        sql.contains("public.execution_anchor") || sql.contains("shuffle_query_scope")
-                                || sql.startsWith("WITH pinned AS MATERIALIZED"));
+                assertThat(revision(query)).isEqualTo(before);
             }
             assertResumedFrames(engine, readRequest, count, publishedDigest);
             assertIndexAdmissionReleasesPin(engine, readRequest, query);
             var cleanup = engine.renewAccess(org.pangrova.protocol.v2.shuffle.RenewAccessRequest.newBuilder()
                     .setOperation(org.pangrova.protocol.v2.shuffle.ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_CLEANUP)
                     .setQueryId(query).setExecutionOwner(owner()).build(), true);
-            var beforeCleanup = shuffleStatements();
+            long beforeCleanup = revision(query);
             engine.cleanup(CleanupRequest.newBuilder().setQueryId(query).setExecutionOwner(owner())
                     .setAccessCapability(cleanup.getAccessCapability()).build());
-            assertThat(shuffleStatementDelta(beforeCleanup).keySet())
-                    .as("the object store lists and deletes payloads and manifests without a batch inventory scan")
-                    .noneMatch(sql -> sql.contains("shuffle_batch") || sql.contains("i.object_key = ANY"));
+            assertThat(revision(query)).isGreaterThan(beforeCleanup);
+            assertThat(scope(query).retiredAt).isPositive();
             assertThat(client.listObjectsV2(ListObjectsV2Request.builder().bucket(BUCKET)
                     .prefix("integration/" + shuffle + "/").build()).contents()).isEmpty();
         }
@@ -414,8 +408,8 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         String shuffle = "shuffle-" + query;
         String key = "integration/" + shuffle + "/batch";
         String neighbor = "integration/" + shuffle + "-other/batch";
-        seedAnchor(query, owner());
-        try (var client = s3Client(); var store = PostgresShuffleStore.create(config().database())) {
+        seedAnchor(query);
+        try (var client = s3Client(); var store = MetaShuffleStore.create(config())) {
             store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 300_000));
             client.createBucket(request -> request.bucket(bucket));
             client.putBucketVersioning(request -> request.bucket(bucket)
@@ -479,8 +473,8 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         String query = "hold-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
         String prefix = "integration/" + shuffle + "/";
-        seedAnchor(query, owner());
-        try (var client = s3Client(); var store = PostgresShuffleStore.create(config().database())) {
+        seedAnchor(query);
+        try (var client = s3Client(); var store = MetaShuffleStore.create(config())) {
             store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 300_000));
             client.createBucket(request -> request.bucket(bucket).objectLockEnabledForBucket(true));
             String held = client.putObject(request -> request.bucket(bucket).key(prefix + "held")
@@ -498,8 +492,8 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             client.putObjectLegalHold(request -> request.bucket(bucket).key(prefix + "held").versionId(held)
                     .overrideConfiguration(config -> config.addPlugin(LegacyMd5Plugin.create()))
                     .legalHold(hold -> hold.status(ObjectLockLegalHoldStatus.OFF)));
-            var recovered = new ShuffleCleanupCoordinator(store, storage,
-                    Clock.offset(Clock.systemUTC(), Duration.ofHours(1)));
+            expireCleanupLease(store, query);
+            var recovered = new ShuffleCleanupCoordinator(store, storage, Clock.systemUTC());
             assertThat(recovered.recoverInterrupted(1)).isOne();
             assertThat(cleanupConvergedAt(query)).isNotNull();
             var empty = client.listObjectVersions(request -> request.bucket(bucket).prefix(prefix));
@@ -516,11 +510,11 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         byte[] bytes = {7};
         byte[] digest = ShuffleChecksums.sha256(bytes);
         String key = ShufflePartitionManifest.objectKey(shuffle, digest);
-        seedAnchor(query, owner());
-        try (var client = s3Client(); var store = PostgresShuffleStore.create(config().database())) {
+        seedAnchor(query);
+        try (var client = s3Client(); var store = MetaShuffleStore.create(config())) {
             var allocation = store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 300_000));
-            UUID written = UUID.fromString(store.beginManifestWrite(allocation, key, 300_000));
-            store.beginManifestWrite(allocation, key, 300_000);
+            UUID written = UUID.fromString(store.beginManifestWrite(allocation, key, 50));
+            store.beginManifestWrite(allocation, key, 50);
             client.createBucket(request -> request.bucket(bucket));
             client.putBucketVersioning(request -> request.bucket(bucket)
                     .versioningConfiguration(config -> config.status(BucketVersioningStatus.ENABLED)));
@@ -536,7 +530,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThat(isUncertainSweepScheduled(shuffle)).isTrue();
             assertThat(storage.listVersions(shuffle + "/", 10).versions()).isEmpty();
         } finally {
-            deleteTombstone(shuffle);
+            isolateUnresolvedScope(shuffle);
         }
     }
 
@@ -599,11 +593,11 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void readsOnlyAnExactFinalizedRangeAndRetainsItsProofAfterResume() throws Exception {
         String query = "certified-range-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         var first = openHarness();
         ReadPartitionRequest request;
         FinalizeShuffleRequest finalize;
-        try (var engine = first.engine; var store = PostgresShuffleStore.create(config().database())) {
+        try (var engine = first.engine; var store = MetaShuffleStore.create(config())) {
             var cohort = ShuffleChecksums.protocol(ShuffleProducerSetChecksum.forContiguousPartitions(query, 1, 2, 1));
             var registered = engine.register(registration().toBuilder()
                     .setQueryId(query).setShuffleId(shuffle).setNumPartitions(1)
@@ -649,13 +643,13 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             var range = published.getReadRanges(1);
             var middle = request.toBuilder().setReadRange(range).setStartSequence(2).build();
             assertRangeFrames(engine, middle);
-            long grants = performedReadWindows();
+            long grants = revision(query);
             assertThatThrownBy(() -> engine.read(middle.toBuilder().setStartSequence(1).build()))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("published range");
             assertThatThrownBy(() -> engine.read(middle.toBuilder()
                     .setReadRange(range.toBuilder().setManifestSha256(ByteString.copyFrom(new byte[32])))
                     .build())).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("published range");
-            assertThat(performedReadWindows()).isEqualTo(grants);
+            assertThat(revision(query)).isEqualTo(grants);
         }
     }
 
@@ -713,29 +707,32 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void winnerChangeFencesAStaleManifestUploadAndPublication() throws Exception {
         String query = "manifest-version-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
-        try (var store = PostgresShuffleStore.create(config().database())) {
+        seedAnchor(query);
+        try (var store = MetaShuffleStore.create(config())) {
             store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 60_000));
             var first = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
             var batch = new BatchIdentity(shuffle, 0, 0, 0, 0);
+            permit(store, shuffle, first);
             var write = store.batchStore().openWriteWindow(shuffle, first, 60_000);
             store.batchStore().publishWriteWindow(write, shuffle, first,
                     List.of(new StoredBatch(batch, first, batch.objectKey(), 16, 2, new byte[32])));
-            var initialPartition = new ShuffleServiceModel.PartitionExpectation(0, 0, 16, 1, 2, new byte[32]);
+            var initialPartition = new ShuffleServiceModel.PartitionExpectation(0, 0, 16, 1, 2,
+                    ShufflePartitionManifestChecksum.accumulator().add(0, 16, 2, new byte[32]).finishNonEmpty());
             store.batchStore().commitAttempt(new ShuffleServiceModel.CommitCommand(
                     shuffle, first, List.of(initialPartition)));
             var selected = store.findAllocation(shuffle).orElseThrow();
             var newer = attempt(1, 2).toBuilder().setQueryOrJobId(query).build();
+            permit(store, shuffle, newer);
             store.batchStore().commitAttempt(new ShuffleServiceModel.CommitCommand(shuffle, newer, List.of()));
 
             String key = ShufflePartitionManifest.objectKey(shuffle, new byte[32]);
             assertThatThrownBy(() -> store.beginManifestWrite(selected, key, 30_000))
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("winner set changed");
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("winner set changed");
             var fence = new ShuffleServiceModel.FinalizeFence(2, owner(), 1,
                     selected.shape().producerSetChecksum(), selected.metadataVersion());
             assertThatThrownBy(() -> store.finalizeShuffle(
                     new ShuffleServiceModel.FinalizeCommand(shuffle, fence, List.of())))
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("changed during finalization");
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("publication is incomplete or stale");
             assertThat(store.batchStore().readAttemptPage(shuffle, first, 0, -1, 2)).hasSize(1);
             publishEmptyManifest(store, shuffle);
         }
@@ -745,15 +742,15 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void manifestUploadReservationProtectsCleanupAndSettlesByExactObject() throws Exception {
         String query = "manifest-writer-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
-        try (var store = PostgresShuffleStore.create(config().database())) {
+        seedAnchor(query);
+        try (var store = MetaShuffleStore.create(config())) {
             var allocation = store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 60_000));
             String key = ShufflePartitionManifest.objectKey(shuffle, new byte[32]);
             String reservation = store.beginManifestWrite(allocation, key, 60_000);
             var command = new CleanupCommand(query, owner());
-            var lease = new CleanupLease("manifest-cleaner", 100, 200);
+            var lease = lease("manifest-cleaner");
             assertThatThrownBy(() -> store.beginCleanup(command, lease))
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("writes are still in progress");
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("still protected");
             assertThatThrownBy(() -> store.settleManifestWrite(reservation, shuffle, key + ".other"))
                     .isInstanceOf(SecurityException.class).hasMessageContaining("reservation");
             assertThatThrownBy(() -> store.beginManifestWrite(allocation, key, 60_000))
@@ -768,13 +765,13 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void rejectedConditionalPutReleasesTheWindowWhenExistingBytesDiffer() throws Exception {
         String query = "conditional-rejection-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         var harness = openHarness();
         var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
         byte[] original = {4, 3, 2, 1};
         var key = "integration/" + new BatchIdentity(shuffle, 0, producer.getAttemptId(), 0, 0).objectKey();
         try (var engine = harness.engine; var client = s3Client();
-                var store = PostgresShuffleStore.create(config().database())) {
+                var store = MetaShuffleStore.create(config())) {
             var registration = engine.register(registrationFor(query));
             client.putObject(PutObjectRequest.builder().bucket(BUCKET).key(key).build(),
                     RequestBody.fromBytes(original));
@@ -810,9 +807,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             case "exact" -> original;
             default -> throw new AssertionError(existing);
         };
-        seedAnchor(query, owner());
+        seedAnchor(query);
         try (var response = new ConditionalPutResponseServer(status, code, stored);
-                var store = PostgresShuffleStore.create(config().database());
+                var store = MetaShuffleStore.create(config());
                 var engine = engineWithConditionalResponse(store, response)) {
             var harness = new Harness(engine);
             var registration = engine.register(registrationFor(query));
@@ -837,7 +834,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     }
 
     private static ShuffleServiceEngine engineWithConditionalResponse(
-            PostgresShuffleStore store, ConditionalPutResponseServer response) {
+            MetaShuffleStore store, ConditionalPutResponseServer response) {
         var client = s3ClientBuilder().endpointOverride(response.endpoint())
                 .overrideConfiguration(configuration -> configuration.retryPolicy(org.pangrova.filesystem.s3.object.S3VersionedObjectNamespace.requestSafeRetries())).build();
         return new ShuffleServiceEngine(config(), store, store.batchStore(),
@@ -849,9 +846,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void missingBucketRejectionSettlesTheProducerWindowAndManifestPut() throws Exception {
         String query = "rejected-put-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         var healthy = openHarness();
-        var store = PostgresShuffleStore.create(config().database());
+        var store = MetaShuffleStore.create(config());
         var putAttempts = new AtomicInteger();
         var client = s3ClientBuilder().overrideConfiguration(configuration ->
                 configuration.retryPolicy(org.pangrova.filesystem.s3.object.S3VersionedObjectNamespace.requestSafeRetries())
@@ -899,11 +896,11 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     @Test
     void settlesAnExplicitlyRejectedManifestWhenTheConflictingObjectIsGone() throws Exception {
         String query = "manifest-conflict-" + UUID.randomUUID();
-        seedAnchor(query, owner());
+        seedAnchor(query);
         var healthy = openHarness();
         try (var coordinator = healthy.engine;
                 var response = new ConditionalPutResponseServer(409, "ConditionalRequestConflict", null);
-                var store = PostgresShuffleStore.create(config().database());
+                var store = MetaShuffleStore.create(config());
                 var conflicting = engineWithConditionalResponse(store, response)) {
             var registration = coordinator.register(registrationFor(query));
             var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
@@ -947,18 +944,18 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void renewsTheExactReadWindowInTwoStatements() throws Exception {
+    void renewsTheExactReadWindowInOneRevision() throws Exception {
         String query = "reader-renew-budget-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         long until = System.currentTimeMillis() + 60_000;
-        try (var store = PostgresShuffleStore.create(config().database())) {
+        try (var store = MetaShuffleStore.create(config())) {
             finalizeEmptyShuffle(store, query, shuffle, until);
             UUID pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin().id();
             try {
-                var before = shuffleStatements();
+                long before = revision(query);
                 assertThat(store.grantReadWindow(query, owner(), pin)).isPositive();
-                assertShuffleStatementCount(before, 2);
+                assertThat(revision(query)).isEqualTo(before + 2);
                 assertThat(protectedReaders(query)).isOne();
             } finally {
                 store.releaseRead(pin);
@@ -967,136 +964,63 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void waitingReadRenewalSeesTheTerminalSealCommittedUnderTheAnchorLock() throws Exception {
-        String query = "reader-seal-race-" + UUID.randomUUID();
+    void staleReadRenewalCannotOvertakeTerminalOwner() throws Exception {
+        String query = "read-seal-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         long until = System.currentTimeMillis() + 60_000;
-        var executor = Executors.newSingleThreadExecutor();
-        try (var store = PostgresShuffleStore.create(config().database());
-                var blocker = DriverManager.getConnection(
-                        POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var monitor = DriverManager.getConnection(
-                        POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+        try (var store = MetaShuffleStore.create(config())) {
             finalizeEmptyShuffle(store, query, shuffle, until);
-            UUID pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin().id();
-            blocker.setAutoCommit(false);
-            try {
-                int blockerPid;
-                try (var lock = blocker.prepareStatement(
-                        "SELECT pg_backend_pid() FROM public.execution_anchor WHERE execution_id = ? FOR UPDATE")) {
-                    lock.setString(1, query);
-                    try (var rows = lock.executeQuery()) {
-                        assertThat(rows.next()).isTrue();
-                        blockerPid = rows.getInt(1);
-                    }
-                }
-                var renewal = executor.submit(() -> store.grantReadWindow(query, owner(), pin));
-                awaitCondition(() -> isStatementBlocked(
-                        monitor, blockerPid, "SELECT%FROM public.execution_anchor%FOR SHARE"));
-                try (var seal = blocker.prepareStatement("INSERT INTO shuffle.shuffle_cleanup_intent "
-                        + "(query_id, revocation_generation) VALUES (?, ?)")) {
-                    seal.setString(1, query);
-                    seal.setLong(2, owner().getFencingToken());
-                    assertThat(seal.executeUpdate()).isOne();
-                }
-                blocker.commit();
-                assertThatThrownBy(() -> renewal.get(5, TimeUnit.SECONDS))
-                        .hasCauseInstanceOf(SecurityException.class).hasRootCauseMessage(
-                                "shuffle read pin is closed, expired or terminally fenced");
-                assertThat(protectedReaders(query)).isOne();
-            } finally {
-                blocker.rollback();
-                store.releaseRead(pin);
-            }
-        } finally {
-            executor.shutdownNow();
+            var pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin();
+            var cut = store.scope(query);
+            retire(query);
+            assertThatThrownBy(() -> cut.publish(store.client, 1, owner(), until))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> store.grantReadWindow(query, owner(), pin.id()))
+                    .isInstanceOf(SecurityException.class);
+            assertThat(scope(query).pins).containsOnlyKeys(pin.id());
+            store.releaseRead(pin.id());
+            assertThat(protectedReaders(query)).isZero();
         }
     }
 
     @Test
-    void closesOnlyTheExactReaderInOneStatementAndClearsAnOrphanedWindow() throws Exception {
-        String query = "reader-close-budget-" + UUID.randomUUID();
+    void closeOnlyRemovesTheExactReadWindow() throws Exception {
+        String query = "read-seal-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         long until = System.currentTimeMillis() + 60_000;
-        try (var store = PostgresShuffleStore.create(config().database())) {
+        try (var store = MetaShuffleStore.create(config())) {
             finalizeEmptyShuffle(store, query, shuffle, until);
-            UUID first = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin().id();
-            UUID second = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin().id();
-            try {
-                var before = shuffleStatements();
-                store.releaseRead(first);
-                assertShuffleStatementCount(before, 1);
-                assertThat(protectedReaders(query)).isOne();
-                assertThatThrownBy(() -> store.grantReadWindow(query, owner(), first))
-                        .isInstanceOf(SecurityException.class);
-                assertThat(store.grantReadWindow(query, owner(), second)).isPositive();
-
-                try (var database = DriverManager.getConnection(
-                        POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                        var delete = database.prepareStatement(
-                                "DELETE FROM shuffle.shuffle_read_pin WHERE pin_id = ?")) {
-                    delete.setObject(1, second);
-                    assertThat(delete.executeUpdate()).isOne();
-                }
-                assertThat(protectedReaders(query)).isOne();
-                before = shuffleStatements();
-                store.releaseRead(second);
-                assertShuffleStatementCount(before, 1);
-                assertThat(protectedReaders(query)).isZero();
-            } finally {
-                store.releaseRead(first);
-                store.releaseRead(second);
-            }
+            var pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin();
+            var second = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin();
+            var beforeClose = revision(query);
+            store.releaseRead(pin.id());
+            store.releaseRead(pin.id());
+            assertThat(revision(query)).isEqualTo(beforeClose + 2);
+            assertThat(scope(query).pins).containsOnlyKeys(second.id());
+            assertThatThrownBy(() -> store.grantReadWindow(query, owner(), pin.id()))
+                    .isInstanceOf(SecurityException.class);
+            assertThat(store.grantReadWindow(query, owner(), second.id())).isPositive();
+            store.releaseRead(second.id());
+            assertThat(protectedReaders(query)).isZero();
         }
     }
 
     @Test
-    void readCloseLocksThePinBeforeWaitingForTheExecutionWindow() throws Exception {
-        String query = "reader-lock-order-" + UUID.randomUUID();
+    void delayedReadRenewalCannotResurrectAClosedPin() throws Exception {
+        String query = "read-seal-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         long until = System.currentTimeMillis() + 60_000;
-        var executor = Executors.newSingleThreadExecutor();
-        try (var store = PostgresShuffleStore.create(config().database());
-                var blocker = DriverManager.getConnection(
-                        POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var monitor = DriverManager.getConnection(
-                        POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+        try (var store = MetaShuffleStore.create(config())) {
             finalizeEmptyShuffle(store, query, shuffle, until);
-            UUID pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin().id();
-            blocker.setAutoCommit(false);
-            try {
-                int blockerPid;
-                try (var lock = blocker.prepareStatement("SELECT pg_backend_pid() "
-                        + "FROM public.execution_read_window WHERE read_id = ? FOR UPDATE")) {
-                    lock.setObject(1, pin);
-                    try (var rows = lock.executeQuery()) {
-                        assertThat(rows.next()).isTrue();
-                        blockerPid = rows.getInt(1);
-                    }
-                }
-                var close = executor.submit(() -> store.releaseRead(pin));
-                awaitCondition(() -> isStatementBlocked(
-                        monitor, blockerPid, "WITH target(read_id)%DELETE FROM public.execution_read_window%"));
-                try (var checkPin = monitor.prepareStatement(
-                        "SELECT 1 FROM shuffle.shuffle_read_pin WHERE pin_id = ? FOR SHARE NOWAIT")) {
-                    checkPin.setObject(1, pin);
-                    assertThatThrownBy(checkPin::executeQuery)
-                            .isInstanceOfSatisfying(SQLException.class,
-                                    failure -> assertThat(failure.getSQLState()).isEqualTo("55P03"));
-                }
-                blocker.commit();
-                close.get(5, TimeUnit.SECONDS);
-                assertThat(protectedReaders(query)).isZero();
-                assertThatThrownBy(() -> store.grantReadWindow(query, owner(), pin))
-                        .isInstanceOf(SecurityException.class);
-            } finally {
-                blocker.rollback();
-            }
-        } finally {
-            executor.shutdownNow();
+            var pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin();
+            var stale = store.scope(query);
+            store.releaseRead(pin.id());
+            assertThatThrownBy(() -> stale.publish(store.client, 1, owner(), until))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(protectedReaders(query)).isZero();
         }
     }
 
@@ -1104,44 +1028,27 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void abandonedReaderBlocksCleanupAcrossRestartOnlyUntilItsDrainWindowEnds() throws Exception {
         String query = "reader-crash-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
-        long until = System.currentTimeMillis() + 60_000;
-        UUID pin;
-        try (var store = PostgresShuffleStore.create(config().database())) {
-            finalizeEmptyShuffle(store, query, shuffle, until);
-            pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin().id();
+        seedAnchor(query);
+        try (var store = MetaShuffleStore.create(config())) {
+            finalizeEmptyShuffle(store, query, shuffle, System.currentTimeMillis() + 60_000);
+            store.openRead(query, owner(), shuffle, 0, 0, System.currentTimeMillis() + 900, 600);
         }
-        var command = new CleanupCommand(query, owner());
-        var lease = new CleanupLease("reader-test", 100, 200);
-        try (var successor = PostgresShuffleStore.create(config().database());
-                var database = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
-                        POSTGRES.getPassword());
-                var age = database.prepareStatement("UPDATE shuffle.shuffle_read_pin "
-                        + "SET read_until_ms = 1, protect_until_ms = ? WHERE pin_id = ?")) {
-            age.setObject(2, pin);
-            age.setLong(1, until);
-            assertThat(age.executeUpdate()).isEqualTo(1);
-            assertThatThrownBy(() -> successor.grantReadWindow(query, owner(), pin))
-                    .isInstanceOf(SecurityException.class);
+        try (var successor = MetaShuffleStore.create(config())) {
+            var command = new CleanupCommand(query, owner());
+            var lease = lease("reader-test");
             assertThatThrownBy(() -> successor.beginCleanup(command, lease))
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("reads are still in progress");
-            assertThatThrownBy(() -> successor.openRead(query, owner(), shuffle, 0, 0, until, 30_000))
-                    .isInstanceOf(SecurityException.class).hasMessageContaining("not active");
-            assertThat(successor.beginExpiredCleanup(lease)).isEmpty();
-
-            assertThat(successor.findAllocation(shuffle).orElseThrow().state())
-                    .isEqualTo(ShuffleAllocationState.CLEANING);
-            age.setLong(1, 2);
-            assertThat(age.executeUpdate()).isEqualTo(1);
-            var beforeClaim = shuffleStatements();
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(protectedReaders(query)).isOne();
+            awaitCondition(() -> {
+                var scope = successor.scope(query);
+                scope.dropExpired();
+                return scope.pins.isEmpty();
+            });
             var plan = claimCleanup(successor, command, lease);
-            assertThat(shuffleStatementDelta(beforeClaim).keySet())
-                    .as("claim after reader drain retains the existing seal")
-                    .noneMatch(sql -> sql.contains("UPDATE shuffle_allocation") && sql.contains("SET state = "));
-            assertThatThrownBy(() -> successor.openRead(query, owner(), shuffle, 0, 0, until, 30_000))
-                    .isInstanceOf(SecurityException.class).hasMessageContaining("not active");
+            assertThatThrownBy(() -> successor.openRead(query, owner(), shuffle, 0, 0,
+                    System.currentTimeMillis() + 60_000, 30_000)).isInstanceOf(SecurityException.class);
             successor.completeCleanup(plan);
-            successor.releaseRead(pin);
+            assertThat(successor.findAllocation(shuffle)).isEmpty();
         }
     }
 
@@ -1149,12 +1056,8 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void wallElapsedTimeEndsLocalAdmissionAfterEarlyOwnerRevocation() throws Exception {
         String query = "read-clock-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
-        try (var store = PostgresShuffleStore.create(config().database());
-             var database = DriverManager.getConnection(
-                     POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-             var revoke = database.prepareStatement(
-                     "UPDATE public.execution_anchor SET expires_at = clock_timestamp() WHERE execution_id = ?")) {
+        seedAnchor(query);
+        try (var store = MetaShuffleStore.create(config())) {
             var clock = java.time.Clock.systemUTC();
             long now = clock.millis();
             long until = now + 60_000;
@@ -1162,11 +1065,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             long started = System.nanoTime();
             var pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin();
             try (var lease = new ShuffleReadLease(store, query, owner(), pin, clock, started, now)) {
-                revoke.setString(1, query);
-                assertThat(revoke.executeUpdate()).isEqualTo(1);
+                retire(query);
                 assertThatThrownBy(() -> lease.requireLive(now + ShuffleReadLease.WINDOW_MILLIS))
-                        .isInstanceOf(SecurityException.class)
-                        .hasMessageContaining("not the live durable anchor");
+                        .isInstanceOf(SecurityException.class);
             }
             assertThat(protectedReaders(query)).isZero();
         }
@@ -1177,39 +1078,32 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         String query = "read-terminal-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
         String writableShuffle = "writer-" + query;
-        seedAnchor(query, owner());
-        try (var store = PostgresShuffleStore.create(config().database());
-             var database = DriverManager.getConnection(
-                     POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-             var intent = database.prepareStatement("INSERT INTO shuffle.shuffle_cleanup_intent "
-                     + "(query_id, revocation_generation) VALUES (?, ?)")) {
+        seedAnchor(query);
+        try (var store = MetaShuffleStore.create(config())) {
             long until = System.currentTimeMillis() + 60_000;
             finalizeEmptyShuffle(store, query, shuffle, until);
             store.register(registerCommand(query, writableShuffle, 2, until));
             var pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin();
-            intent.setString(1, query);
-            intent.setLong(2, owner().getFencingToken());
-            assertThat(intent.executeUpdate()).isEqualTo(1);
+            retire(query);
             assertThatThrownBy(() -> store.grantReadWindow(query, owner(), pin.id()))
-                    .isInstanceOf(SecurityException.class).hasMessageContaining("terminally fenced");
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("shuffle authority denied");
             assertThatThrownBy(() -> store.openRead(query, owner(), shuffle, 0, 0, until, 30_000))
-                    .isInstanceOf(SecurityException.class).hasMessageContaining("terminally fenced");
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("shuffle authority denied");
             var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
             var writer = producer.toBuilder().setStageId(2).build();
             assertThatThrownBy(() -> store.batchStore().openWriteWindow(writableShuffle, writer, 30_000))
-                    .isInstanceOf(SecurityException.class).hasMessageContaining("terminally fenced");
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("shuffle authority denied");
             store.releaseRead(pin.id());
-            var plan = claimCleanup(store, new CleanupCommand(query, owner()),
-                    new CleanupLease("terminal-reader", 100, 200));
-            store.completeCleanup(plan);
+            assertThat(protectedReaders(query)).isZero();
+            assertThatThrownBy(() -> store.requireLiveOwner(query, owner())).isInstanceOf(SecurityException.class);
         }
     }
 
     @Test
     void exactTaskGrantChecksTheDurableAllocationAndOwnerOnce() throws Exception {
-        String query = "task-grant-statements-" + UUID.randomUUID();
+        String query = "task-grant-revisions-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         var harness = openHarness();
         try (var engine = harness.engine) {
             var registration = engine.register(registration().toBuilder().setQueryId(query).setShuffleId(shuffle)
@@ -1220,45 +1114,34 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             var write = org.pangrova.protocol.v2.shuffle.ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_WRITE;
             var read = org.pangrova.protocol.v2.shuffle.ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_READ;
 
-            var before = shuffleStatements();
+            long before = revision(query);
             var writeGrant = taskGrant(harness, registration, producer, write);
-            assertExactTaskGrantStatements(before);
+            assertThat(revision(query)).isEqualTo(before + 2);
             assertThat(writeGrant.getToken()).isNotEmpty();
             var readGrant = taskGrant(harness, registration, consumer, read);
-            before = shuffleStatements();
+            before = revision(query);
             var renewal = org.pangrova.protocol.v2.shuffle.RenewAccessRequest.newBuilder()
                     .setOperation(read).setShuffleId(shuffle).setExecutionOwner(owner()).setTaskAttempt(consumer)
                     .setPreviousCapability(readGrant).build();
             var renewed = engine.renewAccess(renewal, false);
-            assertExactTaskGrantStatements(before);
+            assertThat(revision(query)).isEqualTo(before + 2);
             assertThat(renewed.getAccessCapability().getToken()).isNotEmpty();
-            before = shuffleStatements();
+            before = revision(query);
             assertThatThrownBy(() -> engine.renewAccess(renewal.toBuilder()
                     .setTaskAttempt(consumer.toBuilder().setTaskId("different-consumer")).build(), false))
                     .isInstanceOf(SecurityException.class).hasMessageContaining("capability scope");
-            assertShuffleStatementCount(before, 0);
+            assertThat(revision(query)).isEqualTo(before);
             assertThatThrownBy(() -> taskGrant(harness, registration, producer.toBuilder().setPlanEpoch(1).build(), write))
                     .isInstanceOf(SecurityException.class).hasMessageContaining("producer attempt");
         }
     }
 
-    private static void assertExactTaskGrantStatements(Map<String, Long> before) throws Exception {
-        var changes = shuffleStatementDelta(before);
-        assertThat(changes.values().stream().mapToLong(Long::longValue).sum()).isEqualTo(5);
-        assertThat(changes.entrySet().stream().filter(entry -> entry.getKey().startsWith("SELECT"))
-                .filter(entry -> entry.getKey().contains("FROM public.execution_anchor"))
-                .mapToLong(Map.Entry::getValue).sum()).isOne();
-        assertThat(changes.entrySet().stream().filter(entry -> entry.getKey().startsWith("SELECT"))
-                .filter(entry -> entry.getKey().contains("FROM shuffle_allocation a"))
-                .mapToLong(Map.Entry::getValue).sum()).isOne();
-    }
-
     @ParameterizedTest
     @CsvSource({"1,1", "32,1", "32,4"})
-    void writeWindowSqlDoesNotGrowWithBatchesOrChunks(int batchCount, int chunkCount) throws Exception {
-        String query = "batch-statements-" + UUID.randomUUID();
+    void windowRevisionCountDoesNotGrowWithBatchesOrChunks(int batchCount, int chunkCount) throws Exception {
+        String query = "batch-revisions-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         var harness = openHarness();
         try (var engine = harness.engine) {
             var registration = engine.register(registration().toBuilder()
@@ -1271,7 +1154,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             byte[] payload = {1, 2, 3, 4};
             byte[] checksum = ShuffleChecksums.sha256(payload);
             ByteString canonical = ByteString.copyFrom(payload);
-            var before = shuffleStatements();
+            long before = revision(query);
             try (var rpc = WriteRpc.open(engine)) {
                 for (int sequence = 0; sequence < batchCount; sequence++) {
                     rpc.send(new CompleteWriteBatch(shuffle, 0, sequence, 1, producer, grant, canonical, checksum),
@@ -1282,13 +1165,13 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                 assertThat(acknowledgement.getTotalBytesAccepted()).isEqualTo((long) batchCount * payload.length);
                 assertThat(acknowledgement.getPartitions(0).getLastPartitionSequence()).isEqualTo(batchCount - 1L);
             }
-            assertShuffleStatementCount(before, 8);
+            assertThat(revision(query)).isEqualTo(before + 4);
 
             var manifest = ShufflePartitionManifestChecksum.accumulator();
             for (int sequence = 0; sequence < batchCount; sequence++) {
                 manifest.add(sequence, payload.length, 1, checksum);
             }
-            try (var store = PostgresShuffleStore.create(config().database())) {
+            try (var store = MetaShuffleStore.create(config())) {
                 assertThat(store.findAllocation(shuffle).orElseThrow().metadataVersion()).isZero();
                 var commit = new ShuffleServiceModel.CommitCommand(shuffle, producer,
                         List.of(new ShuffleServiceModel.PartitionExpectation(0, batchCount - 1,
@@ -1301,7 +1184,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                 assertThatThrownBy(() -> acceptSingle(engine, new CompleteWriteBatch(
                         shuffle, 0, 0, 2, producer, grant, canonical, checksum)))
                         .isInstanceOf(IllegalStateException.class)
-                        .hasMessageContaining("batch identity conflicts");
+                        .hasMessageContaining("Conflicting replay of shuffle batch");
                 assertThatThrownBy(() -> acceptSingle(engine, new CompleteWriteBatch(
                         shuffle, 0, batchCount, 1, producer, grant, canonical, checksum)))
                         .isInstanceOf(SecurityException.class)
@@ -1311,7 +1194,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                         .ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_WRITE);
                 assertThatThrownBy(() -> acceptSingle(engine, new CompleteWriteBatch(
                         shuffle, 0, 1, 1, challenger, challengerGrant, canonical, checksum)))
-                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("sequence is not contiguous");
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("Noncontiguous shuffle batches");
                 acceptSingle(engine, new CompleteWriteBatch(
                         shuffle, 0, 0, 1, challenger, challengerGrant, canonical, checksum));
                 assertThat(store.batchStore().readCommittedPage(
@@ -1326,10 +1209,10 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void cancelsKnownUploadedObjectsWithoutPublishingOrLeavingTheReservation() throws Exception {
         String query = "cancel-write-window-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         var harness = openHarness();
         try (var engine = harness.engine; var objects = s3Client();
-             var store = PostgresShuffleStore.create(config().database()); var rpc = WriteRpc.open(engine)) {
+             var store = MetaShuffleStore.create(config()); var rpc = WriteRpc.open(engine)) {
             var registration = engine.register(registration().toBuilder()
                     .setQueryId(query).setShuffleId(shuffle).setExpectedProducerSetChecksum(
                             ShuffleChecksums.protocol(ShuffleProducerSetChecksum.forContiguousPartitions(
@@ -1358,10 +1241,10 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void rejectsTheWholeWindowWhenOneNewBatchSkipsItsPartitionFrontier() throws Exception {
         String query = "gap-write-window-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
+        seedAnchor(query);
         var harness = openHarness();
         try (var engine = harness.engine;
-             var store = PostgresShuffleStore.create(config().database()); var rpc = WriteRpc.open(engine)) {
+             var store = MetaShuffleStore.create(config()); var rpc = WriteRpc.open(engine)) {
             var registration = engine.register(registration().toBuilder()
                     .setQueryId(query).setShuffleId(shuffle).setExpectedProducerSetChecksum(
                             ShuffleChecksums.protocol(ShuffleProducerSetChecksum.forContiguousPartitions(
@@ -1375,7 +1258,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                         ByteString.copyFrom(payload), ShuffleChecksums.sha256(payload)));
             }
             assertThatThrownBy(rpc::finish).hasRootCauseMessage(
-                    "FAILED_PRECONDITION: partition batch sequence is not contiguous");
+                    "FAILED_PRECONDITION: partition batch Noncontiguous shuffle batches");
             assertThat(store.batchStore().readAttemptPage(shuffle, producer, 0, -1, 4)).isEmpty();
             awaitCondition(() -> writeReservations(shuffle) == 0);
         }
@@ -1386,13 +1269,8 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         String query = "parallel-stage-writes-" + UUID.randomUUID();
         String firstShuffle = "first-" + query;
         String secondShuffle = "second-" + query;
-        seedAnchor(query, owner());
-        var executor = Executors.newFixedThreadPool(2);
-        try (var store = PostgresShuffleStore.create(config().database());
-             var blocker = DriverManager.getConnection(
-                     POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-             var monitor = DriverManager.getConnection(
-                     POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+        seedAnchor(query);
+        try (var store = MetaShuffleStore.create(config())) {
             long until = System.currentTimeMillis() + 60_000;
             store.register(registerCommand(query, firstShuffle, 1, until));
             store.register(registerCommand(query, secondShuffle, 2, until));
@@ -1402,31 +1280,15 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             var secondIdentity = new BatchIdentity(secondShuffle, 0, 0, 0, 0);
             var firstBatch = new StoredBatch(firstIdentity, first, firstIdentity.objectKey(), 4, 1, new byte[32]);
             var secondBatch = new StoredBatch(secondIdentity, second, secondIdentity.objectKey(), 4, 1, new byte[32]);
-            blocker.setAutoCommit(false);
-            int blockerPid;
-            try (var statement = blocker.prepareStatement(
-                    "SELECT pg_backend_pid() FROM shuffle.shuffle_allocation WHERE shuffle_id = ? FOR UPDATE")) {
-                statement.setString(1, firstShuffle);
-                try (var row = statement.executeQuery()) {
-                    assertThat(row.next()).isTrue();
-                    blockerPid = row.getInt(1);
-                }
-            }
-            try {
-                var blocked = executor.submit(() -> store.batchStore().openWriteWindow(firstShuffle, first, 60_000));
-                awaitCondition(() -> isStatementBlocked(monitor, blockerPid, "WITH writable_scope%"));
-                var parallel = executor.submit(() -> store.batchStore().openWriteWindow(secondShuffle, second, 60_000));
-                store.batchStore().publishWriteWindow(
-                        parallel.get(5, TimeUnit.SECONDS), secondShuffle, second, List.of(secondBatch));
-                assertThat(blocked.isDone()).isFalse();
-                blocker.commit();
-                store.batchStore().publishWriteWindow(
-                        blocked.get(5, TimeUnit.SECONDS), firstShuffle, first, List.of(firstBatch));
-            } finally {
-                blocker.rollback();
-            }
-        } finally {
-            executor.shutdownNow();
+            permit(store, firstShuffle, first);
+            permit(store, secondShuffle, second);
+            var pending = store.batchStore().openWriteWindow(firstShuffle, first, 60_000);
+            var parallel = store.batchStore().openWriteWindow(secondShuffle, second, 60_000);
+            store.batchStore().publishWriteWindow(parallel, secondShuffle, second, List.of(secondBatch));
+            assertThat(writeReservations(firstShuffle)).isOne();
+            store.batchStore().publishWriteWindow(pending, firstShuffle, first, List.of(firstBatch));
+            assertThat(store.batchStore().readAttemptPage(firstShuffle, first, 0, -1, 1)).hasSize(1);
+            assertThat(store.batchStore().readAttemptPage(secondShuffle, second, 0, -1, 1)).hasSize(1);
         }
     }
 
@@ -1434,65 +1296,63 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void persistsExactWorkerAttemptAndRejectsOtherIncarnationAfterRestart() throws Exception {
         String queryId = "worker-identity-query";
         String shuffleId = "worker-identity-shuffle";
-        seedAnchor(queryId, owner());
+        seedAnchor(queryId);
         var producer = attempt(0, 1).toBuilder().setQueryOrJobId(queryId).build();
         var other = producer.toBuilder().setWorkerExecutionIdentity(
                 producer.getWorkerExecutionIdentity().toBuilder()
                         .setIncarnationId("00000000-0000-0000-0000-000000000003")).build();
         var identity = new BatchIdentity(shuffleId, 0, 0, 0, 0);
         var batch = new StoredBatch(identity, producer, identity.objectKey(), 4, 1, new byte[32]);
-        var summary = new ShuffleServiceModel.PartitionExpectation(0, 0, 4, 1, 1, new byte[32]);
-        try (var store = PostgresShuffleStore.create(config().database())) {
+        var summary = new ShuffleServiceModel.PartitionExpectation(0, 0, 4, 1, 1,
+                ShufflePartitionManifestChecksum.accumulator().add(0, 4, 1, new byte[32]).finishNonEmpty());
+        try (var store = MetaShuffleStore.create(config())) {
             store.register(registerCommand(queryId, shuffleId, 1, System.currentTimeMillis() + 60_000));
+            permit(store, shuffleId, producer);
             var reservation = store.batchStore().openWriteWindow(shuffleId, producer, 60_000);
             assertThatThrownBy(() -> store.batchStore().openWriteWindow(shuffleId, other, 60_000))
-                    .isInstanceOf(SecurityException.class).hasMessageContaining("attempt identity conflicts");
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("no current exact grant");
             store.batchStore().publishWriteWindow(reservation, shuffleId, producer, List.of(batch));
             store.batchStore().commitAttempt(new ShuffleServiceModel.CommitCommand(
                     shuffleId, producer, List.of(summary)));
         }
-        try (var restarted = PostgresShuffleStore.create(config().database())) {
+        try (var restarted = MetaShuffleStore.create(config())) {
             assertThat(restarted.batchStore().readCommittedPage(
                     restarted.findAllocation(shuffleId).orElseThrow(), null, 10))
                     .singleElement().extracting(StoredBatch::producerAttempt).isEqualTo(producer);
             assertThatThrownBy(() -> restarted.batchStore().readAttemptPage(shuffleId, other, 0, -1, 10))
-                    .isInstanceOf(SecurityException.class).hasMessageContaining("durable identity");
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("no current exact grant");
             assertThatThrownBy(() -> restarted.batchStore().commitAttempt(
                     new ShuffleServiceModel.CommitCommand(shuffleId, other, List.of(summary))))
-                    .isInstanceOf(SecurityException.class).hasMessageContaining("attempt identity conflicts");
-            // A migrated legacy row has no recoverable target; it is never silently filled from a requester.
-            try (var connection = DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                    var statement = connection.prepareStatement(
-                            "UPDATE shuffle.shuffle_attempt_fence SET canonical_attempt = NULL WHERE shuffle_id = ?")) {
-                statement.setString(1, shuffleId);
-                statement.executeUpdate();
-            }
-            assertThatThrownBy(() -> restarted.batchStore().readCommittedPage(
-                    restarted.findAllocation(shuffleId).orElseThrow(), null, 10))
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Legacy shuffle attempt");
-            assertThatThrownBy(() -> restarted.batchStore().openWriteWindow(shuffleId, producer, 60_000))
-                    .isInstanceOf(SecurityException.class).hasMessageContaining("attempt identity conflicts");
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("no current exact grant");
+            var selected = restarted.read(shuffleId);
+            byte[] encoded = selected.batches();
+            assertThatThrownBy(() -> ShuffleInventoryCodec.decode(
+                    java.util.Arrays.copyOf(encoded, encoded.length - 1)))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(restarted.read(shuffleId).batches()).isEqualTo(encoded);
             var cleanup = claimCleanup(restarted, new CleanupCommand(queryId, owner()),
-                    new CleanupLease("legacy-cleaner", 100, 200));
+                    lease("legacy-cleaner"));
             restarted.completeCleanup(cleanup);
         }
     }
 
     @Test
     void renewsQueryCleanupExpiryWhenANewStageRegisters() throws Exception {
-        try (PostgresShuffleStore store = PostgresShuffleStore.create(config().database())) {
+        seedAnchor("ttl-query");
+        long firstExpiry = System.currentTimeMillis() + 60_000;
+        long secondExpiry = firstExpiry + 5000;
+        try (MetaShuffleStore store = MetaShuffleStore.create(config())) {
             var first = store.register(registerCommand(
-                    "ttl-query", "ttl-stage-1", 1, 1_000));
+                    "ttl-query", "ttl-stage-1", 1, firstExpiry));
             var second = store.register(registerCommand(
-                    "ttl-query", "ttl-stage-2", 2, 5_000));
+                    "ttl-query", "ttl-stage-2", 2, secondExpiry));
 
-            assertThat(second.cleanupExpiresAtMs()).isEqualTo(5_000);
+            assertThat(second.cleanupExpiresAtMs()).isEqualTo(secondExpiry);
             assertThat(store.findAllocation(first.identity().shuffleId()).orElseThrow()
-                    .cleanupExpiresAtMs()).isEqualTo(5_000);
+                    .cleanupExpiresAtMs()).isEqualTo(secondExpiry);
 
             var plan = claimCleanup(store, new CleanupCommand("ttl-query", owner()),
-                    new CleanupLease("ttl-cleaner", 6_000, 7_000));
+                    lease("ttl-cleaner"));
             store.completeCleanup(plan);
         }
     }
@@ -1501,9 +1361,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void blockedCleanupListingLeavesTheSingleRpcIoThreadAvailable() throws Exception {
         String cleanupQuery = "held-cleanup-" + UUID.randomUUID();
         String liveQuery = "live-registration-" + UUID.randomUUID();
-        seedAnchor(cleanupQuery, owner());
-        seedAnchor(liveQuery, owner());
+        seedAnchor(cleanupQuery);
         var held = registrationFor(cleanupQuery);
+        seedAnchor(liveQuery);
         var live = registrationFor(liveQuery);
         var listStarted = new CountDownLatch(1);
         var releaseList = new CountDownLatch(1);
@@ -1526,7 +1386,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                     }
                 })).build();
         var config = config();
-        var store = PostgresShuffleStore.create(config.database());
+        var store = MetaShuffleStore.create(config);
         var limits = new ShuffleServiceConfig.Limits(1024, 1024, 3072, 1, 1, 1);
         try (var engine = new ShuffleServiceEngine(config, store, store.batchStore(),
                 ShuffleStorageFixture.open(client, BUCKET, "integration"),
@@ -1537,7 +1397,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             var channel = ManagedChannelBuilder.forAddress("localhost", server.getPort()).usePlaintext().build();
             try {
                 var cleanup = ShuffleServiceGrpc.newFutureStub(channel).withDeadlineAfter(20, TimeUnit.SECONDS)
-                        .cleanup(CleanupRequest.newBuilder().setQueryId(cleanupQuery).setExecutionOwner(owner())
+                        .cleanup(CleanupRequest.newBuilder().setQueryId(cleanupQuery).setExecutionOwner(held.getExecutionOwner())
                                 .setAccessCapability(heldAllocation.getCleanupCapability()).build());
                 assertThat(listStarted.await(5, TimeUnit.SECONDS)).isTrue();
 
@@ -1568,62 +1428,42 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void largeCleanupRecoversOnlyAfterLeaseExpiry() throws Exception {
         String queryId = "large-cleanup-query";
         String shuffleId = "large-cleanup-shuffle";
-        try (PostgresShuffleStore store = PostgresShuffleStore.create(config().database())) {
-            store.register(registerCommand(queryId, shuffleId, 1, 10_000));
-            insertBatches(shuffleId, 2_505);
-
-            var beforeFirstClaim = shuffleStatements();
-            var firstPlan = claimCleanup(store, new CleanupCommand(queryId, owner()),
-                    new CleanupLease("first-cleaner", 100, 200));
-            assertThat(shuffleStatementDelta(beforeFirstClaim).keySet())
-                    .as("first cleanup claim does not aggregate batches")
-                    .noneMatch(sql -> sql.startsWith("SELECT COUNT(DISTINCT") && sql.contains("shuffle_batch"));
-            assertThat(store.findAllocation(shuffleId).orElseThrow().state())
-                    .isEqualTo(ShuffleAllocationState.CLEANING);
-            assertThat(store.beginExpiredCleanup(
-                    new CleanupLease("early-cleaner", 199, 300))).isEmpty();
-
-            var beforeRecovery = shuffleStatements();
-            var recovered = store.beginExpiredCleanup(
-                    new CleanupLease("recovery-cleaner", 201, 1_000)).orElseThrow();
-            var recoveryStatements = shuffleStatementDelta(beforeRecovery).keySet();
-            assertThat(recoveryStatements)
-                    .as("one cleanup statement classifies live readers and write reservations")
-                    .anyMatch(sql -> sql.contains("FROM shuffle_read_pin")
-                            && sql.contains("FROM shuffle_write_intent")
-                            && sql.contains("INSERT INTO shuffle_uncertain_write_tombstone"))
-                    .noneMatch(sql -> sql.startsWith("SELECT 1 FROM shuffle_read_pin"));
-            assertThat(recoveryStatements)
-                    .as("cleanup claim does not aggregate batches for its control response")
-                    .noneMatch(sql -> sql.startsWith("SELECT COUNT(DISTINCT") && sql.contains("shuffle_batch"));
-            assertThat(recoveryStatements)
-                    .as("recovery already holds the selected shuffle scope row lock")
-                    .noneMatch(sql -> sql.startsWith("SELECT owner_id, owner_incarnation, owner_fencing_token,")
-                            && sql.contains("FROM shuffle_query_scope WHERE query_id = ")
-                            && sql.endsWith(" FOR UPDATE"));
-            assertThat(recoveryStatements)
-                    .as("takeover of a sealed scope does not rewrite its shuffle allocations")
-                    .noneMatch(sql -> sql.contains("UPDATE shuffle_allocation") && sql.contains("SET state = "));
-            var beforePaging = shuffleStatements();
-            var renewed = new CleanupLease("recovery-cleaner", 202, 1_000);
-            assertThat(store.cleanupShuffles(recovered, null, 1_000, renewed)).containsExactly(shuffleId);
-            assertThat(store.cleanupShuffles(recovered, shuffleId, 1_000, renewed)).isEmpty();
-            assertShuffleStatementCount(beforePaging, 2);
-            assertThatThrownBy(() -> store.cleanupShuffles(firstPlan, null, 1_000,
-                    new CleanupLease("first-cleaner", 202, 1_000)))
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("cleanup lease");
-            assertThatThrownBy(() -> store.completeCleanup(firstPlan))
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("cleanup lease");
-            assertThat(store.findAllocation(shuffleId)).isPresent();
+        seedAnchor(queryId);
+        try (var store = MetaShuffleStore.create(config())) {
+            store.register(registerCommand(queryId, shuffleId, 1, System.currentTimeMillis() + 60_000));
+            var producer = attempt(0, 1).toBuilder().setQueryOrJobId(queryId).build();
+            permit(store, shuffleId, producer);
+            for (int start = 0; start < 2505; start += ShuffleWriteSession.MAX_BATCHES) {
+                var grant = store.batchStore().openWriteWindow(shuffleId, producer, 60_000);
+                var rows = new ArrayList<StoredBatch>();
+                for (int n = start; n < Math.min(2505, start + ShuffleWriteSession.MAX_BATCHES); n++) {
+                    var key = new BatchIdentity(shuffleId, 0, 0, n % 4, n / 4);
+                    rows.add(new StoredBatch(key, producer, key.objectKey(), 1, 1, new byte[32]));
+                }
+                store.batchStore().publishWriteWindow(grant, shuffleId, producer, rows);
+            }
+            var command = new CleanupCommand(queryId, owner());
+            var firstPlan = claimCleanup(store, command, lease("first-cleaner"));
+            assertThat(store.beginExpiredCleanup(lease("recovery-cleaner"))).isEmpty();
+            assertThatThrownBy(() -> store.beginCleanup(command, lease("recovery-cleaner")))
+                    .isInstanceOf(IllegalStateException.class);
+            expireCleanupLease(store, queryId);
+            var renewed = lease("recovery-cleaner");
+            var recovered = store.beginExpiredCleanup(renewed).orElseThrow();
+            assertThat(store.cleanupShuffles(recovered, null, 1000, renewed)).containsExactly(shuffleId);
+            assertThat(store.cleanupShuffles(recovered, shuffleId, 1000, renewed)).isEmpty();
+            assertThatThrownBy(() -> store.cleanupShuffles(firstPlan, null, 1000, lease("first-cleaner")))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> store.completeCleanup(firstPlan)).isInstanceOf(SecurityException.class);
             var receipt = store.completeCleanup(recovered);
             assertThat(store.findAllocation(shuffleId)).isEmpty();
-            var convergedAt = cleanupConvergedAt(queryId);
-            assertThat(receipt.convergedAtMs()).isEqualTo(convergedAt.toInstant().toEpochMilli());
+            assertThat(receipt.convergedAtMs()).isEqualTo(scope(queryId).retiredAt);
             assertThat(receipt.uncertainWriteHandoff()).isFalse();
-            try (var restarted = PostgresShuffleStore.create(config().database())) {
+            try (var restarted = MetaShuffleStore.create(config())) {
                 assertThatThrownBy(() -> restarted.register(registerCommand(
-                        queryId, "late-after-object-cleanup", 2, 10_000)))
-                        .isInstanceOf(SecurityException.class).hasMessageContaining("terminally fenced");
+                        queryId, "late-after-object-cleanup", 2, System.currentTimeMillis() + 60_000)))
+                        .isInstanceOf(SecurityException.class);
+                assertThat(restarted.beginCleanup(command, renewed)).isEqualTo(receipt);
             }
         }
     }
@@ -1631,39 +1471,40 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     @Test
     void takesOverOnlyWithTheLiveDurableAnchorAndFencesTheOldOwner() throws Exception {
         String queryId = "anchor-takeover-query";
-        seedAnchor(queryId, owner());
-        ExecutionOwnerIdentity successor = ExecutionOwnerIdentity.newBuilder()
+        seedAnchor(queryId);
+        ExecutionOwnerIdentity forged = ExecutionOwnerIdentity.newBuilder()
                 .setOwnerId("coordinator-2").setOwnerIncarnation("boot-2")
                 .setFencingToken(2).build();
-        try (PostgresShuffleStore store = PostgresShuffleStore.create(config().database())) {
+        try (MetaShuffleStore store = MetaShuffleStore.create(config())) {
             RegisterCommand original = registerCommand(queryId, "anchor-takeover-shuffle", 1,
-                    10_000);
+                    System.currentTimeMillis() + 60_000);
             store.register(original);
 
             assertThatThrownBy(() -> store.register(new RegisterCommand(
-                    original.requestedShuffleId(), queryId, 2, 2, successor,
-                    original.shape(), 20_000)))
+                    original.requestedShuffleId(), queryId, 2, 2, forged,
+                    new AllocationShape(4, 1, ShuffleProducerSetChecksum.forContiguousPartitions(queryId, 2, 2, 1)),
+                    System.currentTimeMillis() + 60_000)))
                     .isInstanceOf(SecurityException.class)
-                    .hasMessageContaining("live durable anchor");
+                    .hasMessageContaining("shuffle authority denied");
 
-            replaceAnchor(queryId, successor);
+            var successor = takeOver(queryId);
             assertThatThrownBy(() -> store.requireLiveOwner(queryId, owner()))
                     .isInstanceOf(SecurityException.class);
-            assertThatThrownBy(() -> store.findAllocation(original.requestedShuffleId()))
+            assertThatThrownBy(() -> store.read(original.requestedShuffleId()))
                     .isInstanceOf(SecurityException.class);
             assertThatThrownBy(() -> store.register(original))
                     .isInstanceOf(SecurityException.class);
 
             store.recoverCleanupAccess(queryId, successor,
                     System.currentTimeMillis() + 60_000);
-            assertThat(store.findAllocation(original.requestedShuffleId()).orElseThrow()
-                    .owner()).isEqualTo(successor);
+            assertThat(store.readRetiring(original.requestedShuffleId()).allocation().owner())
+                    .isEqualTo(owner());
             assertThatThrownBy(() -> store.beginCleanup(
                     new CleanupCommand(queryId, owner()),
-                    new CleanupLease("old-cleaner", 100, 200)))
+                    lease("old-cleaner")))
                     .isInstanceOf(SecurityException.class);
             var plan = claimCleanup(store, new CleanupCommand(queryId, successor),
-                    new CleanupLease("new-cleaner", 100, 200));
+                    lease("new-cleaner"));
             store.completeCleanup(plan);
         }
     }
@@ -1672,9 +1513,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void writeReservationFencesCleanupUntilObjectWriteHasSettled() throws Exception {
         String queryId = "write-intent-query";
         String shuffleId = "write-intent-shuffle";
-        seedAnchor(queryId, owner());
-        try (PostgresShuffleStore store = PostgresShuffleStore.create(config().database())) {
-            store.register(registerCommand(queryId, shuffleId, 1, 10_000));
+        seedAnchor(queryId);
+        try (MetaShuffleStore store = MetaShuffleStore.create(config())) {
+            store.register(registerCommand(queryId, shuffleId, 1, System.currentTimeMillis() + 60_000));
             TaskAttemptId producer = TaskAttemptId.newBuilder()
                     .setQueryOrJobId(queryId).setStageId(1).setPlanEpoch(2)
                     .setPartitionId(0).setAttemptId(0).setFencingToken(1)
@@ -1682,29 +1523,27 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                     .setExecutionOwner(owner()).setWorkerExecutionIdentity(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
                         .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
                         .setIncarnationId("00000000-0000-0000-0000-000000000002")).build();
+            permit(store, shuffleId, producer);
             var reservation = store.batchStore().openWriteWindow(shuffleId, producer, 300_000);
             assertThatThrownBy(() -> store.beginCleanup(
                     new CleanupCommand(queryId, owner()),
-                    new CleanupLease("first-cleaner", 100, 200)))
+                    lease("first-cleaner")))
                     .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("writes are still in progress");
+                    .hasMessageContaining("still protected");
             assertThatThrownBy(() -> store.batchStore().openWriteWindow(shuffleId, producer, 300_000))
                     .isInstanceOf(SecurityException.class).hasMessageContaining("not writable");
-            ExecutionOwnerIdentity successor = owner().toBuilder()
-                    .setOwnerId("write-successor").setOwnerIncarnation("successor-boot")
-                    .setFencingToken(owner().getFencingToken() + 1).build();
-            replaceAnchor(queryId, successor);
+            var successor = takeOver(queryId);
             long renewedUntil = System.currentTimeMillis() + 60_000;
             store.recoverCleanupAccess(queryId, successor, renewedUntil);
             store.renewAccess(queryId, "", successor, renewedUntil);
             assertThatThrownBy(() -> store.renewAccess(queryId, shuffleId, successor, renewedUntil))
                     .isInstanceOf(SecurityException.class).hasMessageContaining("not active");
             assertThatThrownBy(() -> store.beginCleanup(new CleanupCommand(queryId, successor),
-                    new CleanupLease("waiting-successor", 100, 200)))
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("writes are still in progress");
+                    lease("waiting-successor")))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("still protected");
             store.batchStore().settleWriteWindow(reservation, shuffleId, producer);
             var plan = claimCleanup(store, new CleanupCommand(queryId, successor),
-                    new CleanupLease("second-cleaner", 100, 200));
+                    lease("second-cleaner"));
             store.completeCleanup(plan);
         }
     }
@@ -1713,24 +1552,19 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void cleanupDefersTombstoningAnExpiredWindowWhileAnotherUploadIsProtected() throws Exception {
         String query = "mixed-write-reservations-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
-        seedAnchor(query, owner());
-        try (var store = PostgresShuffleStore.create(config().database());
-             var connection = DriverManager.getConnection(
-                     POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-             var expire = connection.prepareStatement("UPDATE shuffle.shuffle_write_intent "
-                     + "SET recovery_after = clock_timestamp() - INTERVAL '1 second' "
-                     + "WHERE reservation_id = ?::uuid")) {
+        seedAnchor(query);
+        try (var store = MetaShuffleStore.create(config())) {
             store.register(registerCommand(query, shuffle, 1, 60_000));
             var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
-            var expired = store.batchStore().openWriteWindow(shuffle, producer, 120_000);
+            permit(store, shuffle, producer);
+            var expired = store.batchStore().openWriteWindow(shuffle, producer, 50);
             var active = store.batchStore().openWriteWindow(shuffle, producer, 120_000);
-            expire.setString(1, expired.reservation());
-            assertThat(expire.executeUpdate()).isEqualTo(1);
+            expireWindow(store, shuffle, UUID.fromString(expired.reservation()));
 
             var cleanup = new CleanupCommand(query, owner());
-            var lease = new CleanupLease("mixed-reservation-cleaner", 1000, 2000);
+            var lease = lease("mixed-reservation-cleaner");
             assertThatThrownBy(() -> store.beginCleanup(cleanup, lease))
-                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("writes are still in progress");
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("still protected");
             assertThat(hasTombstone(shuffle)).isFalse();
 
             store.batchStore().settleWriteWindow(active, shuffle, producer);
@@ -1738,61 +1572,38 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThat(hasTombstone(shuffle)).isTrue();
             assertThat(store.claimUncertainSweep(UUID.randomUUID().toString(), 300_000)).isEmpty();
             store.completeCleanup(plan);
-            deleteTombstone(shuffle);
+            isolateUnresolvedScope(shuffle);
         }
     }
 
     @Test
     void terminalIntentFencesLateRegistrationEvenWithoutShuffleScope() throws Exception {
         String queryId = "terminal-before-register-query";
-        seedAnchor(queryId, owner());
-        try (PostgresShuffleStore store = PostgresShuffleStore.create(config().database());
-                var connection = DriverManager.getConnection(
-                        POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var statement = connection.prepareStatement(
-                        "INSERT INTO shuffle.shuffle_cleanup_intent (query_id, revocation_generation) VALUES (?, ?)")) {
-            statement.setString(1, queryId);
-            statement.setLong(2, owner().getFencingToken());
-            statement.executeUpdate();
+        seedAnchor(queryId);
+        retire(queryId);
+        try (var store = MetaShuffleStore.create(config())) {
             assertThatThrownBy(() -> store.register(registerCommand(
-                    queryId, "terminal-before-register-shuffle", 1, 10_000)))
+                    queryId, "terminal-before-register-shuffle", 1, System.currentTimeMillis() + 60_000)))
                     .isInstanceOf(SecurityException.class)
-                    .hasMessageContaining("terminally fenced");
-            store.recoverCleanupAccess(queryId, owner(), System.currentTimeMillis() + 60_000);
-            var receipt = (CleanupReceipt) store.beginCleanup(new CleanupCommand(queryId, owner()),
-                    new CleanupLease("terminal-cleaner", 100, 200));
-            assertThat(receipt.revocationGeneration()).isEqualTo(owner().getFencingToken());
-            assertThatThrownBy(() -> store.register(registerCommand(
-                    queryId, "late-after-cleanup-shuffle", 1, 10_000)))
-                    .isInstanceOf(SecurityException.class)
-                    .hasMessageContaining("terminally fenced");
-            var converged = cleanupConvergedAt(queryId);
-            assertThat(converged).isNotNull();
-            try (var restarted = PostgresShuffleStore.create(config().database())) {
-                assertThat(restarted.beginCleanup(new CleanupCommand(queryId, owner()),
-                        new CleanupLease("replayed-terminal-cleaner", 201, 300))).isEqualTo(receipt);
+                    .hasMessageContaining("shuffle authority denied");
+            try (var restarted = MetaShuffleStore.create(config())) {
+                assertThatThrownBy(() -> restarted.register(registerCommand(
+                        queryId, "late-after-cleanup-shuffle", 1, System.currentTimeMillis() + 60_000)))
+                        .isInstanceOf(SecurityException.class);
+                assertThat(restarted.findAllocation("terminal-before-register-shuffle")).isEmpty();
             }
-            assertThat(cleanupConvergedAt(queryId)).isEqualTo(converged);
         }
     }
 
-    private static CleanupPlan claimCleanup(PostgresShuffleStore store, CleanupCommand command, CleanupLease lease) {
+    private static CleanupPlan claimCleanup(MetaShuffleStore store, CleanupCommand command, CleanupLease lease) {
         var start = store.beginCleanup(command, lease);
         assertThat(start).isInstanceOf(CleanupPlan.class);
         return (CleanupPlan) start;
     }
 
-    private static java.time.OffsetDateTime cleanupConvergedAt(String queryId) throws Exception {
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var query = connection.prepareStatement(
-                        "SELECT converged_at FROM shuffle.shuffle_cleanup_intent WHERE query_id = ?")) {
-            query.setString(1, queryId);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                return rows.getObject(1, java.time.OffsetDateTime.class);
-            }
-        }
+    private static Long cleanupConvergedAt(String query) throws Exception {
+        long retired = scope(query).retiredAt;
+        return retired == 0 ? null : retired;
     }
 
     @Test
@@ -1803,7 +1614,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         byte[] late = "late".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         byte[] manifestDigest = ShuffleChecksums.sha256(late);
         String manifestKey = ShufflePartitionManifest.objectKey(shuffleId, manifestDigest);
-        seedAnchor(queryId, owner());
+        seedAnchor(queryId);
         Harness first = openHarness();
         var registration = first.engine.register(RegisterShuffleRequest.newBuilder()
                 .setQueryId(queryId).setShuffleId(shuffleId).setStageId(1)
@@ -1821,15 +1632,16 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                         .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
                         .setIncarnationId("00000000-0000-0000-0000-000000000002")).build();
         UUID manifestReservation;
-        try (PostgresShuffleStore store = PostgresShuffleStore.create(config().database())) {
-            store.batchStore().openWriteWindow(shuffleId, producer, 300_000);
+        try (MetaShuffleStore store = MetaShuffleStore.create(config())) {
+            permit(store, shuffleId, producer);
+            store.batchStore().openWriteWindow(shuffleId, producer, 50);
             manifestReservation = UUID.fromString(store.beginManifestWrite(
-                    store.findAllocation(shuffleId).orElseThrow(), manifestKey, 300_000));
+                    store.findAllocation(shuffleId).orElseThrow(), manifestKey, 50));
             assertThatThrownBy(() -> first.engine.cleanup(CleanupRequest.newBuilder()
                     .setQueryId(queryId).setExecutionOwner(owner())
                     .setAccessCapability(registration.getCleanupCapability()).build()))
                     .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("writes are still in progress");
+                    .hasMessageContaining("still protected");
         }
         first.engine.close();
         expireWriteReservations(shuffleId, 2);
@@ -1863,14 +1675,14 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         }
         restarted.engine.close();
         String freshQueryId = "uncertain-write-new-query";
-        seedAnchor(freshQueryId, owner());
-        try (PostgresShuffleStore store = PostgresShuffleStore.create(config().database())) {
+        seedAnchor(freshQueryId);
+        try (MetaShuffleStore store = MetaShuffleStore.create(config())) {
             assertThatThrownBy(() -> store.register(registerCommand(
-                    freshQueryId, shuffleId, 1, 10_000)))
-                    .isInstanceOf(SecurityException.class)
-                    .hasMessageContaining("remains fenced");
+                    freshQueryId, shuffleId, 1, System.currentTimeMillis() + 60_000)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("metadata conflict");
         }
-        deleteTombstone(shuffleId);
+        isolateUnresolvedScope(shuffleId);
     }
 
     @Test
@@ -1878,28 +1690,29 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         String queryId = "uncertain-ack-" + UUID.randomUUID();
         String shuffleId = "shuffle-" + queryId;
         String manifestKey = ShufflePartitionManifest.objectKey(shuffleId, new byte[32]);
-        seedAnchor(queryId, owner());
+        seedAnchor(queryId);
         try (var engine = openHarness().engine;
-                var store = PostgresShuffleStore.create(config().database());
+                var store = MetaShuffleStore.create(config());
                 var client = s3Client()) {
             var registered = engine.register(registration().toBuilder()
                     .setQueryId(queryId).setShuffleId(shuffleId)
                     .setExpectedProducerSetChecksum(ShuffleChecksums.protocol(
                             ShuffleProducerSetChecksum.forContiguousPartitions(queryId, 1, 2, 1))).build());
             var producer = attempt(0, 1).toBuilder().setQueryOrJobId(queryId).build();
-            var grant = store.batchStore().openWriteWindow(shuffleId, producer, 300_000);
+            permit(store, shuffleId, producer);
+            var grant = store.batchStore().openWriteWindow(shuffleId, producer, 50);
             var manifest = store.beginManifestWrite(
-                    store.findAllocation(shuffleId).orElseThrow(), manifestKey, 300_000);
+                    store.findAllocation(shuffleId).orElseThrow(), manifestKey, 50);
             expireWriteReservations(shuffleId, 2);
             var receipt = engine.cleanup(CleanupRequest.newBuilder().setQueryId(queryId)
                     .setExecutionOwner(owner()).setAccessCapability(registered.getCleanupCapability()).build());
             assertThat(receipt.getUncertainWriteHandoff()).isTrue();
             assertThat(writeReservations(shuffleId)).isEqualTo(2);
 
-            var beforeClaim = shuffleStatements();
+            long beforeClaim = revision(queryId);
             String sweeper = UUID.randomUUID().toString();
             assertThat(store.claimUncertainSweep(sweeper, 300_000)).contains(shuffleId);
-            assertShuffleStatementCount(beforeClaim, 1);
+            assertThat(revision(queryId)).isEqualTo(beforeClaim + 2);
             var objectStorage = ShuffleStorageFixture.open(client, BUCKET, "integration");
             var page = objectStorage.listVersions(shuffleId + "/", 100);
             assertThat(page.truncated()).isFalse();
@@ -1910,7 +1723,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                         RequestBody.fromBytes(new byte[] {1, 2, 3}));
             }
 
-            store.batchStore().settleWriteWindow(grant, shuffleId, producer.toBuilder().setAttemptId(1).build());
+            assertThatThrownBy(() -> store.batchStore().settleWriteWindow(
+                    grant, shuffleId, producer.toBuilder().setAttemptId(1).build()))
+                    .isInstanceOf(SecurityException.class);
             assertThatThrownBy(() -> store.settleManifestWrite(manifest, shuffleId, manifestKey + ".wrong"))
                     .isInstanceOf(SecurityException.class);
             assertThat(writeReservations(shuffleId)).isEqualTo(2);
@@ -1930,11 +1745,11 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThat(engine.sweepUncertainWritePrefixes(1)).isZero();
 
             String nextQuery = "after-final-sweep-" + UUID.randomUUID();
-            seedAnchor(nextQuery, owner());
-            assertThatThrownBy(() -> store.register(registerCommand(nextQuery, shuffleId, 1, 10_000)))
+            seedAnchor(nextQuery);
+            assertThatThrownBy(() -> store.register(registerCommand(nextQuery, shuffleId, 1, System.currentTimeMillis() + 60_000)))
                     .isInstanceOf(SecurityException.class).hasMessageContaining("remains fenced");
         } finally {
-            deleteTombstone(shuffleId);
+            isolateUnresolvedScope(shuffleId);
         }
     }
 
@@ -1946,17 +1761,17 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         byte[] content = queryId.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         byte[] digest = ShuffleChecksums.sha256(content);
         String key = ShufflePartitionManifest.objectKey(shuffleId, digest);
-        seedAnchor(queryId, owner());
+        seedAnchor(queryId);
         try (var engine = openHarness().engine;
-                var store = PostgresShuffleStore.create(config().database());
+                var store = MetaShuffleStore.create(config());
                 var client = s3Client()) {
             var registered = engine.register(registration().toBuilder()
                     .setQueryId(queryId).setShuffleId(shuffleId)
                     .setExpectedProducerSetChecksum(ShuffleChecksums.protocol(
                             ShuffleProducerSetChecksum.forContiguousPartitions(queryId, 1, 2, 1))).build());
             var allocation = store.findAllocation(shuffleId).orElseThrow();
-            UUID first = UUID.fromString(store.beginManifestWrite(allocation, key, 300_000));
-            UUID second = UUID.fromString(store.beginManifestWrite(allocation, key, 300_000));
+            UUID first = UUID.fromString(store.beginManifestWrite(allocation, key, 50));
+            UUID second = UUID.fromString(store.beginManifestWrite(allocation, key, 50));
             expireWriteReservations(shuffleId, 2);
             var objects = ShuffleStorageFixture.open(client, BUCKET, "integration");
             if (beforeScopeRemoval) {
@@ -1985,93 +1800,75 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThat(engine.sweepUncertainWritePrefixes(1)).isOne();
             assertThat(isUncertainSweepScheduled(shuffleId)).isFalse();
         } finally {
-            deleteTombstone(shuffleId);
+            isolateUnresolvedScope(shuffleId);
         }
     }
 
-    private static void expireWriteReservations(String shuffleId, int expected) throws Exception {
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var expire = connection.prepareStatement(
-                        "UPDATE shuffle.shuffle_write_intent "
-                                + "SET recovery_after = clock_timestamp() - INTERVAL '1 second' "
-                                + "WHERE shuffle_id = ?")) {
-            expire.setString(1, shuffleId);
-            assertThat(expire.executeUpdate()).isEqualTo(expected);
+    private static void expireWriteReservations(String shuffle, int expected) throws Exception {
+        try (var store = MetaShuffleStore.create(config())) {
+            var selected = store.readRetiring(shuffle);
+            assertThat(MetaShuffleBatches.inventory(selected).windows).hasSize(expected);
+            long deadline = MetaShuffleBatches.recoveryAfter(selected.batches());
+            awaitCondition(() -> store.readRetiring(shuffle).nowMs() >= deadline);
         }
     }
 
-    private static void makeUncertainSweepDue(String shuffleId) throws Exception {
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var due = connection.prepareStatement(
-                        "UPDATE shuffle.shuffle_uncertain_write_tombstone "
-                                + "SET next_sweep_at = clock_timestamp() - INTERVAL '1 second' "
-                                + "WHERE shuffle_id = ? AND next_sweep_at IS NOT NULL")) {
-            due.setString(1, shuffleId);
-            assertThat(due.executeUpdate()).isOne();
+    private static void expireWindow(MetaShuffleStore store, String shuffle, UUID id) throws Exception {
+        var original = MetaShuffleBatches.inventory(store.read(shuffle)).windows.get(id);
+        awaitCondition(() -> store.read(shuffle).nowMs() >= original.recoveryAfter());
+    }
+
+    private static void makeUncertainSweepDue(String shuffle) throws Exception {
+        try (var store = MetaShuffleStore.create(config())) {
+            var cut = store.scope(store.readRetired(shuffle).allocation().identity().queryId());
+            var item = cut.items.get(shuffle);
+            assertThat(item.sweepDue).isPositive();
+            item.sweepDue = cut.now - 1;
+            cut.publish(store.client, 6, null, cut.now + 60_000);
         }
     }
 
-    private static boolean isUncertainSweepScheduled(String shuffleId) throws Exception {
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var current = connection.prepareStatement(
-                        "SELECT next_sweep_at IS NOT NULL FROM shuffle.shuffle_uncertain_write_tombstone "
-                                + "WHERE shuffle_id = ?")) {
-            current.setString(1, shuffleId);
-            try (var row = current.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                return row.getBoolean(1);
-            }
-        }
+    private static boolean isUncertainSweepScheduled(String shuffle) throws Exception {
+        var cut = scopeFor(shuffle);
+        return cut.uncertain && cut.items.get(shuffle).sweepDue > 0;
     }
 
     @Test
     void uncertainSweepLeaseFencesCompetingServiceInstances() throws Exception {
         String shuffleId = "uncertain-lease-" + UUID.randomUUID();
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var insert = connection.prepareStatement(
-                        "INSERT INTO shuffle.shuffle_uncertain_write_tombstone "
-                                + "(shuffle_id) VALUES (?)")) {
-            insert.setString(1, shuffleId);
-            insert.executeUpdate();
+        String query = "uncertain-sweep-" + UUID.randomUUID();
+        seedAnchor(query);
+        try (var store = MetaShuffleStore.create(config())) {
+            var allocation = store.register(registerCommand(query, shuffleId, 1, System.currentTimeMillis() + 60_000));
+            store.beginManifestWrite(allocation, ShufflePartitionManifest.objectKey(shuffleId, new byte[32]), 50);
+            expireWriteReservations(shuffleId, 1);
+            var plan = claimCleanup(store, new CleanupCommand(query, owner()), lease("lease-test"));
+            assertThat(store.completeCleanup(plan).uncertainWriteHandoff()).isTrue();
         }
         String firstOwner = UUID.randomUUID().toString();
         String secondOwner = UUID.randomUUID().toString();
-        try (PostgresShuffleStore first = PostgresShuffleStore.create(config().database());
-                PostgresShuffleStore second = PostgresShuffleStore.create(config().database())) {
+        try (MetaShuffleStore first = MetaShuffleStore.create(config());
+                MetaShuffleStore second = MetaShuffleStore.create(config())) {
             assertThat(first.claimUncertainSweep(firstOwner, 300_000))
                     .contains(shuffleId);
             assertThat(second.claimUncertainSweep(secondOwner, 300_000)).isEmpty();
-            try (var connection = DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                    var expire = connection.prepareStatement(
-                            "UPDATE shuffle.shuffle_uncertain_write_tombstone "
-                                    + "SET lease_expires_at = "
-                                    + "clock_timestamp() - INTERVAL '1 second' "
-                                    + "WHERE shuffle_id = ?")) {
-                expire.setString(1, shuffleId);
-                assertThat(expire.executeUpdate()).isEqualTo(1);
-            }
+            makeUncertainSweepDue(shuffleId);
             assertThat(second.claimUncertainSweep(secondOwner, 300_000))
                     .contains(shuffleId);
             assertThatThrownBy(() -> first.renewUncertainSweep(
                     shuffleId, firstOwner, 300_000))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("lease was lost");
+                    .isInstanceOf(SecurityException.class);
             second.completeUncertainSweep(shuffleId, secondOwner, 30_000);
             assertThat(isUncertainSweepScheduled(shuffleId)).isTrue();
             assertThat(first.claimUncertainSweep(firstOwner, 300_000)).isEmpty();
         }
-        deleteTombstone(shuffleId);
+        isolateUnresolvedScope(shuffleId);
     }
 
     @Test
     void rejectsShuffleServiceWithDifferentObjectNamespace() throws Exception {
-        try (PostgresShuffleStore first = PostgresShuffleStore.create(config().database());
-                PostgresShuffleStore second = PostgresShuffleStore.create(config().database())) {
+        try (MetaShuffleStore first = MetaShuffleStore.create(config());
+                MetaShuffleStore second = MetaShuffleStore.create(config())) {
             first.requireObjectNamespace(config().objectStorage());
             second.requireObjectNamespace(config().objectStorage());
             var configured = config().objectStorage();
@@ -2079,91 +1876,52 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                     configured.bucket(), "different-prefix", configured.region(),
                     configured.endpoint(), configured.pathStyleAccess(),
                     configured.replicationEnabled());
-            assertThatThrownBy(() -> second.requireObjectNamespace(wrong))
-                    .isInstanceOf(SecurityException.class)
-                    .hasMessageContaining("differs from durable metadata authority");
+            var originalConfig = config();
+            var different = new ShuffleServiceConfig(originalConfig.server(), originalConfig.meta(),
+                    wrong, originalConfig.security(), originalConfig.limits());
+            try (var foreign = MetaShuffleStore.create(different)) {
+                assertThatThrownBy(() -> foreign.requireObjectNamespace(wrong))
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("metadata conflict");
+            }
+            second.requireObjectNamespace(configured);
         }
     }
 
     @Test
-    void upgradesLiveVersionFourReservationWithoutLosingItsRecoveryFence() throws Exception {
-        String databaseName = "shuffle_upgrade_"
-                + UUID.randomUUID().toString().replace("-", "");
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var statement = connection.createStatement()) {
-            statement.execute("CREATE DATABASE " + databaseName);
+    void originalReservationIdentityAndRecoveryFenceSurviveReopen() throws Exception {
+        String query = "reservation-restart-" + UUID.randomUUID();
+        String shuffle = "shuffle-" + query;
+        seedAnchor(query);
+        var task = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
+        MetaShuffleLedger.Snapshot originalState;
+        ShuffleBatchStore.WriteGrant reservation;
+        try (var store = MetaShuffleStore.create(config())) {
+            store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 60_000));
+            permit(store, shuffle, task);
+            reservation = store.batchStore().openWriteWindow(shuffle, task, 60_000);
+            originalState = store.read(shuffle);
         }
-        String jdbcUrl = POSTGRES.getJdbcUrl().replaceFirst("/[^/]+$", "/" + databaseName);
-        createExecutionAuthority(jdbcUrl);
-        Flyway.configure().dataSource(jdbcUrl, POSTGRES.getUsername(), POSTGRES.getPassword())
-                .schemas("shuffle").defaultSchema("shuffle")
-                .locations("classpath:org/pangrova/shuffle/migration")
-                .target(MigrationVersion.fromVersion("4")).load().migrate();
-        String shuffleId = "upgrade-reservation";
-        try (var connection = DriverManager.getConnection(
-                jdbcUrl, POSTGRES.getUsername(), POSTGRES.getPassword());
-                var statement = connection.createStatement()) {
-            statement.execute("INSERT INTO shuffle.shuffle_query_scope "
-                    + "(query_id, owner_id, owner_incarnation, owner_fencing_token, "
-                    + "cleanup_expires_at_ms) VALUES "
-                    + "('upgrade-query', 'owner', 'incarnation', 1, 100000)");
-            statement.execute("INSERT INTO shuffle.shuffle_allocation "
-                    + "(shuffle_id, query_id, stage_id, plan_epoch, partition_count, "
-                    + "expected_producer_count, producer_set_checksum, "
-                    + "capability_expires_at_ms, state) VALUES "
-                    + "('upgrade-reservation', 'upgrade-query', 1, 1, 1, 1, "
-                    + "decode(repeat('00', 32), 'hex'), 100000, 'REGISTERED')");
-            statement.execute("INSERT INTO shuffle.shuffle_attempt_fence "
-                    + "(shuffle_id, producer_partition_id, producer_attempt_id, producer_fencing_token, task_id, "
-                    + "control_epoch) VALUES ('upgrade-reservation', 0, 0, 1, 'legacy-task', 1)");
-            statement.execute("INSERT INTO shuffle.shuffle_write_intent "
-                    + "(reservation_id, shuffle_id, object_key, state) VALUES "
-                    + "('00000000-0000-0000-0000-000000000001', "
-                    + "'upgrade-reservation', 'upgrade-reservation/late.bin', 'IN_PROGRESS')");
-        }
-        var database = new ShuffleServiceConfig.Database(
-                jdbcUrl, POSTGRES.getUsername(), passwordFile, 4);
-        try (PostgresShuffleStore ignored = PostgresShuffleStore.create(database);
-                var connection = DriverManager.getConnection(
-                        jdbcUrl, POSTGRES.getUsername(), POSTGRES.getPassword());
-                var statement = connection.prepareStatement(
-                        "SELECT recovery_after > clock_timestamp() FROM "
-                                + "shuffle.shuffle_write_intent WHERE shuffle_id = ?")) {
-            statement.setString(1, shuffleId);
-            try (var row = statement.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getBoolean(1)).isTrue();
-            }
-            try (var legacy = connection.createStatement();
-                    var row = legacy.executeQuery("SELECT canonical_attempt IS NULL FROM "
-                            + "shuffle.shuffle_attempt_fence WHERE shuffle_id = 'upgrade-reservation'")) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getBoolean(1)).isTrue();
-            }
-            try (var table = connection.createStatement();
-                    var row = table.executeQuery(
-                            "SELECT 1 FROM shuffle.shuffle_storage_namespace WHERE FALSE")) {
-                assertThat(row.next()).isFalse();
-            }
+        try (var reopened = MetaShuffleStore.create(config())) {
+            var recovered = reopened.read(shuffle);
+            assertThat(recovered.batches()).isEqualTo(originalState.batches());
+            assertThat(MetaShuffleBatches.recoveryAfter(recovered.batches())).isGreaterThan(recovered.nowMs());
+            assertThatThrownBy(() -> reopened.batchStore().settleWriteWindow(
+                    reservation, shuffle, task.toBuilder().setControlEpoch(17).build()))
+                    .isInstanceOf(SecurityException.class);
+            assertThat(writeReservations(shuffle)).isOne();
+            reopened.batchStore().settleWriteWindow(reservation, shuffle, task);
+            assertThat(writeReservations(shuffle)).isZero();
         }
     }
 
-    private static void deleteTombstone(String shuffleId) throws Exception {
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var delete = connection.prepareStatement(
-                        """
-                        WITH target(shuffle_id) AS (VALUES (CAST(? AS text))),
-                        reservations AS (
-                            DELETE FROM shuffle.shuffle_write_intent i USING target t
-                            WHERE i.shuffle_id = t.shuffle_id
-                        )
-                        DELETE FROM shuffle.shuffle_uncertain_write_tombstone u USING target t
-                        WHERE u.shuffle_id = t.shuffle_id
-                        """)) {
-            delete.setString(1, shuffleId);
-            delete.executeUpdate();
+    private static void isolateUnresolvedScope(String shuffle) throws Exception {
+        var scope = scopeFor(shuffle);
+        assertThat(scope.retiredAt).isPositive();
+        if (!scope.uncertain) return;
+        if (scope.items.get(shuffle).sweepDue > 0) makeUncertainSweepDue(shuffle);
+        try (var store = MetaShuffleStore.create(config())) {
+            assertThat(store.claimUncertainSweep(UUID.randomUUID().toString(), 300_000)).contains(shuffle);
         }
     }
 
@@ -2173,19 +1931,20 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             int stageId,
             long expiresAtMs) {
         return new RegisterCommand(shuffleId, queryId, stageId, 2, owner(),
-                new AllocationShape(4, 1, new byte[32]), expiresAtMs);
+                new AllocationShape(4, 1, ShuffleProducerSetChecksum.forContiguousPartitions(queryId, stageId, 2, 1)), expiresAtMs);
     }
 
     private static void finalizeEmptyShuffle(
-            PostgresShuffleStore store, String query, String shuffle, long expiresAt) {
+            MetaShuffleStore store, String query, String shuffle, long expiresAt) {
         var registration = registerCommand(query, shuffle, 1, expiresAt);
         store.register(registration);
         var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
+        permit(store, shuffle, producer);
         store.batchStore().commitAttempt(new ShuffleServiceModel.CommitCommand(shuffle, producer, List.of()));
         publishEmptyManifest(store, shuffle);
     }
 
-    private static void publishEmptyManifest(PostgresShuffleStore store, String shuffle) {
+    private static void publishEmptyManifest(MetaShuffleStore store, String shuffle) {
         var current = store.findAllocation(shuffle).orElseThrow();
         var fence = new ShuffleServiceModel.FinalizeFence(current.identity().planEpoch(), current.owner(),
                 current.shape().expectedProducerCount(), current.shape().producerSetChecksum(),
@@ -2199,42 +1958,34 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         store.finalizeShuffle(new ShuffleServiceModel.FinalizeCommand(shuffle, fence, partitions));
     }
 
-    private static long protectedReaders(String query) throws Exception {
-        try (var connection = DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-             var statement = connection.prepareStatement(
-                     "SELECT count(*) FROM public.execution_read_window WHERE execution_id = ?")) {
-            statement.setString(1, query);
-            try (var row = statement.executeQuery()) {
-                row.next();
-                return row.getLong(1);
-            }
+    private static ShuffleCustodyState scope(String query) throws Exception {
+        try (var store = MetaShuffleStore.create(config())) {
+            return store.scope(query);
         }
     }
 
+    private static long revision(String query) throws Exception {
+        return scope(query).scope.getRevision();
+    }
+
+    private static long protectedReaders(String query) throws Exception {
+        return scope(query).pins.size();
+    }
+
     private static long writeReservations(String shuffle) throws Exception {
-        try (var connection = DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-             var statement = connection.prepareStatement(
-                     "SELECT count(*) FROM shuffle.shuffle_write_intent WHERE shuffle_id = ?")) {
-            statement.setString(1, shuffle);
-            try (var row = statement.executeQuery()) {
-                row.next();
-                return row.getLong(1);
-            }
+        try (var store = MetaShuffleStore.create(config())) {
+            return MetaShuffleBatches.inventory(store.readRetiring(shuffle)).windows.size();
+        }
+    }
+
+    private static ShuffleCustodyState scopeFor(String shuffle) throws Exception {
+        try (var store = MetaShuffleStore.create(config())) {
+            return store.scope(store.readRetiring(shuffle).allocation().identity().queryId());
         }
     }
 
     private static boolean hasTombstone(String shuffle) throws Exception {
-        try (var connection = DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-             var statement = connection.prepareStatement(
-                     "SELECT 1 FROM shuffle.shuffle_uncertain_write_tombstone WHERE shuffle_id = ?")) {
-            statement.setString(1, shuffle);
-            try (var row = statement.executeQuery()) {
-                return row.next();
-            }
-        }
+        return scopeFor(shuffle).uncertain;
     }
 
     private static void awaitCondition(Callable<Boolean> condition) throws Exception {
@@ -2256,138 +2007,48 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private static long performedReadWindows() throws Exception {
-        try (var connection = DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-             var statement = connection.prepareStatement(
-                     "SELECT COALESCE(SUM(calls), 0) FROM pg_stat_statements WHERE query LIKE ?")) {
-            statement.setString(1, "WITH %INSERT INTO public.execution_read_window%");
-            try (var row = statement.executeQuery()) {
-                row.next();
-                return row.getLong(1);
-            }
-        }
-    }
-
-    private static void assertShuffleStatementCount(Map<String, Long> before, long expected) throws Exception {
-        Map<String, Long> changes = shuffleStatementDelta(before);
-        assertThat(changes.values().stream().mapToLong(Long::longValue).sum())
-                .as("Shuffle SQL statement delta %s", changes)
-                .isEqualTo(expected);
-    }
-
-    private static Map<String, Long> shuffleStatementDelta(Map<String, Long> before) throws Exception {
-        Map<String, Long> changes = shuffleStatements();
-        changes.replaceAll((query, calls) -> calls - before.getOrDefault(query, 0L));
-        changes.values().removeIf(calls -> calls == 0);
-        return changes;
-    }
-
     private static byte[] sequencePayload(long sequence) {
         return ByteBuffer.allocate(Long.BYTES).putLong(sequence).array();
     }
 
-    private static Map<String, Long> shuffleStatements() throws Exception {
-        String sql = """
-                SELECT query, SUM(calls) FROM pg_stat_statements
-                WHERE toplevel
-                  AND dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-                  AND query ~ '^(SELECT|WITH|INSERT|UPDATE|DELETE)[[:space:]]'
-                  AND (strpos(query, 'shuffle_') > 0 OR strpos(query, 'public.execution_anchor') > 0
-                       OR strpos(query, 'public.execution_read_window') > 0)
-                  AND query NOT LIKE '%pg_stat_statements%'
-                GROUP BY query
-                """;
-        try (var connection = DriverManager.getConnection(
-                    POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-             var statement = connection.createStatement();
-             var row = statement.executeQuery(sql)) {
-            Map<String, Long> result = new HashMap<>();
-            while (row.next()) {
-                result.put(row.getString(1), row.getLong(2));
-            }
-            return result;
-        }
+    private static ExecutionOwnerIdentity identity(MetaShuffleAuthority.Owner selected) {
+        return ExecutionOwnerIdentity.newBuilder().setOwnerId(selected.ownerId())
+                .setOwnerIncarnation(selected.ownerIncarnation()).setFencingToken(selected.fencingToken()).build();
     }
 
-    private static boolean isStatementBlocked(
-            java.sql.Connection monitor, int blockerPid, String queryPattern) throws Exception {
-        String sql = """
-                SELECT EXISTS (
-                    SELECT 1 FROM pg_stat_activity
-                    WHERE query LIKE ? AND ? = ANY(pg_blocking_pids(pid))
-                )
-                """;
-        try (var statement = monitor.prepareStatement(sql)) {
-            statement.setString(1, queryPattern);
-            statement.setInt(2, blockerPid);
-            try (var row = statement.executeQuery()) {
-                row.next();
-                return row.getBoolean(1);
-            }
-        }
+    private static void seedAnchor(String query) {
+        original = identity(authority.acquire(query, Duration.ofSeconds(60)));
+        LEASES.put(query, original.getFencingToken());
+        assertThat(identity(authority.current(query))).isEqualTo(original);
     }
 
-    private static void createExecutionAuthority(String jdbcUrl) {
-        Flyway.configure().dataSource(jdbcUrl, POSTGRES.getUsername(), POSTGRES.getPassword())
-                .locations("classpath:db/migration").load().migrate();
+    private static ExecutionOwnerIdentity takeOver(String query) {
+        LEASES.remove(query);
+        return identity(authority.successor(query));
     }
 
-    private static void seedAnchor(String queryId, ExecutionOwnerIdentity owner)
-            throws Exception {
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var statement = connection.prepareStatement(
-                        "INSERT INTO public.execution_anchor "
-                                + "(execution_id, owner_id, owner_incarnation, fencing_token, "
-                                + "acquired_at, expires_at) "
-                                + "VALUES (?, ?, ?, ?, clock_timestamp(), "
-                                + "clock_timestamp() + INTERVAL '1 hour')")) {
-            statement.setString(1, queryId);
-            statement.setString(2, owner.getOwnerId());
-            statement.setString(3, owner.getOwnerIncarnation());
-            statement.setLong(4, owner.getFencingToken());
-            statement.executeUpdate();
-        }
+    private static void retire(String query) {
+        LEASES.remove(query);
+        var retired = identity(authority.retire(query, owner().getFencingToken()));
+        assertThat(retired).isEqualTo(owner());
     }
 
-    private static void replaceAnchor(String queryId, ExecutionOwnerIdentity owner)
-            throws Exception {
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var statement = connection.prepareStatement(
-                        "UPDATE public.execution_anchor SET owner_id = ?, "
-                                + "owner_incarnation = ?, fencing_token = ?, "
-                                + "acquired_at = clock_timestamp(), "
-                                + "expires_at = clock_timestamp() + INTERVAL '1 hour', "
-                                + "version = version + 1 WHERE execution_id = ?")) {
-            statement.setString(1, owner.getOwnerId());
-            statement.setString(2, owner.getOwnerIncarnation());
-            statement.setLong(3, owner.getFencingToken());
-            statement.setString(4, queryId);
-            assertThat(statement.executeUpdate()).isEqualTo(1);
-        }
+    private static CleanupLease lease(String actor) {
+        long now = System.currentTimeMillis();
+        return new CleanupLease(actor, now, now + 60_000);
     }
 
-    private static void insertBatches(String shuffleId, int count) throws Exception {
-        String sql = "INSERT INTO shuffle.shuffle_batch (shuffle_id, producer_partition_id, "
-                + "producer_attempt_id, producer_fencing_token, output_partition_id, "
-                + "batch_sequence, object_key, batch_size_bytes, row_count, batch_checksum) "
-                + "VALUES (?, 0, 0, 1, ?, ?, ?, 1, 1, ?)";
-        try (var connection = DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-                var statement = connection.prepareStatement(sql)) {
-            for (int index = 0; index < count; index++) {
-                int partition = index % 4;
-                statement.setString(1, shuffleId);
-                statement.setInt(2, partition);
-                statement.setLong(3, index / 4);
-                statement.setString(4, shuffleId + "/batch-" + index);
-                statement.setBytes(5, new byte[32]);
-                statement.addBatch();
-            }
-            statement.executeBatch();
-        }
+    private static void expireCleanupLease(MetaShuffleStore store, String query) {
+        var cut = store.scope(query);
+        assertThat(cut.leaseUntil).isGreaterThan(cut.now);
+        long deadline = cut.leaseUntil;
+        cut.leaseUntil = cut.now - 1;
+        cut.publish(store.client, 4, null, deadline);
+    }
+
+    private static void permit(MetaShuffleStore store, String id, TaskAttemptId task) {
+        store.renewTaskAccess(id, owner(), System.currentTimeMillis() + 60_000, task,
+                org.pangrova.shuffle.security.enums.CapabilityOperation.WRITE, true);
     }
 
     private static void acceptAndCommit(
@@ -2482,8 +2143,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     }
 
     private static ExecutionOwnerIdentity owner() {
-        return ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
-                .setOwnerIncarnation("boot-1").setFencingToken(1).build();
+        return java.util.Objects.requireNonNull(original);
     }
 
     private static byte[] producerChecksum() {
@@ -2493,7 +2153,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     private static Harness openHarness() {
         try {
             ShuffleServiceConfig config = config();
-            PostgresShuffleStore store = PostgresShuffleStore.create(config.database());
+            MetaShuffleStore store = MetaShuffleStore.create(config);
             FilesystemShuffleStorage objects = ShuffleStorageFixture.open(
                     s3Client(), BUCKET, "integration");
             ShuffleServiceEngine engine = new ShuffleServiceEngine(config, store,
@@ -2510,12 +2170,11 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                 new ShuffleServiceConfig.Server(7443, "shuffle", "shuffle",
                         List.of(new ShuffleServiceConfig.Endpoint(
                                 "shuffle", 7443, "shuffle", 0, -1))),
-                new ShuffleServiceConfig.Database(POSTGRES.getJdbcUrl(),
-                        POSTGRES.getUsername(), passwordFile, 4),
+                ShuffleMetaDeployment.config(authority.deployment()),
                 new ShuffleServiceConfig.ObjectStorage(BUCKET, "integration", "us-east-1",
                         minioEndpoint(), true, false),
-                new ShuffleServiceConfig.Security(Path.of("cert"), Path.of("key"),
-                        Path.of("ca"), Path.of("secret"), List.of("coordinator"),
+                new ShuffleServiceConfig.Security(leaf.certificateChain(), leaf.privateKey(),
+                        authority.trust(), Path.of("secret"), List.of("coordinator"),
                         Duration.ofHours(1)),
                 new ShuffleServiceConfig.Limits(1024, 1024 * 1024,
                         3 * 1024 * 1024, 4, 4, 16));

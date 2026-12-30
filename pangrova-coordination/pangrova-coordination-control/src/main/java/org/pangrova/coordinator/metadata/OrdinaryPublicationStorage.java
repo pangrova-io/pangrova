@@ -204,6 +204,43 @@ public final class OrdinaryPublicationStorage {
     static ObjectLocation exactManagedLocation(CatalogDescriptor catalog,
             org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment, String tenant, String datasetUri,
             String exactScope, SecretResolver secrets) {
+        var location = managedLocation(catalog, deployment, datasetUri, () -> {
+            var properties = catalog.properties();
+            var provider = StorageObjectScope.requireRemoteProvider(datasetUri);
+            String prefix = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".";
+            var credentials = new HashMap<String, String>();
+            credentials.put("access-key-id", secret(secrets, properties, prefix + "access-key", tenant));
+            credentials.put("secret-access-key", secret(secrets, properties, prefix + "secret-key", tenant));
+            String token = properties.getOrDefault(prefix + "security-token", "");
+            if (!token.isEmpty()) credentials.put("session-token", SecretTemplates.resolve(secrets, token, tenant));
+            return credentials;
+        });
+        if (!exactScope.equals(location.revisionScopeSha256())) {
+            throw new IllegalArgumentException("Ordinary final metadata differs from its original exact provider");
+        }
+        return location;
+    }
+
+    /** Derive the exact deployment namespace without resolving or transmitting secrets. */
+    public static String ordinaryScope(CatalogDescriptor catalog,
+            org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Issued original) {
+        if (!original.matchesCatalog(catalog.sourceDeclaration())) {
+            throw new IllegalArgumentException("Ordinary file differs from its original Catalog declaration");
+        }
+        return managedLocation(catalog, original.deployment(), original.source().datasetUri(), Map::of)
+                .revisionScopeSha256();
+    }
+
+    /** Resolve a fresh definition under the same exclusive deployed warehouse as its later data files. */
+    public static String declarationScope(CatalogDescriptor catalog, String datasetUri) {
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(catalog.name(),
+                catalog.incarnationId(), catalog.revision());
+        return managedLocation(catalog, deployment, datasetUri, Map::of).revisionScopeSha256();
+    }
+
+    private static ObjectLocation managedLocation(CatalogDescriptor catalog,
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
+            String datasetUri, Supplier<Map<String, String>> credentials) {
         if (!catalog.name().equals(deployment.catalog()) || !catalog.incarnationId().equals(deployment.incarnation())
                 || catalog.revision() != deployment.revision()) {
             throw new IllegalArgumentException("Ordinary final metadata differs from its original Catalog");
@@ -220,18 +257,9 @@ public final class OrdinaryPublicationStorage {
             options = CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties);
         }
         StorageObjectScope.object(scheme, properties.get("warehouse"), datasetUri);
-        var credentials = new HashMap<String, String>();
-        credentials.put("access-key-id", secret(secrets, properties, prefix + "access-key", tenant));
-        credentials.put("secret-access-key", secret(secrets, properties, prefix + "secret-key", tenant));
-        String token = properties.getOrDefault(prefix + "security-token", "");
-        if (!token.isEmpty()) credentials.put("session-token", SecretTemplates.resolve(secrets, token, tenant));
-        var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, provider,
+        return ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, provider,
                 datasetUri, properties.get(prefix + "endpoint"), properties.get(prefix + "region"),
-                credentials, options);
-        if (!exactScope.equals(location.revisionScopeSha256())) {
-            throw new IllegalArgumentException("Ordinary final metadata differs from its original exact provider");
-        }
-        return location;
+                credentials.get(), options);
     }
 
     private static String secret(SecretResolver secrets, Map<String, String> properties, String key, String tenant) {

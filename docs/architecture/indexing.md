@@ -5,9 +5,11 @@ description: "Index contracts, build and maintenance paths, and pruning boundari
 
 # Indexing Architecture
 
-> **Accuracy scope.** This is a living architecture document. JVM file-pruning
-> indexes and durable Native retrieval artifacts are implemented paths; lifecycle,
-> provider, and maintenance items explicitly marked remaining are target design.
+> **Scope.** The managed Iceberg path exposes index declarations and a
+> publication command for local scalar mappings. The full SQL build,
+> remote custody, recovery and Native retrieval paths below describe
+> requirements for enabling those capabilities. A declaration alone
+> provides no evidence of a completed build or a pruned scan.
 
 ## Index storage
 
@@ -26,12 +28,21 @@ a row filter, or unauthorized or masked build columns. SHOW INDEXES reads
 active declarations from the selected table. DROP retains the original
 identity, so a new declaration with that name cannot accept the old receipt.
 
-A BUILDING result confirms the declaration only. This path does not yet
-dispatch a physical build, publish an artifact, or authorize pruning.
-SHOW INDEXES WITH STATUS restricts coverage details. Format-specific
-publication requires its own authority and is unavailable on this path.
-Artifact jobs, manifests and mappings still have separate persistence
-dependencies. Payload bytes remain in object storage.
+A BUILDING result confirms the declaration only. A managed Iceberg scalar
+publisher must present the last accepted build claim revision, matching
+Coordinator enrollment, directory revision, source snapshot and complete
+ordered mapping transcript. MetaServer verifies current ALTER and SELECT
+authority, the source head and the manifest digest. It stores the immutable
+generation and advances its active pointer in one Raft operation. This local
+publication command accepts up to 2,048 mappings within 384 KiB. It does
+not accept remote object revisions or Native retrieval segments.
+
+SHOW INDEXES reports READY only when the active pointer still matches the
+current declaration and the caller may use the selected source. Looking up
+a superseded generation requires mutation authority on that same physical
+table. A historical mapping cannot authorize a scan. The SQL declaration
+path still requires a separate physical builder to submit those mappings.
+SHOW INDEXES WITH STATUS restricts coverage details.
 
 - Scalar `.idx` objects live under `indexing.base-path` using
   `v3/{catalog}/{schema}/{table}/{indexId}/g{generation}/{attemptId}/{hash}.idx`.
@@ -60,15 +71,13 @@ dependencies. Payload bytes remain in object storage.
 - Native build scratch is task-local. Index payloads never become JVM heap
   objects, and the Worker cache is never a metadata authority.
 
-For a versioned S3 or OSS scalar root, place `indexing.base-path` below the
-catalog warehouse. The Coordinator resolves the catalog credentials for the
-current tenant. It stages one bounded file on local disk to compute its length
-and SHA-256 before reserving the object in PostgreSQL. The object store must
-return a version ID for the reserved target. The Coordinator records the
-version and reads it back to verify the bytes before publishing the mapping.
-Provide temporary disk space for the largest concurrent builds.
+Remote scalar publication requires a reservation bound to the tenant,
+catalog revision, destination, byte length and SHA-256 digest. For S3 and
+OSS, the publisher must record the exact version returned by storage and
+verify the bytes at that version. The local scalar command rejects remote
+mappings. Configuring an object-store root alone cannot enable this path.
 
-Reads and reclamation through this accessor require the original catalog
+Remote reads and reclamation require the original catalog
 incarnation and revision, storage scope, key and object version. An interrupted
 upload with no recorded version cannot be recovered by opening or deleting
 the latest object at that key. Preserve the reservation for investigation.
@@ -87,30 +96,12 @@ leadership stops new recovery work. An already claimed snapshot pin can finish
 its exact ledger transition. Closing index services leaves lease release to the
 Coordinator. Keep automatic maintenance disabled until the lifecycle gates pass.
 
-Schema V121 adopts already-published Native jobs that
-carry exact persisted dispatch authority as `INTENDED`; maintenance must acquire
-and validate their real connector pins before query retention can use them.
-Published jobs without that authority must be resubmitted before upgrade rather
-than receiving synthetic privileges.
-
-Schema V122 adds the exact indexed-column schema fingerprint and the durable
-schema-evolution outbox. New indexes bind the connector column names, canonical
-types, parameterized type details and source field IDs at creation. Existing
-`READY` or `STALE` descriptors without that binding become `STALE` with
-`source_schema_fingerprint_required`; `ALTER INDEX ... REBUILD` establishes the
-binding before the replacement generation can be published. An interrupted
-initial `BUILDING` descriptor remains recoverable through the existing stuck-build
-path and cannot become query-eligible without the binding.
-
-Schema V124 upgrades that binding to `v2:<64 lowercase SHA-256 hex digits>`.
-The old display-text digest has no equivalent canonical representation: it is
-preserved for inspection, never rehashed or treated as a v2 binding. Quiesce old
-coordinators before migration. READY and BUILDING descriptors carrying old or
-missing fingerprints become STALE; staging generation claims become FAILED.
-Existing STALE descriptor timestamps and reasons are preserved, including V123
-operation targets; published generations and retention records are not deleted.
-Only an explicit rebuild under current source access can establish a usable
-v2 binding. Do not downgrade to a writer that emits the old representation.
+Native retention requires the original dispatch authority and a verified
+connector pin. A missing actor or pin prevents the generation from being
+used. An index declaration binds the exact names, canonical types, type
+parameters and source field IDs of the selected columns. Only an authorized
+rebuild can renew an invalid schema binding. The fingerprint format is
+`v2:<64 lowercase SHA-256 hex digits>`.
 
 The v2 digest uses a binary, big-endian grammar. A frame is a four-byte byte
 length followed by that many octets; text is exact UTF-8. The outer digest
@@ -180,15 +171,11 @@ Index state and index orchestration have separate owners:
 
 - `pangrova-indexing` separates API/SPI, common Codec, builtin strategies and Core
   orchestration (see `pangrova-indexing/README.md`). Persistence ports and their
-  immutable values live in `pangrova-metastore-indexing-api`; existing SQL lives
-  in `pangrova-metastore-indexing-postgresql`. Core depends on the ports, not the
-  PostgreSQL implementation. Metadata Core does not own index storage.
-- Server supplies the JDBC `CurrentTableAuthorization` participant explicitly.
-  Publication invokes it on the same transaction connection at the existing lock
-  boundary. The participant may neither commit nor close that connection. The
-  PostgreSQL production artifact does not depend on Metadata or Indexing Core.
-  Narrower persistence ports and removal of permissive optional defaults remain
-  separate work; moving the existing broad port does not complete that redesign.
+  immutable values live in `pangrova-metastore-indexing-api`. The Coordinator uses MetaServer
+  for build claims. Renewal and release must identify the original holder
+  and generation. Backend failure leaves ownership unresolved.
+- Serving a built index requires an authorized published revision with its
+  original artifacts. A build claim alone cannot make a descriptor readable.
 - Planner derives scalar predicates with one physical scan as their provenance.
   Self-joins and unions retain their full split sets when provenance is ambiguous.
   Coordinator looks up READY descriptors for the bound tenant and matching columns.
@@ -207,9 +194,9 @@ Index state and index orchestration have separate owners:
 `index.proto` defines descriptor-only interchange vocabulary. `IndexManifest`,
 `IndexGenerationRef`, and protobuf `GenerationState` do not own runtime index
 state, active-generation selection, publication epochs, checksums, analyzer
-identity, or corpus statistics. PostgreSQL `IndexDescriptor` and
-`IndexGenerationManifest` records remain the durable authority; atomic
-publication stores enforce their compare-and-set fences.
+identity, or corpus statistics. MetaServer owns the scalar index directory, the
+original generation transcript and the revision that made it active.
+`IndexDescriptor` and `IndexGenerationManifest` are projections of these facts.
 
 Workers receive the narrower `ArtifactBinding` projection of a published
 generation. Native BM25 reads analyzer identity from binding properties and
@@ -257,6 +244,20 @@ changing the provider requires a fresh registration. A connector without
 commit notifications can still serve ordinary reads.
 
 <!-- behaviour: index.build-claim-ownership -->
+
+A managed scalar declaration and its build identity enter MetaServer together.
+The identity consists of the table root, index UUID and generation. Each work
+claim adds a fresh attempt ID and the current Coordinator enrollment. Claiming
+an occupied generation fails even for the same attempt. A different generation
+has independent ownership. Heartbeat and release require an exact match, so a
+delayed operation cannot change a replacement. Heartbeat time comes from
+MetaServer. Communication failures propagate to the caller. A claim conveys
+neither permission to read source data nor the right to publish output.
+
+Only a complete active scalar manifest can supply split hints. Its source,
+snapshot, generation, format, mapping digest and selected deployment must
+agree. A replacement becomes visible as a whole. Staged files cannot
+participate in pruning.
 
 1. Index DDL stores an `IndexDescriptor` in `BUILDING` state.
 2. `DurableIndexBuildService` validates the indexed column and resolves the
@@ -308,7 +309,7 @@ pin maintenance can release it after the normal grace interval and only after
 all durable execution references have drained. An explicit rebuild can reserve
 a replacement from the STALE descriptor; this scan does not submit an automatic build.
 Unknown source state and failed validation never trigger retirement.
-V130 records the retirement instant and reason on the immutable generation
+The retirement record stores the retirement instant and reason on the immutable generation
 manifest itself, in the same transaction as the pointer change. Later descriptor
 edits do not reset its grace interval. The upgrade conservatively starts grace
 at migration time for previously retired manifests whose exact time is unknown.
@@ -318,7 +319,7 @@ by creation time. A failed oldest connector operation therefore cannot
 monopolize the bounded batch. Neither grace nor retry expiry overrides live
 execution references or releases an ACTIVE generation of a live index.
 Periodic READY/STALE consistency and grace-expired DROPPED cleanup walk separate
-durable keyset sweeps (V131), ordered by immutable index ID. Each page uses a
+durable keyset sweeps, ordered by immutable index ID. Each page uses a
 fixed upper bound and database LIMIT; DROPPED candidates also use the strict
 database grace cutoff. Progress is acknowledged only after processing a page
 and a monotonic revision prevents competing or pre-wrap completions. A restart
@@ -331,14 +332,13 @@ unreleased state with the existing state/creation-time index. The reported
 count is a lower bound when the per-state 1,000-row cap is exceeded, with an
 explicit truncation indicator, oldest unreleased intent age, and sample age.
 The maintenance leader caches observations; stale, failed, or demoted samples
-are not reported as live counts. Metric collection does not query PostgreSQL
-or storage. These are Native intent-pressure gauges, not physical retained
+are not reported as live counts. Metric collection reads only cached samples. These are Native intent-pressure gauges, not physical retained
 bytes, scalar counts, tenant quota enforcement, or an estimate of reclaimable
 data.
 
 
 Scalar index snapshots are construction holds, separate from query-owned snapshot
-references. V126 persists an exact attempt-owned pin intent before the connector
+references. The pin owner must persist an exact attempt-owned pin intent before the connector
 operation. A successful synchronous scalar build must exhaust each source cursor
 and seal the engine's wrapper against further row reads, then records durable drain evidence
 before releasing its build claim. An acquisition failure before reading can
@@ -390,13 +390,7 @@ only one live or published Native job per logical generation; other artifact
 types retain generation uniqueness. Recovery never reattaches a superseded
 unbound pin to a replacement reservation.
 
-V125 retains exact existing legacy submission owner/job/path identities and
-published authority; it does not synthesize an actor for missing historical
-evidence. Quiesce older Coordinators before this migration and do not run
-mixed submission writers. An older binary cannot safely resume new per-attempt
-reservations; a downgrade requires stopping writers and reconciling/draining
-all new reservations and retained artifact references before restoring the
-previous schema and binary.
+The original owner, job, path and publication authority must remain bound to the attempt.
 
 
 Snapshot holds in Iceberg and Paimon use one canonical persistent owner tag:
@@ -459,7 +453,7 @@ For a published Native generation, each output must belong to the staging
 directory for its original page and fencing token. Coverage checks the
 provider, object key, byte count, version and common storage scope against
 the persisted receipts and compares the manifest digest with the accepted
-publication. The check reads PostgreSQL only. A later read still needs its
+publication. A later read still needs its
 own storage authorization and the exact published object versions.
 
 A READY scalar publication at the current snapshot is checked using the exact
@@ -520,8 +514,8 @@ rebuild.
 ## Query flow
 
 1. The planner recognizes `ORDER BY <distance>(vector, literal) LIMIT k`.
-   Candidate lookup joins the READY descriptor with its ACTIVE publication in
-   one PostgreSQL statement at the exact selected source snapshot. Native
+   Candidate lookup must read the READY descriptor and its ACTIVE publication
+   in one consistent view of the selected source snapshot. Native
    candidates must also match the exact source, artifact role/format and writer
    identity. Among compatible candidates, the planner checks metric, dimensions,
    filter eligibility and the existing bounded work budget before choosing in
@@ -562,8 +556,8 @@ they never silently return an empty or partial Top-K.
 
 ## Schema evolution fencing
 
-Index schema changes use a PostgreSQL write-ahead journal rather than the
-in-memory metadata event dispatcher:
+Schema changes require a durable operation record. The following rules
+apply before a connector mutation can affect index eligibility.
 
 1. Before connector DDL starts, the Coordinator claims the canonical source
    table scope (and the rename target), inserts an `INTENDED` operation, and moves
@@ -587,15 +581,14 @@ Only failures proved to occur before connector mutation may abort and release
 claims; generic connector failures are `UNKNOWN`. Descriptors remain fenced
 until explicit rebuild. The periodic consistency and failed-build recovery paths
 do not reserve generations for these schema-fenced descriptors or for STALE
-descriptors without a current v2 fingerprint. The PostgreSQL reservation CAS
-checks the persisted schema fence while holding the descriptor and scope locks;
-only explicit DDL that supplies a newly validated v2 fingerprint can reserve a
+descriptors without a current v2 fingerprint. The reservation operation must compare the persisted schema fence
+and the descriptor in the same atomic update. Only explicit DDL that supplies a newly validated v2 fingerprint can reserve a
 replacement once the journal has released its scope. Ordinary data-induced
 STALE generations with intact schema declarations remain automatically
 rebuildable. This leaves old manifests and snapshot pins intact until their
 normal retirement barriers. Periodic reconciliation also inspects external schema
 drift that bypassed Pangrova DDL and durably fences missing tables, missing
-indexed columns and mismatched types. See the V123 ownership details below.
+indexed columns and mismatched types. See the schema ownership details below.
 
 Query dispatch independently verifies the descriptor fingerprint against the
 exact `ConnectorReadSchemaIdentity` captured by the planned scan. Scalar pruning,
@@ -740,8 +733,7 @@ purged while a pending retirement still requires its authority.
 Only the verified v3 attempt-scoped layout is reclaimed automatically, including
 a path copied into a later generation. Unknown legacy layouts, changed roots or
 scope mismatches retain their durable receipt for explicit reconciliation.
-Quiesce old scalar writers before applying V129; path-fenced writes require
-READ COMMITTED isolation so absence is checked against fresh metadata.
+Path reuse requires an atomic absence check against the current metadata revision.
 
 ### Native text and vector artifact retirement
 
@@ -787,9 +779,9 @@ without a recorded reason.
 Startup and periodic recovery inspect initial `BUILDING` descriptors, failed
 initial-generation rows left by a committed failure fence, and `READY`/`STALE`
 descriptors with online `BUILDING` rows. The stuck threshold uses
-the later of the generation timestamp and claim heartbeat. PostgreSQL rechecks
-that threshold while locking the descriptor, staging row and claim, then commits
-the failure fence and claim expiration atomically. Mapping writes and publication
+the later of the generation timestamp and claim heartbeat. Recovery must recheck
+that threshold with the descriptor, staging row and claim in the same atomic
+operation that fences the failure and expires the claim. Mapping writes and publication
 serialize on the same descriptor authority, so an old attempt cannot write a
 mapping or publish after takeover.
 
@@ -974,7 +966,7 @@ connector decisions must be measured separately.
 - Artifact generations are immutable and atomically published.
 - Every object checksum, format identity and row-locator schema is validated.
 - Workers must advertise the exact capability signature and compatible format.
-- Work-page leases use the expiration stored by PostgreSQL. Lease and publication fencing reject stale attempts.
+- Work-page leases use the expiration in the authoritative lease record. Lease and publication fencing reject stale attempts.
 - Durable snapshot-pin intents survive connector/job crash windows. Published
   retrieval pins are retained by exact live execution anchors while candidates
   hydrate source rows; superseded, dropped and terminal builds release them only
@@ -1003,25 +995,20 @@ Index state-update contracts must preserve the requested fence and stale reason.
 legacy unconditional overload is not an implementation of optimistic concurrency.
 The default timestamp-CAS, state/generation-CAS and reason-preserving overloads reject
 unsupported calls before mutation; they never delegate to a weaker update or return a
-synthetic success. PostgreSQL compares and updates in one SQL statement. A successful
+synthetic success. The comparison and update must be atomic. A successful
 fenced STALE update persists its reason atomically; non-STALE transitions clear it in
 the reason-aware operation. Lifecycle transition validation remains the domain owner's
 responsibility. Other persistence ports and remaining optional defaults still require
 the planned domain/backend split; this state-update correction does not complete that work.
 
-### Durable table schema operation ownership (V123)
+### Durable table schema operation ownership
 
-The table-scoped index schema journal is the state owner for index effects of
-connector DDL. A write-ahead transaction claims the source name and the rename
-target in deterministic order, captures the exact fenced descriptor IDs and
-timestamps, and fails in-flight staging generations before connector IO begins.
-The physical catalog/schema/table scope is shared across tenants because the
-catalog registry is global. Peer-tenant descriptors are conservatively fenced;
-their original authority is not borrowed for rebinding. Unrelated table names
-remain independent. Index registration, generation reservation and both scalar
-and Native publication take the same scope-first transaction lock before
-descriptor locks, then release it on commit. No SQL transaction remains open
-while a connector operation or observation runs.
+An operation must claim the source and any rename target, capture the exact
+descriptor revisions and fence conflicting builds before connector I/O.
+The claim must identify the physical table and catalog incarnation. Recreating
+a table cannot transfer the old claim to its replacement. Registration,
+reservation and publication must check the relevant scope at commit.
+The external connector call runs outside the state machine.
 
 The connector DDL caller records COMMITTED only after the actual operation
 returns success, capturing source and post-operation identity where supported.
@@ -1039,20 +1026,8 @@ the persistence inspection APIs distinguish unresolved from runnable operations.
 No generic override or fabricated connector authorization is provided. Explicit
 rebuild is required after an uncertain descriptor identity.
 
-V123 is a forward migration; V121 and V122 checksums are retained. Older pending
-INTENDED and COMMITTED rows both become UNKNOWN because V122 recovery could not
-prove which commits were externally completed. Every overlapping legacy claim
-is retained, not silently awarded to the oldest. Upgrade requires quiescing old
-Coordinators (including schema DDL, builds and publication), applying V123, and
-starting only code that participates in the scope lock protocol. Rollback to
-V122 writers is not supported while V123 ownership is in use; stop writers and
-preserve the metadata backup/claims for a verified forward repair instead.
+The operation record retains the claim across process loss.
 
-The ownership boundary deliberately avoids either a long-lived database lock
-across a connector RPC (pool consumption and automatic lock release after
-process loss) or an optimistic descriptor CAS alone (which cannot serialize
-two connector mutations). Durable per-name claims plus short transactional
-locks retain ownership across crashes without holding a JDBC connection.
 A future connector can extend outcome recovery with an exact operation receipt
 adapter, but only a receipt bound to the original operation and physical owner
 may discharge an UNKNOWN claim. Observed column names, schema equality or

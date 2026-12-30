@@ -12,11 +12,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MetadataCacheDeploymentTest {
     @Test void deploymentLoadsConfiguredMemoryFactoryThroughProductionMainAndClosesItsStore() {
-        var config = PangrovaConfiguration.fromYaml(Map.of("metadata.enabled", "true",
-                "metadata.jdbc-url", "jdbc:postgresql://metadata/control", "metadata.cache.l1-max-size", "2",
+        var config = PangrovaConfiguration.fromYaml(Map.of(
+                "metadata.cache.l1-max-size", "2",
                 "metadata.cache.l1-ttl", "500ms", "metadata.cache.l2.provider", "memory",
                 "metadata.cache.l2.properties.max-entries", "3"));
-        var selected = PangrovaCoordinatorMain.buildBootstrapConfig(config).metadataJdbcConfig().cache();
+        var selected = PangrovaCoordinatorMain.buildBootstrapConfig(config).core().metadataCache();
         assertThat(selected.maxEntries()).isEqualTo(2);
         assertThat(selected.ttl()).isEqualTo(java.time.Duration.ofMillis(500));
         try (var cache = selected.open(getClass().getClassLoader())) {

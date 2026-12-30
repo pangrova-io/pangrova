@@ -69,7 +69,6 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                         + "'native.storage.oss.secret-key'='fixture-secret',"
                         + "'native.storage.oss.sse-type'='AES256')", ResultProtocol.GRPC_TLS);
                 processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
-                OriginalBlobAdmissionEvidence.install(processes.metadataDataSource());
                 Files.writeString(directory.resolve("genesis-definition-only"), "metadata only");
                 var input = new ManagedBlobQualificationMain.Input(processes.authenticatedFixtureActor(),
                         ProcessSecurityAuthority.TENANT, true);
@@ -111,7 +110,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 var third = readExtentContinuationReceipt(processes, directory);
                 verifyOriginal(processes.metadataDataSource(), third, wire, 3);
                 requireOssExtentProfile(processes.metadataDataSource(), third.fingerprint(), second.fingerprint());
-                verifyHeldMedia(processes.metadataDataSource(),
+                verifyHeldMedia(processes, processes.metadataDataSource(),
                         new ManagedBlobQualificationMain.OssHeldGenerations(first, second, third), wire);
                 byte[] copied = java.util.Arrays.copyOfRange(ManagedBlobQualificationMain.mediaBytes(0),
                         Math.toIntExact(ManagedBlobQualificationMain.HELD_OSS_OFFSET),
@@ -654,10 +653,10 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyHeldMedia(DataSource db, ManagedBlobQualificationMain.OssHeldGenerations generations,
+    private static void verifyHeldMedia(IndependentLocalProcesses processes, DataSource db, ManagedBlobQualificationMain.OssHeldGenerations generations,
             OssVersionedObjectFixture wire) throws Exception {
         var referenced = generations.referenced();
-        var entry = OriginalBlobAdmissionEvidence.read(db, referenced.executionId());
+        var entry = OriginalBlobAdmissionEvidence.read(processes, referenced.executionId());
         var original = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding())
                 .getLance().getOriginalInputAllocation();
         assertThat(original.hasRetainedMedia()).isTrue();

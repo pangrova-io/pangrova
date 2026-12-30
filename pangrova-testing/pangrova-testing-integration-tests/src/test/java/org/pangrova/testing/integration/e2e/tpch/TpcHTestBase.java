@@ -49,7 +49,7 @@ abstract class TpcHTestBase extends SqlE2ETestBase {
         isDockerReady();
         registerTestConnectors(List.of(
                 ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString())));
-        var pg = SharedTestContainers.POSTGRES;
+        var pg = SharedTestContainers.externalCatalog();
         reference = new TpcHReferenceOracle(DriverManager.getConnection(
                 pg.getJdbcUrl(), pg.getUsername(), pg.getPassword()));
         for (String table : TPCH_TABLES) {

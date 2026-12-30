@@ -313,7 +313,7 @@ final class QuerySchedulingEngine {
                     "Distributed write requires a catalog registry to create its commit context");
         }
         if (managed.isPresent() && (deps.catalogRegistry() != null || !"INSERT".equals(dmlCtx.writeMode())
-                || session.internalMaterializationExecution() || session.stageImportWrite().isPresent()
+                || session.internalMaterializationExecution()
                 || materialization.isPresent() || originalInput.isPresent() || dmlCtx.realtimeCreate().isPresent()
                 || !dmlCtx.partitionSpec().isEmpty())) {
             throw new SecurityException("Expected one managed INSERT without alternate publication paths");
@@ -331,6 +331,7 @@ final class QuerySchedulingEngine {
                     catalog, schema, table);
             var approval = managed.map(a -> a.select(session, connectorSession, qualifiedName, observation))
                     .orElse(null);
+            if (managed.isPresent()) requireManagedStage(session, approval);
             var catalogHandle = approval == null ? deps.catalogRegistry().getCatalog(catalog) : approval.catalog();
             if (catalogHandle == null) {
                 throw new IllegalStateException(
@@ -540,10 +541,14 @@ final class QuerySchedulingEngine {
             var allocated = outputHandle;
             if (admission.approval() != null) {
                 var approval = admission.approval();
-                approval.requireCurrent();
+                var current = approval.requireCurrent();
+                if (approval instanceof ManagedInsertAuthority.LanceApproval lance) {
+                    requireLanceAllocation(lance, current, allocated);
+                }
                 boolean original = approval instanceof ManagedInsertAuthority.OriginalSdk;
                 if (allocated.requiresOriginalSdkPublication() != original
                         || allocated.nativeWriteAllocation().isPresent()
+                                != (approval instanceof ManagedInsertAuthority.LanceApproval)
                         || allocated.nativePhysicalWriteAllocation().isPresent()
                         || (!original && allocated.writeBaseSnapshotId().isEmpty())
                         || allocated.writeBaseSnapshotId().orElse(-1) != approval.snapshotId()
@@ -593,6 +598,55 @@ final class QuerySchedulingEngine {
         } catch (RuntimeException | Error failure) {
             reservation.fail(failure, outputHandle);
             throw failure;
+        }
+    }
+
+    static void requireLanceAllocation(ManagedInsertAuthority.LanceApproval approval,
+            ManagedInsertAuthority.Approval current, ConnectorOutputTableHandle allocated) {
+        var expected = approval.source();
+        var write = allocated.nativeWriteAllocation().orElseThrow();
+        var operation = expected.version() == 0 ? org.pangrova.connector.api.enums.NativeWriteOperation.CREATE
+                : org.pangrova.connector.api.enums.NativeWriteOperation.APPEND;
+        if (!(current instanceof ManagedInsertAuthority.LanceApproval refreshed)
+                || !approval.receipt().equals(current.receipt())
+                || !approval.tableUuid().equals(expected.tableId())
+                || approval.snapshotId() != expected.version()
+                || !expected.datasetUri().equals(write.datasetUri())
+                || write.readVersion() != expected.version()
+                || write.operation() != operation
+                || !java.util.Arrays.equals(write.schemaFenceSha256(), expected.schemaSha256())
+                || !sameLanceSource(expected, refreshed.source())
+                || !sameLanceSource(expected, allocated.nativeDatasetFileSource().orElseThrow())) {
+            throw new SecurityException("Managed Lance allocation differs from its authorized source");
+        }
+        if (approval instanceof ManagedInsertAuthority.StageApproval stage
+                && (!(current instanceof ManagedInsertAuthority.StageApproval selected)
+                        || !stage.permit().equals(selected.permit()))) {
+            throw new SecurityException("Stage permit changed during allocation");
+        }
+    }
+
+    private static boolean sameLanceSource(org.pangrova.connector.api.metadata.SourceTableState left,
+            org.pangrova.connector.api.metadata.SourceTableState right) {
+        return left.key().equals(right.key()) && left.tableId().equals(right.tableId())
+                && left.datasetUri().equals(right.datasetUri()) && left.generation() == right.generation()
+                && left.revision() == right.revision() && left.version() == right.version()
+                && left.rows() == right.rows() && java.util.Arrays.equals(left.schemaSha256(), right.schemaSha256())
+                && java.util.Arrays.equals(left.payload(), right.payload());
+    }
+
+    static void requireManagedStage(QuerySession session, ManagedInsertAuthority.Approval approval) {
+        var expected = session.stageImportWrite();
+        if (approval instanceof ManagedInsertAuthority.StageApproval stage) {
+            var permit = expected.orElseThrow(() -> new SecurityException("Missing Stage import approval"));
+            if (session.sqlSessionAdmission().isPresent() || !permit.equals(stage.permit())
+                    || !session.queryId().equals(permit.childExecutionId())
+                    || !permit.physicalTableId().equals(stage.tableUuid())
+                    || permit.baseVersion() != stage.snapshotId()) {
+                throw new SecurityException("Stage write approval changed before allocation");
+            }
+        } else if (expected.isPresent()) {
+            throw new SecurityException("Stage import requires its original approval");
         }
     }
 

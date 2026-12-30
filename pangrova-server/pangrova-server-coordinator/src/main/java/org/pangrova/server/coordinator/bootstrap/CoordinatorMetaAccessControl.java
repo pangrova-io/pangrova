@@ -97,6 +97,13 @@ final class CoordinatorMetaAccessControl implements AccessControl {
     }
 
     @Override
+    public void checkCanReferenceSource(UserIdentity user, String tenant, String catalog, String schema,
+            String table) {
+        requireTarget(catalog, schema, table);
+        catalogs.requireSourceReference(user, tenant, catalog, schema, table);
+    }
+
+    @Override
     public void checkQualityRun(UserIdentity user, String tenant, String catalog, String schema,
             String table) {
         requireTarget(catalog, schema, table);

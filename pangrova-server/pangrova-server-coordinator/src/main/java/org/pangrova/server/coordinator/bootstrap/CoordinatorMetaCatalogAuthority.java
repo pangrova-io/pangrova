@@ -44,6 +44,11 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
 
     private final Supplier<CoordinatorMetaRuntime> selected;
     private final Optional<MetaExternalLanceRead> externalLance;
+    private final Optional<MetaPaimonRead> paimon;
+
+    Optional<MetaPaimonRead> paimon() {
+        return paimon;
+    }
 
     Optional<MetaExternalLanceRead> externalLance() {
         return externalLance;
@@ -60,6 +65,12 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
 
     CoordinatorMetaCatalogAuthority(Supplier<CoordinatorMetaRuntime> selected,
             Optional<MetaExternalLanceRead> externalLance) {
+        this(selected, externalLance, Optional.empty());
+    }
+
+    CoordinatorMetaCatalogAuthority(Supplier<CoordinatorMetaRuntime> selected,
+            Optional<MetaExternalLanceRead> externalLance, Optional<MetaPaimonRead> paimon) {
+        this.paimon = Objects.requireNonNull(paimon);
         this.externalLance = Objects.requireNonNull(externalLance);
         this.selected = Objects.requireNonNull(selected, "selected");
     }
@@ -105,6 +116,32 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
                     "Authenticated tenant and principal are required for catalog metadata");
         }
         return load(Optional.of(tenantId), principal, tenantId);
+    }
+
+    void requireSourceReference(UserIdentity user, String tenant, String catalog, String schema, String table) {
+        if (user == null || user.principal() == null || user.principal().isBlank()
+                || tenant == null || tenant.isBlank()
+                || !tenant.equals(user.attributes().getOrDefault("tenant_id", tenant))) {
+            throw new AccessDeniedException("An authenticated source tenant is required");
+        }
+        var target = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, catalog, schema, table);
+        var access = load(Optional.of(tenant), user.principal(), tenant, Optional.of(target));
+        if (!access.evaluate(acl -> acl.authorized() && acl.canSelectTable(catalog, schema, table))) {
+            throw new AuthorizationDeniedException("Missing SELECT on the referenced source");
+        }
+        access.requireLive();
+    }
+
+    Access compactionAccess(String tenant, String principal, String catalog, String schema, String table) {
+        if (tenant == null || tenant.isBlank() || principal == null || principal.isBlank()) {
+            throw new AccessDeniedException("Compaction requires an authenticated tenant and principal");
+        }
+        var target = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, catalog, schema, table);
+        var access = load(Optional.of(tenant), principal, tenant, Optional.of(target));
+        if (!access.evaluate(acl -> acl.authorized() && acl.canAlterTable(catalog, schema, table))) {
+            throw new AccessDeniedException("Compaction requires SELECT and ALTER on the same table");
+        }
+        return access;
     }
 
     /** Select a target-only ACL. A SHOW grant does not imply SELECT on any of its schemas. */

@@ -16,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Real configuration translation must preserve internal authentication and speculation settings. */
 class CoordinatorProcessConfigurationTest {
     @Test
-    void metadataCredentialsReachTheActualStartupConfigWithoutTrimming(@TempDir Path directory)
+    void retiredDatabaseSettingsFailBeforeStartupWithoutDisclosingCredentials(@TempDir Path directory)
             throws Exception {
         Path file = directory.resolve("coordinator.yml");
         Files.writeString(file, """
@@ -26,23 +26,23 @@ class CoordinatorProcessConfigurationTest {
                   jdbc-password: ' 密码:with&reserved=characters '
                 """);
         var configuration = PangrovaConfiguration.fromYaml(YamlConfigLoader.load(file));
-        var bootstrap = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
-        var jdbc = bootstrap.metadataJdbcConfig();
-        assertThat(jdbc.username()).isEqualTo("database_owner");
-        assertThat(jdbc.password()).isEqualTo(" 密码:with&reserved=characters ");
-        assertThat(jdbc.jdbcUrl()).isEqualTo("jdbc:postgresql://database.invalid/pangrova_meta");
-        assertThat(jdbc.toString()).doesNotContain(jdbc.username(), jdbc.password(), jdbc.jdbcUrl());
-        assertThat(bootstrap.toString()).doesNotContain(jdbc.password());
-        assertThat(configuration.toString()).doesNotContain(jdbc.password());
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.buildBootstrapConfig(configuration))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("MetaServer")
+                .hasMessageNotContaining("database_owner").hasMessageNotContaining("密码:with&reserved=characters")
+                .hasMessageNotContaining("database.invalid");
+        assertThat(configuration.toString()).doesNotContain("密码:with&reserved=characters");
     }
 
     @Test
-    void omittedDatabaseCredentialsPreserveTheExistingDriverDefaultMode() {
-        var configuration = PangrovaConfiguration.fromYaml(Map.of(
-                "metadata.jdbc-url", "jdbc:postgresql://database.invalid/pangrova_meta"));
-        var jdbc = PangrovaCoordinatorMain.buildBootstrapConfig(configuration).metadataJdbcConfig();
-        assertThat(jdbc.username()).isEmpty();
-        assertThat(jdbc.password()).isEmpty();
+    void retiredOptionsCannotSelectABackendEvenIndividually() {
+        for (String key : java.util.List.of("metadata.enabled", "metadata.jdbc-url",
+                "metadata.jdbc-username", "metadata.jdbc-password")) {
+            var configuration = PangrovaConfiguration.fromYaml(Map.of(key, "retired-value"));
+            assertThatThrownBy(() -> PangrovaCoordinatorMain.buildBootstrapConfig(configuration))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("MetaServer").hasMessageNotContaining("retired-value");
+        }
     }
 
     @Test

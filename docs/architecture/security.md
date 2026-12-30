@@ -55,35 +55,11 @@ assignment can establish applicability for transformed replay only while
 the current policy matches the recorded transformation. Revoking that
 assignment requires a new authorization decision.
 
-`pangrova-metastore-security-postgresql` owns the extracted SQL readers, policy stores,
-audit writer, codecs and authorization gate. `pangrova-metastore-security-memory`
-contains the existing production Tenant implementation only. In-memory Role, static Grant
-and in-memory Mask are shared Testing Kit fixtures: they have no production startup path.
-Tenant now has one PostgreSQL implementation under `persistence.security.postgresql.tenant`.
-It stores definition, nullable quota, namespace restrictions and properties in `tenants`,
-and memberships in `tenant_user_memberships`. The former Metadata implementation and
-the unassembled normalized `tenant/tenant_quota/tenant_property/tenant_membership`
-implementation have been merged; the parallel table definitions are removed.
-
-Tenant Store has no schema-creation method. Canonical migrations V1/V4/V103 initialize
-its tables, distinguish absent quota from explicit all-zero quota, and install authority
-mutation triggers before stores are used. Existing migration bytes remain unchanged.
-No old-table mapping, data-copy, dual-write or compatibility tool is provided.
-V104 initializes policy/audit tables and installs the authority, role-drop, storage-profile
-and file-space grant triggers. Policy stores no longer expose `initSchema`; the audit
-writer performs a read-only readiness check and fails if its schema is unavailable.
-The Coordinator applies the canonical bundle before constructing security services.
-Initialization for other domains is tracked separately; this change covers Security persistence.
-
-Both Tenant backends atomically upsert complete definitions and retain original creation
-metadata. PostgreSQL locks the authority mutation gate before its write, rolls back on
-SQL/runtime/error failures, and preserves rollback failures as suppressed exceptions.
-Membership resolution reads membership and tenant in one backend snapshot; stale removal
-for a former tenant cannot delete a reassigned membership. Memory filters ACTIVE tenants
-and uses one instance monitor, with no durability or cross-process guarantee.
-`TenantPersistenceException` belongs to the persistence contract and preserves the existing
-outward metastore error code; a commit exception does not prove rejection.
-
+MetaServer stores the authority records used by the Coordinator. A change
+to membership, roles or grants requires fresh authorization before a later
+write. A named resource can be recreated with a different identity. Consumers
+must check the original binding before applying an existing grant. If an
+authorization view is incomplete the operation fails closed.
 
 `SecurityPolicyEventPublisher` is a notification contract with no wired publisher
 implementation today. Empty row-policy and column-mask stores are test-only fixtures,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Complete signed security decision for one immutable Iceberg metadata file.
+//! Additional signed security decisions for exact table declarations and retained metadata.
 //! These are additional restrictions on existing role grants, never independent grants.
 use super::*;
 use crate::{
@@ -35,6 +35,69 @@ pub struct IcebergReadPolicy {
     pub members: Vec<IcebergReadMember>,
     pub row_filter: Option<String>,
     pub columns: Vec<ReadColumn>,
+}
+
+/// Explicit unrestricted row read for one exact Paimon schema. This cannot
+/// represent masked data. A role grant alone never confers raw access.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaimonReadPolicy {
+    pub table: TableIdentity,
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
+    pub principal: String,
+    pub authorization_revision: u64,
+    pub direct_roles: Vec<String>,
+    pub fingerprint: [u8; 32],
+    pub claimed: Option<([u8; 16], [u8; 32])>,
+}
+
+impl PaimonReadPolicy {
+    pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        if !(1..=i64::MAX as u64).contains(&self.catalog_revision)
+            || self.claimed.is_some_and(|(uuid, hash)| uuid == [0; 16] || hash == [0; 32])
+            || self.fingerprint == [0; 32]
+            || !(1..=i64::MAX as u64).contains(&self.authorization_revision)
+            || self.direct_roles.is_empty()
+            || self.direct_roles.iter().any(|role| role == "*")
+            || self.principal == "*"
+            || self.catalog_incarnation == "*"
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        self.table.append(out)?;
+        string(out, &self.catalog_incarnation)?;
+        out.extend(self.catalog_revision.to_be_bytes());
+        string(out, &self.principal)?;
+        out.extend(self.authorization_revision.to_be_bytes());
+        texts(out, &self.direct_roles, MAX_ROLE_ROSTER)?;
+        out.extend(self.fingerprint);
+        out.push(u8::from(self.claimed.is_some()));
+        if let Some((uuid, digest)) = self.claimed {
+            out.extend(uuid);
+            out.extend(digest);
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            table: TableIdentity::read(r)?,
+            catalog_incarnation: read_string(r)?,
+            catalog_revision: r.u64()?,
+            principal: read_string(r)?,
+            authorization_revision: r.u64()?,
+            direct_roles: read_texts(r, MAX_ROLE_ROSTER)?,
+            fingerprint: r.take(32)?.try_into().map_err(|_| CodecError::Truncated)?,
+            claimed: if boolean(r)? {
+                Some((
+                    r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
+                    r.take(32)?.try_into().map_err(|_| CodecError::Truncated)?,
+                ))
+            } else {
+                None
+            },
+        })
+    }
 }
 
 impl IcebergReadPolicy {
@@ -263,6 +326,31 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn paimon_claim_changes_the_value_but_never_the_signed_name() {
+        let subject = original();
+        let mut policy = PaimonReadPolicy {
+            table: subject.table,
+            catalog_incarnation: subject.catalog_incarnation,
+            catalog_revision: 4,
+            principal: subject.principal,
+            authorization_revision: subject.authorization_revision,
+            direct_roles: subject.direct_roles,
+            fingerprint: [9; 32],
+            claimed: None,
+        };
+        let before = AclCell::PaimonRead(Box::new(policy.clone()));
+        let bytes = before.encode(1).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), "3e2464e64aed0ad7b422fa6e47d4043bdebf1ca68144a6dc59037dec933d004f");
+        assert_eq!(AclCell::decode(&bytes).unwrap(), (1, before.clone()));
+        policy.claimed = Some(([7; 16], [3; 32]));
+        let bound = AclCell::PaimonRead(Box::new(policy.clone()));
+        assert_eq!(before.identity(), bound.identity());
+        assert_eq!(AclCell::decode(&bound.encode(6).unwrap()).unwrap(), (6, bound));
+        policy.claimed = Some(([0; 16], [3; 32]));
+        assert!(AclCell::PaimonRead(Box::new(policy)).encode(6).is_err());
     }
 
     fn covered() -> IcebergReadPolicy {

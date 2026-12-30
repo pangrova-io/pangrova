@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     managed::iceberg::ManagedIcebergCatalogAction,
+    source::quality::WriteQualityQuery,
     source::publication::{
         SourceAuthorityCommand, SourceAuthorityReceipt, SourceIntent, SourceIntentPreimage,
         SourceOutcome,
@@ -28,35 +29,81 @@ pub struct VerifiedWriteCommit {
     pub table_uuid: [u8; 16],
     pub expected_head_revision: u64,
     pub committed_head_revision: u64,
-    pub namespace_revision: u64,
-    pub metadata_location_sha256: Hash,
+    pub source_kind: u16,
+    pub namespace_revision: Option<u64>,
+    pub metadata_location_sha256: Option<Hash>,
+    pub publication_sha256: Option<Hash>,
+    pub empty_append: bool,
 }
 
 impl JournalWriteCommit {
     pub(super) fn digest(&self) -> Result<Hash, CodecError> {
         self.original.digest()
     }
+    fn selection(&self) -> Result<WriteQualityQuery, CodecError> {
+        let query = match &self.original.intent {
+            SourceIntent::ManagedIcebergCatalog(intent) => {
+                let ManagedIcebergCatalogAction::CommitTable { permit: Some(permit), .. } = &intent.action else {
+                    return Err(CodecError::Kind);
+                };
+                permit.selection(intent)?
+            }
+            SourceIntent::PaimonPublication(intent) if intent.commit().is_some() => intent.query.clone(),
+            SourceIntent::EventSlot(intent) => intent.commit().ok_or(CodecError::Kind)?.query.clone(),
+            SourceIntent::LanceOrdinarySlot(intent) => intent.publication().ok_or(CodecError::Kind)?.query.clone(),
+            _ => return Err(CodecError::Kind),
+        };
+        query.statement_sha256()?;
+        Ok(query)
+    }
+
     pub(super) fn fingerprint(&self) -> Result<Hash, CodecError> {
+        Ok(self.selection()?.commit_fingerprint)
+    }
+
+    /// Historical readback joins the *two exact versions* committed at this log
+    /// index. A later table head, including an equivalent digest, is irrelevant.
+    pub fn paimon_publication(&self) -> Option<&crate::source::paimon::publication::Intent> {
+        let SourceIntent::PaimonPublication(intent) = &self.original.intent else { return None };
+        intent.commit().map(|_|intent.as_ref())
+    }
+
+    pub fn lance_publication(&self) -> Option<&crate::source::ordinary::Publication> {
+        let SourceIntent::LanceOrdinarySlot(intent) = &self.original.intent else { return None };
+        intent.publication()
+    }
+
+    pub fn require_lance_pair(
+        &self,
+        record: &crate::source::ordinary::PublicationState,
+    ) -> Result<(), CodecError> {
+        use crate::source::ordinary::{Action, Finish};
+        let SourceIntent::LanceOrdinarySlot(intent) = &self.original.intent else {
+            return Err(CodecError::Kind);
+        };
+        let Action::Final(original, Finish::Publish(objects)) = &intent.action else {
+            return Err(CodecError::Kind);
+        };
+        record.require_pair(original, objects)
+    }
+
+    pub fn generated_original(
+        &self,
+    ) -> Result<&crate::managed::iceberg::ManagedIcebergCatalogIntent, CodecError> {
         let SourceIntent::ManagedIcebergCatalog(intent) = &self.original.intent else {
             return Err(CodecError::Kind);
         };
-        let ManagedIcebergCatalogAction::CommitTable {
-            permit: Some(permit),
-            ..
-        } = &intent.action
-        else {
-            return Err(CodecError::Kind);
-        };
-        Ok(permit.commit_fingerprint)
+        Ok(intent)
     }
 
     pub fn generated_work(
         &self,
     ) -> Result<Option<crate::managed::iceberg::GeneratedWork>, CodecError> {
-        let SourceIntent::ManagedIcebergCatalog(intent) = &self.original.intent else {
-            return Err(CodecError::Kind);
-        };
-        crate::managed::iceberg::GeneratedWork::for_intent(intent)
+        if !matches!(self.original.intent, SourceIntent::ManagedIcebergCatalog(_)) {
+            self.selection()?;
+            return Ok(None);
+        }
+        crate::managed::iceberg::GeneratedWork::for_intent(self.generated_original()?)
     }
 
     pub fn operation(&self) -> &[u8] {
@@ -67,40 +114,50 @@ impl JournalWriteCommit {
         &self,
         receipt: &SourceAuthorityReceipt,
     ) -> Result<VerifiedWriteCommit, CodecError> {
-        let SourceIntent::ManagedIcebergCatalog(intent) = &self.original.intent else {
-            return Err(CodecError::Kind);
-        };
-        let ManagedIcebergCatalogAction::CommitTable {
-            permit: Some(permit),
-            expected_head_revision,
-            ..
-        } = &intent.action
-        else {
-            return Err(CodecError::Kind);
-        };
-        let SourceOutcome::ManagedIcebergCatalog(outcome) = &receipt.outcome else {
-            return Err(CodecError::Kind);
-        };
+        let query = self.selection()?;
+        let intent = &self.original.intent;
         if receipt.operation_id != self.original.operation_id
             || receipt.intent_sha256 != self.original.digest()?
             || receipt.absolute_deadline != self.original.absolute_deadline
             || receipt.applied_revision != self.committed_at.index
-            || !intent.matches_outcome(outcome)
         {
             return Err(CodecError::Inconsistent);
         }
+        intent.require_outcome(&receipt.outcome)?;
+        let (committed_head_revision, namespace_revision, metadata_location_sha256, publication_sha256) =
+            match (intent, &receipt.outcome) {
+                (SourceIntent::ManagedIcebergCatalog(_), SourceOutcome::ManagedIcebergCatalog(outcome)) => (
+                    outcome.head_revision, Some(outcome.namespace_revision),
+                    Some(Sha256::digest(outcome.metadata_location.as_bytes()).into()), None,
+                ),
+                (SourceIntent::PaimonPublication(i), SourceOutcome::PaimonPublication(_)) => (
+                    if i.empty() { query.expected_head_revision } else { receipt.applied_revision },
+                    None, None, Some(i.publication_sha256().ok_or(CodecError::Kind)?),
+                ),
+                (SourceIntent::EventSlot(i), SourceOutcome::EventSlot(_)) if i.commit().is_some() => (
+                    query.expected_head_revision, None, None, Some(i.template_sha256),
+                ),
+                (SourceIntent::LanceOrdinarySlot(i), SourceOutcome::LanceOrdinarySlot(_)) => (
+                    query.expected_head_revision.checked_add(1).ok_or(CodecError::Bounds)?,
+                    None, None, Some(i.publication().ok_or(CodecError::Kind)?.manifest_sha256),
+                ),
+                _ => return Err(CodecError::Kind),
+            };
         Ok(VerifiedWriteCommit {
             committed_at: self.committed_at,
             operation_id: receipt.operation_id.clone(),
             intent_sha256: receipt.intent_sha256,
             absolute_deadline: receipt.absolute_deadline,
-            acceptance_sha256: permit.acceptance_sha256,
-            commit_fingerprint: permit.commit_fingerprint,
-            table_uuid: outcome.table_uuid,
-            expected_head_revision: *expected_head_revision,
-            committed_head_revision: outcome.head_revision,
-            namespace_revision: outcome.namespace_revision,
-            metadata_location_sha256: Sha256::digest(outcome.metadata_location.as_bytes()).into(),
+            acceptance_sha256: query.acceptance_sha256,
+            commit_fingerprint: query.commit_fingerprint,
+            table_uuid: query.scope.target.table_uuid,
+            expected_head_revision: query.expected_head_revision,
+            committed_head_revision,
+            source_kind: intent.discriminator(),
+            empty_append: matches!(intent, SourceIntent::PaimonPublication(i) if i.empty()),
+            namespace_revision,
+            metadata_location_sha256,
+            publication_sha256,
         })
     }
 
@@ -112,23 +169,13 @@ impl JournalWriteCommit {
         terminal: Option<PersistedLogId>,
         revision: u64,
     ) -> Result<(), CodecError> {
-        let SourceIntent::ManagedIcebergCatalog(intent) = &self.original.intent else {
-            return Err(CodecError::Kind);
-        };
-        let ManagedIcebergCatalogAction::CommitTable {
-            permit: Some(permit),
-            ..
-        } = &intent.action
-        else {
-            return Err(CodecError::Kind);
-        };
+        let query = self.selection()?;
         let at = self.committed_at;
-        permit.selection(intent)?;
         if accepted.assignment_statement_sha256.is_some()
-            || accepted.original_owner != permit.owner
-            || accepted.accepted.acceptance_sha256 != permit.acceptance_sha256
-            || accepted.subject.tenant != intent.tenant
-            || accepted.subject.principal != intent.principal
+            || accepted.original_owner != query.owner
+            || accepted.accepted.acceptance_sha256 != query.acceptance_sha256
+            || accepted.subject.tenant != query.scope.target.tenant
+            || accepted.subject.principal != query.scope.principal
             || initial.index >= at.index
             || !initial.at_or_before(at)
             || terminal.is_some_and(|end| at.index >= end.index || !at.at_or_before(end))

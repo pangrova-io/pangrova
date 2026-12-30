@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::{advance, training::Hold, Command, Control, InstantValue, Key, Row};
+
+fn create() -> Command {
+    Command {
+        certificate: [1; 32],
+        enrollment: 1,
+        coordinator: "coordinator".into(),
+        incarnation: "process".into(),
+        revision: 0,
+        authorization_revision: 0,
+        build: None,
+        drain: None,
+        next: Row {
+            id: Key {
+                tenant: "team".into(),
+                catalog: "lab".into(),
+                schema: "measurements".into(),
+                dataset: "samples".into(),
+                version: 1,
+            },
+            principal: "owner".into(),
+            expires: InstantValue {
+                epoch_second: 100,
+                nano: 0,
+            },
+            document: vec![1],
+            holds: vec![Hold {
+                source: "raw.lab.files".into(),
+                identity: [2; 32],
+                phase: 0,
+                paimon: None,
+            }],
+            intent: vec![],
+            control: Control::default(),
+        },
+    }
+}
+
+#[test]
+fn pin_enters_once_and_requires_its_original_identity() {
+    let mut cmd = create();
+    assert_eq!(advance(None, &cmd), Some(false));
+    let before = (5, cmd.next.clone());
+    cmd.revision = 5;
+    cmd.authorization_revision = 7;
+    cmd.next.intent = vec![3];
+    cmd.next.holds[0].phase = 1;
+    assert_eq!(advance(Some(&before), &cmd), Some(false));
+    let reserved = (6, cmd.next.clone());
+    cmd.revision = 6;
+    cmd.next.holds[0].phase = 3;
+    assert_eq!(advance(Some(&reserved), &cmd), None);
+    cmd.next.holds[0].phase = 2;
+    assert_eq!(advance(Some(&reserved), &cmd), Some(true));
+    let entered = (7, cmd.next.clone());
+    cmd.revision = 7;
+    assert_eq!(advance(Some(&entered), &cmd), None);
+    cmd.next.holds[0].phase = 3;
+    assert_eq!(advance(Some(&entered), &cmd), Some(false));
+    cmd.next.holds[0].identity = [8; 32];
+    assert_eq!(advance(Some(&entered), &cmd), None);
+}
+
+#[test]
+fn invisible_build_or_replaced_owner_cannot_acquire_a_version() {
+    let mut cmd = create();
+    let before = (11, cmd.next.clone());
+    cmd.revision = 11;
+    cmd.authorization_revision = 2;
+    cmd.next.intent = vec![4];
+    cmd.next.holds[0].phase = 1;
+    cmd.next.principal = "someone-else".into();
+    assert_eq!(advance(Some(&before), &cmd), None);
+    cmd.next.principal = "owner".into();
+    assert_eq!(advance(Some(&(12, before.1)), &cmd), None);
+    cmd.next.holds[0].phase = 3;
+    let pinned = (11, cmd.next.clone());
+    cmd.next.control.records = vec![1];
+    cmd.next.control.stage = 2;
+    cmd.next.control.job = "unbound".into();
+    assert_eq!(advance(Some(&pinned), &cmd), None);
+}
+
+#[test]
+fn paimon_hold_and_reverse_lookup_remain_bound_across_phase_changes() {
+    use super::training::{PaimonHold, Selection};
+
+    let mut command = create();
+    let owner = "dataset-42".to_owned();
+    command.next.holds[0].paimon = Some(PaimonHold {
+        owner: owner.clone(),
+        table: [1; 16],
+        snapshot: 7,
+        reference: [3; 16],
+        fingerprint: [4; 32],
+    });
+    let before = (10, command.next.clone());
+    command.next.intent = vec![1];
+    command.next.holds[0].phase = 1;
+    command.revision = 10;
+    command.authorization_revision = 3;
+    assert_eq!(advance(Some(&before), &command), Some(false));
+    let index = command.next.indexes();
+    assert_eq!(index, before.1.indexes());
+    assert_eq!(index.len(), 1);
+    for generation in [1, 99] {
+        assert_eq!(index[0].key(generation), Selection::PaimonOwner(owner.clone()).key(generation));
+    }
+    let Some(version) = &mut command.next.holds[0].paimon else { panic!("missing hold") };
+    version.snapshot = 8;
+    assert_eq!(advance(Some(&before), &command), None);
+    command.next.holds[0].paimon = None;
+    assert_eq!(advance(Some(&before), &command), None);
+}
+
+#[test]
+fn withdrawal_preserves_history_and_does_not_reopen_an_earlier_approval() {
+    use super::training::media::{Input, Media};
+    let edge = Input {
+        key: create().next.id,
+        release: [9; 32],
+        required: vec![[2; 32]],
+    };
+    let original = Media {
+        release: edge.release,
+        approved: vec![[2; 32]],
+        withdrawn: Vec::new(),
+        inputs: Vec::new(),
+    };
+    let mut next = original.clone();
+    next.withdrawn.push([2; 32]);
+    assert!(original.authorizes(&edge));
+    assert!(next.extends(&original));
+    assert!(!original.extends(&next));
+    assert!(!next.authorizes(&edge));
+    let mut correction = next.clone();
+    correction.approved.push([3; 32]);
+    assert!(correction.extends(&next));
+    assert!(!correction.authorizes(&edge));
+    assert!(correction.authorizes(&Input { required: vec![[3; 32]], ..edge }));
+}

@@ -1,0 +1,295 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
+import org.pangrova.metadata.connector.ConnectorCatalogHandle;
+import org.pangrova.metastore.client.LanceDeclarationClient.Observed;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceDeclarationFormat;
+import org.pangrova.protocol.catalog.LanceOrdinaryTerminalWinners;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionAdmission;
+import org.pangrova.query.api.session.StageImportWritePermit;
+import org.pangrova.server.coordinator.bootstrap.CoordinatorMetaCatalogAuthority.Access;
+
+import java.util.HexFormat;
+import java.util.Optional;
+import java.util.UUID;
+
+/** One exact physical dataset and one authorized statement. A Stage child never borrows SQL session privileges. */
+final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
+    private final Target target;
+    private final Observed parent;
+    private final SourceTableState source;
+    private final PluginConnectorHandleFactory factory;
+    private final ConnectorCatalogHandle catalog;
+    private final ConnectorMetadata metadata;
+    private record Election(TaskRequest task, ByteString fragment) {}
+
+    private final java.util.concurrent.ConcurrentMap<String, Election> winners =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile boolean released;
+
+    private MetaLanceInsert(Target target, Observed parent, SourceTableState source,
+            PluginConnectorHandleFactory factory, ConnectorCatalogHandle catalog, ConnectorMetadata metadata) {
+        this.target = target;
+        this.parent = parent;
+        this.source = source;
+        this.factory = factory;
+        this.catalog = catalog;
+        this.metadata = metadata;
+    }
+
+    private record Target(MetaManagedInsert authority, QuerySession query, ConnectorSession session,
+                          QualifiedTableName table, CatalogDescriptor descriptor, long revision) {
+        void requireSession(ConnectorSession current) {
+            var scope = ConnectorMetadataScope.require(current.getQueryAuthority().orElseThrow());
+            if (scope != session.getQueryAuthority().orElseThrow() || scope.isClosed()
+                    || !scope.queryId().equals(query.queryId())
+                    || !current.getUser().equals(query.userIdentity().principal())
+                    || !query.tenantId().equals(current.getProperties().get("tenant_id"))) {
+                throw new SecurityException("Lance writer has lost its execution owner");
+            }
+        }
+
+        Observed read(Access access) {
+            requireSession(session);
+            if (!query.tenantId().equals(access.tenant()) || revision != access.revision()) {
+                throw new SecurityException("Lance authorization changed");
+            }
+            var row = MetaNativeDatasetAuthorities.lanceHead(access, authority.projection(), descriptor,
+                    table, session.getUser());
+            query.stageImportWrite().ifPresent(permit -> requireStage(permit, row));
+            access.requireLive();
+            return row;
+        }
+
+        void requireStage(StageImportWritePermit permit, Observed row) {
+            if (query.sqlSessionAdmission().isPresent() || !query.queryId().equals(permit.childExecutionId())
+                    || !permit.tableId().equals(row.uuid().toString())
+                    || !permit.physicalTableId().equals(row.physicalId()) || permit.baseVersion() != row.version()
+                    || !permit.catalog().equals(table.catalog()) || !permit.table().equals(table.table())
+                    || !permit.schema().equals(table.schema()) || permit.catalogRevision() != descriptor.revision()
+                    || !permit.catalogIncarnation().equals(descriptor.incarnationId())
+                    || !permit.equals(authority.stages().get().requireCurrent(query))) {
+                throw new SecurityException("Stage INSERT has lost its original manifest or table");
+            }
+        }
+
+        void requireCurrent(Observed initial) {
+            var access = query.stageImportWrite().isPresent()
+                    ? authority.catalogs().insertAccess(query.userIdentity(), query.tenantId(),
+                            table.catalog(), table.schema())
+                    : authority.authorize(query.sqlSessionAdmission().orElseThrow(), table);
+            if (!initial.equals(read(access))) throw new SecurityException("Lance INSERT parent changed");
+        }
+    }
+
+    static MetaLanceInsert open(MetaManagedInsert authority, QuerySession query, ConnectorSession session,
+            QualifiedTableName table, CatalogDescriptor descriptor, Access access) {
+        var target = new Target(authority, query, session, table, descriptor, access.revision());
+        var row = target.read(access);
+        var key = new SourceTableKey(query.tenantId(), new SchemaTableName(table.schema(), table.table()));
+        var declaration = declaration(key, row);
+        var factory = new PluginConnectorHandleFactory(MetaLanceInsert.class.getClassLoader(), authority.secrets(),
+                ignored -> Optional.empty(), ignored -> Optional.empty(), authority.pluginDirectory());
+        try {
+            ConnectorMetadata metadata;
+            SourceTableState source;
+            try (var lease = factory.acquireService(descriptor.provider(), LanceDeclarationFormat.class).orElseThrow()) {
+                source = lease.call(format -> format.project(descriptor.name(), declaration, row.version(), row.rows()));
+                if (!row.payloadSha256().equals(Sha256Digests.sha256Hex(source.payload()))) {
+                    throw new SecurityException("Managed Lance head differs from the original format payload");
+                }
+                metadata = lease.call(format -> format.insert(descriptor.name(), source, snapshot(descriptor, source, row),
+                        row.parent().map(parent -> parent.manifest().revision()), session, () -> target.requireCurrent(row)));
+            }
+            var handle = (ConnectorCatalogHandle) factory.create(descriptor);
+            return new MetaLanceInsert(target, row, source, factory, handle, metadata);
+        } catch (RuntimeException | Error failure) {
+            try {
+                factory.shutdown();
+            } catch (RuntimeException close) {
+                failure.addSuppressed(close);
+            }
+            throw failure;
+        }
+    }
+
+    static SourceTableState declaration(SourceTableKey key, Observed row) {
+        return new SourceTableState(key, row.physicalId(), row.uri(), row.generation(), 1, 0, 0,
+                row.schema().toByteArray(), row.document().toByteArray());
+    }
+
+    static Optional<AcceptedSourceSnapshot> snapshot(CatalogDescriptor descriptor, SourceTableState source,
+            Observed row) {
+        return row.parent().map(root -> new AcceptedSourceSnapshot(descriptor.sourceDeclaration().deployment(),
+                source.key().tenant(), source.tableId(), source.generation(), source.datasetUri(), source.version(),
+                "_pangrova/prepared/" + root.fingerprint() + ".manifest",
+                HexFormat.of().parseHex(root.manifest().sha256()), source.schemaSha256(),
+                root.manifest().revision().sizeBytes(), "V2", root.fingerprint(), descriptor.revision(),
+                row.storageScope()));
+    }
+
+    Optional<AcceptedSourceSnapshot> snapshot() {
+        return snapshot(target.descriptor(), source, parent);
+    }
+
+    Optional<ExactReceipt> manifest() {
+        return parent.parent().map(root -> root.manifest());
+    }
+
+    String nextPayloadSha256(long rows) {
+        var descriptor = target.descriptor();
+        try (var lease = factory.acquireService(descriptor.provider(), LanceDeclarationFormat.class).orElseThrow()) {
+            var next = lease.call(format -> format.project(descriptor.name(), declaration(source.key(), parent),
+                    Math.addExact(source.version(), 1), rows));
+            return Sha256Digests.sha256Hex(next.payload());
+        }
+    }
+
+    @Override public void verify(SqlSessionAdmission session, QualifiedTableName table) {
+        if (session != target.query().sqlSessionAdmission().orElseThrow() || !target.table().equals(table)) {
+            throw new SecurityException("Lance INSERT session changed");
+        }
+        requireCurrent();
+    }
+
+    void verifyStage(QuerySession query, QualifiedTableName table) {
+        if (!target.table().equals(table) || query.stageImportWrite().isEmpty()
+                || !target.query().stageImportWrite().equals(query.stageImportWrite())
+                || !target.query().queryId().equals(query.queryId()) || query.sqlSessionAdmission().isPresent()) {
+            throw new SecurityException("Stage child authority changed");
+        }
+        requireCurrent();
+    }
+
+    private void requireCurrent() {
+        if (released) throw new SecurityException("Released Lance INSERT");
+        target.requireCurrent(parent);
+    }
+
+    ConnectorTableMetadata declaration(ConnectorSession session, QualifiedTableName table, CatalogSnapshot catalog,
+            Access access) {
+        target.requireSession(session);
+        if (!target.table().equals(table) || !catalog.matches(target.descriptor())
+                || target.revision() != access.revision() || !target.query().tenantId().equals(access.tenant())) {
+            throw new SecurityException("Lance INSERT planning scope changed");
+        }
+        return metadata.describeNamedTable(session, source.key().table()).orElseThrow();
+    }
+
+    @Override public ConnectorMetadata metadata() { return metadata; }
+
+    @Override public Approval select(WriteAuthorizationReceipt receipt) {
+        return target.query().stageImportWrite().<Approval>map(permit -> new Child(this, receipt, permit))
+                .orElseGet(() -> new Foreground(this, receipt));
+    }
+
+    @Override public synchronized void release() {
+        if (!released) {
+            catalog.shutdown();
+            released = true;
+        }
+        factory.shutdown();
+    }
+
+    private interface Approved extends ManagedInsertAuthority.LanceApproval {
+        MetaLanceInsert lease();
+
+        @Override default ConnectorCatalogHandle catalog() { return lease().catalog; }
+        @Override default ConnectorMetadata metadata() { return lease().metadata; }
+        @Override default SourceTableState source() { return lease().source; }
+        @Override default long snapshotId() { return source().version(); }
+        @Override default String tableUuid() { return source().tableId(); }
+
+        @Override default void requireIssuedReceipt(TaskRequest task, byte[] fragment) {
+            if (!lease().target.query().queryId().equals(task.getAttempt().getQueryOrJobId())) {
+                throw new SecurityException("Lance receipt belongs to another query");
+            }
+            LanceOrdinaryTerminalWinners.requireIssued(task, fragment);
+            var elected = new Election(task, ByteString.copyFrom(fragment));
+            var previous = lease().winners.putIfAbsent(task.getAttempt().getTaskId(), elected);
+            if (previous != null && !previous.equals(elected)) {
+                throw new SecurityException("Lance winner attempt changed");
+            }
+        }
+
+        @Override default Approval requireCurrent() {
+            lease().requireCurrent();
+            return this;
+        }
+    }
+
+    static MetaLanceInsert accepted(ManagedInsertAuthority.LanceApproval approval) {
+        if (!(approval instanceof Approved issued)) throw new SecurityException("Missing Lance issuance");
+        issued.requireCurrent();
+        return issued.lease();
+    }
+
+    static UUID stableId(ManagedInsertAuthority.LanceApproval selected) {
+        return accepted(selected).parent.uuid();
+    }
+
+    String scope() { return parent.storageScope(); }
+
+    TaskRequest winner(String id, byte[] fragment) {
+        var selected = winners.get(id);
+        if (selected == null || !selected.fragment().equals(ByteString.copyFrom(fragment))) {
+            throw new SecurityException("Missing or changed Lance election");
+        }
+        return selected.task();
+    }
+
+    int winnerCount() { return winners.size(); }
+
+    private record Foreground(MetaLanceInsert lease, WriteAuthorizationReceipt receipt) implements Approved {}
+
+    record Child(MetaLanceInsert lease, WriteAuthorizationReceipt receipt, StageImportWritePermit permit)
+            implements Approved, ManagedInsertAuthority.StageApproval {
+        Access stageAccess(QueryStateEvent event) {
+            requireOriginal(event);
+            var selected = lease.target;
+            var access = selected.authority().catalogs().insertAccess(selected.query().userIdentity(),
+                    selected.query().tenantId(), selected.table().catalog(), selected.table().schema());
+            if (!lease.parent.equals(selected.read(access))) {
+                throw new SecurityException("Stage parent changed before publication");
+            }
+            return access;
+        }
+
+        void requireOriginal(QueryStateEvent event) {
+            var query = lease.target.query();
+            var service = lease.target.authority().stages().get();
+            var request = service.originalRequest(query);
+            service.requireOriginal(query, event.sql(), request);
+            var actor = new SourceIssuerIntentCodec.Owner(query.tenantId(), query.userIdentity().principal());
+            var expected = MetaQueryJournalPublisher.stageRequest(actor, request);
+            var accepted = event.acceptance();
+            if (accepted == null || !event.queryId().equals(permit.childExecutionId())
+                    || !accepted.principal().equals(expected.principal())
+                    || !accepted.idempotencyKeyDigest().equals(expected.idempotencyKeyDigest())
+                    || !accepted.requestFingerprint().equals(expected.requestFingerprint())) {
+                throw new SecurityException("Changed Stage child acceptance");
+            }
+        }
+    }
+}

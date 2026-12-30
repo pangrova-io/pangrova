@@ -4,10 +4,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.server.bootstrap.NativeIndexDeploymentInputs;
@@ -178,11 +176,9 @@ final class NativeIndexFixture {
                     + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='" + keys.accessKeyId()
                     + "','native.storage.s3.secret-key'='" + keys.secretAccessKey() + "')");
         }
-        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                .getCatalogDescriptor("index_store").orElseThrow();
         return new NativeIndexDeploymentInputs.OutputSettings(ProcessSecurityAuthority.TENANT,
                 bucket + "/" + PREFIX, StorageType.S3, endpoint, "us-east-1", Map.of("path-style-access", "true"),
-                CatalogExecutionBindingFactory.from(descriptor).toByteArray(), MAX_BYTES, MAX_BYTES);
+                processes.catalogBinding("index_store").toByteArray(), MAX_BYTES, MAX_BYTES);
     }
 
     Roles sign(Path root, LocalRuntimeArtifacts artifacts, String id, byte[] inventory) throws Exception {

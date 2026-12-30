@@ -1990,7 +1990,11 @@ final class CoordinatorMembershipClientTlsTest {
                 row.setQueryTenant(request.getAcquireFresh().getTenantPermit().getTenantId());
             }
             grant.setExecutionId(request.getExecutionId()).setExpiresAt(at(acquired.plusMillis(lease)));
-            return receipt(request).setAnchor(row.setAnchor(grant)).build();
+            var original = receipt(request).setAnchor(row.setAnchor(grant));
+            if (request.hasAcquireQualityRead() || request.getAcquireFresh().hasTenantPermit()) {
+                original.setPublicationRevision(0);
+            }
+            return original.build();
         }
 
         PersistedExecutionOwnership pendingExit() {

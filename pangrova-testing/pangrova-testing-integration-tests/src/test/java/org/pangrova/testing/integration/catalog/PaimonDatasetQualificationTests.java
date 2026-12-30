@@ -75,9 +75,9 @@ final class PaimonDatasetQualificationTests {
         }
 
         @Override public PaimonRetainedPublication.ObservedMetadata observe(SourceCatalogDeployment deployment,
-                String tenant, String schema, String table, long snapshot) {
+                String tenant, String principal, String schema, String table, long snapshot) {
             observations.incrementAndGet();
-            return delegate.observe(deployment, tenant, schema, table, snapshot);
+            return delegate.observe(deployment, tenant, principal, schema, table, snapshot);
         }
 
         @Override public void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner) {

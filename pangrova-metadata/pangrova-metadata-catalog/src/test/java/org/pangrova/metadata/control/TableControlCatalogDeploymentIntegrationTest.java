@@ -1,27 +1,23 @@
 package org.pangrova.metadata.control;
 
+import org.pangrova.metadata.testinfra.CatalogRevisions;
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
 import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.config.TableControlSettings;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
 
-import org.junit.jupiter.api.BeforeEach;
+import org.pangrova.table.api.ownership.TableControlStore;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.security.api.exception.AccessDeniedException;
 
-import javax.sql.DataSource;
-import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -33,22 +29,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Durable deployment fencing, including a peer whose local handle has not been refreshed. */
+/** Deployment fencing, including a peer whose local handle has not been refreshed. */
 @Tag("integration")
 class TableControlCatalogDeploymentIntegrationTest {
     private static final TableIdentity IDENTITY =
             new TableIdentity("ICEBERG", "unchanged-uuid", "s3://bucket/table", "schema");
-    private DataSource dataSource;
-    private PostgresCatalogDeploymentRepository catalogs;
-
-    @BeforeEach
-    void setUp() throws SQLException {
-        dataSource = SharedPostgresContainer.migratedDataSource("table_catalog_binding");
-        catalogs = new PostgresCatalogDeploymentRepository(dataSource);
-    }
+    private final CatalogRevisions catalogs = new CatalogRevisions();
+    private final TableControlStore records = memoryTableStores().control();
 
     @Test
-    void deploymentBindingSurvivesStoreReconstruction() {
+    void deploymentBindingSurvivesServiceReconstruction() {
         CatalogDescriptor descriptor = descriptor("original", 1);
         catalogs.saveCatalogDescriptor(descriptor);
         TableControlService original = control();
@@ -136,11 +126,10 @@ class TableControlCatalogDeploymentIntegrationTest {
     }
 
     private TableControlService control(AtomicInteger lookups) {
-        return new TableControlService(new JdbcTableControlStore(dataSource),
+        return new TableControlService(records,
                 name -> {
                     lookups.incrementAndGet();
-                    CatalogDescriptor deployment = new PostgresCatalogDeploymentRepository(dataSource)
-                            .getCatalogDescriptor(name).orElseThrow();
+                    CatalogDescriptor deployment = catalogs.getCatalogDescriptor(name).orElseThrow();
                     return new CatalogDeploymentIdentity(deployment.incarnationId(), deployment.revision());
                 },
                 new TableControlSettings(true, true, Set.of()),

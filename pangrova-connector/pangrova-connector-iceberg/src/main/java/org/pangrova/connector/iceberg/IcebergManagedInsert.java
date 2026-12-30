@@ -104,6 +104,16 @@ final class IcebergManagedInsert implements ManagedInsertFactory.Sink {
     @Override
     public ConnectorPageSink createPageSink(ConnectorTransactionHandle transaction, ConnectorSession caller,
             ConnectorOutputTableHandle selected) {
+        return append(caller, selected, false);
+    }
+
+    @Override
+    public ConnectorPageSink createCdcAppendPageSink(ConnectorTransactionHandle transaction, ConnectorSession caller,
+            ConnectorOutputTableHandle selected) {
+        return append(caller, selected, true);
+    }
+
+    private ConnectorPageSink append(ConnectorSession caller, ConnectorOutputTableHandle selected, boolean cdc) {
         active();
         if (!session.equals(caller) || !handle.equals(selected) || !claimed.compareAndSet(false, true)) {
             throw new IllegalStateException("Managed INSERT requires its original single append");
@@ -114,7 +124,7 @@ final class IcebergManagedInsert implements ManagedInsertFactory.Sink {
             throw new UncheckedIOException("Cannot create private managed INSERT spool", failure);
         }
         return IcebergIssuedPageSink.open(new IcebergIssuedPageSink.Permit(allocation), handle, metadata,
-                location, ObjectStoreProviders.openExplicit(location.profile()), drafts, limits);
+                location, ObjectStoreProviders.openExplicit(location.profile()), drafts, limits, cdc);
     }
 
     private void active() {

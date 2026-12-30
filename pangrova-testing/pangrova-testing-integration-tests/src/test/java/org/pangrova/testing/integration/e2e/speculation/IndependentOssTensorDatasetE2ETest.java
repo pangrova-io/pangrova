@@ -12,7 +12,6 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -74,8 +73,7 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
                 if (paimon) processes.createSourceCatalog();
                 declareCatalog(processes, catalog, paimon, warehouse, wire.endpoint());
                 var db = processes.metadataDataSource();
-                var declared = new PostgresCatalogDeploymentRepository(db)
-                        .getCatalogDescriptor(catalog).orElseThrow().sourceDeclaration();
+                var declared = processes.sourceDeclaration(catalog);
                 var key = new SourceTableKey(ProcessSecurityAuthority.TENANT,
                         new SchemaTableName(paimon ? "db" : "default", paimon ? "docs" : "reference_source"));
                 var paimonHeads = paimon ? new JdbcPaimonServingCatalog(db, declared.deployment()) : null;

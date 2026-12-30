@@ -27,7 +27,6 @@ import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.metadata.file.StageExactOssFixture;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.protocol.rest.file.StageExactPublicationHttp;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
@@ -39,7 +38,6 @@ import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
 import org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper;
 import org.pangrova.server.coordinator.http.endpoint.file.StageExactPublicationResource;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
 import org.pangrova.worker.copy.CopyPreparation;
@@ -49,7 +47,6 @@ import org.pangrova.worker.copy.RemoteStageExactSinglePublication;
 import org.pangrova.worker.copy.StageExactSourcePublisher;
 import org.slf4j.LoggerFactory;
 
-import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -71,7 +68,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Separate Worker process, authenticated Coordinator HTTP, PostgreSQL and official OSS TLS. */
+/** Separate Worker process, authenticated Coordinator HTTP, Meta and official OSS TLS. */
 @Execution(ExecutionMode.SAME_THREAD)
 class StageExactPublicationTransportIntegrationTest {
     private static final UserIdentity USER = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant"),
@@ -153,10 +150,9 @@ class StageExactPublicationTransportIntegrationTest {
     }
 
     private void run(byte[] bytes, boolean yield, boolean resume) throws Exception {
-        var db = MigratedPostgres.create();
-        try (var http = new StageExactOssFixture(directory); var uploader = http.provider()) {
+        try (var http = new StageExactOssFixture(directory); var uploader = http.provider();
+                var db = new MetaExactIssuer(directory, http.location("managed"))) {
             var incoming = http.location("incoming");
-            var destination = http.location("managed");
             var accessor = uploader.accessor(incoming.profile());
             String name = "media/source-file.bin";
             var original = accessor.putReservedRevision(incoming, name, new ByteArrayInputStream(bytes),
@@ -167,10 +163,9 @@ class StageExactPublicationTransportIntegrationTest {
                     accessor.statRevision(incoming, original).etag(), bytes.length);
             var content = new BlobObjectId(Sha256Digests.sha256Hex("tenant"), Sha256Digests.sha256Hex(bytes),
                     bytes.length);
-            var issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
-                    incoming.profile().name(), source, content, 120_000);
+            var issued = db.start(incoming.profile().name(), source, content, 120_000, true);
             var attempt = issued.attempt();
-            var anchorStore = new JdbcExecutionAnchorStore(db);
+            var anchorStore = db.meta.anchors();
             String secret = UUID.randomUUID().toString();
             try (var auth = new AuthenticationManager(List.of())) {
                 var resources = new ResourceConfig();
@@ -201,8 +196,8 @@ class StageExactPublicationTransportIntegrationTest {
         }
     }
 
-    private StageOriginalLateReceiptIntegrationTest.IssuedAttempt drainFirstWorker(DataSource db,
-            StageExactOssFixture http, ObjectLocation incoming, StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued,
+    private MetaExactIssuer.IssuedAttempt drainFirstWorker(MetaExactIssuer db,
+            StageExactOssFixture http, ObjectLocation incoming, MetaExactIssuer.IssuedAttempt issued,
             StageImportManifest.Source source, BlobObjectId content, String secret, String coordinator) throws Exception {
         Path log = directory.resolve("worker-first-process.log");
         var process = startWorker(directory.resolve("worker-drafts"), log, http.trustRoot(),
@@ -212,9 +207,11 @@ class StageExactPublicationTransportIntegrationTest {
             assertThat(process.exitValue()).withFailMessage("First Worker did not positively drain: %s",
                     Files.readString(log)).isZero();
             assertThat(Files.readString(directory.resolve("worker-stopped"))).isEqualTo(STOPPED);
-            assertThat(count(db, "stage_import_exact_multipart_part_intents")).isOne();
-            assertThat(count(db, "stage_import_exact_multipart_part_acks")).isOne();
-            assertThat(count(db, "stage_import_exact_multipart_complete_intents")).isZero();
+            var partial = db.status(issued.attempt());
+            assertThat(partial.task()).isEqualTo(issued.attempt().request().attempt().taskId());
+            assertThat(partial.parts()).isOne();
+            assertThat(partial.pending()).isFalse();
+            assertThat(partial.frozen()).isFalse();
             assertThat(http.multipartInitiations()).isOne();
             assertThat(http.multipartParts()).isOne();
         } finally {
@@ -224,17 +221,18 @@ class StageExactPublicationTransportIntegrationTest {
             }
         }
         // Actual first process and owned provider/draft have exited. The same real original seal
-        // is validated by JdbcStageImportAuthority before the successor obtains custody.
+        // is validated by the Meta Stage owner before the successor obtains custody.
         var first = issued.attempt();
         byte[] drain = CanonicalTaskAdmissionSeals.closedWithoutOwner(issued.seal()).toByteArray();
-        first.store().closePredecessor(first.manifest().importId(), first.manifest().sha256(),
+        db.role.journal().drained(first.manifest(),
                 first.request().attempt(), drain, USER, first.owner());
-        return StageOriginalLateReceiptIntegrationTest.issueExistingSource(db, first.store(), first.jobs(),
-                first.manifest(), first.owner(), source, content, 120_000);
+        var next = db.issue(first.manifest(), first.owner(), source, content, 120_000, true);
+        assertThat(next.attempt().request().attempt().taskId()).isNotEqualTo(first.request().attempt().taskId());
+        return next;
     }
 
-    private void executeWorker(int size, boolean yield, int expectedIssuances, DataSource db, StageExactOssFixture http,
-            ObjectLocation incoming, StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued, String secret,
+    private void executeWorker(int size, boolean yield, int expectedIssuances, MetaExactIssuer db, StageExactOssFixture http,
+            ObjectLocation incoming, MetaExactIssuer.IssuedAttempt issued, String secret,
             String coordinator) throws Exception {
         var attempt = issued.attempt();
         var gate = yield ? http.pauseManaged(StageExactOssFixture.ResponseKind.PUT) : null;
@@ -245,26 +243,29 @@ class StageExactPublicationTransportIntegrationTest {
         try {
             if (gate != null) {
                 assertThat(gate.awaitEntered(30)).isTrue();
-                assertThat(count(db, "stage_import_exact_receipt_issuances")).isOne();
-                assertThat(new JdbcExecutionAnchorStore(db).yield(attempt.owner())).isTrue();
+                assertThat(db.status(attempt).task()).isEqualTo(attempt.request().attempt().taskId());
+                assertThat(db.status(attempt).predecessors()).isEmpty();
+                assertThat(db.meta.anchors().yield(attempt.owner())).isTrue();
                 gate.release();
             }
             assertThat(process.waitFor(45, TimeUnit.SECONDS)).isTrue();
             String output = Files.readString(log);
+            var reader = yield ? db.acquire(attempt.owner().executionId()) : attempt.owner();
+            var retained = db.status(attempt, reader);
+            assertThat(retained.task()).isEqualTo(attempt.request().attempt().taskId());
+            assertThat(retained.predecessors()).hasSize(expectedIssuances - 1);
             if (yield) {
+                assertThat(retained.completed()).isFalse();
+                assertThat(retained.selected()).isFalse();
                 assertThat(process.exitValue()).isNotZero();
                 assertThat(complete).doesNotExist();
-                assertThat(count(db, "stage_import_exact_publication_acks")).isZero();
-                assertThat(count(db, "stage_import_exact_publication_verifications")).isZero();
-                assertThat(count(db, "managed_file_exact_publication_selection")).isZero();
                 assertThat(http.managedReads()).isZero();
             } else {
                 assertThat(process.exitValue()).withFailMessage("Separate Worker did not complete: %s", output)
                         .isZero();
                 assertThat(Files.readString(complete)).isEqualTo(SUCCESS);
-                assertThat(count(db, "stage_import_exact_publication_acks")).isOne();
-                assertThat(count(db, "stage_import_exact_publication_verifications")).isOne();
-                assertThat(count(db, "managed_file_exact_publication_selection")).isOne();
+                assertThat(retained.completed()).isTrue();
+                assertThat(retained.selected()).isTrue();
                 var state = attempt.store().read(attempt.manifest().importId(), attempt.manifest().sha256(),
                         USER, attempt.owner());
                 assertThat(state.prepared()).containsExactly(attempt.receipt());
@@ -275,21 +276,18 @@ class StageExactPublicationTransportIntegrationTest {
                 assertThat(http.largestManagedRangeBytes()).isEqualTo(Math.min(size, READBACK_WINDOW_BYTES));
                 if (size > READBACK_WINDOW_BYTES) {
                     assertThat(http.largestSourceRangeBytes()).isEqualTo(PART_BYTES);
-                    verifyRetainedSelection(db, http, attempt.receipt().object());
+                    verifyRetainedSelection(attempt, http, attempt.receipt().object());
                 }
             }
-            assertThat(count(db, "stage_import_exact_publication_reservations")).isOne();
-            assertThat(count(db, "stage_import_exact_receipt_issuances")).isEqualTo(expectedIssuances);
-            assertThat(count(db, "stage_import_exact_late_observations")).isZero();
             if (size > StageExactPublication.MAX_SINGLE_OBJECT_BYTES) {
                 assertThat(http.writes()).isEqualTo(2);
                 assertThat(http.multipartInitiations()).isOne();
                 int expectedParts = StageExactMultipartPublication.Plan.of(size).partCount();
                 assertThat(http.multipartParts()).isEqualTo(expectedParts);
                 assertThat(http.multipartCompletions()).isOne();
-                assertThat(count(db, "stage_import_exact_multipart_custody")).isEqualTo(expectedIssuances);
-                assertThat(count(db, "stage_import_exact_multipart_part_acks")).isEqualTo(expectedParts);
-                assertThat(count(db, "stage_import_exact_multipart_complete_intents")).isOne();
+                assertThat(retained.frozen()).isTrue();
+                assertThat(retained.parts()).isEqualTo(expectedParts);
+                assertThat(retained.pending()).isFalse();
             } else {
                 assertThat(http.writes()).isEqualTo(3);
             }
@@ -305,25 +303,13 @@ class StageExactPublicationTransportIntegrationTest {
         }
     }
 
-    /** Read the retained physical receipt from PostgreSQL and independently reconstruct the original bytes. */
-    private static void verifyRetainedSelection(DataSource db, StageExactOssFixture http, BlobObjectId expected)
+    /** Read the retained physical receipt from Meta and independently reconstruct the original bytes. */
+    private static void verifyRetainedSelection(MetaExactIssuer.Attempt attempt, StageExactOssFixture http, BlobObjectId expected)
             throws Exception {
-        ExactObjectRevision revision;
-        try (var connection = db.getConnection(); var statement = connection.createStatement();
-                var rows = statement.executeQuery("""
-                        SELECT r.provider, r.scope_sha256, r.object_key, a.version_id, r.content_bytes,
-                               s.content_sha256
-                        FROM managed_file_exact_publication_selection s
-                        JOIN stage_import_exact_publication_reservations r USING (publication_id)
-                        JOIN stage_import_exact_publication_acks a USING (publication_id)
-                        """)) {
-            assertThat(rows.next()).isTrue();
-            revision = new ExactObjectRevision(StorageType.valueOf(rows.getString(1)), rows.getString(2),
-                    rows.getString(3), rows.getString(4), rows.getLong(5));
-            assertThat(rows.getString(6)).isEqualTo(expected.checksum());
-            assertThat(revision.sizeBytes()).isEqualTo(expected.size());
-            assertThat(rows.next()).isFalse();
-        }
+        var selected = attempt.store().exactSelection(attempt.request(), USER, attempt.owner()).orElseThrow();
+        assertThat(selected.object()).isEqualTo(expected);
+        var revision = selected.revision();
+        assertThat(revision.sizeBytes()).isEqualTo(expected.size());
         var destination = http.location("managed");
         try (var provider = http.provider()) {
             var accessor = provider.accessor(destination.profile());
@@ -351,7 +337,7 @@ class StageExactPublicationTransportIntegrationTest {
     }
 
     private static Process startWorker(Path drafts, Path log, Path root, String endpoint, String coordinator,
-            String secret, StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued, boolean stopAfterFirstPart) throws Exception {
+            String secret, MetaExactIssuer.IssuedAttempt issued, boolean stopAfterFirstPart) throws Exception {
         var request = issued.attempt().request();
         var attempt = request.attempt();
         var scope = new StageImportSourceHttp.Scope(USER.attributes().get("tenant_id"), USER.principal(),
@@ -388,7 +374,7 @@ class StageExactPublicationTransportIntegrationTest {
         return process;
     }
 
-    /** Entry point for the separate local Worker test JVM; no PostgreSQL access or in-memory authority. */
+    /** Entry point for the separate local Worker test JVM; no Meta access or in-memory authority. */
     public static void main(String[] args) throws Exception {
         // The independent JVM must not inherit uncontrolled SDK wire tracing from its launcher.
         ((Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME)).setLevel(Level.WARN);
@@ -457,14 +443,6 @@ class StageExactPublicationTransportIntegrationTest {
     private static OssObjectStoreAccessorProvider provider(Path root) throws Exception {
         return new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("test-id", "test-secret"),
                 TestHttpsEndpoint.trustContext(root));
-    }
-
-    private static long count(DataSource source, String table) throws Exception {
-        try (var connection = source.getConnection(); var statement = connection.createStatement();
-                var rows = statement.executeQuery("SELECT count(*) FROM " + table)) {
-            if (!rows.next()) throw new AssertionError("missing count");
-            return rows.getLong(1);
-        }
     }
 
     private static final class StopAfterJoinedPart extends RuntimeException {}

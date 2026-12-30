@@ -176,6 +176,16 @@ final class ExecutionOwnerClientTlsTest {
                     .getStatus().getCode());
             var exact = service.receipt;
             service.delayed = true;
+            assertTrue(exact.hasPublicationRevision());
+            assertEquals(0, exact.getPublicationRevision());
+            for (var invalid : List.of(exact.toBuilder().clearPublicationRevision(),
+                    exact.toBuilder().setPublicationRevision(exact.getAppliedRevision()),
+                    exact.toBuilder().setPublicationRevision(-1))) {
+                service.receipt = invalid.build();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> op.resolve(deadline())).getStatus().getCode());
+                assertTrue(op.unresolved());
+            }
             for (var changed : List.of(row.toBuilder().clearQueryTenant(), row.toBuilder().setQueryTenant("other"),
                     row.toBuilder().clearQualityParent(), row.toBuilder().setVersion(2),
                     row.toBuilder().setRecoveryDrainState(1), row.toBuilder().setRetired(true),
@@ -225,6 +235,16 @@ final class ExecutionOwnerClientTlsTest {
             var exact = service.receipt;
             var row = exact.getAnchor();
             service.delayed = true;
+            assertTrue(exact.hasPublicationRevision());
+            assertEquals(0, exact.getPublicationRevision());
+            for (var invalid : List.of(exact.toBuilder().clearPublicationRevision(),
+                    exact.toBuilder().setPublicationRevision(exact.getAppliedRevision()),
+                    exact.toBuilder().setPublicationRevision(-1))) {
+                service.receipt = invalid.build();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> op.resolve(deadline())).getStatus().getCode());
+                assertTrue(op.unresolved());
+            }
             for (var changed : List.of(row.toBuilder().clearQueryTenant(), row.toBuilder().setQueryTenant("other"),
                     row.toBuilder().setQualityParent(ExecutionQualityParent.newBuilder().setExecutionId("parent")
                             .setFencingToken(7)))) {
@@ -1151,6 +1171,9 @@ final class ExecutionOwnerClientTlsTest {
             var result = ExecutionOwnerMutationReceipt.newBuilder().setOperationId(request.getOperationId())
                     .setIntentSha256(request.getIntentSha256()).setOriginalDeadline(request.getAbsoluteDeadline())
                     .setAppliedRevision(11).setOwner(OWNER);
+            if (request.hasAcquireQualityRead() || request.getAcquireFresh().hasTenantPermit()) {
+                result.setPublicationRevision(0);
+            }
             if (request.hasCloseExpiredScheduledQuality()) {
                 if (noCandidate) {
                     out.onNext(ExecutionOwnerMutationResponse.newBuilder()

@@ -70,6 +70,14 @@ public final class SelectedMetaScope {
         return client.readCurrentExecutionAnchor(route, executionId, deadline, minimumRevision);
     }
 
+    public ShuffleProofClient shuffleProof(SelectedMetaScope execution, ExecutionAnchor grant,
+            long enrollment, Instant deadline, MetaCallDeadline workflow) {
+        if (client != execution.client) {
+            throw new IllegalArgumentException("Shuffle and execution must use the same Coordinator channel");
+        }
+        return new ShuffleProofClient(client.channel(), wire(), execution.wire(), grant, enrollment, deadline, workflow);
+    }
+
     public ExecutionOwnerClient executionOwner(CoordinatorProcessFence owner, int maxAnchors) {
         return client.executionOwner(route, owner, maxAnchors);
     }
@@ -137,6 +145,22 @@ public final class SelectedMetaScope {
         return client.securityAudit(route);
     }
 
+    public IndexBuildClient indexBuilds() {
+        return client.indexBuilds(route);
+    }
+
+    public GenerationClient generationJobs() {
+        return client.generationJobs(route);
+    }
+
+    public CompactionPageClient compactionPage() {
+        return client.compactionPage(route);
+    }
+
+    public TableMaintenanceClient tableMaintenance() {
+        return client.tableMaintenance(route);
+    }
+
     public PaimonCatalogClient paimonCatalog() {
         return client.paimonCatalog(route);
     }
@@ -151,6 +175,10 @@ public final class SelectedMetaScope {
 
     public CdcAuthorityClient cdcAuthority() {
         return client.cdcAuthority(route);
+    }
+
+    public GeneratedPublicationClient generatedPublication() {
+        return client.generatedPublication(route);
     }
 
     public IndexAuthorityClient indexAuthority() {

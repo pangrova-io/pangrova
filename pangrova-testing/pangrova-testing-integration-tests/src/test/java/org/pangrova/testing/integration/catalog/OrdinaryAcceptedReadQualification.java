@@ -26,7 +26,7 @@ import java.util.Comparator;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Independent SDK read oracle over the exact accepted membership, never a public read route or fallback. */
-final class OrdinaryAcceptedReadQualification {
+public final class OrdinaryAcceptedReadQualification {
     private static final long MIB = 1024L * 1024;
     private static final int WINDOW = 64 * 1024;
 
@@ -70,8 +70,16 @@ final class OrdinaryAcceptedReadQualification {
         assertThat(Sha256Digests.equalSha256(selected.selectedMembershipSha256(),
                 originalClosure.dataMembershipSha256())).isTrue();
 
+        return reopen(accepted, originalClosure.manifest(), selected.receipts(), location, objects, oracleDirectory);
+    }
+
+    /** The process fixture supplies the exact receipt set selected by the authorized Meta read. */
+    public static Path reopen(AcceptedSourceSnapshot accepted, ExactReceipt manifest, List<ExactReceipt> data,
+            ObjectLocation location, ObjectStoreAccessor objects, Path oracleDirectory) throws Exception {
         var root = Files.createDirectory(oracleDirectory);
-        var manifest = originalClosure.manifest();
+        assertThat(manifest.uri()).isEqualTo(accepted.datasetUri() + "/" + accepted.manifestRelativePath());
+        assertThat(manifest.revision().scopeSha256()).isEqualTo(accepted.exactRevisionScopeSha256());
+        assertThat(data).extracting(ExactReceipt::uri).doesNotHaveDuplicates();
         assertThat(manifest.revision().sizeBytes()).isEqualTo(accepted.manifestSize());
         assertThat(Sha256Digests.equalSha256(manifest.sha256(), HexFormat.of()
                 .formatHex(accepted.manifestSha256()))).isTrue();
@@ -82,7 +90,9 @@ final class OrdinaryAcceptedReadQualification {
                 BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE).subtract(BigInteger.valueOf(accepted.version())));
         copyExact(location, objects, manifest, root.resolve("_versions/" + versionFile + ".manifest"), 8 * MIB);
         long total = 0;
-        for (var file : selected.receipts()) {
+        for (var file : data) {
+            assertThat(file.uri()).startsWith(accepted.datasetUri() + "/data/");
+            assertThat(file.revision().scopeSha256()).isEqualTo(accepted.exactRevisionScopeSha256());
             total = Math.addExact(total, file.revision().sizeBytes());
             assertThat(total).isLessThanOrEqualTo(64 * MIB);
             String path = file.uri().substring(accepted.datasetUri().length() + 1);
@@ -97,7 +107,7 @@ final class OrdinaryAcceptedReadQualification {
      * Lance 15 inline deletion vectors. Reopen every generation, including the original
      * parent, with the same pinned SDK over the unmodified accepted manifest and DATA.
      */
-    static java.util.Map<Long, Integer> stableRows(Path root, long version, long expectedRows) throws Exception {
+    public static java.util.Map<Long, Integer> stableRows(Path root, long version, long expectedRows) throws Exception {
         var python = System.getProperty("pangrova.e2e.lance.python", "python3");
         var report = root.resolveSibling(root.getFileName() + "-sdk.log");
         var result = root.resolveSibling(root.getFileName() + "-sdk.rows");
@@ -177,7 +187,7 @@ final class OrdinaryAcceptedReadQualification {
         assertThat(Sha256Digests.equalSha256(receipt.sha256(), HexFormat.of().formatHex(hash.digest()))).isTrue();
     }
 
-    static List<Integer> readOfficialRows(Path root, long version) throws Exception {
+    public static List<Integer> readOfficialRows(Path root, long version) throws Exception {
         var rows = new ArrayList<Integer>();
         try (var allocator = new RootAllocator(16 * MIB);
                 var sdk = Dataset.open(allocator, root.toString(), new ReadOptions.Builder()
@@ -193,7 +203,7 @@ final class OrdinaryAcceptedReadQualification {
         }
         return rows;
     }
-    static List<Long> readOfficialI64Rows(Path root, long version) throws Exception {
+    public static List<Long> readOfficialI64Rows(Path root, long version) throws Exception {
         var rows = new ArrayList<Long>();
         try (var allocator = new RootAllocator(16 * MIB);
                 var sdk = Dataset.open(allocator, root.toString(), new ReadOptions.Builder()

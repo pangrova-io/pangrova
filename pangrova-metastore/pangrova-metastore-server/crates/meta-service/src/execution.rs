@@ -1,6 +1,8 @@
 //! The actual canonical internal ExecutionAnchor RPC. It has no generic KV
 //! or caller actor, and uses the same selected live Raft owners.
 mod codec;
+mod shuffle;
+pub use shuffle::ShuffleService;
 mod task {
     pub(super) mod window;
 }

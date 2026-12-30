@@ -357,18 +357,11 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         assertThat(metadata.finishCount).hasValue(0);
     }
 
-    private ConnectorCatalogHandle actualCatalog(org.pangrova.connector.lance.LanceManagedSourceTestExecution execution) throws Exception {
-        var properties = new java.util.Properties();
-        try (var input = java.nio.file.Files.newInputStream(execution.databaseConnectionFile(
-                directory.resolve("reconciler-database.properties")))) {
-            properties.load(input);
-        }
-        var dataSource = new org.postgresql.ds.PGSimpleDataSource();
-        dataSource.setURL(properties.getProperty("url"));
-        dataSource.setUser(properties.getProperty("user"));
-        dataSource.setPassword(properties.getProperty("password"));
-        var descriptor = new org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository(dataSource)
-                .getCatalogDescriptor(execution.catalog().getCatalogName()).orElseThrow();
+    private ConnectorCatalogHandle actualCatalog(
+            org.pangrova.connector.lance.LanceManagedSourceTestExecution execution) {
+        var descriptor = execution.descriptor();
+        assertThat(org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor))
+                .isEqualTo(execution.catalog());
         return new ConnectorCatalogHandle(descriptor, execution.connector());
     }
 

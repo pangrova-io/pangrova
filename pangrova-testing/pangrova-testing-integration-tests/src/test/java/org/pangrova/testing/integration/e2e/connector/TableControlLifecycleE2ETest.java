@@ -21,7 +21,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.governance.api.quality.QualityRuleStore;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
+import org.pangrova.persistence.table.memory.control.InMemoryTableControlStore;
 import org.pangrova.table.api.enums.OwnershipMode;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.config.TableControlSettings;
@@ -43,7 +43,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
             Types.NestedField.optional(1, "id", Types.LongType.get()));
 
     private TableControlService previousControl;
-    private JdbcTableControlStore store;
+    private InMemoryTableControlStore store;
     private HadoopCatalog externalCatalog;
 
     @Override
@@ -57,7 +57,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
     void enableDurableEnforcement() {
         var registry = testCatalogRegistry();
         previousControl = registry.tableControl();
-        store = new JdbcTableControlStore(stateStoreDataSource());
+        store = new InMemoryTableControlStore();
         registry.setTableControlService(new TableControlService(store, registry::requireCurrentCatalogIdentity,
                 new TableControlSettings(true, true, Set.of())));
         externalCatalog = new HadoopCatalog(new Configuration(), icebergWarehouse().toString());
@@ -73,7 +73,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
     void metadataApiCreationPreservesScalarParametersForActualNativeSql() {
         String table = "controlled_metadata_created";
         String source = PAIMON + "." + SCHEMA + "." + table;
-        var service = metadataBootstrap.metadataService();
+        var service = metadataBootstrap.catalogMetadata();
         // The trusted engine API receives the configured test actor's metadata-only context.
         // Writes and result reads below traverse authenticated HTTP SQL and actual Native execution.
         var actor = new org.pangrova.metadata.api.session.MetadataSessionContext("e2e-user", PAIMON, SCHEMA,
@@ -153,7 +153,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
         sqlRunner.execute("INSERT INTO " + source + " VALUES (1),(2)");
         var policies = new org.pangrova.metadata.security.TableControlRowPolicyStore(
                 metadataBootstrap.catalogRegistry().tableGovernance(),
-                new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(stateStoreDataSource()));
+                connectorPolicies());
         policies.savePolicy(new org.pangrova.security.api.rowfilter.RowPolicy(0, "private_rows", PAIMON,
                 SCHEMA, table, "id > 1", List.of(), true, 1, null));
         var original = policies.getPolicies(PAIMON, SCHEMA, table).get(0);
@@ -282,7 +282,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
         sqlRunner.executeDdl("ALTER TABLE " + fqn(table) + " ADOPT");
         var linked = store.find(CATALOG, SCHEMA, table).orElseThrow();
         assertThat(linked.ownershipMode()).isEqualTo(OwnershipMode.LINKED);
-        assertThat(new JdbcTableControlStore(stateStoreDataSource()).findById(linked.tableId()))
+        assertThat(store.findById(linked.tableId()))
                 .contains(linked);
         assertThat(sqlRunner.executeExpectingError("INSERT INTO " + fqn(table) + " VALUES (42)").message())
                 .contains("LINKED");
@@ -354,7 +354,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
     }
 
     /** Pin the actual table and capture every measurement the gate attempts to publish. */
-    private record PinnedWriteRule(JdbcTableControlStore control, DataQualityRule rule,
+    private record PinnedWriteRule(InMemoryTableControlStore control, DataQualityRule rule,
             java.util.Queue<QualityCheckResult> measured) implements QualityRuleStore {
         @Override
         public List<DataQualityRule> getRulesForTable(String catalog, String schema, String table) {

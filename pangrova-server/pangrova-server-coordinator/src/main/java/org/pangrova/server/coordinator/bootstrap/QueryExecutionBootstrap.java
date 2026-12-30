@@ -1,14 +1,12 @@
 package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 
-import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
 import java.util.List;
 import java.util.Optional;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
@@ -16,15 +14,12 @@ import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService
 import org.pangrova.coordinator.query.execution.split.StageSplitSource;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
-import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.CopySourceTaskBinder;
-import org.pangrova.coordinator.query.execution.dispatch.task.catalog.CatalogStatementTasks;
-import org.pangrova.coordinator.query.execution.dispatch.task.catalog.CreateSchemaTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.catalog.ShowCatalogsTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.ShowTablesTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.catalog.ShowSchemasTask;
@@ -37,6 +32,7 @@ import org.pangrova.coordinator.result.CoordinatorResultService;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.speculation.SpeculativeStageHandler;
+import org.pangrova.coordinator.metadata.NativeDatasetControlClient;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.query.dispatch.StatementCompletionListener;
 import org.pangrova.query.dispatch.StatementExecutionContext;
@@ -57,7 +53,6 @@ import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.shuffle.api.coordinator.ShuffleCoordinatorSession;
 import org.pangrova.observability.api.tracing.TracingProvider;
-import org.pangrova.table.maintenance.MaintenanceScheduler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -88,6 +83,13 @@ final class QueryExecutionBootstrap {
     }
 
     private static final Logger LOG = LoggerFactory.getLogger(QueryExecutionBootstrap.class);
+
+    static CatalogRegistry statementCatalog(MetadataBootstrap metadata, MetaCatalogDeploymentProjection projection) {
+        if (metadata == null) return null;
+        if (projection == null) return metadata.catalogRegistry();
+        metadata.catalogRegistry().requireDeploymentOwner(projection);
+        return null;
+    }
 
     private final CoordinatorBootstrapConfig config;
     private final TracingProvider tracingProvider;
@@ -283,7 +285,9 @@ final class QueryExecutionBootstrap {
         QueryDispatcherContext deps = new QueryDispatcherContext(
                 scopedCompiler,
                 security, scheduling,
-                metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
+                // The scheduler treats this port as a generic write authority. A Meta writer owns
+                // the approved handle for its exact statement, independent of serving cache handles.
+                statementCatalog(metadataBootstrap, metaCatalogProjection),
                 moduleBootstrap != null ? moduleBootstrap.getLineageEmitter() : null,
                 config.effectiveTaskTimeoutSeconds(),
                 config.adaptiveQueryEnabled()
@@ -305,7 +309,7 @@ final class QueryExecutionBootstrap {
                             queryDispatcherRef::get));
         }
         var dispatcher = buildStatementDispatcher(
-                scopedCompiler, tt, deps, queryDispatcherRef, this.resultService, reserveStatement);
+                queryDispatcherRef, this.resultService, reserveStatement);
         var qd = new QueryDispatcher(deps, dispatcher, tracingProvider, writeAuthoritySupplier, originalSdkWrites);
         if (writeCommitTracker != null) {
             qd.setWriteCommitTracker(writeCommitTracker);
@@ -315,150 +319,78 @@ final class QueryExecutionBootstrap {
     }
 
     private StatementDispatcher buildStatementDispatcher(
-            SqlCompiler compilerSnapshot, CoordinatorTaskTracker tt, QueryDispatcherContext deps,
             AtomicReference<QueryDispatcher> queryDispatcherRef,
             CoordinatorResultService resultSvc, Predicate<QueryStateMachine> reserveStatement) {
         if (metaCatalogAuthority != null && (reserveStatement == null || accessControl == null)) {
             throw new IllegalStateException("Meta statements require access control and QueryJournal");
         }
-        if (metaCatalogAuthority == null && sqlSessions instanceof MetaSqlSessionStore) {
-            throw new IllegalStateException("Meta statements require the catalog ACL authority");
-        }
-        if (metadataBootstrap == null) {
-            if (metaCatalogAuthority == null) return null;
-            var tasks = new java.util.HashMap<>(metaSessionTasks(
-                    metaCatalogAuthority, metaCatalogProjection, sqlSessions));
-            if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
-                if (externalRegistrations != null) {
-                    var external = new MetaExternalRegistrationTask(
-                            authority, metaCatalogProjection, metaSecrets, externalRegistrations);
-                    tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Register.class, external);
-                    tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Unregister.class, external);
-                }
-                tasks.put(ShowSchemasStatement.class, managedSchemas(authority, metaCatalogProjection));
-                tasks.put(ShowTablesStatement.class, managedTables(authority, metaCatalogProjection));
-                var publication = new MetaCatalogPublicationTask(authority, metaCatalogProjection);
-                tasks.put(org.pangrova.parser.api.ast.CreateCatalogStatement.class, publication);
-                tasks.put(org.pangrova.parser.api.ast.statement.AlterCatalogStatement.class, publication);
-                tasks.put(org.pangrova.parser.api.ast.statement.DropCatalogStatement.class, publication);
-                var lifecycle = new MetaTableLifecycle(authority, metaCatalogProjection);
-                tasks.put(org.pangrova.parser.api.ast.statement.CreateSchemaStatement.class, lifecycle);
-                tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.RenameTable.class, lifecycle);
-                tasks.put(org.pangrova.parser.api.ast.statement.DropTableStatement.class, lifecycle);
-                var paimon = new MetaPaimonTables(authority, metaCatalogProjection, metaSecrets,
-                        config.core().pluginDirectory());
-                tasks.put(org.pangrova.parser.api.ast.statement.CreateTableStatement.class,
-                        new MetaCreateTableTask(authority, metaCatalogProjection, metaSecrets,
-                                config.core().pluginDirectory(), new MetaPaimonCreateTask(paimon)));
-                tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn.class,
-                        new MetaPaimonAlterTask(paimon));
-                tasks.put(org.pangrova.parser.api.ast.statement.DescribeTableStatement.class,
-                        new MetaPaimonDescribeTask(paimon));
+        if (metaCatalogAuthority == null) {
+            if (sqlSessions instanceof MetaSqlSessionStore || metadataBootstrap != null) {
+                throw new IllegalStateException("Meta statements require the catalog ACL authority");
             }
-            metadataFactory = new MetadataExecutionFactory(tasks);
-            registerSecurityTasks();
-            registerMetaGovernanceTasks();
-            registerSemanticViewTasks(metadataFactory);
-            registerStreamTasks();
-            registerDataCatalogTasks(queryDispatcherRef);
-            var materializations = metaMaterializations();
-            var writers = Optional.ofNullable(writeCommitTracker).flatMap(tracker -> tracker.managedInserts());
-            var plans = writers.map(writer -> {
-                var dispatch = nativeDmlDispatch(queryDispatcherRef);
-                return materializations.map(tasksForViews -> tasksForViews.plans(dispatch, writer))
-                        .orElseGet(() -> PlanExecutionFactory.managedInsert(dispatch, writer));
-            });
-            materializations.ifPresent(tasksForViews -> tasksForViews.register(metadataFactory, plans));
-            if (plans.isPresent()) {
-                return statementDispatcher(resultSvc, reserveStatement,
-                        List.of(metadataFactory, plans.orElseThrow()), List.of());
+            return null;
+        }
+        if (metadataBootstrap != null) {
+            metadataBootstrap.catalogRegistry().requireDeploymentOwner(metaCatalogProjection);
+        }
+        var tasks = new java.util.HashMap<>(metaSessionTasks(
+                metaCatalogAuthority, metaCatalogProjection, sqlSessions));
+        if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+            if (externalRegistrations != null) {
+                var external = new MetaExternalRegistrationTask(
+                        authority, metaCatalogProjection, metaSecrets, externalRegistrations);
+                tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Register.class, external);
+                tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Unregister.class, external);
             }
-            return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory), List.of());
+            tasks.put(ShowSchemasStatement.class, managedSchemas(authority, metaCatalogProjection));
+            tasks.put(ShowTablesStatement.class, managedTables(authority, metaCatalogProjection));
+            var publication = new MetaCatalogPublicationTask(authority, metaCatalogProjection);
+            tasks.put(org.pangrova.parser.api.ast.CreateCatalogStatement.class, publication);
+            tasks.put(org.pangrova.parser.api.ast.statement.AlterCatalogStatement.class, publication);
+            tasks.put(org.pangrova.parser.api.ast.statement.DropCatalogStatement.class, publication);
+            var paimon = new MetaPaimonTables(authority, metaCatalogProjection, metaSecrets,
+                    config.core().pluginDirectory());
+            tasks.put(org.pangrova.parser.api.ast.statement.CreateTableStatement.class,
+                    new MetaCreateTableTask(authority, metaCatalogProjection, metaSecrets,
+                            config.core().pluginDirectory(), new MetaPaimonCreateTask(paimon),
+                            new MetaLanceCreation(metaCatalogProjection, config.core().pluginDirectory(),
+                                    requireWorkerManager()::getActiveWorkers,
+                                    () -> new NativeDatasetControlClient(config.internalAuthSecret()))));
+            var lifecycle = new MetaTableLifecycle(authority, metaCatalogProjection);
+            tasks.put(org.pangrova.parser.api.ast.statement.CreateSchemaStatement.class, lifecycle);
+            tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.RenameTable.class, lifecycle);
+            tasks.put(org.pangrova.parser.api.ast.statement.DropTableStatement.class, lifecycle);
+            tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn.class,
+                    new MetaPaimonAlterTask(paimon));
+            tasks.put(org.pangrova.parser.api.ast.statement.DescribeTableStatement.class,
+                    new MetaPaimonDescribeTask(paimon));
         }
-        CatalogRegistry catalog = metadataBootstrap.catalogRegistry();
-        IndexingBootstrap indexing = moduleBootstrap != null ? moduleBootstrap.getIndexingBootstrap() : null;
-        Consumer<String> writeCallback = buildWriteCompleteCallback(
-                moduleBootstrap != null ? moduleBootstrap.getMaintenanceScheduler() : null);
-
-        // DML dispatch function: compiles statement SQL to RelNode, dispatches
-        // through QueryDispatcher pipeline. Late-bound via queryDispatcherRef
-        // because QueryDispatcher is constructed after StatementDispatcher.
-        // Uses startDmlStatement() to bypass StatementDispatchPhase and
-        // convert AST → SqlNode → RelNode directly without SQL string round-trip.
-        var dmlDispatch = nativeDmlDispatch(queryDispatcherRef);
-
-        var ddlExecutor = new org.pangrova.coordinator.query.statement.DdlExecutor(
-                catalog, null,
-                org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder::invalidateTableCaches,
-                generatedValueMaterialization);
-        ddlExecutor.setMetadataService(metadataBootstrap.metadataService());
-        if (indexing != null && indexing.getSchemaEvolutionHandler() != null) {
-            ddlExecutor.setSchemaEvolutionHandler(indexing.getSchemaEvolutionHandler());
+        if (metadataBootstrap != null && moduleBootstrap != null) {
+            registerCatalogTasks(tasks, metadataBootstrap.catalogRegistry(), queryDispatcherRef::get);
         }
-        var showDescribeExecutor = metaCatalogAuthority == null
-                ? new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(catalog)
-                : new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(
-                        catalog, metaCatalogAuthority, metaCatalogProjection);
-        var maintenancePolicyService =
-                catalog.tableMaintenance();
-        var controlledMaintenance = moduleBootstrap != null
-                ? moduleBootstrap.controlledMaintenance(catalog, config.coordinatorId())
-                : new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
-                        catalog, maintenancePolicyService, null, config.coordinatorId(),
-                        new OtelExecutionTraceContextFactory());
-        if (config.internalAuthSecret() != null && !config.internalAuthSecret().isBlank()) {
-            controlledMaintenance.setReclusterDispatcher(
-                    new org.pangrova.coordinator.clustering.WorkerReclusterDispatcher(
-                            requireWorkerManager()::getActiveWorkers, config.internalAuthSecret()));
+        metadataFactory = new MetadataExecutionFactory(tasks);
+        if (metadataBootstrap != null) {
+            registerBranchTasks(metadataFactory, metadataBootstrap.catalogRegistry(), accessControl);
         }
-        var maintenanceExecutor = new org.pangrova.coordinator.query.statement.MaintenanceExecutor(
-                controlledMaintenance);
-        ddlExecutor.setMaintenancePolicyService(maintenancePolicyService);
-
-        if (auditEmitter != null) {
-            var tableControlAudit =
-                    new org.pangrova.coordinator.query.audit.TableControlAuditEmitter(auditEmitter);
-            ddlExecutor.setTableControlAudit(tableControlAudit);
-            controlledMaintenance.setTableControlAudit(tableControlAudit);
-            metadataBootstrap.addMetadataListener(tableControlAudit);
-        }
-
-        var securityApplier = new org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier(
-                compilerSnapshot, deps.accessControlEnforcer(),
-                deps.columnMaskApplier(), deps.rowFilterApplier());
-
-        // 2-Factory architecture: MetadataExecutionFactory (direct metadata ops)
-        // + PlanExecutionFactory (compilation + DAG dispatch).
-        var ctas = new CtasTask(ddlExecutor, dmlDispatch, (sql, session) ->
-                Objects.requireNonNull(queryDispatcherRef.get(), "QueryDispatcher not initialized")
-                        .compileCtasSource(sql, session));
-        this.metadataFactory = buildMetadataFactory(
-                ddlExecutor, showDescribeExecutor, maintenanceExecutor, controlledMaintenance,
-                catalog, dmlDispatch, ctas, queryDispatcherRef::get);
-        registerOptionalMetadataTasks(queryDispatcherRef);
-        registerBranchTasks(metadataFactory, catalog, accessControl);
         registerSecurityTasks();
         registerMetaGovernanceTasks();
-        metaMaterializations().ifPresent(tasks -> tasks.register(metadataFactory, Optional.empty()));
-
-        var planFactory = new org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory(
-                new org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactoryContext(
-                        dmlDispatch, writeCallback,
-                        (sql, sess) -> {
-                            boolean timeTravel = org.pangrova.parser.syntax.TimeTravelSqlClauses
-                                    .extract(sql).references().stream()
-                                    .anyMatch(ref -> ref.table().timeTravelSpec().isPresent());
-                            var explained = securityApplier.compileForExplain(sql, sess, timeTravel);
-                            return explained.plan().planExplanation() + System.lineSeparator()
-                                    + explained.rewrite().describe();
-                        },
-                        catalog,
-                        generatedValueMaterialization, stageImportWrites));
-
-        var schemaListener = new org.pangrova.coordinator.query.execution.dispatch.listener.SchemaRefreshListener(
-                () -> compilerSnapshot, securityApplier::updateCompiler);
-        return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory, planFactory),
-                List.of(schemaListener));
+        registerSemanticViewTasks(metadataFactory);
+        registerStreamTasks();
+        registerDataCatalogTasks(queryDispatcherRef);
+        var materializations = metaMaterializations();
+        var writers = Optional.ofNullable(writeCommitTracker).flatMap(tracker -> tracker.managedInserts());
+        var plans = writers.map(writer -> {
+            var dispatch = nativeDmlDispatch(queryDispatcherRef);
+            var host = materializations.map(tasksForViews -> tasksForViews.plans(dispatch, writer))
+                    .orElseGet(() -> PlanExecutionFactory.managedInsert(dispatch, writer));
+            return stageImportWrites == null ? host : host.withStageAdmission(stageImportWrites);
+        });
+        materializations.ifPresent(tasksForViews -> tasksForViews.register(metadataFactory, plans));
+        if (plans.isPresent()) {
+            return statementDispatcher(resultSvc, reserveStatement,
+                    List.of(metadataFactory, plans.orElseThrow()), List.of());
+        }
+        return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory), List.of());
     }
 
     static ShowSchemasTask managedSchemas(CoordinatorMetaCatalogAuthority catalogs,
@@ -553,72 +485,21 @@ final class QueryExecutionBootstrap {
         }
     }
 
-    private void registerOptionalMetadataTasks(AtomicReference<QueryDispatcher> queryDispatcherRef) {
-        if (metaCatalogAuthority != null) {
-            registerSemanticViewTasks(metadataFactory);
-            registerStreamTasks();
+    private void registerCatalogTasks(Map<Class<? extends Statement>, MetadataTask<?>> tasks,
+            CatalogRegistry catalogRegistry, java.util.function.Supplier<QueryDispatcher> dispatcher) {
+        var controlledMaintenance = moduleBootstrap.controlledMaintenance(catalogRegistry, config.coordinatorId());
+        if (config.internalAuthSecret() != null && !config.internalAuthSecret().isBlank()) {
+            controlledMaintenance.setReclusterDispatcher(
+                    new org.pangrova.coordinator.clustering.WorkerReclusterDispatcher(
+                            requireWorkerManager()::getActiveWorkers, config.internalAuthSecret()));
         }
-        registerDataCatalogTasks(queryDispatcherRef);
-    }
-
-    /**
-     * Builds a MetadataExecutionFactory with control-plane DDL, SHOW/DESCRIBE,
-     * and maintenance tasks. Index, stream, dynamic table, and tenant
-     * tasks are registered dynamically via registerTask() after construction.
-     */
-    private org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory buildMetadataFactory(
-            org.pangrova.coordinator.query.statement.DdlExecutor ddlExecutor,
-            org.pangrova.coordinator.query.statement.ShowDescribeExecutor showDescribeExecutor,
-            org.pangrova.coordinator.query.statement.MaintenanceExecutor maintenanceExecutor,
-            org.pangrova.coordinator.query.statement.ControlledTableMaintenance controlledMaintenance,
-            CatalogRegistry catalogRegistry,
-            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch, CtasTask ctas,
-            java.util.function.Supplier<QueryDispatcher> dispatcher) {
-        var tasks = new java.util.HashMap<Class<? extends org.pangrova.parser.api.ast.Statement>,
-                MetadataTask<?>>();
-        // DDL
-        var createTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.CreateTableTask(
-                ddlExecutor, originalSdkWrites, dmlDispatch);
-        var dropTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.DropTableTask(ddlExecutor);
-        var alterTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.AlterTableTask(
-                ddlExecutor, originalSdkWrites);
-        var createSchemaTask = new CreateSchemaTask(ddlExecutor);
-        tasks.put(org.pangrova.parser.api.ast.statement.CreateTableStatement.class, createTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.DropTableStatement.class, dropTableTask);
-        var external = new org.pangrova.coordinator.query.execution.dispatch.task.ExternalTableTask(ddlExecutor);
-        tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Register.class, external);
-        tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Unregister.class, external);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.DropColumn.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.RenameColumn.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.ChangeColumnType.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.RenameTable.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.SetPartitionSpec.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.CreateBranch.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.DropBranch.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.CreateTag.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.DropTag.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.Adopt.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.Unlink.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.CreateSchemaStatement.class, createSchemaTask);
-        CatalogStatementTasks.register(tasks, ddlExecutor, showDescribeExecutor);
-        if (metaCatalogAuthority != null) {
-            tasks.putAll(metaSessionTasks(metaCatalogAuthority, metaCatalogProjection, sqlSessions));
-        } else {
-            tasks.put(SetSessionStatement.class,
-                    sqlSessions == null ? new SetSessionTask() : new SetSessionTask(sqlSessions));
-            tasks.put(ShowCatalogsStatement.class, new ShowCatalogsTask(showDescribeExecutor));
+        if (auditEmitter != null) {
+            var audit = new org.pangrova.coordinator.query.audit.TableControlAuditEmitter(auditEmitter);
+            controlledMaintenance.setTableControlAudit(audit);
+            metadataBootstrap.addMetadataListener(audit);
         }
-        // CTAS: create table from derived schema, then INSERT SELECT via native DML pipeline
-        tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class, ctas);
-        // SHOW / DESCRIBE
-        tasks.put(ShowSchemasStatement.class, new ShowSchemasTask(showDescribeExecutor));
-        tasks.put(ShowTablesStatement.class, new ShowTablesTask(showDescribeExecutor));
-        tasks.put(org.pangrova.parser.api.ast.statement.ShowTableControlsStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.ShowTableControlsTask(
-                        showDescribeExecutor));
-        tasks.put(org.pangrova.parser.api.ast.statement.DescribeTableStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.DescribeTableTask(showDescribeExecutor));
+        var maintenanceExecutor = new org.pangrova.coordinator.query.statement.MaintenanceExecutor(
+                controlledMaintenance);
         if (generatedValueMaterialization != null && accessControl != null) {
             org.pangrova.coordinator.query.execution.dispatch.task.GeneratedValueBackfillTasks.register(
                     tasks, generatedValueMaterialization, accessControl);
@@ -647,8 +528,6 @@ final class QueryExecutionBootstrap {
                 new org.pangrova.coordinator.query.execution.dispatch.task.DropViewTask(catalogRegistry));
         tasks.put(org.pangrova.parser.api.ast.statement.ShowViewsStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.ShowViewsTask(catalogRegistry));
-        // SHOW metadata (redirects to system table queries)
-        return new org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory(tasks);
     }
 
     private void registerStreamTasks() {
@@ -740,8 +619,10 @@ final class QueryExecutionBootstrap {
         var client = access == null ? null
                 : org.pangrova.file.worker.WorkerFileClient
                         .create(config.internalAuthSecret());
+        var refresh = access == null ? null : new org.pangrova.file.directory.StageDirectoryRefreshService(
+                fileServices::directory, access, client, authorization);
         org.pangrova.coordinator.query.execution.dispatch.task.file.StageTasks.register(
-                factory, registry, authorization, audit);
+                factory, registry, authorization, audit, refresh);
         factory.registerTask(org.pangrova.parser.api.ast.statement.ListStageStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.file.ListStageTask(
                         access, client));
@@ -766,15 +647,6 @@ final class QueryExecutionBootstrap {
                         config.internalAuthSecret(), fileServices.subjects());
         return new org.pangrova.file.access.FileSpaceAccessService(fileServices.spaces(),
                 fileServices.profiles(), authorization, context);
-    }
-
-    Consumer<String> buildWriteCompleteCallback(MaintenanceScheduler ms) {
-        if (ms == null) {
-            return null;
-        }
-        return table -> ms.onWriteComplete(
-                table, new org.pangrova.connector.api.write.WriteResult(
-                        table, 0, 0, 0, 0, java.time.Instant.now()));
     }
 
     org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl originalResultRecoveryProvider() {

@@ -1,0 +1,95 @@
+name: Independent MetaServer metadata qualification
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+    paths:
+      - 'pangrova-metastore/**'
+      - 'pangrova-generation/**'
+      - 'pangrova-indexing/**'
+      - 'pangrova-server/**'
+      - 'pangrova-coordination/**'
+      - 'pangrova-lance/rust-toolchain.toml'
+      - '.pangrova/scripts/proto-descriptor-diff.sh'
+      - '.pangrova/scripts/tests/test_metastore_authority_qualification.py'
+      - '.github/workflows/postgres-metadata-qualification.yml'
+      - '.pangrova/scripts/qualify-postgres-metadata.py'
+
+      - 'pangrova-metadata/**'
+      - 'pangrova-ai/**'
+      - 'pangrova-testing/pangrova-testing-kit/**'
+      - 'pangrova-security/**'
+      - 'pangrova-protocol/**'
+      - '**/pom.xml'
+      - '.github/workflows/metastore-authority-qualification.yml'
+      - '.pangrova/scripts/qualify-metastore-authority.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metastore-authority-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  metastore-authority:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: MetaServer metadata and original authority
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+      - name: Build same-revision MetaServer with the repository toolchain
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: '2'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' pangrova-lance/rust-toolchain.toml)"
+          test "$channel" = 1.98.1
+          rustup toolchain install "$channel" --profile minimal
+          export RUSTUP_TOOLCHAIN="$channel"
+          test "$(rustc -vV | sed -n 's/^host: //p')" = x86_64-unknown-linux-gnu
+          [[ "$(rustc --version)" == "rustc $channel "* ]]
+          [[ "$(cargo --version)" == "cargo $channel "* ]]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev cmake pkg-config
+          resource_dir="$(clang -print-resource-dir)"
+          test -s "$resource_dir/include/stdbool.h"
+          libclang_dir="$(dirname "$(dirname "$resource_dir")")"
+          test -n "$(find "$libclang_dir" -maxdepth 1 -name 'libclang.so*' -print -quit)"
+          export LIBCLANG_PATH="$libclang_dir"
+          export BINDGEN_EXTRA_CLANG_ARGS="-resource-dir=$resource_dir"
+          export MAVEN_REPO_LOCAL="$RUNNER_TEMP/metadata-maven"
+          bash .pangrova/scripts/proto-descriptor-diff.sh --prepare-only
+          protoc="$MAVEN_REPO_LOCAL/com/google/protobuf/protoc/4.36.2/protoc-4.36.2-linux-x86_64.exe"
+          test "$("$protoc" --version)" = 'libprotoc 36.2'
+          export PROTOC="$protoc"
+          cargo build --manifest-path pangrova-metastore/pangrova-metastore-server/Cargo.toml --locked \
+            --target-dir "$RUNNER_TEMP/metadata-target" --bin meta-server
+          echo "META_SERVER_BIN=$RUNNER_TEMP/metadata-target/debug/meta-server" >> "$GITHUB_ENV"
+      - name: Run original independent metadata tests
+        run: python3 .pangrova/scripts/qualify-metastore-authority.py "${{ github.event.pull_request.head.sha }}"
+      - name: Retain exact selected JUnit results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: metastore-authority-qualification
+          path: |
+            pangrova-server/pangrova-server-coordinator/target/surefire-reports/TEST-org.pangrova.server.coordinator.bootstrap.MetaDatasetSourceAuthorityTest.xml
+            pangrova-server/pangrova-server-coordinator/target/surefire-reports/TEST-org.pangrova.server.coordinator.bootstrap.MetaDatasetPagedMediaAuthorityTest.xml
+            pangrova-server/pangrova-server-coordinator/target/surefire-reports/TEST-org.pangrova.server.coordinator.bootstrap.MetaGenerationReaderAuthorityTest.xml
+          if-no-files-found: error
+          retention-days: 3

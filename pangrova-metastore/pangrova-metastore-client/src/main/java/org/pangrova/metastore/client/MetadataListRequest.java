@@ -92,22 +92,49 @@ public abstract sealed class MetadataListRequest<R, E extends Exception>
         if (!MATERIALIZATION_PUBLICATIONS.equals(schema)) {
             throw new IllegalArgumentException("Unsupported materialization publications read schema");
         }
-        return new MaterializationPublications(schema, scope);
+        return new MaterializationPublications(schema, scope, Optional.empty());
+    }
+
+    /** Refresh attempts and their current visible declarations, selected in one publication cut. */
+    public static MetadataListRequest<MaterializationAuthorityClient.Result, RuntimeException>
+            materializationRefreshHistory(MetadataReadSchema schema, MaterializationAuthorityClient.Scope scope,
+                    Optional<MaterializationAuthorityClient.Name> object, int limit) {
+        if (!MATERIALIZATION_PUBLICATIONS.equals(schema)) {
+            throw new IllegalArgumentException("Unsupported materialization publications read schema");
+        }
+        return new MaterializationPublications(schema, scope,
+                Optional.of(new MaterializationAuthorityClient.HistorySelection(object, limit,
+                        org.pangrova.protocol.meta.v1.MaterializationHistoryRequest.Kind.REFRESH)));
+    }
+
+    /** Generation deferrals and their current visible declarations, selected in one publication cut. */
+    public static MetadataListRequest<MaterializationAuthorityClient.Result, RuntimeException>
+            materializationGcHistory(MetadataReadSchema schema, MaterializationAuthorityClient.Scope scope,
+                    Optional<MaterializationAuthorityClient.Name> object, int limit) {
+        if (!MATERIALIZATION_PUBLICATIONS.equals(schema)) {
+            throw new IllegalArgumentException("Unsupported materialization publications read schema");
+        }
+        return new MaterializationPublications(schema, scope,
+                Optional.of(new MaterializationAuthorityClient.HistorySelection(object, limit,
+                        org.pangrova.protocol.meta.v1.MaterializationHistoryRequest.Kind.GC)));
     }
 
     private static final class MaterializationPublications
             extends MetadataListRequest<MaterializationAuthorityClient.Result, RuntimeException> {
         private final MaterializationAuthorityClient.Scope scope;
+        private final Optional<MaterializationAuthorityClient.HistorySelection> history;
 
-        private MaterializationPublications(MetadataReadSchema schema, MaterializationAuthorityClient.Scope scope) {
+        private MaterializationPublications(MetadataReadSchema schema, MaterializationAuthorityClient.Scope scope,
+                Optional<MaterializationAuthorityClient.HistorySelection> history) {
             super(schema);
             this.scope = scope;
+            this.history = history;
         }
 
         @Override
         MaterializationAuthorityClient.Result execute(
                 MetaClient client, MetaRoute route, Instant deadline, MetaCallDeadline workflow) {
-            return client.materializationAuthority(route).publications(scope, deadline, workflow);
+            return client.materializationAuthority(route).publications(scope, history, deadline, workflow);
         }
     }
 }

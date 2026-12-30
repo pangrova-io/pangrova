@@ -104,10 +104,15 @@ fn accepted_event_never_authorizes_another_principal_owner_assignment_or_termina
     let intent = intent();
     let approval = ReadTaskApproval {
         external_lance: None,
+        paimon_read: None,
         embedding: None,
         iceberg: None,
         paimon: None,
         insert: None,
+        realtime_event: None,
+        iceberg_cdc: false,
+        remote_shuffle: None,
+        lance_ordinary: None,
         materialization: None,
         quality: None,
         tenant: "tenant".into(),

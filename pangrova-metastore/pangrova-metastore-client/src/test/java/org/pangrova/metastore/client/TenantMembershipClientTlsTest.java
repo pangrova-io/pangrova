@@ -140,6 +140,31 @@ final class TenantMembershipClientTlsTest {
     }
 
     @Test
+    void activeSlotsRequireAnExplicitRequestAndTheSameTenant() {
+        assertEquals(OptionalLong.empty(), assertInstanceOf(ActiveTenantMembership.class,
+                read()).activeExecutionCount());
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, this::usage)
+                .getStatus().getCode());
+        service.alter = reply -> reply.setActiveExecutionCount(0);
+        assertEquals(OptionalLong.of(0), usage().activeExecutionCount());
+        assertEquals("tenant-a", service.request.getExecutionCountTenant());
+        assertMalformed();
+        service.alter = reply -> reply.setActiveExecutionCount(2);
+        assertEquals(OptionalLong.of(2), usage().activeExecutionCount());
+        service.alter = reply -> reply.setActiveExecutionCount(1).setTenant("foreign");
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, this::usage)
+                .getStatus().getCode());
+        service.alter = reply -> reply.setActiveExecutionCount(-1);
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, this::usage)
+                .getStatus().getCode());
+    }
+
+    private ActiveTenantMembership usage() {
+        return assertInstanceOf(ActiveTenantMembership.class, source.readTenantExecutionCount(
+                "alice", "tenant-a", OptionalLong.of(2), deadline, workflow()));
+    }
+
+    @Test
     void signedCeilingsStayDistinctAndDailyValuesRetainAllBits() {
         service.alter = value -> value.setMaxConcurrentQueries(7).setMaxQueuedQueries(11)
                 .setMaxDailyQueryCount((1L << 32) + 17).setMaxDailyScanBytes((1L << 48) + 23);

@@ -4,7 +4,6 @@ import org.apache.calcite.jdbc.CalciteSchema;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.planner.analysis.GeneratedSynchronousInsertProof;
 import org.pangrova.security.api.authorization.SynchronousGeneratedWrite;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import java.nio.file.Path;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.hadoop.HadoopCatalog;
@@ -38,10 +37,8 @@ import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
 import org.apache.iceberg.data.IcebergGenerics;
-import javax.sql.DataSource;
 import java.util.LinkedHashMap;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -258,12 +255,8 @@ class DAGDispatchModelResourcesTest {
 
     /** Real SDK output and original journal; the TaskReport is a terminal wire fixture, not Velox execution. */
     @Test
-    void exactSynchronousOutputReopensThroughTheOriginalJdbcJournal(@org.junit.jupiter.api.io.TempDir Path warehouse)
+    void exactSynchronousOutputReplaysWithTheOriginalReceipt(@org.junit.jupiter.api.io.TempDir Path warehouse)
             throws Exception {
-        verifySynchronousCommit(SharedPostgresContainer.migratedDataSource("sync_generated_receipt"), warehouse);
-    }
-
-    static void verifySynchronousCommit(DataSource db, Path warehouse) throws Exception {
         var configuration = new Configuration();
         configuration.set("fs.file.impl", org.apache.hadoop.fs.RawLocalFileSystem.class.getName());
         try (var catalog = new HadoopCatalog(configuration, warehouse.toString())) {
@@ -376,12 +369,9 @@ class DAGDispatchModelResourcesTest {
                     "catalog", "schema.documents", WriteCommitState.PENDING,
                     1_000L, state.fragments(), "INSERT", fingerprint, session.tenantId(), USER.principal(), completed,
                     output.baseSnapshotId(), allocation.toByteArray(), fingerprint, null, null, 0, null, null, null);
-            var jdbc = new JdbcWriteCommitJournal(db);
-            var memory = new InMemoryWriteCommitJournal();
-            for (var journal : List.of(jdbc, memory)) {
-                journal.recordIntent(pending);
-                assertThat(journal.getEntry(session.queryId()).orElseThrow().authorizationReceipt()).isEqualTo(completed);
-            }
+            var journal = new InMemoryWriteCommitJournal();
+            journal.recordIntent(pending);
+            assertThat(journal.getEntry(session.queryId()).orElseThrow().authorizationReceipt()).isEqualTo(completed);
             metadata.finishDistributedWrite(sdkSession, output, pending.fragments(), pending.commitContext());
             table.refresh();
             long committedSnapshot = table.currentSnapshot().snapshotId();
@@ -393,15 +383,11 @@ class DAGDispatchModelResourcesTest {
                 rows.forEach(row -> values.add(row.getField("vector")));
                 assertThat(values).containsExactly(vector);
             }
-            for (var journal : List.of(jdbc, memory)) {
-                journal.markCommitted(session.queryId());
-                journal.acknowledgeSynchronousGeneratedWrite(fingerprint);
-                assertThat(journal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
-                journal.purge(session.queryId());
-                assertThat(journal.getReceipt(session.queryId())).isPresent();
-            }
-            assertThat(new JdbcWriteCommitJournal(db)
-                    .getReceipt(session.queryId())).isPresent();
+            journal.markCommitted(session.queryId());
+            journal.acknowledgeSynchronousGeneratedWrite(fingerprint);
+            assertThat(journal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
+            journal.purge(session.queryId());
+            assertThat(journal.getReceipt(session.queryId())).isPresent();
         }
     }
 

@@ -13,7 +13,6 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.testing.integration.catalog.LanceOssTensorSdkObservation;
@@ -85,8 +84,7 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                         + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))",
                         FLIGHT);
                 var db = processes.metadataDataSource();
-                var deployment = new PostgresCatalogDeploymentRepository(db)
-                        .getCatalogDescriptor("dataset_lance").orElseThrow().sourceDeclaration().deployment();
+                var deployment = processes.sourceDeclaration("dataset_lance").deployment();
                 var authority = new JdbcManagedSourceCatalog(db, deployment, ignored -> { throw new AssertionError(); },
                         new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
                         new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(),

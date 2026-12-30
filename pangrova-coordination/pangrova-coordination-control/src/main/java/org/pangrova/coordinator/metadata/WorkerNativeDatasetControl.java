@@ -897,18 +897,39 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private DatasetSchemaFingerprintResult schemaObservation(ConnectorSession session,
             List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema, List<String> managedBlobColumns,
             org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
+        return observeSchema(catalog, session, columns, includeInputSchema, managedBlobColumns, profile,
+                client, endpoint(), deadline());
+    }
+
+    /** The authenticated schema-only command neither opens a dataset nor grants write authority. */
+    public static byte[] observeManagedSchema(CatalogDescriptor catalog, ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns,
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile,
+            List<WorkerInfo> active, NativeDatasetControlClient client, java.time.Instant expiresAt) {
+        var worker = active.stream().filter(w -> w.healthState() == HealthState.ACTIVE
+                        && w.workerExecutionIdentity() != null)
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        var observed = observeSchema(catalog, session, columns, false, List.of(), profile, client,
+                workerEndpoint(worker), Math.min(deadline(), expiresAt.toEpochMilli()));
+        return observed.getPhysicalSchemaSha256().getDigest().toByteArray();
+    }
+
+    private static DatasetSchemaFingerprintResult observeSchema(CatalogDescriptor catalog, ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema, List<String> managedBlobColumns,
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile, NativeDatasetControlClient client,
+            URI target, long deadline) {
         if (profile != org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
                 && !managedBlobColumns.isEmpty()) {
             throw new IllegalArgumentException("Realtime event schema does not declare original Blob input");
         }
         var schema = NativeDatasetSchemaCompiler.compile(columns);
-        long deadline = deadline();
-        var request = DatasetSchemaFingerprintRequest.newBuilder().setCatalog(catalogBinding())
-                .setSecurity(security(session)).setSchema(schema.schema()).addAllColumnTypes(schema.columnTypes())
+        var request = DatasetSchemaFingerprintRequest.newBuilder().setCatalog(CatalogExecutionBindingFactory.from(catalog))
+                .setSecurity(security(catalog, session)).setSchema(schema.schema()).addAllColumnTypes(schema.columnTypes())
                 .setDeadlineEpochMs(deadline).setIncludeInputArrowSchema(includeInputSchema)
                 .setSchemaProfile(org.pangrova.protocol.write.NativeDatasetSchemaProfiles.encode(profile))
                 .addAllManagedBlobColumns(managedBlobColumns).build();
-        var response = client.call(endpoint(),
+        var response = client.call(target,
                 command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request), deadline);
         try {
             var observed = response.getPayload().unpack(DatasetSchemaFingerprintResult.class);
@@ -3742,7 +3763,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                                 reservation, lance.getCatalog()) : Optional.empty();
         if (lance.hasOrdinaryFile() && org.pangrova.common.file.StorageObjectScope.remoteProvider(
                 lance.getDatasetUri()).isPresent()) {
-            return prepareOrdinaryInitial(request, reservation, context, deadline, frozenStage);
+            return prepareOrdinaryInitial(request, reservation, context, frozenStage);
         }
         if (frozenStage.isPresent()) {
             throw new IllegalStateException("Frozen Stage requires the original remote ordinary publication");
@@ -3817,7 +3838,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     /** Ordinary metadata uses the original terminal elected writer and separately verified final owner. */
     private NativeWritePreparation prepareOrdinaryInitial(PrepareDistributedWriteRequest request,
-            SourcePublicationReservation reservation, DistributedWriteCommitContext context, long deadline,
+            SourcePublicationReservation reservation, DistributedWriteCommitContext context,
             Optional<LanceOrdinaryFileAuthority.FrozenStagePreparation> frozenStage) {
         var binding = request.getOutputBinding().getLance();
         if (!(sourceCatalog instanceof LanceOrdinaryFileAuthority ordinary)
@@ -3859,27 +3880,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
         URI endpoint = workerEndpoint(worker);
-        var originalBuilder = request.toBuilder().setObjectPageIndex(0).setAfterObjectPath("")
-                .setObjectPageSize(SourceObjectPage.MAX_PAGE_OBJECTS)
-                .setOrdinaryTargetWorker(worker.workerExecutionIdentity().toProto())
-                .setOrdinaryTargetWorkerId(worker.workerId());
+        var originalBuilder = OrdinaryPublicationDispatch.target(request, worker);
         frozenStage.ifPresent(stage -> originalBuilder.setFrozenStageProjection(stage.projection()));
         var original = originalBuilder.build();
         var invocation = ordinary.issueOrdinaryPreparation(reservation, original, endpoint.toString());
         try {
-            var response = client.call(endpoint, command(
-                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE,
-                    original.toBuilder().setInvocationId(invocation.invocationId()).build()), deadline);
-            var marker = response.getPayload().unpack(PrepareDistributedWriteResult.class);
-            if (!marker.getSdkJoined() || !marker.getCommitFingerprint().equals(context.commitFingerprint())
-                    || !marker.getInvocationId().equals(invocation.invocationId())
-                    || marker.getOutcome()
-                    != org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED
-                    || marker.hasPublication() || marker.hasObjectPage()) {
-                throw new IllegalArgumentException("Ordinary worker marker differs from its original preparation");
-            }
-        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
-            throw new IllegalArgumentException("Ordinary worker marker is malformed", malformed);
+            OrdinaryPublicationDispatch.send(client, endpoint, original, invocation);
         } catch (NativeDatasetControlRpcException uncertain) {
             LOG.warn("event=ordinary_preparation_unknown queryId={} fingerprint={}",
                     context.executionId(), context.commitFingerprint(), uncertain);
@@ -4955,6 +4961,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     private SecurityContext security(ConnectorSession session) {
+        return security(catalog, session);
+    }
+
+    private static SecurityContext security(CatalogDescriptor catalog, ConnectorSession session) {
         String tenant = session.getProperties().get("tenant_id");
         if (tenant == null || tenant.isBlank() || session.getUser() == null || session.getUser().isBlank()
                 || !session.getCatalog().equals(java.util.Optional.of(catalog.name()))
@@ -5029,7 +5039,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }
 
-    private static URI workerEndpoint(WorkerInfo worker) {
+    static URI workerEndpoint(WorkerInfo worker) {
         try {
             return new URI("http", null, worker.host(), worker.httpPort(), "/v1/native-dataset/control", null, null);
         } catch (java.net.URISyntaxException invalid) {
@@ -5037,7 +5047,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
-    private static RuntimeCommand command(RuntimeCommandType type, com.google.protobuf.Message payload) {
+    static RuntimeCommand command(RuntimeCommandType type, com.google.protobuf.Message payload) {
         return RuntimeCommand.newBuilder().setProtocol(CanonicalProtocolIdentity.current()).setCommandType(type)
                 .setPayload(Any.pack(payload)).build();
     }

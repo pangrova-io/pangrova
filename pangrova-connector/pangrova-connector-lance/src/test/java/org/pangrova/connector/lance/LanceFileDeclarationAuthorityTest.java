@@ -20,7 +20,6 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
 import org.pangrova.connector.api.metadata.NativeWritePreparation;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -29,29 +28,21 @@ import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.primitive.DecimalType;
 
-import javax.sql.DataSource;
 import java.nio.file.Path;
-import java.sql.Connection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
-import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Actual official Java Lance SDK schema oracle plus PostgreSQL definition CAS; no Native publication is simulated. */
+/** Checks FILE semantics against real Lance SDK schemas before publication. */
 class LanceFileDeclarationAuthorityTest {
     private static final SchemaTableName TABLE = new SchemaTableName("db", "records");
     private static final Field ID = Field.nullable("id", new ArrowType.Int(32, true));
@@ -62,12 +53,12 @@ class LanceFileDeclarationAuthorityTest {
 
     @Test
     void onlyExactFileStructOwnsManagedFileSemanticsAcrossDefinitionChanges() throws Exception {
-        verify(MigratedPostgres.create(), warehouse);
+        verify(warehouse);
     }
 
-    static void verify(DataSource db, Path warehouse) throws Exception {
+    static void verify(Path warehouse) throws Exception {
         String catalog = "file_declaration";
-        var authority = authority(db, catalog, warehouse);
+        var authority = LanceEmptyDefinitionAuthorityTest.declarations(catalog);
         var store = new LanceCatalogStore(authority);
         var oracle = new SchemaOracle();
         var metadata = new LanceMetadata(catalog, warehouse.toString(), () -> store, Optional.of(oracle));
@@ -150,9 +141,8 @@ class LanceFileDeclarationAuthorityTest {
 
     @Test
     void changesExactScalarDecimalAndFileDeclarationsOnlyBeforePublication() throws Exception {
-        var db = MigratedPostgres.create();
         String catalog = "type_evolution";
-        var authority = authority(db, catalog, warehouse);
+        var authority = LanceEmptyDefinitionAuthorityTest.declarations(catalog);
         var store = new LanceCatalogStore(authority);
         var oracle = new SchemaOracle();
         var metadata = new LanceMetadata(catalog, warehouse.toString(), () -> store, Optional.of(oracle));
@@ -252,7 +242,7 @@ class LanceFileDeclarationAuthorityTest {
         return Field.nullable("amount", new ArrowType.Decimal(precision, scale, 128));
     }
 
-    private static void requireHistoricalPropertiesStayUnqualified(JdbcManagedSourceCatalog authority,
+    private static void requireHistoricalPropertiesStayUnqualified(ManagedSourceCatalog authority,
             LanceCatalogStore store, LanceTableHandle valid) throws Exception {
         // Only seed an old-format, incomplete semantic declaration in the isolated catalog fixture.
         // The physical schema fence and ordered types still describe the actual scalar SDK schema.
@@ -296,28 +286,6 @@ class LanceFileDeclarationAuthorityTest {
             @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant-a"); }
             @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
         };
-    }
-
-    private static JdbcManagedSourceCatalog authority(DataSource source, String catalog, Path warehouse) throws Exception {
-        var deployment = new SourceCatalogDeployment(catalog, UUID.randomUUID().toString(), 1);
-        try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
-                VALUES (?,'CONNECTOR','lance','ACTIVE',?::jsonb,?,1)
-                """)) {
-            statement.setString(1, catalog);
-            statement.setString(2, LanceOutputHandleCodec.MAPPER.writeValueAsString(Map.of("warehouse", warehouse.toString())));
-            statement.setString(3, deployment.incarnation());
-            assertThat(statement.executeUpdate()).isEqualTo(1);
-        }
-        return new JdbcManagedSourceCatalog(source, deployment, ignored -> { throw new AssertionError(); },
-                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
-                    @Override public List<ModelSnapshot> observe(Connection c, String principal, Set<String> names) {
-                        throw new AssertionError();
-                    }
-                    @Override public void requireCurrent(Connection c, String principal, List<ModelSnapshot> expected) {
-                        throw new AssertionError();
-                    }
-                }, (connection, principal, scope) -> { throw new AssertionError(); });
     }
 
     /** Test-only opaque catalog fence from the SDK's actual schema. Never substitutes for Native publication proof. */

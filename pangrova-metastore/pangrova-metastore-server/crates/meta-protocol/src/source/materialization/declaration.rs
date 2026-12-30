@@ -102,6 +102,7 @@ pub struct Request {
     pub epoch: u64,
 }
 impl Parameters for Request {
+    const TARGET_LAG: bool = true;
     const PURPOSE: u16 = 256;
     const PATH: &'static str = "materializations";
     const OP: &'static [u8] = b"PANGROVA-META-MATERIALIZATION-OP-V17\0";
@@ -159,6 +160,7 @@ pub struct Declaration {
     pub identity: Identity,
     pub epoch: u64,
     pub suspended: bool,
+    pub target_lag_override_ms: Option<u64>,
     pub created: InstantValue,
     pub updated: InstantValue,
     pub original: ImmutableObjectRef,
@@ -182,7 +184,15 @@ impl Declaration {
         }
         self.identity.append(p)?;
         p.extend(self.epoch.to_be_bytes());
-        p.push(u8::from(self.suspended));
+        let flags = u8::from(self.suspended) | (u8::from(self.target_lag_override_ms.is_some()) << 1);
+        p.push(flags);
+        if let Some(millis) = self.target_lag_override_ms {
+            if self.epoch == 0 {
+                return Err(CodecError::Inconsistent);
+            }
+            crate::source::definition::require_target_lag(millis)?;
+            p.extend(millis.to_be_bytes());
+        }
         self.created.validate()?;
         self.updated.validate()?;
         self.created.append(p);
@@ -213,10 +223,17 @@ impl Declaration {
         Ok(())
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let identity = Identity::read(r)?;
+        let epoch = r.u64()?;
+        let flags = r.u8()?;
+        if flags > 3 {
+            return Err(CodecError::Kind);
+        }
         Ok(Self {
-            identity: Identity::read(r)?,
-            epoch: r.u64()?,
-            suspended: flag(r)?,
+            identity,
+            epoch,
+            suspended: flags & 1 != 0,
+            target_lag_override_ms: (flags & 2 != 0).then(|| r.u64()).transpose()?,
             created: InstantValue::read(r)?,
             updated: InstantValue::read(r)?,
             original: ImmutableObjectRef::read(r, MAX_BODY)?,

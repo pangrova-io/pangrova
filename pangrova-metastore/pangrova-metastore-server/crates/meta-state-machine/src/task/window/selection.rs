@@ -4,8 +4,9 @@ use meta_protocol::{
     execution::owner::{self, ExecutionTokenHighwater},
     state::{self, AnchorState, OwnerIndex},
     task::window::{
-        task_window_root_key, task_window_slot_key, task_window_slots_range, TaskWindowIdentity,
-        TaskWindowOwnerFence, TaskWindowRoot, TaskWindowSlot, TaskWindowSnapshot,
+        task_window_root_key, task_window_slot_key, task_window_slots_range,
+        TaskWindowAttemptState, TaskWindowIdentity, TaskWindowOwnerFence, TaskWindowRoot,
+        TaskWindowSinkContract, TaskWindowSlot, TaskWindowSnapshot,
     },
 };
 use meta_storage::{AtomicBatch, Family, ReadView, ScanStart, StateFamily};
@@ -234,6 +235,65 @@ pub(crate) fn execution_drained(
     capacity: crate::CommittedCapacity,
     retained_bytes: u64,
 ) -> io::Result<bool> {
+    execution_windows(
+        view,
+        generation,
+        execution,
+        applied,
+        capacity,
+        retained_bytes,
+        None,
+    )
+}
+
+/// A compaction recovery owner may inspect and settle the original slot. It may
+/// never open, reserve, dispatch or release a second attempt on that authority.
+pub fn compaction_successor(window: &TaskWindowSnapshot, anchor: &AnchorState) -> bool {
+    anchor.recovery_drain_state == 1
+        && window.root.owner_fence.fencing_token < anchor.anchor.fencing_token
+        && compaction_original(window, anchor)
+}
+
+fn compaction_original(window: &TaskWindowSnapshot, anchor: &AnchorState) -> bool {
+    let root = &window.root;
+    if root.released
+        || anchor.retired
+        || anchor.quality_parent.is_some()
+        || anchor.coordinator_work.is_some()
+        || root.identity.execution_id != anchor.anchor.execution_id
+        || !matches!(root.identity.compaction_term(), Ok(Some(_)))
+        || root.roster.manifest.content_sha256 != root.roster.plan_roster_sha256
+        || root.roster.expected_slots != 1
+        || root.quota.slot_count != 1
+    {
+        return false;
+    }
+    let [slot] = window.slots.as_slice() else {
+        return false;
+    };
+    let [attempt] = slot.attempts.as_slice() else {
+        return false;
+    };
+    slot.sink == TaskWindowSinkContract::ExternalWrites
+        && slot.slot_index == 0
+        && attempt.state == TaskWindowAttemptState::Dispatched
+        && attempt.attempt_number == 1
+        && !attempt.credit_released
+        && attempt.dispatch.as_ref().is_some_and(|dispatch| {
+            dispatch.worker.is_some()
+                && dispatch.worker_incarnation_sha256 == root.roster.participant_set_sha256
+        })
+}
+
+pub(crate) fn execution_windows(
+    view: &ReadView<'_>,
+    generation: u64,
+    execution: &str,
+    applied: u64,
+    capacity: crate::CommittedCapacity,
+    retained_bytes: u64,
+    original: Option<&AnchorState>,
+) -> io::Result<bool> {
     let (lo, hi) =
         meta_protocol::task::window::execution_roots_range(generation, execution).map_err(err)?;
     let mut cursor = view
@@ -241,6 +301,7 @@ pub(crate) fn execution_drained(
         .map_err(err)?;
     // Released roots remain persisted after their active window credits are returned.
     let mut root_bytes = 0u64;
+    let mut pending_term = None;
     loop {
         let page = cursor
             .next_page(capacity.page_records(), capacity.page_bytes())
@@ -261,7 +322,7 @@ pub(crate) fn execution_drained(
             {
                 return Err(err("execution task window selection mismatch"));
             }
-            if !root.released {
+            if !root.released && original.is_none() {
                 return Ok(false);
             }
             let selected = read_window(
@@ -275,6 +336,20 @@ pub(crate) fn execution_drained(
             .ok_or_else(|| err("execution task root disappeared"))?;
             if selected.root != root || selected.root_revision != revision {
                 return Err(err("execution task window proof mismatch"));
+            }
+            if !root.released {
+                let Some(anchor) = original else {
+                    return Ok(false);
+                };
+                let term = root.identity.compaction_term().map_err(err)?;
+                if !compaction_original(&selected, anchor)
+                    || (root.owner_fence.require_anchor(anchor).is_err()
+                        && !compaction_successor(&selected, anchor))
+                    || pending_term.is_some() && pending_term != term
+                {
+                    return Ok(false);
+                }
+                pending_term = term;
             }
         }
         if !page.has_more {

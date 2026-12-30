@@ -61,6 +61,21 @@ public interface ManagedIcebergDeclaration {
     ConnectorReadSelection bind(SchemaTableName table, UUID tableUuid, String tableRoot, long snapshotId,
             Map<Integer, String> fields, MetadataObject metadata);
 
+    /** Immutable commit markers from a retained managed snapshot, independent of a catalog lookup. */
+    record RetainedWrite(String executionId, String fingerprint, long baseSnapshot, long sequence) {
+        public RetainedWrite {
+            if (executionId == null || executionId.isBlank()
+                    || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(fingerprint)
+                    || baseSnapshot < -1 || sequence <= 0) {
+                throw new IllegalArgumentException("Incomplete managed Iceberg parent");
+            }
+        }
+    }
+
+    /** Resolve a compaction parent only from the exact SDK version and its original tenant write. */
+    RetainedWrite retainedWrite(UUID uuid, String root, long snapshot, Map<Integer, String> fields,
+            MetadataObject metadata, String tenant, String versionBefore);
+
     /** Sequence of this exact official snapshot for the original, mutually authenticated Writer. */
     long snapshotSequence(ConnectorReadSelection selected);
 

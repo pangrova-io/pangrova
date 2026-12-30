@@ -1,6 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
+import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.coordinator.generation.DurableGenerationPublisher;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
@@ -9,7 +9,6 @@ import org.pangrova.persistence.generation.api.publication.GenerationPublication
 
 import java.util.Optional;
 import java.util.UUID;
-import javax.sql.DataSource;
 
 /** SQL integration host using the Coordinator's election and loss callbacks for index work. */
 public final class CoordinatorIndexingFixture implements AutoCloseable {
@@ -17,9 +16,9 @@ public final class CoordinatorIndexingFixture implements AutoCloseable {
     private final MaintenanceLeadershipBootstrap leadership;
 
     /** Prepare election without granting leadership before the index listeners are ready. */
-    public CoordinatorIndexingFixture(DataSource source, String root, GenerationJobStore jobs,
+    public CoordinatorIndexingFixture(DistributedLease lease, String root, GenerationJobStore jobs,
             GenerationPublicationStore publications) {
-        var election = new MaintenanceLeaderElection(new JdbcDistributedLease(source), "sql-e2e/" + UUID.randomUUID());
+        var election = new MaintenanceLeaderElection(lease, "sql-e2e/" + UUID.randomUUID());
         indexing = new IndexingBootstrap(root, election, jobs, publications, null,
                 DurableGenerationPublisher.defaultSettings());
         leadership = new MaintenanceLeadershipBootstrap(election, indexing);

@@ -23,6 +23,40 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class VerifiedCatalogInstallationTest {
     @Test
+    void delayedObservationCannotOverwriteCurrentRevisionOrInvalidateOtherCatalogs() {
+        var current = new CatalogDescriptor("one", CatalogType.INTERNAL, "internal", CatalogState.ACTIVE,
+                Map.of(), "", Set.of(), "original", 2);
+        var stale = new CatalogDescriptor("one", CatalogType.INTERNAL, "internal", CatalogState.ACTIVE,
+                Map.of(), "", Set.of(), "original", 1);
+        var peer = catalog("two");
+        try (var cache = new TieredMetadataCache();
+                var installation = VerifiedCatalogInstallation.open(descriptor -> {
+                    throw new AssertionError("Unexpected provider");
+                }, null)) {
+            installation.reconcileVerifiedRoster(List.of(current, peer), 2, cache);
+            var now = java.time.Instant.EPOCH;
+            for (var name : List.of("one", "two")) {
+                cache.putTable(name, "db", "t", new org.pangrova.metadata.api.object.TableMetadata(
+                        name, "db", "t", List.of(), Map.of(), List.of(), Map.of(), now, now));
+            }
+            assertThatThrownBy(() -> installation.reconcileVerifiedChanges(List.of(peer, stale), 2, cache))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Stale revision");
+            assertThatThrownBy(() -> installation.reconcileVerifiedRoster(List.of(stale), 2, cache))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Stale revision");
+            assertThat(cache.getTable("one", "db", "t")).isPresent();
+            assertThat(cache.getTable("two", "db", "t")).isPresent();
+            var recreated = new CatalogDescriptor("one", CatalogType.INTERNAL, "internal", CatalogState.ACTIVE,
+                    Map.of(), "", Set.of(), "replacement", 1);
+            installation.reconcileVerifiedChanges(List.of(recreated), 2, cache);
+            assertThat(cache.getTable("one", "db", "t")).isEmpty();
+            assertThat(cache.getTable("two", "db", "t")).isPresent();
+            assertThat(installation.reconcileVerifiedRoster(List.of(recreated), 2, cache).removed())
+                    .containsExactly("two");
+            assertThat(cache.getTable("two", "db", "t")).isEmpty();
+        }
+    }
+
+    @Test
     void selectedBaselineDeltaAndRemovalUseOriginalHandlesWithoutARepository() {
         var first = catalog("one");
         var second = catalog("two");

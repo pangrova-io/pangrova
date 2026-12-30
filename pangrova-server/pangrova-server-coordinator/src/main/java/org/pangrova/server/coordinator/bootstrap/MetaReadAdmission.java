@@ -27,8 +27,12 @@ final class MetaReadAdmission {
         if (!state.hasJournalPublisher() || event.acceptance() == null
                 || !event.acceptance().principal().equals(security.getPrincipal())) throw denied();
         var subject = new SourceIssuerIntentCodec.Owner(security.getTenantId(), security.getPrincipal());
-        if (task.getSplitsCount() == 0) {
+        if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
+            requireFingerprint(event, subject, MetaIcebergReadEvidence.require(state).session());
+        } else if (task.getSplitsCount() == 0) {
             requireFingerprint(event, subject, Optional.empty());
+        } else if (state.requireSelectedReadPlan() instanceof MetaPaimonReadEvidence paimon) {
+            requireFingerprint(event, subject, paimon.session());
         } else if (state.requireSelectedReadPlan() instanceof MetaExternalLanceEvidence registered) {
             requireFingerprint(event, subject, registered.session());
         } else {

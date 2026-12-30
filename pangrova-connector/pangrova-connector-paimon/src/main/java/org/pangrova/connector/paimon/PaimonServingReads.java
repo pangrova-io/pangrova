@@ -217,7 +217,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                 || !session.getCatalog().equals(Optional.of(catalog))) {
             throw new SecurityException("Paimon serving requires the authorized tenant and catalog");
         }
-        if (host instanceof PaimonServingCatalog.InitialInsert initial) initial.requireSession(session);
+        if (host instanceof PaimonServingCatalog.InsertContext initial) initial.requireSession(session);
         return tenant;
     }
 

@@ -72,11 +72,16 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
     private final CatalogHealthMonitor healthMonitor;
     private final MetadataEventDispatcher eventDispatcher;
     // Ownership and write admission share this authority with DDL and resolution.
-    private final TableControlService tableControl;
-    private final Supplier<TablePolicyAssignmentService> governance;
+    private record TableServices(TableControlService control, TableControlStatisticsService statistics,
+                                 Supplier<TablePolicyAssignmentService> governance) {}
+
+    private final Optional<TableServices> tables;
     private final TableControlMaintenanceService tableMaintenance;
     // ANALYZE results bound to a controlled table's stable ID and version token.
-    private final TableControlStatisticsService tableStatistics;
+    private TableServices tableServices() {
+        return tables.orElseThrow(() -> new IllegalStateException(
+                "Verified catalog handles require a statement-scoped table authority"));
+    }
 
     /**
      * Creates a CatalogRegistry with all dependencies injected.
@@ -100,7 +105,7 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
         this.eventDispatcher = eventDispatcher;
         this.healthMonitor = new CatalogHealthMonitor(catalogs);
         var joinedOwners = stores.control() instanceof TableReadOwnerStore joined ? joined : null;
-        this.tableControl = new TableControlService(
+        var tableControl = new TableControlService(
                 stores.control(),
                 catalogIdentities,
                 org.pangrova.table.config.TableControlSettings.fromSystemProperties(),
@@ -108,12 +113,25 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
                 joinedOwners == null ? null : table -> identities.observeReadOwner(joinedOwners, table),
                 joinedOwners == null ? null : expected -> identities.matchesReadOwner(joinedOwners, expected));
         var statisticsSnapshots = stores.statistics() instanceof TableStatisticsSnapshotStore joined ? joined : null;
-        this.tableStatistics = new TableControlStatisticsService(this.tableControl, stores.statistics(),
+        var statistics = new TableControlStatisticsService(tableControl, stores.statistics(),
                 java.time.Clock.systemUTC(), statisticsSnapshots == null ? null
                         : owners -> identities.observePlanningStatistics(statisticsSnapshots, owners));
         var policyRepository = stores.governance();
-        this.governance = () -> new TablePolicyAssignmentService(tableControl, policyRepository);
+        this.tables = Optional.of(new TableServices(tableControl, statistics,
+                () -> new TablePolicyAssignmentService(tableControl, policyRepository)));
         this.tableMaintenance = new TableControlMaintenanceService(stores.maintenance());
+    }
+
+    /** Creates empty local handles. Only the verified roster installer publishes serving deployments. */
+    public CatalogRegistry(CatalogDeploymentRepository projection, ConnectorHandleFactory connectors,
+            MetadataEventDispatcher events, org.pangrova.table.api.maintenance.TableControlMaintenanceStore maintenance) {
+        super(java.util.Objects.requireNonNull(connectors), null);
+        store = java.util.Objects.requireNonNull(projection);
+        catalogIdentities = new CatalogDeploymentResolver(store, catalogs);
+        eventDispatcher = java.util.Objects.requireNonNull(events);
+        healthMonitor = new CatalogHealthMonitor(catalogs);
+        tables = Optional.empty();
+        tableMaintenance = new TableControlMaintenanceService(java.util.Objects.requireNonNull(maintenance));
     }
 
     /**
@@ -135,7 +153,9 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
 
     /** Hydrates the durable catalog declarations and starts local lifecycle maintenance. */
     public void initialize() {
-        store.listAllCatalogDescriptors().forEach(this::loadCatalog);
+        if (tables.isPresent()) {
+            store.listAllCatalogDescriptors().forEach(this::loadCatalog);
+        }
         healthMonitor.start();
         healthMonitor.scheduleRetirementRetries(retirements::retryPending);
         LOG.info("CatalogRegistry initialized, catalogCount={}", catalogs.size());
@@ -352,7 +372,7 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
     private void reconcileControlRecords(String name, CatalogDescriptor published) {
         var deployment = new CatalogDeploymentIdentity(published.incarnationId(), published.revision());
         try {
-            int rebound = tableControl.reconcileCatalogRevision(name, deployment);
+            int rebound = tableControl().reconcileCatalogRevision(name, deployment);
             if (rebound > 0) {
                 LOG.info("event=catalog_control_records_reconciled catalog={} revision={} records={}",
                         name, published.revision(), rebound);
@@ -576,7 +596,7 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
     /** Ownership and write-admission authority for tables in every catalog. */
     @Override
     public TableControlService tableControl() {
-        return tableControl;
+        return tableServices().control();
     }
 
     /** Exact private source proof is explicitly supplied by the authorized selected compiler. */
@@ -587,7 +607,7 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
             throw new CatalogAccessDeniedException("Exact metadata-only source has the wrong catalog or tenant");
         }
         var expected = new CatalogDeploymentIdentity(deployment.incarnation(), deployment.revision());
-        return tableControl.borrowRetainedMetadataAuthority(table, expected, () -> {
+        return tableControl().borrowRetainedMetadataAuthority(table, expected, () -> {
             var descriptor = requireRetainedSourceDescriptor(deployment.catalog(), tenant);
             if (!ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())
                     || descriptor.state() != CatalogState.ACTIVE) {
@@ -614,7 +634,7 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
 
     /** Returns a stateless policy facade over the shared stable-identity authority. */
     public TablePolicyAssignmentService tableGovernance() {
-        return governance.get();
+        return tableServices().governance().get();
     }
 
     /** Checks the observed deployment identity against the serving catalog handle. */
@@ -624,7 +644,7 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
 
     /** Statistics collected for controlled tables, keyed by stable table ID. */
     public TableControlStatisticsService tableStatistics() {
-        return tableStatistics;
+        return tableServices().statistics();
     }
 
     /** Maintenance policies and history shared by SQL and scheduled maintenance. */

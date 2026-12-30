@@ -602,6 +602,19 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                         )
                         .map_err(err)?;
                     link.require_receipt(&receipt).map_err(err)?;
+                    if let Some(original) = link.paimon_publication() {
+                        use meta_protocol::source::publication::SourceCell;
+                        let key = original.key(self.g).map_err(err)?;
+                        let raw = self.need(Family::State, &key)?;
+                        let (revision, SourceCell::PaimonPublication(row)) =
+                            SourceCell::decode(&raw).map_err(err)?
+                        else {
+                            return Err(err("missing original Paimon publication"));
+                        };
+                        if link.committed_at.index != revision || &row.original != original {
+                            return Err(err("wrong Paimon publication or commit index"));
+                        }
+                    }
                     if let Some(work) = link.generated_work().map_err(err)? {
                         use meta_protocol::source::publication::SourceCell;
                         let key = work.key(self.g).map_err(err)?;

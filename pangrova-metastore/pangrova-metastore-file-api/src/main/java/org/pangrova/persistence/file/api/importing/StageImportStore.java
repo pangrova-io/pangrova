@@ -4,16 +4,12 @@ import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.file.api.importing.StageExactMultipartPublication;
-import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.file.api.importing.StageImportManifest;
-import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
-import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 
 import java.util.List;
 import java.util.Objects;
@@ -23,27 +19,11 @@ import java.util.UUID;
 
 /** Durable Stage manifest, exact Worker copy admissions and accepted table-snapshot association. */
 @Experimental
-public interface StageImportStore {
-    /** Select the unique displaced source under the original terminal job and a fresh execution grant. */
-    UUID requireDisplacedCandidate(StageImportManifest manifest, String sourceSha256, UserIdentity actor,
-            ExecutionAnchor owner);
-
+public interface StageImportStore extends ExactStagePreparation {
     /** Seals an immutable exact source manifest or reconciles the identical prior one. */
     State seal(StageImportManifest manifest, UserIdentity identity, ExecutionAnchor anchor);
     /** Reads only the exact manifest with renewed current authority. */
     State read(UUID id, String manifestSha256, UserIdentity identity, ExecutionAnchor anchor);
-    /** Reads original single-object evidence under the current Stage owner, never grants provider mutation. */
-    default Optional<DisplacedVersion> inspectDisplacedVersion(UUID importId, String manifestSha256, UUID candidate,
-            UserIdentity actor, ExecutionAnchor owner) {
-        return Optional.empty();
-    }
-
-    /** Reserves only this original displaced version for the private retirement owner before provider I/O. */
-    default boolean reserveDisplacedVersion(UUID importId, String manifestSha256, DisplacedVersion original,
-            UserIdentity actor, ExecutionAnchor owner) {
-        return false;
-    }
-
     record DisplacedVersion(UUID candidate, UUID retainedWinner, ExactObjectRevision revision, String contentSha256) {
         public DisplacedVersion {
             Objects.requireNonNull(candidate);
@@ -67,38 +47,6 @@ public interface StageImportStore {
     /** Holds the content identity before managed object publication. */
     StageImportManifest.CopyReceipt prepare(StageImportAccess.Request request, StageImportManifest.CopyReceipt receipt,
             UserIdentity identity, ExecutionAnchor anchor);
-    /** Private active single PUT channel; the existing current task and original issuance own all operations. */
-    StageExactPublication.ActiveReceiver activeExactSingle(StageImportAccess.Request request, UserIdentity identity,
-            ExecutionAnchor anchor);
-    /** Private active multipart channel under the same current originally issued Stage task. */
-    StageExactMultipartPublication.ActiveReceiver activeExactMultipart(StageImportAccess.Request request,
-            UserIdentity identity, ExecutionAnchor anchor);
-    /** Read-only positive exact selection under the current originally issued attempt, including joined replay. */
-    Optional<StageExactPublication.Selection> exactSelection(StageImportAccess.Request request, UserIdentity identity,
-            ExecutionAnchor anchor);
-    /** Current private evidence resolver: only an actual closed joined exact result and its retained winner. */
-    ManagedFileRevision requireJoinedExactFile(StageImportAccess.Request request, UserIdentity identity,
-            ExecutionAnchor anchor);
-    /** Positive joined exact sources after actual predecessor drain; incomplete work remains absent. */
-    List<StageImportManifest.JoinedExactCopy> observeJoinedExactFiles(UUID id, String manifestSha256,
-            UserIdentity identity, ExecutionAnchor anchor);
-    /**
-     * Current private row emission evidence for every immutable manifest source. Resolves original
-     * joined selections under the current Stage owner, without retaining or reconstructing Worker tickets.
-     * This is not accepted table membership, a child write permit, or a read grant.
-     */
-    List<StageImportManifest.JoinedExactCopy> requireJoinedExactFiles(UUID id, String manifestSha256,
-            UserIdentity identity, ExecutionAnchor anchor);
-    /** Freezes a private exact row intent in the original child authority; never admits the child. */
-    FrozenExactIntent freezeExactIntent(UUID id, String manifestSha256, FrozenExactIntent intent,
-            UserIdentity identity, ExecutionAnchor anchor);
-    /** Observe only an actual frozen exact intent; absent immutable binding is not completed work. */
-    Optional<FrozenExactIntent> observeFrozenExactIntent(StageImportManifest manifest,
-            UserIdentity identity, ExecutionAnchor anchor);
-    /** Returns only the original frozen intent after current authority verifies its retained generation. */
-    FrozenExactIntent requireFrozenExactIntent(UUID id, String manifestSha256,
-            UserIdentity identity, ExecutionAnchor anchor);
-
     /** Revalidates the original frozen write at its exact current table base, without authorizing its submission. */
     FrozenExactIntent requireCurrentFrozenWrite(UUID id, String manifestSha256,
             UserIdentity identity, ExecutionAnchor anchor);
@@ -114,10 +62,6 @@ public interface StageImportStore {
     /** Revalidates an already issued, non-cancelled child against its original exact table base and read proof. */
     FrozenExactIntent requireStartedFrozenWrite(UUID id, String manifestSha256, UserIdentity identity,
             ExecutionAnchor anchor);
-
-    /** Returns only the original Stage manifest's durable terminal decision, without reopening file objects. */
-    Optional<StageImportTerminal> observeFrozenWriteTerminal(StageImportManifest manifest,
-            UserIdentity identity, ExecutionAnchor anchor);
 
     /** Observes a frozen child's exact durable commit, without publishing the Stage or releasing its FILE holds. */
     Optional<SnapshotPublication> observeCommittedFrozenWrite(UUID id, String manifestSha256,

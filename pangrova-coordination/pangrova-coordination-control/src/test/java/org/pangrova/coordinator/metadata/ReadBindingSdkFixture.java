@@ -1,7 +1,5 @@
 package org.pangrova.coordinator.metadata;
 
-import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
-import javax.sql.DataSource;
 
 import org.pangrova.query.api.enums.QueryState;
 import org.apache.paimon.catalog.Catalog;
@@ -15,12 +13,10 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -31,14 +27,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository;
-import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
-import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository;
 
-/** Actual migrated PG directory, production plugin loader and physical SDK commits. */
+/** Revisioned catalog deployment fixture, production plugin loader and physical SDK commits. */
 public final class ReadBindingSdkFixture implements AutoCloseable {
     public final Catalog sdk;
-    public final DataSource dataSource;
+    final org.pangrova.persistence.table.api.provider.TableStores stores =
+            org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores();
     public final MetadataBootstrap bootstrap;
     public final QuerySession context = new QuerySession("bound-query",
             Map.of("catalog", "bound", "schema", "db"),
@@ -50,15 +44,10 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
     private final PluginConnectorHandleFactory factory;
 
     public ReadBindingSdkFixture(Path warehouse) throws Exception {
-        this(warehouse, SharedPostgresContainer.migratedDataSource("read_binding"));
+        this(warehouse, new org.pangrova.coordinator.testinfra.TestCatalogDeployments());
     }
 
-    /** The embedded qualification harness can supply its own isolated, fully migrated PostgreSQL database. */
-    ReadBindingSdkFixture(Path warehouse, DataSource source) throws Exception {
-        this(warehouse, source, new PostgresCatalogDeploymentRepository(source));
-    }
-
-    ReadBindingSdkFixture(Path warehouse, DataSource source, CatalogDeploymentRepository store) throws Exception {
+    ReadBindingSdkFixture(Path warehouse, CatalogDeploymentRepository store) throws Exception {
         var options = new Options();
         options.setString("warehouse", warehouse.toString());
         sdk = CatalogFactory.createCatalog(CatalogContext.create(options));
@@ -66,12 +55,9 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
                 new SecretResolverRegistry(), ignored -> Optional.empty());
         try {
             sdk.createDatabase("db", false);
-            dataSource = java.util.Objects.requireNonNull(source);
             store.saveCatalogDescriptor(new CatalogDescriptor("bound", CatalogType.CONNECTOR, "paimon",
                     CatalogState.ACTIVE, Map.of("warehouse", warehouse.toString()), "", Set.of("tenant")));
-            bootstrap = TestMetadataBootstrap.initialize(new PostgresTableStoreFactory().create(Optional.of(dataSource)),
-                    store, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource),
-                    new PostgresMetadataSyncRepository(dataSource), factory);
+            bootstrap = TestMetadataBootstrap.connector(stores, store, factory);
         } catch (Exception | Error failure) {
             close(factory::shutdown, failure);
             close(sdk::close, failure);

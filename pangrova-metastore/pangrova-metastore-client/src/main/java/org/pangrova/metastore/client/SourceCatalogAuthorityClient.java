@@ -127,6 +127,7 @@ public final class SourceCatalogAuthorityClient {
     public static final class ActiveTenantMembership extends VerifiedTenantMembership {
         private final String tenant;
         private final TenantQueryLimits queryLimits;
+        private final OptionalLong activeExecutionCount;
         private final Instant expiresAt;
 
         private ActiveTenantMembership(SourceTenantMembershipObservation observation, MetaCallDeadline workflow,
@@ -134,6 +135,8 @@ public final class SourceCatalogAuthorityClient {
             super(observation, workflow);
             this.expiresAt = expiresAt;
             this.tenant = observation.getTenant();
+            this.activeExecutionCount = observation.hasActiveExecutionCount()
+                    ? OptionalLong.of(observation.getActiveExecutionCount()) : OptionalLong.empty();
             try {
                 SourceCatalogAclView.requireText(tenant, "tenant", 1024);
                 this.queryLimits = new TenantQueryLimits(observation.getMaxConcurrentQueries(),
@@ -147,6 +150,12 @@ public final class SourceCatalogAuthorityClient {
 
         public String tenant() { return tenant; }
         public Instant expiresAt() { return expiresAt; }
+
+        /** Charged slots at the applied revision. A lease timeout alone does not free a slot. */
+        public OptionalLong activeExecutionCount() {
+            requireLive();
+            return activeExecutionCount;
+        }
 
         public TenantQueryLimits queryLimits() {
             requireLive();
@@ -371,8 +380,25 @@ public final class SourceCatalogAuthorityClient {
     /** Resolve just the current membership, independently of catalog roles and target privileges. */
     public TenantMembershipResult readTenantMembership(String principal, OptionalLong expectedRevision,
             Instant absoluteDeadline, MetaCallDeadline workflow) {
-        var request = aclRequest(principal, expectedRevision, absoluteDeadline, workflow)
-                .setResolveTenantFromPrincipal(true).setMembershipOnly(true).build();
+        return membership(principal, expectedRevision, absoluteDeadline, workflow, null);
+    }
+
+    /** Observe authoritative slot occupancy without issuing or extending an execution grant. */
+    public TenantMembershipResult readTenantExecutionCount(String principal, String tenant, OptionalLong revision,
+            Instant deadline, MetaCallDeadline workflow) {
+        SourceCatalogAclView.requireText(tenant, "tenant", 1024);
+        if (!StandardCharsets.UTF_8.newEncoder().canEncode(tenant)) {
+            throw new IllegalArgumentException("Invalid tenant encoding");
+        }
+        return membership(principal, revision, deadline, workflow, tenant);
+    }
+
+    private TenantMembershipResult membership(String principal, OptionalLong expectedRevision,
+            Instant absoluteDeadline, MetaCallDeadline workflow, String tenant) {
+        var builder = aclRequest(principal, expectedRevision, absoluteDeadline, workflow)
+                .setResolveTenantFromPrincipal(true).setMembershipOnly(true);
+        if (tenant != null) builder.setExecutionCountTenant(tenant);
+        var request = builder.build();
         var response = MetaClient.unary(channel, READ_TENANT_MEMBERSHIP, request, MAX_CATALOG_ACL_REQUEST, workflow);
         if (response.hasUnavailable()) return unavailable(response.getUnavailable());
         if (!response.hasMembership()) throw invalid("Missing tenant membership observation");
@@ -398,6 +424,9 @@ public final class SourceCatalogAuthorityClient {
         if (!value.getPrincipal().equals(request.getPrincipal()) || value.getAuthorizationRevision() <= 0
                 || request.hasExpectedAuthorizationRevision()
                 && value.getAuthorizationRevision() != request.getExpectedAuthorizationRevision()
+                || value.hasActiveExecutionCount() != (value.hasTenant() && request.hasExecutionCountTenant())
+                || value.hasActiveExecutionCount() && (value.getActiveExecutionCount() < 0
+                        || !value.getTenant().equals(request.getExecutionCountTenant()))
                 || value.hasTenant() != value.hasMaxConcurrentQueries()
                 || value.hasTenant() != value.hasMaxQueuedQueries()
                 || value.hasTenant() != value.hasMaxDailyQueryCount()

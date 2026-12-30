@@ -31,6 +31,21 @@ final class SourceBootstrapReadPolicyTest {
     private static final ReadColumn ID = new ReadColumn(1, "id", false, Optional.empty());
     private static final ReadColumn NAME = new ReadColumn(4, "name", true, Optional.of("hide(name)"));
 
+    @Test
+    void signsPaimonFirstOccupantAndRejectsAmbiguousSubjects() throws NoSuchAlgorithmException {
+        var subject = new ReadSubject("alex", 3, ROLES);
+        var row = SourceBootstrapCodec.aclPaimonRead("tenant", "lake", "raw", "events", "d1", 4,
+                "09".repeat(32), subject);
+        assertEquals("3e2464e64aed0ad7b422fa6e47d4043bdebf1ca68144a6dc59037dec933d004f",
+                HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(row.value())));
+        assertEquals(1, SourceBootstrapCodec.rosterSummary(List.of(row)).records());
+        var other = SourceBootstrapCodec.aclPaimonRead("tenant", "lake", "raw", "events", "d1", 4,
+                "09".repeat(32), new ReadSubject("bob", 3, ROLES));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(List.of(row, other)));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclPaimonRead(
+                "tenant", "lake", "raw", "events", "d1", 4, "00".repeat(32), subject));
+    }
+
     private static byte[] metadata() {
         byte[] hash = new byte[32];
         Arrays.fill(hash, (byte) 9);

@@ -75,14 +75,11 @@ pub(super) fn exercise<'a>(
         );
         ddl::work(db, sm, f, owner).await;
         let parent = grant(db, id);
-        let slot = value(
-            db,
-            Family::Auxiliary,
-            &QuerySlot::for_anchor(&parent)
-                .unwrap()
-                .key(generation(db))
-                .unwrap(),
-        );
+        let slot_key = QuerySlot::for_anchor(&parent)
+            .unwrap()
+            .key(generation(db))
+            .unwrap();
+        let slot = value(db, Family::Auxiliary, &slot_key);
         reject(
             f.operation(
                 db,
@@ -124,6 +121,24 @@ pub(super) fn exercise<'a>(
         assert_eq!(first.anchor.expires_at, time(&f.root, 30));
         assert!(first.anchor.fencing_token > owner.fence);
         assert!(QuerySlot::for_anchor(&first).is_none());
+        assert_eq!(value(db, Family::Auxiliary, &slot_key), slot);
+        reject(
+            f.operation(
+                db,
+                sm,
+                b"child-contender",
+                "contender",
+                ExecutionAction::AcquireTenant {
+                    tenant_id: tenant.into(),
+                    lease_millis: 20_000,
+                    max_concurrent_queries: 1,
+                },
+                5,
+                20,
+            )
+            .await,
+            Reject::TenantCapacity,
+        );
         reject(
             f.operation(db, sm, b"exclusive", "next", child(), 5, 20)
                 .await,
@@ -188,11 +203,18 @@ pub(super) fn exercise<'a>(
             }
         ));
         assert_eq!(grant(db, id), parent);
+        assert_eq!(value(db, Family::Auxiliary, &slot_key), slot);
         let original = Box::new(
             f.operation(db, sm, b"next-read", "next", child(), 5, 20)
                 .await,
         );
-        committed(&original);
+        assert!(matches!(
+            committed(&original),
+            ExecutionOwnerOutcome::Anchor {
+                publication_revision: Some(0),
+                ..
+            }
+        ));
         let next = grant(db, "next");
         assert!(next.anchor.fencing_token > first.anchor.fencing_token);
         let link = quality_child_key(generation(db), id).unwrap();

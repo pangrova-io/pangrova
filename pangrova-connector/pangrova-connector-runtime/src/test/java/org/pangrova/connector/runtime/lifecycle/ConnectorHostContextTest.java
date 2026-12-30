@@ -35,7 +35,7 @@ class ConnectorHostContextTest {
         var denied = new SecurityException("different statement");
         var calls = new AtomicInteger();
         var original = (ConnectorContext) Proxy.newProxyInstance(host,
-                new Class<?>[] {PaimonServingCatalog.InitialInsert.class, PaimonCompactionAuthority.Provider.class},
+                new Class<?>[] {PaimonServingCatalog.InsertContext.class, PaimonCompactionAuthority.Provider.class},
                 (proxy, method, args) -> {
                     assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
                     if (method.getName().equals("managedSourceCatalog")) return Optional.empty();
@@ -47,12 +47,12 @@ class ConnectorHostContextTest {
         try (var plugin = new PluginClassLoader("paimon", new URL[] {protocol}, host,
                 SharedPackagePolicy.NARROW.resolveSharedPackages(null))) {
             var scoped = ConnectorHostContext.capture(original, plugin);
-            var type = plugin.loadClass(PaimonServingCatalog.InitialInsert.class.getName());
+            var type = plugin.loadClass(PaimonServingCatalog.InsertContext.class.getName());
             assertThat(type.isInstance(scoped)).isTrue();
             assertThat(scoped).isNotSameAs(original).isNotInstanceOf(PaimonCompactionAuthority.Provider.class);
             plugin.withContext(() -> {
                 assertThat(scoped.managedSourceCatalog()).isEmpty();
-                var initial = (PaimonServingCatalog.InitialInsert) scoped;
+                var initial = (PaimonServingCatalog.InsertContext) scoped;
                 assertThatThrownBy(() -> initial.requireSession(null)).isSameAs(denied);
                 assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(plugin);
                 return null;

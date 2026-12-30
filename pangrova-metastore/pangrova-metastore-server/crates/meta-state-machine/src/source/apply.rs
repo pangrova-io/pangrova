@@ -8,15 +8,31 @@ use meta_protocol::storage::PersistedLogId;
 mod catalog_mutation;
 pub(super) mod cdc;
 pub(super) mod checkpoint;
+pub(super) mod compaction;
+pub(super) mod generation;
+mod maintenance;
 pub(super) mod embedding;
+pub(super) mod event_dispatch;
+pub(super) mod event_publication;
+pub(super) mod event_posting;
 pub(super) mod event_slot;
 mod external;
+mod external_window;
 mod file_registry;
+pub(super) mod generated;
+pub(super) mod index_publication;
+pub(super) mod index_build;
 pub(super) mod indexing;
+pub(super) mod lance_ordinary_slot;
+pub(super) mod lance_declaration;
+pub(super) mod lance_namespace;
+pub(super) mod training;
+pub(super) mod feature;
 mod lineage;
 mod managed;
 pub(super) mod materialization;
 pub(super) mod paimon;
+pub(super) mod paimon_publication;
 pub(super) mod privilege;
 mod quality;
 mod quality_result;
@@ -154,11 +170,48 @@ impl Transition<'_> {
             SourceIntent::FreezeQuery(i) => self.freeze_query(selected, i),
             SourceIntent::QualityAudit(i) => self.quality_audit(selected, i),
             SourceIntent::SecurityAudit(i) => self.security_audit(selected, i),
+            SourceIntent::IndexPublication(i) => self.index_publication(selected, i),
+            SourceIntent::IndexBuild(i) => self.index_build(selected, i),
+            SourceIntent::Generation(i) => self.generation(selected, i),
+            SourceIntent::CompactionPage(i) => self.compaction(selected, i),
+            SourceIntent::PaimonPublication(i) => self.paimon_publication(selected, i),
+            SourceIntent::TableMaintenance(i) => self.maintenance(selected, i),
             SourceIntent::LineageDelivery(i) => self.lineage_delivery(selected, i),
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
             SourceIntent::Index(i) => self.index_mutation(selected, i),
             SourceIntent::Embedding(i) => self.embedding(selected, i),
-            SourceIntent::EventSlot(i) => self.event_slot(selected, i),
+            SourceIntent::EventPublication(i) => self.event_publication(selected, i),
+            SourceIntent::EventSlot(i) => {
+                let mutation = self.event_slot(selected,i)?;
+                if self.proven_new != Some(false) {
+                    if let Some(value) = i.commit() {
+                        self.write_commit = Some(journal::write::plan_commit(
+                            selected,&value.query.owner.execution_id,self.cmd,&mutation.receipt,self.applied,
+                        )?.ok_or(PlanError::Denied)?);
+                    }
+                }
+                Ok(mutation)
+            }
+            SourceIntent::LanceOrdinarySlot(i) => {
+                let mutation = self.lance_ordinary_slot(selected, i)?;
+                // An exact replay already owns both the original publication and journal cut.
+                if self.proven_new == Some(false) {
+                    return Ok(mutation);
+                }
+                if let Some(publication) = i.publication() {
+                    let plan = journal::write::plan_commit(
+                        selected, &publication.query.owner.execution_id,
+                        self.cmd, &mutation.receipt, self.applied,
+                    )?.ok_or(PlanError::Denied)?;
+                    self.write_commit = Some(plan);
+                }
+                Ok(mutation)
+            }
+            SourceIntent::GeneratedPublication(i) => self.publish_generated(selected, i),
+            SourceIntent::LanceDeclaration(i) => self.lance_declaration(selected, i),
+            SourceIntent::LanceNamespace(i) => self.lance_namespace(selected, i),
+            SourceIntent::TrainingDataset(i) => self.training_dataset(selected, i),
+            SourceIntent::FeatureCatalog(i) => self.feature_catalog(selected, i),
             SourceIntent::StreamCheckpoint(i) => self.freeze_checkpoint(selected, i),
             SourceIntent::MaterializationSeed(i) => self.materialization_seed(selected, i),
             SourceIntent::MaterializationRefresh(i) => self.freeze_refresh(selected, i),

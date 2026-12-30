@@ -42,7 +42,6 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.UUID;
 
 /** Original coordinator/catalog-side realtime operation over the existing Native control and registered Worker. */
 @Internal
@@ -52,6 +51,8 @@ public final class WorkerRealtimeEventPublisher {
     private final WorkerNativeDatasetControl.Dependencies dependencies;
     private final NativeDatasetControlClient client;
     private final RealtimeEventPublicationAuthority authority;
+    private final java.util.concurrent.ConcurrentMap<String, RealtimeEventPublicationAuthority.Claim> callbacks =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private final Qualification qualification;
     private final java.util.function.Predicate<WorkerInfo> readyForPrivateControl;
 
@@ -156,11 +157,26 @@ public final class WorkerRealtimeEventPublisher {
         var owner = dependencies.fencer().get().currentAnchor(context.executionId());
         requireCurrent(owner);
         if (!security.getTenantId().equals(context.tenantId())
-                || !security.getPrincipal().equals(context.principal()) || !context.tryBeginPublication()) {
+                || !security.getPrincipal().equals(context.principal())) {
             throw new IllegalStateException("Original current event journal publication is not available");
         }
-        var intent = dependencies.journal().get().getEntry(context.executionId()).orElseThrow();
         var claim = new RealtimeEventPublicationAuthority.Claim(owner, allocation, context);
+        authority.begin(claim);
+        if (callbacks.putIfAbsent(owner.executionId(), claim) != null) {
+            throw new IllegalStateException("Concurrent realtime publication");
+        }
+        try {
+            return publishOriginal(catalog, security, fragments, claim);
+        } finally {
+            callbacks.remove(owner.executionId(), claim);
+        }
+    }
+
+    private CommittedWrite publishOriginal(CatalogExecutionBinding catalog, SecurityContext security,
+            List<byte[]> fragments, RealtimeEventPublicationAuthority.Claim claim) {
+        var context = claim.context();
+        var owner = claim.owner();
+        var allocation = claim.allocation();
         var staged = authority.requireVerifiedStages(claim);
         requireSameFragments(staged, fragments);
         // Empty source tasks still prove the actual original official event-store identity.
@@ -169,7 +185,7 @@ public final class WorkerRealtimeEventPublisher {
             throw new IllegalStateException("Original event store incarnation changed before publication");
         }
         var output = RealtimeEventTaskContract.publication(claim,
-                intent.catalogName() + "." + intent.tableName()).wire();
+                context.authorizationReceipt().declaration().table().toString()).wire();
         long rows = 0;
         for (var prepared : staged) {
             if (!prepared.stage().empty()) {
@@ -198,6 +214,7 @@ public final class WorkerRealtimeEventPublisher {
             throw new IllegalStateException("Original event store incarnation changed during publication");
         }
         requireCurrent(owner);
+        authority.commit(claim);
         return CommittedWrite.append(rows);
     }
 
@@ -246,7 +263,7 @@ public final class WorkerRealtimeEventPublisher {
                 }
             } else {
                 requireCurrent(owner);
-                authority.recordTerminal(claim, terminalReceipt(claim, worker, stage, result));
+                authority.recordTerminal(claim, request, terminalReceipt(claim, worker, stage, result));
             }
             return result.getMatchedRows();
         } catch (InvalidProtocolBufferException malformed) {
@@ -321,19 +338,22 @@ public final class WorkerRealtimeEventPublisher {
                 || dependencies.controlEpoch().getAsLong() != request.getControlEpoch()) {
             throw new IllegalStateException("Original event control owner changed");
         }
-        var intent = dependencies.journal().get().getEntry(owner.executionId()).orElseThrow();
+        var claim = callbacks.get(owner.executionId());
+        if (claim == null || !claim.owner().ownerId().equals(owner.ownerId())
+                || !claim.owner().ownerIncarnation().equals(owner.ownerIncarnation())
+                || claim.owner().fencingToken() != owner.fencingToken()) {
+            throw new IllegalStateException("No active original event invocation");
+        }
+        var context = claim.context();
         var output = request.getOutput();
-        var base = SourceSnapshotCodec.decode(output.getAcceptedBase(), output.getAcceptedBase().getCatalog());
-        var allocation = new RealtimeCdcEventAllocation(base, output.getEventStoreIncarnation(),
-                UUID.fromString(output.getAllocationId()));
-        var claim = new RealtimeEventPublicationAuthority.Claim(owner, allocation, intent.commitContext());
+        var base = claim.allocation().acceptedBase();
         var expected = RealtimeEventTaskContract.publication(claim,
-                intent.catalogName() + "." + intent.tableName()).wire();
+                context.authorizationReceipt().declaration().table().toString()).wire();
         if (!output.equals(expected) || request.getNativeMemoryBytes() != NATIVE_EVENT_BYTES
                 || !request.getCommitFingerprint().equals(
-                        ByteString.copyFrom(HexFormat.of().parseHex(intent.commitFingerprint())))
-                || !request.getSecurity().getTenantId().equals(intent.tenantId())
-                || !request.getSecurity().getPrincipal().equals(intent.principal())) {
+                        ByteString.copyFrom(HexFormat.of().parseHex(context.commitFingerprint())))
+                || !request.getSecurity().getTenantId().equals(context.tenantId())
+                || !request.getSecurity().getPrincipal().equals(context.principal())) {
             throw new IllegalArgumentException("Original event control differs from its exact immutable intent");
         }
         requireSameBase(authorizedBase(base, request.getSecurity(), claim.context().authorizationReceipt()),
@@ -351,6 +371,7 @@ public final class WorkerRealtimeEventPublisher {
             throw new IllegalStateException("Original terminal event request differs from its exact retained version");
         }
         requireCurrent(owner);
+        if (retained.isEmpty()) authority.enterPublication(claim, request);
     }
 
     private void requirePeer(String workerId, WorkerExecutionIdentity peer, String target,

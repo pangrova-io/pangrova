@@ -75,7 +75,7 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
             var session = session(execution);
             var server = server(execution, requestRef, responseOverride, status);
             var queries = new QueryBootstrap(CoordinatorBootstrapConfig.withDefaults(anchor.ownerId(), 0),
-                    new NoOpTracingProvider(), null, null, metadata.bootstrap(), new ModuleIntegrationBootstrap(), dataSource);
+                    new NoOpTracingProvider(), null, null, metadata.bootstrap(), new ModuleIntegrationBootstrap());
             try (var processAuthority = new CoordinatorExecutionAuthority(new JdbcExecutionAnchorStore(dataSource),
                         anchor.ownerId(), anchor.ownerIncarnation(), Duration.ofSeconds(60));
                  var ownership = new HighAvailabilityCoordinationService(new JdbcDistributedLease(dataSource),
@@ -146,7 +146,7 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
             var server = server(execution, requestRef, new AtomicReference<>(), new AtomicInteger(HttpURLConnection.HTTP_OK));
             var anchor = execution.originalAnchor();
             var queries = new QueryBootstrap(CoordinatorBootstrapConfig.withDefaults(anchor.ownerId(), 0),
-                    new NoOpTracingProvider(), null, null, metadata.bootstrap(), new ModuleIntegrationBootstrap(), dataSource);
+                    new NoOpTracingProvider(), null, null, metadata.bootstrap(), new ModuleIntegrationBootstrap());
             try (var processAuthority = new CoordinatorExecutionAuthority(new JdbcExecutionAnchorStore(dataSource),
                         anchor.ownerId(), anchor.ownerIncarnation(), Duration.ofSeconds(60));
                  var ownership = new HighAvailabilityCoordinationService(new JdbcDistributedLease(dataSource),

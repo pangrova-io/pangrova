@@ -13,9 +13,10 @@ use meta_raft::replica::{ReadDeadline, ReadFailure};
 use tonic::{Response, Status};
 use wire::read_index_directory_response::Result as Reply;
 
-fn project(row: Entry) -> wire::IndexDefinitionObservation {
+fn project(row: Entry, active_revision: Option<u64>) -> wire::IndexDefinitionObservation {
     let def = row.definition;
     wire::IndexDefinitionObservation {
+        active_revision,
         index_id: row.identity.index_id.to_vec(),
         name: def.name,
         index_type: u32::from(def.kind),
@@ -42,7 +43,22 @@ pub(super) async fn read(
 ) -> Result<Response<wire::ReadIndexDirectoryResponse>, Status> {
     let target = route(required(request.route, "exact source route")?)?;
     let absolute = time(required(request.absolute_deadline, "index read deadline")?)?;
+    let detail = match (request.publication_index, request.publication_generation) {
+        (Some(index), Some(generation))
+            if generation <= i32::MAX as u32
+                && index.len() == 16
+                && index.iter().any(|v| *v != 0) =>
+        {
+            Some(meta_protocol::source::indexing::build::Id {
+                index: index.try_into().map_err(|_| invalid("index UUID"))?,
+                generation,
+            })
+        }
+        (None, None) => None,
+        _ => return Err(invalid("index generation selector")),
+    };
     let query = Query {
+        detail,
         name: TableIdentity {
             tenant: request.tenant,
             catalog: request.catalog,
@@ -103,7 +119,33 @@ pub(super) async fn read(
                 table: query.name.table,
                 table_uuid: read.value.table_uuid.to_vec(),
                 directory_revision: Some(read.value.revision),
-                rows: read.value.rows.into_iter().map(project).collect(),
+                rows: read
+                    .value
+                    .rows
+                    .into_iter()
+                    .map(|row| {
+                        let current = read
+                            .value
+                            .active
+                            .iter()
+                            .find(|h| h.id.index == row.identity.index_id)
+                            .map(|h| h.revision);
+                        project(row, current)
+                    })
+                    .collect(),
+                publication: match read.value.publication {
+                    None => None,
+                    Some(p) => Some(wire::IndexPublicationObservation {
+                        publication_body: p.body().map_err(|_| ReadFailure::Unavailable)?,
+                        revision: p.revision,
+                        published_at: Some(wire_time(p.at)),
+                        active: read
+                            .value
+                            .active
+                            .iter()
+                            .any(|v| v.id == p.intent.id && v.revision == p.revision),
+                    }),
+                },
             })),
         };
         if prost::Message::encoded_len(&response) > SEMANTIC_RESPONSE_BYTES {

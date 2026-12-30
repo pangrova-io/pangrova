@@ -89,6 +89,20 @@ pub(in crate::source) fn plan_commit(
     }))
 }
 
+pub(in crate::source) fn committed(
+    selected: &mut Selected<'_, '_>,
+    execution: &str,
+) -> io::Result<Option<journal::JournalWriteCommit>> {
+    let max = meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES;
+    let Some((_, record)) = selected_record(selected, execution, max)? else {
+        return Ok(None);
+    };
+    let Some(link) = record.write_commit() else {
+        return Ok(None);
+    };
+    Ok(selected_commit(selected, link)?.map(|_| link.clone()))
+}
+
 pub(super) fn selected_commit(
     selected: &mut Selected<'_, '_>,
     link: &journal::JournalWriteCommit,
@@ -106,5 +120,77 @@ pub(super) fn selected_commit(
     };
     let receipt =
         SourceAuthorityReceipt::decode(&raw, budget.max_receipt_payload as usize).map_err(err)?;
-    link.require_receipt(&receipt).map(Some).map_err(err)
+    let verified = link.require_receipt(&receipt).map_err(err)?;
+    if let Some(original) = link.paimon_publication() {
+        let key = original.key(g).map_err(err)?;
+        let Some((revision, SourceCell::PaimonPublication(row))) = selected.table_cell(key)? else {
+            return Ok(None);
+        };
+        if revision != link.committed_at.index || &row.original != original {
+            return Err(err("Paimon publication differs from its original journal commit"));
+        }
+    }
+    if let Some(original) = link.lance_publication() {
+        let key = original.key(g).map_err(err)?;
+        let Some((revision, SourceCell::LancePublication(row))) = selected.table_cell(key)? else {
+            return Ok(None);
+        };
+        if revision != link.committed_at.index {
+            return Err(err("Lance publication outside the original journal commit"));
+        }
+        link.require_lance_pair(&row).map_err(err)?;
+        if !apply::lance_ordinary_slot::retained_winners(selected, &row)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(verified))
+}
+
+/// A live statement alone cannot authorize external metadata generation. The
+/// original redo must be durably verified and the candidate must not yet exist.
+pub(in crate::source) fn has_redo(
+    selected: &mut Selected<'_, '_>,
+    query: &meta_protocol::source::quality::WriteQualityQuery,
+) -> io::Result<bool> {
+    let max = meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES;
+    let Some((_, QueryJournalRecord::Accepted {
+        value, custody, write_commit: None, terminal_transfer: None, ..
+    })) = selected_record(selected, &query.owner.execution_id, max)? else {
+        return Ok(false);
+    };
+    let [redo] = custody.frames() else {
+        return Ok(false);
+    };
+    Ok(value.terminal.is_none()
+        && value.subject.principal == query.scope.principal
+        && value.subject.tenant == query.scope.target.tenant
+        && redo.draft.owner == query.owner
+        && redo.draft.acceptance_sha256 == query.acceptance_sha256
+        && redo.draft.commit_fingerprint == query.commit_fingerprint
+        && redo.draft.source_intent_sha256.is_none()
+        && redo.committed().map_err(err)?.is_some()
+        && !selected.exhausted)
+}
+
+/// A stage and a completed execution window are not a publication claim.
+/// The digest must belong to the one acknowledged redo of the original CDC owner.
+pub(in crate::source) fn pending_event(
+    selected: &mut Selected<'_, '_>,
+    execution: &str,
+    fingerprint: [u8;32],
+) -> io::Result<bool> {
+    let max = meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES;
+    let Some((_, QueryJournalRecord::Accepted {
+        value, custody, write_commit: None, terminal_transfer: None, ..
+    })) = selected_record(selected, execution, max)? else {
+        return Ok(false);
+    };
+    let [redo] = custody.frames() else {return Ok(false)};
+    Ok(value.terminal.is_none()
+        && redo.draft.owner == value.original_owner
+        && redo.draft.acceptance_sha256 == value.accepted.acceptance_sha256
+        && redo.draft.commit_fingerprint == fingerprint
+        && redo.draft.source_intent_sha256.is_none()
+        && redo.committed().map_err(err)?.is_some()
+        && !selected.exhausted)
 }

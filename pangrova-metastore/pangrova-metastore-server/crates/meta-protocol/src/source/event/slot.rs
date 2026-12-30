@@ -2,6 +2,7 @@
 //! One-shot custody of a private realtime Arrow fragment. Only immutable
 //! metadata is replicated. Late ACK never grants permission to issue a PUT.
 use super::*;
+use super::posting::{Permit,ResultVersion};
 use crate::{
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE, state::generation_prefix,
     task::window::TaskWindowIdentity,
@@ -17,17 +18,17 @@ const MAX_FILE: u64 = 16 * 1024 * 1024;
 const MAX_FRAME: usize = 8192;
 const SLOT_DOMAIN: &[u8] = b"PANGROVA-META-EVENT-SLOT-V17\0";
 
-fn digest(bytes: &[u8]) -> Hash {
+pub(super) fn digest(bytes: &[u8]) -> Hash {
     Sha256::digest(bytes).into()
 }
-fn encode(p: &mut Vec<u8>, value: &str) -> Result<(), CodecError> {
+pub(super) fn encode(p: &mut Vec<u8>, value: &str) -> Result<(), CodecError> {
     text(value)?;
     if value.len() > 1024 || value.chars().any(char::is_control) {
         return Err(CodecError::Bounds);
     }
     framed(p, value.as_bytes())
 }
-fn decode(r: &mut Cursor<'_>) -> Result<String, CodecError> {
+pub(super) fn decode(r: &mut Cursor<'_>) -> Result<String, CodecError> {
     String::from_utf8(read_frame(r, 1024)?).map_err(|_| CodecError::Utf8)
 }
 
@@ -232,7 +233,7 @@ impl Issue {
     }
 }
 
-fn bytes<const N: usize>(r: &mut Cursor<'_>) -> Result<[u8; N], CodecError> {
+pub(super) fn bytes<const N: usize>(r: &mut Cursor<'_>) -> Result<[u8; N], CodecError> {
     r.take(N)?.try_into().map_err(|_| CodecError::Truncated)
 }
 
@@ -242,6 +243,8 @@ pub enum Phase {
     Started,
     Acknowledged(ImmutableObjectRef),
     Verified(ImmutableObjectRef),
+    Publishing(ImmutableObjectRef, Box<Permit>),
+    Published(ImmutableObjectRef, Box<ResultVersion>),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Slot {
@@ -255,6 +258,21 @@ impl Slot {
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         self.issue.append(p)?;
         match &self.phase {
+            Phase::Publishing(v, permit) => {
+                self.issue.target.require_matches(v, MAX_FILE)?;
+                p.push(5);
+                v.append(p, MAX_FILE)?;
+                permit.append(p)?;
+            }
+            Phase::Published(v, result) => {
+                self.issue.target.require_matches(v, MAX_FILE)?;
+                if result.inserted > self.issue.originals()?.1.rows as u64 {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(6);
+                v.append(p, MAX_FILE)?;
+                result.append(p)?;
+            }
             Phase::Reserved => p.push(1),
             Phase::Started => p.push(2),
             Phase::Acknowledged(v) | Phase::Verified(v) => {
@@ -275,6 +293,8 @@ impl Slot {
             1 => Phase::Reserved,
             2 => Phase::Started,
             3 => Phase::Acknowledged(ImmutableObjectRef::read(r, MAX_FILE)?),
+            5 => Phase::Publishing(ImmutableObjectRef::read(r, MAX_FILE)?, Box::new(Permit::read(r)?)),
+            6 => Phase::Published(ImmutableObjectRef::read(r, MAX_FILE)?, Box::new(ResultVersion::read(r)?)),
             4 => Phase::Verified(ImmutableObjectRef::read(r, MAX_FILE)?),
             _ => return Err(CodecError::Kind),
         };
@@ -285,6 +305,10 @@ impl Slot {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
+    Admit(Box<dispatch::Dispatch>),
+    Publish(Box<Permit>),
+    Terminal(Box<ResultVersion>),
+    Commit(Box<posting::Commit>),
     Reserve(Box<Issue>),
     Start,
     Acknowledge(ImmutableObjectRef),
@@ -303,6 +327,10 @@ pub struct Command {
 }
 
 impl Command {
+    pub fn commit(&self) -> Option<&posting::Commit> {
+        if let Action::Commit(v) = &self.action {Some(v)} else {None}
+    }
+
     pub fn custody_only(&self) -> bool {
         matches!(self.action, Action::Acknowledge(_))
     }
@@ -327,11 +355,38 @@ impl Command {
         p.extend(self.fingerprint);
         p.extend(self.template_sha256);
         match &self.action {
+            Action::Admit(value) => {
+                if value.seal_hash() != self.fingerprint
+                    || value.commitment()? != self.template_sha256
+                {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(5);
+                value.append(p)?;
+            }
             Action::Reserve(value) => {
                 if !self.matches(value) {
                     return Err(CodecError::Inconsistent);
                 }
                 p.push(1);
+                value.append(p)?;
+            }
+            Action::Commit(value) => {
+                let owner = &value.query.owner;
+                if owner.owner_id != self.actor || owner.owner_incarnation != self.incarnation
+                    || owner.coordinator_certificate_sha256 != self.certificate
+                    || owner.coordinator_enrollment_revision != self.enrollment {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(8);
+                value.append(p)?;
+            }
+            Action::Publish(value) => {
+                p.push(6);
+                value.append(p)?;
+            }
+            Action::Terminal(value) => {
+                p.push(7);
                 value.append(p)?;
             }
             Action::Start => p.push(2),
@@ -359,6 +414,10 @@ impl Command {
             fingerprint: bytes(r)?,
             template_sha256: bytes(r)?,
             action: match r.u8()? {
+                8 => Action::Commit(Box::new(posting::Commit::read(r)?)),
+                6 => Action::Publish(Box::new(Permit::read(r)?)),
+                7 => Action::Terminal(Box::new(ResultVersion::read(r)?)),
+                5 => Action::Admit(Box::new(dispatch::Dispatch::read(r)?)),
                 1 => Action::Reserve(Box::new(Issue::read(r)?)),
                 2 => Action::Start,
                 3 => Action::Acknowledge(ImmutableObjectRef::read(r, MAX_FILE)?),
@@ -386,10 +445,14 @@ impl Command {
         let phase = match (&self.action, old.map(|s| &s.phase)) {
             (Action::Reserve(_), None) => Phase::Reserved,
             (Action::Start, Some(Phase::Reserved)) => Phase::Started,
+            (Action::Publish(permit), Some(Phase::Verified(v))) =>
+                Phase::Publishing(v.clone(), permit.clone()),
+            (Action::Terminal(result), Some(Phase::Publishing(v, permit)))
+                if result.permit == **permit => Phase::Published(v.clone(),result.clone()),
             (Action::Acknowledge(v), Some(Phase::Started)) => Phase::Acknowledged(v.clone()),
             (
                 Action::Acknowledge(v),
-                Some(p @ (Phase::Acknowledged(old) | Phase::Verified(old))),
+                Some(p @ (Phase::Acknowledged(old) | Phase::Verified(old) | Phase::Publishing(old, _) | Phase::Published(old, _))),
             ) if v == old => p.clone(),
             (Action::Verify(v, h), Some(Phase::Acknowledged(old) | Phase::Verified(old)))
                 if v == old && *h == old.content_sha256 =>

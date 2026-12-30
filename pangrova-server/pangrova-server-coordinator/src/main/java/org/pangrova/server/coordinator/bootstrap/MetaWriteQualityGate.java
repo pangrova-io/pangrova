@@ -11,6 +11,7 @@ import org.pangrova.metastore.client.QualityRuleAuthorityClient.Scope;
 import org.pangrova.metastore.client.WriteQualityRules;
 import org.pangrova.metastore.client.WriteQualityRules.Original;
 import org.pangrova.metastore.client.WriteQualityRules.Permit;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.LanceApproval;
 import org.pangrova.metastore.client.WriteQualityRules.Roster;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.query.api.enums.QueryState;
@@ -32,20 +33,24 @@ import java.util.function.Supplier;
 /** Internal, synchronous bridge from the elected writer to the managed head CAS. */
 record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         Optional<MetaSourceObjects> objects, Supplier<CoordinatorQualityQueryRunner.Manual> runner,
-        Supplier<QueryManager> queries) implements ManagedWriteQualityGate {
+        Supplier<QueryManager> queries) implements ManagedWriteQualityGate, ManagedWriteQualityGate.Stage {
+
+    record LanceWrite(LanceApproval selected, CoordinatorMetaRuntime runtime) {}
 
     record Authorization(Permit permit, Optional<java.util.function.Function<String,
             org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedAppend>> generated,
-            Optional<MetaPaimonInsert.Readback> paimon)
+            Optional<MetaPaimonInsert.Readback> paimon, Optional<LanceWrite> lance)
             implements Publication {
-        Authorization(Permit permit) { this(permit, Optional.empty(), Optional.empty()); }
+        Authorization(Permit permit) { this(permit, Optional.empty(), Optional.empty(), Optional.empty()); }
 
         Authorization {
             Objects.requireNonNull(permit);
             Objects.requireNonNull(generated);
             Objects.requireNonNull(paimon);
-            if (generated.isPresent() && paimon.isPresent()) {
-                throw new SecurityException("A generated append cannot be an original Paimon INSERT");
+            Objects.requireNonNull(lance);
+            if (generated.isPresent() && paimon.isPresent()
+                    || lance.isPresent() && (paimon.isPresent() || generated.isPresent())) {
+                throw new SecurityException("Conflicting managed write authorities");
             }
         }
 
@@ -64,7 +69,103 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
     @Override
     public boolean managed(CatalogDescriptor descriptor) {
         return MetaCatalogDeploymentProjection.managedIceberg(descriptor)
-                || MetaCatalogDeploymentProjection.managedPaimon(descriptor);
+                || MetaCatalogDeploymentProjection.managedPaimon(descriptor)
+                || "lance".equals(descriptor.provider()) && MetaCatalogDeploymentProjection.supportsNameListing(descriptor);
+    }
+
+    Authorization authorizeCdc(MetaScheduledCdc.Grant grant, WriteCommitEntry intent, SchemaTableName table) {
+        return authorizeCdc(grant, intent, table, Optional.empty());
+    }
+
+    Authorization authorizeCdc(MetaScheduledCdc.Grant grant, WriteCommitEntry intent, SchemaTableName table,
+            Optional<MetaEventCdcTarget> events) {
+        var initial = grant.initial();
+        var anchor = grant.anchor();
+        if (!anchor.equals(initial.owner().anchor()) || !anchor.executionId().equals(intent.queryId())
+                || !intent.tenantId().equals(initial.subject().tenant())
+                || !intent.principal().equals(initial.subject().principal())
+                || !anchor.ownerId().equals(intent.ownerId())
+                || !anchor.ownerIncarnation().equals(intent.ownerIncarnation())
+                || anchor.fencingToken() != intent.executionFencingToken()
+                || !table.toString().equals(intent.tableName()) || intent.copyFile() != null
+                || intent.cdcSource() == null || intent.cdcSource().fence().isEmpty()) {
+            throw new SecurityException("CDC writer differs from its accepted window");
+        }
+        var user = new org.pangrova.security.api.identity.UserIdentity(intent.principal(), java.util.Set.of(),
+                java.util.Map.of("tenant_id", intent.tenantId()), java.time.Instant.now());
+        var access = catalogs.insertAccess(user, intent.tenantId(), intent.catalogName(), table.schema());
+        var catalog = access.catalog(intent.catalogName()).orElseThrow();
+        long revision;
+        if (events.isPresent()) {
+            var event = events.orElseThrow();
+            if (!catalog.matches(event.handle().getDescriptor()) || !grant.tableUuid().equals(event.stableId())
+                    || access.revision() != grant.origin().authorizationRevision()
+                    || intent.baseSnapshotId() != event.version()
+                    || !event.plan().authorizationReceipt().equals(intent.authorizationReceipt())) {
+                throw new SecurityException("Event head or authorization changed before commit");
+            }
+            revision = event.version();
+        } else {
+            var selected = access.runtime().managedIcebergCatalogAuthority().read(intent.tenantId(), intent.principal(),
+                    intent.catalogName(), catalog.incarnationId(), catalog.revision(),
+                    new ManagedIcebergCatalogAuthorityClient.LoadTable(table.schema(), table.table()),
+                    access.deadline(), access.workflow());
+            if (!(selected instanceof ManagedIcebergCatalogAuthorityClient.Observation observed)
+                    || !observed.value().present() || observed.value().tables().size() != 1) {
+                throw new SecurityException("Missing CDC table head");
+            }
+            access.workflow().limit(observed.expiresAt());
+            var head = observed.value().tables().get(0);
+            if (!grant.tableUuid().toString().equals(head.tableUuid())
+                    || access.revision() != grant.origin().authorizationRevision()) {
+                throw new SecurityException("CDC target or authorization changed");
+            }
+            revision = head.headRevision();
+        }
+        var scope = new Scope(intent.tenantId(), intent.principal(), access.revision(), intent.catalogName(),
+                catalog.incarnationId(), table.schema(), table.table(), grant.tableUuid());
+        var original = new Original(initial.owner(), initial.acceptanceSha256(), scope, catalog.revision(),
+                revision, intent.commitFingerprint());
+        var roster = read(original, access);
+        if (!roster.rules().isEmpty()) throw new SecurityException("Unmeasured CDC quality rules");
+        var result = new Authorization(new Permit(original, roster.revision(), Optional.empty()));
+        result.requireCommit(intent.commitContext());
+        return result;
+    }
+
+    @Override
+    public Authorization authorizeStage(ExecutionAnchor anchor, WriteCommitEntry intent, SchemaTableName table,
+            org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.StageApproval approval) {
+        var state = queries.get().getStateMachine(intent.queryId());
+        if (!(approval instanceof MetaLanceInsert.Child child) || state == null || state.isTerminal()
+                || !state.hasJournalOwnership() || !state.hasJournalPublisher()
+                || !state.isOwnedBy(intent.principal()) || !intent.tenantId().equals(state.getTenantId())
+                || !MetaExecutionGrants.sameOrRenewed(state.journalGrant(), anchor) || !intent.queryId().equals(anchor.executionId())
+                || !child.permit().childExecutionId().equals(intent.queryId())
+                || !child.receipt().equals(intent.authorizationReceipt())
+                || !child.source().key().table().equals(table)
+                || !child.permit().catalog().equals(intent.catalogName())
+                || !state.reserveJournalStatement()) {
+            throw new SecurityException("Stage publication differs from the original child admission");
+        }
+        var event = state.journalEvent(QueryState.QUEUED, () -> {
+            throw new SecurityException("Missing Stage child acceptance");
+        });
+        var access = child.stageAccess(event);
+        var catalog = access.catalog(intent.catalogName()).orElseThrow();
+        var scope = new Scope(intent.tenantId(), intent.principal(), access.revision(), intent.catalogName(),
+                catalog.incarnationId(), table.schema(), table.table(), MetaLanceInsert.stableId(child));
+        var owner = MetaQueryOwner.from(access.runtime()).requireOwner(state.journalGrant(), intent.queryId(),
+                access.deadline());
+        var original = new Original(owner, state.journalAcceptanceSha256(event), scope, catalog.revision(),
+                child.source().revision(), intent.commitFingerprint());
+        var roster = read(original, access);
+        if (!roster.rules().isEmpty()) throw new SecurityException("Stage write lacks measured quality evidence");
+        var proof = new Permit(original, roster.revision(), Optional.empty());
+        var result = new Authorization(proof, Optional.empty(), Optional.empty(),
+                Optional.of(new LanceWrite(child, access.runtime())));
+        result.requireCommit(intent.commitContext());
+        return result;
     }
 
     @Override
@@ -81,7 +182,17 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         var runtime = access.runtime();
         UUID uuid;
         long revision;
-        if (approval instanceof MetaPaimonInsert.Selected selected) {
+        if (approval instanceof LanceApproval selected) {
+            var parent = selected.source();
+            if (selected.requireCurrent() != selected || !selected.receipt().equals(intent.authorizationReceipt())
+                    || !parent.key().tenant().equals(intent.tenantId()) || !parent.key().table().equals(table)
+                    || !parent.tableId().equals(selected.tableUuid()) || parent.version() != selected.snapshotId()
+                    || !catalog.matches(selected.catalog().getDescriptor())) {
+                throw new SecurityException("Lance writer differs from the elected declaration");
+            }
+            uuid = MetaLanceInsert.stableId(selected);
+            revision = parent.revision();
+        } else if (approval instanceof MetaPaimonInsert.Selected selected) {
             var parent = selected.requireCurrent().parent();
             if (selected.admission() != session || !parent.actor().equals(intent.principal())
                     || !parent.tenant().equals(intent.tenantId()) || !parent.catalog().equals(intent.catalogName())
@@ -94,7 +205,7 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
             }
             selected.requireJournal(intent);
             uuid = parent.uuid();
-            revision = parent.schemaRevision();
+            revision = parent.headRevision();
         } else {
             var response = runtime.managedIcebergCatalogAuthority().read(intent.tenantId(), intent.principal(),
                     intent.catalogName(), catalog.incarnationId(), catalog.revision(),
@@ -131,7 +242,7 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         Optional<WriteQualityRules.Proof> proof = Optional.empty();
         if (!roster.rules().isEmpty()) {
             if (approval instanceof MetaPaimonInsert.Selected) {
-                throw new SecurityException("Initial Paimon INSERT cannot cross an active quality rule");
+                throw new SecurityException("Paimon INSERT cannot cross an active quality rule");
             }
             var measured = new MetaWriteQualityResults(original, roster, objects.orElseThrow(), current);
             try {
@@ -146,7 +257,8 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         var authorization = new Authorization(new Permit(original, roster.revision(), proof),
                 MetaManagedInsert.generatedCommit(approval, intent),
                 approval instanceof MetaPaimonInsert.Selected selected
-                        ? Optional.of(new MetaPaimonInsert.Readback(selected, current)) : Optional.empty());
+                        ? Optional.of(new MetaPaimonInsert.Readback(selected, current)) : Optional.empty(),
+                approval instanceof LanceApproval lance ? Optional.of(new LanceWrite(lance, runtime)) : Optional.empty());
         authorization.requireCommit(intent.commitContext());
         return authorization;
     }
@@ -157,17 +269,11 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         return active;
     }
 
-    /** The admission is immutable. A renewal may only extend the lease of that exact grant. */
-    static boolean currentGrant(ExecutionAnchor admitted, ExecutionAnchor current) {
-        return current != null && MetaExecutionGrants.sameGrant(admitted, current)
-                && !current.expiresAt().isBefore(admitted.expiresAt());
-    }
-
     private static MetaQueryJournalPublisher.InitialQueryEvent requireParent(QueryStateMachine state,
             ExecutionAnchor anchor, SqlSessionAdmission session, WriteCommitEntry intent) {
         var parent = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session);
         if (state == null || state.isTerminal() || !state.hasJournalOwnership() || !state.hasJournalPublisher()
-                || !currentGrant(parent.owner().anchor(), anchor)
+                || !MetaExecutionGrants.sameOrRenewed(parent.owner().anchor(), anchor)
                 || !parent.owner().anchor().equals(state.journalGrant())
                 || !state.isOwnedBy(intent.principal()) || !intent.queryId().equals(session.queryId())
                 || !anchor.executionId().equals(session.queryId()) || !intent.tenantId().equals(state.getTenantId())

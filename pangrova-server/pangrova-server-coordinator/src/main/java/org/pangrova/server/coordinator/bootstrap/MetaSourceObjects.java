@@ -69,7 +69,7 @@ record MetaSourceObjects(ObjectLocation location, ObjectStoreAccessorProvider pr
         }
     }
 
-    <I extends SourceObjectTransfer.Original> SourceAuthorityMutationReceipt transfer(
+    <I extends SourceObjectTransfer.TransferIdentity> SourceAuthorityMutationReceipt transfer(
             Prepared prepared, I intent, SourceObjectTransfer<I, ? super Phase> writer,
             SourceObjectTransfer<I, ? super Phase> coordinator, Instant deadline, MetaCallDeadline workflow,
             Runnable requireCurrent) throws IOException {
@@ -79,7 +79,7 @@ record MetaSourceObjects(ObjectLocation location, ObjectStoreAccessorProvider pr
         return result;
     }
 
-    <I extends SourceObjectTransfer.Original> SourceObjectTransfer.Commit transferVerified(
+    <I extends SourceObjectTransfer.TransferIdentity> SourceObjectTransfer.Commit transferVerified(
             Prepared prepared, I intent, SourceObjectTransfer<I, ? super Phase> writer,
             Instant deadline, MetaCallDeadline workflow, Runnable requireCurrent) throws IOException {
         requireCurrent.run();

@@ -23,10 +23,12 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
-/** Binds a single ordinary output to its exact submitted attempt and the tracker's physical drain fact. */
+/** Ordinary outputs remain exclusive. Exchange partitions carry independent dispatch and drain facts. */
 final class CoordinatorReadTaskWindows {
     private static final Duration DRAIN_BUDGET = Duration.ofSeconds(5);
-    private final Map<String, Pending> outstanding = new HashMap<>();
+    private record Key(String execution, String task) { }
+
+    private final Map<Key, Pending> outstanding = new HashMap<>();
     private final TaskWindowObjects objects;
     private final Path admission;
 
@@ -45,24 +47,28 @@ final class CoordinatorReadTaskWindows {
             String tenant, Instant expiry, Permit permit) throws IOException {
         var workflow = permit.workflow();
         String execution = seal.getAttempt().getQueryOrJobId();
+        var key = new Key(execution, seal.getAttempt().getTaskId());
+        boolean remote = permit.event().issuance().drainIdentity().remoteShuffle();
         var custody = TaskWindowCustody.begin(admission, seal.getAttempt().getExecutionOwner().getOwnerIncarnation(),
-                execution);
+                execution, remote ? source.id() : ByteString.EMPTY);
         var roster = objects.put(custody, tenant, execution, TaskWindowObjects.Purpose.ROSTER, seal.toByteArray(),
                 workflow, () -> runtime.requireConfirmedReady(workflow));
         var window = windows.readOutput(source, seal, roster.revision(), roster.sha256(), expiry);
         var pending = new Pending(runtime, windows, window, seal, tenant, custody, permit);
         synchronized (outstanding) {
             if (outstanding.size() >= CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS
-                    || outstanding.putIfAbsent(execution, pending) != null) {
+                    || outstanding.entrySet().stream().anyMatch(entry -> entry.getKey().execution().equals(execution)
+                            && (!remote || !entry.getValue().remote))
+                    || outstanding.putIfAbsent(key, pending) != null) {
                 throw new IllegalStateException("Duplicate or excessive outstanding read window");
             }
         }
         pending.reserve();
     }
 
-    private Pending required(String execution) {
+    private Pending required(String execution, String task) {
         synchronized (outstanding) {
-            var pending = outstanding.get(execution);
+            var pending = outstanding.get(new Key(execution, task));
             if (pending == null) throw new IllegalStateException("Missing reserved SQL task window");
             return pending;
         }
@@ -70,20 +76,22 @@ final class CoordinatorReadTaskWindows {
 
     ByteString dispatch(CoordinatorMetaRuntime runtime, TaskAdmissionSealRequest seal, WorkerInfo worker) {
         try {
-            return required(seal.getAttempt().getQueryOrJobId()).dispatch(runtime, seal, worker);
+            return required(seal.getAttempt().getQueryOrJobId(), seal.getAttempt().getTaskId())
+                    .dispatch(runtime, seal, worker);
         } catch (IOException failure) {
             throw new IllegalStateException("Cannot establish original SQL task dispatch", failure);
         }
     }
 
     void requireDispatched(TaskStateEvent event) {
-        required(event.queryId()).requireDispatched(event);
+        required(event.queryId(), event.taskId()).requireDispatched(event);
     }
 
     private void drain(TaskReport report) {
         Pending pending;
         synchronized (outstanding) {
-            pending = outstanding.get(report.getAttempt().getQueryOrJobId());
+            var attempt = report.getAttempt();
+            pending = outstanding.get(new Key(attempt.getQueryOrJobId(), attempt.getTaskId()));
         }
         if (pending == null) return;
         try {
@@ -95,8 +103,8 @@ final class CoordinatorReadTaskWindows {
 
     void retire(String execution) {
         synchronized (outstanding) {
-            var pending = outstanding.get(execution);
-            if (pending != null && pending.released) outstanding.remove(execution);
+            outstanding.entrySet().removeIf(entry -> entry.getKey().execution().equals(execution)
+                    && entry.getValue().released);
         }
     }
 
@@ -119,11 +127,13 @@ final class CoordinatorReadTaskWindows {
         private TaskWindowMutationRequest terminal;
         private String terminalDigest;
         private org.pangrova.filesystem.api.object.ReservedObjectTransfer.Verified verifiedReport;
+        private final boolean remote;
         private volatile boolean released;
 
         private Pending(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow window,
                 TaskAdmissionSealRequest seal, String tenant, TaskWindowCustody custody, Permit permit) {
             this.permit = permit;
+            this.remote = permit.event().issuance().drainIdentity().remoteShuffle();
             this.workerId = permit.event().workerId();
             this.stageId = permit.event().stageId();
             this.runtime = runtime;
@@ -145,6 +155,8 @@ final class CoordinatorReadTaskWindows {
         synchronized ByteString dispatch(CoordinatorMetaRuntime selected, TaskAdmissionSealRequest original,
                 WorkerInfo worker) throws IOException {
             if (!reserved || permit == null || runtime != selected || !seal.equals(original)
+                    || remote && !org.pangrova.protocol.catalog.RemoteShuffleAdmission.targets(
+                            permit.approval(), worker.copyTaskTlsPort())
                     || !workerId.equals(worker.workerId())
                     || !permit.event().issuance().workerHost().equals(worker.host())
                     || permit.event().issuance().workerHttpPort() != worker.httpPort()) {

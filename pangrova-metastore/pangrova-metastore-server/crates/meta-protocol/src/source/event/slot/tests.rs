@@ -175,3 +175,111 @@ fn adjacent_event_fragments_share_task_budget_without_reopening_each_other() {
     inventory.include(&first).unwrap();
     assert!(inventory.include(&fragment(4, [7; 32])).is_err());
 }
+
+#[test]
+fn only_a_fragment_inside_the_original_dispatch_survives_recovery() {
+    let original = issue();
+    let (_, part) = original.originals().unwrap();
+    let mut task = dispatch::Dispatch {
+        tenant: original.tenant.clone(),
+        principal: original.principal.clone(),
+        stream: original.stream.clone(),
+        target: "lake.db.events".into(),
+        table_id: original.table_id.clone(),
+        store: original.store.clone(),
+        catalog_incarnation: "lake-inc".into(),
+        provider: part.source_provider.clone(),
+        incarnation: part.source_incarnation.clone(),
+        topic: part.topic.clone(),
+        allocation: part.allocation_id.clone(),
+        checkpoint: original.checkpoint,
+        epoch: original.epoch,
+        term: original.term,
+        maximum: original.max_bytes,
+        revision: original.catalog_revision,
+        version: 2,
+        partition: part.partition as u32,
+        start: part.first_offset as u64,
+        end: part.last_offset_exclusive as u64,
+        membership: original.membership,
+        manifest: original.manifest,
+        scope: original.target.scope_sha256,
+        seal: original.seal.clone(),
+    };
+    task.owns(&original).unwrap();
+    let cell = SourceCell::EventDispatch(Box::new(task.clone()));
+    let encoded = cell.encode(13).unwrap();
+    assert_eq!(SourceCell::decode(&encoded).unwrap(), (13, cell));
+    let mut action = Command {
+        certificate: [1; 32],
+        enrollment: 1,
+        actor: "c".into(),
+        incarnation: "i".into(),
+        fingerprint: original.fingerprint(),
+        template_sha256: task.commitment().unwrap(),
+        action: Action::Admit(Box::new(task.clone())),
+    };
+    action.operation_id().unwrap();
+    task.start += 1;
+    assert!(task.owns(&original).is_err());
+    action.action = Action::Admit(Box::new(task));
+    assert!(action.operation_id().is_err());
+}
+
+#[test]
+fn native_publication_consumes_one_verified_version_and_joins_the_exact_worker() {
+    let issue = issue();
+    let original = ImmutableObjectRef {
+        provider: ObjectProvider::S3,
+        scope_sha256: issue.target.scope_sha256,
+        object_key: issue.target.object_key.clone(),
+        size_bytes: issue.target.size_bytes,
+        content_sha256: issue.target.content_sha256,
+        version_id: "v1".into(),
+    };
+    let permit = Permit {
+        issuer: publication::Issuer {
+            worker: crate::worker::WorkerIdentity {
+                worker_id: "publisher".into(),
+                admission_domain_id:"12345678-1234-4234-9234-123456789abc".into(),
+                incarnation_id:"12345678-1234-4234-9234-123456789abd".into(),
+            },
+            request: [7;32],
+        },
+        commit: [8;32],
+        stage: [9;32],
+        deadline_ms: 123456,
+    };
+    let mut command = Command {
+        certificate: [1;32], enrollment: 1, actor: "c".into(), incarnation:"i".into(),
+        fingerprint: issue.fingerprint(), template_sha256: issue.template().unwrap(),
+        action: Action::Publish(Box::new(permit.clone())),
+    };
+    let mut initial = Slot {issue, phase:Phase::Acknowledged(original.clone())};
+    assert!(command.apply(Some(&initial)).is_err());
+    initial.phase = Phase::Verified(original);
+    let pending = command.apply(Some(&initial)).unwrap();
+    let stored = SourceCell::EventSlot(Box::new(pending.clone())).encode(10).unwrap();
+    let (_,SourceCell::EventSlot(current))=SourceCell::decode(&stored).unwrap() else {panic!()};
+    assert_eq!(pending,*current);
+    assert!(command.apply(Some(&current)).is_err());
+    let terminal = ResultVersion {permit,version:3,epoch:4,inserted:2};
+    for field in 0..4 {
+        let mut invalid=terminal.clone();
+        match field {
+            0=>invalid.permit.issuer.request=[6;32],
+            1=>invalid.permit.issuer.worker.incarnation_id="12345678-1234-4234-9234-123456789abe".into(),
+            2=>invalid.permit.commit=[5;32],
+            _=>invalid.inserted=3,
+        }
+        command.action = Action::Terminal(Box::new(invalid));
+        assert!(command.apply(Some(&current)).is_err());
+    }
+    command.action = Action::Terminal(Box::new(terminal.clone()));
+    let settled = command.apply(Some(&current)).unwrap();
+    let stored = SourceCell::EventSlot(Box::new(settled.clone())).encode(11).unwrap();
+    let (_,SourceCell::EventSlot(restored))=SourceCell::decode(&stored).unwrap() else {panic!()};
+    assert_eq!(settled,*restored);
+    command.action=Action::Publish(Box::new(terminal.permit));
+    assert!(command.apply(Some(&restored)).is_err());
+}

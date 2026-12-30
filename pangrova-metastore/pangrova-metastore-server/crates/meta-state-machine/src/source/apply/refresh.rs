@@ -9,7 +9,7 @@ use meta_protocol::{
     },
     object::ImmutableObjectRef,
     source::materialization::{
-        capture_key, clock_key, refresh_key, ActiveGeneration, Capture, Declaration,
+        capture_key, clock_key, refresh_key, ActiveGeneration, Attempt, Capture, Declaration,
         MaterializationCell as Cell, Refresh, Seed, CANDIDATE_PREFIX, CANDIDATE_SCHEMA,
     },
     storage::PersistedLogId,
@@ -338,6 +338,13 @@ impl Transition<'_> {
         }
         active(selected, &refresh.seed(), cmd.observed_at)?;
         let g = selected.generation;
+        let history = Attempt::selected(refresh, cmd.observed_at, None);
+        if selected
+            .table_cell::<Cell>(history.key(g).map_err(err)?)?
+            .is_some()
+        {
+            return Err(conflict());
+        }
         let entry = Cell::Refresh {
             original: Box::new(refresh.clone()),
             accepted_at: cmd.observed_at,
@@ -354,6 +361,12 @@ impl Transition<'_> {
                 let mut changes = super::seed::consume(selected, refresh)?;
                 changes.extend(prepare(selected, &refresh.prepared, applied_revision)?);
                 changes.push(put(entry, g, applied_revision)?);
+                changes.push(put(Cell::Attempt(Box::new(history)), g, applied_revision)?);
+                changes.push(put(
+                    Cell::Clock(refresh.request.identity.name.tenant.clone()),
+                    g,
+                    applied_revision,
+                )?);
                 changes
             },
             entered_now: false,
@@ -467,7 +480,7 @@ pub(super) fn publish(
     let g = selected.generation;
     let key = refresh_key(g, &permit.owner.execution_id).map_err(err)?;
     let Some((
-        _,
+        frozen,
         Cell::Refresh {
             original: refresh,
             accepted_at,
@@ -501,6 +514,13 @@ pub(super) fn publish(
         revision: applied.index,
         published_at: cmd.observed_at,
     });
+    let before = Attempt::selected(&refresh, accepted_at, None);
+    let expected = before.key(g).map_err(err)?;
+    if !matches!(selected.table_cell::<Cell>(expected)?,Some((at, Cell::Attempt(previous))) if at==frozen && *previous==before)
+    {
+        return Err(conflict());
+    }
+    let completed = Attempt::selected(&refresh, accepted_at, Some(cmd.observed_at));
     let capture = Capture {
         refresh: *refresh,
         declaration: *declaration,
@@ -515,12 +535,23 @@ pub(super) fn publish(
         proposal: original(&references.canonical_proposal_ref)?,
     };
     let revision = applied.index;
-    Ok(vec![
+    let mut changes = Vec::new();
+    super::materialization::defer_generation(
+        selected,
+        &capture.declaration,
+        Some(capture.refresh.generation()),
+        cmd.observed_at,
+        revision,
+        &mut changes,
+    )?;
+    changes.extend([
         put(Cell::Clock(next.identity.name.tenant.clone()), g, revision)?,
         put(Cell::Capture(Box::new(capture)), g, revision)?,
+        put(Cell::Attempt(Box::new(completed)), g, revision)?,
         put(Cell::Declared(next), g, revision)?,
         Change::Delete(key),
-    ])
+    ]);
+    Ok(changes)
 }
 
 #[cfg(test)]

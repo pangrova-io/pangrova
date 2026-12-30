@@ -95,6 +95,7 @@ public final class LanceManagedSourceFixture {
     private final JdbcManagedSourceCatalog authority;
     private final LanceCatalogStore store;
     private final CatalogExecutionBinding catalog;
+    private final CatalogDescriptor descriptor;
     private final Map<String, ExecutionAnchor> owned = new ConcurrentHashMap<>();
     private final Map<String, Allocation> allocations = new ConcurrentHashMap<>();
     private final Map<String, org.pangrova.connector.api.metadata.SourcePrepareInvocation> invocations = new ConcurrentHashMap<>();
@@ -143,7 +144,7 @@ public final class LanceManagedSourceFixture {
         dataSource.setPassword(postgres.getPassword());
         SchemaMigrationRunner.migrate(dataSource);
         var metadata = new PostgresCatalogDeploymentRepository(dataSource);
-        var descriptor = metadata.getCatalogDescriptor(catalogName).orElseGet(() -> {
+        descriptor = metadata.getCatalogDescriptor(catalogName).orElseGet(() -> {
             var properties = new java.util.HashMap<>(route);
             properties.put("warehouse", warehouse);
             var created = new CatalogDescriptor(catalogName, CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
@@ -168,6 +169,7 @@ public final class LanceManagedSourceFixture {
         provisionSubject();
     }
 
+    public CatalogDescriptor descriptor() { return descriptor; }
     public CatalogExecutionBinding catalog() { return catalog; }
     /** Returns the exact current PG catalog warehouse, never the caller JVM temporary directory. */
     public java.nio.file.Path warehouse() {

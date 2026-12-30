@@ -57,6 +57,14 @@ pub(super) async fn read_admission(
                 None,
                 None,
             ),
+            QueryOrigin::ScheduledCdc(run) => (
+                wire::SourceQueryOrigin::ScheduledCdc,
+                Vec::new(),
+                None,
+                Some(run.term),
+                Some(run.holder_generation),
+                Some(run.holder_token),
+            ),
             QueryOrigin::ScheduledRun(run) => (
                 wire::SourceQueryOrigin::ScheduledRun,
                 Vec::new(),
@@ -80,6 +88,19 @@ pub(super) async fn read_admission(
         };
         let result = R::Observation(wire::SourceQueryAdmissionObservation {
             origin: origin as i32,
+            scheduled_cdc: match a.origin {
+                QueryOrigin::ScheduledCdc(r) => Some(wire::ScheduledCdcSelection {
+                    checkpoint: r.checkpoint.to_vec(),
+                    stream_epoch: r.stream_epoch,
+                    definition_sha256: r.definition.to_vec(),
+                    authorization_revision: r.authorization_revision,
+                    topic_sha256: r.topic.to_vec(),
+                    partition: Some(r.partition),
+                    start_offset: Some(r.start),
+                    end_offset: r.end,
+                }),
+                _ => None,
+            },
             scheduled_run: match a.origin {
                 QueryOrigin::ScheduledRun(r) => Some(wire::ScheduledRunSelection {
                     rule_id: r.rule_id,

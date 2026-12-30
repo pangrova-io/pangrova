@@ -2206,6 +2206,48 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
     expect_mounted(
+        "SourceAuthorityService/ReadLanceOrdinarySlot",
+        source
+            .read_lance_ordinary_slot(wire::ReadLanceOrdinarySlotRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadGeneratedWork",
+        source
+            .read_generated_work(wire::ReadGeneratedWorkRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadTrainingDataset",
+        source
+            .read_training_dataset(wire::ReadTrainingDatasetRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadLanceMaintenanceSource",
+        source
+            .read_lance_maintenance_source(wire::ReadLanceMaintenanceSourceRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadLanceNamespace",
+        source
+            .read_lance_namespace(wire::ReadLanceNamespaceRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadLanceBlobAcceptance",
+        source
+            .read_lance_blob_acceptance(wire::ReadLanceBlobAcceptanceRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "SourceAuthorityService/ReadLanceDeclaration",
+        source
+            .read_lance_declaration(wire::ReadLanceDeclarationRequest::default())
+            .await,
+    );
+    expect_mounted(
         "SourceAuthorityService/ReadRunningStreams",
         source
             .read_running_streams(wire::ReadRunningStreamsRequest::default())

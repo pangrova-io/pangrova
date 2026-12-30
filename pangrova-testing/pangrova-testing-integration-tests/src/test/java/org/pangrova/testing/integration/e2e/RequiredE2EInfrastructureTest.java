@@ -62,7 +62,7 @@ class RequiredE2EInfrastructureTest extends SqlE2ETestBase {
         assertThatThrownBy(() -> CanonicalTaskRequests.validateForAdmission(unbound))
                 .hasMessageContaining("execution-owner identity are incomplete");
         var coordination = e2eCoordinationForTest();
-        assertThat(coordination.acquireQueryOwnership(queryId, "e2e-coordinator")).isTrue();
+        assertThat(coordination.acquireQueryOwnership(queryId, E2E_COORDINATOR_ID)).isTrue();
         var anchor = coordination.requireExecutionAnchor(queryId);
         try (var dispatcher = SqlE2ETestBase.createE2ETaskDispatcher()) {
             TaskRequest bound = dispatcher.bindControlIdentity(
@@ -83,7 +83,7 @@ class RequiredE2EInfrastructureTest extends SqlE2ETestBase {
             assertThatCode(() -> CanonicalTaskRequests.validateForAdmission(bound))
                     .doesNotThrowAnyException();
         } finally {
-            coordination.releaseQueryOwnership(queryId, "e2e-coordinator");
+            coordination.releaseQueryOwnership(queryId, E2E_COORDINATOR_ID);
         }
     }
 

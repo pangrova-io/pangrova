@@ -739,3 +739,67 @@ fn ownership_requires_a_valid_intent_and_the_same_execution_proof() {
     command.operation_id.clear();
     assert!(check(&command).is_err());
 }
+
+#[test]
+fn exact_incarnation_recovery_only_retires_after_expiry_and_all_windows_close() {
+    let acquired = tenant_grant();
+    let reserved = change(&acquired, reserve_work(&acquired), 11).unwrap();
+    let mut recovery = intent(
+        "a",
+        ExecutionAction::RecoverCoordinatorWork {
+            old: expected_owner(&reserved),
+            domain_id: DOMAIN.into(),
+            reservation_operation_id: "a7c040a8-d11c-4b5e-9f48-1baab9339874".into(),
+        },
+    );
+    assert!(recovery.validate().is_err());
+    recovery.owner.identity.incarnation = "next".into();
+    recovery.owner.generation += 1;
+    let mut foreign = recovery.clone();
+    foreign.owner.identity.coordinator_id = "b".into();
+    assert!(foreign.validate().is_err());
+    let attempt = |cmd: &ExecutionOwnerIntent, now, proof: &WindowProof| {
+        plan(
+            cmd,
+            t(now),
+            Some(&reserved.anchor),
+            Some(OwnerIndex {
+                token: reserved.anchor.anchor.fencing_token,
+                version: reserved.anchor.version,
+            }),
+            proof,
+            reserved.token,
+            budget(),
+        )
+        .unwrap()
+    };
+    let empty = WindowProof::verify("execution", None, &[], 4).unwrap();
+    assert!(matches!(attempt(&recovery, 11, &empty), Err(ExecutionOwnerRejection::Conflict)));
+    let mut wrong = recovery.clone();
+    if let ExecutionAction::RecoverCoordinatorWork { domain_id, .. } = &mut wrong.action {
+        *domain_id = "ff345678-1234-4234-9234-123456789abc".into();
+    }
+    assert!(matches!(attempt(&wrong, 12, &empty), Err(ExecutionOwnerRejection::Conflict)));
+    let window = ExecutionReadWindow {
+        execution_id: "execution".into(),
+        protected_until: t(13),
+        read_id: [1; 16],
+    };
+    let ix = ExecutionReadWindowIndex::for_window(&window, 5).unwrap();
+    let mut held = ExecutionProtection::empty("execution".into()).unwrap();
+    held.windows = 1;
+    held.maximum = Some(t(13));
+    held.bytes = window_storage_bytes(1, &window, 5).unwrap();
+    let proof = WindowProof::verify("execution", Some(&held), &[(5, window, ix)], 4).unwrap();
+    assert!(matches!(attempt(&recovery, 13, &proof), Err(ExecutionOwnerRejection::Protected)));
+    let result = attempt(&recovery, 13, &empty).unwrap();
+    let after = &result.anchor;
+    assert!(after.retired && after.coordinator_work.as_ref().unwrap().exited);
+    assert_eq!(after.query_tenant, reserved.anchor.query_tenant);
+    assert_eq!(after.recovery_drain_state, 2);
+    assert_eq!(after.anchor.acquired_at, after.anchor.expires_at);
+    assert_eq!(after.anchor.owner_incarnation, "next");
+    assert!(after.anchor.fencing_token > reserved.anchor.anchor.fencing_token);
+    assert_eq!(after.coordinator_work.as_ref().unwrap().token, reserved.anchor.anchor.fencing_token);
+    assert!(after.encode(1).is_ok());
+}

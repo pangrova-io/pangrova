@@ -781,6 +781,7 @@ pub enum RelativeValue {
     ArchiveTransfer(crate::receipt::archive::transfer::ArchiveTransferState),
     ArchiveSafety(crate::receipt::archive::safety::ArchiveSafetyBarrier),
     TaskWindow(crate::task::window::TaskWindowRelativeRecord),
+    Shuffle(Box<crate::shuffle::record::Record>),
 }
 #[derive(Debug)]
 pub struct ValidatedRelativeRecord {
@@ -815,10 +816,11 @@ pub enum RelativeValueVariant {
     ArchiveTransfer,
     ArchiveSafety,
     TaskWindow,
+    Shuffle,
 }
 
 impl RelativeValueVariant {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::QueryJournal,
         Self::Route,
         Self::Anchor,
@@ -841,6 +843,7 @@ impl RelativeValueVariant {
         Self::ArchiveTransfer,
         Self::ArchiveSafety,
         Self::TaskWindow,
+        Self::Shuffle,
     ];
 
     pub fn name(self) -> &'static str {
@@ -867,6 +870,7 @@ impl RelativeValueVariant {
             Self::ArchiveTransfer => "ArchiveTransfer",
             Self::ArchiveSafety => "ArchiveSafety",
             Self::TaskWindow => "TaskWindow",
+            Self::Shuffle => "Shuffle",
         }
     }
 }
@@ -911,6 +915,7 @@ pub enum SnapshotRecordClass {
     ArchiveTransfer,
     ArchiveSafety,
     TaskWindow,
+    Shuffle,
 }
 
 /// How the generic future-record reservation bounds one row's value.
@@ -979,6 +984,7 @@ pub enum SnapshotFeatureRequirement {
     ExecutionOwner,
     ExecutionOwnerBudget,
     TaskWindow,
+    Shuffle,
     SnapshotInstallGrant,
     Coordinator,
     RootDirectory,
@@ -1444,10 +1450,22 @@ pub const SNAPSHOT_RECORD_POLICIES: &[SnapshotRecordPolicy] = &[
         SnapshotTypedCheck::None,
         SnapshotFeatureRequirement::TaskWindow,
     ),
+    snapshot_policy(
+        SnapshotRecordClass::Shuffle,
+        RelativeValueVariant::Shuffle,
+        false,
+        false,
+        false,
+        SnapshotFutureBound::Actual,
+        SnapshotScanRole::None,
+        SnapshotCrossCheck::None,
+        SnapshotTypedCheck::None,
+        SnapshotFeatureRequirement::Shuffle,
+    ),
 ];
 
 impl SnapshotRecordClass {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::QueryJournalDedicated,
         Self::QueryJournalMetadata,
         Self::Route,
@@ -1482,6 +1500,7 @@ impl SnapshotRecordClass {
         Self::ArchiveTransfer,
         Self::ArchiveSafety,
         Self::TaskWindow,
+        Self::Shuffle,
     ];
 
     pub fn policy(self) -> &'static SnapshotRecordPolicy {
@@ -1495,7 +1514,7 @@ impl SnapshotRecordPolicy {
         use SnapshotFeatureRequirement::{
             Archive, ArchiveTransfer, Coordinator, DirectoryRecoveryFloor, ExecutionOwner,
             ExecutionOwnerBudget, ManagedSource, None, QueryJournal, ReceiptRecord, RenewOwned,
-            RootDirectory, SnapshotInstallGrant, TaskWindow, WatchRecord, WorkerRegistry,
+            RootDirectory, Shuffle, SnapshotInstallGrant, TaskWindow, WatchRecord, WorkerRegistry,
         };
         Ok(match self.feature_requirement {
             None => 0,
@@ -1529,6 +1548,7 @@ impl SnapshotRecordPolicy {
                 _ => return Err(CodecError::Inconsistent),
             },
             TaskWindow => crate::task::window::TASK_WINDOW_FEATURES,
+            Shuffle => crate::shuffle::registration::REQUIRED_FEATURES,
             SnapshotInstallGrant => crate::snapshot::grant::FEATURE_SNAPSHOT_INSTALL_GRANT,
             Coordinator => crate::coordinator::FEATURE_COORDINATOR,
             RootDirectory => crate::root::directory::FEATURE_ROOT_DIRECTORY,
@@ -1664,6 +1684,7 @@ impl RelativeValue {
             Self::ArchiveTransfer(_) => C::ArchiveTransfer,
             Self::ArchiveSafety(_) => C::ArchiveSafety,
             Self::TaskWindow(_) => C::TaskWindow,
+            Self::Shuffle(_) => C::Shuffle,
         }
     }
 
@@ -1687,6 +1708,20 @@ pub fn validate_relative_record(
     max_receipt: usize,
     max_anchors: usize,
 ) -> Result<ValidatedRelativeRecord, CodecError> {
+    if matches!(
+        k.first().copied(),
+        Some(crate::shuffle::record::TAG | crate::shuffle::budget::TAG)
+    ) {
+        let record = crate::shuffle::record::validate_relative_record(auxiliary, k, value)?;
+        let revision = record.revision;
+        let value = RelativeValue::Shuffle(Box::new(record));
+        return Ok(ValidatedRelativeRecord {
+            scope_id: crate::root::directory::SHUFFLE_CUSTODY_SCOPE.to_vec(),
+            revision,
+            required_features: value.snapshot_required_features()?,
+            value,
+        });
+    }
     if matches!(k.first(), Some(58..=60)) {
         let record = crate::journal::acceptance::validate_relative_record(auxiliary, k, value)?;
         let revision = record.revision;

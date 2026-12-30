@@ -1,0 +1,475 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.generation.api.enums.GenerationExecutionKind;
+import org.pangrova.generation.api.enums.GenerationGraphPurpose;
+import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.identity.GenerationJobKey;
+import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.generation.api.page.GenerationLease;
+import org.pangrova.generation.api.page.GenerationPage;
+import org.pangrova.generation.api.page.GenerationPageCompletion;
+import org.pangrova.generation.api.execution.GenerationExecutionOwner;
+import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.api.publication.GenerationManifest;
+import org.pangrova.generation.codec.execution.GenerationStageGraphCodec;
+import org.pangrova.metastore.client.GenerationClient;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.persistence.generation.api.job.GenerationExportRecovery;
+import org.pangrova.persistence.generation.api.execution.GenerationPartitionPreparation;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
+
+/** One durable original for direct submissions, catalog exports and scheduler recovery. */
+final class MetaGenerationJobs implements GenerationExportRecovery, GenerationPartitionPreparation {
+    private static final Duration BUDGET = Duration.ofSeconds(10);
+    private final Supplier<CoordinatorMetaRuntime> runtime;
+
+    MetaGenerationJobs(Supplier<CoordinatorMetaRuntime> runtime) {
+        this.runtime = Objects.requireNonNull(runtime, "runtime");
+    }
+
+    void requireSubmitted(GenerationClient.Submission expected) {
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        requireSubmitted(expected, deadline, MetaCallDeadline.start(deadline, BUDGET));
+    }
+
+    void requireSubmitted(GenerationClient.Submission expected, Instant deadline, MetaCallDeadline workflow) {
+        var stored = runtime.get().generationJobs().original(expected.tenant(), expected.job(), deadline, workflow)
+                .orElseThrow(() -> new IllegalStateException("Missing catalog export submission"));
+        if (!Arrays.equals(expected.canonical(), stored.canonical())) {
+            throw new IllegalStateException("Catalog export submission changed");
+        }
+        restore(stored);
+    }
+
+    Optional<Original> original(String tenant, String job) {
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        return runtime.get().generationJobs().original(tenant, job, deadline, MetaCallDeadline.start(deadline, BUDGET))
+                .map(MetaGenerationJobs::restore);
+    }
+
+    @Override
+    public Optional<GenerationLease> claimNextPage(String tenant, String job, ExecutionAnchor anchor,
+            long epoch, Duration duration, Instant now) {
+        var execution = new GenerationJobKey(tenant, job).executionId();
+        var active = runtime.get();
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        active.requireConfirmedReady(workflow);
+        var client = active.generationJobs();
+        var work = client.work(tenant, job, deadline, workflow).orElseThrow();
+        if (work.nextPage().isEmpty()) return Optional.empty();
+        var original = restore(work.original());
+        if (!original.dispatch().stageGraph().exchanges().isEmpty()) {
+            throw new IllegalStateException("Relational exchanges require an atomic stage cohort");
+        }
+        int rank = work.nextPage().orElseThrow();
+        String pageId = work.initial().get(rank).id();
+        var page = original.pages().stream().filter(p -> p.pageId().equals(pageId)).findFirst().orElseThrow();
+        if (!page.dependencyPageIds().isEmpty()) {
+            throw new IllegalStateException("A dependent generation page requires an accepted predecessor");
+        }
+        var owner = MetaQueryOwner.from(active).requireOwner(anchor, execution, deadline);
+        Instant expiry = expiry(anchor, duration, now);
+        long fence = client.lease(work, owner, epoch, rank, 0, expiry, deadline, workflow);
+        active.requireConfirmedReady(workflow);
+        return Optional.of(new GenerationLease(tenant, job, page.pageId(), page.stageId(), page.partitionId(),
+                page.pageOrdinal(), page.kind(), page.splits(), page.dependencyPageIds(), 0, fence, anchor.ownerId(),
+                epoch, expiry, anchor));
+    }
+
+    @Override
+    public Optional<Instant> renewPage(GenerationLease lease, Duration duration, Instant now) {
+        var active = runtime.get();
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        var original = lease.executionAnchor();
+        var current = active.currentReadOwner(original.executionId(), deadline, workflow);
+        if (!original.ownerId().equals(current.ownerId()) || !original.ownerIncarnation().equals(current.ownerIncarnation())
+                || original.fencingToken() != current.fencingToken() || lease.attemptId() != 0) return Optional.empty();
+        var owner = MetaQueryOwner.from(active).requireOwner(current, original.executionId(), deadline);
+        var client = active.generationJobs();
+        var work = client.work(lease.tenantId(), lease.jobId(), deadline, workflow).orElseThrow();
+        var pages = work.initial();
+        for (int rank = 0; rank < pages.size(); rank++) {
+            var page = pages.get(rank);
+            if (!page.id().equals(lease.pageId())) continue;
+            if (page.stage() != lease.stageId() || page.partition() != lease.partitionId()
+                    || page.ordinal() != lease.pageOrdinal()) return Optional.empty();
+            Instant expiry = expiry(current, duration, now);
+            client.lease(work, owner, lease.ownerEpoch(), rank, lease.fencingToken(), expiry, deadline, workflow);
+            return Optional.of(expiry);
+        }
+        return Optional.empty();
+    }
+
+    record Published(GenerationManifest manifest, List<GenerationOutput> outputs, List<GenerationPageCompletion> reports) {
+        Published {
+            outputs = List.copyOf(outputs);
+            reports = List.copyOf(reports);
+        }
+    }
+
+    List<GenerationPageCompletion> cancelledReceipts(String tenant, String job, int issued) {
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        var client = runtime.get().generationJobs();
+        var work = client.work(tenant, job, deadline, workflow).orElseThrow();
+        if (work.cancelled().isEmpty() || work.publication().isPresent()) {
+            throw new IllegalStateException("Expected an immutable cancelled export");
+        }
+        return MetaGenerationReceipts.cancelled(client, work, issued, deadline, workflow);
+    }
+
+    Optional<Published> published(String tenant, String job) {
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        var client = runtime.get().generationJobs();
+        var selected = client.work(tenant, job, deadline, workflow);
+        if (selected.isEmpty() || selected.orElseThrow().publication().isEmpty()) return Optional.empty();
+        return Optional.of(replayPublished(client, selected.orElseThrow(), deadline, workflow));
+    }
+
+    private static Published replayPublished(GenerationClient client, GenerationClient.Work work,
+            Instant deadline, MetaCallDeadline workflow) {
+        var proof = work.publication().orElseThrow();
+        var result = MetaGenerationReceipts.read(client, work, proof.publishedAt(), deadline, workflow).orElseThrow();
+        var manifest = result.selected().manifest();
+        if (!proof.manifest().equals(manifest.manifestSha256()) || !proof.reports().equals(result.digest())
+                || !proof.publishedAt().equals(manifest.publishedAt())) {
+            throw new IllegalStateException("Generation publication differs from its accepted report cohort");
+        }
+        return result.selected();
+    }
+
+    @Override
+    public Optional<GenerationJob> findJob(String tenant, String job) {
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        var client = runtime.get().generationJobs();
+        return client.work(tenant, job, deadline, workflow).map(work -> {
+            var original = restore(work.original()).job();
+            if (work.publication().isEmpty() && work.cancelled().isEmpty()) return original;
+            var receipt = work.publication().map(ignored -> replayPublished(client, work, deadline, workflow));
+            var proof = work.publication();
+            return new GenerationJob(original.tenantId(), original.jobId(), original.artifactId(), original.artifactType(),
+                    original.stagingGeneration(), original.sourceId(), original.sourceSnapshot(), original.executionKind(),
+                    original.dependencySet(), original.emptyPartitionPolicy(), original.stagingUri(), original.formatId(),
+                    original.formatMajor(), original.formatMinor(), original.schemaSha256(), original.writerBuildId(),
+                    original.encryptionKeyRef(), original.idempotencyKey(), original.expectedPages(),
+                    receipt.map(v -> v.reports().size()).orElse(0),
+                    proof.isPresent() ? GenerationJobState.PUBLISHED : GenerationJobState.CANCELLED,
+                    proof.map(GenerationClient.Publication::revision).orElse(0L), original.publicationExpectedUpdatedAt(),
+                    original.createdAt(), proof.map(GenerationClient.Publication::publishedAt)
+                            .orElseGet(() -> work.cancelled().orElseThrow()));
+        });
+    }
+
+    @Override
+    public GenerationDispatchSpec loadAuthorizedDispatchSpec(String tenant, String job) {
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var work = runtime.get().generationJobs().work(tenant, job, deadline, MetaCallDeadline.start(deadline, BUDGET))
+                .orElseThrow();
+        if (work.cancelled().isPresent() || work.grant().isEmpty()) {
+            throw new org.pangrova.security.api.exception.AuthorizationDeniedException("Unavailable Generation grant");
+        }
+        return restore(work.original()).dispatch();
+    }
+
+    static int position(GenerationClient.Work work, String pageId) {
+        var pages = work.initial();
+        for (int index = 0; index < pages.size(); index++) {
+            if (pages.get(index).id().equals(pageId)) return index;
+        }
+        throw new IllegalArgumentException("Unclaimed Generation page");
+    }
+
+    @Override
+    public void recordDispatch(GenerationLease lease, String workerId, String host, int port, byte[] attempt) {
+        var active = runtime.get();
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        active.requireConfirmedReady(workflow);
+        var client = active.generationJobs();
+        var work = client.work(lease.tenantId(), lease.jobId(), deadline, workflow).orElseThrow();
+        int index = position(work, lease.pageId());
+        var anchor = lease.executionAnchor();
+        var owner = MetaQueryOwner.from(active).requireOwner(anchor, anchor.executionId(), deadline);
+        client.issue(work, owner, lease.ownerEpoch(), index, lease.fencingToken(), workerId, host, port, attempt,
+                deadline, workflow);
+        active.requireConfirmedReady(workflow);
+    }
+
+    @Override
+    public boolean completePage(GenerationPageCompletion receipt) {
+        var active = runtime.get();
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        var client = active.generationJobs();
+        var work = client.work(receipt.tenantId(), receipt.jobId(), deadline, workflow).orElseThrow();
+        var original = restore(work.original());
+        var page = original.pages().stream().filter(v -> v.pageId().equals(receipt.pageId())).findFirst().orElseThrow();
+        int index = position(work, page.pageId());
+        MetaGenerationReceipts.requireCompletion(original, page, receipt);
+        if (work.publication().isPresent()) {
+            var accepted = replayPublished(client, work, deadline, workflow).reports().get(index);
+            return Arrays.equals(accepted.reportBytes(), receipt.reportBytes());
+        }
+        var execution = new GenerationJobKey(receipt.tenantId(), receipt.jobId()).executionId();
+        var anchor = active.currentReadOwner(execution, deadline, workflow);
+        if (!receipt.executionOwner().equals(GenerationExecutionOwner.from(anchor))) return false;
+        var owner = MetaQueryOwner.from(active).requireOwner(anchor, execution, deadline);
+        MetaGenerationMultipart.requireVerified(client, work, index, original, page, receipt, deadline, workflow);
+        client.complete(work, owner, receipt.ownerEpoch(), index, receipt.fencingToken(), receipt.reportBytes(),
+                deadline, workflow);
+        if (original.job().executionKind() == GenerationExecutionKind.EXPORT && work.nextPage().isEmpty()) {
+            // Meta compares every accepted receipt again in the publication transaction.
+            var cohort = MetaGenerationReceipts.read(client, work, Instant.EPOCH, deadline, workflow);
+            if (cohort.isPresent()) {
+                var candidate = cohort.orElseThrow();
+                client.publish(work, owner, receipt.ownerEpoch(), index, receipt.fencingToken(),
+                        candidate.selected().manifest().manifestSha256(), candidate.digest(), deadline, workflow);
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public void publishAcceptedExport(GenerationJobKey key, ExecutionAnchor anchor) {
+        var active = runtime.get();
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        active.requireConfirmedReady(workflow);
+        var owner = MetaQueryOwner.from(active).requireOwner(anchor, key.executionId(), deadline);
+        var client = active.generationJobs();
+        var selected = client.work(key.tenantId(), key.jobId(), deadline, workflow);
+        if (selected.isEmpty()) return;
+        var work = selected.orElseThrow();
+        if (work.publication().isPresent() || work.cancelled().isPresent() || work.grant().isEmpty()
+                || work.nextPage().isPresent() || !"EXPORT".equals(work.original().executionKind())) return;
+        var cohort = MetaGenerationReceipts.read(client, work, Instant.EPOCH, deadline, workflow).orElseThrow();
+        var report = cohort.selected().reports().get(0);
+        client.publish(work, owner, report.ownerEpoch(), 0, report.fencingToken(),
+                cohort.selected().manifest().manifestSha256(), cohort.digest(), deadline, workflow);
+    }
+
+    @Override
+    public boolean deferUnqualifiedRunnableJob(GenerationJob observed, Instant available, String reason, Instant now) {
+        return change(observed.tenantId(), observed.jobId(), Optional.of(observed), Optional.empty(),
+                GenerationClient.Change.DEFER, reason, available);
+    }
+
+    @Override
+    public boolean cancelJob(String tenant, String job, String reason, Instant now) {
+        return change(tenant, job, Optional.empty(), Optional.empty(), GenerationClient.Change.CANCEL, reason, now);
+    }
+
+    @Override
+    public boolean retryPage(GenerationLease lease, Instant available, String reason, Instant now) {
+        return change(lease.tenantId(), lease.jobId(), Optional.empty(), Optional.of(lease),
+                GenerationClient.Change.RETURN_UNISSUED, reason, available);
+    }
+
+    private boolean change(String tenant, String job, Optional<GenerationJob> observed, Optional<GenerationLease> lease,
+            GenerationClient.Change action, String reason, Instant after) {
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        var active = runtime.get();
+        var client = active.generationJobs();
+        var work = client.work(tenant, job, deadline, workflow).orElseThrow();
+        if (work.publication().isPresent() || work.cancelled().isPresent()) return false;
+        if (observed.isPresent() && !observed.orElseThrow().equals(restore(work.original()).job())) return false;
+        var execution = new GenerationJobKey(tenant, job).executionId();
+        var anchor = active.currentReadOwner(execution, deadline, workflow);
+        if (lease.isPresent() && !GenerationExecutionOwner.from(lease.orElseThrow().executionAnchor())
+                .equals(GenerationExecutionOwner.from(anchor))) return false;
+        var owner = MetaQueryOwner.from(active).requireOwner(anchor, execution, deadline);
+        client.change(work, owner, action, lease.map(l -> position(work, l.pageId())).orElse(0),
+                lease.map(GenerationLease::fencingToken).orElse(0L), lease.map(GenerationLease::ownerEpoch).orElse(0L),
+                reason, after, deadline, workflow);
+        return true;
+    }
+
+    private record Current(GenerationDispatchSpec dispatchSpec, ExecutionAnchor executionAnchor,
+            java.util.Set<String> currentDirectRoles) implements org.pangrova.generation.api.execution.CurrentGenerationAuthority {}
+
+    @Override
+    public <T> T prepareLeasedPartition(GenerationLease lease, Instant now,
+            Function<org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PreparedPartition,
+                    T> prepare) {
+        var active = runtime.get();
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        var work = active.generationJobs().work(lease.tenantId(), lease.jobId(), deadline, workflow).orElseThrow();
+        var original = restore(work.original());
+        var grant = work.grant().orElseThrow(() -> new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                "Generation requires an exact current source read policy"));
+        var page = original.pages().stream().filter(v -> v.pageId().equals(lease.pageId())).findFirst().orElseThrow();
+        var dispatch = original.dispatch();
+        if (work.cancelled().isPresent() || work.publication().isPresent() || !lease.expiresAt().isAfter(now)
+                || !dispatch.stageGraph().exchanges().isEmpty() || lease.attemptId() != 0
+                || !lease.dependencyPageIds().isEmpty() || !page.dependencyPageIds().isEmpty()
+                || page.stageId() != lease.stageId() || page.partitionId() != lease.partitionId()
+                || page.kind() != lease.kind() || page.pageOrdinal() != lease.pageOrdinal()
+                || !page.splits().equals(lease.splits())) {
+            throw new IllegalStateException("Page differs from the current single-stage lease");
+        }
+        var current = active.currentReadOwner(lease.executionAnchor().executionId(), deadline, workflow);
+        if (!GenerationExecutionOwner.from(current).equals(GenerationExecutionOwner.from(lease.executionAnchor()))) {
+            throw new IllegalStateException("Generation execution is fenced");
+        }
+        var authority = new Current(dispatch, lease.executionAnchor(), grant.roles());
+        return prepare.apply(new org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore
+                .PreparedPartition(authority, original.job(), lease, java.util.Map.of(), List.of(), List.of()));
+    }
+
+    private static Instant expiry(ExecutionAnchor anchor, Duration duration, Instant now) {
+        if (duration.isNegative() || duration.isZero()) throw new IllegalArgumentException("Positive lease required");
+        Instant proposed = now.plus(duration);
+        return proposed.isBefore(anchor.expiresAt()) ? proposed : anchor.expiresAt();
+    }
+
+    @Override
+    public Optional<GenerationJobKey> findExecutionJob(String executionId) {
+        if (!executionId.matches("artifact:[a-f0-9]{64}")) {
+            return Optional.empty();
+        }
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        return runtime.get().generationJobs().execution(executionId.substring("artifact:".length()), deadline,
+                MetaCallDeadline.start(deadline, BUDGET)).map(row -> {
+                    var original = restore(row);
+                    var key = new GenerationJobKey(original.job().tenantId(), original.job().jobId());
+                    if (!key.executionId().equals(executionId)) {
+                        throw new IllegalStateException("Foreign generation execution mapping");
+                    }
+                    return key;
+                });
+    }
+
+    @Override
+    public Optional<GenerationDispatchSpec> findDispatchSpec(String tenantId, String jobId) {
+        return original(tenantId, jobId).map(Original::dispatch);
+    }
+
+    @Override
+    public List<RunnableJob> listRunnableJobs(int limit, long availableMemoryBytes, Instant now) {
+        return select(false, limit, availableMemoryBytes);
+    }
+
+    @Override
+    public List<GenerationJobKey> listReadyForPublication(int limit, Instant now) {
+        return select(true, limit, Long.MAX_VALUE).stream().map(RunnableJob::key).toList();
+    }
+
+    private List<RunnableJob> select(boolean ready, int limit, long availableMemory) {
+        if (limit <= 0 || availableMemory <= 0) {
+            return List.of();
+        }
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        var client = runtime.get().generationJobs();
+        var jobs = new ArrayList<RunnableJob>();
+        var cursor = Optional.<GenerationClient.Position>empty();
+        do {
+            var page = client.schedule(ready, Math.min(128, limit - jobs.size()),
+                    availableMemory, cursor, deadline, workflow);
+            for (var item : page.jobs()) {
+                var id = item.position();
+                jobs.add(new RunnableJob(new GenerationJobKey(id.tenant(), id.job()), item.memory()));
+            }
+            cursor = page.next();
+        } while (jobs.size() < limit && cursor.isPresent());
+        return List.copyOf(jobs);
+    }
+
+    private record Dispatch(String tenant, String job, String principal, byte[] graph, String graphSha256,
+            byte[] authorization, long memory, int threads, long spill, long timeout) {
+        static Dispatch from(GenerationDispatchSpec spec) {
+            return new Dispatch(spec.tenantId(), spec.jobId(), spec.principal(),
+                    GenerationStageGraphCodec.encode(spec.stageGraph()),
+                    GenerationStageGraphCodec.sha256(spec.stageGraph()),
+                    DeferredAuthorizationScopeCodec.encode(spec.authorizationScope()), spec.maxMemoryBytes(),
+                    spec.maxThreads(), spec.maxSpillBytes(), spec.taskTimeoutMillis());
+        }
+
+        GenerationDispatchSpec restore() {
+            return new GenerationDispatchSpec(job, GenerationStageGraphCodec.decode(graph, graphSha256),
+                    tenant, principal, DeferredAuthorizationScopeCodec.decode(authorization),
+                    memory, threads, spill, timeout);
+        }
+    }
+
+    record Original(GenerationJob job, GenerationDispatchSpec dispatch, List<GenerationPage> pages) {
+        Original {
+            pages = List.copyOf(pages);
+        }
+    }
+
+    static GenerationClient.Submission submission(GenerationJob job, GenerationDispatchSpec dispatch,
+            List<GenerationPage> pages) {
+        pages = List.copyOf(pages);
+        var expected = pages.isEmpty() ? GenerationJobState.READY_TO_PUBLISH : GenerationJobState.QUEUED;
+        boolean export = job.executionKind() == GenerationExecutionKind.EXPORT;
+        if (export != (dispatch.stageGraph().purpose() == GenerationGraphPurpose.RELATIONAL_EXPORT)
+                || !job.jobId().equals(dispatch.jobId()) || !job.tenantId().equals(dispatch.tenantId())
+                || job.state() != expected || job.expectedPages() != pages.size()
+                || job.completedPages() != 0 || job.publicationFencingToken() != 0) {
+            throw new IllegalArgumentException("Generation must start from its original dispatch and complete page set");
+        }
+        if (dispatch.stageGraph().stages().stream().mapToLong(stage -> stage.parallelism()).sum() != pages.size()) {
+            throw new IllegalArgumentException("Generation requires every partition of its frozen stage graph");
+        }
+        var byId = pages.stream().collect(Collectors.toUnmodifiableMap(GenerationPage::pageId, Function.identity()));
+        for (var page : pages) {
+            var stage = dispatch.stageGraph().requireStage(page.stageId());
+            if (!job.jobId().equals(page.jobId()) || stage.pageKind() != page.kind()
+                    || page.partitionId() >= stage.parallelism()
+                    || !byId.keySet().containsAll(page.dependencyPageIds())
+                    || page.dependencyPageIds().stream().anyMatch(id -> byId.get(id).stageId() >= page.stageId())) {
+                throw new IllegalArgumentException("Generation page does not belong to its job and stage");
+            }
+        }
+        var permissions = dispatch.authorizationScope().permissions().stream().map(permission ->
+                new GenerationClient.Access(permission.table().catalog(), permission.table().schema(),
+                        permission.table().table(), permission.privilege().name())).toList();
+        var inputs = pages.stream().map(page -> new GenerationClient.Page(page.pageId(), page.stageId(),
+                page.partitionId(), page.pageOrdinal(), page.maxAttempts(), document(page))).toList();
+        return new GenerationClient.Submission(job.tenantId(), dispatch.principal(), job.jobId(), job.artifactId(),
+                job.stagingGeneration(), job.artifactType(), job.executionKind().name(), job.idempotencyKey(),
+                job.dependencySet().sha256(), ChronoUnit.MICROS.between(Instant.EPOCH, job.createdAt()),
+                dispatch.maxMemoryBytes(), permissions, document(job), document(Dispatch.from(dispatch)), inputs);
+    }
+
+    static Original restore(GenerationClient.Submission value) {
+        var job = read(value.document(), GenerationJob.class);
+        var dispatch = read(value.dispatch(), Dispatch.class).restore();
+        var pages = value.pages().stream().map(page -> read(page.document(), GenerationPage.class)).toList();
+        if (!Arrays.equals(value.canonical(), submission(job, dispatch, pages).canonical())) {
+            throw new IllegalStateException("Generation documents disagree with their immutable identity");
+        }
+        return new Original(job, dispatch, pages);
+    }
+
+    private static ByteString document(Object value) {
+        return ByteString.copyFromUtf8(CanonicalJsonMapper.writeValueAsStringUnchecked(value));
+    }
+
+    private static <T> T read(ByteString value, Class<T> type) {
+        return CanonicalJsonMapper.readExactValueUnchecked(value.toStringUtf8(), type);
+    }
+}

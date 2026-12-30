@@ -379,9 +379,10 @@ observability:
   enabled: false # Enable with a configured OTLP endpoint and service name
 ```
 
-> The bundled template supplies `metadata.jdbc-username` and
-> `metadata.jdbc-password` from `PANGROVA_DB_USERNAME` / `PANGROVA_DB_PASSWORD`;
-> configure both (or an equivalent credential provider) before startup. Provision actual tenant membership and role grants for the authenticated identities. Use TLS for client and internal transport in production. The snippets below show settings to merge into the complete role templates, not standalone production-ready files. An isolated development profile may use authenticated internal service communication with `NOOP` and `tenant.enabled: false`; it is not a production security configuration. Metadata JDBC grants, not a separate HA flag, govern control leadership.
+Provision the Coordinator and Worker identities in MetaServer, including
+tenant membership and role grants for the authenticated users. Use TLS for
+client and internal connections. Merge these settings into the complete
+role templates. Coordinator startup rejects internal JDBC settings.
 
 For SDK clients sharing a single HTTP ingress, enable query peer routing with
 `coordinator.query-peer-key: "${PANGROVA_QUERY_PEER_KEY}"` on every query-serving
@@ -561,7 +562,7 @@ journalctl -u pangrova-coordinator -f | grep -m1 "event=ha_started"
 
 ### 6.2 Verify Control Leadership
 
-Check each Coordinator's liveness first (`GET /health/live`). Readiness depends on Worker registration and a usable catalog, which are verified below. Confirm exactly one current holder and epoch for the named JDBC control lease `coordinator_leader` against the metadata database's clock. Historical role logs are not proof of current leadership. Other Coordinators can own their own query executions; the control lease does not serialize all query admission.
+Check each Coordinator's liveness first (`GET /health/live`). Readiness depends on Worker registration and a usable catalog, which are verified below. Confirm the current holder and epoch of the `coordinator_leader` lease with MetaServer. Historical role logs are not proof of current leadership. Other Coordinators can own their own query executions; the control lease does not serialize all query admission.
 
 ### 6.3 Start Workers
 

@@ -19,7 +19,7 @@ pub(super) fn authorized(
     let Some(mut request) = input.request(
         &approval.tenant,
         &approval.principal,
-        approval.insert.is_some(),
+        approval.insert.is_some() || approval.iceberg_cdc,
     ) else {
         return Ok(None);
     };
@@ -54,7 +54,7 @@ pub(super) fn authorized(
             return Ok(None);
         }
     }
-    let insert = approval.insert.is_some();
+    let insert = approval.insert.is_some() || approval.iceberg_cdc;
     let Some(actual) =
         crate::source::read::select_iceberg_input(selected, &request, now, expires_at, insert)?
     else {
@@ -86,7 +86,9 @@ pub(super) fn authorized(
     if !insert {
         return Ok(input.admits(&actual).then_some((expires, None)));
     }
-    if !input.matches_write_target(&actual) {
+    if !input.matches_write_target(&actual)
+        || approval.iceberg_cdc && !input.matches_unfiltered_target(&actual)
+    {
         return Ok(None);
     }
     let head = IcebergWriteHead {
@@ -96,4 +98,55 @@ pub(super) fn authorized(
         format_version: actual.table.format_version,
     };
     Ok(Some((expires, Some(Box::new(head)))))
+}
+
+/// Reconstruct the signed partition directly from the frozen physical enrollment.
+pub(super) fn cdc(
+    selected: &mut Selected<'_, '_>,
+    approval: &ReadTaskApproval,
+    input: &IcebergTaskSelection,
+    query: &str,
+    now: InstantValue,
+) -> io::Result<Option<InstantValue>> {
+    let Some(window) = crate::source::journal::cdc::active(
+        selected,
+        query,
+        &approval.tenant,
+        &approval.principal,
+        now,
+        None,
+    )?
+    else {
+        return Ok(None);
+    };
+    if !window.admits_table(input.table_uuid) {
+        return Ok(None);
+    }
+    let enrollment = window.enrollment;
+    let run = window.run;
+    let t = &enrollment.identity.table;
+    if run.authorization_revision != input.authorization_revision
+        || t.catalog != input.catalog
+        || t.schema != input.schema
+        || t.table != input.table
+        || t.tenant != approval.tenant
+    {
+        return Ok(None);
+    }
+    let mut h = Sha256::new();
+    h.update(b"pangrova-iceberg-cdc-input-v1\0");
+    for part in [
+        &enrollment.identity.name,
+        &enrollment.provider,
+        &enrollment.incarnation,
+    ] {
+        h.update((part.len() as u32).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    h.update(run.stream_epoch.to_be_bytes());
+    h.update(run.topic);
+    h.update(run.partition.to_be_bytes());
+    h.update(run.start.to_be_bytes());
+    h.update(run.end.to_be_bytes());
+    Ok((input.data_sha256 == <[u8; 32]>::from(h.finalize())).then_some(window.until))
 }

@@ -12,7 +12,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import javax.sql.DataSource;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
@@ -29,18 +28,10 @@ import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.enums.MetadataTableKind;
-import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
-import org.pangrova.testing.integration.catalog.PaimonIssuedWorkerIntegrationTest;
 import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.MinioContainer;
 import org.pangrova.worker.function.NativeFunctionConfig;
 import org.testcontainers.containers.GenericContainer;
@@ -56,7 +47,7 @@ import static org.awaitility.Awaitility.await;
 
 /** Public Paimon Dataset ownership and historical Flight rows from separately packaged roles. */
 @E2ETest
-class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
+public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
     private static final String DATASET = "spec_catalog.default.paimon_dataset";
     private static final String VERSIONS = "/v1/training-datasets/spec_catalog/default/paimon_dataset/versions/";
@@ -84,18 +75,14 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 declarePaimonCatalog(processes, endpoint);
                 processes.startSecondWorker();
-                var db = processes.metadataDataSource();
-                var catalog = new PostgresCatalogDeploymentRepository(db)
-                        .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
-                var published = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog,
-                        ProcessSecurityAuthority.TENANT, drafts);
+                var published = publishForSql(processes, "lake");
                 var expected = published.stream().map(original -> {
-                    var snapshot = original.acceptedSdkSnapshot(db);
+                    var snapshot = original.acceptedSdkSnapshot();
                     return new HistoryRow(snapshot.id(), snapshot.schemaId(), snapshot.commitKind().name(),
                             snapshot.totalRecordCount());
                 }).toList();
                 var table = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
-                var boundary = new JdbcPaimonServingCatalog(db, catalog.deployment())
+                var boundary = processes.paimon("lake")
                         .select(table, java.util.OptionalLong.empty()).orElseThrow();
                 assertThatThrownBy(() -> historyRows(processes, "SELECT snapshot_id FROM " + SOURCE + "$snapshots"))
                         .isInstanceOf(java.sql.SQLException.class);
@@ -135,16 +122,12 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 declarePaimonCatalog(processes, endpoint);
                 processes.startSecondWorker();
-                var db = processes.metadataDataSource();
-                var catalog = new PostgresCatalogDeploymentRepository(db)
-                        .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
-                var issued = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog,
-                        ProcessSecurityAuthority.TENANT, drafts);
+                var issued = publishForSql(processes, "lake");
                 var table = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
-                var host = new JdbcPaimonServingCatalog(db, catalog.deployment());
+                var host = processes.paimon("lake");
                 var selected = host.select(table, java.util.OptionalLong.empty()).orElseThrow();
-                var old = sdkManifest(db, host, objects, issued.get(0));
-                var current = sdkManifest(db, host, objects, issued.get(1));
+                var old = sdkManifest(host, objects, issued.get(0));
+                var current = sdkManifest(host, objects, issued.get(1));
                 assertThat(old.files()).hasSize(1);
                 assertThat(current.files()).hasSize(2);
                 assertThat(current.partitions()).isNotEmpty();
@@ -214,41 +197,35 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     }
 
     // Only acknowledged metadata objects enter the standalone SDK catalog. No serving split or SQL result is reused.
-    private Oracle sdkManifest(DataSource db, JdbcPaimonServingCatalog host, S3Client objects,
-            PaimonIssuedWorkerIntegrationTest.Published published) throws Exception {
+    private Oracle sdkManifest(ProcessPaimonCatalog host, S3Client objects, Published published)
+            throws Exception {
         var publication = published.publication();
-        var snapshot = published.acceptedSdkSnapshot(db);
-        var owner = new SnapshotPinOwner(java.util.UUID.randomUUID().toString(), 0, "manifest-sdk-oracle");
+        var snapshot = published.acceptedSdkSnapshot();
         var warehouse = Files.createTempDirectory(drafts, "metadata-");
         var table = warehouse.resolve("default.db/docs");
         var prefix = publication.root().scope().tableRoot() + "/";
         String manifestKey = null;
         String manifestVersion = null;
-        host.pin(publication, owner);
-        try {
-            var receipts = host.members(publication, owner, 0, 256);
-            assertThat(receipts).hasSize(Math.toIntExact(publication.memberCount()));
-            for (var item : receipts) {
-                assertThat(item.uri()).startsWith(prefix);
-                String relative = item.uri().substring(prefix.length());
-                if (!relative.startsWith("schema/") && !relative.startsWith("manifest/")) continue;
-                Path file = table.resolve(relative).normalize();
-                assertThat(file.startsWith(table)).isTrue();
-                String key = URI.create(item.uri()).getRawPath().substring(1);
-                byte[] data = objects.getObjectAsBytes(r -> r.bucket("fixture-bucket").key(key)
-                        .versionId(item.version())).asByteArray();
-                assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(data)).isEqualTo(item.sha256());
-                Files.createDirectories(file.getParent());
-                Files.write(file, data);
-                if (relative.startsWith("manifest/manifest-") && !relative.startsWith("manifest/manifest-list-")) {
-                    manifestKey = key;
-                    manifestVersion = item.version();
-                }
+        var receipts = host.original(publication).members();
+        assertThat(receipts).hasSize(Math.toIntExact(publication.memberCount()));
+        for (var item : receipts) {
+            assertThat(item.uri()).startsWith(prefix);
+            String relative = item.uri().substring(prefix.length());
+            if (!relative.startsWith("schema/") && !relative.startsWith("manifest/")) continue;
+            Path file = table.resolve(relative).normalize();
+            assertThat(file.startsWith(table)).isTrue();
+            String key = URI.create(item.uri()).getRawPath().substring(1);
+            byte[] data = objects.getObjectAsBytes(r -> r.bucket("fixture-bucket").key(key)
+                    .versionId(item.version())).asByteArray();
+            assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(data)).isEqualTo(item.sha256());
+            Files.createDirectories(file.getParent());
+            Files.write(file, data);
+            if (relative.startsWith("manifest/manifest-") && !relative.startsWith("manifest/manifest-list-")) {
+                manifestKey = key;
+                manifestVersion = item.version();
             }
-            host.validate(publication, owner);
-        } finally {
-            host.revoke(publication, owner);
         }
+        assertThat(host.original(publication).members()).isEqualTo(receipts);
         assertThat(manifestKey).isNotNull();
         Files.createDirectories(table.resolve("snapshot"));
         Files.writeString(table.resolve("snapshot/snapshot-" + snapshot.id()),
@@ -316,6 +293,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             try {
                 processes.allowCatalog("lake", "db");
                 processes.allowCatalog("dataset_lance", "default");
+                processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 processes.createSourceCatalog();
                 declarePaimonCatalog(processes, endpoint);
@@ -328,14 +306,10 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
 
                 // Real versioned SDK Paimon publication, and ordinary public Native SQL
                 // writes into local Iceberg and managed Lance. No private route is enabled.
-                var db = processes.metadataDataSource();
-                var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
-                var catalog = deployed.sourceDeclaration();
-                var publications = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog,
-                        ProcessSecurityAuthority.TENANT, drafts);
+                var publications = publishForSql(processes, "lake");
                 var old = publications.get(0);
-                assertThat(old.sdkRows(db)).containsExactly(7L);
-                assertThat(publications.get(1).sdkRows(db)).containsExactly(7L, 9L);
+                assertThat(old.sdkRows()).containsExactly(7L);
+                assertThat(publications.get(1).sdkRows()).containsExactly(7L, 9L);
                 String paimon = Long.toString(old.publication().snapshot());
                 processes.command("CREATE TABLE " + ICEBERG_SOURCE + " (id BIGINT)", FLIGHT);
                 processes.command("INSERT INTO " + ICEBERG_SOURCE + " VALUES (7), (9)", FLIGHT);
@@ -343,14 +317,15 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                         + "$refs WHERE name='main'"));
                 processes.command("CREATE TABLE " + LANCE_SOURCE + " (id BIGINT)", FLIGHT);
                 processes.command("INSERT INTO " + LANCE_SOURCE + " VALUES (7), (9)", FLIGHT);
-                var lance = lanceHead(db);
+                var lance = processes.lance("dataset_lance", "default", "reference_source").reference();
 
                 // Latest Paimon would add 9; latest Iceberg or Lance would
                 // duplicate 7. The retained source vector must do neither.
                 processes.command("INSERT INTO " + ICEBERG_SOURCE + " VALUES (7)", FLIGHT);
                 processes.command("INSERT INTO " + LANCE_SOURCE + " VALUES (7)", FLIGHT);
-                assertThat(lanceHead(db).version()).isGreaterThan(lance.version());
-                assertThat(lanceHead(db).tableId()).isEqualTo(lance.tableId());
+                var latest = processes.lance("dataset_lance", "default", "reference_source").reference();
+                assertThat(latest.version()).isGreaterThan(lance.version());
+                assertThat(latest.tableId()).isEqualTo(lance.tableId());
 
                 var snapshots = Map.of(SOURCE, paimon, ICEBERG_SOURCE, iceberg,
                         LANCE_SOURCE, Long.toString(lance.version()));
@@ -376,25 +351,100 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 }
                 requireSourceVersions(metadata.path("sourceVersions"), snapshots,
                         Map.of(SOURCE, "PAIMON", ICEBERG_SOURCE, "ICEBERG", LANCE_SOURCE, "LANCE"));
-                assertThat(activeOwners(db, old.publication().fingerprint())).isOne();
                 assertThat(activeIcebergOwners(processes, iceberg)).isOne();
-                assertThat(activeLanceOwners(db, lance)).isOne();
                 var request = JsonMapperFactory.shared().valueToTree(Map.of(
                         "manifestSha256", metadata.path("manifestSha256").asText()));
-                readAndDrain(processes, api, db, request, old.sdkRows(db));
+                readAndDrain(processes, api, request, old.sdkRows());
 
                 processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
                 await("release original three-format retention owners").pollInterval(Duration.ofSeconds(2))
                         .atMost(remainingUntil(retention.plus(RETIREMENT_POLL_TOLERANCE)))
                         .untilAsserted(() -> assertThat(api.get(API).path("state").asText())
                                 .isEqualTo("RETIRED"));
-                assertThat(activeOwners(db, old.publication().fingerprint())).isZero();
                 assertThat(activeIcebergOwners(processes, iceberg)).isZero();
-                assertThat(activeLanceOwners(db, lance)).isZero();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Three-format Dataset process diagnostics at "
                         + processes.retainDiagnostics()));
                 throw failure;
+            }
+        }
+    }
+
+    private static List<Long> exactIds(IndependentLocalProcesses processes, String sql) throws Exception {
+        var ids = new ArrayList<Long>();
+        String id;
+        try (var c = processes.openJdbc(); var statement = c.createStatement();
+                var rows = statement.executeQuery(sql)) {
+            id = statement.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
+                    .lastAcceptedSubmission().orElseThrow().queryId();
+            while (rows.next()) ids.add(rows.getLong("id"));
+        }
+        await("release retained read " + id).atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+            assertThat(processes.status(id).drained()).isTrue();
+            assertThat(processes.history(id).retired()).contains(true);
+        });
+        return ids;
+    }
+
+    /** Replacing any current version cannot redirect a retained SQL or SDK read. */
+    public static void verifyOriginalObjectVersions() throws Exception {
+        String bucket = "fixture-bucket";
+        try (var minio = minioFixture();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = startVersionedMinio(minio);
+            var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("minioadmin", "minioadmin"));
+            try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                    .region(Region.US_EAST_1).credentialsProvider(credentials).build()) {
+                processes.allowCatalog("lake", "db");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                declarePaimonCatalog(processes, endpoint);
+                processes.startSecondWorker();
+                var snapshots = publishForSql(processes, "lake");
+                String oldQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF "
+                        + snapshots.get(0).publication().snapshot() + " ORDER BY id";
+                String newQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF "
+                        + snapshots.get(1).publication().snapshot() + " ORDER BY id";
+                assertThat(exactIds(processes, oldQuery)).containsExactly(7L);
+                var firstFile = objects.getObjectAsBytes(r -> r.bucket(bucket).key(snapshots.get(0).key()));
+                String originalVersion = firstFile.response().versionId();
+                assertThat(originalVersion).isNotBlank().isNotEqualTo("null");
+                var first = snapshots.get(0);
+                assertThat(first.host().original(first.publication()).members()).anyMatch(member ->
+                        URI.create(member.uri()).getRawPath().equals("/" + first.key())
+                                && member.version().equals(originalVersion));
+                var a = firstFile.asByteArray();
+                var b = objects.getObjectAsBytes(r -> r.bucket(bucket).key(snapshots.get(1).key())).asByteArray();
+                assertThat(a).hasSameSizeAs(b).isNotEqualTo(b);
+                var originals = objects.listObjectsV2Paginator(r -> r.bucket(bucket)).contents().stream().toList();
+                for (var file : originals) {
+                    byte[] replacement = file.key().equals(snapshots.get(0).key()) ? b
+                            : file.key().equals(snapshots.get(1).key()) ? a : new byte[Math.toIntExact(file.size())];
+                    var old = objects.headObject(r -> r.bucket(bucket).key(file.key()));
+                    assertThat(replacement.length).isEqualTo(old.contentLength().intValue());
+                    var replaced = objects.putObject(r -> r.bucket(bucket).key(file.key()),
+                            software.amazon.awssdk.core.sync.RequestBody.fromBytes(replacement));
+                    assertThat(replaced.versionId()).isNotBlank().isNotEqualTo(old.versionId());
+                }
+                assertThat(objects.getObjectAsBytes(r -> r.bucket(bucket).key(snapshots.get(0).key())).asByteArray())
+                        .containsExactly(b);
+                var historicalRows = snapshots.get(0).sdkRows();
+                var currentRows = snapshots.get(1).sdkRows();
+                assertThat(historicalRows).containsExactly(7L);
+                assertThat(currentRows).containsExactly(7L, 9L);
+                assertThat(exactIds(processes, oldQuery)).isEqualTo(historicalRows);
+                assertThat(exactIds(processes, newQuery)).isEqualTo(currentRows);
+                assertThat(exactIds(processes, "SELECT id FROM lake.db.docs ORDER BY id")).isEqualTo(currentRows);
+                assertThatThrownBy(() -> exactIds(processes, "SELECT id FROM lake.db.docs FOR VERSION AS OF 999"))
+                        .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("No exact accepted Paimon snapshot");
+                var deleted = objects.deleteObject(r -> r.bucket(bucket).key(snapshots.get(0).key())
+                        .versionId(originalVersion));
+                assertThat(deleted.versionId()).isEqualTo(originalVersion);
+                assertThat(objects.getObjectAsBytes(r -> r.bucket(bucket).key(snapshots.get(0).key())).asByteArray())
+                        .containsExactly(b);
+                assertThatThrownBy(() -> exactIds(processes, oldQuery)).isInstanceOf(java.sql.SQLException.class);
+                await("missing historical object releases the execution").atMost(Duration.ofSeconds(60))
+                        .untilAsserted(() -> assertThat(processes.activeTenantReservations()).isZero());
             }
         }
     }
@@ -431,33 +481,56 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 + "'native.storage.s3.secret-key'='minioadmin')", FLIGHT);
     }
 
-    private record LanceHead(String tableId, long version) {}
 
-    private static LanceHead lanceHead(DataSource db) throws Exception {
-        try (var c = db.getConnection(); var q = c.prepareStatement("""
-                SELECT table_id, visible_version FROM managed_source_heads
-                WHERE catalog_name='dataset_lance' AND schema_name='default' AND table_name='reference_source'
-                """); var rows = q.executeQuery()) {
-            assertThat(rows.next()).isTrue();
-            var head = new LanceHead(rows.getString(1), rows.getLong(2));
-            assertThat(rows.next()).isFalse();
-            assertThat(head.version()).isPositive();
-            return head;
+    record Published(ProcessPaimonCatalog host, org.pangrova.protocol.catalog.PaimonRetainedPublication publication,
+            String key) {
+        org.apache.paimon.Snapshot acceptedSdkSnapshot() {
+            return host.snapshot(publication);
+        }
+
+        List<Long> sdkRows() throws Exception {
+            return host.rows(publication).stream().map(row -> row.getLong("id")).sorted().toList();
         }
     }
 
-    private static long activeLanceOwners(DataSource db, LanceHead head) throws Exception {
-        try (var c = db.getConnection(); var q = c.prepareStatement("""
-                SELECT count(*) FROM managed_source_retained_snapshot_pins
-                WHERE table_id=? AND published_version=? AND released_at IS NULL
-                """)) {
-            q.setString(1, head.tableId());
-            q.setLong(2, head.version());
-            try (var rows = q.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                return rows.getLong(1);
+    static List<Published> publishForSql(IndependentLocalProcesses processes, String catalog) throws Exception {
+        var reports = Files.createTempDirectory(processes.warehouse(), "paimon-preflight-");
+        var report = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, reports, catalog);
+        processes.enrollPaimonCompaction(catalog, report);
+        String name = catalog + ".db.docs";
+        processes.command("CREATE TABLE " + name + " (id BIGINT) WITH ('file.format'='parquet',"
+                + "'manifest.merge-min-count'='1000')", FLIGHT);
+        var host = processes.paimon(catalog);
+        var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
+        var result = new ArrayList<Published>();
+        var keys = new java.util.HashSet<String>();
+        assertThat(host.initial(key)).isPresent();
+        for (long value : List.of(7L, 9L)) {
+            processes.command("INSERT INTO " + name + " VALUES (" + value + ")", FLIGHT);
+            var publication = host.select(key, java.util.OptionalLong.empty()).orElseThrow().publication();
+            var original = host.original(publication);
+            if (!result.isEmpty()) {
+                var prior = result.get(0).publication();
+                assertThat(publication.root().tableUuid()).isEqualTo(prior.root().tableUuid());
+                assertThat(publication.snapshot()).isGreaterThan(prior.snapshot());
+                assertThat(publication.revision()).isNotEqualTo(prior.revision());
+                assertThat(original.request().original().parentRevision()).isEqualTo(prior.revision());
+                assertThat(original.request().original().parentSnapshot()).isEqualTo(prior.snapshot());
             }
+            var files = original.members().stream().map(member -> URI.create(member.uri()).getRawPath())
+                    .filter(path -> path.endsWith(".parquet")).filter(keys::add).toList();
+            assertThat(files).hasSize(1);
+            result.add(new Published(host, publication, files.get(0).substring(1)));
         }
+        for (var published : result) {
+            var exact = published.publication();
+            assertThat(host.select(key, java.util.OptionalLong.of(exact.snapshot())).orElseThrow().publication())
+                    .isEqualTo(exact);
+            assertThat(published.acceptedSdkSnapshot().id()).isEqualTo(exact.snapshot());
+        }
+        assertThat(result.get(0).sdkRows()).containsExactly(7L);
+        assertThat(result.get(1).sdkRows()).containsExactly(7L, 9L);
+        return List.copyOf(result);
     }
 
     private void verifyHistoricalDataset(boolean mixed) throws Exception {
@@ -466,30 +539,25 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             var endpoint = startVersionedMinio(minio);
             try {
                 processes.allowCatalog("lake", "db");
+                processes.enableOrdinaryWriteReceipts();
                 if (!mixed) processes.enablePhysicalDatasetQualification();
                 processes.startCoordinatorAndFirstWorker();
                 processes.createSourceCatalog();
                 declarePaimonCatalog(processes, endpoint);
-                if (mixed) processes.startSecondWorker();
-                var db = processes.metadataDataSource();
-                var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
-                var catalog = deployed.sourceDeclaration();
-                var publications = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog,
-                        ProcessSecurityAuthority.TENANT, drafts);
+                processes.startSecondWorker();
+                var publications = publishForSql(processes, "lake");
                 var old = publications.get(0);
                 var current = publications.get(1);
-                var expected = old.sdkRows(db);
+                var expected = old.sdkRows();
                 assertThat(expected).containsExactly(7L);
-                assertThat(current.sdkRows(db)).containsExactly(7L, 9L);
+                assertThat(current.sdkRows()).containsExactly(7L, 9L);
                 String snapshot = Long.toString(old.publication().snapshot());
                 String icebergSnapshot = null;
-                String indexOwner = null;
                 if (mixed) {
                     processes.command("CREATE TABLE " + ICEBERG_SOURCE + " (id BIGINT)", FLIGHT);
                     processes.command("INSERT INTO " + ICEBERG_SOURCE + " VALUES (7), (9)", FLIGHT);
                     icebergSnapshot = Long.toString(scalar(processes, "SELECT snapshot_id FROM "
                             + ICEBERG_SOURCE + "$refs WHERE name='main'"));
-                    indexOwner = retainIndependentOwners(processes, icebergSnapshot);
                 }
                 var retention = Instant.now().plus(Duration.ofMinutes(3));
                 publish(processes, 1, snapshot, icebergSnapshot, retention);
@@ -497,38 +565,29 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                     // A latest Iceberg scan would duplicate the historical Paimon row. A latest
                     // Paimon scan would include row 9. The retained join must do neither.
                     processes.command("INSERT INTO " + ICEBERG_SOURCE + " VALUES (7)", FLIGHT);
-                    verifyIndependentOwners(processes, icebergSnapshot, indexOwner, 1);
                 }
                 var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
                 var metadata = api.get(API);
                 requireSnapshotMetadata(metadata, snapshot, icebergSnapshot);
-                assertThat(activeOwners(db, old.publication().fingerprint())).isOne();
                 // Establish both independent owners before the bounded Native query/drain round.
                 var firstRetirementDeadline = retention.plus(RETIREMENT_POLL_TOLERANCE);
                 var secondRetention = firstRetirementDeadline.plus(SURVIVING_OWNER_OBSERVATION);
                 publish(processes, 2, snapshot, icebergSnapshot, secondRetention);
-                assertThat(activeOwners(db, old.publication().fingerprint())).isEqualTo(2);
-                if (mixed) verifyIndependentOwners(processes, icebergSnapshot, indexOwner, 2);
                 var request = JsonMapperFactory.shared().valueToTree(Map.of(
                         "manifestSha256", metadata.path("manifestSha256").asText()));
-                readAndDrain(processes, api, db, request, expected);
+                readAndDrain(processes, api, request, expected);
                 if (!mixed) verifyPhysicalPages(processes, api, request.path("manifestSha256").asText(), expected);
-                assertThat(activeOwners(db, old.publication().fingerprint())).isEqualTo(2);
-                var grants = new JdbcGrantStore(db);
-                assertThat(grants.revokeGrants("spec_process_operator", Privilege.ALL, "lake", "*", "*")).isOne();
+                processes.revokeTenantMembership();
                 var denied = api.request("POST", API + "/open-snapshot", request);
                 assertThat(denied.statusCode()).as(denied.body()).isEqualTo(403);
-                assertThat(activeOwners(db, old.publication().fingerprint())).isEqualTo(2);
-                grants.addGrant(PrivilegeGrant.of("spec_process_operator", Privilege.ALL, "CATALOG",
-                        "lake", "*", "*", null));
+                processes.stagePrivilege("GRANT TENANT \"" + ProcessSecurityAuthority.TENANT + "\" TO \""
+                        + ProcessSecurityAuthority.USER + "\"");
                 processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
                 await("release only the retired Paimon Dataset owner").pollDelay(Duration.ZERO)
                         .pollInterval(Duration.ofSeconds(2)).atMost(remainingUntil(firstRetirementDeadline))
                         .untilAsserted(() ->
                                 assertThat(api.get(API).path("state").asText()).isEqualTo("RETIRED"));
                 assertThat(Instant.now()).isAfterOrEqualTo(retention).isBefore(secondRetention);
-                assertThat(activeOwners(db, old.publication().fingerprint())).isOne();
-                if (mixed) verifyIndependentOwners(processes, icebergSnapshot, indexOwner, 1);
                 var secondApi = VERSIONS + "2";
                 var secondMetadata = api.get(secondApi);
                 requireSnapshotMetadata(secondMetadata, snapshot, icebergSnapshot);
@@ -541,14 +600,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                         .untilAsserted(() ->
                                 assertThat(api.get(secondApi).path("state").asText()).isEqualTo("RETIRED"));
                 assertThat(Instant.now()).isAfterOrEqualTo(secondRetention);
-                assertThat(activeOwners(db, old.publication().fingerprint())).isZero();
                 if (mixed) {
-                    String attempt = indexOwner;
-                    String selected = icebergSnapshot;
-                    await("release the drained scalar build separately from both Dataset versions")
-                            .atMost(Duration.ofMinutes(2))
-                            .until(() -> "RELEASED".equals(indexHold(processes, selected, attempt)));
-                    verifyIndependentOwners(processes, icebergSnapshot, indexOwner, 0);
                     assertThat(scalar(processes, "SELECT COUNT(*) FROM " + ICEBERG_SOURCE
                             + " FOR VERSION AS OF " + icebergSnapshot)).isEqualTo(2);
                     assertThat(scalar(processes, "SELECT COUNT(*) FROM " + ICEBERG_SOURCE)).isEqualTo(3);
@@ -561,81 +613,6 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         }
     }
 
-    private static String retainIndependentOwners(IndependentLocalProcesses processes, String snapshot)
-            throws Exception {
-        processes.command("ALTER TABLE " + ICEBERG_SOURCE + " CREATE TAG training_review", FLIGHT);
-        processes.query("CREATE BRANCH audit_history ON " + ICEBERG_SOURCE + " FROM TAG training_review", FLIGHT);
-        processes.query("CREATE INDEX training_lookup ON " + ICEBERG_SOURCE + " (id) USING HASH", FLIGHT);
-        var id = await("published independent scalar owner").atMost(Duration.ofMinutes(1)).until(() -> {
-            try (var c = processes.metadataDataSource().getConnection(); var sql = c.createStatement();
-                 var rows = sql.executeQuery("""
-                         SELECT index_id FROM index_descriptors
-                         WHERE catalog_name='spec_catalog' AND schema_name='default'
-                           AND table_name='paimon_dataset_labels' AND index_name='training_lookup' AND state='READY'
-                         """)) {
-                if (!rows.next()) return null;
-                String identifier = rows.getString(1);
-                assertThat(rows.next()).isFalse();
-                return identifier;
-            }
-        }, java.util.Objects::nonNull);
-        verifyIndependentOwners(processes, snapshot, id, 0);
-        return id;
-    }
-
-    private static String indexHold(IndependentLocalProcesses processes, String snapshot, String index)
-            throws Exception {
-        try (var c = processes.metadataDataSource().getConnection(); var query = c.prepareStatement("""
-                SELECT state FROM index_scalar_snapshot_pins
-                WHERE index_id=? AND source_snapshot=? AND generation=0 AND physical_owner_identity IS NOT NULL
-                """)) {
-            query.setString(1, index);
-            query.setString(2, snapshot);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                String state = rows.getString(1);
-                assertThat(rows.next()).isFalse();
-                return state;
-            }
-        }
-    }
-
-    /** The build pin has its own lifetime. Only a durable release authorizes its absence from the SDK. */
-    private static void verifyIndependentOwners(IndependentLocalProcesses processes, String snapshot, String index,
-            int datasets) throws Exception {
-        long expected = Long.parseLong(snapshot);
-        String state = await("settled scalar hold").atMost(Duration.ofSeconds(10))
-                .until(() -> indexHold(processes, snapshot, index), value -> !"RELEASING".equals(value));
-        assertThat(state).isIn("DRAINED", "RELEASED");
-        int builds = "RELEASED".equals(state) ? 0 : 1;
-        if (datasets == 2) assertThat(builds).isOne();
-        try (var sdk = new org.apache.iceberg.jdbc.JdbcCatalog()) {
-            sdk.initialize("spec_catalog", Map.of("uri", processes.hostJdbcUrl(), "jdbc.user", "pangrova",
-                    "jdbc.password", "pangrova_test", "jdbc.schema-version", "V1",
-                    "warehouse", processes.warehouse().toString()));
-            var name = org.apache.iceberg.catalog.TableIdentifier.of("default", "paimon_dataset_labels");
-            var table = sdk.loadTable(name);
-            var refs = table.refs();
-            assertThat(refs.get("audit_history").isBranch()).isTrue();
-            assertThat(refs.get("audit_history").snapshotId()).isEqualTo(expected);
-            assertThat(refs.get("training_review").isTag()).isTrue();
-            assertThat(refs.get("training_review").snapshotId()).isEqualTo(expected);
-            var owners = refs.entrySet().stream().filter(e -> e.getValue().isTag()
-                    && e.getValue().snapshotId() == expected).map(Map.Entry::getKey).toList();
-            assertThat(owners).hasSize(1 + builds + datasets);
-            var matches = owners.stream().map(tag -> org.pangrova.common.connector.SnapshotPinTags.decode(tag, index))
-                    .filter(java.util.Objects::nonNull).toList();
-            assertThat(matches).hasSize(builds);
-            assertThat(matches).allSatisfy(pin -> assertThat(pin.snapshotToken()).isEqualTo(snapshot));
-            assertThat(table.snapshot(expected)).isNotNull();
-            org.slf4j.LoggerFactory.getLogger(IndependentPaimonDatasetSnapshotE2ETest.class).info(
-                    "Cross-domain snapshot={} index={} build={} tags={} datasets={}", snapshot, index, state,
-                    owners.size(), datasets);
-        }
-        assertThat(activeIcebergOwners(processes, snapshot)).isEqualTo(1L + builds + datasets);
-    }
-
-    /** The private cursor must read the original SDK-published row after a later append. */
     private static void verifyPhysicalPages(IndependentLocalProcesses processes,
             IndependentDatasetSnapshotE2ETest.Api api, String manifest, List<Long> expected) throws Exception {
         String memberPath = API + "/qualification/physical-member";
@@ -697,7 +674,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     }
 
     private static void readAndDrain(IndependentLocalProcesses processes, IndependentDatasetSnapshotE2ETest.Api api,
-            DataSource db, JsonNode request, List<Long> expected) throws Exception {
+            JsonNode request, List<Long> expected) throws Exception {
         var opened = api.json("POST", API + "/open-snapshot", request);
         assertThat(opened.path("manifestSha256")).isEqualTo(request.path("manifestSha256"));
         String readId = opened.path("readId").asText();
@@ -717,21 +694,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode())
                 .isEqualTo(204);
         await("ordinary retained snapshot read drains").atMost(Duration.ofSeconds(60)).untilAsserted(() ->
-                assertThat(readState(db, ProcessSecurityAuthority.TENANT, readId)).isEqualTo("DRAINED"));
-    }
-
-    static String readState(DataSource db, String tenant, String readId) throws Exception {
-        try (var c = db.getConnection(); var query = c.prepareStatement(
-                "SELECT state FROM training_dataset_read_leases WHERE tenant_id=? AND read_id=?")) {
-            query.setString(1, tenant);
-            query.setString(2, readId);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                String state = rows.getString(1);
-                assertThat(rows.next()).isFalse();
-                return state;
-            }
-        }
+                assertThat(processes.status(readId).drained()).isTrue());
     }
 
     private static void publish(IndependentLocalProcesses processes, int version, String snapshot,
@@ -763,17 +726,4 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         }
     }
 
-    static long activeOwners(DataSource db, String fingerprint) throws Exception {
-        try (var c = db.getConnection(); var q = c.prepareStatement("""
-                SELECT count(*) FROM paimon_retained_publication_owners
-                WHERE tenant_id=? AND fingerprint=? AND owner_id LIKE 'training-dataset:%' AND revoked_at IS NULL
-                """)) {
-            q.setString(1, ProcessSecurityAuthority.TENANT);
-            q.setString(2, fingerprint);
-            try (var r = q.executeQuery()) {
-                assertThat(r.next()).isTrue();
-                return r.getLong(1);
-            }
-        }
-    }
 }

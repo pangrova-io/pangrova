@@ -1,5 +1,12 @@
 package org.pangrova.coordinator.indexing;
 
+import org.pangrova.coordinator.testinfra.TestCatalogDeployments;
+import org.pangrova.indexing.api.descriptor.IndexDescriptor;
+import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
+import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
+import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
+import org.pangrova.persistence.indexing.api.metadata.ScalarIndexPublication;
+import org.pangrova.persistence.indexing.api.metadata.ScalarIndexReader;
 import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.linq4j.tree.Expressions;
@@ -42,22 +49,13 @@ import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.connector.paimon.PaimonConnectorFactory;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
-import org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider;
-import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
-import org.pangrova.coordinator.indexing.ddl.IndexDdlContext;
-import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
-import org.pangrova.coordinator.indexing.lifecycle.MetadataBackedGenerationChecker;
 import org.pangrova.coordinator.task.TestConnectorQuery;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.evaluation.IndexEvaluatedSplit;
-import org.pangrova.indexing.build.IndexBuildContext;
-import org.pangrova.indexing.build.IndexBuildCoordinator;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
-import org.pangrova.indexing.config.IndexingConfig;
 import org.pangrova.indexing.pruning.IndexEvalConfig;
 import org.pangrova.indexing.pruning.IndexSplitFilter;
-import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.indexing.strategies.bloom.provider.BloomFilterStrategyProvider;
 import org.pangrova.indexing.strategies.btree.provider.BTreeStrategyProvider;
 import org.pangrova.indexing.api.data.btree.BTreeIndexData;
@@ -68,27 +66,17 @@ import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
-import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
-import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
-import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
-import org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository;
-import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
 import org.pangrova.planner.analysis.PlanFragment;
 import org.pangrova.planner.analysis.ScanPredicates;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.protocol.index.IndexEvalHintProtoCodec;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.query.api.session.QuerySession;
-import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 
-import javax.sql.DataSource;
 import java.math.BigDecimal;
-import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -101,7 +89,7 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
-/** Real SDK split planning, DDL artifact creation, PG generation selection and canonical worker hints. */
+/** Real SDK splits and file artifacts selected through the production scalar read contract. */
 class IndexSelectedSnapshotIntegrationTest {
     private static final String TENANT = "index-query-source";
     private static final QualifiedTableName TABLE = new QualifiedTableName("cat", "db", "items");
@@ -112,24 +100,24 @@ class IndexSelectedSnapshotIntegrationTest {
 
     @Test
     void icebergExactReadAndHistoricalSharedFileDoNotSharePublishedGeneration() throws Exception {
-        exerciseIceberg(SharedPostgresContainer.migratedDataSource("index_selected_iceberg"));
+        exerciseIceberg();
     }
 
     @Test
     void paimonExactReadAndHistoricalSharedFileDoNotSharePublishedGeneration() throws Exception {
-        exercisePaimon(SharedPostgresContainer.migratedDataSource("index_selected_paimon"));
+        exercisePaimon();
     }
 
     @Test
     void largeIcebergSelectedPlanKeepsExactHintsInSplitOrder() throws Exception {
-        exerciseIceberg(SharedPostgresContainer.migratedDataSource("index_large_selected_iceberg"), 128);
+        exerciseIceberg(128);
     }
 
-    void exerciseIceberg(DataSource source) throws Exception {
-        exerciseIceberg(source, 2);
+    void exerciseIceberg() throws Exception {
+        exerciseIceberg(2);
     }
 
-    private void exerciseIceberg(DataSource source, int totalFiles) throws Exception {
+    private void exerciseIceberg(int totalFiles) throws Exception {
         try (var catalog = new HadoopCatalog(new org.apache.hadoop.conf.Configuration(),
                 directory.resolve("iceberg").toUri().toString())) {
             catalog.createNamespace(org.apache.iceberg.catalog.Namespace.of("db"));
@@ -141,20 +129,20 @@ class IndexSelectedSnapshotIntegrationTest {
             var old = selected(connector, "old-iceberg");
             appendIcebergBatch(table, 20L, totalFiles - 1);
             var current = selected(connector, "new-iceberg");
-            exercise(source, connector, "iceberg", old, current, totalFiles);
+            exercise(connector, "iceberg", old, current, totalFiles);
         }
     }
 
     @Test
     void largePaimonSelectedPlanKeepsExactHintsInSplitOrder() throws Exception {
-        exercisePaimon(SharedPostgresContainer.migratedDataSource("index_large_selected_paimon"), 128);
+        exercisePaimon(128);
     }
 
-    void exercisePaimon(DataSource source) throws Exception {
-        exercisePaimon(source, 2);
+    void exercisePaimon() throws Exception {
+        exercisePaimon(2);
     }
 
-    private void exercisePaimon(DataSource source, int totalFiles) throws Exception {
+    private void exercisePaimon(int totalFiles) throws Exception {
         var options = new Options();
         String warehouse = directory.resolve("paimon").toUri().toString();
         options.setString("warehouse", warehouse);
@@ -173,16 +161,16 @@ class IndexSelectedSnapshotIntegrationTest {
             var old = selected(connector, "old-paimon");
             appendPaimonBatch(catalog.getTable(tableId), 20L, totalFiles - 1, partitioned);
             var current = selected(connector, "new-paimon");
-            exercise(source, connector, "paimon", old, current, totalFiles);
+            exercise(connector, "paimon", old, current, totalFiles);
         }
     }
 
     @Test
     void competingActivePublicationsAreSelectedByExactReadSnapshot() throws Exception {
-        exerciseCompetingSnapshots(SharedPostgresContainer.migratedDataSource("index_competing_iceberg"));
+        exerciseCompetingSnapshots();
     }
 
-    void exerciseCompetingSnapshots(DataSource source) throws Exception {
+    void exerciseCompetingSnapshots() throws Exception {
         try (var catalog = new HadoopCatalog(new org.apache.hadoop.conf.Configuration(),
                 directory.resolve("iceberg").toUri().toString())) {
             catalog.createNamespace(org.apache.iceberg.catalog.Namespace.of("db"));
@@ -190,20 +178,17 @@ class IndexSelectedSnapshotIntegrationTest {
                     new Schema(Types.NestedField.required(1, "id", Types.LongType.get())));
             var connector = new IcebergConnector("cat", catalog,
                     new org.apache.iceberg.hadoop.HadoopFileIO(new org.apache.hadoop.conf.Configuration()), Set.of());
-            var indexes = new JdbcIndexMetadataStore(source, TableWriteAuthorityFixture.create()::requireCurrent);
-            GenerationAuthorityFixtures.provision(source, TENANT, "builder",
-                    DeferredAuthorizationScope.raw(TABLE, Set.of("id"), TABLE));
-            var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(source),
+            var registry = new CatalogRegistry(memoryTableStores(), new TestCatalogDeployments(),
                     descriptor -> new ConnectorCatalogHandle(descriptor, connector), null, null);
             registry.register(new CatalogDescriptor("cat", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                     Map.of(), "", Set.of(TENANT)));
             try {
                 appendIceberg(table, 10L);
                 var old = selected(connector, "old-competing");
-                createIndex(indexes, registry, source, "by_id_old");
+                var previous = bloom(registry, connector, old, "by_id_old");
                 appendIceberg(table, 20L);
                 var current = selected(connector, "current-competing");
-                createIndex(indexes, registry, source, "by_id_current");
+                var indexes = reader(previous, bloom(registry, connector, current, "by_id_current"));
                 assertThat(old.snapshot()).isNotEqualTo(current.snapshot());
                 var fetcher = new IndexAwareSplitFetcher(registry, null, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                 assertExactCandidate(indexes, fetcher, old, "by_id_old");
@@ -220,10 +205,10 @@ class IndexSelectedSnapshotIntegrationTest {
 
     @Test
     void completeCompositeEqualityUsesQualifiedExactPublishedArtifactOnly() throws Exception {
-        exerciseComposite(SharedPostgresContainer.migratedDataSource("index_composite_equality"), null);
+        exerciseComposite();
     }
 
-    void exerciseComposite(DataSource source, Path exportArtifact) throws Exception {
+    void exerciseComposite() throws Exception {
         try (var catalog = new HadoopCatalog(new org.apache.hadoop.conf.Configuration(),
                 directory.resolve("composite").toUri().toString())) {
             catalog.createNamespace(org.apache.iceberg.catalog.Namespace.of("db"));
@@ -246,38 +231,18 @@ class IndexSelectedSnapshotIntegrationTest {
             var connector = new IcebergConnector("cat", catalog,
                     new org.apache.iceberg.hadoop.HadoopFileIO(new org.apache.hadoop.conf.Configuration()), Set.of());
             var selected = selected(connector, "selected-composite", List.of("id", "region"));
-            var indexes = new JdbcIndexMetadataStore(source, TableWriteAuthorityFixture.create()::requireCurrent);
-            GenerationAuthorityFixtures.provision(source, TENANT, "builder",
-                    DeferredAuthorizationScope.raw(TABLE, Set.of("id", "region"), TABLE));
-            var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(source),
+            var registry = new CatalogRegistry(memoryTableStores(), new TestCatalogDeployments(),
                     descriptor -> new ConnectorCatalogHandle(descriptor, connector), null, null);
             registry.register(new CatalogDescriptor("cat", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                     Map.of(), "", Set.of(TENANT)));
             try {
-                var resolver = new ConnectorAccessorResolver(registry);
-                var providers = new IndexEngineRegistry(List.of(new BTreeStrategyProvider()));
-                var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
-                var config = new IndexingConfig(directory.resolve("indexes").toUri().toString(), false, null, null);
-                try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers,
-                        new IndexStorageManager(), serializer, new JdbcIndexBuildClaimRepository(source),
-                        new MetadataBackedGenerationChecker(indexes), new DeferredSnapshotPinProvider(indexes, null,
-                        resolver), null), null);
-                        var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                                new IndexBuildServices(builds, null), registry, resolver), null)) {
-                    ddl.executeCreateIndex(new CreateIndexStatement("by_id_region",
-                            org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"), List.of("id", "region"),
-                            "BTREE", false, Map.of("btree.page_size", "2", "btree.store_positions", "true"), true),
-                            actor());
-                }
-                var index = indexes.findIndexesByTable(TENANT, "cat", "db", "items").stream()
-                        .filter(candidate -> candidate.columnNames().containsAll(List.of("id", "region")))
-                        .filter(candidate -> candidate.state() == IndexState.READY)
-                        .findFirst().orElseThrow();
-                var mapping = indexes.getIndexFileMappings(index.indexId()).get(0);
-                byte[] bytes = Files.readAllBytes(Path.of(URI.create(mapping.indexFilePath())));
-                if (exportArtifact != null) {
-                    Files.write(exportArtifact, bytes);
-                }
+                var strategy = new BTreeStrategyProvider();
+                var serializer = serializer(strategy);
+                var publication = publish(registry, connector, selected, "by_id_region", strategy,
+                        List.of("id", "region"), Map.of("btree.page_size", "2", "btree.store_positions", "true"));
+                var indexes = reader(publication);
+                var mapping = publication.files().values().iterator().next();
+                byte[] bytes = Files.readAllBytes(Path.of(mapping.indexFilePath()));
                 var data = (BTreeIndexData) serializer.deserialize(bytes).orElseThrow();
                 assertThat(data.leafPages().stream().flatMap(page -> page.keys().stream()).toList())
                         .containsExactly(new CompositeIndexKey(List.of(10L, "east")),
@@ -348,7 +313,7 @@ class IndexSelectedSnapshotIntegrationTest {
         }
     }
 
-    private static void assertExactCandidate(JdbcIndexMetadataStore indexes, IndexAwareSplitFetcher fetcher,
+    private static void assertExactCandidate(ScalarIndexReader indexes, IndexAwareSplitFetcher fetcher,
                                              Selected read, String expectedName) {
         var published = indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items",
                 read.snapshot(), List.of("id"));
@@ -394,7 +359,7 @@ class IndexSelectedSnapshotIntegrationTest {
         }
     }
 
-    private void exercise(DataSource dataSource, Connector connector, String type,
+    private void exercise(Connector connector, String type,
                           Selected old, Selected current, int totalFiles) throws Exception {
         assertThat(old.splits()).hasSize(1);
         assertThat(current.splits()).hasSize(totalFiles);
@@ -408,15 +373,13 @@ class IndexSelectedSnapshotIntegrationTest {
                 assertThat(typed.getSourceSnapshot()).isEqualTo(selected.snapshot());
             });
         }
-        var indexes = new JdbcIndexMetadataStore(dataSource, TableWriteAuthorityFixture.create()::requireCurrent);
-        GenerationAuthorityFixtures.provision(dataSource, TENANT, "builder",
-                DeferredAuthorizationScope.raw(TABLE, Set.of("id"), TABLE));
-        var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(dataSource),
+        var registry = new CatalogRegistry(memoryTableStores(), new TestCatalogDeployments(),
                 descriptor -> new ConnectorCatalogHandle(descriptor, connector), null, null);
         registry.register(new CatalogDescriptor("cat", CatalogType.CONNECTOR, type, CatalogState.ACTIVE,
                 Map.of(), "", Set.of(TENANT)));
         try {
-            createIndex(indexes, registry, dataSource);
+            var publication = bloom(registry, connector, current, "by_id");
+            var indexes = reader(publication);
             var index = indexes.findIndexesByTable(TENANT, "cat", "db", "items").stream()
                     .filter(candidate -> candidate.columnNames().containsAll(List.of("id")))
                     .filter(candidate -> candidate.state() == IndexState.READY)
@@ -438,61 +401,96 @@ class IndexSelectedSnapshotIntegrationTest {
                             active.generation(), current.snapshot(), "", index.indexType()))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThat(active.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
-            // A cached same-name statistic from an older schema declaration does not
-            // carry stable field provenance. This fixture deliberately supplies such
-            // incompatible bounds for the file containing the actual matching value.
-            String presentFile = old.splits().get(0).dataFilePaths().get(0);
-            indexes.batchInsertFileStatistics(TENANT, "cat", "db", "items", List.of(
-                    new org.pangrova.connector.api.index.statistics.DataFileStatistics(presentFile,
-                            current.snapshot(), 1, 1, List.of(
-                                    new org.pangrova.connector.api.index.statistics.FileColumnStatistics(
-                                            "id", 999L, 999L, 0, 1, 1, 1)))));
             try (var filter = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 8));
                     var serial = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 0))) {
                 var fetcher = new IndexAwareSplitFetcher(registry, filter, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                 var serialFetcher = new IndexAwareSplitFetcher(registry, serial, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
-                verifyExactSelection(fetcher, old, current, indexes.getIndexFileMappings(index.indexId()));
+                verifyExactSelection(fetcher, old, current, List.copyOf(publication.files().values()));
                 assertThat(canonicalHints(apply(fetcher, current, current.splits(), Map.of())))
                         .containsExactlyElementsOf(canonicalHints(
                                 apply(serialFetcher, current, current.splits(), Map.of())));
                 // An unsupported binary envelope is not admitted even when
                 // writer, selected source and generation are unchanged.
-                try (var connection = dataSource.getConnection();
-                     var update = connection.prepareStatement(
-                             "UPDATE index_generation_manifests SET format_major=format_major+1 WHERE index_id=?")) {
-                    update.setString(1, index.indexId());
-                    assertThat(update.executeUpdate()).isEqualTo(1);
-                }
-                assertThat(fetcher.lookupIndexesForQuery(TENANT, TABLE.toString(), "id",
-                        List.of(current.source()), Map.of())).isEmpty();
-                assertThat(indexes.batchGetIndexArtifacts(Map.of(index.indexId(), selection), List.of(dataFile)))
-                        .isEmpty();
-                assertThat(indexes.getIndexedDataFilePaths(index.indexId(), index.generation())).isNotEmpty();
+                var original = active.format();
+                var unsupported = new IndexGenerationFormat(original.formatId(), original.majorVersion() + 1,
+                        original.minorVersion(), original.schemaSha256(), original.writerBuildId());
+                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        new IndexPublicationRequest(index.indexId(), identity,
+                                active.scalarSourceAuthority().orElseThrow().ownerIdentity(),
+                                active.generation(), current.snapshot(), active.artifactType(), unsupported,
+                                totalFiles, index.updatedAt(), index.updatedAt()))
+                        .isInstanceOf(IllegalArgumentException.class);
             }
         } finally {
             registry.shutdown();
         }
     }
 
-    private void createIndex(JdbcIndexMetadataStore indexes, CatalogRegistry registry, DataSource dataSource) {
-        createIndex(indexes, registry, dataSource, "by_id");
+    private static ScalarIndexReader reader(ScalarIndexPublication... publications) {
+        return new ScalarIndexReader(new ScalarIndexReader.Source() {
+            @Override
+            public List<ScalarIndexPublication> forTable(String tenant, String catalog, String schema, String table) {
+                return List.of(publications);
+            }
+
+            @Override
+            public Map<String, ScalarIndexPublication> forIndexes(Set<String> ids) {
+                var rows = new java.util.HashMap<String, ScalarIndexPublication>();
+                for (var row : publications) {
+                    if (ids.contains(row.descriptor().indexId())) rows.put(row.descriptor().indexId(), row);
+                }
+                return Map.copyOf(rows);
+            }
+        });
     }
 
-    private void createIndex(JdbcIndexMetadataStore indexes, CatalogRegistry registry, DataSource dataSource,
-                             String indexName) {
-        var resolver = new ConnectorAccessorResolver(registry);
-        var providers = new IndexEngineRegistry(List.of(new BloomFilterStrategyProvider()));
-        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
-        var config = new IndexingConfig(directory.resolve("indexes").toUri().toString(), false, null, null);
-        try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers, new IndexStorageManager(),
-                serializer, new JdbcIndexBuildClaimRepository(dataSource), new MetadataBackedGenerationChecker(indexes),
-                new DeferredSnapshotPinProvider(indexes, null, resolver), null), null);
-                var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                        new IndexBuildServices(builds, null), registry, resolver), null)) {
-            ddl.executeCreateIndex(new CreateIndexStatement(indexName,
-                    org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"), List.of("id"),
-                    "BLOOM_FILTER", false, Map.of(), true), actor());
+    private static IndexSerializer serializer(IndexStrategyProvider strategy) {
+        var providers = new IndexEngineRegistry(List.of(strategy));
+        return new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
+    }
+
+    private ScalarIndexPublication bloom(CatalogRegistry registry, Connector connector, Selected selected, String id)
+            throws Exception {
+        return publish(registry, connector, selected, id, new BloomFilterStrategyProvider(), List.of("id"), Map.of());
+    }
+
+    private ScalarIndexPublication publish(CatalogRegistry registry, Connector connector, Selected selected,
+            String id, IndexStrategyProvider strategy, List<String> columns, Map<String, String> properties)
+            throws Exception {
+        var serializer = serializer(strategy);
+        var binding = selected.source().readBinding().orElseThrow();
+        var query = new TestConnectorQuery("build-" + id, "builder", TENANT, Map.of());
+        var session = query.session("cat", "db");
+        var metadata = connector.getMetadata(session);
+        var mappings = new ArrayList<IndexFileMapping>();
+        var created = Instant.now();
+        var descriptor = new IndexDescriptor(id, id, "cat", "db", "items", columns, strategy.supportedType(),
+                properties, IndexState.BUILDING, null, 0, selected.snapshot(), null, created, created, TENANT);
+        metadata.beginQuery(query.authority());
+        try {
+            var resolver = new ConnectorAccessorResolver(registry).forSession(session);
+            var inputs = resolver.selectedScalarFiles("cat", binding);
+            try (var reader = resolver.resolveColumnValueReader("cat", binding, inputs)) {
+                for (var file : inputs) {
+                    try (var rows = reader.readColumns(file.filePath(), columns)) {
+                        var encoded = serializer.serialize(strategy.build(rows, properties));
+                        var path = directory.resolve(id + "-" + mappings.size() + ".idx");
+                        Files.write(path, encoded);
+                        mappings.add(new IndexFileMapping(id, file.filePath(), path.toString(), file.rowCount(),
+                                encoded.length, org.pangrova.common.crypto.Sha256Digests.sha256Hex(encoded),
+                                0, selected.snapshot(), mappings.size(), created, 0));
+                    }
+                }
+            }
+        } finally {
+            query.seal();
+            metadata.cleanupQuery(query.authority());
+            query.retire();
         }
+        var request = new IndexPublicationRequest(id, binding.sourceIdentity(),
+                binding.physicalOwner().orElseThrow().identity(), descriptor.generation(), selected.snapshot(),
+                strategy.supportedType().name(), IndexGenerationFormat.currentScalar(), mappings.size(), created, created);
+        return ScalarIndexPublication.prepare(descriptor, request, mappings, 1);
     }
 
     private static void verifyExactSelection(IndexAwareSplitFetcher fetcher, Selected old, Selected current,

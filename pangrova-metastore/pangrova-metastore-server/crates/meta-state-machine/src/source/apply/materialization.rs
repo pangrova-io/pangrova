@@ -9,11 +9,49 @@ use meta_protocol::{
     source::{
         input::FrameTransferPhase,
         materialization::{
-            clock_key, heads_prefix, pending_key, Action, Declaration, Identity, Intent,
-            MaterializationCell as Cell, Outcome, Pending, MAX_HEADS,
+            capture_key, clock_key, heads_prefix, pending_key, Action, Declaration, Deferral,
+            Identity, Intent, MaterializationCell as Cell, Outcome, Pending, MAX_HEADS,
         },
     },
 };
+/// Losing the public head transfers the previous private table to the
+/// retention queue. It never authorizes a physical delete.
+pub(super) fn defer_generation(
+    selected: &mut Selected<'_, '_>,
+    row: &Declaration,
+    successor: Option<[u8; 16]>,
+    now: InstantValue,
+    revision: u64,
+    changes: &mut Vec<Change>,
+) -> Result<(), PlanError> {
+    let Some(entry) = Deferral::retiring(row, successor, now) else {
+        return Ok(());
+    };
+    let g = selected.generation;
+    let key = capture_key(g, &entry.fact.generation_id).map_err(err)?;
+    let Some((at, Cell::Capture(previous))) = selected.table_cell(key)? else {
+        return Err(conflict());
+    };
+    if at >= revision
+        || !previous.matches(row, at)
+        || !matches!(selected.source(previous.table_key(g).map_err(err)?)?,Some(SourceCell::ManagedIcebergTable(target)) if previous.matches_table(&target))
+        || selected
+            .table_cell::<Cell>(entry.key(g).map_err(err)?)?
+            .is_some()
+    {
+        return Err(conflict());
+    }
+    if selected.exhausted {
+        return Err(capacity());
+    }
+    changes.push(super::refresh::put(
+        Cell::Deferral(Box::new(entry)),
+        g,
+        revision,
+    )?);
+    Ok(())
+}
+
 fn pending(selected: &mut Selected<'_, '_>, query: &str) -> io::Result<Option<Box<Pending>>> {
     let key = pending_key(selected.generation, query).map_err(err)?;
     match selected.table_cell(key)? {
@@ -160,7 +198,7 @@ pub(in crate::source) fn authorize(
     let required = match &intent.action {
         Action::Define(..) => "CREATE_TABLE",
         Action::Drop => "DROP",
-        Action::Suspend | Action::Resume => "ALTER",
+        Action::Suspend | Action::Resume | Action::SetTargetLag(_) => "ALTER",
     };
     Ok(visible(selected, &r.identity, &acl, required)?.then_some(auth))
 }
@@ -175,7 +213,7 @@ fn accepts(current: Option<&Declaration>, intent: &Intent) -> bool {
     let r = &intent.request;
     match (&intent.action, current) {
         (Action::Define(..), None) => r.epoch == 0,
-        (Action::Drop | Action::Suspend | Action::Resume, Some(row)) => {
+        (Action::Drop | Action::Suspend | Action::Resume | Action::SetTargetLag(_), Some(row)) => {
             row.identity == r.identity && row.epoch.checked_add(1) == Some(r.epoch)
         }
         _ => false,
@@ -301,6 +339,7 @@ impl Transition<'_> {
                             identity: identity.clone(),
                             epoch: r.epoch,
                             suspended: false,
+                            target_lag_override_ms: None,
                             created: now,
                             updated: now,
                             original,
@@ -322,16 +361,23 @@ impl Transition<'_> {
                 }
             }
             Action::Drop => {
-                changes.push(retire(selected, current.ok_or_else(conflict)?)?);
+                let mut old = current.ok_or_else(conflict)?;
+                defer_generation(selected, &old, None, now, revision, &mut changes)?;
+                old.updated = now;
+                changes.push(retire(selected, old)?);
                 changes.push(Change::Delete(identity.key(g).map_err(err)?));
             }
-            Action::Suspend | Action::Resume => {
+            Action::Suspend | Action::Resume | Action::SetTargetLag(_) => {
                 let mut row = current.ok_or_else(conflict)?;
-                let suspend = matches!(intent.action, Action::Suspend);
-                if row.suspended == suspend {
-                    return Err(conflict());
+                if let Action::SetTargetLag(millis) = intent.action {
+                    row.target_lag_override_ms = Some(millis);
+                } else {
+                    let suspend = matches!(intent.action, Action::Suspend);
+                    if row.suspended == suspend {
+                        return Err(conflict());
+                    }
+                    row.suspended = suspend;
                 }
-                row.suspended = suspend;
                 row.updated = now;
                 row.epoch = r.epoch;
                 changes.push(write(Cell::Declared(row))?);
@@ -342,6 +388,7 @@ impl Transition<'_> {
             Action::Define(_, OriginalAction::Commit(_))
                 | Action::Suspend
                 | Action::Resume
+                | Action::SetTargetLag(_)
                 | Action::Drop
         ) {
             changes.push(write(Cell::Clock(tenant.clone()))?);

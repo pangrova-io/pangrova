@@ -33,7 +33,6 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.iceberg.IcebergReservedWritePlan;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads.Prepared;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergRetainedSnapshots;
@@ -113,8 +112,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                         processes, storage, target, storage.managedBucket());
                 processes.command("CREATE SCHEMA IF NOT EXISTS " + target + ".default", ResultProtocol.GRPC_TLS);
                 var db = processes.metadataDataSource();
-                var catalog = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake")
-                        .orElseThrow().sourceDeclaration();
+                var catalog = processes.sourceDeclaration("lake");
                 try (var sdk = new JdbcCatalog(ignored -> new InMemoryFileIO(), null, true)) {
                     sdk.initialize("lake", catalog.properties());
                     sdk.createNamespace(Namespace.of("default"));
@@ -306,8 +304,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 declareCatalog(processes, wire.endpoint(), scalar);
                 if (spatial) {
-                    var deployment = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                            .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
+                    var deployment = processes.sourceDeclaration("lake");
                     try (var sdk = new JdbcCatalog(ignored -> new InMemoryFileIO(), null, true)) {
                         sdk.initialize("lake", deployment.properties());
                         sdk.createNamespace(Namespace.of("db"));
@@ -337,8 +334,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
     private static void exercise(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Path root, boolean scalar) throws Exception {
         var db = processes.metadataDataSource();
-        var catalog = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake")
-                .orElseThrow().sourceDeclaration();
+        var catalog = processes.sourceDeclaration("lake");
         var deployment = catalog.deployment();
         try (var sdk = new JdbcCatalog(ignored -> new InMemoryFileIO(), null, true)) {
             sdk.initialize("lake", catalog.properties());

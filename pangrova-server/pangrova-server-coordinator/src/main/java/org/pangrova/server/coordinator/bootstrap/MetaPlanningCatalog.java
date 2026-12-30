@@ -76,7 +76,9 @@ final class MetaPlanningCatalog implements PlanningCatalog {
                 throw new CatalogBackendException("The selected catalog deployment changed");
             }
             return MetaCatalogDeploymentProjection.managedIceberg(descriptor)
-                    || MetaCatalogDeploymentProjection.managedPaimon(descriptor) && insert(name).isPresent()
+                    || MetaCatalogDeploymentProjection.managedPaimon(descriptor) && (insert(name).isPresent()
+                            || authority instanceof CoordinatorMetaCatalogAuthority managed && managed.paimon().isPresent())
+                    || "lance".equals(descriptor.provider()) && lanceInsert(name).isPresent()
                     || authority instanceof CoordinatorMetaCatalogAuthority source
                             && source.externalLance().filter(role -> role.supports(descriptor)).isPresent();
         });
@@ -131,6 +133,13 @@ final class MetaPlanningCatalog implements PlanningCatalog {
                 .map(MetaManagedInsert.RefreshLease.class::cast);
     }
 
+    private Optional<MetaLanceInsert> lanceInsert(String catalog) {
+        return session.getQueryAuthority().filter(ConnectorMetadataScope.class::isInstance)
+                .map(ConnectorMetadataScope.class::cast)
+                .flatMap(owner -> owner.begunMetadata(catalog)).filter(MetaLanceInsert.class::isInstance)
+                .map(MetaLanceInsert.class::cast);
+    }
+
     private Optional<MetaPaimonInsert> insert(String catalog) {
         return session.getQueryAuthority().filter(ConnectorMetadataScope.class::isInstance)
                 .map(ConnectorMetadataScope.class::cast)
@@ -142,6 +151,11 @@ final class MetaPlanningCatalog implements PlanningCatalog {
     public Optional<ConnectorTableMetadata> unpublishedInsert(QualifiedTableName table) {
         if (InternalNamespace.SCHEMA_NAME.equalsIgnoreCase(table.schema())) {
             return refresh(table.catalog()).map(lease -> authorized(access -> lease.declaration(session, table,
+                    current(access, table.catalog()).orElseThrow(), access)));
+        }
+        var lance = lanceInsert(table.catalog());
+        if (lance.isPresent()) {
+            return lance.map(lease -> authorized(access -> lease.declaration(session, table,
                     current(access, table.catalog()).orElseThrow(), access)));
         }
         return insert(table.catalog()).map(lease -> authorized(access -> {
@@ -165,6 +179,11 @@ final class MetaPlanningCatalog implements PlanningCatalog {
             }
             var catalog = current(access, key.catalog()).orElseThrow(() ->
                     new AccessDeniedException("Managed catalog is not available"));
+            if (authority instanceof CoordinatorMetaCatalogAuthority managed
+                    && projection.getCatalogDescriptor(key.catalog())
+                            .filter(MetaCatalogDeploymentProjection::managedPaimon).isPresent()) {
+                return Optional.of(managed.paimon().orElseThrow().select(managed, access, key, snapshot));
+            }
             if (authority instanceof CoordinatorMetaCatalogAuthority source
                     && source.externalLance().filter(role -> role.role().inventory().table().equals(key)).isPresent()) {
                 var external = source.externalLance().orElseThrow();

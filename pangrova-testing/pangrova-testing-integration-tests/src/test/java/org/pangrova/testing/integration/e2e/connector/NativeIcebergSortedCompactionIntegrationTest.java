@@ -93,59 +93,66 @@ class NativeIcebergSortedCompactionIntegrationTest {
 
     @Test
     void retainedS3StageUsesItsOriginalNativeOwnerAndSealsJoinedReceipts() throws Exception {
-        try (var fixture = new ActualNativeTaskFixture()) {
-            IcebergRetainedSortedCompactionFixture.verify(root, fixture);
-        }
+        IcebergRetainedSortedCompactionFixture.verify(root,
+                NativeIcebergSortedCompactionIntegrationTest::seed, this::verifyNativeStage);
     }
 
     @Test
     void originalWorkerStageSortsRealSdkRowsThenJoinsBeforeReturningItsReceipt() throws Exception {
         var warehouse = Files.createDirectory(root.resolve("warehouse"));
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            verifyNativeStage(seed(catalog));
+        }
+    }
+
+    private static Table seed(org.apache.iceberg.catalog.Catalog catalog) throws Exception {
+        ((org.apache.iceberg.catalog.SupportsNamespaces) catalog).createNamespace(Namespace.of("native_iceberg_sort"));
+        var table = catalog.createTable(TableIdentifier.of("native_iceberg_sort", "rows"), SCHEMA,
+                PartitionSpec.unpartitioned(), Map.of("format-version", "2",
+                        TableProperties.DEFAULT_FILE_FORMAT, "parquet"));
+        table.replaceSortOrder().asc(Expressions.truncate("label", 1), NullOrder.NULLS_FIRST)
+                .desc("uuid_key", NullOrder.NULLS_LAST).commit();
+        append(table, 0, ROWS / 2);
+        append(table, ROWS / 2, ROWS);
+        return table;
+    }
+
+    private void verifyNativeStage(Table table) throws Exception {
         var scratch = Files.createDirectory(root.resolve("plan-scratch"));
         var spill = Files.createDirectory(root.resolve("native-spill"));
-        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
-            catalog.createNamespace(Namespace.of("native_iceberg_sort"));
-            var table = catalog.createTable(TableIdentifier.of("native_iceberg_sort", "rows"), SCHEMA,
-                    PartitionSpec.unpartitioned(), Map.of("format-version", "2",
-                            TableProperties.DEFAULT_FILE_FORMAT, "parquet"));
-            table.replaceSortOrder().asc(Expressions.truncate("label", 1), NullOrder.NULLS_FIRST)
-                    .desc("uuid_key", NullOrder.NULLS_LAST).commit();
-            append(table, 0, ROWS / 2);
-            append(table, ROWS / 2, ROWS);
-            long snapshot = table.currentSnapshot().snapshotId();
-            var owner = IcebergCompactionMaintenance.forSortedWorker(() -> table,
-                    new IcebergCompactionDataStage.Limits(2, 4 * MIB, 2, 4 * MIB, 2 * MIB),
-                    new IcebergCompactionGroupPlanner.Window(2, 2, 64 * 1024, 128 * 1024, scratch), () -> {});
-            var work = work(table, owner);
-            var physicalClosed = new AtomicBoolean();
-            try (var fixture = new ActualNativeTaskFixture()) {
-                var request = fixture.bindWorker(request(work));
-                long beforeNode = fixture.nodePool().getUsedBytes();
-                long beforeShared = fixture.arbitrator().getUsedMemory();
-                var provider = localOwner(owner, request, work, physicalClosed, NATIVE);
-                try (var backend = new WorkerCompactionTaskBackend(List.of(provider), 1, 1, () -> {},
-                        fixture::arbitrator, fixture::nodePool, spill::toString)) {
-                    assertThat(backend.supportsRequest(request)).isTrue();
-                    long handle = backend.create(request);
-                    backend.start(handle);
-                    assertThat(backend.awaitFinished(handle, 60_000)).isTrue();
-                    assertThat(physicalClosed).isTrue();
-                    var report = TaskReport.parseFrom(backend.getTaskStatus(handle));
-                    var receipt = CompactionStageCodec.requireStageReport(request, report);
-                    assertThat(receipt.identity()).isEqualTo(work.attempt().identity());
-                    requireSdkOutput(table, receipt, snapshot);
-                    var drain = CanonicalExecutionDrainReports.decode(backend.release(handle).orElseThrow(),
-                            request.getAttempt());
-                    assertThat(drain.getExecutionDrainState())
-                            .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
-                    assertThat(backend.release(handle)).isEmpty();
-                }
-                assertThat(fixture.nodePool().getUsedBytes()).isEqualTo(beforeNode);
-                assertThat(fixture.arbitrator().getUsedMemory()).isEqualTo(beforeShared);
+        long snapshot = table.currentSnapshot().snapshotId();
+        var owner = IcebergCompactionMaintenance.forSortedWorker(() -> table,
+                new IcebergCompactionDataStage.Limits(2, 4 * MIB, 2, 4 * MIB, 2 * MIB),
+                new IcebergCompactionGroupPlanner.Window(2, 2, 64 * 1024, 128 * 1024, scratch), () -> {});
+        var work = work(table, owner);
+        var physicalClosed = new AtomicBoolean();
+        try (var fixture = new ActualNativeTaskFixture()) {
+            var request = fixture.bindWorker(request(work));
+            long beforeNode = fixture.nodePool().getUsedBytes();
+            long beforeShared = fixture.arbitrator().getUsedMemory();
+            var provider = localOwner(owner, request, work, physicalClosed, NATIVE);
+            try (var backend = new WorkerCompactionTaskBackend(List.of(provider), 1, 1, () -> {},
+                    fixture::arbitrator, fixture::nodePool, spill::toString)) {
+                assertThat(backend.supportsRequest(request)).isTrue();
+                long handle = backend.create(request);
+                backend.start(handle);
+                assertThat(backend.awaitFinished(handle, 60_000)).isTrue();
+                assertThat(physicalClosed).isTrue();
+                var report = TaskReport.parseFrom(backend.getTaskStatus(handle));
+                var receipt = CompactionStageCodec.requireStageReport(request, report);
+                assertThat(receipt.identity()).isEqualTo(work.attempt().identity());
+                requireSdkOutput(table, receipt, snapshot);
+                var drain = CanonicalExecutionDrainReports.decode(backend.release(handle).orElseThrow(),
+                        request.getAttempt());
+                assertThat(drain.getExecutionDrainState())
+                        .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
+                assertThat(backend.release(handle)).isEmpty();
             }
-            table.refresh();
-            assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshot);
+            assertThat(fixture.nodePool().getUsedBytes()).isEqualTo(beforeNode);
+            assertThat(fixture.arbitrator().getUsedMemory()).isEqualTo(beforeShared);
         }
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshot);
     }
 
     @Test

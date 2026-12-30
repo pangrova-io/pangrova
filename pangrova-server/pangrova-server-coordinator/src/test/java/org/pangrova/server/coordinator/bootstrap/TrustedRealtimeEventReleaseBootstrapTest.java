@@ -7,7 +7,9 @@ import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
-import org.postgresql.ds.PGSimpleDataSource;
+import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
+import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
+import org.pangrova.server.coordinator.testinfra.SignedOidcCoordinatorTestBase;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -45,10 +47,21 @@ class TrustedRealtimeEventReleaseBootstrapTest {
         assertThat(TrustedRealtimeEventRelease.unavailable()
                 .resolve(Optional.empty(), TrustedDatasetRelease.unavailable(), Optional.empty()).present()).isFalse();
 
-        // Real typed metadata owner installation; no database operation, task or Worker is issued here.
-        try (var control = new NativeDatasetControlBootstrap("fixture-credential", () -> null, () -> null,
-                NativeCatalogFixtures.authorities(new PGSimpleDataSource(), () -> null), ignored -> "fixture")) {
+        try (var issuer = new SignedOidcIssuer();
+             var authority = new MetaCoordinatorFixture(directory, 1, false)) {
+            var config = new CoordinatorBootstrapConfig(
+                    new CoordinatorBootstrapConfig.CoreConfig("event-owner", 0, 30_000,
+                            CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
+                    new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, true, false),
+                    CoordinatorBootstrapConfig.QueryConfig.defaults(), CoordinatorBootstrapConfig.TransportConfig.defaults(),
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
+                    SignedOidcCoordinatorTestBase.oauth(issuer.uri(), "pangrova", java.util.UUID.randomUUID().toString()),
+                    null);
+            var control = authority.start(config).enrolledDatasetControl();
             roles.install(control);
+            assertThatThrownBy(() -> control.installRealtimeEventPublication(
+                    roles.observedCoordinatorSha256().orElseThrow(), roles.publisher().orElseThrow()))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("cannot be replaced");
             assertThat(roles.observedCoordinatorSha256()).contains(s3.observedArtifacts().coordinatorSha256());
         }
         var trusted = new TrustedCoordinatorRelease(Optional.empty(), TrustedDatasetRelease.unavailable(),

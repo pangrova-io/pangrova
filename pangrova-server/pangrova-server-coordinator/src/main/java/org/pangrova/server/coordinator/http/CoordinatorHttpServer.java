@@ -340,10 +340,10 @@ public final class CoordinatorHttpServer {
     private static void registerCatalogRestResources(ResourceConfig config, CoordinatorHttpServerContext deps,
             QueryResource queries) {
         config.register(new OAuth2TokenResource());
-        if (deps.catalogDeployments() == null || deps.authenticationManager() == null) return;
-        if (deps.catalogDeployments() instanceof org.pangrova.metadata.api.resolution.MetadataService metadata
-                && deps.tenantResolver() != null && deps.accessControl() != null) {
-            var operations = new CatalogRestOperations(metadata, deps.accessControl());
+        var catalogs = deps.catalogs();
+        if (catalogs == null || deps.authenticationManager() == null) return;
+        if (catalogs.rest() != null && deps.tenantResolver() != null && deps.accessControl() != null) {
+            var operations = new CatalogRestOperations(catalogs.rest(), deps.accessControl());
             config.register(new CatalogRestResource(operations, deps.tenantResolver(), (context, tenant, ddl) -> {
                 if (queries == null || deps.sqlSessionResource() == null) {
                     throw new IllegalStateException("Catalog DDL requires foreground SQL session admission");
@@ -351,8 +351,8 @@ public final class CoordinatorHttpServer {
                 queries.submitCatalogDdl(context, deps.sqlSessionResource(), tenant, ddl);
             }));
         }
-        if (deps.internalAuthSecret() != null && !deps.internalAuthSecret().isBlank()) {
-            config.register(new CatalogDeploymentResource(deps.catalogDeployments()));
+        if (catalogs.workers() != null && deps.internalAuthSecret() != null && !deps.internalAuthSecret().isBlank()) {
+            config.register(new CatalogDeploymentResource(catalogs.workers()));
         }
     }
 

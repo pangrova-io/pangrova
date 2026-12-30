@@ -415,7 +415,7 @@ impl FrameProviderPolicy {
     /// Only explicit source policy can opt into task-window originals.
     pub const TASK_WINDOW_PURPOSE: u16 = 32;
     pub(crate) fn allowed_purposes(mask: u16) -> bool {
-        (1..=511).contains(&mask)
+        (1..=1023).contains(&mask)
     }
     pub fn require_task_roster(
         &self,
@@ -803,7 +803,7 @@ mod tests {
             key_prefix: "private".into(),
             purpose_mask: 15,
         };
-        for mask in [15, 31, 127, 255, 271, 511] {
+        for mask in [15, 31, 127, 255, 271, 511, 512, 527, 1023] {
             policy.purpose_mask = mask;
             let mut encoded = Vec::new();
             policy.append(&mut encoded).unwrap();
@@ -814,11 +814,11 @@ mod tests {
                 encoded.splice(33..34, [0, 0, mask as u8]);
                 assert!(FrameProviderPolicy::read(&mut Cursor::new(&encoded)).is_err());
             } else {
-                encoded[34] |= 2;
+                encoded[34] |= 4;
                 assert!(FrameProviderPolicy::read(&mut Cursor::new(&encoded)).is_err());
             }
         }
-        for mask in [0, 512, 527, u16::MAX] {
+        for mask in [0, 1024, 1039, u16::MAX] {
             policy.purpose_mask = mask;
             assert!(policy.append(&mut Vec::new()).is_err());
         }

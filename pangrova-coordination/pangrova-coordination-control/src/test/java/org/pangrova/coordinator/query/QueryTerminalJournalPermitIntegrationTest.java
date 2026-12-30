@@ -3,7 +3,8 @@ package org.pangrova.coordinator.query;
 import org.pangrova.query.api.enums.QueryState;
 
 import java.nio.file.Path;
-import java.sql.SQLException;
+import java.nio.channels.NonWritableChannelException;
+import org.pangrova.persistence.query.api.exception.JournalWriteException;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -19,7 +20,7 @@ import org.pangrova.protocol.v2.TaskState;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-/** Real journal failure plus actual SQL/JNI task and throttle ownership, not a fake permit release. */
+/** A read-only terminal file prevents the SQL/JNI task from releasing its throttle permit. */
 @Tag("native-required")
 @Tag("routing-integration")
 @ResourceLock("pangrova-packaged-native-runtime")
@@ -37,13 +38,13 @@ class QueryTerminalJournalPermitIntegrationTest {
                     assertThat(fixture.store.terminalWrites(fixture.queryId, "FINISHED")).isZero());
             assertThat(fixture.manager.getActiveQueryCount()).isEqualTo(1);
             assertThat(fixture.throttle.availableGlobalPermits()).isZero();
-            // This real FINISHED INSERT fault prevents the original execution
+            // The FINISHED file write failure prevents the original execution
             // publication ACK; the later release phase must not overtake it.
             var cleanup = assertThrows(IllegalStateException.class, fixture::cleanupActualWorkerOwners);
             assertThat(cleanup).hasMessage("Task resource cleanup sweep failed");
-            assertThat(postgresFailures(cleanup)).anySatisfy(failure -> {
-                assertThat(failure.getSQLState()).isEqualTo("42501");
-                assertThat(failure.getMessage()).contains("Actual FINISHED journal insert denied");
+            assertThat(journalFailures(cleanup)).anySatisfy(failure -> {
+                assertThat(failure).hasRootCauseInstanceOf(NonWritableChannelException.class);
+                assertThat(failure.getMessage()).contains("Journal commit failed for FINISHED");
             });
             fixture.requireUnacknowledgedExecutionTerminalRetries();
             assertThat(fixture.store.terminalWrites(fixture.queryId, "FINISHED")).isZero();
@@ -70,15 +71,15 @@ class QueryTerminalJournalPermitIntegrationTest {
         }
     }
 
-    private static List<SQLException> postgresFailures(Throwable failure) {
-        var found = new ArrayList<SQLException>();
+    private static List<JournalWriteException> journalFailures(Throwable failure) {
+        var found = new ArrayList<JournalWriteException>();
         var visited = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
         var pending = new ArrayDeque<Throwable>();
         pending.add(failure);
         while (!pending.isEmpty()) {
             var actual = pending.removeFirst();
             if (!visited.add(actual)) continue;
-            if (actual instanceof SQLException sql) found.add(sql);
+            if (actual instanceof JournalWriteException sql) found.add(sql);
             if (actual.getCause() != null) pending.addLast(actual.getCause());
             Collections.addAll(pending, actual.getSuppressed());
         }

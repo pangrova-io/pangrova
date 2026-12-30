@@ -23,12 +23,30 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
         String journalPrefix, boolean semantic, boolean taskWindows, boolean qualityResults,
         Optional<CatalogSeed> seed, Participants<T> participants) {
 
-    sealed interface Participants<T> permits Query, Lifecycle, Peers {
+    sealed interface Participants<T> permits Query, Lifecycle, Peers, Recovery, Fleet {
         String workerId();
     }
 
     record Query<T>(WorkerStart worker, Start<T> host) implements Participants<T> {
         @Override public String workerId() { return "worker-alpha"; }
+    }
+
+    record Recovery<T>(RecoveryHosts verify, int concurrency, boolean catalog, boolean privileges)
+            implements Participants<T> {
+        Recovery(RecoveryHosts verify) { this(verify, 1, false); }
+        Recovery(RecoveryHosts verify, int concurrency, boolean catalog) { this(verify, concurrency, catalog, false); }
+
+        java.util.List<SourceBootstrapCodec.Row> rows() throws java.io.IOException {
+            return privileges ? LiveFileAuthority.privilegeRows(concurrency)
+                    : LiveManagedIcebergCatalog.rows(false, concurrency);
+        }
+
+        @Override public String workerId() { return "worker-alpha"; }
+    }
+
+    @FunctionalInterface
+    interface RecoveryHosts {
+        void run(Deployment owner, Deployment observer, Deployment successor) throws Exception;
     }
 
     record Peers<T>(PeerHosts verify) implements Participants<T> {
@@ -38,6 +56,10 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
     @FunctionalInterface
     interface PeerHosts {
         void run(Deployment owner, Deployment ingress, MetaRoute registry) throws Exception;
+    }
+
+    record Fleet<T>(LiveProcessAuthority authority) implements Participants<T> {
+        @Override public String workerId() { return "worker-alpha"; }
     }
 
     record Lifecycle<T>(String workerId, WorkerLifecycle verify) implements Participants<T> {}
@@ -59,6 +81,9 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
         void create(CoordinatorMembershipSession session, MetaRoute source, MetaRoute execution,
                 MetaClient coordinator, MetaClient issuer, MetaClient provider) throws Exception;
 
+        /** Some scenarios publish new state while the independent history reader runs. */
+        default boolean restartAfterPublication() { return false; }
+
         void verifyRestart(CoordinatorMembershipSession reader, MetaClient coordinator, MetaRoute source,
                 Runnable revokeReader) throws Exception;
     }
@@ -79,6 +104,30 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
             Optional<TestTlsAuthority.Identity> semanticProvider,
             Optional<TestTlsAuthority.Identity> qualityProvider,
             Consumer<CoordinatorProcessIdentity> enroll) {
+        void writeFixture(java.io.DataOutputStream replies) throws java.io.IOException {
+            var client = coordinator();
+            var root = root();
+            replies.writeUTF(client.hostname());
+            replies.writeInt(client.port());
+            replies.writeUTF(client.tlsServerName());
+            var hex = HexFormat.of();
+            replies.writeUTF(hex.formatHex(root.clusterIncarnation()));
+            replies.writeUTF(hex.formatHex(root.groupId()));
+            replies.writeUTF(hex.formatHex(root.scopeId()));
+            replies.writeLong(root.ownerEpoch());
+            replies.writeLong(root.directoryRevision());
+            replies.writeLong(root.authorityEpoch());
+            replies.writeUTF(client.rootCa().toString());
+            replies.writeUTF(client.certificateChain().toString());
+            replies.writeUTF(client.privateKey().toString());
+            replies.writeUTF(client.peerCertificateSha256());
+            for (var identity : java.util.List.of(issuer(), provider())) {
+                replies.writeUTF(identity.certificateChain().toString());
+                replies.writeUTF(identity.privateKey().toString());
+            }
+            replies.flush();
+        }
+
         MetaClient connect(TestTlsAuthority.Identity account) {
             return new MetaClient(new MetaClientConfig(coordinator.hostname(), coordinator.port(),
                     coordinator.tlsServerName(), coordinator.clusterIncarnation(), coordinator.groupId(),

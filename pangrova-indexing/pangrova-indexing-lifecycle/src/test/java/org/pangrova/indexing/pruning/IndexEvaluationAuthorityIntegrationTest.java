@@ -1,20 +1,19 @@
 package org.pangrova.indexing.pruning;
 
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.persistence.indexing.api.metadata.ScalarIndexBuild;
+import org.pangrova.persistence.indexing.api.metadata.ScalarIndexPublication;
+import org.pangrova.persistence.indexing.api.metadata.ScalarIndexReader;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
 import org.pangrova.connector.iceberg.enums.IcebergSystemTableKind;
-import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
-import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
-import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
-import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.iceberg.handle.IcebergSystemTableSplit;
-import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 import org.pangrova.testing.testkit.LocalFileSystemAccessor;
-import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
 import org.pangrova.security.api.enums.Privilege;
@@ -25,8 +24,6 @@ import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.testing.testkit.security.mask.EmptyColumnMaskStore;
 import org.pangrova.testing.testkit.security.rowfilter.EmptyRowPolicyStore;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.pruning.IndexHint;
@@ -34,7 +31,6 @@ import org.pangrova.indexing.api.evaluation.IndexEvaluatedSplit;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
-import org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository;
 import org.pangrova.protocol.index.IndexEvalHintProtoCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -43,8 +39,6 @@ import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.io.UncheckedIOException;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -61,15 +55,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Actual PostgreSQL RBAC, filesystem reads and Future boundaries; no index/provider substitutes. */
+/** Dynamic RBAC, actual filesystem reads and split hints from complete scalar publication views. */
 @Tag("integration")
 class IndexEvaluationAuthorityIntegrationTest {
 
     @TempDir Path directory;
-    private JdbcIndexMetadataStore metadata;
-    private JdbcIndexBuildClaimRepository claims;
-    private javax.sql.DataSource dataSource;
-    private JdbcGrantStore grants;
+    private final MutableGrantStore grants = new MutableGrantStore();
+    private final View view = new View();
+    private final ScalarIndexReader metadata = new ScalarIndexReader(view);
     private DynamicRbacAccessControl accessControl;
     private final UserIdentity user = new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH);
     private ConnectorSplit split;
@@ -77,11 +70,7 @@ class IndexEvaluationAuthorityIntegrationTest {
 
     @BeforeEach
     void setUp() throws Exception {
-        dataSource = SharedPostgresContainer.migratedDataSource("index_eval_authority");
-        metadata = new JdbcIndexMetadataStore(dataSource, TableWriteAuthorityFixture.create()::requireCurrent);
-        claims = new JdbcIndexBuildClaimRepository(dataSource);
-        var roles = new JdbcRoleStore(dataSource);
-        grants = new JdbcGrantStore(dataSource);
+        var roles = new InMemoryRoleStore();
         assertThat(roles.createRole(Role.of("reader"))).isTrue();
         assertThat(roles.grantRoleToUser(UserRoleAssignment.of("alice", "reader"))).isTrue();
         accessControl = new DynamicRbacAccessControl(grants, roles,
@@ -215,15 +204,13 @@ class IndexEvaluationAuthorityIntegrationTest {
     void onlyTheSelectedPublishedGenerationReachesTheWorkerSplit() throws Exception {
         String path = dataFile.toString();
         String indexId = "split-index";
-        var table = new QualifiedTableName("lake", "public", "items");
-        GenerationAuthorityFixtures.provision(dataSource, "split-tenant", "builder",
-                DeferredAuthorizationScope.raw(table, Set.of("id"), table));
         var initial = new IndexDescriptor(indexId, "split_idx", "lake", "public", "items",
                 List.of("id"), IndexType.BLOOM_FILTER, Map.of(), IndexState.BUILDING, null, 0,
                 "1", "1", Instant.EPOCH, Instant.EPOCH, "split-tenant");
-        metadata.registerIndexWithBuildAuthority(initial, "builder");
-        assertThat(claims.tryClaim(indexId, 0, "builder", Instant.now())).isTrue();
-        metadata.registerIndexFile("builder", new IndexFileMapping(indexId, path, "published-0", 1, 12,
+        var build = new ScalarIndexBuild(initial, "builder", 1);
+        assertThat(build.matches("builder", indexId, 0, 1)).isTrue();
+        assertThat(build.matches("stranger", indexId, 0, 1)).isFalse();
+        var firstFiles = List.of(new IndexFileMapping(indexId, path, "published-0", 1, 12,
                 "a".repeat(64), 0, "object-snapshot", 0, Instant.EPOCH, 0));
         var format = IndexGenerationFormat.currentScalar();
         var predicate = new EqualTo("id", 7L);
@@ -234,14 +221,20 @@ class IndexEvaluationAuthorityIntegrationTest {
         try (var filter = filter(10_000)) {
             assertThat(filter.filterSplits(splits, List.of(first), "lake", null,
                     "1", "selected-1", Map.of(), 0)).isSameAs(splits);
-            metadata.publishIndexGeneration(new IndexPublicationRequest(indexId, "selected-1", "a".repeat(64), 0, "1",
-                    "BLOOM_FILTER", format, 1, Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
-            var ready = metadata.findIndex(indexId).orElseThrow();
+            var publish = new IndexPublicationRequest(indexId, "selected-1", "a".repeat(64), 0, "1",
+                    "BLOOM_FILTER", format, 1, Instant.EPOCH, Instant.EPOCH.plusSeconds(1));
+            assertThatThrownBy(() -> build.prepare("builder", 2, publish, firstFiles, 1))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> build.prepare("builder", 1, publish, List.of(), 1))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var original = build.prepare("builder", 1, publish, firstFiles, 1);
+            view.install(original);
+            var ready = original.descriptor();
             var stagedAt = ready.updatedAt().plusSeconds(1);
-            assertThat(metadata.beginIndexGeneration(indexId, 1, "2", stagedAt, ready.updatedAt(),
-                    ready.state(), ready.generation())).isTrue();
-            assertThat(claims.tryClaim(indexId, 1, "builder", Instant.now())).isTrue();
-            metadata.registerIndexFile("builder", new IndexFileMapping(indexId, path, "published-1", 1, 12,
+            assertThat(ScalarIndexBuild.rebuild(original, "builder", 2, 1, "2", stagedAt, 2)).isEmpty();
+            var staged = ScalarIndexBuild.rebuild(original, "builder", 1, 1, "2", stagedAt, 2).orElseThrow();
+            assertThat(staged.matches("builder", indexId, 1, 2)).isTrue();
+            var nextFiles = List.of(new IndexFileMapping(indexId, path, "published-1", 1, 12,
                     "c".repeat(64), 1, "2", 0, Instant.EPOCH, 0));
             assertThat(filter.filterSplits(nextSplits, List.of(next), "lake", null,
                     "2", "selected-2", Map.of(), 0)).isSameAs(nextSplits);
@@ -260,14 +253,17 @@ class IndexEvaluationAuthorityIntegrationTest {
                 assertThat(hint.checksum()).isEqualTo("a".repeat(64));
                 assertThat(hint.generation()).isZero();
             });
-            metadata.publishIndexGeneration(new IndexPublicationRequest(indexId, "selected-2", "a".repeat(64), 1, "2",
-                    "BLOOM_FILTER", format, 1, stagedAt, stagedAt.plusSeconds(1)));
+            var replacement = new IndexPublicationRequest(indexId, "selected-2", "a".repeat(64), 1, "2",
+                    "BLOOM_FILTER", format, 1, stagedAt, stagedAt.plusSeconds(1));
+            assertThatThrownBy(() -> staged.prepare("builder", 2, replacement, firstFiles, 2))
+                    .isInstanceOf(IllegalArgumentException.class);
+            view.install(staged.prepare("builder", 2, replacement, nextFiles, 2));
             assertThat(filter.filterSplits(splits, List.of(first), "lake", null,
                     "1", "selected-1", Map.of(), 0)).isSameAs(splits);
             assertThat(filter.filterSplits(splits, List.of(next), "lake", null,
                     "1", "selected-1", Map.of(), 0)).isSameAs(splits);
-            var metadataReads = new AtomicInteger();
-            try (var readOnly = new IndexSplitFilter(countedMetadata(metadataReads),
+            view.reads.set(0);
+            try (var readOnly = new IndexSplitFilter(metadata,
                     new IndexEvalConfig(null, 10_000, 0))) {
                 var published = (IndexEvaluatedSplit) readOnly.filterSplits(nextSplits, List.of(next), "lake",
                         null, "2", "selected-2", Map.of(), 0).get(0);
@@ -276,7 +272,7 @@ class IndexEvaluationAuthorityIntegrationTest {
                     assertThat(hint.generation()).isEqualTo(1);
                 });
             }
-            assertThat(metadataReads).as("only the active artifact lookup borrows a connection").hasValue(1);
+            assertThat(view.reads).as("one consistent active artifact lookup").hasValue(1);
         }
     }
 
@@ -284,17 +280,25 @@ class IndexEvaluationAuthorityIntegrationTest {
         return new IndexSplitFilter(metadata, new IndexEvalConfig(null, timeoutMillis, 0));
     }
 
-    private JdbcIndexMetadataStore countedMetadata(AtomicInteger count) {
-        var source = (javax.sql.DataSource) Proxy.newProxyInstance(getClass().getClassLoader(),
-                new Class<?>[] {javax.sql.DataSource.class}, (proxy, method, arguments) -> {
-                    if (method.getName().equals("getConnection")) count.incrementAndGet();
-                    try {
-                        return method.invoke(dataSource, arguments);
-                    } catch (InvocationTargetException failure) {
-                        throw failure.getCause();
-                    }
-                });
-        return new JdbcIndexMetadataStore(source, TableWriteAuthorityFixture.create()::requireCurrent);
+    private static final class View implements ScalarIndexReader.Source {
+        private final AtomicInteger reads = new AtomicInteger();
+        private volatile Map<String, ScalarIndexPublication> rows = Map.of();
+
+        void install(ScalarIndexPublication publication) {
+            rows = Map.of(publication.descriptor().indexId(), publication);
+        }
+
+        @Override
+        public List<ScalarIndexPublication> forTable(String tenant, String catalog, String schema, String table) {
+            throw new AssertionError("Split selection must not search a table");
+        }
+
+        @Override
+        public Map<String, ScalarIndexPublication> forIndexes(Set<String> ids) {
+            reads.incrementAndGet();
+            assertThat(ids).containsExactly("split-index");
+            return rows;
+        }
     }
 
     private CompletableFuture<ConnectorSplit> authorizedRead() {
@@ -317,17 +321,6 @@ class IndexEvaluationAuthorityIntegrationTest {
 
     private void checkSelect() {
         accessControl.checkCanSelectFromTable(user, "lake", "public", "items");
-    }
-
-    private IndexDescriptor storedDescriptor() {
-        var descriptor = new IndexDescriptor("authority-index", "items_id", "lake", "public", "items",
-                List.of("id"), IndexType.BLOOM_FILTER, Map.of(), IndexState.BUILDING, null, 0,
-                null, null, Instant.now(), Instant.now(), "default");
-        metadata.registerIndex(descriptor);
-        IndexDescriptor stored = metadata.findIndexesByIds(List.of(descriptor.indexId())).get(descriptor.indexId());
-        assertThat(stored).isNotNull();
-        assertThat(stored.indexType()).isEqualTo(IndexType.BLOOM_FILTER);
-        return stored;
     }
 
     private static ConnectorSplit physicalSplit(String path, long snapshot) {

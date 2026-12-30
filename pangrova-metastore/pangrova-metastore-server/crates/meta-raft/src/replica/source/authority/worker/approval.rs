@@ -24,6 +24,27 @@ impl SignedReadTaskApproval {
 
     const MATERIALIZATION: &[u8] = b"\xffMAT";
 
+    const REMOTE_SHUFFLE: &[u8] = b"\xffSHF";
+
+    pub fn is_remote_shuffle(&self) -> bool {
+        self.raw.starts_with(Self::REMOTE_SHUFFLE)
+    }
+
+    const ICEBERG_CDC: &[u8] = b"\xffCDC";
+    pub fn is_iceberg_cdc(&self) -> bool {
+        self.raw.starts_with(Self::ICEBERG_CDC)
+    }
+
+    const LANCE_ORDINARY: &[u8] = b"\xffLOR";
+    pub fn is_lance_ordinary(&self) -> bool {
+        self.raw.starts_with(Self::LANCE_ORDINARY)
+    }
+    const REALTIME_EVENT: &[u8] = b"\xffEVT";
+
+    pub fn is_realtime_event(&self) -> bool {
+        self.raw.starts_with(Self::REALTIME_EVENT)
+    }
+
     pub fn is_materialization(&self) -> bool {
         self.raw.starts_with(Self::MATERIALIZATION)
     }
@@ -42,6 +63,11 @@ impl SignedReadTaskApproval {
         self.raw.starts_with(Self::EMBEDDING)
     }
 
+    pub fn is_paimon_read(&self) -> bool {
+        self.raw.starts_with(Self::PAIMON_READ)
+    }
+
+    const PAIMON_READ: &[u8] = b"\xffPRD";
     const PAIMON: &[u8] = b"\xffPWR";
 
     pub fn is_paimon(&self) -> bool {
@@ -83,7 +109,58 @@ impl SignedReadTaskApproval {
         let mut insert = None;
         let mut external_lance = None;
         let mut paimon = None;
-        let (iceberg, quality) = if self.is_paimon() {
+        let mut paimon_read = None;
+        let mut iceberg_cdc = false;
+        let mut realtime_event = None;
+        let mut lance_ordinary = None;
+        let mut remote_shuffle = None;
+        let (iceberg, quality) = if self.is_remote_shuffle() {
+            input = input.strip_prefix(Self::REMOTE_SHUFFLE)?;
+            let partition = input.split_off(..8)?.try_into().ok()?;
+            // The receiving Worker compares this signed digest with the actual client mTLS leaf.
+            digest(&mut input)?;
+            let port = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?);
+            remote_shuffle = Some((partition, port));
+            (Some(Box::new(iceberg_selection(&mut input, false)?)), None)
+        } else if self.is_lance_ordinary() {
+            input = input.strip_prefix(Self::LANCE_ORDINARY)?;
+            let plan =
+                meta_protocol::source::ordinary::Allocation::decode(frame(&mut input)?).ok()?;
+            if plan.fingerprint() != intent.seal_sha256 {
+                return None;
+            }
+            lance_ordinary = Some(Box::new(plan));
+            (None, None)
+        } else if self.is_iceberg_cdc() {
+            input = input.strip_prefix(Self::ICEBERG_CDC)?;
+            let source = iceberg_selection(&mut input, true)?;
+            iceberg_cdc = true;
+            (Some(Box::new(source)), None)
+        } else if self.is_realtime_event() {
+            input = input.strip_prefix(Self::REALTIME_EVENT)?;
+            realtime_event = Some(i64::try_from(number(&mut input)?).ok()?);
+            (None, None)
+        } else if self.is_paimon_read() {
+            input = input.strip_prefix(Self::PAIMON_READ)?;
+            // The elected Worker independently verifies the exact plan and split.
+            digest(&mut input)?;
+            digest(&mut input)?;
+            paimon_read = Some(Box::new(meta_protocol::source::paimon::PaimonReadTarget {
+                member_sha256: digest(&mut input)?,
+                authorization_revision: number(&mut input)?,
+                catalog: text(&mut input)?,
+                incarnation: text(&mut input)?,
+                catalog_revision: number(&mut input)?,
+                schema: text(&mut input)?,
+                table: text(&mut input)?,
+                uuid: input.split_off(..16)?.try_into().ok()?,
+                head_revision: number(&mut input)?,
+                snapshot: number(&mut input)?,
+                request_sha256: digest(&mut input)?,
+                ordinal: u32::from_be_bytes(input.split_off(..4)?.try_into().ok()?),
+            }));
+            (None, None)
+        } else if self.is_paimon() {
             input = input.strip_prefix(Self::PAIMON)?;
             paimon = Some(Box::new(paimon_selection(&mut input)?));
             (None, None)
@@ -151,6 +228,16 @@ impl SignedReadTaskApproval {
         let prefix = self.raw.get(..self.raw.len().checked_sub(input.len())?)?;
         let mut message = if embedding.is_some() {
             b"pangrova.embedding-task.v1\0".to_vec()
+        } else if remote_shuffle.is_some() {
+            b"pangrova.remote-shuffle-task.v1\0".to_vec()
+        } else if lance_ordinary.is_some() {
+            b"pangrova.lance-ordinary-task.v1\0".to_vec()
+        } else if iceberg_cdc {
+            b"pangrova.iceberg-cdc-task.v1\0".to_vec()
+        } else if realtime_event.is_some() {
+            b"pangrova.realtime-event-task.v1\0".to_vec()
+        } else if paimon_read.is_some() {
+            b"pangrova.paimon-read-task.v1\0".to_vec()
         } else if paimon.is_some() {
             b"pangrova.paimon-write-task.v2\0".to_vec()
         } else if materialization.is_some() {
@@ -190,10 +277,15 @@ impl SignedReadTaskApproval {
         )
         .ok()?;
         Some(ReadTaskApproval {
+            remote_shuffle,
+            lance_ordinary,
+            realtime_event,
+            iceberg_cdc,
             external_lance,
             embedding,
             iceberg,
             paimon,
+            paimon_read,
             materialization,
             insert,
             quality,
@@ -262,6 +354,7 @@ fn paimon_selection(
     digest(input)?;
     digest(input)?;
     let target = meta_protocol::source::paimon::PaimonAppendTarget {
+        parent_snapshot: u64::from_be_bytes(input.split_off(..8)?.try_into().ok()?),
         authorization_revision: number(input)?,
         catalog: text(input)?,
         incarnation: text(input)?,

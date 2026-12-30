@@ -29,8 +29,6 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -120,10 +118,9 @@ class IndependentExternalPaimonRegistrationE2ETest extends ContainerTestBase {
                 + "'external.storage.oss.secret-key' = '${ENV:PANGROVA_TEST_V161_OSS_SECRET}')",
                 ResultProtocol.GRPC_TLS);
         processes.command("CREATE SCHEMA " + CATALOG + ".db", ResultProtocol.GRPC_TLS);
-        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                .getCatalogDescriptor(CATALOG).orElseThrow();
+        var descriptor = processes.sourceDeclaration(CATALOG);
         var route = CatalogStorageRoutingContract.externalOssMetadataRoute(descriptor.properties());
-        return ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, ROOT,
+        return ObjectLocation.forRoot(ExternalTableMetadataFormat.OBSERVATION_PROFILE, StorageType.OSS, ROOT,
                 route.endpoint(), route.region(), Map.of("access-key-id", ACCESS, "secret-access-key", SECRET),
                 route.options());
     }
@@ -282,35 +279,20 @@ class IndependentExternalPaimonRegistrationE2ETest extends ContainerTestBase {
     private static void exerciseRead(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
             ObjectLocation location, ObjectStoreAccessor accessor, Seed seed, Path ca, byte[] payload)
             throws Exception {
-        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                .getCatalogDescriptor(CATALOG).orElseThrow();
-        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
-                CATALOG, descriptor.incarnationId(), descriptor.revision());
-        var catalog = new org.pangrova.connector.api.metadata.SourceCatalogDeclaration(deployment,
-                descriptor.provider(), descriptor.properties(), descriptor.allowedTenants(),
-                descriptor.storageContract());
+        var catalog = processes.sourceDeclaration(CATALOG);
+        var deployment = catalog.deployment();
         var binding = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
-                .setConnectorProvider(descriptor.provider()).setCatalogName(CATALOG)
+                .setConnectorProvider(catalog.provider()).setCatalogName(CATALOG)
                 .setCatalogRevision(deployment.revision()).setCatalogIncarnationId(deployment.incarnation())
                 .setConfigurationFingerprint(
                         org.pangrova.protocol.catalog.CatalogDeploymentFingerprint.checksum(catalog))
                 .build();
         var key = new org.pangrova.connector.api.metadata.SourceTableKey(ProcessSecurityAuthority.TENANT,
                 new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "events"));
-        String registrationId;
-        try (var connection = processes.metadataDataSource().getConnection();
-                var query = connection.prepareStatement("""
-                        SELECT registration_id FROM external_source_registrations
-                        WHERE catalog_name=? AND tenant_id=? AND schema_name='db' AND table_name='events'
-                        """)) {
-            query.setString(1, CATALOG);
-            query.setString(2, ProcessSecurityAuthority.TENANT);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                registrationId = rows.getString(1);
-                assertThat(rows.next()).isFalse();
-            }
-        }
+        var current = processes.externalRegistration(CATALOG, "db", "events").orElseThrow().decode(catalog, key);
+        assertThat(current.payload()).containsExactly(payload);
+        assertThat(current.version()).isEqualTo(seed.snapshot());
+        var registrationId = current.registrationId();
         var meta = new ArrayList<MetadataReceipt>();
         var data = new ArrayList<MetadataReceipt>();
         var paths = new ArrayList<>(List.of(seed.path(), seed.schema()));
@@ -375,21 +357,12 @@ class IndependentExternalPaimonRegistrationE2ETest extends ContainerTestBase {
         }
     }
 
-    private static Optional<byte[]> registration(IndependentLocalProcesses processes) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var query = connection.prepareStatement("""
-                        SELECT payload FROM external_source_registrations
-                        WHERE catalog_name=? AND tenant_id=? AND schema_name='db' AND table_name='events'
-                        """)) {
-            query.setString(1, CATALOG);
-            query.setString(2, ProcessSecurityAuthority.TENANT);
-            try (var row = query.executeQuery()) {
-                if (!row.next()) return Optional.empty();
-                var payload = row.getBytes(1);
-                assertThat(row.next()).isFalse();
-                return Optional.of(payload);
-            }
-        }
+    private static Optional<byte[]> registration(IndependentLocalProcesses processes) throws Exception {
+        var catalog = processes.sourceDeclaration(CATALOG);
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(ProcessSecurityAuthority.TENANT,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "events"));
+        return processes.externalRegistration(CATALOG, "db", "events")
+                .map(original -> original.decode(catalog, key).payload());
     }
 
     private static void reject(IndependentLocalProcesses processes, String sql) throws Exception {

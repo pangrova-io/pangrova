@@ -73,9 +73,9 @@ runnable profile. Copy it to a local file and supply the deployment prerequisite
 | Setting | Required preparation |
 |---|---|
 | `coordinator.internal-auth-secret` / `worker.internal-auth-secret` | The same secret of at least 32 UTF-8 bytes, supplied through explicit YAML environment placeholders |
-| `metadata.jdbc-url`, `metadata.jdbc-username`, `metadata.jdbc-password` | A reachable PostgreSQL authority and an account allowed to initialize its schema |
-| `security.enabled`, `security.auth.type` | Configure authentication and provision the required authority; `NOOP` accepts unauthenticated users and is only for isolated development |
-| `tenant.enabled` | Keep `false` with `NOOP`; multi-tenancy requires a real authenticator and provisioned membership |
+| MetaServer | Configure a reachable MetaServer route and enrolled process identities with the [Coordinator credentials](../configuration/coordinator.md) |
+| `security.enabled`, `security.auth.type` | Configure client authentication and signed peer routing |
+| `tenant.enabled` | Enable tenant isolation and provision membership and role grants in MetaServer |
 | `worker.advertised-host` | A concrete non-loopback address reachable by the Coordinator and client |
 | `worker.shuffle.service.spill-directory` | An existing, writable absolute directory with space for the configured quota and headroom |
 | `indexing.enabled` | Defaults to `false`. Set `indexing.base-path` (or `PANGROVA_INDEX_BASE_PATH`) to a durable shared root and configure each Worker's artifact cache before enabling |

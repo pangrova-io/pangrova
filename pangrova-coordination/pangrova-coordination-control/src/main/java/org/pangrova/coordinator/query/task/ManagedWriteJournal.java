@@ -17,6 +17,13 @@ public interface ManagedWriteJournal {
         }
     }
 
+    /** A format owner must use the original Worker evidence and the recorded proposal. */
+    interface Original extends Prepared {
+        org.pangrova.connector.api.write.CommittedWrite commitOriginal(
+                org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval approval,
+                WriteCommitEntry entry);
+    }
+
     /** The storage owner confirms the original receipt, never a separately observed table head. */
     interface Prepared extends Publication {
         void requireCommitted();

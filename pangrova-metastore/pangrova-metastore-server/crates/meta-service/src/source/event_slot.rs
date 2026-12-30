@@ -53,7 +53,8 @@ pub(super) async fn read(
             Phase::Reserved => (P::Reserved, None),
             Phase::Started => (P::Started, None),
             Phase::Acknowledged(x) => (P::Acknowledged, Some(x.version_id)),
-            Phase::Verified(x) => (P::Verified, Some(x.version_id)),
+            Phase::Verified(x) | Phase::Publishing(x, _) | Phase::Published(x, _) =>
+                (P::Verified, Some(x.version_id)),
         };
         let observation = wire::RealtimeEventSlotObservation {
             selection: Some(request),

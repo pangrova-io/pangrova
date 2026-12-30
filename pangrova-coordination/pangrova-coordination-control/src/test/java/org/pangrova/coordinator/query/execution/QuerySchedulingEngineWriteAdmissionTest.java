@@ -25,7 +25,6 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.protocol.v2.WriteOutputBinding;
@@ -36,10 +35,10 @@ import org.pangrova.security.api.policy.Role;
 import org.pangrova.security.api.policy.UserRoleAssignment;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.testing.testkit.security.mask.InMemoryEnrichedColumnMaskStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.metadata.testinfra.CatalogPolicyRecords;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -167,16 +166,15 @@ class QuerySchedulingEngineWriteAdmissionTest extends ContainerTestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void currentPostgresRevocationBlocksOrdinaryAndGeneratedAllocation(boolean generated) throws Exception {
-        var dataSource = SharedPostgresContainer.migratedDataSource("write_admission");
-        var roles = new JdbcRoleStore(dataSource);
+    void currentGrantRevocationBlocksOrdinaryAndGeneratedAllocation(boolean generated) throws Exception {
+        var roles = new InMemoryRoleStore();
         roles.createRole(Role.of("writer"));
         roles.grantRoleToUser(UserRoleAssignment.of("alice", "writer"));
-        var grants = new JdbcGrantStore(dataSource);
+        var grants = new MutableGrantStore();
         grants.addGrant(PrivilegeGrant.of("writer", Privilege.INSERT, "TABLE", "catalog", "schema", "documents", null));
         var authority = new DynamicRbacAccessControl(grants, roles,
-                new RowLevelSecurityFilter(new JdbcRowPolicyStore(dataSource)),
-                new ColumnMaskingProcessor(new JdbcColumnMaskStore(dataSource)));
+                new RowLevelSecurityFilter(new CatalogPolicyRecords()),
+                new ColumnMaskingProcessor(new InMemoryEnrichedColumnMaskStore()));
         authority.checkCanInsertIntoTable(session("revoked").userIdentity(), "catalog", "schema", "documents");
         grants.revokeGrants("writer", Privilege.INSERT, "catalog", "schema", "documents");
 
@@ -185,7 +183,7 @@ class QuerySchedulingEngineWriteAdmissionTest extends ContainerTestBase {
                 fixture.observations.add(request);
                 authority.checkCanInsertIntoTable(session("revoked").userIdentity(),
                         request.table().catalog(), request.table().schema(), request.table().table());
-                throw new AssertionError("Revoked PostgreSQL grant must fail before receipt creation");
+                throw new AssertionError("Revoked role grant must fail before receipt creation");
             });
             assertThatThrownBy(() -> fixture.engine.ensureWriteContextRegistered(
                     session("revoked"), fixture.context()))

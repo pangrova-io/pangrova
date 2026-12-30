@@ -9,7 +9,7 @@ import java.util.UUID;
 
 /**
  * Proposed terminal evidence of the existing maintenance run, derived from
- * an exact private SDK candidate. Only the original PostgreSQL run and
+ * an exact private SDK candidate. Only the original MetaServer run and
  * accepted-publication transaction may make this evidence durable.
  */
 @Internal

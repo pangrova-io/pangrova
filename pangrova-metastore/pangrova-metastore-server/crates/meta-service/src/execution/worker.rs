@@ -15,10 +15,15 @@ fn digest(v: Vec<u8>) -> Result<[u8; 32], Status> {
 
 fn task_approval(
     root: &meta_protocol::command::MetaScopeRoute,
-    fields: [Vec<u8>; 8],
+    fields: [Vec<u8>; 13],
 ) -> Result<(Option<SignedReadTaskApproval>, Vec<u8>), ReadFailure> {
-    let [table_free, iceberg, quality, write, external, embedding, paimon, materialization] =
+    let [table_free, iceberg, quality, write, external, embedding, paimon, materialization, event, ordinary, remote, cdc, paimon_read] =
         fields;
+    let read = !paimon_read.is_empty();
+    let ingestion = !cdc.is_empty();
+    let shuffle = !remote.is_empty();
+    let lance_ordinary = !ordinary.is_empty();
+    let realtime = !event.is_empty();
     let refresh = !materialization.is_empty();
     let append = !paimon.is_empty();
     let managed = !iceberg.is_empty();
@@ -35,6 +40,11 @@ fn task_approval(
         embedding,
         paimon,
         materialization,
+        event,
+        ordinary,
+        remote,
+        cdc,
+        paimon_read,
     ]
     .into_iter()
     .filter(|v| !v.is_empty());
@@ -56,8 +66,13 @@ fn task_approval(
     if signed.is_iceberg() != managed
         || signed.is_quality() != child
         || signed.is_insert() != insert
+        || signed.is_iceberg_cdc() != ingestion
+        || signed.is_remote_shuffle() != shuffle
+        || signed.is_lance_ordinary() != lance_ordinary
+        || signed.is_realtime_event() != realtime
         || signed.is_materialization() != refresh
         || signed.is_paimon() != append
+        || signed.is_paimon_read() != read
         || signed.is_external_lance() != lance
         || signed.is_embedding() != model
     {
@@ -114,10 +129,15 @@ impl ExecutionOwnerService {
                 w.quality_read_approval,
                 w.iceberg_write_approval,
                 w.external_lance_read_approval,
-                w.embedding_approval, w.paimon_write_approval,w.materialization_approval],
+                w.embedding_approval, w.paimon_write_approval,w.materialization_approval, w.realtime_event_approval, w.lance_ordinary_approval, w.remote_shuffle_approval,w.iceberg_cdc_approval, w.paimon_read_approval],
             )?;
-            let mut digests: [Vec<u8>; 8] = Default::default();
+            let mut digests: [Vec<u8>; 13] = Default::default();
             let slot = match approval.as_ref() {
+                Some(a) if a.is_paimon_read() => 12,
+                Some(a) if a.is_iceberg_cdc() => 11,
+                Some(a) if a.is_remote_shuffle() => 10,
+                Some(a) if a.is_lance_ordinary()=>9,
+                Some(a) if a.is_realtime_event() => 8,
                 Some(a) if a.is_materialization()=>7,
                 Some(a) if a.is_paimon() => 6,
                 Some(a) if a.is_embedding() => 5,
@@ -130,7 +150,8 @@ impl ExecutionOwnerService {
             digests[slot] = approval_digest;
             let [table_free_approval_sha256, iceberg_read_approval_sha256, quality_read_approval_sha256,
                 iceberg_write_approval_sha256, external_lance_read_approval_sha256,
-                embedding_approval_sha256, paimon_write_approval_sha256,materialization_approval_sha256] = digests;
+                embedding_approval_sha256, paimon_write_approval_sha256,materialization_approval_sha256,realtime_event_approval_sha256,lance_ordinary_approval_sha256,
+                remote_shuffle_approval_sha256,iceberg_cdc_approval_sha256, paimon_read_approval_sha256] = digests;
             // The state machine takes ownership of the task and its canonical
             // attempt body. Only these fixed-width fields are echoed.
             let WorkerExecutionProofIntent {
@@ -176,6 +197,11 @@ impl ExecutionOwnerService {
                 embedding_approval_sha256,
                 paimon_write_approval_sha256,
                 materialization_approval_sha256,
+                realtime_event_approval_sha256,
+                lance_ordinary_approval_sha256,
+                remote_shuffle_approval_sha256,
+                iceberg_cdc_approval_sha256,
+                paimon_read_approval_sha256,
                 iceberg_write_head: v.selected.write_head.map(|h| wire::IcebergWriteHead {
                     canonical_metadata_ref: h.canonical_metadata_ref,
                     table_location: h.table_location,
@@ -212,378 +238,56 @@ mod tests {
             directory_revision: 2,
             authority_epoch: 3,
         };
-        let mut refresh: [Vec<u8>; 8] = Default::default();
-        refresh[7] = b"\xffMAT".to_vec();
-        assert!(task_approval(&root, refresh.clone())
-            .unwrap()
-            .0
-            .unwrap()
-            .is_materialization());
-        for other in 0..7 {
-            let mut wrong = refresh.clone();
-            wrong.swap(7, other);
-            assert!(task_approval(&root, wrong.clone()).is_err());
-            wrong[7] = refresh[7].clone();
-            assert!(task_approval(&root, wrong).is_err());
-        }
-        let external = b"\xffLXR".to_vec();
-        let paimon = b"\xffPWR".to_vec();
-        let mut fields: [Vec<u8>; 8] = Default::default();
-        fields[6] = paimon.clone();
-        let (signed, hash) = task_approval(&root, fields.clone()).unwrap();
-        assert_eq!(hash, Sha256::digest(&paimon).to_vec());
-        assert!(signed.unwrap().is_paimon());
-        for other in 0..6 {
-            let mut wrong = fields.clone();
-            wrong[other] = vec![1];
-            assert!(task_approval(&root, wrong).is_err());
-            let mut moved = fields.clone();
-            moved.swap(6, other);
-            assert!(task_approval(&root, moved).is_err());
-        }
-        let model = b"\xffEMB".to_vec();
-        let (signed, digest) = task_approval(
-            &root,
-            [
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                model.clone(),
-                vec![],
-                vec![],
-            ],
-        )
-        .unwrap();
-        assert!(signed.unwrap().is_embedding());
-        assert_eq!(digest, Sha256::digest(&model).to_vec());
-        for other in [
-            vec![1],
-            b"\xffIWR".to_vec(),
-            b"\xffQUA".to_vec(),
-            b"\xffICE".to_vec(),
-            external.clone(),
-        ] {
-            assert!(task_approval(
-                &root,
-                [
-                    vec![],
-                    vec![],
-                    vec![],
-                    vec![],
-                    vec![],
-                    other,
-                    vec![],
-                    vec![]
-                ]
-            )
-            .is_err());
-        }
-        assert!(task_approval(
-            &root,
-            [
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                external.clone(),
-                model.clone(),
-                vec![],
-                vec![]
-            ]
-        )
-        .is_err());
-        assert!(task_approval(
-            &root,
-            [
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                model.clone(),
-                vec![],
-                vec![],
-                vec![]
-            ]
-        )
-        .is_err());
-        assert!(task_approval(
-            &root,
-            [
-                model.clone(),
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![]
-            ]
-        )
-        .is_err());
-        assert!(task_approval(
-            &root,
-            [
-                vec![1],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                model.clone(),
-                vec![],
-                vec![]
-            ]
-        )
-        .is_err());
-        let (selected, digest) = task_approval(
-            &root,
-            [
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                external.clone(),
-                vec![],
-                vec![],
-                vec![],
-            ],
-        )
-        .unwrap();
-        assert!(selected.unwrap().is_external_lance());
-        assert_eq!(digest, Sha256::digest(&external).to_vec());
-        assert!(task_approval(
-            &root,
-            [
-                external.clone(),
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![]
-            ]
-        )
-        .is_err());
-        for other in [
-            vec![1],
-            b"\xffIWR".to_vec(),
-            b"\xffQUA".to_vec(),
-            b"\xffICE".to_vec(),
-        ] {
-            assert!(task_approval(
-                &root,
-                [
-                    vec![],
-                    vec![],
-                    vec![],
-                    vec![],
-                    other.clone(),
-                    vec![],
-                    vec![],
-                    vec![]
-                ]
-            )
-            .is_err());
-            assert!(task_approval(
-                &root,
-                [
-                    other,
-                    vec![],
-                    vec![],
-                    vec![],
-                    external.clone(),
-                    vec![],
-                    vec![],
-                    vec![]
-                ]
-            )
-            .is_err());
-        }
-        let write = b"\xffIWR".to_vec();
-        let (proof, digest) = task_approval(
-            &root,
-            [
-                vec![],
-                vec![],
-                vec![],
-                write.clone(),
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-            ],
-        )
-        .unwrap();
-        assert!(proof.unwrap().is_insert());
-        assert_eq!(digest, Sha256::digest(&write).to_vec());
-        for other in [vec![1], b"\xffQUA".to_vec(), b"\xffICE".to_vec()] {
-            assert!(task_approval(
-                &root,
-                [
-                    vec![],
-                    vec![],
-                    vec![],
-                    other.clone(),
-                    vec![],
-                    vec![],
-                    vec![],
-                    vec![]
-                ]
-            )
-            .is_err());
-            assert!(task_approval(
-                &root,
-                [
-                    other,
-                    vec![],
-                    vec![],
-                    write.clone(),
-                    vec![],
-                    vec![],
-                    vec![],
-                    vec![]
-                ]
-            )
-            .is_err());
-        }
-        assert!(task_approval(
-            &root,
-            [
-                write,
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![]
-            ]
-        )
-        .is_err());
-        let (old, hash) = task_approval(
-            &root,
-            [
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-            ],
-        )
-        .unwrap();
-        let marker = b"\xffICE".to_vec();
-        assert!(task_approval(
-            &root,
-            [
-                marker.clone(),
-                Vec::new(),
-                Vec::new(),
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![]
-            ]
-        )
-        .is_err());
-        assert!(task_approval(
-            &root,
-            [
-                vec![1],
-                marker.clone(),
-                Vec::new(),
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![]
-            ]
-        )
-        .is_err());
-        assert!(task_approval(
-            &root,
-            [
-                Vec::new(),
-                vec![1],
-                Vec::new(),
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![]
-            ]
-        )
-        .is_err());
-        assert!(task_approval(
-            &root,
-            [
-                Vec::new(),
-                marker,
-                Vec::new(),
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![]
-            ]
-        )
-        .unwrap()
-        .0
-        .unwrap()
-        .is_iceberg());
-        let quality = b"\xffQUA".to_vec();
-        let (signed, hash_quality) = task_approval(
-            &root,
-            [
-                vec![],
-                vec![],
-                quality.clone(),
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-            ],
-        )
-        .unwrap();
-        assert!(signed.unwrap().is_quality());
-        assert_eq!(hash_quality, Sha256::digest(&quality).to_vec());
-        for (plain, ice, child) in [
-            (vec![1], vec![], quality.clone()),
-            (vec![], b"\xffICE".to_vec(), quality.clone()),
-            (vec![], quality.clone(), vec![]),
-            (quality, vec![], vec![]),
-            (vec![], vec![], b"\xffICE".to_vec()),
-            (vec![], vec![], vec![1]),
-        ] {
-            assert!(task_approval(
-                &root,
-                [plain, ice, child, vec![], vec![], vec![], vec![], vec![]]
-            )
-            .is_err());
-        }
+        // Each marker may occupy just its own field. Cover every pair, including
+        // a repeated marker and a different valid marker in the second slot.
+        let markers: [&[u8]; 13] = [
+            &[1], b"\xffICE", b"\xffQUA", b"\xffIWR", b"\xffLXR", b"\xffEMB",
+            b"\xffPWR", b"\xffMAT", b"\xffEVT", b"\xffLOR", b"\xffSHF", b"\xffCDC", b"\xffPRD",
+        ];
+        let (old, hash) = task_approval(&root, Default::default()).unwrap();
         assert!(old.is_none() && hash.is_empty());
+        for (slot, marker) in markers.iter().enumerate() {
+            let mut fields: [Vec<u8>; 13] = Default::default();
+            fields[slot] = marker.to_vec();
+            let (signed, hash) = task_approval(&root, fields.clone()).unwrap();
+            let selected = signed.unwrap();
+            assert_eq!(hash, Sha256::digest(marker).to_vec());
+            assert_eq!(selected.raw.as_slice(), *marker);
+            let purposes = [
+                selected.is_iceberg(),
+                selected.is_quality(),
+                selected.is_insert(),
+                selected.is_external_lance(),
+                selected.is_embedding(),
+                selected.is_paimon(),
+                selected.is_materialization(),
+                selected.is_realtime_event(),
+                selected.is_lance_ordinary(),
+                selected.is_remote_shuffle(),
+                selected.is_iceberg_cdc(),
+                selected.is_paimon_read(),
+            ];
+            for (index, active) in purposes.into_iter().enumerate() {
+                assert_eq!(active, slot == index + 1);
+            }
+            for (other, second) in markers.iter().enumerate() {
+                if other == slot {
+                    continue;
+                }
+                let mut wrong = fields.clone();
+                wrong.swap(slot, other);
+                assert!(task_approval(&root, wrong.clone()).is_err());
+                wrong[slot] = marker.to_vec();
+                assert!(task_approval(&root, wrong.clone()).is_err());
+                wrong[other] = second.to_vec();
+                assert!(task_approval(&root, wrong).is_err());
+            }
+        }
         for size in [1, SignedReadTaskApproval::MAX_BYTES] {
             let raw = vec![5; size];
-            let (signed, hash) = task_approval(
-                &root,
-                [
-                    raw.clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    vec![],
-                    vec![],
-                    vec![],
-                    vec![],
-                    vec![],
-                ],
-            )
-            .unwrap();
+            let mut fields: [Vec<u8>; 13] = Default::default();
+            fields[0] = raw.clone();
+            let (signed, hash) = task_approval(&root, fields).unwrap();
             let signed = signed.unwrap();
             assert_eq!(signed.raw, raw);
             assert_eq!(hash, Sha256::digest(&raw).to_vec());
@@ -592,20 +296,10 @@ mod tests {
                 root
             );
         }
+        let mut oversized: [Vec<u8>; 13] = Default::default();
+        oversized[0] = vec![1; SignedReadTaskApproval::MAX_BYTES + 1];
         assert!(matches!(
-            task_approval(
-                &root,
-                [
-                    vec![1; SignedReadTaskApproval::MAX_BYTES + 1],
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    vec![],
-                    vec![],
-                    vec![]
-                ]
-            ),
+            task_approval(&root, oversized),
             Err(ReadFailure::PermissionDenied)
         ));
     }

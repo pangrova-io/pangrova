@@ -49,8 +49,6 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.parser.api.ast.statement.DescribeTableStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryStateMachine;
@@ -64,7 +62,6 @@ import org.pangrova.security.api.policy.UserRoleAssignment;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.mask.InMemoryEnrichedColumnMaskStore;
 import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
 import org.pangrova.testing.testkit.security.policy.StaticGrantStore;
@@ -86,13 +83,12 @@ import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
-import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.coordinator.result.CoordinatorResultTestAccess.streamedRoot;
 
-/** Actual SQL dispatcher, PostgreSQL owner/deployment authority, three official SDKs and the Arrow result writer. */
+/** Actual SQL dispatcher, explicit catalog deployments, three official SDKs and the Arrow result writer. */
 @Tag("integration")
 class DescribeExtendedSdkIntegrationTest {
     private static final String FILE = FileColumnDeclaration.COLUMN_PREFIX;
@@ -113,16 +109,14 @@ class DescribeExtendedSdkIntegrationTest {
 
     @Test
     void describePreservesLegacyContractAndExtendsOnlyExactAuthorizedFileDeclarations() throws Exception {
-        verify(MigratedPostgres.create(), warehouse);
-    }
-
-    private static void verify(DataSource db, Path warehouse) throws Exception {
         Path ice = Files.createDirectory(warehouse.resolve("iceberg"));
         Path pai = Files.createDirectory(warehouse.resolve("paimon"));
-        var directory = new PostgresCatalogDeploymentRepository(db);
+        var directory = new org.pangrova.coordinator.testinfra.TestCatalogDeployments();
         directory.saveCatalogDescriptor(descriptor("ice", "iceberg", ice, Map.of("type", "hadoop")));
         directory.saveCatalogDescriptor(descriptor("pai", "paimon", pai, Map.of("cache-enabled", "false")));
-        try (var lance = LanceHistoricalReadFixture.openFile(db, warehouse.resolve("lance"),
+        Path lanceRoot = warehouse.resolve("lance");
+        directory.saveCatalogDescriptor(descriptor("lance_schema", "lance", lanceRoot, Map.of()));
+        try (var lance = LanceHistoricalReadFixture.openFile(lanceRoot,
                     name -> CatalogExecutionBindingFactory.from(
                             directory.getCatalogDescriptor(name).orElseThrow()).toByteArray());
                 var iceSdk = new HadoopCatalog(new Configuration(), ice.toString());
@@ -131,7 +125,7 @@ class DescribeExtendedSdkIntegrationTest {
                 var results = new Results()) {
             var iceberg = new IcebergMetadata(iceSdk, "ice");
             var paimon = new PaimonMetadata(paiSdk, "pai", splitRegistry);
-            var registry = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)), directory,
+            var registry = new CatalogRegistry(org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(), directory,
                     descriptor -> new MetadataFixtureHandle(descriptor, switch (descriptor.provider()) {
                             case "iceberg" -> ignored -> iceberg;
                             case "paimon" -> ignored -> paimon;

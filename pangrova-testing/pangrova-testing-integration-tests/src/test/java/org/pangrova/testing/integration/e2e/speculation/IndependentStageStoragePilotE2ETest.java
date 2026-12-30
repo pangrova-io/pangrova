@@ -19,13 +19,6 @@ import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.common.enums.StageImportState;
 import org.pangrova.common.client.enums.ResultProtocol;
-import org.pangrova.file.api.enums.FileSpaceType;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 
@@ -49,27 +42,19 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
         processes.startSecondWorker();
         assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                 processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
-        var db = processes.metadataDataSource();
-        var profiles = new JdbcStorageProfileRegistry(db);
-        assertThat(profiles.createIfAbsent(storage.sourceProfile())).isTrue();
-        var grants = new JdbcGrantStore(db);
-        for (Privilege privilege : Set.of(Privilege.READ_STORAGE_PROFILE, Privilege.VIEW_STORAGE_PROFILE)) {
-            grants.addGrant(PrivilegeGrant.of("spec_process_operator", privilege, "STORAGE_PROFILE",
-                    IndependentStageStorage.PROFILE, null, null, null));
-        }
+        var files = processes.stageAuthority();
+        files.profile(storage.sourceProfile(), "spec_process_operator");
         processes.command("CREATE EXTERNAL STAGE spec_catalog.default.landing URL = '"
                 + storage.stageLocation() + "' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE + "'",
                 ResultProtocol.GRPC_TLS);
-        var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE,
-                "spec_catalog", "default", "landing").orElseThrow();
+        var stage = files.stage("landing");
         processes.command("CREATE CATALOG lance_pilot WITH ('connector'='lance','warehouse'='"
                 + processes.warehouse().resolve("lance").toString().replace("'", "''") + "')",
                 ResultProtocol.GRPC_TLS);
         processes.command("CREATE SCHEMA IF NOT EXISTS lance_pilot.default", ResultProtocol.GRPC_TLS);
         processes.command("CREATE TABLE lance_pilot.default.imported (attachment FILE MANAGED)",
                 ResultProtocol.GRPC_TLS);
-        var destination = new JdbcTableControlStore(db).find("lance_pilot", "default", "imported")
-                .orElseThrow();
+        var destination = files.target("lance_pilot", "imported");
         return new Deployment(stage.id(), destination.tableId());
     }
 

@@ -53,6 +53,29 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
             var manual = MetaQualityRead.current(state, states);
             var counted = requireSelection(session.sourceSnapshots(), selected.name(), selected.snapshot(),
                     manual.map(plan -> plan.request()));
+            if (org.pangrova.connector.api.enums.ConnectorFormat.PAIMON.formatName()
+                    .equals(selected.identity().format())) {
+                var binding = source.readBinding().orElseThrow();
+                if (manual.isPresent() || counted.isPresent() || source.stableRowId()
+                        || source.constraint() == org.pangrova.connector.api.metadata.Constraint.NONE
+                        || !source.constraint().getDomains().isEmpty()
+                        || !source.tableColumns().equals(binding.declaration().requireExactDeclaration().columns())) {
+                    throw new SecurityException("Paimon requires its complete selected foreground read");
+                }
+                var access = catalogs.read(selected.tenant(), selected.principal());
+                var original = catalogs.paimon().orElseThrow().prepare(catalogs, access,
+                        new org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection(binding, selected));
+                var split = original.submissionSplit();
+                var prepared = QuerySplit.fromScanMetadata(split, List.of(original.member().uri()),
+                        original.member().bytes(), split.getFileDetail().getPhysicalFileScan().getPhysicalRows());
+                return new SelectedSplit(prepared, raw -> {
+                    if (states.apply(session.queryId()) != state || owner.isClosed() || raw.length == 0) {
+                        throw new SecurityException("Paimon stage lost its issuing query");
+                    }
+                    state.bindSelectedReadPlan(owner, new MetaPaimonReadEvidence(catalogs, selected,
+                            Sha256Digests.sha256Hex(raw), split, Math.toIntExact(original.candidate().ordinal()), revision));
+                });
+            }
             if (org.pangrova.connector.api.enums.ConnectorFormat.LANCE.formatName()
                     .equals(selected.identity().format())) {
                 if (manual.isPresent() || counted.isPresent() || source.stableRowId()

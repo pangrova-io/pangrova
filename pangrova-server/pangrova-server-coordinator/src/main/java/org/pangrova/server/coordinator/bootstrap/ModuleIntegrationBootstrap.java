@@ -173,11 +173,12 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     synchronized void installStreamDiscovery(CoordinatorMetaRuntime runtime,
-            Supplier<java.util.OptionalLong> term, MetaSourceObjects objects) {
+            Supplier<java.util.OptionalLong> term, MetaSourceObjects objects,
+            MetaScheduledCdc scheduled, QueryBootstrap query) {
         if (closing || closed || maintenanceLeader || streamDiscovery != null) {
             throw new IllegalStateException("Stream discovery ownership is already established");
         }
-        streamDiscovery = new MetaStreamDiscovery(runtime, term, objects);
+        streamDiscovery = new MetaStreamDiscovery(runtime, term, objects, query.cdcWork(scheduled));
     }
 
     private void startMaintenanceSchedule() {
@@ -289,25 +290,31 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         this.tableLease = java.util.Objects.requireNonNull(lease, "table maintenance lease");
     }
 
-    void startIndexQuery(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,
+    void startIndexQuery(org.pangrova.persistence.indexing.api.metadata.IndexQueryMetadata metadataStore,
                          org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
                          GenerationJobStore artifactBuildStore) {
+        var catalogs = java.util.Objects.requireNonNull(getCatalogRegistry(), "catalogRegistry");
+        var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(catalogs);
+        var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation();
         try {
-            var catalogs = java.util.Objects.requireNonNull(getCatalogRegistry(), "catalogRegistry");
-            var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(catalogs);
-            var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation();
             var snapshotValidator = new org.pangrova.coordinator.indexing.ddl.ArtifactSnapshotPinValidator(
                     artifactBuildStore, catalogs,
                     session -> accessors.forSession(session).resolveSnapshotPinProvider(), compilation);
-            indexQueryBootstrap = new IndexQueryBootstrap(
-                    metadataStore, metricsProvider, INDEX_EVAL_TIMEOUT_MS, 0,
-                    catalogs, snapshotValidator::validate, compilation::close);
-            LOG.info("Phase: index-query — initialized (query-only split filter)");
-        } catch (Exception e) {
-            LOG.warn("event=index_query_start_failed error={} action=skip_index_filtering",
-                    e.getMessage(), e);
-            indexQueryBootstrap = null;
+            startIndexQuery(metadataStore, metricsProvider, snapshotValidator::validate, compilation::close);
+        } catch (RuntimeException failure) {
+            compilation.close();
+            throw failure;
         }
+    }
+
+    void startIndexQuery(org.pangrova.persistence.indexing.api.metadata.IndexQueryMetadata metadataStore,
+                         org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
+                         java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> validatePin,
+                         Runnable closeCompilation) {
+        if (indexQueryBootstrap != null) throw new IllegalStateException("Index query already initialized");
+        indexQueryBootstrap = new IndexQueryBootstrap(metadataStore, metricsProvider, INDEX_EVAL_TIMEOUT_MS, 0,
+                getCatalogRegistry(), validatePin, closeCompilation);
+        LOG.info("Phase: index-query — initialized (query-only split filter)");
     }
 
     void startIndexing(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,

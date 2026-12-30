@@ -125,7 +125,7 @@ macro_rules! typed_tag_pattern {
         $lit
     };
     (dynamic) => {
-        22..=31 | 37 | 40..=46 | 48..=61 | 63..=66
+        22..=31 | 37 | 40..=46 | 48..=61 | 63..=72 | 74..=76 | 78
     };
 }
 
@@ -603,6 +603,17 @@ typed_command_table! {
         recovery: Ok(None),
         bootstrap: metadata::root_group_bootstrap_phase(command),
     },
+    Shuffle(crate::shuffle::registration::ShuffleCommand) {
+        tag: 39,
+        features_check: true,
+        features: crate::shuffle::registration::REQUIRED_FEATURES,
+        activation: command.activation_version,
+        decode: Self::Shuffle(crate::shuffle::registration::ShuffleCommand::decode_payload(raw, activation_version, max_sub)?),
+        reserved: Ok(ReservedClass::Ordinary),
+        dispatch: Some(&mut command.observed_at),
+        recovery: Ok(None),
+        bootstrap: None,
+    },
     TaskWindow(crate::task::window::TaskWindowCommand) {
         tag: 38,
         features_check: true,
@@ -649,10 +660,25 @@ pub enum TypedResponse {
     QualityResultEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
+    GeneratedPublicationEntered {
+        receipt: crate::source::publication::SourceAuthorityReceipt,
+    },
     MaterializationEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
+    EventPublicationEntered {
+        receipt: crate::source::publication::SourceAuthorityReceipt,
+    },
     EventSlotEntered {
+        receipt: crate::source::publication::SourceAuthorityReceipt,
+    },
+    PaimonPublicationEntered {
+        receipt: crate::source::publication::SourceAuthorityReceipt,
+    },
+    TrainingDatasetEntered {
+        receipt: crate::source::publication::SourceAuthorityReceipt,
+    },
+    LanceOrdinarySlotEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
     StreamEntered {
@@ -717,6 +743,8 @@ pub enum TypedResponse {
     ControlApplied {
         applied_revision: u64,
     },
+    Shuffle(Box<crate::shuffle::record::Receipt>),
+    ShuffleRejected(crate::shuffle::record::Refusal),
     TaskWindow(crate::task::window::TaskWindowReceipt),
     TaskWindowRejected {
         operation_id: Vec<u8>,
@@ -872,7 +900,7 @@ mod tests {
     fn every_variant_has_unique_tag_and_declared_feature_mapping() {
         use std::collections::BTreeSet;
         let catalog = metadata_catalog();
-        assert_eq!(catalog.len(), 20);
+        assert_eq!(catalog.len(), 21);
         let names: BTreeSet<_> = catalog.iter().map(|entry| entry.variant).collect();
         assert_eq!(names.len(), catalog.len());
         let mut fixed = BTreeSet::new();
@@ -914,7 +942,7 @@ mod tests {
                 assert!(entry.required_features.is_none());
             }
         }
-        assert_eq!(feature_variants, 19);
+        assert_eq!(feature_variants, 20);
         assert!(catalog.iter().any(
             |entry| entry.variant == "SourceAuthority" && entry.tag == CommandTagSpec::Dynamic
         ));
@@ -930,7 +958,7 @@ mod tests {
             ),
             Err(CodecError::Feature)
         );
-        for tag in (49u16..=61).chain(63..=66) {
+        for tag in (49u16..=61).chain(63..=72).chain(74..=76).chain([78]) {
             assert_eq!(
                 TypedCommand::decode_payload(
                     &tag.to_be_bytes(),

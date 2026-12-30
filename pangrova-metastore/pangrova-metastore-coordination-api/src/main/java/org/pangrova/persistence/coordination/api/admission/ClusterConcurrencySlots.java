@@ -7,7 +7,7 @@ import java.util.Objects;
 /**
  * Atomic live query reservations. Tenant observations cannot substitute for this authority.
  * Query identifiers must belong to the issuing query authority and never be reused after its
- * physical lifetime closes. A JDBC reservation survives this object's/process's replacement;
+ * physical lifetime closes. A durable reservation survives this object's/process's replacement;
  * the in-memory implementation supplies process-local semantics only.
  */
 @Experimental

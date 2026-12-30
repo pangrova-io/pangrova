@@ -97,6 +97,34 @@ class IcebergRelease:
             raise ValueError(f"{role} Iceberg publisher checksum mismatch: {artifact.name}")
 
 
+# Inspect the host closure only. Isolated connector drivers are selected and
+# verified separately by the connector's own installation policy.
+RETIRED_STORAGE = re.compile(
+    r"org/pangrova/persistence/(?:jdbc/|[^/]+/postgresql/)"
+    r"|org/postgresql/Driver[.]class$|com/zaxxer/hikari/HikariDataSource[.]class$"
+    r"|org/flywaydb/core/Flyway[.]class$|META-INF/pangrova/schema-migrations[.]tsv$"
+)
+
+
+def host_member(role, source, member):
+    path = member.split("/", 3)[-1] if member.startswith("META-INF/versions/") else member
+    if RETIRED_STORAGE.match(path):
+        raise ValueError(f"Retired internal storage in {role} runtime {source.name}: {member}")
+    return path
+
+
+def inspect_executables(project):
+    # These shaded jars bypass the role inventories. Docker and archive
+    # assembly separately require exactly one executable for each process.
+    for module in ("pangrova-client/pangrova-client-cli", "pangrova-shuffle/pangrova-shuffle-service"):
+        target = project / module / "target"
+        artifact = target.parent.name
+        for source in target.glob(f"{artifact}-*-exec.jar"):
+            with ZipFile(source) as jar:
+                for member in jar.namelist():
+                    host_member(artifact, source, member)
+
+
 class RoleContents:
     """Owners of Pangrova packages, module names and SPI registrations in one process."""
 
@@ -118,9 +146,7 @@ def check_contents(role, source, application, contents):
             raise ValueError(f"Missing {role} process entry point in {source.name}")
         contains_engine_classes = False
         for member in jar.namelist():
-            path = member
-            if member.startswith("META-INF/versions/"):
-                path = member.split("/", 3)[-1]
+            path = host_member(role, source, member)
             if path.endswith(".class") and path.startswith(EXCLUDED_PACKAGES[role]):
                 raise ValueError(f"Unexpected {role} runtime class in {source.name}: {member}")
             if path.startswith("org/pangrova/") and path.endswith(".class"):
@@ -1264,6 +1290,7 @@ def install_selected_connector_roles(project, library, selected):
 def stage(project, library, qualify_lance=False, install_lance=False, qualify_paimon=False,
           qualify_iceberg=False, qualify_catalogs=False, install_iceberg=False, install_paimon=False):
     iceberg = IcebergRelease(project)
+    inspect_executables(project)
     library.mkdir(parents=True, exist_ok=True)
     for role, module in ROLES.items():
         target = project / module / "target"

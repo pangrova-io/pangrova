@@ -28,6 +28,21 @@ pub(in crate::source) fn append_parent(
     namespace: &str,
     table: &str,
 ) -> io::Result<Option<ManagedPaimonSchemaRead>> {
+    current_parent(selected, tenant, principal, catalog_name, incarnation, revision,
+        namespace, table, PaimonSchemaPurpose::Append)
+}
+
+pub(in crate::source) fn current_parent(
+    selected: &mut Selected<'_, '_>,
+    tenant: &str,
+    principal: &str,
+    catalog_name: &str,
+    incarnation: &str,
+    revision: u64,
+    namespace: &str,
+    table: &str,
+    purpose: PaimonSchemaPurpose,
+) -> io::Result<Option<ManagedPaimonSchemaRead>> {
     let key = catalog_current_key(selected.generation, catalog_name).map_err(err)?;
     let Some(CatalogCell::Current(catalog)) = selected.catalog(key)? else {
         return Ok(None);
@@ -53,7 +68,8 @@ pub(in crate::source) fn append_parent(
         &privileges,
         namespace,
         table,
-        PaimonSchemaPurpose::Append,
+        &owned.direct_roles,
+        purpose,
     )
 }
 
@@ -64,11 +80,12 @@ pub(in crate::source) fn authorized(
     privileges: &ScopePrivileges<'_>,
     namespace: &str,
     table: &str,
+    subject: &meta_protocol::source::acl::DirectRoleAssignments,
     purpose: PaimonSchemaPurpose,
 ) -> io::Result<Option<ManagedPaimonSchemaRead>> {
     // Name-only grants cannot follow a different table UUID into a reused name.
     let required: &[&str] = match purpose {
-        PaimonSchemaPurpose::Describe => &["SELECT"],
+        PaimonSchemaPurpose::Read | PaimonSchemaPurpose::Dataset(_) | PaimonSchemaPurpose::Describe | PaimonSchemaPurpose::Publication { .. } => &["SELECT"],
         PaimonSchemaPurpose::Alter => &["ALTER"],
         PaimonSchemaPurpose::Append => &["SELECT", "ALTER", "INSERT"],
     };
@@ -92,7 +109,69 @@ pub(in crate::source) fn authorized(
         schema: namespace.to_owned(),
         table: table.to_owned(),
     };
-    resolve(selected, catalog, &target, revision)
+    let Some(mut value) = resolve(selected, catalog, &target, revision)? else {
+        return Ok(None);
+    };
+    if let PaimonSchemaPurpose::Publication {
+        table_uuid,
+        authorization_revision,
+        ordinal,
+        reference,
+        retained,
+    } = purpose
+    {
+        if value.declaration.uuid != table_uuid || revision != authorization_revision {
+            return Ok(None);
+        }
+        let Some(page) = publication(selected, &value, ordinal, Some(reference), retained)? else {
+            return Ok(None);
+        };
+        value.publication = Some(page);
+    } else if let PaimonSchemaPurpose::Dataset(snapshot) = purpose {
+        let Some(summary) = publication(selected, &value, 0, None, Some(snapshot))? else {
+            return Ok(None);
+        };
+        value.publication = Some(summary);
+    } else if !unpublished(selected, &value.declaration.uuid)? {
+        if purpose == PaimonSchemaPurpose::Alter || selected.exhausted {
+            return Ok(None);
+        }
+        let Some(summary) = publication(selected, &value, 0, None, None)? else {
+            return Ok(None);
+        };
+        value.publication = Some(summary);
+    }
+    if matches!(purpose, PaimonSchemaPurpose::Read | PaimonSchemaPurpose::Dataset(_)
+        | PaimonSchemaPurpose::Publication { retained: Some(_), .. }) {
+        let id = AclIdentity::PaimonRead(target.clone(), catalog.incarnation.clone());
+        let Some(AclCell::PaimonRead(p)) = selected.acl(id)? else {
+            return Ok(None);
+        };
+        if value.publication.is_none()
+            || p.table != target
+            || p.claimed != Some((value.declaration.uuid, value.schema_sha256))
+            || p.catalog_revision != catalog.revision
+            || p.catalog_incarnation != catalog.incarnation
+            || p.authorization_revision != revision
+            || p.principal != subject.principal
+            || p.direct_roles != subject.roles
+            || p.fingerprint != value.fingerprint
+            || selected.exhausted
+        {
+            return Ok(None);
+        }
+        value.raw_read = true;
+    }
+    Ok(Some(value))
+}
+
+pub(in crate::source) fn unpublished(
+    selected: &mut Selected<'_, '_>,
+    uuid: &[u8; 16],
+) -> io::Result<bool> {
+    let key = meta_protocol::source::paimon::publication::head_key(selected.generation, uuid)
+        .map_err(err)?;
+    Ok(selected.source(key)?.is_none() && !selected.exhausted)
 }
 
 /// After the caller verifies privileges in this cut, resolve the exact name
@@ -175,6 +254,8 @@ pub(in crate::source) fn resolve(
             ),
         };
     Ok(Some(ManagedPaimonSchemaRead {
+        raw_read: false,
+        publication: None,
         schema_revision,
         declaration,
         declaration_sha256,
@@ -185,6 +266,156 @@ pub(in crate::source) fn resolve(
         schema_json,
         authorization_revision,
     }))
+}
+
+/// Every continuation re-enters the target ACL and selects its own same-cut
+/// immutable request chunk and object references, never a current provider key.
+fn publication(
+    selected: &mut Selected<'_, '_>,
+    schema: &ManagedPaimonSchemaRead,
+    ordinal: u32,
+    reference: Option<[u8; 16]>,
+    retained: Option<u64>,
+) -> io::Result<Option<meta_protocol::source::paimon::publication::Page>> {
+    use meta_protocol::source::paimon::publication::{self as model, Action, Page};
+    let g = selected.generation;
+    let d = &schema.declaration;
+    let key = model::head_key(g, &d.uuid).map_err(err)?;
+    let Some((point, SourceCell::PaimonPointer(pointer))) =
+        selected.table_cell::<SourceCell>(key)?
+    else {
+        return Ok(None);
+    };
+    let snapshot = retained.unwrap_or(pointer.snapshot);
+    if snapshot == 0 || snapshot > pointer.snapshot || pointer.uuid != d.uuid {
+        return Ok(None);
+    }
+    let key = model::version_key(g, &d.uuid, snapshot).map_err(err)?;
+    let Some((applied, head)) = selected.table_cell::<SourceCell>(key)? else {
+        return Ok(None);
+    };
+    let version = model::version(&head).map_err(err)?;
+    if version.pointer.uuid != d.uuid || version.pointer.snapshot != snapshot
+        || if snapshot == pointer.snapshot {
+            applied != point || version.pointer != pointer
+        } else {
+            applied >= point
+        }
+    {
+        return Err(err("Paimon pointer differs from its accepted version"));
+    }
+    let published = version.pointer.reference;
+    let commit = version.commit;
+    let Some(membership) = commit.membership else {
+        return Ok(None);
+    };
+    if reference.is_some_and(|r| r != published.0)
+        || applied <= schema.schema_revision
+        || commit.parent_snapshot == 0 && commit.parent != schema.reference_revision
+    {
+        return Ok(None);
+    }
+    if let SourceCell::PaimonPublication(value) = &head {
+        let query = &value.original.query;
+        if query.scope.target.table_uuid != d.uuid
+            || query.expected_head_revision < schema.schema_revision
+            || query.expected_head_revision >= applied
+        {
+            return Ok(None);
+        }
+    }
+    let chunks = (commit.request_size as usize).div_ceil(model::CHUNK);
+    let pos = ordinal as usize;
+    if pos >= chunks.max(commit.slots.len().div_ceil(model::PAGE_MEMBERS)) {
+        return Ok(None);
+    }
+    let mut page = Page {
+        ordinal,
+        reference: published,
+        parent: commit.parent,
+        snapshot,
+        applied,
+        compact: version.compact.is_some(),
+        fingerprint: version.fingerprint,
+        membership,
+        request_sha256: commit.request_sha256,
+        request_size: commit.request_size,
+        member_count: commit.slots.len() as u32,
+        chunk: Vec::new(),
+        members: Vec::new(),
+    };
+    if reference.is_none() {
+        // DESCRIBE exposes no SDK request, versioned object name or file contents.
+        return Ok(Some(page));
+    }
+    if pos < chunks {
+        use meta_protocol::source::compaction::paimon::{part_key, Evidence};
+        let key = match version.compact {
+            Some(id) => part_key(g, id, ordinal + 1),
+            None => model::chunk_key(g, &version.fingerprint, ordinal),
+        }
+        .map_err(err)?;
+        let Some((at, chunk)) = selected.table_cell::<SourceCell>(key)? else {
+            return Ok(None);
+        };
+        if at >= applied {
+            return Ok(None);
+        }
+        let bytes = match (&head, &chunk) {
+            (SourceCell::PaimonPublication(original), SourceCell::PaimonPublication(part))
+                if original.original.query == part.original.query
+                    && original.original.rule_revision == part.original.rule_revision
+                    && original.original.parent_snapshot == part.original.parent_snapshot =>
+            {
+                let Action::Chunk(n, bytes) = &part.original.action else {
+                    return Ok(None);
+                };
+                if *n != ordinal {
+                    return Ok(None);
+                }
+                bytes
+            }
+            _ => {
+                let Some(part) = model::maintenance(&chunk) else {
+                    return Ok(None);
+                };
+                let Evidence::Chunk(n, bytes) = &part.value else {
+                    return Ok(None);
+                };
+                if Some(&part.id) != version.compact
+                    || part.fingerprint != version.fingerprint
+                    || part.parent_snapshot != commit.parent_snapshot
+                    || *n != ordinal + 1
+                {
+                    return Ok(None);
+                }
+                bytes
+            }
+        };
+        if bytes.len() != (commit.request_size as usize - pos * model::CHUNK).min(model::CHUNK) {
+            return Ok(None);
+        }
+        page.chunk = bytes.clone();
+    }
+    for id in commit
+        .slots
+        .iter()
+        .skip(pos * model::PAGE_MEMBERS)
+        .take(model::PAGE_MEMBERS)
+    {
+        let key = model::slot_key(g, id).map_err(err)?;
+        let Some((at, cell)) = selected.table_cell::<SourceCell>(key)? else {
+            return Ok(None);
+        };
+        if at >= applied {
+            return Ok(None);
+        }
+        let Some(object) = model::object(&cell, &d.uuid) else {
+            return Ok(None);
+        };
+        page.push(object).map_err(err)?;
+    }
+    Ok((!selected.exhausted).then_some(page))
 }
 
 #[cfg(test)]

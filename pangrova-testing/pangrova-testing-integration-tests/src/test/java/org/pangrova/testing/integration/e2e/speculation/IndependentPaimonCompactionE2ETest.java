@@ -10,14 +10,10 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
-import org.pangrova.testing.integration.catalog.PaimonIssuedWorkerIntegrationTest.Published;
 import org.pangrova.testing.integration.e2e.speculation.IndependentPaimonDatasetSnapshotE2ETest.Oracle;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
@@ -39,6 +35,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @E2ETest
 @Tag("native-runtime-owner")
@@ -125,10 +122,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             @org.junit.jupiter.api.io.TempDir Path reports) throws Exception {
         withVersionedCatalog(reports, (processes, objects) -> {
             processes.command(create("lake"), FLIGHT);
-            var db = processes.metadataDataSource();
-            var deployment = new PostgresCatalogDeploymentRepository(db)
-                    .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration().deployment();
-            var serving = new JdbcPaimonServingCatalog(db, deployment);
+            var serving = processes.paimon("lake");
             var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
             var layouts = new ArrayList<Oracle>();
             long previous;
@@ -138,7 +132,6 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
                         () -> sql.execute(add + " DEFAULT 0"));
                 assertThat(serving.initial(key)).contains(initial);
-                requireNoSchemaClaim(db);
                 sql.execute(add);
                 var evolved = serving.initial(key).orElseThrow();
                 assertThat(evolved.root().schemaId()).isOne();
@@ -154,24 +147,23 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
                         () -> sql.execute("ALTER TABLE " + TABLE + " ADD COLUMN later BIGINT"));
                 assertThat(head(serving)).isEqualTo(first);
-                requireNoSchemaClaim(db);
                 sql.execute("INSERT INTO " + TABLE + " VALUES (1,30,31),(3,40,41)");
                 var mixed = head(serving);
                 long firstInput = verifyStatistics(sql, mixed, -1);
-                var compacted = compactMow(sql, db, serving, mixed, 2);
+                var compacted = compactMow(sql, serving, mixed, 2);
                 long firstOutput = verifyStatistics(sql, compacted, 3);
                 sql.execute("INSERT INTO " + TABLE + " VALUES (2,50,51),(4,60,61)");
                 var appended = head(serving);
                 long secondInput = verifyStatistics(sql, appended, -1);
-                var finalHead = compactMow(sql, db, serving, appended, 2);
+                var finalHead = compactMow(sql, serving, appended, 2);
                 long secondOutput = verifyStatistics(sql, finalHead, 4);
                 previous = appended.snapshot();
                 var old = List.of(31L, 21L, 41L);
                 var latest = List.of(31L, 51L, 41L, 61L);
                 var expected = List.of(List.of(11L, 21L), old, old, latest, latest);
                 var publications = List.of(first, mixed, compacted, appended, finalHead);
-                requireImmutableSchemaReceipt(db, first);
-                var schema = originalSchema(db, first, evolved.seed(), objects);
+                requireImmutableSchemaReceipt(serving, first);
+                var schema = originalSchema(serving, first, evolved.seed(), objects);
                 // New reads must not resolve the mutable key, even on the first historical publication.
                 var changed = objects.putObject(r -> r.bucket("fixture-bucket").key(schema.key()),
                         software.amazon.awssdk.core.sync.RequestBody.fromString("wrong schema"));
@@ -179,12 +171,12 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 for (int i = 0; i < publications.size(); i++) {
                     var publication = publications.get(i);
                     assertThat(publication.root()).isEqualTo(evolved.root());
-                    assertThat(originalSchema(db, publication, evolved.seed(), objects)).isEqualTo(schema);
+                    assertThat(originalSchema(serving, publication, evolved.seed(), objects)).isEqualTo(schema);
                     var selected = serving.select(key, OptionalLong.of(publication.snapshot())).orElseThrow();
                     assertThat(selected.publication()).isEqualTo(publication);
                     assertThat(selected.seed()).isEqualTo(evolved.seed());
-                    requirePublicSchema(db, publication, initial.seed().fingerprint());
-                    var snapshot = Published.acceptedSdkSnapshot(db, publication);
+                    requirePublicSchema(serving, publication, initial.seed().fingerprint());
+                    var snapshot = serving.snapshot(publication);
                     assertThat(snapshot.schemaId()).isOne();
                     var copy = mirror(serving, objects, reports, publication, snapshot);
                     layouts.add(verifyEvolvedRows(copy, sql, publication, expected.get(i)));
@@ -208,10 +200,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             @org.junit.jupiter.api.io.TempDir Path reports) throws Exception {
         withVersionedCatalog(reports, (processes, objects) -> {
             processes.command(create("lake"), FLIGHT);
-            var db = processes.metadataDataSource();
-            var deployment = new PostgresCatalogDeploymentRepository(db)
-                    .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration().deployment();
-            var serving = new JdbcPaimonServingCatalog(db, deployment);
+            var serving = processes.paimon("lake");
             var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
             var initial = serving.initial(key).orElseThrow();
             PaimonRetainedPublication mixed;
@@ -221,12 +210,11 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 sql.execute("INSERT INTO " + TABLE + " VALUES (1,10),(2,20)");
                 var first = head(serving);
                 assertThat(first.root()).isEqualTo(initial.root());
-                var original = originalSchema(db, first, initial.seed(), objects);
+                var original = originalSchema(serving, first, initial.seed(), objects);
                 var add = "ALTER TABLE " + TABLE + " ADD COLUMN score BIGINT";
                 org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
                         () -> sql.execute(add + " DEFAULT 0"));
                 assertThat(head(serving)).isEqualTo(first);
-                requireNoSchemaClaim(db);
                 sql.execute(add);
                 var altered = serving.select(key, OptionalLong.empty()).orElseThrow();
                 assertThat(altered.publication()).isEqualTo(first);
@@ -249,22 +237,22 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 assertThat(mixed.root()).isEqualTo(altered.targetRoot());
                 assertThat(mixed.snapshot()).isEqualTo(first.snapshot() + 1);
                 var before = verifyStatistics(sql, mixed, -1);
-                var compact = compactMow(sql, db, serving, mixed, 2);
+                var compact = compactMow(sql, serving, mixed, 2);
                 var after = verifyStatistics(sql, compact, 3);
                 assertThat(compact.root()).isEqualTo(mixed.root());
-                assertThat(originalSchema(db, compact, next, objects))
-                        .isEqualTo(originalSchema(db, mixed, next, objects));
-                assertThat(originalSchema(db, first, initial.seed(), objects)).isEqualTo(original);
-                requirePublicSchema(db, first, next.fingerprint());
-                requirePublicSchema(db, mixed, initial.seed().fingerprint());
-                requireImmutableSchemaReceipt(db, first);
+                assertThat(originalSchema(serving, compact, next, objects))
+                        .isEqualTo(originalSchema(serving, mixed, next, objects));
+                assertThat(originalSchema(serving, first, initial.seed(), objects)).isEqualTo(original);
+                requirePublicSchema(serving, first, next.fingerprint());
+                requirePublicSchema(serving, mixed, initial.seed().fingerprint());
+                requireImmutableSchemaReceipt(serving, first);
                 var prior = serving.select(key, OptionalLong.of(first.snapshot())).orElseThrow();
                 assertThat(prior.seed()).isEqualTo(initial.seed());
                 assertThat(prior.pendingAddition()).isEmpty();
                 verifyRows(sql, TABLE, first.snapshot(), 10, 20);
-                verifyAddedSchema(provenMirror(db, serving, objects, reports, first), first, true);
-                old = verifyAddedSchema(provenMirror(db, serving, objects, reports, mixed), mixed, false);
-                current = verifyAddedSchema(provenMirror(db, serving, objects, reports, compact), compact, false);
+                verifyAddedSchema(provenMirror(serving, objects, reports, first), first, true);
+                old = verifyAddedSchema(provenMirror(serving, objects, reports, mixed), mixed, false);
+                current = verifyAddedSchema(provenMirror(serving, objects, reports, compact), compact, false);
                 requireLayout(old, 2, 4, before);
                 requireLayout(current, 1, 3, after);
                 assertThat(current.files()).doesNotContainAnyElementsOf(old.files());
@@ -288,9 +276,9 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         });
     }
 
-    private static SdkMirror provenMirror(javax.sql.DataSource db, JdbcPaimonServingCatalog serving, S3Client objects,
+    private static SdkMirror provenMirror(ProcessPaimonCatalog serving, S3Client objects,
             Path reports, PaimonRetainedPublication publication) throws Exception {
-        var snapshot = Published.acceptedSdkSnapshot(db, publication);
+        var snapshot = serving.snapshot(publication);
         assertThat(snapshot.schemaId()).isEqualTo(publication.root().schemaId());
         return mirror(serving, objects, reports, publication, snapshot);
     }
@@ -328,95 +316,48 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         });
     }
 
-    private static void requireImmutableSchemaReceipt(javax.sql.DataSource db,
-            PaimonRetainedPublication publication) throws java.sql.SQLException {
-        try (var c = db.getConnection()) {
-            c.setAutoCommit(false);
-            try (var update = c.prepareStatement(
-                    "UPDATE paimon_publication_schemas SET schema_member_ordinal=NULL WHERE fingerprint=?")) {
-                update.setString(1, publication.fingerprint());
-                var denied = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
-                        update::executeUpdate);
-                assertThat(denied.getSQLState()).isEqualTo("P0001");
-                assertThat(denied.getMessage()).contains("Paimon catalog evidence is immutable");
-            } finally {
-                c.rollback();
-            }
-        }
+    private static void requireImmutableSchemaReceipt(ProcessPaimonCatalog serving,
+            PaimonRetainedPublication publication) {
+        var original = serving.original(publication);
+        assertThatThrownBy(() -> original.members().clear()).isInstanceOf(UnsupportedOperationException.class);
+        var request = original.request().original().requestWire();
+        request[0] ^= 1;
+        assertThat(serving.original(publication)).isEqualTo(original);
+        assertThat(original.request().original().requestWire()).isNotEqualTo(request);
     }
 
-    private static LookupFile originalSchema(javax.sql.DataSource db, PaimonRetainedPublication publication,
+    private static LookupFile originalSchema(ProcessPaimonCatalog serving, PaimonRetainedPublication publication,
             org.pangrova.protocol.catalog.PaimonInitialSchema seed, S3Client objects) throws Exception {
-        try (var c = db.getConnection(); var q = c.prepareStatement("""
-                SELECT schema_id,schema_fingerprint,schema_member_ordinal,schema_uri,schema_wire,object_version
-                FROM paimon_publication_schema_receipts
-                WHERE fingerprint=? AND table_uuid=? AND branch=? AND selected_revision=? AND selected_snapshot=?
-                """)) {
-            q.setString(1, publication.fingerprint());
-            q.setObject(2, publication.root().tableUuid());
-            q.setString(3, publication.root().branch());
-            q.setObject(4, publication.revision());
-            q.setLong(5, publication.snapshot());
-            try (var row = q.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getLong("schema_id")).isEqualTo(publication.root().schemaId());
-                assertThat(row.getString("schema_fingerprint")).isEqualTo(seed.fingerprint());
-                assertThat(row.getLong("schema_member_ordinal")).isBetween(0L, publication.memberCount() - 1);
-                assertThat(row.wasNull()).isFalse();
-                assertThat(row.getString("schema_uri")).isEqualTo(seed.objectUri());
-                assertThat(row.getBytes("schema_wire")).isEqualTo(seed.wire());
-                var key = URI.create(seed.objectUri()).getRawPath().substring(1);
-                var version = row.getString("object_version");
-                assertThat(version).isNotBlank().isNotEqualTo("null");
-                assertThat(row.next()).isFalse();
-                var original = objects.getObjectAsBytes(r -> r.bucket("fixture-bucket").key(key).versionId(version));
-                assertThat(original.response().versionId()).isEqualTo(version);
-                assertThat(original.asByteArray()).isEqualTo(seed.wire());
-                return new LookupFile(key, version);
-            }
-        }
+        var accepted = serving.original(publication);
+        var receipts = accepted.members().stream().filter(entry -> entry.uri().equals(seed.objectUri())).toList();
+        assertThat(receipts).hasSize(1);
+        var member = receipts.get(0);
+        assertThat(member.sha256()).isEqualTo(seed.sha256());
+        assertThat(member.uri()).isEqualTo(org.pangrova.protocol.catalog.PaimonInitialSchema.expectedUri(
+                publication.root().scope().tableRoot(), publication.root().schemaId()));
+        assertThat(seed.fingerprint()).isEqualTo(publication.root().schemaFingerprint());
+        var key = URI.create(seed.objectUri()).getRawPath().substring(1);
+        var version = member.version();
+        assertThat(version).isNotBlank().isNotEqualTo("null");
+        var original = objects.getObjectAsBytes(r -> r.bucket("fixture-bucket").key(key).versionId(version));
+        assertThat(original.response().versionId()).isEqualTo(version);
+        assertThat(original.asByteArray()).isEqualTo(seed.wire());
+        return new LookupFile(key, version);
     }
 
-    private static void requireNoSchemaClaim(javax.sql.DataSource db) throws java.sql.SQLException {
-        try (var c = db.getConnection(); var q = c.createStatement(); var rows = q.executeQuery("""
-                SELECT operation_id FROM index_schema_operation_claims
-                WHERE catalog_name='lake' AND schema_name='db' AND table_name='docs'
-                """)) {
-            assertThat(rows.next()).isFalse();
-        }
-    }
-
-    // Exercise the public member predicate without writing private retention rows or granting a pin.
-    private static void requirePublicSchema(javax.sql.DataSource db, PaimonRetainedPublication publication,
-            String prior) throws java.sql.SQLException {
+    private static void requirePublicSchema(ProcessPaimonCatalog serving, PaimonRetainedPublication publication,
+            String prior) {
         var root = publication.root();
-        try (var c = db.getConnection(); var q = c.prepareStatement("""
-                SELECT dataset_public_paimon_member_accepted(jsonb_populate_record(
-                    NULL::dataset_source_retention_members, jsonb_build_object(
-                    'source_format','PAIMON','tenant_id',?::text,'source_uuid',?::text,
-                    'source_snapshot',?::text,'source_location',?::text,'source_schema_fingerprint',?::text,
-                    'source_id',?::text,'source_identity',?::text,'pin_state',?::text)))
-                """)) {
-            q.setString(1, root.tenant());
-            q.setString(2, root.tableUuid().toString());
-            q.setString(3, Long.toString(publication.snapshot()));
-            q.setString(4, root.scope().tableRoot());
-            q.setString(6, TABLE);
-            q.setString(7, publication.reference().readIdentity());
-            for (String schema : List.of(root.schemaFingerprint(), prior)) {
-                q.setString(5, schema);
-                for (String state : List.of("INTENDED", "PINNED")) {
-                    q.setString(8, state);
-                    try (var rows = q.executeQuery()) {
-                        assertThat(rows.next()).isTrue();
-                        assertThat(rows.getBoolean(1))
-                                .isEqualTo("INTENDED".equals(state) && schema.equals(root.schemaFingerprint()));
-                        assertThat(rows.wasNull()).isFalse();
-                        assertThat(rows.next()).isFalse();
-                    }
-                }
-            }
-        }
+        var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
+        var selected = serving.select(key, OptionalLong.of(publication.snapshot())).orElseThrow();
+        assertThat(selected.publication()).isEqualTo(publication);
+        assertThat(selected.seed().fingerprint()).isEqualTo(root.schemaFingerprint()).isNotEqualTo(prior);
+        var changed = new PaimonRetainedPublication.Root(root.deployment(), root.tenant(), root.tableUuid(),
+                root.branch(), root.schema(), root.table(), root.scope(), root.schemaId(), prior);
+        var forged = new PaimonRetainedPublication(changed, publication.revision(), publication.snapshot(),
+                publication.fingerprint(), publication.requestSha256(), publication.membershipSha256(),
+                publication.memberCount());
+        assertThatThrownBy(() -> serving.original(forged)).isInstanceOf(SecurityException.class);
     }
 
     private static Oracle verifyEvolvedRows(SdkMirror copy, java.sql.Statement sql,
@@ -459,10 +400,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             throws Exception {
         processes.command(create("lake", ",'write-only'='true','changelog-producer'='lookup',"
                 + "'deletion-vectors.enabled'='true','deletion-vectors.merge-on-read'='true'"), FLIGHT);
-        var db = processes.metadataDataSource();
-        var catalog = new PostgresCatalogDeploymentRepository(db)
-                .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
-        var serving = new JdbcPaimonServingCatalog(db, catalog.deployment());
+        var serving = processes.paimon("lake");
         processes.command("INSERT INTO " + TABLE + " VALUES (1, 1111), (2, 2222)", FLIGHT);
         var first = head(serving);
         var values = new StringBuilder("(1, 3333), (3, 4444)");
@@ -482,8 +420,8 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         var selected = serving.select(key, OptionalLong.empty()).orElseThrow();
         var current = selected.publication();
         assertThat(current.snapshot()).isGreaterThan(first.snapshot());
-        var old = lookupOracle(serving, objects, reports, first, Published.acceptedSdkSnapshot(db, first));
-        var latest = lookupOracle(serving, objects, reports, current, Published.acceptedSdkSnapshot(db, current));
+        var old = lookupOracle(serving, objects, reports, first, serving.snapshot(first));
+        var latest = lookupOracle(serving, objects, reports, current, serving.snapshot(current));
         assertThat(old.rows()).containsExactly(new LookupRow(1, 1111), new LookupRow(2, 2222));
         assertThat(latest.rows()).containsExactlyElementsOf(expected);
         assertThat(old.files()).hasSize(1);
@@ -518,10 +456,9 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 .contains("3333", "2222", "4444").doesNotContain("1111");
     }
 
-    private static void verifyLookupCompaction(IndependentLocalProcesses processes, JdbcPaimonServingCatalog serving,
+    private static void verifyLookupCompaction(IndependentLocalProcesses processes, ProcessPaimonCatalog serving,
             S3Client objects, Path reports, PaimonRetainedPublication pending, LookupOracle initial,
             SourceTableKey key) throws Exception {
-        var db = processes.metadataDataSource();
         var report = Files.writeString(reports.resolve("lookup-source.txt"),
                 pending.fingerprint() + " " + initial);
         processes.enrollPaimonLookup("lake", report, pending.root());
@@ -530,21 +467,21 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         long baseBytes;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             assertThat(verifyStatistics(sql, pending, -1)).isEqualTo(initial.dataBytes());
-            base = compactMow(sql, db, serving, pending, 2);
+            base = compactMow(sql, serving, pending, 2);
             baseBytes = verifyStatistics(sql, base, initial.rows().size());
-            assertThat(Published.acceptedSdkSnapshot(db, base).changelogManifestList()).isNotNull();
+            assertThat(serving.snapshot(base).changelogManifestList()).isNotNull();
             sql.execute("INSERT INTO " + TABLE + " VALUES (1, 5555)");
             var appended = head(serving);
             assertThat(appended.snapshot()).isGreaterThan(base.snapshot());
             verifyStatistics(sql, appended, -1);
-            updated = compactMow(sql, db, serving, appended, 2);
+            updated = compactMow(sql, serving, appended, 2);
         }
         var current = serving.select(key, OptionalLong.empty()).orElseThrow();
         assertThat(current.publication()).isEqualTo(updated);
-        var snapshot = Published.acceptedSdkSnapshot(db, updated);
+        var snapshot = serving.snapshot(updated);
         assertThat(snapshot.changelogManifestList()).isNotNull();
         assertThat(snapshot.indexManifest()).isNotNull();
-        var original = lookupOracle(serving, objects, reports, base, Published.acceptedSdkSnapshot(db, base));
+        var original = lookupOracle(serving, objects, reports, base, serving.snapshot(base));
         var indexed = lookupOracle(serving, objects, reports, updated, snapshot);
         assertThat(original.rows()).isEqualTo(initial.rows());
         assertThat(baseBytes).isEqualTo(original.dataBytes());
@@ -638,9 +575,8 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     // Reopen original receipt bytes with a standalone SDK catalog, independent of the connector's row planner.
     private record SdkMirror(Options options, List<LookupFile> data, List<LookupFile> indexes, LookupFile receipt) {}
 
-    private static SdkMirror mirror(JdbcPaimonServingCatalog serving, S3Client objects, Path reports,
+    private static SdkMirror mirror(ProcessPaimonCatalog serving, S3Client objects, Path reports,
             PaimonRetainedPublication publication, org.apache.paimon.Snapshot snapshot) throws Exception {
-        var owner = new SnapshotPinOwner(java.util.UUID.randomUUID().toString(), 0, "lookup-oracle");
         var warehouse = Files.createTempDirectory(reports, "lookup-");
         var table = warehouse.resolve("default.db/docs");
         var prefix = publication.root().scope().tableRoot() + "/";
@@ -648,9 +584,9 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         var indexes = new ArrayList<LookupFile>();
         String manifest = snapshot.indexManifest() == null ? snapshot.deltaManifestList() : snapshot.indexManifest();
         LookupFile receipt = null;
-        serving.pin(publication, owner);
+        var observed = serving.original(publication);
         try {
-            var receipts = serving.members(publication, owner, 0, 256);
+            var receipts = observed.members();
             assertThat(receipts).hasSize(Math.toIntExact(publication.memberCount()));
             for (var item : receipts) {
                 assertThat(item.uri()).startsWith(prefix);
@@ -669,9 +605,8 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 if (relative.startsWith("index/")) indexes.add(new LookupFile(key, item.version()));
                 if (relative.equals("manifest/" + manifest)) receipt = new LookupFile(key, item.version());
             }
-            serving.validate(publication, owner);
         } finally {
-            serving.revoke(publication, owner);
+            assertThat(serving.original(publication)).isEqualTo(observed);
         }
         Files.createDirectories(table.resolve("snapshot"));
         Files.writeString(table.resolve("snapshot/snapshot-" + snapshot.id()),
@@ -682,7 +617,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         return new SdkMirror(options, List.copyOf(data), List.copyOf(indexes), receipt);
     }
 
-    private static LookupOracle lookupOracle(JdbcPaimonServingCatalog serving, S3Client objects, Path reports,
+    private static LookupOracle lookupOracle(ProcessPaimonCatalog serving, S3Client objects, Path reports,
             PaimonRetainedPublication publication, org.apache.paimon.Snapshot snapshot) throws Exception {
         var mirror = mirror(serving, objects, reports, publication, snapshot);
         var options = mirror.options();
@@ -722,11 +657,8 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     void appendFilesPublishOriginalS3BtreeWithSdkCoverage(@org.junit.jupiter.api.io.TempDir Path reports)
             throws Exception {
         withVersionedCatalog(reports, true, (processes, objects) -> {
-            var db = processes.metadataDataSource();
-            var declaration = new PostgresCatalogDeploymentRepository(db)
-                    .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
-            var serving = new JdbcPaimonServingCatalog(db, declaration.deployment());
-            var config = declaration.properties();
+            var serving = processes.paimon("lake");
+            var config = serving.declaration().properties();
             var root = ObjectLocation.forRoot("scalar-index", StorageType.S3, INDEX_ROOT,
                     config.get("native.storage.s3.endpoint"), config.get("native.storage.s3.region"), Map.of(),
                     Map.of("path-style-access", config.get("native.storage.s3.path-style-access")));
@@ -740,9 +672,9 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 appendBatch(sql, 1);
                 selected = head(serving);
                 assertThat(selected.snapshot()).isEqualTo(initial.snapshot() + 1);
-                verifyAppendRows(sql, db, selected, 32);
+                verifyAppendRows(sql, serving, selected, 32);
             }
-            var copy = provenMirror(db, serving, objects, reports, selected);
+            var copy = provenMirror(serving, objects, reports, selected);
             Map<String, List<Long>> keys;
             try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(copy.options()))) {
                 var table = (FileStoreTable) catalog.getTable(Identifier.create("default", "docs"));
@@ -752,11 +684,11 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                 sql.execute("CREATE INDEX idx_append_id ON " + TABLE + " (id) USING BTREE FORCE");
             }
-            var publication = PaimonScalarIndexAssertions.awaitPublication(db, selected, root, keys);
+            var publication = PaimonScalarIndexAssertions.awaitPublication(serving, selected, root, keys);
             long pid = processes.coordinatorPid();
             processes.restartStageCoordinatorKeepingWorkers(() -> {});
             assertThat(processes.coordinatorPid()).isNotEqualTo(pid);
-            assertThat(PaimonScalarIndexAssertions.awaitPublication(db, selected, root, keys)).isEqualTo(publication);
+            assertThat(PaimonScalarIndexAssertions.awaitPublication(serving, selected, root, keys)).isEqualTo(publication);
             assertThat(head(serving)).isEqualTo(selected);
             for (var entry : publication.files().entrySet()) {
                 var artifact = entry.getValue();
@@ -779,11 +711,11 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                     }
                     assertThat(rows.next()).isFalse();
                 }
-                verifyAppendRows(sql, db, initial, 16);
+                verifyAppendRows(sql, serving, initial, 16);
                 sql.execute("DROP INDEX idx_append_id ON " + TABLE);
-                verifyAppendRows(sql, db, selected, 32);
+                verifyAppendRows(sql, serving, selected, 32);
             }
-            PaimonScalarIndexAssertions.verifyReleased(db, publication);
+            PaimonScalarIndexAssertions.verifyReleased(serving, publication);
             assertThat(head(serving)).isEqualTo(selected);
             assertThat(processes.reports().forwardingFailures()).isEmpty();
         });
@@ -828,10 +760,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             Path reports) throws Exception {
         processes.command("CREATE TABLE " + TABLE + " (id BIGINT, payload BIGINT)"
                 + " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')", FLIGHT);
-        var db = processes.metadataDataSource();
-        var catalog = new PostgresCatalogDeploymentRepository(db)
-                .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
-        var serving = new JdbcPaimonServingCatalog(db, catalog.deployment());
+        var serving = processes.paimon("lake");
         PaimonRetainedPublication before;
         Oracle initial;
         Oracle latest;
@@ -839,13 +768,13 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             // Each batch uses both buckets. Four files per bucket exceed the two-file group grant.
             for (int batch = 0; batch < 4; batch++) appendBatch(sql, batch);
             before = head(serving);
-            verifyAppendRows(sql, db, before, 64);
-            initial = appendLayout(provenMirror(db, serving, objects, reports, before), before);
+            verifyAppendRows(sql, serving, before, 64);
+            initial = appendLayout(provenMirror(serving, objects, reports, before), before);
             // A mutable same-key replacement cannot satisfy the accepted manifest-list receipt.
             var replaced = objects.putObject(r -> r.bucket("fixture-bucket").key(initial.manifestKey()),
                     software.amazon.awssdk.core.sync.RequestBody.fromString("not an accepted manifest list"));
             assertThat(replaced.versionId()).isNotBlank().isNotEqualTo(initial.manifestVersion());
-            long inputBytes = verifyAppendStatistics(sql, db, before, initial, 8, 64);
+            long inputBytes = verifyAppendStatistics(sql, serving, before, initial, 8, 64);
             java.util.UUID run;
             try (var result = sql.executeQuery("COMPACT " + TABLE)) {
                 assertThat(result.next()).isTrue();
@@ -856,22 +785,22 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             }
             var rewritten = head(serving);
             assertThat(rewritten.snapshot()).isGreaterThan(before.snapshot());
-            assertThat(Published.acceptedSdkSnapshot(db, rewritten).commitKind().name()).isEqualTo("COMPACT");
-            verifyPublication(db, before, rewritten, run, 1, 4);
-            var compacted = appendLayout(provenMirror(db, serving, objects, reports, rewritten), rewritten);
-            long outputBytes = verifyAppendStatistics(sql, db, rewritten, compacted, 4, 64);
-            verifyFixedBudget(db, run, inputBytes, outputBytes);
+            assertThat(serving.snapshot(rewritten).commitKind().name()).isEqualTo("COMPACT");
+            verifyPublication(serving, before, rewritten, run, 1, 4);
+            var compacted = appendLayout(provenMirror(serving, objects, reports, rewritten), rewritten);
+            long outputBytes = verifyAppendStatistics(sql, serving, rewritten, compacted, 4, 64);
+            verifyFixedBudget(serving, before, rewritten, run, inputBytes, outputBytes);
             assertThat(compacted.files()).doesNotContainAnyElementsOf(initial.files());
-            verifyAppendRows(sql, db, rewritten, 64);
+            verifyAppendRows(sql, serving, rewritten, 64);
             appendBatch(sql, 4);
             var finalHead = head(serving);
             assertThat(finalHead.snapshot()).isGreaterThan(rewritten.snapshot());
-            verifyAppendRows(sql, db, finalHead, 80);
-            latest = appendLayout(provenMirror(db, serving, objects, reports, finalHead), finalHead);
-            verifyAppendStatistics(sql, db, finalHead, latest, 6, 80);
+            verifyAppendRows(sql, serving, finalHead, 80);
+            latest = appendLayout(provenMirror(serving, objects, reports, finalHead), finalHead);
+            verifyAppendStatistics(sql, serving, finalHead, latest, 6, 80);
             assertThat(latest.files()).containsAll(compacted.files());
-            verifyAppendRows(sql, db, rewritten, 64);
-            verifyAppendRows(sql, db, before, 64);
+            verifyAppendRows(sql, serving, rewritten, 64);
+            verifyAppendRows(sql, serving, before, 64);
             assertThat(head(serving)).isEqualTo(finalHead);
         }
         var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
@@ -889,87 +818,48 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         }
     }
 
-    private static long verifyAppendStatistics(java.sql.Statement sql, javax.sql.DataSource db,
+    private static long verifyAppendStatistics(java.sql.Statement sql, ProcessPaimonCatalog serving,
             PaimonRetainedPublication publication, Oracle layout, int files, long rows) throws Exception {
         long bytes = verifyStatistics(sql, publication, rows);
         requireLayout(layout, files, rows, bytes);
-        try (var c = db.getConnection(); var lookup = c.prepareStatement("""
-                SELECT stats.version_token, stats.row_count, stats.data_size, stats.source_work_units
-                  FROM table_control_statistics stats JOIN table_control_registry t USING(table_id)
-                 WHERE t.catalog_name='lake' AND t.schema_name='db' AND t.table_name='docs'
-                   AND t.format='PAIMON' AND t.format_table_uuid=? AND t.format_location=? AND t.state='ACTIVE'
-                """)) {
-            lookup.setString(1, publication.root().tableUuid().toString());
-            lookup.setString(2, publication.root().scope().tableRoot());
-            try (var record = lookup.executeQuery()) {
-                assertThat(record.next()).isTrue();
-                assertThat(record.getString("version_token")).isEqualTo(PaimonCompactionAuthority.version(
-                        publication).token());
-                assertThat(record.getLong("row_count")).isEqualTo(rows);
-                assertThat(record.getLong("data_size")).isEqualTo(bytes);
-                assertThat(record.getLong("source_work_units")).isEqualTo(files);
-                assertThat(record.next()).isFalse();
-            }
-        }
+        var current = head(serving);
+        assertThat(current).isEqualTo(publication);
+        var members = serving.original(current).members().stream()
+                .filter(member -> member.uri().endsWith(".parquet")).toList();
+        assertThat(members).hasSize(files);
+        assertThat(members.stream().mapToLong(file -> file.bytes()).sum()).isEqualTo(bytes);
+        assertThat(serving.snapshot(current).totalRecordCount()).isEqualTo(rows);
         return bytes;
     }
 
-    private static void verifyFixedBudget(javax.sql.DataSource db, java.util.UUID run, long input, long output)
-            throws java.sql.SQLException {
-        try (var c = db.getConnection(); var query = c.prepareStatement("""
-                SELECT (g#>>'{scope,bucket}')::int AS bucket, (g->>'inputFiles')::int AS files,
-                       (g->>'inputBytes')::bigint AS bytes, (g->>'workingSetBytes')::bigint AS working,
-                       (p.page_content#>>'{cursor,plan,budget,maxInputFilesPerGroup}')::int AS file_limit,
-                       (p.page_content#>>'{cursor,plan,budget,maxInputBytesPerGroup}')::bigint AS byte_limit,
-                       (p.page_content#>>'{cursor,plan,budget,maxWorkingSetBytesPerGroup}')::bigint AS work_limit,
-                       (p.page_content#>>'{cursor,plan,budget,maxOutputFilesPerGroup}')::int AS output_files,
-                       (p.page_content#>>'{cursor,plan,budget,maxOutputBytesPerGroup}')::bigint AS output_limit,
-                       a.output_bytes, a.output_file_count
-                  FROM compaction_pages p
-                  JOIN table_control_maintenance_run r USING(run_id)
-                 CROSS JOIN LATERAL jsonb_array_elements(p.page_content->'groups') AS entries(g)
-                  JOIN compaction_group_attempts a ON a.run_id=p.run_id AND a.page_ordinal=p.page_ordinal
-                    AND a.group_ordinal=(g->>'ordinal')::bigint
-                    AND a.input_inventory_sha256=(g->>'inputInventorySha256')
-                 WHERE p.run_id=? AND p.settled_at IS NOT NULL AND a.settled_at IS NOT NULL
-                   AND p.page_content#>>'{cursor,plan,budget,maxInputFilesPerGroup}'=
-                       r.details->>'compaction_input_files'
-                   AND p.page_content#>>'{cursor,plan,budget,maxInputBytesPerGroup}'=
-                       r.details->>'compaction_input_bytes'
-                   AND p.page_content#>>'{cursor,plan,budget,maxWorkingSetBytesPerGroup}'=
-                       r.details->>'compaction_working_bytes'
-                   AND p.page_content#>>'{cursor,plan,budget,maxOutputFilesPerGroup}'=
-                       r.details->>'compaction_output_files'
-                   AND p.page_content#>>'{cursor,plan,budget,maxOutputBytesPerGroup}'=
-                       r.details->>'compaction_output_bytes'
-                """)) {
-            query.setObject(1, run);
-            var buckets = new ArrayList<Integer>();
-            long read = 0;
-            long written = 0;
-            try (var groups = query.executeQuery()) {
-                while (groups.next()) {
-                    buckets.add(groups.getInt("bucket"));
-                    assertThat(groups.wasNull()).isFalse();
-                    assertThat(groups.getInt("files")).isEqualTo(2);
-                    assertThat(groups.getInt("file_limit")).isEqualTo(2);
-                    assertThat(groups.getLong("byte_limit")).isEqualTo(16L << 20);
-                    assertThat(groups.getLong("work_limit")).isEqualTo(512L << 20);
-                    assertThat(groups.getInt("output_files")).isEqualTo(8);
-                    assertThat(groups.getLong("output_limit")).isEqualTo(16L << 20);
-                    assertThat(groups.getLong("bytes")).isBetween(1L, groups.getLong("byte_limit"));
-                    assertThat(groups.getLong("working")).isBetween(groups.getLong("bytes"),
-                            groups.getLong("work_limit"));
-                    assertThat(groups.getInt("output_file_count")).isOne();
-                    assertThat(groups.getLong("output_bytes")).isBetween(1L, groups.getLong("output_limit"));
-                    read = Math.addExact(read, groups.getLong("bytes"));
-                    written = Math.addExact(written, groups.getLong("output_bytes"));
-                }
+    private static void verifyFixedBudget(ProcessPaimonCatalog serving, PaimonRetainedPublication before,
+            PaimonRetainedPublication after, java.util.UUID run, long input, long output) throws Exception {
+        var buckets = new ArrayList<Integer>();
+        long read = 0;
+        long written = 0;
+        for (var page : serving.pages(before, after, run)) {
+            var budget = page.plan().cursor().plan().budget();
+            assertThat(budget.maxInputFilesPerGroup()).isEqualTo(2);
+            assertThat(budget.maxInputBytesPerGroup()).isEqualTo(16L << 20);
+            assertThat(budget.maxWorkingSetBytesPerGroup()).isEqualTo(512L << 20);
+            assertThat(budget.maxOutputFilesPerGroup()).isEqualTo(8);
+            assertThat(budget.maxOutputBytesPerGroup()).isEqualTo(16L << 20);
+            for (int i = 0; i < page.groups().size(); i++) {
+                var group = page.plan().groups().get(i);
+                var result = page.groups().get(i).receipt();
+                buckets.add(group.scope().bucket().orElseThrow());
+                assertThat(group.inputFiles()).isEqualTo(2);
+                assertThat(group.inputBytes()).isBetween(1L, budget.maxInputBytesPerGroup());
+                assertThat(group.workingSetBytes()).isBetween(group.inputBytes(), budget.maxWorkingSetBytesPerGroup());
+                assertThat(result.outputFiles()).isOne();
+                assertThat(result.outputBytes()).isBetween(1L, budget.maxOutputBytesPerGroup());
+                read = Math.addExact(read, group.inputBytes());
+                written = Math.addExact(written, result.outputBytes());
             }
-            assertThat(buckets).containsExactlyInAnyOrder(0, 0, 1, 1);
-            assertThat(read).isEqualTo(input);
-            assertThat(written).isEqualTo(output);
         }
+        assertThat(buckets).containsExactlyInAnyOrder(0, 0, 1, 1);
+        assertThat(read).isEqualTo(input);
+        assertThat(written).isEqualTo(output);
     }
 
     private static void appendBatch(java.sql.Statement sql, int batch) throws java.sql.SQLException {
@@ -978,10 +868,10 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         sql.execute("INSERT INTO " + TABLE + " VALUES " + values);
     }
 
-    private static void verifyAppendRows(java.sql.Statement sql, javax.sql.DataSource db,
+    private static void verifyAppendRows(java.sql.Statement sql, ProcessPaimonCatalog serving,
             PaimonRetainedPublication publication, int expected) throws Exception {
-        assertThat(Published.acceptedSdkSnapshot(db, publication).totalRecordCount()).isEqualTo((long) expected);
-        var sdk = Published.readAcceptedRows(db, publication).stream()
+        assertThat(serving.snapshot(publication).totalRecordCount()).isEqualTo((long) expected);
+        var sdk = serving.rows(publication).stream()
                 .sorted(java.util.Comparator.comparingLong(row -> row.getLong("payload"))).toList();
         assertThat(sdk).hasSize(expected);
         try (var rows = sql.executeQuery("SELECT id, payload FROM " + TABLE + " FOR VERSION AS OF "
@@ -998,10 +888,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     private static void verifyMow(IndependentLocalProcesses processes) throws Exception {
         processes.command(create("lake", ",'write-only'='true','deletion-vectors.enabled'='true',"
                 + "'deletion-vectors.merge-on-read'='false'"), FLIGHT);
-        var db = processes.metadataDataSource();
-        var catalog = new PostgresCatalogDeploymentRepository(db)
-                .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
-        var serving = new JdbcPaimonServingCatalog(db, catalog.deployment());
+        var serving = processes.paimon("lake");
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             var expected = new java.util.Random(161).longs(128, 1, Long.MAX_VALUE).toArray();
             var values = new java.util.StringJoiner(",");
@@ -1009,34 +896,64 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             sql.execute("INSERT INTO " + TABLE + " VALUES " + values);
             var pending = head(serving);
             verifyStatistics(sql, pending, 0);
-            verifySdk(db, pending);
+            verifySdk(serving, pending);
             verifyRows(sql, TABLE, pending.snapshot());
-            var first = compactMow(sql, db, serving, pending, 1);
+            var first = compactMow(sql, serving, pending, 1);
             verifyStatistics(sql, first, expected.length);
-            verifySdk(db, first, expected);
+            verifySdk(serving, first, expected);
             verifyRows(sql, TABLE, first.snapshot(), expected);
             sql.execute("INSERT INTO " + TABLE + " VALUES (1, 30)");
             var second = head(serving);
             verifyStatistics(sql, second, expected.length);
-            verifySdk(db, second, expected);
+            verifySdk(serving, second, expected);
             verifyRows(sql, TABLE, second.snapshot(), expected);
-            var indexed = compactMow(sql, db, serving, second, 2);
+            var indexed = compactMow(sql, serving, second, 2);
+            var indexedRun = serving.latestCompact(indexed);
             var updated = expected.clone();
             updated[0] = 30;
-            Published.verifyDeletionVector(db, indexed);
+            verifyDeletionVector(serving, second, indexed, indexedRun);
             verifyStatistics(sql, indexed, updated.length);
-            verifySdk(db, indexed, updated);
+            verifySdk(serving, indexed, updated);
             verifyRows(sql, TABLE, indexed.snapshot(), updated);
-            var rewritten = compactMow(sql, db, serving, indexed, 2);
+            var rewritten = compactMow(sql, serving, indexed, 2);
             verifyStatistics(sql, rewritten, updated.length);
-            verifySdk(db, rewritten, updated);
+            verifySdk(serving, rewritten, updated);
             verifyRows(sql, TABLE, rewritten.snapshot(), updated);
-            Published.verifyDeletionVector(db, indexed);
+            verifyDeletionVector(serving, second, indexed, indexedRun);
             verifyRows(sql, TABLE, indexed.snapshot(), updated);
-            verifySdk(db, first, expected);
+            verifySdk(serving, first, expected);
             verifyRows(sql, TABLE, first.snapshot(), expected);
             verifyRows(sql, TABLE, pending.snapshot());
         }
+    }
+
+    private static void verifyDeletionVector(ProcessPaimonCatalog serving, PaimonRetainedPublication before,
+            PaimonRetainedPublication after, java.util.UUID run) throws Exception {
+        assertThat(serving.snapshot(after).indexManifest()).isNotBlank();
+        var groups = serving.pages(before, after, run).stream().flatMap(page -> page.groups().stream()).toList();
+        assertThat(groups).hasSize(1);
+        var fields = groups.get(0).receipt().receiptReference().split(":", 4);
+        assertThat(fields).hasSize(4);
+        assertThat(fields[0]).isEqualTo("PMR1");
+        var wire = java.nio.ByteBuffer.wrap(java.util.Base64.getDecoder().decode(fields[3]));
+        var codec = new org.apache.paimon.table.sink.CommitMessageSerializer();
+        assertThat(wire.getInt()).isEqualTo(codec.getVersion());
+        var payload = new byte[wire.remaining()];
+        wire.get(payload);
+        var message = (org.apache.paimon.table.sink.CommitMessageImpl) codec.deserialize(codec.getVersion(), payload);
+        var indexes = message.compactIncrement().newIndexFiles();
+        assertThat(indexes).hasSize(1);
+        var index = indexes.get(0);
+        var uri = after.root().scope().tableRoot() + "/index/" + index.fileName();
+        assertThat(serving.original(after).members().stream().filter(item -> item.uri().equals(uri)))
+                .singleElement().satisfies(object -> {
+                    assertThat(object.version()).isNotBlank();
+                    assertThat(object.bytes()).isEqualTo(index.fileSize());
+                });
+        assertThat(index.dvRanges().values()).singleElement().satisfies(vector -> {
+            assertThat(vector.length()).isPositive();
+            assertThat(vector.cardinality()).isEqualTo(1L);
+        });
     }
 
     private static long verifyStatistics(java.sql.Statement sql, PaimonRetainedPublication publication,
@@ -1056,8 +973,8 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         }
     }
 
-    private static PaimonRetainedPublication compactMow(java.sql.Statement sql, javax.sql.DataSource db,
-            JdbcPaimonServingCatalog serving, PaimonRetainedPublication before, int files) throws Exception {
+    private static PaimonRetainedPublication compactMow(java.sql.Statement sql,
+            ProcessPaimonCatalog serving, PaimonRetainedPublication before, int files) throws Exception {
         try (var receipt = sql.executeQuery("COMPACT " + TABLE)) {
             assertThat(receipt.next()).isTrue();
             var run = java.util.UUID.fromString(receipt.getString("task_id"));
@@ -1067,10 +984,10 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             assertThat(receipt.next()).isFalse();
             var after = head(serving);
             assertThat(after.snapshot()).isGreaterThan(before.snapshot());
-            var snapshot = Published.acceptedSdkSnapshot(db, after);
+            var snapshot = serving.snapshot(after);
             assertThat(snapshot.id()).isEqualTo(after.snapshot());
             assertThat(snapshot.commitKind().name()).isEqualTo("COMPACT");
-            verifyPublication(db, before, after, run, outputs);
+            verifyPublication(serving, before, after, run, outputs);
             return after;
         }
     }
@@ -1089,9 +1006,14 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             String catalogName) throws Exception {
         java.sql.SQLException refusal;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            sql.execute(create(catalogName).replace(".db.docs ", ".db.unauthorized "));
             refusal = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
-                    () -> sql.execute(create(catalogName)));
-            assertThat(refusal.getMessage()).contains("createTable not supported");
+                    () -> sql.execute("INSERT INTO " + catalogName + ".db.unauthorized VALUES (1,11)"));
+            assertThat(refusal.getMessage()).containsIgnoringCase("Paimon");
+            var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "unauthorized"));
+            var catalog = processes.paimon(catalogName);
+            assertThat(catalog.initial(key)).isPresent();
+            assertThat(catalog.select(key, OptionalLong.empty())).isEmpty();
         }
         // Private launcher fixture only. This report is never used for production acceptance.
         return java.nio.file.Files.writeString(reports.resolve("unqualified-create.txt"), refusal.getMessage());
@@ -1101,10 +1023,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             CyclicBarrier ready) throws Exception {
         String table = catalogName + ".db.docs";
         processes.command(create(catalogName), FLIGHT);
-        var db = processes.metadataDataSource();
-        var catalog = new PostgresCatalogDeploymentRepository(db)
-                .getCatalogDescriptor(catalogName).orElseThrow().sourceDeclaration();
-        var serving = new JdbcPaimonServingCatalog(db, catalog.deployment());
+        var serving = processes.paimon(catalogName);
         processes.command("INSERT INTO " + table + " VALUES (1, 10), (2, 20)", FLIGHT);
         var first = head(serving);
         processes.command("INSERT INTO " + table + " VALUES (1, 30), (3, 40)", FLIGHT);
@@ -1116,7 +1035,6 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
                         () -> sql.execute("ALTER TABLE " + table + " ADD COLUMN score BIGINT DEFAULT 0"));
                 assertThat(head(serving)).isEqualTo(before);
-                requireNoSchemaClaim(db);
                 verifyStatistics(sql, before, -1);
             }
             java.util.UUID run;
@@ -1130,37 +1048,36 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             }
             var after = head(serving);
             assertThat(after.snapshot()).isGreaterThan(before.snapshot());
-            var snapshot = Published.acceptedSdkSnapshot(db, after);
+            var snapshot = serving.snapshot(after);
             assertThat(snapshot.id()).isEqualTo(after.snapshot());
             assertThat(snapshot.commitKind().name()).isEqualTo("COMPACT");
             assertThat(snapshot.totalRecordCount()).isEqualTo(3);
-            verifySdk(db, first, 10, 20);
-            verifySdk(db, before, 30, 20, 40);
-            verifySdk(db, after, 30, 20, 40);
+            verifySdk(serving, first, 10, 20);
+            verifySdk(serving, before, 30, 20, 40);
+            verifySdk(serving, after, 30, 20, 40);
             verifyRows(sql, table, first.snapshot(), 10, 20);
             verifyRows(sql, table, before.snapshot(), 30, 20, 40);
             verifyRows(sql, table, after.snapshot(), 30, 20, 40);
-            verifyPublication(db, before, after, run, 1L);
+            verifyPublication(serving, before, after, run, 1L);
             if (mutations) {
                 verifyStatistics(sql, after, 3);
-                verifyMutations(sql, serving, db, after);
+                verifyMutations(sql, serving, after);
             }
             return run;
         }
     }
 
-    private static PaimonRetainedPublication head(JdbcPaimonServingCatalog serving) {
+    private static PaimonRetainedPublication head(ProcessPaimonCatalog serving) {
         var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
         return serving.select(key, OptionalLong.empty()).orElseThrow().publication();
     }
 
-    private static void verifyMutations(java.sql.Statement sql, JdbcPaimonServingCatalog serving,
-            javax.sql.DataSource db, PaimonRetainedPublication compacted) throws Exception {
+    private static void verifyMutations(java.sql.Statement sql, ProcessPaimonCatalog serving, PaimonRetainedPublication compacted) throws Exception {
         sql.execute("DELETE FROM " + TABLE + " WHERE id=3");
         var deleted = head(serving);
         assertThat(deleted.snapshot()).isGreaterThan(compacted.snapshot());
         verifyRows(sql, TABLE, deleted.snapshot(), 30, 20);
-        verifySdk(db, deleted, 30, 20);
+        verifySdk(serving, deleted, 30, 20);
         sql.execute("CREATE TABLE lake.db.changes (id BIGINT, payload BIGINT,"
                 + " PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet','bucket'='1')");
         sql.execute("INSERT INTO lake.db.changes VALUES (2, 50), (3, 60)");
@@ -1170,7 +1087,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         var merged = head(serving);
         assertThat(merged.snapshot()).isGreaterThan(deleted.snapshot());
         verifyRows(sql, TABLE, merged.snapshot(), 30, 50, 60);
-        verifySdk(db, merged, 30, 50, 60);
+        verifySdk(serving, merged, 30, 50, 60);
         verifyRows(sql, TABLE, deleted.snapshot(), 30, 20);
         verifyRows(sql, TABLE, compacted.snapshot(), 30, 20, 40);
         org.slf4j.LoggerFactory.getLogger(IndependentPaimonCompactionE2ETest.class).info(
@@ -1178,51 +1095,32 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 deleted.revision(), deleted.membershipSha256(), merged.revision(), merged.membershipSha256());
     }
 
-    static void verifyPublication(javax.sql.DataSource db, PaimonRetainedPublication before,
-            PaimonRetainedPublication after, java.util.UUID run, long outputs) throws java.sql.SQLException {
-        verifyPublication(db, before, after, run, outputs, 1);
+    static void verifyPublication(ProcessPaimonCatalog serving, PaimonRetainedPublication before,
+            PaimonRetainedPublication after, java.util.UUID run, long outputs) throws Exception {
+        verifyPublication(serving, before, after, run, outputs, 1);
     }
 
-    private static void verifyPublication(javax.sql.DataSource db, PaimonRetainedPublication before,
-            PaimonRetainedPublication after, java.util.UUID run, long outputs, int groups)
-            throws java.sql.SQLException {
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT a.run_id, i.task_id, i.worker_id, i.drained_at, s.sealed_at, s.output_file_count,
-                       s.output_bytes, r.state
-                  FROM paimon_compaction_admissions a
-                  JOIN table_control_maintenance_run r ON r.run_id=a.run_id
-                  JOIN compaction_group_worker_issuances i ON i.run_id=a.run_id
-                  JOIN paimon_compaction_stage_executions s ON s.issuance_event=i.issuance_event_id
-                       AND s.fingerprint=a.fingerprint
-                 WHERE a.parent_fingerprint=?
-                """)) {
-            statement.setString(1, before.fingerprint());
-            try (var rows = statement.executeQuery()) {
-                var tasks = new java.util.HashSet<String>();
-                while (rows.next()) {
-                    assertThat(tasks.add(rows.getString("task_id"))).isTrue();
-                    assertThat(rows.getObject("run_id", java.util.UUID.class)).isEqualTo(run);
-                    assertThat(rows.getString("state")).isEqualTo("SUCCEEDED");
-                    assertThat(rows.getString("worker_id")).isIn("local-worker-1", "local-worker-2");
-                    assertThat(rows.getTimestamp("drained_at")).isNotNull();
-                    assertThat(rows.getTimestamp("sealed_at")).isNotNull();
-                    assertThat(rows.getLong("output_file_count")).isEqualTo(outputs);
-                    assertThat(rows.getLong("output_bytes")).isPositive();
-                    org.slf4j.LoggerFactory.getLogger(IndependentPaimonCompactionE2ETest.class).info(
-                            "Paimon COMPACT run={} task={} worker={} revision={} before={} after={}"
-                                    + " request={} membership={}",
-                            rows.getString("run_id"), rows.getString("task_id"), rows.getString("worker_id"),
-                            after.revision(), before.snapshot(), after.snapshot(), after.requestSha256(),
-                            after.membershipSha256());
-                }
-                assertThat(tasks).hasSize(groups);
+    private static void verifyPublication(ProcessPaimonCatalog serving, PaimonRetainedPublication before,
+            PaimonRetainedPublication after, java.util.UUID run, long outputs, int groups) throws Exception {
+        var tasks = new java.util.HashSet<String>();
+        for (var page : serving.pages(before, after, run)) {
+            for (var stage : page.groups()) {
+                assertThat(tasks.add(stage.task())).isTrue();
+                assertThat(stage.worker()).isIn("local-worker-1", "local-worker-2");
+                assertThat(stage.receipt().outputFiles()).isEqualTo(Math.toIntExact(outputs));
+                assertThat(stage.receipt().outputBytes()).isPositive();
+                org.slf4j.LoggerFactory.getLogger(IndependentPaimonCompactionE2ETest.class).info(
+                        "Paimon COMPACT run={} task={} worker={} revision={} before={} after={} request={} membership={}",
+                        run, stage.task(), stage.worker(), after.revision(), before.snapshot(), after.snapshot(),
+                        after.requestSha256(), after.membershipSha256());
             }
         }
+        assertThat(tasks).hasSize(groups);
     }
 
-    private static void verifySdk(javax.sql.DataSource db, PaimonRetainedPublication publication, long... expected)
+    private static void verifySdk(ProcessPaimonCatalog serving, PaimonRetainedPublication publication, long... expected)
             throws Exception {
-        var rows = Published.readAcceptedRows(db, publication).stream()
+        var rows = serving.rows(publication).stream()
                 .sorted(java.util.Comparator.comparingLong(row -> row.getLong("id"))).toList();
         assertThat(rows).hasSize(expected.length);
         for (int i = 0; i < expected.length; i++) {

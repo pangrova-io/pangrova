@@ -19,6 +19,7 @@ import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 final class RootSnapshotSlotChecks {
     static final ByteString WORKER_SCOPE = ByteString.copyFromUtf8("system/worker-registry/v1");
     static final ByteString EXECUTION_SCOPE = ByteString.copyFromUtf8("system/execution-owner/v1");
+    static final ByteString SHUFFLE_SCOPE = ByteString.copyFromUtf8("system/shuffle-custody/v1");
     private static final ByteString ZERO = ByteString.copyFrom(new byte[32]);
 
     private RootSnapshotSlotChecks() {}

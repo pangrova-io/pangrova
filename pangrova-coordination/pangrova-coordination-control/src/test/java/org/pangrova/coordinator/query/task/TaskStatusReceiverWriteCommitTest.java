@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.task;
 
+import org.pangrova.coordinator.testinfra.TestCatalogDeployments;
+
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
@@ -858,7 +860,7 @@ class TaskStatusReceiverWriteCommitTest {
         ConnectorHandleFactory factory = desc -> new ConnectorCatalogHandle(
                 desc, new TestConnector(metadata));
         return new CatalogRegistry(memoryTableStores(),
-                new TaskWriteCatalogDeployments(List.of(descriptor)), factory, null, null);
+                new TestCatalogDeployments(List.of(descriptor)), factory, null, null);
     }
 
     private static WorkerInfo workerInfo(String workerId) {

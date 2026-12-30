@@ -5,11 +5,86 @@ use super::{codec::failure, transport::SEMANTIC_RESPONSE_BYTES, SourceAuthorityS
 use crate::codec::{invalid, required, route, time, wire_log, wire_route, wire_time};
 use meta_protocol::{
     rpc as wire,
-    source::materialization::{MaterializationHead, PublicationQuery},
+    source::materialization::{
+        history, HistoryKind, HistoryQuery, MaterializationHead, PublicationQuery,
+    },
 };
 use meta_raft::replica::{ReadDeadline, ReadFailure};
 use tonic::{Response, Status};
 use wire::read_materialization_publications_response::Result as Reply;
+
+fn selection(
+    q: &wire::MaterializationHistoryRequest,
+    tenant: &str,
+) -> Result<HistoryQuery, Status> {
+    use wire::materialization_history_request::Kind;
+    let kind = match q.kind() {
+        Kind::Refresh => HistoryKind::Refresh,
+        Kind::Gc => HistoryKind::Gc,
+        _ => return Err(invalid("unsupported materialization history kind")),
+    };
+    let object = if q.catalog.is_empty() && q.schema.is_empty() && q.name.is_empty() {
+        None
+    } else {
+        Some(meta_protocol::source::acl::TableIdentity {
+            tenant: tenant.to_owned(),
+            catalog: q.catalog.clone(),
+            schema: q.schema.clone(),
+            table: q.name.clone(),
+        })
+    };
+    let query = HistoryQuery {
+        kind,
+        object,
+        limit: q.limit as usize,
+    };
+    query
+        .validate(tenant)
+        .map_err(|_| invalid("invalid materialization history selection"))?;
+    Ok(query)
+}
+fn attempt(row: history::RefreshHistory) -> Result<wire::MaterializationRefreshEvent, ReadFailure> {
+    let state = match (row.kind, row.trigger, row.state) {
+        (history::RefreshKind::Full, history::Trigger::Manual, history::AttemptState::Building) => {
+            "BUILDING"
+        }
+        (
+            history::RefreshKind::Full,
+            history::Trigger::Manual,
+            history::AttemptState::Published,
+        ) => "PUBLISHED",
+        _ => return Err(ReadFailure::Unavailable),
+    };
+    Ok(wire::MaterializationRefreshEvent {
+        incarnation: row.object.incarnation.to_vec(),
+        attempt_id: row.attempt_id.to_vec(),
+        definition_revision: row.definition_revision,
+        refresh_kind: "FULL".into(),
+        trigger: "MANUAL".into(),
+        state: state.into(),
+        error_code: row.error_code,
+        requesting: row.requesting,
+        definer: row.definer,
+        created_at: Some(wire_time(row.time.created)),
+        updated_at: Some(wire_time(row.time.updated)),
+    })
+}
+
+fn gc_event(row: history::GcHistory) -> Result<wire::MaterializationGcEvent, ReadFailure> {
+    if row.decision != history::GcDecision::Defer || row.state != history::GcState::Pending {
+        return Err(ReadFailure::Unavailable);
+    }
+    Ok(wire::MaterializationGcEvent {
+        incarnation: row.object.incarnation.to_vec(),
+        entry_id: row.entry_id.to_vec(),
+        generation_id: row.generation_id.to_vec(),
+        decision: "DEFER".into(),
+        state: "PENDING".into(),
+        evidence: row.evidence,
+        created_at: Some(wire_time(row.time.created)),
+        updated_at: Some(wire_time(row.time.updated)),
+    })
+}
 
 fn project(head: MaterializationHead) -> Result<wire::MaterializationHead, ReadFailure> {
     let reference = head
@@ -40,9 +115,23 @@ fn project(head: MaterializationHead) -> Result<wire::MaterializationHead, ReadF
 }
 
 fn declaration(
-    row: meta_protocol::source::materialization::Declaration,
+    entry: meta_protocol::source::materialization::PublishedDeclaration,
 ) -> Result<wire::MaterializationDeclaration, ReadFailure> {
+    let row = entry.definition;
     let reference = row.reference().map_err(|_| ReadFailure::Unavailable)?;
+    let active = match (row.active, entry.commit) {
+        (None, None) => None,
+        (Some(active), Some(commit)) => Some(wire::MaterializationGeneration {
+            generation_id: active.id.to_vec(),
+            revision: active.revision,
+            published_at: Some(wire_time(active.published_at)),
+            physical_table_uuid: commit.table_uuid.to_vec(),
+            commit_fingerprint: commit.fingerprint.to_vec(),
+            metadata_location_sha256: commit.metadata_location_sha256.to_vec(),
+            source_head_revisions: commit.source_heads,
+        }),
+        _ => return Err(ReadFailure::Unavailable),
+    };
     let identity = row.identity;
     Ok(wire::MaterializationDeclaration {
         catalog: identity.name.catalog,
@@ -53,13 +142,10 @@ fn declaration(
         incarnation: identity.incarnation.to_vec(),
         epoch: Some(row.epoch),
         suspended: Some(row.suspended),
+        target_lag_override_ms: row.target_lag_override_ms,
         created_at: Some(wire_time(row.created)),
         updated_at: Some(wire_time(row.updated)),
-        active: row.active.map(|active| wire::MaterializationGeneration {
-            generation_id: active.id.to_vec(),
-            revision: active.revision,
-            published_at: Some(wire_time(active.published_at)),
-        }),
+        active,
         canonical_definition_ref: reference,
         dynamic_table: Some(identity.dynamic_table),
         sources: identity
@@ -87,6 +173,11 @@ pub(super) async fn read(
         "exact publication deadline",
     )?)?;
     let query = PublicationQuery {
+        history: request
+            .history
+            .as_ref()
+            .map(|value| selection(value, &request.tenant))
+            .transpose()?,
         tenant: request.tenant,
         principal: request.principal,
         authorization_revision: request.expected_authorization_revision,
@@ -117,6 +208,25 @@ pub(super) async fn read(
                 principal: query.principal,
                 authorization_revision: query.authorization_revision,
                 publication_revision: read.value.revision,
+                history: if let Some(selection) = request.history {
+                    Some(wire::MaterializationHistoryPage {
+                        selection: Some(selection),
+                        gc_entries: read
+                            .value
+                            .gc
+                            .into_iter()
+                            .map(gc_event)
+                            .collect::<Result<_, _>>()?,
+                        refreshes: read
+                            .value
+                            .refreshes
+                            .into_iter()
+                            .map(attempt)
+                            .collect::<Result<_, _>>()?,
+                    })
+                } else {
+                    None
+                },
                 declarations: read
                     .value
                     .declarations

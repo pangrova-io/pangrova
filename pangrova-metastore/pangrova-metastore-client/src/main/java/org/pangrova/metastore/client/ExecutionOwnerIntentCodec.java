@@ -30,6 +30,7 @@ final class ExecutionOwnerIntentCodec {
     private static final int MAINTENANCE_RENEW = 12;
     private static final int MAINTENANCE_RELEASE = 13;
     private static final int ACQUIRE_QUALITY_READ = 15;
+    private static final int RECOVER_WORK = 22;
 
     private ExecutionOwnerIntentCodec() {}
 
@@ -94,6 +95,7 @@ final class ExecutionOwnerIntentCodec {
                     require(request.getRetireOwner().hasExpected(), "Missing exact owner to retire");
                     expected(out, request.getRetireOwner().getExpected());
                 }
+                case RECOVER_COORDINATOR_WORK -> recover(out, request);
                 case RESERVE_COORDINATOR_WORK, EXIT_COORDINATOR_WORK -> coordinatorWork(out, request);
                 default -> throw new IllegalArgumentException("Missing execution owner action");
             }
@@ -215,6 +217,23 @@ final class ExecutionOwnerIntentCodec {
                 "Invalid tenant concurrency limit");
         frame(out, bytes);
         out.writeInt(permit.getMaxConcurrentQueries());
+    }
+
+    private static void recover(DataOutputStream out, ExecutionOwnerMutationRequest request) throws IOException {
+        var recovery = request.getRecoverCoordinatorWork();
+        var expected = recovery.getExpected();
+        var owner = request.getOwner().getIdentity();
+        var reservation = recovery.getReservationOperationId();
+        require(recovery.hasExpected() && expected.getOwnerId().equals(owner.getCoordinatorId())
+                && !expected.getOwnerIncarnation().equals(owner.getIncarnation())
+                && UUID.fromString(reservation).toString().equals(reservation)
+                && !request.getOperationId().equals(ByteString.copyFromUtf8(reservation)),
+                "Missing original Coordinator process or reservation");
+        requireWorkDomain(recovery.getDomainId());
+        out.writeByte(RECOVER_WORK);
+        expected(out, expected);
+        frame(out, recovery.getDomainId().getBytes(StandardCharsets.UTF_8));
+        frame(out, reservation.getBytes(StandardCharsets.UTF_8));
     }
 
     private static void coordinatorWork(DataOutputStream out, ExecutionOwnerMutationRequest request)

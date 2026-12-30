@@ -1,0 +1,635 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Channel;
+import io.grpc.MethodDescriptor;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.GenerationCursor;
+import org.pangrova.protocol.meta.v1.GenerationIdentity;
+import org.pangrova.protocol.meta.v1.GenerationObservation;
+import org.pangrova.protocol.meta.v1.GenerationSchedule;
+import org.pangrova.protocol.meta.v1.ReadGenerationRequest;
+import org.pangrova.protocol.meta.v1.ReadGenerationResponse;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
+
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Comparator;
+import java.util.UUID;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
+
+/** Immutable Generation input. Embedded export transactions use exactly the same encoding. */
+@Internal
+public final class GenerationClient {
+    private static final int LIMIT = 448 * 1024;
+    private static final int MAX_PAGES = 4096;
+    private static final int MAX_ACCESS = 256;
+    private static final int MAX_FRAME = 512 * 1024;
+    private static final byte[] DOMAIN = ascii("PANGROVA-META-GENERATION-V17\0");
+    private static final byte[] STATEMENT = ascii("PANGROVA-META-GENERATION-SUBMISSION-V17\0");
+    private static final MethodDescriptor<ReadGenerationRequest, ReadGenerationResponse> READ =
+            MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadGenerationMethod(),
+                    ReadGenerationResponse.parser(), MAX_FRAME);
+    private final Channel channel;
+    private final ReadRoute route;
+    private final ByteString certificate;
+
+    GenerationClient(Channel channel, MetaRoute route, ByteString certificate) {
+        this.channel = Objects.requireNonNull(channel);
+        this.route = MetaWireCodec.encodeRoute(route);
+        this.certificate = Objects.requireNonNull(certificate);
+        SourceAuthorityChecks.requireNonzeroDigest(certificate.toByteArray(), "Coordinator certificate");
+        if (!this.route.getScopeId().equals(ByteString.copyFromUtf8("system/security-source-publication/v1"))) {
+            throw invalid("Invalid generation source route");
+        }
+    }
+
+    public static String statement(Submission submission) {
+        return HexFormat.of().formatHex(hash(STATEMENT, submission.canonical()));
+    }
+
+    public void submit(DdlOwner owner, String acceptance, long revision, Submission submission,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (!SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
+                || revision <= 0 || !submission.executionKind().equals("BUILD")
+                || submission.artifactType().equals("TABULAR_EXPORT")) {
+            throw invalid("Generation requires its original accepted build statement");
+        }
+        var body = encode(out -> {
+            out.writeByte(1);
+            SourceCatalogIntentCodec.writeOwner(out, owner);
+            out.write(digestBytes(acceptance));
+            out.writeLong(revision);
+            out.write(submission.canonical());
+        });
+        mutate(body, deadline, workflow);
+    }
+
+    public record Publication(String manifest, String reports, Instant publishedAt, long revision) {
+        public Publication {
+            digestBytes(manifest);
+            digestBytes(reports);
+            Objects.requireNonNull(publishedAt);
+            if (revision <= 0) throw invalid("Invalid generation publication revision");
+        }
+    }
+
+    public record Completion(Instant acquired, Instant issued, Instant until, Instant at,
+            ByteString attempt, ByteString report) {
+        public Completion {
+            if (attempt.isEmpty() || attempt.size() > 4096 || report.isEmpty() || report.size() > 48 * 1024
+                    || issued.isBefore(acquired) || at.isBefore(issued) || !at.isBefore(until)) {
+                throw invalid("Invalid generation receipt or grant boundary");
+            }
+        }
+    }
+
+    public Optional<Completion> completion(Work work, int rank, Instant deadline, MetaCallDeadline workflow) {
+        if (rank < 0 || rank >= work.initial().size()) throw invalid("Invalid receipt position");
+        var original = work.original();
+        var selection = org.pangrova.protocol.meta.v1.GenerationCompletionSelector.newBuilder()
+                .setIdentity(identity(original.tenant(), original.job()))
+                .setOriginalSha256(ByteString.copyFrom(hash(new byte[0], original.canonical())))
+                .setPosition(rank);
+        var page = read(ReadGenerationRequest.newBuilder().setCompletion(selection), deadline, workflow);
+        if (page.hasNext() || page.getCandidatesCount() != 0 || page.hasNextPage() || page.hasOriginal()) {
+            throw invalid("Expected one generation receipt");
+        }
+        if (!page.hasCompletion()) return Optional.empty();
+        var receipt = page.getCompletion();
+        if (!receipt.hasAcquiredAt() || !receipt.hasIssuedAt() || !receipt.hasExpiresAt() || !receipt.hasCompletedAt()) {
+            throw invalid("Generation receipt lacks lease timestamps");
+        }
+        return Optional.of(new Completion(MetaWireCodec.decodeInstant(receipt.getAcquiredAt()),
+                MetaWireCodec.decodeInstant(receipt.getIssuedAt()), MetaWireCodec.decodeInstant(receipt.getExpiresAt()),
+                MetaWireCodec.decodeInstant(receipt.getCompletedAt()), receipt.getIssuedAttempt(), receipt.getNativeReport()));
+    }
+
+    /** The Worker and lease are compared together, before transport is allowed to send. */
+    public void issue(Work work, DdlOwner owner, long epoch, int rank, long fence, String worker, String host, int port,
+            byte[] attempt, Instant deadline, MetaCallDeadline workflow) {
+        if (port <= 0 || port > 65535 || attempt.length == 0 || attempt.length > 4096) {
+            throw invalid("Invalid Worker assignment");
+        }
+        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), 3, out -> {
+            field(out, worker);
+            field(out, host);
+            out.writeShort(port);
+            out.writeShort(attempt.length);
+            out.write(attempt);
+        }, deadline, workflow);
+    }
+
+    public void complete(Work work, DdlOwner owner, long epoch, int rank, long fence, byte[] report,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (report.length == 0 || report.length > 48 * 1024) throw invalid("Invalid Native report size");
+        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), 4, out -> {
+            out.writeShort(report.length);
+            out.write(report);
+        }, deadline, workflow);
+    }
+
+    public void publish(Work work, DdlOwner owner, long epoch, int rank, long fence, String manifest, String reports,
+            Instant deadline, MetaCallDeadline workflow) {
+        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), 5, out -> {
+            out.write(digestBytes(manifest));
+            out.write(digestBytes(reports));
+        }, deadline, workflow);
+    }
+
+    public record Multipart(ByteString state, long reservedBytes, List<String> etags) {
+        public Multipart {
+            etags = List.copyOf(etags);
+            if (state.size() > 48 * 1024 || reservedBytes < 0 || etags.size() > 8 || etags.stream().anyMatch(String::isBlank)
+                    || state.isEmpty() && !etags.isEmpty()) throw invalid("Invalid multipart receipts");
+        }
+    }
+
+    public Multipart parts(Work work, int position, long epoch, long fence, int ordinal, int after,
+            Instant deadline, MetaCallDeadline workflow) {
+        var original = work.original();
+        var page = org.pangrova.protocol.meta.v1.GenerationCompletionSelector.newBuilder()
+                .setIdentity(identity(original.tenant(), original.job()))
+                .setOriginalSha256(ByteString.copyFrom(hash(new byte[0], original.canonical())))
+                .setPosition(position);
+        var selector = org.pangrova.protocol.meta.v1.GenerationMultipartSelector.newBuilder().setPage(page)
+                .setFence(fence).setEpoch(epoch).setOrdinal(ordinal).setAfterPart(after);
+        var selected = read(ReadGenerationRequest.newBuilder().setMultipart(selector), deadline, workflow);
+        if (!selected.hasMultipart() || selected.hasOriginal() || selected.getCandidatesCount() > 0
+                || selected.hasNext() || selected.hasNextPage()) throw invalid("Missing multipart view");
+        var parts = selected.getMultipart();
+        return new Multipart(parts.getState(), parts.getReservedBytes(), parts.getEtagsList());
+    }
+
+    public void multipart(Work work, DdlOwner owner, long epoch, int rank, long fence, Multipart original,
+            byte[] next, Optional<String> etag, Instant deadline, MetaCallDeadline workflow) {
+        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), 7, out -> {
+            out.write(original.state().isEmpty() ? new byte[32] : hash(new byte[0], original.state().toByteArray()));
+            out.writeLong(original.reservedBytes());
+            out.write(next);
+            out.writeBoolean(etag.isPresent());
+            if (etag.isPresent()) text(out, etag.orElseThrow(), 8192);
+        }, deadline, workflow);
+    }
+
+    public enum Change {
+        DEFER(1), RETURN_UNISSUED(2), CANCEL(3);
+
+        private final int code;
+        Change(int code) { this.code = code; }
+    }
+
+    /** A return is an atomic absence check on the precise pre-send identity. */
+    public void change(Work work, DdlOwner owner, Change action, int position, long fence, long epoch,
+            String reason, Instant after, Instant deadline, MetaCallDeadline workflow) {
+        if (!SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
+                || reason == null || reason.isBlank() || work.publication().isPresent() || work.cancelled().isPresent()) {
+            throw invalid("Invalid Generation control transition");
+        }
+        var id = UUID.randomUUID();
+        var original = work.original();
+        byte[] body = encode(out -> {
+            out.writeByte(6);
+            SourceCatalogIntentCodec.writeOwner(out, owner);
+            field(out, original.tenant());
+            field(out, original.job());
+            out.write(hash(new byte[0], original.canonical()));
+            out.writeLong(id.getMostSignificantBits());
+            out.writeLong(id.getLeastSignificantBits());
+            out.write(hash(new byte[0], reason.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            out.writeByte(action.code);
+            if (action == Change.RETURN_UNISSUED) {
+                if (position < 0 || position >= work.initial().size() || fence <= 0 || epoch <= 0) {
+                    throw invalid("Invalid unissued page grant");
+                }
+                out.writeShort(position);
+                out.writeLong(fence);
+                out.writeLong(epoch);
+            }
+            if (action != Change.CANCEL) {
+                out.writeLong(after.getEpochSecond());
+                out.writeInt(after.getNano());
+            }
+        });
+        mutate(body, deadline, workflow);
+    }
+
+    public record Grant(ByteString digest, java.util.Set<String> roles) {
+        public Grant {
+            SourceAuthorityChecks.requireNonzeroDigest(digest.toByteArray(), "Generation authority");
+            roles = java.util.Set.copyOf(roles);
+            if (roles.isEmpty() || roles.stream().anyMatch(String::isBlank)) throw invalid("Missing dispatch roles");
+        }
+    }
+
+    public record Work(Submission original, Optional<Integer> nextPage, Optional<Publication> publication,
+            Optional<Grant> grant, Optional<Instant> cancelled) {
+        public Work {
+            if (cancelled.isPresent() && (publication.isPresent() || nextPage.isPresent())) {
+                throw invalid("Cancelled generation with a live page or publication");
+            }
+            nextPage.ifPresent(rank -> {
+                if (rank < 0 || rank >= firstStage(original).size()) throw invalid("Invalid generation position");
+            });
+        }
+
+        public List<Page> initial() {
+            return firstStage(original);
+        }
+
+        private static List<Page> firstStage(Submission original) {
+            int first = original.pages().stream().mapToInt(Page::stage).min().orElse(-1);
+            return original.pages().stream().filter(page -> page.stage() == first)
+                    .sorted(Comparator.comparingInt(Page::ordinal)).toList();
+        }
+    }
+
+    /** A zero fence exclusively claims the next page. A positive fence can only extend its own unexpired lease. */
+    public long lease(Work work, DdlOwner owner, long epoch, int rank, long fence, Instant expires,
+            Instant deadline, MetaCallDeadline workflow) {
+        return applyPage(work, owner, epoch, rank, fence, expires, 2, out -> {}, deadline, workflow);
+    }
+
+    private long applyPage(Work work, DdlOwner owner, long epoch, int rank, long fence, Instant expires, int action,
+            SourceCatalogIntentCodec.Writer bodyWriter, Instant deadline, MetaCallDeadline workflow) {
+        var pages = work.initial();
+        if (action != 2 && fence == 0 || !SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
+                || epoch <= 0 || rank < 0 || rank >= pages.size() || fence < 0
+                || fence == 0 && work.nextPage().orElse(-1) != rank
+                || expires.isAfter(owner.anchor().expiresAt())) {
+            throw invalid("Generation lease differs from its selected work or owner");
+        }
+        var original = work.original();
+        var nonce = UUID.randomUUID();
+        var body = encode(out -> {
+            out.writeByte(action);
+            field(out, original.tenant());
+            field(out, original.job());
+            out.write(hash(new byte[0], original.canonical()));
+            out.writeLong(nonce.getMostSignificantBits());
+            out.writeLong(nonce.getLeastSignificantBits());
+            SourceCatalogIntentCodec.writeOwner(out, owner);
+            out.write(work.grant().orElseThrow(() -> invalid("No current generation policy")).digest().toByteArray());
+            out.writeLong(epoch);
+            field(out, pages.get(rank).id());
+            out.writeShort(rank);
+            out.writeLong(fence);
+            out.writeLong(expires.getEpochSecond());
+            out.writeInt(expires.getNano());
+            bodyWriter.write(out);
+        });
+        long revision = mutate(body, deadline, workflow);
+        if (!expires.isAfter(Instant.now())) throw new IllegalStateException("Generation lease already expired");
+        return fence == 0 ? revision : fence;
+    }
+
+    private long mutate(byte[] body, Instant deadline, MetaCallDeadline workflow) {
+        var operation = ByteString.copyFrom(hash(DOMAIN, body));
+        var command = SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_GENERATION_VALUE, operation, body, deadline);
+        var request = SourceAuthorityChecks.original(route, operation, command.intentSha256(), deadline)
+                .setGeneration(command.envelope()).build();
+        var receipt = SourceMutation.submit(channel, request, deadline, workflow, MAX_FRAME);
+        SourceAuthorityChecks.requireReceipt(request, receipt);
+        if (!receipt.getGenerationSha256().equals(operation)) {
+            throw invalid("Generation receipt does not bind the submitted work");
+        }
+        return receipt.getAppliedRevision();
+    }
+
+    public record Position(String tenant, String job, long created) {
+        public Position {
+            if (tenant.isBlank() || job.isBlank() || created <= 0) {
+                throw invalid("Invalid generation cursor");
+            }
+        }
+
+        private GenerationCursor cursor() {
+            return GenerationCursor.newBuilder().setIdentity(identity(tenant, job)).setCreatedMicros(created).build();
+        }
+
+        private static Position decode(GenerationCursor cursor) {
+            var id = cursor.getIdentity();
+            return new Position(id.getTenant(), id.getJob(), cursor.getCreatedMicros());
+        }
+
+        private byte[] key() {
+            return encode(out -> {
+                out.writeLong(created);
+                field(out, tenant);
+                field(out, job);
+            });
+        }
+    }
+
+    public record Candidate(Position position, ByteString digest, long memory) {
+        public Candidate {
+            SourceAuthorityChecks.requireNonzeroDigest(digest.toByteArray(), "Generation digest");
+            if (memory <= 0) {
+                throw invalid("Invalid generation scheduler grant");
+            }
+        }
+
+        public void requireMatches(Submission original) {
+            if (!position.tenant().equals(original.tenant()) || !position.job().equals(original.job())
+                    || position.created() != original.created() || memory != original.memory()
+                    || !digest.equals(ByteString.copyFrom(hash(new byte[0], original.canonical())))) {
+                throw invalid("Generation candidate and original disagree");
+            }
+        }
+    }
+
+    public record Schedule(List<Candidate> jobs, Optional<Position> next) {
+        public Schedule {
+            jobs = List.copyOf(jobs);
+        }
+    }
+
+    public Schedule schedule(boolean ready, int limit, long availableMemory, Optional<Position> after,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (limit < 1 || limit > 128 || availableMemory <= 0) {
+            throw invalid("Invalid generation scheduler request");
+        }
+        var queue = GenerationSchedule.newBuilder().setReadyToPublish(ready).setLimit(limit)
+                .setAvailableMemory(availableMemory);
+        after.ifPresent(value -> queue.setAfter(value.cursor()));
+        var page = read(ReadGenerationRequest.newBuilder().setSchedule(queue), deadline, workflow);
+        if (page.hasOriginal() || page.hasNextPage() || page.getCandidatesCount() > limit) {
+            throw invalid("Invalid generation schedule");
+        }
+        var jobs = new ArrayList<Candidate>();
+        byte[] first = after.map(Position::key).orElseGet(() -> new byte[0]);
+        byte[] last = first;
+        for (var item : page.getCandidatesList()) {
+            var candidate = new Candidate(Position.decode(item.getPosition()), item.getSha256(), item.getRequiredMemory());
+            byte[] key = candidate.position().key();
+            if (candidate.memory() > availableMemory || Arrays.compareUnsigned(last, key) >= 0) {
+                throw invalid("Invalid generation queue order or grant");
+            }
+            jobs.add(candidate);
+            last = key;
+        }
+        var next = page.hasNext() ? Optional.of(Position.decode(page.getNext())) : Optional.<Position>empty();
+        if (next.isPresent() && (Arrays.compareUnsigned(first, next.get().key()) >= 0
+                || Arrays.compareUnsigned(last, next.get().key()) > 0)) {
+            throw invalid("Invalid generation schedule continuation");
+        }
+        return new Schedule(jobs, next);
+    }
+
+    private static GenerationIdentity identity(String tenant, String job) {
+        return GenerationIdentity.newBuilder().setTenant(tenant).setJob(job).build();
+    }
+
+    public Optional<Submission> execution(String digest, Instant deadline, MetaCallDeadline workflow) {
+        var page = read(ReadGenerationRequest.newBuilder().setExecutionSha256(ByteString.copyFrom(digestBytes(digest))),
+                deadline, workflow);
+        if (page.hasNext() || page.hasNextPage() || page.getCandidatesCount() > 0) {
+            throw invalid("Unexpected scheduler payload");
+        }
+        if (!page.hasOriginal()) {
+            return Optional.empty();
+        }
+        var submission = Submission.decode(page.getOriginal().toByteArray());
+        byte[] identity = encode(out -> {
+            for (var value : List.of(submission.tenant(), submission.job())) {
+                var bytes = value.getBytes(UTF_8);
+                out.writeInt(bytes.length);
+                out.write(bytes);
+            }
+        });
+        if (!Arrays.equals(hash(new byte[0], identity), digestBytes(digest))) {
+            throw invalid("Foreign generation execution");
+        }
+        return Optional.of(submission);
+    }
+
+    public Optional<Submission> original(String tenant, String job, Instant deadline, MetaCallDeadline workflow) {
+        return work(tenant, job, deadline, workflow).map(Work::original);
+    }
+
+    public Optional<Work> work(String tenant, String job, Instant deadline, MetaCallDeadline workflow) {
+        var page = read(ReadGenerationRequest.newBuilder().setIdentity(identity(tenant, job)), deadline, workflow);
+        if (page.hasNext() || page.getCandidatesCount() > 0 || !page.hasOriginal() && page.hasNextPage()) {
+            throw invalid("Unexpected scheduler payload");
+        }
+        if (!page.hasOriginal()) {
+            return Optional.empty();
+        }
+        var original = Submission.decode(page.getOriginal().toByteArray());
+        if (!tenant.equals(original.tenant()) || !job.equals(original.job())) {
+            throw invalid("Wrong generation identity");
+        }
+        Optional<Publication> published = Optional.empty();
+        if (page.hasPublication()) {
+            var proof = page.getPublication();
+            if (!proof.hasPublishedAt() || page.hasNextPage()) throw invalid("Invalid generation publication");
+            published = Optional.of(new Publication(HexFormat.of().formatHex(proof.getManifestSha256().toByteArray()),
+                    HexFormat.of().formatHex(proof.getReportsSha256().toByteArray()),
+                    MetaWireCodec.decodeInstant(proof.getPublishedAt()), proof.getRevision()));
+        }
+        return Optional.of(new Work(original, page.hasNextPage() ? Optional.of(page.getNextPage()) : Optional.empty(),
+                published, page.hasGrant() ? Optional.of(new Grant(page.getGrant().getAuthoritySha256(),
+                        java.util.Set.copyOf(page.getGrant().getCurrentDirectRolesList()))) : Optional.empty(),
+                page.hasCancelledAt() ? Optional.of(MetaWireCodec.decodeInstant(page.getCancelledAt())) : Optional.empty()));
+    }
+
+    private GenerationObservation read(ReadGenerationRequest.Builder builder, Instant deadline,
+            MetaCallDeadline workflow) {
+        var request = builder.setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        workflow.limit(deadline);
+        var response = MetaClient.unary(channel, READ, request, MAX_FRAME, workflow);
+        if (response.hasUnavailable()) {
+            var reason = SourceAuthorityChecks.requireReason(response.getUnavailable());
+            throw new IllegalStateException("Generation unavailable " + reason);
+        }
+        var page = response.getObservation();
+        if ((page.hasCancelledAt() || page.hasGrant()) && (!request.hasIdentity() || !page.hasOriginal())
+                || page.hasMultipart() && !request.hasMultipart()
+                || page.hasCompletion() && !request.hasCompletion()
+                || page.hasPublication() && (!request.hasIdentity() || !page.hasOriginal())
+                || !request.equals(page.getSelection()) || !page.hasApplied() || !page.hasObservedAt()
+                || !page.hasObservationExpiresAt()) {
+            throw invalid("Invalid generation selection");
+        }
+        var observed = ReadObservationChecks.requireReadCut(route, page.getSelection().getRoute(),
+                page.getApplied(), page.getObservedAt(), deadline);
+        workflow.limit(ReadObservationChecks.requireExpiry(
+                observed, page.getObservationExpiresAt(), deadline, "Expired generation observation"));
+        return page;
+    }
+
+
+    public record Access(String catalog, String schema, String table, String privilege) {}
+
+    public record Page(String id, int stage, int partition, int ordinal, int attempts, ByteString document) {}
+
+    private record Coordinate(int stage, int partition) {}
+
+    public record Submission(String tenant, String principal, String job, String artifact, String generation,
+            String artifactType, String executionKind, String idempotency, String dependency,
+            long created, long memory, List<Access> permissions, ByteString document, ByteString dispatch,
+            List<Page> pages) {
+        public Submission {
+            permissions = List.copyOf(permissions);
+            pages = List.copyOf(pages);
+            boolean export = executionKind.equals("EXPORT");
+            if (export != artifactType.equals("TABULAR_EXPORT")
+                    || export && (pages.isEmpty() || permissions.stream().noneMatch(a -> a.privilege().equals("SELECT"))
+                            || permissions.stream().noneMatch(a -> a.privilege().equals("ALTER")))) {
+                throw invalid("Generation export requires protected input, target and terminal work");
+            }
+            if (tenant.equals("*") || principal.equals("*") || created <= 0 || memory <= 0
+                    || (!executionKind.equals("BUILD") && !executionKind.equals("EXPORT"))
+                    || pages.size() > MAX_PAGES || permissions.isEmpty() || permissions.size() > MAX_ACCESS
+                    || dependency.equals("0".repeat(64))) {
+                throw invalid("Invalid generation submission");
+            }
+            var coordinates = new HashSet<Coordinate>();
+            var ordinals = new HashSet<Integer>();
+            var ids = new HashSet<String>();
+            for (var page : pages) {
+                if (page.stage() < 0 || page.partition() < 0 || page.ordinal() < 0 || page.attempts() < 1
+                        || !ids.add(page.id()) || !ordinals.add(page.ordinal())
+                        || !coordinates.add(new Coordinate(page.stage(), page.partition()))) {
+                    throw invalid("Invalid generation page");
+                }
+            }
+        }
+
+        public byte[] canonical() {
+            byte[] data = encode(out -> {
+                out.writeByte(1);
+                for (String field : List.of(tenant, principal, job, artifact, generation,
+                        artifactType, executionKind, idempotency)) {
+                    field(out, field);
+                }
+                out.write(digestBytes(dependency));
+                out.writeLong(created);
+                out.writeLong(memory);
+                out.writeShort(permissions.size());
+                for (var access : permissions) {
+                    for (var value : List.of(access.catalog(), access.schema(), access.table(), access.privilege())) {
+                        if (value.equals("*")) {
+                            throw invalid("Generation permission must be exact");
+                        }
+                        field(out, value);
+                    }
+                }
+                writeDocument(out, document);
+                writeDocument(out, dispatch);
+                out.writeShort(pages.size());
+                for (var page : pages) {
+                    field(out, page.id());
+                    out.writeInt(page.stage());
+                    out.writeInt(page.partition());
+                    out.writeInt(page.ordinal());
+                    out.writeInt(page.attempts());
+                    writeDocument(out, page.document());
+                }
+            });
+            if (data.length > LIMIT) {
+                throw invalid("Generation submission exceeds its bound");
+            }
+            return data;
+        }
+
+        public static Submission decode(byte[] bytes) {
+            if (bytes.length > LIMIT) {
+                throw invalid("Generation submission exceeds its bound");
+            }
+            try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+                if (in.readUnsignedByte() != 1) {
+                    throw invalid("Unknown generation submission format");
+                }
+                var result = new Submission(field(in), field(in), field(in), field(in),
+                        field(in), field(in), field(in), field(in), HexFormat.of().formatHex(in.readNBytes(32)),
+                        in.readLong(), in.readLong(), accesses(in), readDocument(in), readDocument(in), pages(in));
+                if (!Arrays.equals(bytes, result.canonical())) {
+                    throw invalid("Non-canonical generation submission");
+                }
+                return result;
+            } catch (IOException failure) {
+                throw io.grpc.Status.DATA_LOSS.withDescription("Truncated generation submission")
+                        .withCause(failure).asRuntimeException();
+            }
+        }
+
+        private static List<Access> accesses(DataInputStream in) throws IOException {
+            int count = in.readUnsignedShort();
+            if (count > MAX_ACCESS) {
+                throw invalid("Too many generation permissions");
+            }
+            var items = new ArrayList<Access>(count);
+            for (int n = 0; n < count; n++) {
+                items.add(new Access(field(in), field(in), field(in), field(in)));
+            }
+            return items;
+        }
+
+        private static List<Page> pages(DataInputStream in) throws IOException {
+            int count = in.readUnsignedShort();
+            if (count > MAX_PAGES) {
+                throw invalid("Too many generation pages");
+            }
+            var items = new ArrayList<Page>(count);
+            for (int n = 0; n < count; n++) {
+                items.add(new Page(field(in), in.readInt(), in.readInt(), in.readInt(), in.readInt(), readDocument(in)));
+            }
+            return items;
+        }
+    }
+
+    private static String field(DataInputStream in) throws IOException {
+        int size = in.readUnsignedShort();
+        if (size > 1024 || size > in.available()) {
+            throw invalid("Malformed generation identity");
+        }
+        return new String(in.readNBytes(size), UTF_8);
+    }
+
+    private static void field(DataOutputStream out, String value) throws IOException {
+        if (value.isBlank() || value.chars().anyMatch(Character::isISOControl)) {
+            throw invalid("Blank or invalid generation identity");
+        }
+        text(out, value, 1024);
+    }
+
+    private static void writeDocument(DataOutputStream out, ByteString value) throws IOException {
+        if (value.isEmpty() || value.size() > LIMIT - out.size() - Integer.BYTES) {
+            throw invalid("Invalid generation document length");
+        }
+        out.writeInt(value.size());
+        value.writeTo(out);
+    }
+
+    private static ByteString readDocument(DataInputStream in) throws IOException {
+        int size = in.readInt();
+        if (size <= 0 || size > in.available()) {
+            throw invalid("Invalid generation document length");
+        }
+        return ByteString.copyFrom(in.readNBytes(size));
+    }
+}

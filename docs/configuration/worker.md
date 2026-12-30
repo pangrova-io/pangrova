@@ -404,7 +404,7 @@ Missing MetaServer settings stop startup before registration.
 | `worker.transport.tls.private-key-path` | string | `""` | Mounted PEM private key for the worker certificate |
 | `worker.transport.tls.root-ca-path` | string | `""` | Mounted PEM root CA used to verify both server and client peers |
 | `worker.transport.tls.identity` | string | `""` | Certificate DNS identity advertised to peer workers |
-| `worker.copy.task-tls-port` | int | `0` | Dedicated mTLS COPY task-control listen port; `0` disables it, and a fixed nonzero port enables it for distributed firewall and Service routing |
+| `worker.copy.task-tls-port` | int | `0` | Private mTLS task-control port for COPY and remote Shuffle. `0` disables it, and a fixed nonzero port enables it for distributed firewall and Service routing |
 
 When TLS is enabled, all four TLS values are mandatory. Partial configuration,
 unreadable PEM files, a TLS endpoint received by a plaintext worker, or a
@@ -413,11 +413,14 @@ is no plaintext fallback.
 
 With transport TLS enabled, `worker.internal-auth-secret` configured, and
 `worker.copy.task-tls-port` set to a nonzero value, the Worker binds a dedicated
-HTTPS task-control port for private COPY admission. It advertises this actual port in its Coordinator registration;
-the Coordinator stores it in the JDBC worker registry for leader recovery.
+HTTPS task-control port for COPY and remote Shuffle admission. MetaServer stores
+the bound port with the registered Worker identity. For a remote Shuffle task, the
+Worker compares the incoming client certificate with the transport leaf bound
+by the issuing Coordinator. MetaServer checks the port against the current
+Worker incarnation and checks the original stage, partition and execution fence.
 This port requires a client certificate trusted by
 `worker.transport.tls.root-ca-path` and the normal `X-Internal-Auth` service
-secret. A COPY ticket on the ordinary HTTP task port receives HTTP 403. The
+secret. COPY and remote Shuffle submissions on the ordinary HTTP task port receive HTTP 403. The
 Worker certificate must include `worker.advertised-host` in its DNS/IP SAN,
 because the Coordinator verifies the HTTPS hostname when it connects. Network
 policy must allow Coordinator nodes to reach the advertised private port.

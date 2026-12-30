@@ -219,6 +219,42 @@ impl RunningGroup {
         .await
     }
 
+    pub async fn read_training_dataset(
+        &self,
+        route: meta_protocol::command::MetaScopeRoute,
+        query: meta_protocol::source::training::Selection,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<crate::replica::source::training::SelectedDataset, ReadFailure> {
+        crate::replica::source::training::read_training_dataset(
+            &self.raft,
+            route,
+            query,
+            certificate,
+            deadline,
+            clock,
+        )
+        .await
+    }
+    pub async fn read_feature_catalog(
+        &self,
+        route: meta_protocol::command::MetaScopeRoute,
+        query: meta_protocol::source::feature::Key,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<crate::replica::source::feature::SelectedFeature, ReadFailure> {
+        crate::replica::source::feature::read_feature_catalog(
+            &self.raft,
+            route,
+            query,
+            certificate,
+            deadline,
+            clock,
+        )
+        .await
+    }
     pub async fn read_security_audit(
         &self,
         route: meta_protocol::command::MetaScopeRoute,
@@ -228,6 +264,60 @@ impl RunningGroup {
         clock: Arc<dyn TrustedReadClock>,
     ) -> Result<crate::replica::source::security_audit::SelectedAuditPage, ReadFailure> {
         crate::replica::source::security_audit::read_security_audit(
+            &self.raft,
+            route,
+            query,
+            certificate,
+            deadline,
+            clock,
+        )
+        .await
+    }
+    pub async fn read_generation(
+        &self,
+        route: meta_protocol::command::MetaScopeRoute,
+        query: meta_protocol::source::generation::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<crate::replica::source::generation::SelectedGeneration, ReadFailure> {
+        crate::replica::source::generation::read_generation(
+            &self.raft,
+            route,
+            query,
+            certificate,
+            deadline,
+            clock,
+        )
+        .await
+    }
+    pub async fn read_compaction_page(
+        &self,
+        route: meta_protocol::command::MetaScopeRoute,
+        query: meta_protocol::source::compaction::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<crate::replica::source::compaction::SelectedCompactionPage, ReadFailure> {
+        crate::replica::source::compaction::read_compaction_page(
+            &self.raft,
+            route,
+            query,
+            certificate,
+            deadline,
+            clock,
+        )
+        .await
+    }
+    pub async fn read_table_maintenance(
+        &self,
+        route: meta_protocol::command::MetaScopeRoute,
+        query: meta_protocol::source::maintenance::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<crate::replica::source::maintenance::SelectedTableMaintenance, ReadFailure> {
+        crate::replica::source::maintenance::read_table_maintenance(
             &self.raft,
             route,
             query,
@@ -502,6 +592,7 @@ impl RunningGroup {
         &self,
         route: MetaScopeRoute,
         principal: String,
+        execution_count_tenant: Option<String>,
         expected_revision: Option<u64>,
         certificate: [u8; 32],
         deadline: ReadDeadline,
@@ -511,6 +602,7 @@ impl RunningGroup {
             &self.raft,
             route,
             principal,
+            execution_count_tenant,
             expected_revision,
             certificate,
             deadline,
@@ -543,6 +635,21 @@ impl RunningGroup {
         )
         .await
     }
+    pub async fn read_realtime_event_publication(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::event::posting::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::event::posting::Observation>,
+        ReadFailure,
+    > {
+        authority::read_realtime_event_publication(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
     pub async fn read_realtime_event_slot(
         &self,
         route: MetaScopeRoute,
@@ -555,6 +662,81 @@ impl RunningGroup {
         ReadFailure,
     > {
         authority::read_realtime_event_slot(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
+    pub async fn read_lance_ordinary_slot(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::ordinary::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::ordinary::Observation>,
+        ReadFailure,
+    > {
+        authority::read_lance_ordinary_slot(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
+    pub async fn read_generated_work(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::generated::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::generated::Page>,
+        ReadFailure,
+    > {
+        authority::read_generated_work(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
+    pub async fn read_lance_namespace(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::lance::namespace::Lookup,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::lance::namespace::Observed>,
+        ReadFailure,
+    > {
+        authority::read_lance_namespace(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
+    pub async fn read_lance_blob_acceptance(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::lance::BlobQuery,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::lance::BlobAcceptance>,
+        ReadFailure,
+    > {
+        authority::read_lance_blob_acceptance(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
+    pub async fn read_lance_declaration(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::lance::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::lance::Observation>,
+        ReadFailure,
+    > {
+        authority::read_lance_declaration(&self.raft, route, query, certificate, deadline, clock)
             .await
     }
 

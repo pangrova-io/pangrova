@@ -11,7 +11,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import javax.sql.DataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -20,9 +19,6 @@ import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
-import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.testing.integration.catalog.IcebergJdbcPublicationIntegrationTest;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.MinioContainer;
@@ -70,26 +66,10 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
                 processes.enablePhysicalDatasetQualification();
                 processes.startCoordinatorAndFirstWorker();
                 processes.createSourceCatalog();
-                var db = processes.metadataDataSource();
-                String database;
-                String schema;
-                try (var connection = db.getConnection()) {
-                    database = connection.getMetaData().getURL().split("\\?", 2)[0];
-                    schema = connection.getSchema();
-                }
-                processes.command("CREATE CATALOG lake WITH ('connector'='iceberg','type'='jdbc',"
-                        + "'uri'='" + database.replace("'", "''") + "','jdbc.user'='pangrova',"
-                        + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                        + "'jdbc.currentSchema'='" + schema + "','warehouse'='s3://fixture-bucket/warehouse',"
-                        + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
-                        + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
-                        + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
+                processes.command("CREATE CATALOG lake WITH ('connector'='iceberg','type'='meta',"
+                        + IndependentMixedPhysicalDatasetE2ETest.storage("warehouse", endpoint) + ")",
                         ResultProtocol.GRPC_TLS);
-                var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
-                var catalog = deployed.sourceDeclaration();
-                var snapshots = IcebergJdbcPublicationIntegrationTest.publishForSql(db, catalog,
-                        ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER,
-                        () -> new S3ObjectStoreAccessorProvider(credentials), spool);
+                var snapshots = publishForSql(processes, "lake", endpoint, credentials);
                 publish(processes, snapshots.second());
                 var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
                 var metadata = api.get(API);
@@ -99,7 +79,7 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
                 var first = discover(api, manifest, null);
                 assertThat(first.confirmedPosition()).isEqualTo(-1);
                 var durablePlan = first.planSha256();
-                assertSealed(db, durablePlan, manifest);
+                assertSealed(api, durablePlan, manifest);
                 var allocated = discoverBothMembers(api, manifest, durablePlan);
                 assertThat(allocated.get(0)).isEqualTo(first);
                 // Independent assignment can read the second real SDK-published
@@ -125,7 +105,7 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
                 // The original Worker is gracefully removed for the continuation; the second
                 // independently packaged Native Worker must serve the same sealed plan alone.
                 processes.stopAndRestartFirstWorker(() -> resumeOnSurvivingWorker(
-                        processes, db, durablePlan, manifest, first, applicationJournal));
+                        processes, durablePlan, manifest, first, applicationJournal));
                 var completed = loadApplication(applicationJournal);
                 assertThat(completed.checkpoint().exhausted()).isTrue();
                 assertThat(completed.values()).containsExactlyInAnyOrder(7L, 9L);
@@ -142,11 +122,11 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void resumeOnSurvivingWorker(IndependentLocalProcesses processes, DataSource db,
+    private static void resumeOnSurvivingWorker(IndependentLocalProcesses processes,
             String durablePlan, String manifest, DatasetPhysicalSplitPlan.Checkpoint first, Path applicationJournal)
             throws Exception {
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
-        assertSealed(db, durablePlan, manifest);
+        assertSealed(api, durablePlan, manifest);
         var restored = loadApplication(applicationJournal);
         var checkpoint = restored.checkpoint();
         assertThat(discover(api, manifest, checkpoint.token())).isEqualTo(checkpoint);
@@ -328,29 +308,89 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
                 assertThat(processes.status(readId).state()).isEqualTo("FINISHED"));
         assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode()).isEqualTo(204);
         await("Physical Dataset read lease physically drained").atMost(Duration.ofSeconds(60)).untilAsserted(() ->
-                assertThat(IndependentPaimonDatasetSnapshotE2ETest.readState(processes.metadataDataSource(),
-                        ProcessSecurityAuthority.TENANT, readId)).isEqualTo("DRAINED"));
+                assertThat(processes.history(readId).retired()).contains(true));
         // Application confirms only the fully consumed, terminal-success page; no dispatch ACK advances it.
         return new ObservedPage(readId, new DatasetPhysicalSplitPlan.Checkpoint(
                 checkpoint.planSha256(), checkpoint.memberId(), position, pending.size() < maxRows),
                 List.copyOf(columns), List.copyOf(pending));
     }
 
-    private static void assertSealed(DataSource source, String plan, String manifest) throws Exception {
-        try (var c = source.getConnection(); var query = c.prepareStatement("""
-                SELECT plan_sha256, logical_manifest_sha256, member_count, page_count
-                FROM dataset_physical_split_manifests WHERE tenant_id=? AND catalog_name='spec_catalog'
-                AND schema_name='default' AND dataset_name='physical_dataset' AND version=1
-                """)) {
-            query.setString(1, ProcessSecurityAuthority.TENANT);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo(plan);
-                assertThat(rows.getString(2)).isEqualTo(manifest);
-                assertThat(rows.getInt(3)).isEqualTo(2);
-                assertThat(rows.getInt(4)).isOne();
-                assertThat(rows.next()).isFalse();
+    private static void assertSealed(IndependentDatasetSnapshotE2ETest.Api api, String plan,
+            String manifest) throws Exception {
+        var request = JsonMapperFactory.shared().createObjectNode().put("manifestSha256", manifest)
+                .putNull("after").put("limit", 2);
+        var page = api.json("POST", MEMBERS, request);
+        assertThat(page.path("manifestSha256").asText()).isEqualTo(manifest);
+        assertThat(page.path("planSha256").asText()).isEqualTo(plan);
+        assertThat(page.path("checkpointTokens").size()).isEqualTo(2);
+        assertThat(page.path("nextMemberId").isNull()).isTrue();
+    }
+
+    record Snapshots(long first, long second) {}
+
+    static Snapshots publishForSql(IndependentLocalProcesses processes, String catalog, URI endpoint,
+            StaticCredentialsProvider credentials) throws Exception {
+        try (var sdk = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                .region(Region.US_EAST_1).credentialsProvider(credentials).build()) {
+            URI root = create(processes, catalog);
+            var first = append(processes, catalog, sdk, root, "(7)", 1, null);
+            var second = append(processes, catalog, sdk, root, "(9)", 2, first);
+            return new Snapshots(first, second);
+        }
+    }
+
+    static long publishSequenceForSql(IndependentLocalProcesses processes, S3Client sdk, int rows)
+            throws Exception {
+        URI root = create(processes, "lake");
+        Long previous = null;
+        for (int start = 0; start < rows; start += 8192) {
+            int end = Math.min(rows, start + 8192);
+            String values = java.util.stream.IntStream.range(start, end).mapToObj(i -> "(" + i + ")")
+                    .collect(java.util.stream.Collectors.joining(","));
+            previous = append(processes, "lake", sdk, root, values, end, previous);
+        }
+        return java.util.Objects.requireNonNull(previous);
+    }
+
+    private static URI create(IndependentLocalProcesses processes, String catalog) throws Exception {
+        var properties = processes.sourceDeclaration(catalog).properties();
+        assertThat(properties.get("type")).isEqualTo("meta");
+        processes.command("CREATE SCHEMA " + catalog + ".db", ResultProtocol.GRPC_TLS);
+        processes.command("CREATE TABLE " + catalog + ".db.docs (id BIGINT)", ResultProtocol.GRPC_TLS);
+        return URI.create(properties.get("warehouse"));
+    }
+
+    private static long append(IndependentLocalProcesses processes, String catalog, S3Client sdk, URI root,
+            String values, int rows, Long parent) throws Exception {
+        var before = metadata(sdk, root);
+        var receipt = processes.command("INSERT INTO " + catalog + ".db.docs VALUES " + values,
+                ResultProtocol.GRPC_TLS);
+        assertThat(processes.history(receipt.queryId()).state()).isEqualTo("FINISHED");
+        var published = metadata(sdk, root);
+        published.removeAll(before);
+        assertThat(published).hasSize(1);
+        var version = published.get(0);
+        assertThat(version.versionId()).isNotBlank().isNotEqualTo("null");
+        var object = sdk.getObjectAsBytes(request -> request.bucket(root.getHost())
+                .key(version.key()).versionId(version.versionId()));
+        assertThat(object.response().versionId()).isEqualTo(version.versionId());
+        var snapshot = org.apache.iceberg.TableMetadataParser.fromJson(
+                "s3://" + root.getHost() + "/" + version.key(), object.asUtf8String()).currentSnapshot();
+        assertThat(snapshot.parentId()).isEqualTo(parent);
+        assertThat(snapshot.summary()).containsEntry("total-records", Integer.toString(rows));
+        return snapshot.snapshotId();
+    }
+
+    private record Version(String key, String versionId) {}
+
+    private static List<Version> metadata(S3Client sdk, URI root) {
+        var versions = new ArrayList<Version>();
+        for (var page : sdk.listObjectVersionsPaginator(request -> request.bucket(root.getHost())
+                .prefix(root.getPath().substring(1) + "/"))) {
+            for (var item : page.versions()) {
+                if (item.key().endsWith(".metadata.json")) versions.add(new Version(item.key(), item.versionId()));
             }
         }
+        return versions;
     }
 }

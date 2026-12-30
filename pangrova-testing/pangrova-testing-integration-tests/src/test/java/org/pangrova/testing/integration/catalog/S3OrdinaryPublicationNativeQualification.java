@@ -10,7 +10,7 @@ import org.pangrova.connector.lance.OrdinaryPublicationAcceptanceProbe;
 import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
 import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
-import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -23,7 +23,6 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.primitive.IntegerType;
@@ -43,7 +42,6 @@ import org.pangrova.worker.task.memory.MemoryRefs;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
-import javax.sql.DataSource;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -77,16 +75,15 @@ public final class S3OrdinaryPublicationNativeQualification {
             input.transferTo(java.io.OutputStream.nullOutputStream());
         }
         assertThat(HexFormat.of().formatHex(hash.digest())).isEqualTo(args[1]);
-        var db = MigratedPostgres.create();
-        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
-        try (var wire = new S3VersionedMultipartFixture(directory, "bucket", "123456789012")) {
+        try (var authority = IndexQualificationAuthority.open(directory);
+                var wire = new S3VersionedMultipartFixture(directory, "bucket", "123456789012")) {
             wire.copyTrustAnchor(caFile);
             try (var trust = wire.trustInIsolatedJvm();
                     var nativeWorker = new ActualNativeTaskFixture(NativeFunctionConfig.DISABLED,
                         directory.resolve("native-admission"),
                         Files.createDirectory(directory.resolve("native-spill")))) {
                 if (args[2].startsWith("s3-official-")) {
-                    verifyOfficialGenerations(db, wire, nativeWorker, directory, args[2].equals("s3-official-vector"));
+                    verifyOfficialGenerations(authority, wire, nativeWorker, directory, args[2].equals("s3-official-vector"));
                 } else {
                     int scalarSegments = switch (args[2]) {
                         case "s3-index" -> 1;
@@ -94,14 +91,14 @@ public final class S3OrdinaryPublicationNativeQualification {
                         case "s3-index-sdk-residual" -> 2;
                         default -> 0;
                     };
-                    verifyGenerations(db, wire, nativeWorker, directory, scalarSegments,
+                    verifyGenerations(authority, wire, nativeWorker, directory, scalarSegments,
                             args[2].equals("s3-index-sdk-residual"));
                 }
             }
         }
     }
 
-    private static void verifyGenerations(DataSource db, S3VersionedMultipartFixture wire,
+    private static void verifyGenerations(IndexQualificationAuthority authority, S3VersionedMultipartFixture wire,
             ActualNativeTaskFixture nativeWorker, Path directory, int scalarSegments, boolean residual)
             throws Exception {
         boolean scalar = scalarSegments != 0;
@@ -111,6 +108,7 @@ public final class S3OrdinaryPublicationNativeQualification {
                         .setIncarnationId(process.incarnationId()).build());
         var enrollment = new WorkerRegistrationIdentity(worker.id(), process.ownershipDomainId(),
                 process.incarnationId());
+        authority.ordinary().enroll(enrollment);
         var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture"));
         var storage = new OrdinaryPublicationStorage(
                 secret -> { throw new IllegalArgumentException("Unknown original S3 qualification secret"); },
@@ -119,13 +117,13 @@ public final class S3OrdinaryPublicationNativeQualification {
         var columns = scalar
                 ? List.of(new LanceColumn("id", PangrovaType.BIGINT, BigIntType.INSTANCE.getTypeSignature()))
                 : List.of(new LanceColumn("id", PangrovaType.INTEGER, IntegerType.INSTANCE.getTypeSignature()));
-        var original = LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
+        var original = LanceOrdinaryFileOwnerIntegrationTest.original(authority, wire.endpoint(), worker,
                 scalar ? OrdinaryPublicationNativeProducer::i64PhysicalFence
                         : OrdinaryPublicationNativeProducer::physicalFence,
                 inputPlan(input, scalar), NATIVE_MEMORY, storage, Duration.ofMinutes(10),
                 new NativeDatasetFileLimits(MIB, MIB, 32 * 1024, 2), columns, StorageType.S3);
         try (var ca = new TestTlsAuthority(directory);
-                var control = new OrdinaryFileCustodyTestTransport(ca, new JdbcWorkerRegistry(db), enrollment,
+                var control = new OrdinaryFileCustodyTestTransport(ca, authority.registry(), enrollment,
                         original.exchange());
                 var deployment = new OrdinaryPublicationNativeQualification.Deployment(original.descriptor())) {
             NativeRuntime.nativeRegisterWriter(deployment.writer());
@@ -136,15 +134,15 @@ public final class S3OrdinaryPublicationNativeQualification {
                     Executors.newSingleThreadExecutor()), worker.id(), nativeWorker.admissionIncarnation(),
                     TaskLifecycleMetrics.disabled())) {
                 manager.requireControlEpochHandshake();
-                var cohort = new Cohort(db, wire, nativeWorker, deployment, manager, scalar);
+                var cohort = new Cohort(authority, wire, nativeWorker, deployment, manager, scalar);
                 var first = publish(cohort, original, control, input, Optional.empty());
                 assertThat(first.snapshot().version()).isOne();
                 verifyRead(cohort, original, first, credentials, directory.resolve("first"));
                 var nextInput = OrdinaryPublicationNativeProducer.APPENDED_ROWS;
-                var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(db, original, first.snapshot(),
+                var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(authority, original, first.snapshot(),
                         worker, inputPlan(nextInput, scalar), NATIVE_MEMORY, storage);
                 try (var nextCa = new TestTlsAuthority(directory);
-                        var nextControl = new OrdinaryFileCustodyTestTransport(nextCa, new JdbcWorkerRegistry(db),
+                        var nextControl = new OrdinaryFileCustodyTestTransport(nextCa, authority.registry(),
                                 enrollment, append.exchange())) {
                     var second = publish(cohort, append, nextControl, nextInput, Optional.of(first));
                     assertThat(second.snapshot().version()).isEqualTo(2);
@@ -153,20 +151,20 @@ public final class S3OrdinaryPublicationNativeQualification {
                     verifyRead(cohort, append, first, credentials, directory.resolve("history"));
                     if (scalarSegments == 3 || residual) {
                         var thirdInput = residual ? List.of(17, 100, 102) : List.of(100, 101, 102);
-                        var thirdAppend = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(db, append,
+                        var thirdAppend = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(authority, append,
                                 second.snapshot(), worker, inputPlan(thirdInput, true), NATIVE_MEMORY, storage);
                         try (var thirdCa = new TestTlsAuthority(directory);
                                 var thirdControl = new OrdinaryFileCustodyTestTransport(thirdCa,
-                                        new JdbcWorkerRegistry(db), enrollment, thirdAppend.exchange())) {
+                                        authority.registry(), enrollment, thirdAppend.exchange())) {
                             var third = publish(cohort, thirdAppend, thirdControl, thirdInput, Optional.of(second));
                             assertThat(third.snapshot().version()).isEqualTo(3);
                             assertThat(third.members()).containsAll(second.members()).hasSize(3);
-                            ScalarIndexSameRunnerQualification.verify(db, wire, deployment, nativeWorker, manager,
+                            ScalarIndexSameRunnerQualification.verify(authority, wire, deployment, nativeWorker, manager,
                                     thirdAppend, third.members(), third.rows(), credentials, directory,
                                     scalarSegments, residual);
                         }
                     } else if (scalar) {
-                        ScalarIndexSameRunnerQualification.verify(db, wire, deployment, nativeWorker, manager, append,
+                        ScalarIndexSameRunnerQualification.verify(authority, wire, deployment, nativeWorker, manager, append,
                                 second.members(), second.rows(), credentials, directory, scalarSegments, false);
                     }
                 }
@@ -174,7 +172,7 @@ public final class S3OrdinaryPublicationNativeQualification {
         }
     }
 
-    private static void verifyOfficialGenerations(DataSource db, S3VersionedMultipartFixture wire,
+    private static void verifyOfficialGenerations(IndexQualificationAuthority authority, S3VersionedMultipartFixture wire,
             ActualNativeTaskFixture nativeWorker, Path directory, boolean vector) throws Exception {
         var process = nativeWorker.admissionIncarnation().identity();
         var worker = new LanceOrdinaryFileOwnerIntegrationTest.Worker("ordinary-s3-worker",
@@ -182,6 +180,7 @@ public final class S3OrdinaryPublicationNativeQualification {
                         .setIncarnationId(process.incarnationId()).build());
         var enrollment = new WorkerRegistrationIdentity(worker.id(), process.ownershipDomainId(),
                 process.incarnationId());
+        authority.ordinary().enroll(enrollment);
         var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture"));
         var storage = new OrdinaryPublicationStorage(
                 secret -> { throw new IllegalArgumentException("Unknown original S3 qualification secret"); },
@@ -190,13 +189,13 @@ public final class S3OrdinaryPublicationNativeQualification {
         var secondInput = OfficialIndexTestSource.rows(OfficialIndexTestSource.MIDPOINT, OfficialIndexTestSource.ROWS);
         var firstPlan = OfficialIndexTestSource.plan(firstInput, vector);
         var secondPlan = OfficialIndexTestSource.plan(secondInput, vector);
-        var original = LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
+        var original = LanceOrdinaryFileOwnerIntegrationTest.original(authority, wire.endpoint(), worker,
                 descriptor -> OfficialIndexTestSource.physicalFence(descriptor, vector), firstPlan,
                 NATIVE_MEMORY, storage, Duration.ofMinutes(10),
                 new NativeDatasetFileLimits(MIB, MIB, 32 * 1024, 2),
                 OfficialIndexTestSource.columns(vector), StorageType.S3);
         try (var ca = new TestTlsAuthority(directory);
-                var control = new OrdinaryFileCustodyTestTransport(ca, new JdbcWorkerRegistry(db), enrollment,
+                var control = new OrdinaryFileCustodyTestTransport(ca, authority.registry(), enrollment,
                         original.exchange());
                 var deployment = new OrdinaryPublicationNativeQualification.Deployment(original.descriptor())) {
             NativeRuntime.nativeRegisterWriter(deployment.writer());
@@ -207,22 +206,23 @@ public final class S3OrdinaryPublicationNativeQualification {
                     Executors.newSingleThreadExecutor()), worker.id(), nativeWorker.admissionIncarnation(),
                     TaskLifecycleMetrics.disabled())) {
                 manager.requireControlEpochHandshake();
-                var cohort = new Cohort(db, wire, nativeWorker, deployment, manager, true);
+                var cohort = new Cohort(authority, wire, nativeWorker, deployment, manager, true);
                 var first = publish(cohort, original, control, firstInput, Optional.empty(), firstPlan);
                 assertThat(first.snapshot().version()).isOne();
-                var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(db, original, first.snapshot(),
+                var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(authority, original, first.snapshot(),
                         worker, secondPlan, NATIVE_MEMORY, storage);
                 try (var nextCa = new TestTlsAuthority(directory);
-                        var nextControl = new OrdinaryFileCustodyTestTransport(nextCa, new JdbcWorkerRegistry(db),
+                        var nextControl = new OrdinaryFileCustodyTestTransport(nextCa, authority.registry(),
                                 enrollment, append.exchange());
                         var provider = new S3ObjectStoreAccessorProvider(credentials)) {
                     var second = publish(cohort, append, nextControl, secondInput, Optional.of(first), secondPlan);
                     assertThat(second.snapshot().version()).isEqualTo(2);
                     assertThat(second.members()).containsAll(first.members()).hasSize(2);
                     var objects = provider.accessor(original.location().profile());
-                    OfficialIndexTestSource.verifyOriginal(original.catalog(), first.snapshot(), first.members(),
+                    OfficialIndexTestSource.verifyOriginal(
+                        (SourceExactClosureAuthority) original.catalog(), first.snapshot(), first.members(),
                             original.location(), objects, directory.resolve("official-first"), first.rows(), vector);
-                    OfficialIndexSameRunnerQualification.verify(db, wire, deployment, nativeWorker, manager, append,
+                    OfficialIndexSameRunnerQualification.verify(authority, wire, deployment, nativeWorker, manager, append,
                             second.snapshot(), second.members(), second.rows(), credentials, directory, vector);
                 }
             }
@@ -234,7 +234,7 @@ public final class S3OrdinaryPublicationNativeQualification {
                 : OrdinaryPublicationNativeProducer.inputPlan(rows);
     }
 
-    private record Cohort(DataSource db, S3VersionedMultipartFixture wire, ActualNativeTaskFixture nativeWorker,
+    private record Cohort(IndexQualificationAuthority authority, S3VersionedMultipartFixture wire, ActualNativeTaskFixture nativeWorker,
             OrdinaryPublicationNativeQualification.Deployment deployment, TaskManager manager,
             boolean scalar) {}
 
@@ -251,13 +251,13 @@ public final class S3OrdinaryPublicationNativeQualification {
             io.substrait.proto.Plan actualPlan) throws Exception {
         int firstCall = cohort.wire().requests().size();
         var task = TaskRequest.parseFrom(original.task().task());
-        var priorManifest = base.map(value -> original.catalog().acceptedExactClosure(value.snapshot())
+        var priorManifest = base.map(value -> ((SourceExactClosureAuthority) original.catalog()).acceptedExactClosure(value.snapshot())
                 .orElseThrow().manifest());
         var fragment = OrdinaryPublicationNativeProducer.run(cohort.nativeWorker(), cohort.deployment().catalogs(),
                 control.reporter(), cohort.deployment().writer(), task,
                 actualPlan, input.size());
         priorManifest.ifPresent(manifest -> exactRead(cohort, manifest, firstCall));
-        var prepared = LanceOrdinaryFileOwnerIntegrationTest.prepareOriginal(cohort.db(), original, task,
+        var prepared = LanceOrdinaryFileOwnerIntegrationTest.prepareOriginal(cohort.authority(), original, task,
                 fragment, control);
         var publication = prepared.proof().publication();
         assertThat(publication.baseManifest()).isEqualTo(priorManifest);
@@ -271,7 +271,7 @@ public final class S3OrdinaryPublicationNativeQualification {
         int finalCall = cohort.wire().requests().size();
         var nativeCandidate = finalCandidate(cohort, control, prepared, task, finalCall);
         var reservation = publication.reservation();
-        var sealed = original.catalog().preparedOrdinaryPublication(reservation).orElseThrow();
+        var sealed = original.files().preparedOrdinaryPublication(reservation).orElseThrow();
         var accepted = OrdinaryPublicationAcceptanceProbe.acceptAndReopen(original.catalog(), original.output(),
                 reservation, sealed, fragment.getRowsWritten());
         assertThat(accepted.version()).isEqualTo(base.map(value -> value.snapshot().version() + 1).orElse(1L));
@@ -343,10 +343,12 @@ public final class S3OrdinaryPublicationNativeQualification {
         try (var provider = new S3ObjectStoreAccessorProvider(credentials)) {
             var objects = provider.accessor(original.location().profile());
             if (cohort.scalar()) {
-                OrdinaryAcceptedReadQualification.verifyI64(original.catalog(), accepted.snapshot(), accepted.members(),
+                OrdinaryAcceptedReadQualification.verifyI64(
+                        (SourceExactClosureAuthority) original.catalog(), accepted.snapshot(), accepted.members(),
                         original.location(), objects, path, accepted.rows());
             } else {
-                OrdinaryAcceptedReadQualification.verify(original.catalog(), accepted.snapshot(), accepted.members(),
+                OrdinaryAcceptedReadQualification.verify(
+                        (SourceExactClosureAuthority) original.catalog(), accepted.snapshot(), accepted.members(),
                         original.location(), objects, path, accepted.rows());
             }
         }

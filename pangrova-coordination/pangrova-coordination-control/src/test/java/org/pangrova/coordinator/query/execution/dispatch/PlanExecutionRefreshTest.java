@@ -41,6 +41,20 @@ class PlanExecutionRefreshTest {
     }
 
     @Test
+    void onlyARefreshCanSelectTheCorrespondingLogicalObjectKind() {
+        var parser = new AntlrSqlParser();
+        assertEquals(new PlanExecutionFactory.RefreshTarget(SELECT.tableName(), false),
+                PlanExecutionFactory.RefreshTarget.from(parser.parse("REFRESH MATERIALIZED VIEW lake.sales.mv")));
+        assertEquals(new PlanExecutionFactory.RefreshTarget(SELECT.tableName(), false),
+                PlanExecutionFactory.RefreshTarget.from(parser.parse("ALTER MATERIALIZED VIEW lake.sales.mv REFRESH")));
+        assertEquals(new PlanExecutionFactory.RefreshTarget(SELECT.tableName(), true),
+                PlanExecutionFactory.RefreshTarget.from(parser.parse("ALTER DYNAMIC TABLE lake.sales.mv REFRESH")));
+        assertThrows(SecurityException.class, () -> PlanExecutionFactory.RefreshTarget.from(
+                parser.parse("ALTER DYNAMIC TABLE lake.sales.mv RESUME")));
+        assertThrows(SecurityException.class, () -> PlanExecutionFactory.RefreshTarget.from(SELECT));
+    }
+
+    @Test
     void neitherRegistrationNorCallerCanSupplyArbitrarySelects() {
         var context = new StatementExecutionContext(null, "q1", null);
         var refresh = new RefreshMaterializedViewStatement(SELECT.tableName());

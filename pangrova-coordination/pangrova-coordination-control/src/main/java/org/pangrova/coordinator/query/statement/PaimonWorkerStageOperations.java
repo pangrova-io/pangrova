@@ -4,7 +4,6 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.CompactionStageLocator;
 import org.pangrova.protocol.catalog.PaimonStageExchange;
@@ -33,7 +32,7 @@ public final class PaimonWorkerStageOperations implements AutoCloseable {
             int metadataWeight) {}
 
     // Cache immutable original-source metadata only. Every operation still re-enters the
-    // live original issuance transaction; eviction or process restart always reopens from PostgreSQL.
+    // live original issuance transaction; eviction or process restart reopens the exact Meta dispatch.
     private final Cache<Key, Opened> sessions = Caffeine.newBuilder()
             .maximumWeight(SESSION_METADATA_BUDGET)
             .weigher((Key key, Opened opened) -> opened.metadataWeight())
@@ -43,7 +42,7 @@ public final class PaimonWorkerStageOperations implements AutoCloseable {
     private final IssuedCompactionStages issued;
     private final Function<SourceCatalogDeployment, PaimonCompactionAuthority.WorkerAccess> authorities;
 
-    public PaimonWorkerStageOperations(CompactionWorkerTaskAuthority tasks,
+    public PaimonWorkerStageOperations(IssuedCompactionStages.Source tasks,
             Function<SourceCatalogDeployment, PaimonCompactionAuthority.WorkerAccess> authorities) {
         this.issued = new IssuedCompactionStages(tasks);
         this.authorities = Objects.requireNonNull(authorities);

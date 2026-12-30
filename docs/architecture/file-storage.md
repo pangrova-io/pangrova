@@ -30,9 +30,8 @@ confined to Native provider adapters.
 | `pangrova-filesystem-s3` | S3 transfer, publication, cancellation, owned clients and presigners | Filesystem API/Common plus S3 SDK |
 | `pangrova-filesystem-oss` | OSS governed FILE publication and isolated versioned object-transfer SPI | Filesystem API/Common plus OSS SDK; Native and cloud end-to-end qualification remains pending |
 | `pangrova-file` | Namespace definitions, grants, authorization, URL issuance, directory refresh and Worker HTTP client | Compiles against Filesystem and Security contracts. Jackson handles the signed descriptor in the implementation; the File API can be loaded on its own contract classpath. |
-| `pangrova-metastore-file-api` | File space/profile revision, directory attempts, COPY claim/admission and Stage import job/evidence ports | File-only contracts; the evidence callback borrows a JDBC transaction, without Table, Workflow, backend SDK or Worker dependencies |
+| `pangrova-metastore-file-api` | File space/profile revision, directory attempts, COPY claim/admission and Stage import job/evidence ports | File-only contracts without provider SDK or Worker dependencies |
 | `pangrova-metastore-workflow-api` | Cross-domain operations, including Stage import current target and destination base selection | Composes File and Table contracts; no concrete provider dependency |
-| `pangrova-metastore-file-postgresql` | File PostgreSQL implementations | Implements File persistence contracts; Security authority gates are supplied by `pangrova-metastore-security-postgresql`; initialization remains in `pangrova-metastore-migrations` |
 
 `pangrova-file` publishes a single artifact. Server composition supplies its Worker HTTP
 client and audit writer. `file.access` owns signed grant and URL issuance;
@@ -42,7 +41,7 @@ operation may occur on different hosts and at different times.
 
 Object transfer types live in `org.pangrova.filesystem.api.object`, profiles in
 `org.pangrova.filesystem.api.profile`, domain File contracts in `org.pangrova.file.api`,
-and stores in `org.pangrova.persistence.file.{api,postgresql}`. Retired package names have
+and persistence contracts in `org.pangrova.persistence.file.api`. Retired package names have
 no forwarding classes. Applications and connector plugins must rebuild against
 the same contract/artifact cohort and use its actual provider descriptors. Other domain stores are still being migrated into Persistence.
 
@@ -51,18 +50,28 @@ built-in Security Policy provider, so Security API does not depend back on File 
 Shared FileSpaceLayout and CopySourceEndpointPolicy validation keeps control-plane admission
 and Worker enforcement consistent without introducing a dependency on a storage implementation.
 
-Directory refresh depends on `FileDirectoryIndex`, injected by the application.
-The PostgreSQL implementation owns scan attempts, page checkpoints, captured
-Stage-definition checks and terminal publication. Core authorizes the scan and requests
-Worker listing pages without opening file bytes. A different metadata provider
-must preserve the same attempt fencing and publication semantics. Relational
-directory scans still use their separate execution component.
+The Coordinator binds `FileDirectoryIndex` to the authenticated subject.
+Meta checks the Stage ID, definition revision, profile identity and current
+permissions at each refresh step. The Worker lists objects without opening
+their contents. Each page advances the digest of the expected continuation.
+The new generation becomes visible only after a terminal page and publication.
+A failed scan leaves the previous generation intact. A scoped scan replaces
+observations only in the selected subtree. A complete snapshot requires an
+earlier full scan against the same profile.
+
+Each pending or published generation is limited to 8,192 entries and 16
+encoded pages of up to 48 KiB each. Other request and group limits also
+apply. A reader admitting a snapshot supplies the stable Stage ID, definition
+revision and generation. Meta verifies those conditions and read permissions
+in a single view and returns the bounded projection. A reader already holding
+that projection can finish without mixing in later changes. A new read must
+pass admission again.
 
 The OSS directory integration exercises the official Java SDK, actual Worker
-HTTP, Coordinator grant issuance and PostgreSQL index publication. An empty
+HTTP, Coordinator grant issuance and Meta index publication. An empty
 observed page caused by a provider directory marker still advances its opaque
 continuation; a scoped refresh replaces only the existing requested directory
-observations, and an already-open Worker snapshot reader finishes the prior
+observations, and an already-open snapshot reader finishes the prior
 generation while a new reader sees the new publication. Listing metadata does
 not invent immutable provider versions. The isolated TLS fixture is not live OSS
 or cross-host Native qualification.
@@ -452,6 +461,19 @@ MetaServer serves namespace and profile lookups through the typed mTLS
 stage definitions, renames, drops and immutable storage-profile revisions as
 bounded Meta cells. Provider credentials stay Worker-local.
 
+An exact Stage or Volume grant follows the stable file-space ID across
+renames. A name in the initial signed ACL can authorize only the first ID
+created under that name. A later explicit grant selects the current ID.
+The original grant text stays in the audit history. Current checks and
+revocations resolve the object's present name. Dropping a space retires
+its ID. Reusing the name requires new exact grants. Namespace and wildcard
+grants retain their broader scope.
+
+The first occupant, later assignments, ID status and current name index
+share the namespace write batch. Rename and drop also advance the ACL
+revision. Recovery checks both the current index and the historical
+assignment behind each exact grant, including retired objects.
+
 Profile creation uses `createIfAbsent`. A duplicate name leaves the existing
 definition and incarnation intact. Recreating a dropped name starts a new
 incarnation. Exact reads keep the original incarnation and revision.
@@ -474,6 +496,24 @@ provider) into SQL DDL permission checks, `FileSpaceAccessService`,
 revocation is visible on the next authority read; no PostgreSQL
 tenant/role/grant lookup is used for those wired FILE decisions in Meta mode.
 
+The private COPY source API uses the enrolled Coordinator's Meta file
+registry. The source row is keyed by execution and staging attempt. It
+binds one nonce digest to the principal, tenant, authorization revision,
+profile incarnation and revision, exact source URL, managed root and backend
+digest. The raw nonce travels only in the private request. Each issue,
+redemption and proof attachment checks the active execution fence,
+control epoch, caller enrollment, deadline and current profile READ grant
+on the same selected snapshot. A new grant cannot revive a revoked ticket.
+
+The Worker redeems before attaching an immutable source version, content
+digest and byte count. Exact proof replay is idempotent. A different version
+or managed location cannot replace it. A final task inherits the verified
+root. Up to 256 private deliveries of the same task can carry distinct
+nonces while retaining the original content and scope. Recovery verifies
+each derived record against its root. A recovery owner can read the
+sealed proof under its strictly newer fence. It cannot issue a new ticket,
+start a Worker task or read a mutable source path again.
+
 A Stage host uses this same FILE authority for tenant resolution and
 Worker redemption. Even a private exact host with no public client route
 must pin the authority while redeeming a ticket or reading its current
@@ -485,7 +525,11 @@ authority. A single submission of up to 48 KiB carries the original
 selection, tenant and principal, Stage ID and timestamp, profile incarnation
 and revision, target UUID, physical table identity, deployment, initial Lance
 version, managed column and destination mode. The journal rejects oversized
-submissions without storing a partial selection.
+submissions without storing a partial selection. Paged intake uses the
+same encoded selection limit. Ordered 128-source prefixes hold a separate
+expiry entry and never enter the work queue. The state machine verifies
+the full selection digest before activation. After 24 hours it replaces
+a remaining draft with a closed ID and removes its expiry entry.
 
 The Meta state machine checks the current Stage and profile, table
 generation, catalog, INSERT and source privileges in one view. The initial
@@ -495,7 +539,10 @@ cancellation. Cancellation compares the exact original and the observed row
 revision. A lost reply permits an original operation lookup only. Reading
 the request requires current access after a restart or a role change.
 
-The Stage resolver captures the Lance destination base under the same FILE
+The Stage resolver looks up the managed Lance declaration by stable
+table UUID. It verifies the current head, schema fingerprint and original
+tenant before resolving the managed FILE column. It captures the
+destination base under the same FILE
 subject and ACL revision used for source access. It supplies the logical
 table UUID, physical identifier, dataset URI and catalog incarnation and
 revision. Meta checks the head and current INSERT privilege together.
@@ -510,7 +557,12 @@ batch. It checks both references at recovery. Polling returns at most eight
 eligible IDs per page. Reading an owned job and committing a HEAD checkpoint
 also require the current Coordinator and its original execution fence.
 
-Discovery advances in the canonical request order. The journal retains
+Discovery advances in the canonical request order. The fenced poll returns
+the original selection and the next ordinal without retransmitting earlier
+HEAD results. The conditional checkpoint rejects a stale revision. Additional
+intake pages retain the first admitted table base even when that same table
+advances. A different physical identity or an older head is rejected.
+The journal retains
 immutable version, ETag and byte count for each accepted HEAD. It retains
 a rejected HEAD separately and stops the unsealed job on a version or
 size mismatch or missing immutable version. A seal records the authoritative
@@ -519,18 +571,48 @@ prefix share the 64 KiB source record limit. A capacity refusal leaves the
 previous prefix intact and cannot authorize a copy.
 
 The private preparation dispatcher journals its original task through the
-Stage authority before requesting a single-use ticket. In one conditional
+Stage authority together with a single-use ticket digest. In one conditional
 commit Meta checks the current parent fence, sealed manifest, selected
 source, Worker process identity, lease, HTTP and TLS endpoints, destination
 and preparation limits. It reconstructs the Worker request and compares
 its digest with the original admission seal. The journal holds neither
 a ticket nor file bytes.
 
+Only the dispatcher receives the bearer. A Worker redeems its ticket once.
+A subsequent access checks the redeemed digest, active task, lease, source,
+parent and current permissions again. An open attempt blocks a replacement
+until Meta retains the matching I/O result or an explicit drain. A receipt
+exceeding 12 KiB leaves the attempt unresolved.
+
+For governed copies the Worker records the prepared content digest before
+upload. A pending multipart upload keeps its exact ID until the Worker
+reports the matching provider resolution. Verification binds the readback
+capability to the prepared bytes and original task. Meta holds these
+proofs in pages of at most 128 manifest ordinals. Only a fenced owner
+can read the capability. Status readers receive a logical phase and, after
+verification, the content digest. The final task receipt, successful source
+ordinal and closing of the attempt share a single conditional commit.
+The parent rebuilds the roster from these records after a restart.
+
 A recovering parent must pass current authorization to read the original
 by import and task ID. It uses that exact event and endpoint for drain.
 An unresolved write allows a lookup of the same operation only. Reading
-an original grants no right to send another HTTP request. The publication
-authority still controls ticket issuance, I/O join and release.
+an original grants no right to send another HTTP request. Once every
+source is confirmed, the parent freezes the child ID, emitted row and SQL
+digests and current table version. Starting the child requires this same
+version. Meta checks the original Lance journal, accepted reservation,
+table generation, elected row count and native manifest before it removes
+the job from the pending queue.
+
+For ordinary Lance writes Meta retains the winning task seals and the
+selected Worker identity before the external preparation starts. The
+transaction object must be acknowledged and verified at its exact object
+version before the manifest can start. A verified pair can be sealed once.
+The final publication checks the same two references, table UUID, generation,
+prior head and original execution. It publishes the head with the corresponding
+write receipt. A status lookup after restart resolves the original operation
+and does not repeat a started upload. A data file or a sealed pair alone
+does not establish a committed table version.
 
 Cancellation alone cannot establish physical drain. An unsealed job can
 record an abort under its parent fence before dispatch. After sealing,
@@ -543,16 +625,16 @@ stay outside Meta Raft.
 The application resolver `StageImportCurrentAuthority` belongs to
 Coordinator control's file-import domain. It selects the current subject,
 Stage/profile revision, destination table identity and managed FILE column
-through the existing application contracts; it does not own a JDBC connection.
-The file-persistence API exposes the Stage-specific transaction authority and
-current-selection ports. `JdbcStageImportStore` supplies its own existing
-transaction connection to `JdbcStageImportAuthority` in Workflow PostgreSQL,
-which verifies original issuance, prepared and joined receipts, accepted child
-publication and abort evidence on that same connection. The independent
-`JdbcStageImportBaseReader` captures the initial destination version when the
-application resolves a new submission. Server only composes these owners; the
-file store does not depend on the concrete workflow provider, and the general
-workflow API does not gain Stage-specific dependencies.
+through the authenticated FILE authority. The QUERY host installs
+`MetaStagePublication` for a configured governed destination and reads
+publication evidence under the fenced Stage parent. A private exact
+deployment still requires its own qualified destination and release
+evidence. The governed provider cannot open the exact transfer channels.
+
+A failed or cancelled child with no write intent can release its parent
+only after the original acceptance, matching idempotency entry, terminal
+receipt and retired execution ownership agree. Missing evidence or pending
+custody keeps the parent fenced.
 
 A copy-to-managed import freezes explicit source paths with their exact provider
 version IDs, independently of ETags and checksums. The durable manifest owns
@@ -786,7 +868,7 @@ preparation contract and existing durable original task receipts. It has
 no public resource or child writer, and neither the source provider policy
 nor public governed admission changes. Only positive closed original exact
 selections advance private source work. Once every source has joined, the
-existing V216 intent freezes the original locators and explicit key generation
+Meta Stage intent freezes the original locators and explicit key generation
 under the same current owner and uncancelled job. A verified freeze retires
 only its HA reconciliation claim; the job remains nonterminal, its roots
 retained, and it is no longer runnable. Recovery verifies that same frozen
@@ -796,6 +878,21 @@ frozen cancellation remains held for separate no-child qualification.
 There is no automatically installed exact route, accepted snapshot, public
 reader or GC authority in this private composition. Full current Native
 registration and production source/provider qualification still apply.
+
+A private preparation reserves one immutable destination per source. Multipart
+acknowledgements are read in pages of up to 32 parts. A replacement attempt
+can resume only from an acknowledged prefix after the previous attempt closed.
+An unresolved part or completion stays held. A lost join response is checked
+against the original task and exact result bytes without issuing storage I/O.
+A frozen locator record is limited to 48 KiB and grants no child submission.
+
+A separately installed retirement role can select a displaced immutable version
+under a fresh terminal job owner. The Source group checks the selected winner
+and Dataset media pins before reserving that version for reclamation. The
+physical key covers the provider, routing scope, canonical key and version.
+The claim prevents subsequent pins, including from another Dataset. The provider
+must verify the same version before removal. Repeating the operation after a
+lost response distinguishes an absent version from a new deletion.
 
 Private exact row inventory verification compares an independently inspected
 physical row multiset with the original frozen row/SQL digests and retained

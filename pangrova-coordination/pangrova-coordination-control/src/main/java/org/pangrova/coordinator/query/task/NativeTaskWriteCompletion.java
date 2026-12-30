@@ -4,6 +4,7 @@ import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.write.CommittedWrite;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
@@ -326,6 +327,15 @@ final class NativeTaskWriteCompletion {
         var boundHandle = DefaultWriteCommitReconciler.decodeExactHandle(
                 intent, writeState.outputHandle().targetTable().orElseThrow(),
                 connectorCatalog);
+        if (approval instanceof ManagedInsertAuthority.OriginalSdk
+                || approval instanceof ManagedInsertAuthority.LanceApproval) {
+            if (!(publication instanceof ManagedWriteJournal.Original original)
+                    || owner == null || intent.copyFile() != null || intent.cdcSource() != null
+                    || !approval.receipt().equals(intent.authorizationReceipt())) {
+                throw new SecurityException("Missing original managed publication authority");
+            }
+            return new CatalogCommit(original.commitOriginal(approval, intent), null);
+        }
         if (boundHandle.requiresOriginalSdkPublication()) {
             if (publication != null) {
                 throw new IllegalStateException("Managed gate cannot authorize an external SDK write");
@@ -391,6 +401,12 @@ final class NativeTaskWriteCompletion {
                 var catalog = approval == null ? catalogRegistry.getCatalog(intent.catalogName()) : approval.catalog();
                 if (catalog == null) throw new IllegalStateException("Missing write catalog");
                 if (managed.managed(catalog.getDescriptor())) {
+                    if (approval instanceof ManagedInsertAuthority.StageApproval child) {
+                        if (!(managed instanceof ManagedWriteQualityGate.Stage gateOwner)) {
+                            throw new SecurityException("Stage write requires its parent publication authority");
+                        }
+                        return java.util.Objects.requireNonNull(gateOwner.authorizeStage(anchor, intent, table, child));
+                    }
                     var admission = writeCommitTracker.requireAdmission(queryId, writeState);
                     return java.util.Objects.requireNonNull(managed.authorize(anchor, admission, intent, table,
                             () -> writeState.qualityRows(anchor, intent.fragments()), approval,

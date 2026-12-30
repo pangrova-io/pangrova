@@ -9,6 +9,9 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryAcknowledgement;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
+import org.pangrova.protocol.catalog.LanceOrdinaryPreparationRequest;
+import org.pangrova.protocol.catalog.LanceOrdinaryPreparationRequest.Authenticated;
+import org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation;
 import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
 import org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof;
 import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
@@ -51,18 +54,41 @@ public final class OrdinaryFileCustodyExchange {
     private final Function<String, SubmitTaskRequest> tasks;
     private final Function<TaskRequest, LanceOrdinaryFileAuthority.Original> originalFileForTask;
     private final Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities;
-    private final Completion completion;
-    private final Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention;
+    private final OrdinaryFiles files;
     private final RealtimeEventCustodyExchange eventExchange;
     private final RealtimeEventProof eventProof;
     private final RetainedBlobReadProof retainedBlobReadProof;
     private final GeneratedInputWitnessReadProof generatedInputWitnessReadProof;
     private final java.util.function.Consumer<LanceOfficialIndexCommandProof> jointOfficialIndexProof;
 
+    /** Both callbacks carry only a transport-authenticated request for an already issued invocation. */
+    public interface Publications {
+        LanceOrdinaryPublicationInvocation reopen(Authenticated original);
+        void complete(Authenticated original, LanceOrdinaryFinalObjects.Candidate candidate,
+                Completion storage) throws IOException;
+    }
+
     @FunctionalInterface
     public interface Completion {
         void transfer(LanceOrdinaryFinalObjects.Session owner, LanceOrdinaryFinalObjects.Candidate candidate)
                 throws IOException;
+
+        default void finish(LanceOrdinaryFinalObjects.Session owner, LanceOrdinaryFinalObjects.Candidate candidate)
+                throws IOException {
+            transfer(owner, candidate);
+            owner.seal();
+        }
+    }
+
+    /** The task file slots and the final object owner share a single deployment. */
+    public record OrdinaryFiles(Function<LanceOrdinaryFileAuthority.Original, Session> slots,
+            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgements,
+            Publications publications, Completion storage) {
+        public OrdinaryFiles {
+            Objects.requireNonNull(slots);
+            Objects.requireNonNull(publications);
+            Objects.requireNonNull(storage);
+        }
     }
 
     /** Resolve all metadata from the original coordinator owners, not from the wire. */
@@ -70,46 +96,44 @@ public final class OrdinaryFileCustodyExchange {
             Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities) {
         this(tasks, writes, authorities, (owner, candidate) -> {
             throw new IllegalStateException("Original ordinary final publication is not installed");
-        });
-    }
-
-    /** The existing Coordinator installs its real final storage owner. */
-    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
-            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion) {
-        this(tasks, writes, authorities, completion, null);
+        }, null);
     }
 
     /** The original receipt-only owner remains available after the original write execution lease. */
     public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
             Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
             Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention) {
-        this(tasks, writes, authorities, completion, acknowledgementRetention, null);
-    }
-
-    /** Installs the independently scoped realtime event staging role on the existing private transport. */
-    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
-            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
-            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
-            RealtimeEventCustodyExchange eventExchange) {
-        this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, null);
-    }
-
-    /** The independently enrolled event proof shares only the existing registered transport. */
-    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
-            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
-            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
-            RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof) {
-        this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, eventProof,
+        this(tasks, writes, authorities, new OrdinaryFiles(
+                original -> authorities.apply(Issued.require(original).deployment()).openOrdinaryFile(original),
+                acknowledgementRetention, new CatalogPublications(authorities), completion), null, null,
                 new IndependentReadProofs(null, null), null);
     }
 
-    /** Bind independent task proofs without granting access to the history service. */
+    private record CatalogPublications(Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities)
+            implements Publications {
+        private LanceOrdinaryFileAuthority resolve(Authenticated original) {
+            var catalog = original.original().catalog();
+            return authorities.apply(new SourceCatalogDeployment(catalog.getCatalogName(),
+                    catalog.getCatalogIncarnationId(), catalog.getCatalogRevision()));
+        }
+
+        @Override public LanceOrdinaryPublicationInvocation reopen(Authenticated original) {
+            return resolve(original).reopenOrdinaryPreparation(original);
+        }
+
+        @Override public void complete(Authenticated original, LanceOrdinaryFinalObjects.Candidate candidate,
+                Completion storage) throws IOException {
+            storage.finish(resolve(original).openOrdinaryFinalObjects(original, candidate), candidate);
+        }
+    }
+
+    /** Install ordinary file owners independently from index and retained-read authorities. */
     public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
-            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
-            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
+            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, OrdinaryFiles files,
             RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
             IndependentReadProofs readProofs,
             java.util.function.Consumer<LanceOfficialIndexCommandProof> jointOfficialIndexProof) {
+        this.files = Objects.requireNonNull(files);
         this.generatedInputWitnessReadProof = readProofs.generatedInputWitness();
         this.jointOfficialIndexProof = jointOfficialIndexProof;
         this.eventProof = eventProof;
@@ -117,8 +141,6 @@ public final class OrdinaryFileCustodyExchange {
         this.tasks = Objects.requireNonNull(tasks);
         this.originalFileForTask = Objects.requireNonNull(writes)::originalOrdinaryFile;
         this.authorities = Objects.requireNonNull(authorities);
-        this.completion = Objects.requireNonNull(completion);
-        this.acknowledgementRetention = acknowledgementRetention;
         this.eventExchange = eventExchange;
     }
 
@@ -232,9 +254,9 @@ public final class OrdinaryFileCustodyExchange {
                 || request.hasProveGeneratedInputWitness()) {
             throw new IllegalArgumentException("Ordinary file custody cannot carry event staging metadata");
         }
-        if (acknowledgementRetention != null
+        if (files.acknowledgements() != null
                 && request.getOperationCase() == TaskFileCustodyRequest.OperationCase.ACKNOWLEDGE) {
-            var observed = acknowledgementRetention.apply(LanceOrdinaryAcknowledgement.from(authenticatedWorker,
+            var observed = files.acknowledgements().apply(LanceOrdinaryAcknowledgement.from(authenticatedWorker,
                     request));
             return TaskFileCustodyReply.newBuilder().setRequestSha256(
                     ProtocolChecksums.sha256(request.toByteArray()).getDigest())
@@ -262,7 +284,7 @@ public final class OrdinaryFileCustodyExchange {
         if (output.bytes() > issued.maximumBytes(role)) {
             throw new IllegalArgumentException("File exceeds the original grant");
         }
-        var session = authorities.apply(issued.deployment()).openOrdinaryFile(original);
+        var session = files.slots().apply(original);
         var reply = TaskFileCustodyReply.newBuilder().setRequestSha256(
                 ProtocolChecksums.sha256(request.toByteArray()).getDigest());
         switch (request.getOperationCase()) {
@@ -301,8 +323,7 @@ public final class OrdinaryFileCustodyExchange {
             throw new IllegalArgumentException("Malformed original publication callback");
         }
         var original = request.getOriginal();
-        var confirmed = authorities.apply(deployment(original))
-                .reopenOrdinaryPreparation(original, authenticatedWorker);
+        var confirmed = files.publications().reopen(authenticate(original, authenticatedWorker));
         return OrdinaryPublicationWire.encodeProof(confirmed);
     }
 
@@ -315,24 +336,20 @@ public final class OrdinaryFileCustodyExchange {
         }
         var original = request.getOriginal();
         var candidate = LanceOrdinaryFinalObjects.Candidate.from(request.getCandidate());
-        var authority = authorities.apply(deployment(original));
-        var owner = authority.openOrdinaryFinalObjects(original, authenticatedWorker, request.getCandidate());
-        completion.transfer(owner, candidate);
-        owner.seal();
+        files.publications().complete(authenticate(original, authenticatedWorker), candidate, files.storage());
         return PrepareDistributedWriteResult.newBuilder()
                 .setOutcome(org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED)
                 .setCommitFingerprint(original.getCommitFingerprint()).setInvocationId(original.getInvocationId())
                 .setSdkJoined(true).build();
     }
 
-    private static SourceCatalogDeployment deployment(PrepareDistributedWriteRequest original) {
+    private static Authenticated authenticate(PrepareDistributedWriteRequest original,
+            WorkerExecutionIdentity authenticatedWorker) {
         if (!original.hasOutputBinding() || !original.getOutputBinding().hasLance()
                 || !original.getOutputBinding().getLance().hasCatalog()) {
             throw new IllegalArgumentException("Original publication callback lacks its exact Catalog descriptor");
         }
-        var catalog = original.getOutputBinding().getLance().getCatalog();
-        return new SourceCatalogDeployment(catalog.getCatalogName(), catalog.getCatalogIncarnationId(),
-                catalog.getCatalogRevision());
+        return LanceOrdinaryPreparationRequest.from(original).authenticated(authenticatedWorker);
     }
 
     private static void start(Session session, Output output, TaskFileCustodyReply.Builder reply) {

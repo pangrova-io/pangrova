@@ -47,6 +47,11 @@ public interface CatalogResourceResolver {
         throw new UnsupportedOperationException("Managed INSERT is not installed");
     }
 
+    /** A CDC append has its own execution grant and connector binding. */
+    default void bindManagedCdc(String taskId, TaskRequest request, Head head) {
+        throw new UnsupportedOperationException("Managed CDC append is not installed");
+    }
+
     /** The original approval and its independently selected output must stay on one task. */
     default void bindMaterialization(String taskId, SubmitTaskRequest submission, Head head) {
         throw new UnsupportedOperationException("Managed materialization is not installed");

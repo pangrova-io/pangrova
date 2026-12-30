@@ -92,7 +92,7 @@ class InternalRequestAuthenticationTest {
                             && original.incarnationId().equals(incarnation) && original.revision() == revision);
             var serverContext = new CoordinatorHttpServerContext(
                     receiver, queryManager, null, authManager, null, workerManager,
-                    null, null, null, deployments, SECRET, null, null, null, null, null,
+                    null, null, null, new CoordinatorHttpServerContext.CatalogRoutes(deployments, null), SECRET, null, null, null, null, null,
                     null, null, null, null, null, null, null);
             httpServer = new CoordinatorHttpServer(0, serverContext);
             httpServer.start();

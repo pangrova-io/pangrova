@@ -7,6 +7,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -16,7 +17,6 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
@@ -87,7 +87,7 @@ class ExternalIcebergPlanningLeaseTest {
         var other = receipt(location, "external/table/metadata/other.json", "original-v1");
         assertThatThrownBy(() -> new MetadataReceipt(URI, other.revision(), other.sha256()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Invalid external metadata");
-        var differentRoute = ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, ROOT,
+        var differentRoute = ObjectLocation.forRoot(ExternalTableMetadataFormat.OBSERVATION_PROFILE, StorageType.OSS, ROOT,
                 "https://oss-cn-shanghai.aliyuncs.com", "cn-shanghai", Map.of(), Map.of("path-style-access", "true"));
         var mismatched = receipt(differentRoute, KEY, "original-v1");
         var fixture = new Provider(mismatched.revision());
@@ -200,7 +200,7 @@ class ExternalIcebergPlanningLeaseTest {
     }
 
     private static ObjectLocation location() {
-        return ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, ROOT,
+        return ObjectLocation.forRoot(ExternalTableMetadataFormat.OBSERVATION_PROFILE, StorageType.OSS, ROOT,
                 "https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou", Map.of(), Map.of("path-style-access", "true"));
     }
 

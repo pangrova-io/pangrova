@@ -19,6 +19,14 @@ use crate::{
 use sha2::{Digest, Sha256};
 type Id = [u8; 16];
 const MAX_BYTES: u64 = 1024 * 1024;
+pub(crate) fn require_target_lag(millis: u64) -> Result<(), CodecError> {
+    if (1..=31_536_000_000).contains(&millis) {
+        Ok(())
+    } else {
+        Err(CodecError::Bounds)
+    }
+}
+
 fn positive(v: u64) -> Result<(), CodecError> {
     if (1..=i64::MAX as u64).contains(&v) {
         Ok(())
@@ -27,6 +35,7 @@ fn positive(v: u64) -> Result<(), CodecError> {
     }
 }
 pub trait Parameters: Sized {
+    const TARGET_LAG: bool = false;
     const PURPOSE: u16;
     const PATH: &'static str;
     const OP: &'static [u8];
@@ -92,6 +101,7 @@ pub enum Action {
     Suspend,
     Resume,
     Drop,
+    SetTargetLag(u64),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intent<R> {
@@ -105,6 +115,7 @@ impl<R: Parameters> Intent<R> {
             Action::Suspend => 6,
             Action::Resume => 7,
             Action::Drop => 8,
+            Action::SetTargetLag(_) => 9,
         }
     }
     pub fn custody_only(&self) -> bool {
@@ -159,6 +170,13 @@ impl<R: Parameters> Intent<R> {
             }
         } else {
             positive(self.request.epoch())?;
+            if let Action::SetTargetLag(millis) = self.action {
+                if !R::TARGET_LAG {
+                    return Err(CodecError::Kind);
+                }
+                require_target_lag(millis)?;
+                p.extend(millis.to_be_bytes());
+            }
         }
         Ok(())
     }
@@ -192,6 +210,11 @@ impl<R: Parameters> Intent<R> {
             6 => Action::Suspend,
             7 => Action::Resume,
             8 => Action::Drop,
+            9 if R::TARGET_LAG => {
+                let millis = r.u64()?;
+                require_target_lag(millis)?;
+                Action::SetTargetLag(millis)
+            }
             _ => return Err(CodecError::Kind),
         };
         Ok(Self { request, action })
@@ -218,7 +241,8 @@ pub struct Outcome {
 }
 impl Outcome {
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        if !(1..=8).contains(&self.action)
+        if !(1..=9).contains(&self.action)
+            || (self.action == 9 && self.epoch == 0)
             || self.checkpoint == [0; 16]
             || self.epoch > i64::MAX as u64
             || (2..=5).contains(&self.action) != self.start.is_some()

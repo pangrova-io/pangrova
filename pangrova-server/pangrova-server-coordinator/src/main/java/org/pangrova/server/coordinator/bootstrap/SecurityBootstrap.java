@@ -47,7 +47,8 @@ final class SecurityBootstrap {
             throw new IllegalStateException("Meta authorization requires tenant isolation");
         }
         config.requireAuthenticatedTenancy();
-        var catalogs = new CoordinatorMetaCatalogAuthority(runtime, external);
+        var catalogs = new CoordinatorMetaCatalogAuthority(runtime, external, declarations.map(read ->
+                new MetaPaimonRead(read.projection(), read.secrets(), config.core().pluginDirectory())));
         return new SecurityBootstrap(config, () -> new CoordinatorMetaAccessControl(catalogs, declarations));
     }
 

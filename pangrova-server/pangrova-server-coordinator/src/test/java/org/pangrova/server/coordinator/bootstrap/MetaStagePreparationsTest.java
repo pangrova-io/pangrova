@@ -4,7 +4,15 @@ import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.file.api.importing.StageImportAccess.Attempt;
+import org.pangrova.file.api.importing.StageImportAccess.Ticket;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.filesystem.api.blob.BlobObjectId;
+import org.pangrova.metastore.client.StageImportAuthorityClient.Copy;
+import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.protocol.v2.PreparedFileSource;
+import org.pangrova.protocol.v2.ResourceUsage;
+import org.pangrova.protocol.v2.SourcePreparationResult;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
@@ -12,6 +20,8 @@ import org.pangrova.query.api.journal.TaskStateEvent;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -36,7 +46,51 @@ final class MetaStagePreparationsTest {
     }
 
     @Test
-    void retainedOriginalBindsTheAttemptAndRouteAcrossRecovery() {
+    void nonceMustUseCanonicalBase64UrlWithoutPadding() {
+        var ticket = new Ticket("A".repeat(43));
+        assertThat(MetaStagePreparations.digest(ticket))
+                .isEqualTo(ByteString.copyFrom(Sha256Digests.sha256().digest(new byte[32])));
+        var alias = new Ticket("A".repeat(42) + "B");
+        assertThatThrownBy(() -> MetaStagePreparations.digest(alias)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void childRosterUsesOnlyConfirmedAndVerifiedSources() {
+        var source = new StageImportManifest.Source("p/a", "v1", "etag", 9);
+        var manifest = MetaStageImportIntentsTest.original().manifest(Instant.ofEpochSecond(10), List.of(source));
+        var tenant = Sha256Digests.sha256Hex(manifest.tenantId());
+        var object = new BlobObjectId(tenant, "ab".repeat(32), 9);
+        var receipt = new StageImportManifest.CopyReceipt(source.sha256(), object, manifest.backendSha256(),
+                "application/octet-stream");
+        var uri = "pangrova-blob://v2/" + tenant + "/" + "cd".repeat(32) + "/" + object.checksum();
+        var proof = new StageImportManifest.VerifiedCopy(receipt, uri);
+        var prior = new StageImportStore.State(manifest, List.of(receipt), List.of(proof), Set.of(source.sha256()),
+                Optional.empty(), Optional.empty(), false);
+        var checksum = ByteString.copyFrom(HexFormat.of().parseHex(object.checksum()));
+        var capability = ByteString.copyFrom(HexFormat.of().parseHex("cd".repeat(32)));
+        var nonce = ByteString.copyFrom(HexFormat.of().parseHex("07".repeat(32)));
+        var copied = new Copy(0, checksum, null);
+        var verified = new Copy(0, checksum, capability);
+        assertThat(MetaStagePreparations.proof(nonce, receipt, null)).isEqualTo(
+                nonce.concat(checksum).concat(ByteString.copyFrom(new byte[]{0})));
+        assertThat(MetaStagePreparations.proof(nonce, receipt, uri)).isEqualTo(
+                nonce.concat(checksum).concat(ByteString.copyFrom(new byte[]{1})).concat(capability));
+        var empty = MetaStageResults.restored(prior, ByteString.EMPTY, List.of());
+        assertThat(empty.joinedSources()).isEmpty();
+        assertThat(empty.prepared()).isEmpty();
+        assertThat(empty.verified()).isEmpty();
+        var ack = ByteString.copyFrom(new byte[]{1});
+        var restored = MetaStageResults.restored(empty, ack, List.of(verified));
+        assertThat(restored).isEqualTo(prior);
+        assertThatThrownBy(() -> MetaStageResults.restored(prior, ack, List.of(copied)))
+                .isInstanceOf(IllegalStateException.class);
+        var wrong = ByteString.copyFrom(new byte[]{2});
+        assertThatThrownBy(() -> MetaStageResults.restored(prior, wrong, List.of(verified)))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void retainedOriginalBindsTheAttemptAndRouteAcrossRecovery() throws Exception {
         var source = new StageImportManifest.Source("p/a", "v1", "etag", 9);
         var manifest = MetaStageImportIntentsTest.original().manifest(Instant.ofEpochSecond(10), List.of(source));
         var attempt = attempt(manifest, "w1");
@@ -49,6 +103,23 @@ final class MetaStagePreparationsTest {
         assertThat(HexFormat.of().formatHex(Sha256Digests.sha256().digest(bytes.toByteArray())))
                 .isEqualTo("318a8d6cd8335b27427edcaad3be2145c25ec74bd60b2e330db866371f78736e");
         var recovered = MetaStagePreparations.decode(manifest, attempt, bytes);
+        var seal = TaskAdmissionSealRequest.parseFrom(raw);
+        var tenant = Sha256Digests.sha256Hex(manifest.tenantId());
+        var sha = "ab".repeat(32);
+        var prepared = PreparedFileSource.newBuilder().setSourceVersionId("v1").setManagedObjectUri("s3://bucket/key")
+                .setMimeType("application/octet-stream").setTenantScope(tenant).setContentSha256(sha).setContentSize(9)
+                .setGovernedFileUri("pangrova-blob://v2/" + tenant + "/" + "cd".repeat(32) + "/" + sha);
+        var result = SourcePreparationResult.newBuilder().setAttempt(seal.getAttempt())
+                .setRequestSha256(seal.getCanonicalRequestChecksum()).setUsage(ResourceUsage.getDefaultInstance())
+                .setSource(prepared).setIoJoined(true).build();
+        assertThat(HexFormat.of().formatHex(Sha256Digests.sha256().digest(result.toByteArray())))
+                .isEqualTo("24adf2f5d0bc77bbaa97a665275d981b788acd7af572a214bbc65fafb7d77ffd");
+        assertThat(MetaStageResults.requireResult(recovered, result.toByteString(), true)).isEqualTo(result);
+        var changedResult = result.toBuilder().setAttempt(seal.getAttempt().toBuilder().setControlEpoch(7)).build();
+        assertThatThrownBy(() -> MetaStageResults.requireResult(recovered, changedResult.toByteString(), true))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> MetaStageResults.requireResult(recovered, result.toByteString(), false))
+                .isInstanceOf(IllegalStateException.class);
         assertThat(recovered.original().admissionSeal()).isEqualTo(raw);
         assertThat(recovered.original().eventId()).isEqualTo(eventId);
         assertThat(recovered.workerHost()).isEqualTo("worker-host");

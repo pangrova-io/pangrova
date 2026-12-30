@@ -2,6 +2,7 @@
 //! Initial unpublished Paimon SDK schema. This reserves the name, UUID and
 //! physical root. It is not an externally committed snapshot or I/O permit.
 pub use super::publication::source_head_prefix as table_prefix;
+pub mod publication;
 use super::{
     acl::TableIdentity,
     publication::{native_name_index_key, source_head_identity_key, DdlExecutionOwner},
@@ -22,9 +23,28 @@ use sha2::{Digest, Sha256};
 pub const SCHEMA_TAG: u8 = 75;
 pub const MAX_INITIAL_SCHEMA: usize = 48 * 1024;
 
+/// A single exact retained native split. The ordinal selects a committed
+/// member independently of path ordering and the storage provider's current head.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaimonReadTarget {
+    pub authorization_revision: u64,
+    pub catalog: String,
+    pub incarnation: String,
+    pub catalog_revision: u64,
+    pub schema: String,
+    pub table: String,
+    pub uuid: [u8; 16],
+    pub head_revision: u64,
+    pub snapshot: u64,
+    pub request_sha256: Hash,
+    pub ordinal: u32,
+    pub member_sha256: Hash,
+}
+
 /// Signed, statement-local identity of an unpublished first append. No catalog-head read may substitute for this.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaimonAppendTarget {
+    pub parent_snapshot:u64,
     pub authorization_revision: u64,
     pub catalog: String,
     pub incarnation: String,

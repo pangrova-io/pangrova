@@ -127,6 +127,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.catalog.LanceFinalizationReadPlan",
             "org.pangrova.protocol.catalog.LanceOrdinaryPlanResult",
             "org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup",
+            "org.pangrova.protocol.catalog.LanceDeclarationFormat",
             "org.pangrova.protocol.catalog.LanceRecordedCompactionPlanningFormat",
             "org.pangrova.protocol.catalog.LanceRecordedPlanObservation",
             "org.pangrova.protocol.catalog.LanceRecordedPlanningCommand",

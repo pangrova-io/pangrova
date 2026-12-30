@@ -1,24 +1,10 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
-import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.auth.ldap.LdapAuthenticator;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
-import org.pangrova.security.api.policy.Role;
-import org.pangrova.security.api.policy.UserRoleAssignment;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.security.api.tenant.ResourceQuota;
-import org.pangrova.security.api.tenant.Tenant;
-import org.pangrova.security.api.enums.TenantRole;
-import org.pangrova.security.api.enums.TenantStatus;
 import org.pangrova.testing.integration.e2e.SharedTestContainers;
-import org.postgresql.ds.PGSimpleDataSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.containers.wait.strategy.WaitAllStrategy;
 import org.testcontainers.images.builder.Transferable;
@@ -26,9 +12,9 @@ import org.testcontainers.utility.DockerImageName;
 
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
-import java.sql.DriverManager;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.LinkedHashSet;
@@ -37,13 +23,14 @@ import java.util.UUID;
 
 import static org.awaitility.Awaitility.await;
 
-/** Owns real directory authentication and isolated migrated PostgreSQL state. */
+/** Owns real directory authentication and the signed tenant roster for an independent Meta authority. */
 final class ProcessSecurityAuthority implements AutoCloseable {
     static final String USER = "spec_user";
     static final String INSERT_ONLY_USER = "spec_insert_only";
-    private static final String INSERT_ONLY_ROLE = "spec_target_insert";
+    static final String ADMIN = "spec_admin";
+    private final String adminPassword = UUID.randomUUID().toString();
     private final String insertPassword = UUID.randomUUID().toString();
-    private PrivilegeGrant insertOnly;
+    private List<String> insertOnly;
     static final String PEER_WRITER = "quality_peer_writer";
     private final String writerPassword = UUID.randomUUID().toString();
     static final String SECOND_USER = "quality_peer";
@@ -52,15 +39,9 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     private boolean secondTenant;
     static final String PASSWORD = "spéc:process-password";
     static final String TENANT = "spec-process-tenant";
-    // Migrations own fixed schemas (materialization, cdc, ...), so isolation is a whole database.
-    // The external Shuffle service references public.execution_anchor and public.execution_read_window.
-    // Keep the production schema in the isolated database for every process and its JDBC relay.
-    private final String database = "spec_" + UUID.randomUUID().toString().replace("-", "");
-    private final boolean isolatedServer;
-    private final Network network;
-    private PostgreSQLContainer<?> ownedPostgres;
+    private ProcessMetaAuthority authority;
+    private String externalCatalog;
     private final String queryPeerKey = newQueryPeerKey();
-    private final PGSimpleDataSource dataSource = new PGSimpleDataSource();
     private final LinkedHashSet<String> models = new LinkedHashSet<>();
     private final LinkedHashSet<String> catalogs = new LinkedHashSet<>(List.of("spec_catalog"));
     private final LinkedHashSet<String> schemas = new LinkedHashSet<>(List.of("default"));
@@ -68,18 +49,13 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     private boolean storageCreated;
 
     ProcessSecurityAuthority(Network network) {
-        this(network, false);
-    }
-
-    ProcessSecurityAuthority(Network network, boolean isolatedServer) {
-        this.network = network;
-        this.isolatedServer = isolatedServer;
         ldap = new GenericContainer<>(DockerImageName.parse("osixia/openldap:1.5.0"))
                 .withNetwork(network).withNetworkAliases("spec-directory").withExposedPorts(389)
                 .withEnv("LDAP_ORGANISATION", "Pangrova")
                 .withEnv("LDAP_DOMAIN", "pangrova.org").withEnv("LDAP_ADMIN_PASSWORD", "directory-admin")
                 .withEnv("LDAP_TLS", "false")
-                .withCopyToContainer(Transferable.of(ldif(USER, PASSWORD).getBytes(StandardCharsets.UTF_8)),
+                .withCopyToContainer(Transferable.of((ldif(USER, PASSWORD) + "\n" + ldif(ADMIN, adminPassword))
+                                .getBytes(StandardCharsets.UTF_8)),
                         "/container/service/slapd/assets/config/bootstrap/ldif/custom/spec-user.ldif")
                 .withCommand("--copy-service")
                 // The image opens port 389 during LDIF bootstrap and closes it before serving.
@@ -89,12 +65,11 @@ final class ProcessSecurityAuthority implements AutoCloseable {
                         .withStartupTimeout(Duration.ofSeconds(120)));
     }
 
-    void start() throws Exception {
+    void start(java.nio.file.Path workspace, IndependentStageStorage storage) throws Exception {
         try {
-            if (isolatedServer) {
-                ownedPostgres = SharedTestContainers.startIsolatedPostgres(network);
-            }
-            initializeDatabase();
+            if (storageCreated) throw new IllegalStateException("Process roster already signed");
+            storageCreated = true;
+            authority = new ProcessMetaAuthority(workspace, storage, this);
             ldap.start();
             verifyDirectory();
         } catch (Exception | Error startupFailure) {
@@ -107,7 +82,9 @@ final class ProcessSecurityAuthority implements AutoCloseable {
         }
     }
 
-    PGSimpleDataSource dataSource() { return dataSource; }
+    ProcessMetaAuthority meta() { return java.util.Objects.requireNonNull(authority, "MetaServer not started"); }
+
+    String adminPassword() { return adminPassword; }
 
     String queryPeerKey() { return queryPeerKey; }
 
@@ -124,7 +101,7 @@ final class ProcessSecurityAuthority implements AutoCloseable {
                 || !table.matches("[a-z_][a-z0-9_]*")) {
             throw new IllegalStateException("Expected one exact INSERT target before process startup");
         }
-        insertOnly = PrivilegeGrant.of(INSERT_ONLY_ROLE, Privilege.INSERT, "TABLE", catalog, "default", table, null);
+        insertOnly = List.of(catalog, table);
         byte[] writerEntry = ldif(INSERT_ONLY_USER, insertPassword).getBytes(StandardCharsets.UTF_8);
         ldap.withCopyToContainer(Transferable.of(writerEntry),
                 "/container/service/slapd/assets/config/bootstrap/ldif/custom/insert-writer.ldif");
@@ -171,69 +148,46 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     String hostLdapUrl() {
         return "ldap://" + ldap.getHost() + ":" + ldap.getMappedPort(389);
     }
-    private PostgreSQLContainer<?> postgres() {
-        return isolatedServer ? java.util.Objects.requireNonNull(ownedPostgres, "Isolated PostgreSQL not started")
-                : SharedTestContainers.POSTGRES;
-    }
 
-    String hostJdbcUrl() {
-        String url = postgres().getJdbcUrl().replaceFirst("/[^/?]+(?=\\?|$)", "/" + database);
-        return url + (url.contains("?") ? "&" : "?") + "currentSchema=public";
-    }
-    String processJdbcUrl() {
-        String url = "jdbc:postgresql://host.testcontainers.internal:" + postgres().getMappedPort(5432)
-                + "/" + database;
-        return url + "?currentSchema=public";
-    }
-    int postgresPort() { return postgres().getMappedPort(5432); }
-
-    private void initializeDatabase() throws Exception {
-        var postgres = postgres();
-        try (var connection = DriverManager.getConnection(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-             var statement = connection.createStatement()) {
-            statement.execute("CREATE DATABASE " + database);
-            storageCreated = true;
-        }
-        dataSource.setURL(hostJdbcUrl());
-        dataSource.setUser(postgres.getUsername());
-        dataSource.setPassword(postgres.getPassword());
-        SchemaMigrationRunner.migrate(dataSource);
-        initializePermissions();
-    }
-
-    private void initializePermissions() {
-        var roles = new JdbcRoleStore(dataSource);
-        roles.createRole(Role.of("spec_process_operator"));
-        roles.grantRoleToUser(UserRoleAssignment.of(USER, "spec_process_operator"));
-        var grants = new JdbcGrantStore(dataSource);
-        for (String model : models) {
-            for (var privilege : List.of(Privilege.MANAGE_MODEL, Privilege.USAGE_MODEL)) {
-                grants.addGrant(PrivilegeGrant.of("spec_process_operator", privilege, "MODEL", model, null, null, null));
+    /** Only the external Iceberg JDBC connector opts into this schema. */
+    synchronized String hostJdbcUrl() {
+        if (externalCatalog == null) {
+            var external = SharedTestContainers.externalCatalog();
+            String schema = "iceberg_" + UUID.randomUUID().toString().replace("-", "");
+            try (var connection = java.sql.DriverManager.getConnection(
+                    external.getJdbcUrl(), external.getUsername(), external.getPassword());
+                    var statement = connection.createStatement()) {
+                statement.execute("CREATE SCHEMA " + schema);
+            } catch (java.sql.SQLException failure) {
+                throw new IllegalStateException("Cannot isolate the external Iceberg catalog", failure);
             }
+            String url = external.getJdbcUrl();
+            externalCatalog = url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
         }
-        for (String catalog : catalogs) {
-            grants.addGrant(PrivilegeGrant.of("spec_process_operator", Privilege.ALL, "CATALOG", catalog, "*", "*", null));
-        }
-        var tenants = new JdbcTenantStore(dataSource);
+        return externalCatalog;
+    }
 
-        tenants.createTenant(new Tenant(TENANT, "Process speculation", TenantStatus.ACTIVE,
-                new ResourceQuota(1L << 30, concurrentQueries, 2, 300_000, 4L << 30, 100, 40L << 30, 4L << 30),
-                List.copyOf(catalogs), List.copyOf(schemas), null, Map.of(), Instant.now(), USER));
-        tenants.addUserToTenant(TENANT, USER, TenantRole.OWNER);
-        if (insertOnly != null) {
-            roles.createRole(Role.of(INSERT_ONLY_ROLE));
-            roles.grantRoleToUser(UserRoleAssignment.of(INSERT_ONLY_USER, INSERT_ONLY_ROLE));
-            grants.addGrant(insertOnly);
-            tenants.addUserToTenant(TENANT, INSERT_ONLY_USER, TenantRole.MEMBER);
+    void writeRoster(DataOutputStream writer) throws IOException {
+        writer.writeInt(concurrentQueries);
+        writer.writeUTF(TENANT);
+        writer.writeUTF(USER);
+        for (var values : List.of(catalogs, schemas, models)) {
+            if (values.size() > 65535) throw new IOException("Oversized process roster");
+            writer.writeShort(values.size());
+            for (var name : values) writer.writeUTF(name);
         }
+        writer.writeUTF(ADMIN);
+        writer.writeBoolean(insertOnly != null);
+        if (insertOnly != null) {
+            writer.writeUTF(INSERT_ONLY_USER);
+            writer.writeUTF(insertOnly.get(0));
+            writer.writeUTF(insertOnly.get(1));
+        }
+        writer.writeBoolean(secondTenant);
         if (secondTenant) {
-            roles.grantRoleToUser(UserRoleAssignment.of(SECOND_USER, "spec_process_operator"));
-            tenants.createTenant(new Tenant(SECOND_TENANT, "Quality peer", TenantStatus.ACTIVE,
-                    tenants.getTenant(TENANT).orElseThrow().quota(), List.copyOf(catalogs), List.copyOf(schemas),
-                    null, Map.of(), Instant.now(), SECOND_USER));
-            tenants.addUserToTenant(SECOND_TENANT, SECOND_USER, TenantRole.OWNER);
-            roles.grantRoleToUser(UserRoleAssignment.of(PEER_WRITER, "spec_process_operator"));
-            tenants.addUserToTenant(SECOND_TENANT, PEER_WRITER, TenantRole.MEMBER);
+            writer.writeUTF(SECOND_TENANT);
+            writer.writeUTF(SECOND_USER);
+            writer.writeUTF(PEER_WRITER);
         }
     }
 
@@ -256,24 +210,8 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     }
 
     @Override public void close() throws Exception {
-        try (AutoCloseable postgresOwner = this::stopOwnedPostgres; AutoCloseable directory = ldap::stop) {
-            if (storageCreated && !isolatedServer) {
-                var postgres = postgres();
-                try (var connection = DriverManager.getConnection(
-                        postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-                     var statement = connection.createStatement()) {
-                    statement.execute("DROP DATABASE " + database + " WITH (FORCE)");
-                    storageCreated = false;
-                }
-            }
-        }
-    }
-
-    private void stopOwnedPostgres() {
-        if (ownedPostgres != null) {
-            ownedPostgres.stop();
-            ownedPostgres = null;
-            storageCreated = false;
+        try (var server = authority) {
+            ldap.stop();
         }
     }
 }

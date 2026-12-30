@@ -564,7 +564,7 @@ class LanceBlobStageDispatcherTest {
                     HexFormat.of().parseHex(manifest.sha256()), base.schemaSha256(), manifest.revision().sizeBytes(),
                     "V2", reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
             // The recording authority exercises RPC sequencing only. The
-            // actual object inventory, seal and CAS are covered by PostgreSQL.
+            // inventory, seal and conditional publication require the original file authority.
             return new org.pangrova.connector.api.metadata.PreparedSourcePublication(
                     prepared, candidate.observation().getRows(),
                     candidate.candidate().inventory().getMembersCount(), bytes("11".repeat(32)).toByteArray(), "");

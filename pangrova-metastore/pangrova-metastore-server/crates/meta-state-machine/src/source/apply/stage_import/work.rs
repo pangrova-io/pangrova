@@ -12,6 +12,9 @@ impl table::LogicalRow for Row {
     type Cell = SourceCell;
     fn records(&self) -> Vec<SourceCell> {
         let mut cells = vec![SourceCell::StageImport(self.1.clone())];
+        if let Some(expiry) = self.1.expiration() {
+            cells.push(SourceCell::StageExpiration(expiry));
+        }
         if let Some(pending) = self.1.pending(self.0) {
             cells.push(SourceCell::StagePending(pending));
         }
@@ -21,14 +24,176 @@ impl table::LogicalRow for Row {
 
 pub(super) fn advance(job: &mut Job, action: &Action, now: InstantValue) -> Result<(), PlanError> {
     let conflict = || PlanError::Rejected(SourceAuthorityRejection::Conflict);
+    let confirmed = match action {
+        Action::Finish(task, done) => done.require_source(task, job).map_err(|_| conflict())?,
+        _ => false,
+    };
     let p = &mut job.progress;
-    if p.aborted {
+    if matches!(action, Action::Retire(..))
+        && job.original.exact
+        && p.lifecycle.terminal()
+        && p.open.is_none()
+        && !p.aborted
+    {
+        return Ok(());
+    }
+    if p.aborted || p.lifecycle.terminal() {
         return Err(conflict());
     }
     let n = p.discovered.len();
     match action {
         Action::Defer => {}
-        Action::Reserve(task) if (!job.cancelled || task.cleanup) && p.sealed.is_some() => {}
+        Action::Transfer(task, nonce, u)
+            if !job.original.exact && (!job.cancelled || task.cleanup) =>
+        {
+            let live = p.open.as_ref().ok_or_else(conflict)?;
+            if !live.redeemed
+                || live.nonce != *nonce
+                || live.task != task.task
+                || task.ordinal != usize::from(u.ordinal)
+                || !p.copied(task.ordinal)
+                || p.joined(task.ordinal)
+            {
+                return Err(conflict());
+            }
+            if u.status == 0 {
+                if task.cleanup
+                    || p.lifecycle.pending().is_some()
+                    || p.lifecycle
+                        .upload
+                        .as_ref()
+                        .is_some_and(|old| old.id == u.id)
+                {
+                    return Err(conflict());
+                }
+            } else {
+                let old = p.lifecycle.pending().ok_or_else(conflict)?;
+                if old.id != u.id
+                    || old.content != u.content
+                    || old.ordinal != u.ordinal
+                    || task.cleanup && u.status == 1
+                {
+                    return Err(conflict());
+                }
+            }
+            p.lifecycle.upload = Some(u.clone());
+        }
+        Action::Bind(b)
+            if !job.original.exact
+                && !job.cancelled
+                && p.sealed.is_some()
+                && p.open.is_none()
+                && p.lifecycle.pending().is_none()
+                && p.lifecycle.binding.is_none()
+                && b.base >= job.original.base_version
+                && (0..n).all(|i| p.joined(i)) =>
+        {
+            p.lifecycle.binding = Some(b.clone())
+        }
+        Action::Freeze(f)
+            if job.original.exact
+                && !job.cancelled
+                && p.sealed.is_some()
+                && p.open.is_none()
+                && p.lifecycle.binding.is_none()
+                && f.job == job.original.import_id
+                && f.binding.base >= job.original.base_version
+                && f.locators.len() == n
+                && (0..n).all(|i| p.joined(i)) =>
+        {
+            p.lifecycle.binding = Some(f.binding.clone());
+        }
+        Action::Start
+            if !job.original.exact
+                && !job.cancelled
+                && p.lifecycle.binding.is_some()
+                && !p.lifecycle.started =>
+        {
+            p.lifecycle.started = true
+        }
+        Action::Publish(a) if p.lifecycle.started => p.lifecycle.published = Some(a.clone()),
+        Action::Stop
+            if (!job.original.exact || p.lifecycle.binding.is_none())
+                && p.sealed.is_some()
+                && p.open.is_none()
+                && p.lifecycle.pending().is_none()
+                && (job.cancelled || p.lifecycle.started) =>
+        {
+            p.lifecycle.stopped = true
+        }
+        Action::Reserve(task, nonce)
+            if (!job.cancelled || task.cleanup)
+                && p.sealed.is_some()
+                && p.open.is_none()
+                && p.lifecycle.binding.is_none()
+                && p.lifecycle
+                    .pending()
+                    .is_none_or(|u| usize::from(u.ordinal) == task.ordinal)
+                && !p.joined(task.ordinal) =>
+        {
+            p.open = Some(import::Open {
+                task: task.task.clone(),
+                nonce: *nonce,
+                redeemed: false,
+            });
+        }
+        Action::Redeem(task, nonce) if !job.cancelled || task.cleanup => {
+            let live = p.open.as_mut().ok_or_else(conflict)?;
+            if live.task != task.task || live.nonce != *nonce || live.redeemed {
+                return Err(conflict());
+            }
+            live.redeemed = true;
+        }
+        Action::Exact(task, nonce, _) if job.original.exact && !job.cancelled && !task.cleanup => {
+            let live = p.open.as_ref().ok_or_else(conflict)?;
+            if !live.redeemed
+                || live.nonce != *nonce
+                || live.task != task.task
+                || task.ordinal >= n
+                || p.joined(task.ordinal)
+            {
+                return Err(conflict());
+            }
+            let byte = task.ordinal / 8;
+            if p.copied.len() <= byte {
+                p.copied.resize(byte + 1, 0);
+            }
+            p.copied[byte] |= 1 << (task.ordinal % 8);
+        }
+        Action::Record(task, nonce, _)
+            if !job.original.exact && !job.cancelled && !task.cleanup =>
+        {
+            let live = p.open.as_ref().ok_or_else(conflict)?;
+            let ordinal = task.ordinal;
+            if !live.redeemed
+                || live.nonce != *nonce
+                || live.task != task.task
+                || ordinal >= n
+                || p.joined(ordinal)
+            {
+                return Err(conflict());
+            }
+            let byte = ordinal / 8;
+            if p.copied.len() <= byte {
+                p.copied.resize(byte + 1, 0);
+            }
+            p.copied[byte] |= 1 << (ordinal % 8);
+        }
+        Action::Finish(task, done) => {
+            let live = p.open.as_ref().ok_or_else(conflict)?;
+            if live.task != task.task
+                || matches!(done, import::Completion::Joined(_)) && confirmed && !live.redeemed
+            {
+                return Err(conflict());
+            }
+            if confirmed {
+                if !p.copied(task.ordinal) || p.lifecycle.pending().is_some() {
+                    return Err(conflict());
+                }
+                p.mark_joined(task.ordinal).map_err(|_| conflict())?;
+            }
+            p.open = None;
+        }
         Action::AbortCancelled if job.cancelled && p.sealed.is_none() => p.aborted = true,
         Action::Observe {
             ordinal,
@@ -119,6 +284,49 @@ pub fn read_stage_work(
 ) -> io::Result<Option<FileRegistryObservation>> {
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
     match query {
+        Work::Directory(q) => directory::read(&mut selected, q),
+        Work::CopyRecovery(q) => {
+            if actor.certificate_sha256 != q.owner.coordinator_certificate_sha256
+                || actor.enrollment_revision != q.owner.coordinator_enrollment_revision
+            {
+                return Ok(None);
+            }
+            let Some((row, expiry)) = copy::recover(&mut selected, q, target, now)? else {
+                return Ok(None);
+            };
+            Ok(Some(FileRegistryObservation::CopySource(
+                Box::new(row),
+                q.recovery_digest().map_err(err)?,
+                expiry,
+            )))
+        }
+        Work::Copy(q) => {
+            let o = &q.actor.owner;
+            if actor.certificate_sha256 != o.coordinator_certificate_sha256
+                || actor.enrollment_revision != o.coordinator_enrollment_revision
+            {
+                return Ok(None);
+            }
+            let Some(state) = copy::select(&mut selected, q, target, now)? else {
+                return Ok(None);
+            };
+            if state.changed || selected.exhausted {
+                return Ok(None);
+            }
+            let digest = import::Request::Copy(q.clone()).digest().map_err(err)?;
+            Ok(Some(FileRegistryObservation::CopySource(
+                Box::new(state.row),
+                digest,
+                state.expiry,
+            )))
+        }
+        Work::Expired(limit) => intake::due(&mut selected, *limit, now),
+        Work::Lookup {
+            tenant,
+            principal,
+            acl,
+            id,
+        } => publication::lookup(&mut selected, tenant, principal, *acl, id),
         Work::Base(c) => capture(&mut selected, c),
         Work::List {
             exact,
@@ -131,6 +339,11 @@ pub fn read_stage_work(
             incarnation,
             fence,
             task,
+            nonce,
+            discovery_only,
+            joined_result_only,
+            candidate,
+            exact,
         } => {
             if *id == [0; 16] || *fence <= 0 {
                 return Ok(None);
@@ -143,16 +356,47 @@ pub fn read_stage_work(
                 coordinator_certificate_sha256: actor.certificate_sha256,
                 coordinator_enrollment_revision: actor.enrollment_revision,
             };
-            if selected.ddl_owner(&owner, target, now)?.is_none() {
+            let Some(owned) = selected.ddl_owner(&owner, target, now)? else {
+                return Ok(None);
+            };
+            if nonce.is_some() && task.is_none()
+                || *discovery_only && task.is_some()
+                || *joined_result_only && (task.is_none() || nonce.is_some())
+            {
                 return Ok(None);
             }
             let Some((revision, job)) = current(&mut selected, id)? else {
                 return Ok(None);
             };
-            if current_scope(&mut selected, &job.original)?
-                .is_none_or(|(scope, _)| scope != job.stable_scope)
+            if job.progress.intake.is_some()
+                || current_scope(&mut selected, &job.original)?
+                    .is_none_or(|(scope, _)| scope != job.stable_scope)
             {
                 return Ok(None);
+            }
+            if let Some(candidate) = candidate {
+                if *discovery_only
+                    || task.is_some()
+                    || exact.is_some()
+                    || !job.original.exact
+                    || *candidate == [0; 16]
+                {
+                    return Ok(None);
+                }
+                let n = exact::candidate(&mut selected, &job, *candidate)?;
+                return Ok((!selected.exhausted)
+                    .then_some(FileRegistryObservation::StageCandidate(revision, n)));
+            }
+            if let Some((n, after)) = exact {
+                if *discovery_only || task.is_some() {
+                    return Ok(None);
+                }
+                return Ok(exact::project(&mut selected, &job, *n, *after)?
+                    .map(|body| FileRegistryObservation::StageExact(revision, *n, body)));
+            }
+            if *discovery_only {
+                return Ok((!selected.exhausted)
+                    .then_some(FileRegistryObservation::StageDiscovery(revision, job)));
             }
             if let Some(task) = task {
                 let Ok(key) = import::preparation_key(generation, id, task) else {
@@ -161,13 +405,63 @@ pub fn read_stage_work(
                 let Some(SourceCell::StagePreparation(original)) = selected.source(key)? else {
                     return Ok(None);
                 };
-                original.require_manifest(&job).map_err(err)?;
+                if *joined_result_only {
+                    let Some(import::Completion::Joined(raw)) = original.completed.as_ref() else {
+                        return Ok(None);
+                    };
+                    if original.task != *task || selected.exhausted {
+                        return Ok(None);
+                    }
+                    original.require_manifest(&job).map_err(err)?;
+                    return Ok(Some(FileRegistryObservation::Preparation(
+                        revision,
+                        job,
+                        original.bytes().to_vec(),
+                        raw.clone(),
+                    )));
+                }
+                let Some(active) = job.progress.open.as_ref() else {
+                    return Ok(None);
+                };
+                if active.task != *task || original.completed.is_some() {
+                    return Ok(None);
+                }
+                if let Some(digest) = nonce {
+                    if !active.redeemed
+                        || *digest != active.nonce
+                        || job.cancelled && !original.cleanup
+                        || original.coordinator != *coordinator
+                        || original.incarnation != *incarnation
+                        || original.fence != *fence as u64
+                        || original.epoch != owned.execution_route.authority_epoch
+                    {
+                        return Ok(None);
+                    }
+                    match require_live(&mut selected, &original, &job, target, now) {
+                        Ok(()) => {}
+                        Err(PlanError::Storage(cause)) => return Err(cause),
+                        Err(_) => return Ok(None),
+                    }
+                } else {
+                    original.require_manifest(&job).map_err(err)?;
+                }
                 return Ok((!selected.exhausted).then(|| {
-                    FileRegistryObservation::Preparation(revision, job, original.bytes().to_vec())
+                    FileRegistryObservation::Preparation(
+                        revision,
+                        job,
+                        original.bytes().to_vec(),
+                        Vec::new(),
+                    )
                 }));
             }
-            Ok((!selected.exhausted)
-                .then_some(FileRegistryObservation::StageImport(Some((revision, job)))))
+            let entries = publication::roster(&mut selected, &job)?;
+            let child = publication::child(&mut selected, &job, now)?;
+            let frozen = exact::frozen(&mut selected, &job)?;
+            Ok(
+                (!selected.exhausted).then_some(FileRegistryObservation::StageOwned(
+                    revision, job, entries, child, frozen,
+                )),
+            )
         }
     }
 }

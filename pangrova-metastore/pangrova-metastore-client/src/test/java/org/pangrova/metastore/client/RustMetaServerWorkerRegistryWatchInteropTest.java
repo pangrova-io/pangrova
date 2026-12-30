@@ -53,6 +53,7 @@ import org.pangrova.protocol.meta.v1.RenewWorker;
 import org.pangrova.protocol.meta.v1.RootCatalogConfigProviderPolicy;
 import org.pangrova.protocol.meta.v1.RootCoordinatorScopePolicy;
 import org.pangrova.protocol.meta.v1.RootExecutionOwnerScopePolicy;
+import org.pangrova.protocol.meta.v1.RootShuffleCustodyScopePolicy;
 import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
 import org.pangrova.protocol.meta.v1.RootEnrollActor;
 import org.pangrova.protocol.meta.v1.RootRecoveryUnavailableReason;
@@ -170,7 +171,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         qualify(temporary, Optional.empty(), Scenario.LANCE_APPEND);
     }
 
-    private enum Scenario { REGISTRY, READ_TASK, WATCH, LANCE_APPEND }
+    private enum Scenario { REGISTRY, READ_TASK, WATCH, LANCE_APPEND, SHUFFLE, PLACEMENT }
+
+    static void qualifyPlacement(Path directory) throws Exception {
+        qualify(directory, Optional.empty(), Scenario.PLACEMENT);
+    }
 
     /** Each qualification uses identical signed genesis, scope provisioning and real Rust process transitions. */
     static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host) throws Exception {
@@ -208,9 +213,18 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
     private static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host, Scenario workload,
             Optional<Election> election) throws Exception {
+        qualify(temporary, host, workload, election, Optional.empty());
+    }
+
+    static void qualifyShuffle(Path temporary, LiveShuffleAuthority fixture) throws Exception {
+        qualify(temporary, Optional.empty(), Scenario.SHUFFLE, Optional.empty(), Optional.of(fixture));
+    }
+
+    private static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host, Scenario workload,
+            Optional<Election> election, Optional<LiveShuffleAuthority> shuffle) throws Exception {
         Path binary = locateMetaServerBinary();
         if (binary == null || !Files.isExecutable(binary)) {
-            if (host.isPresent() || "1".equals(System.getenv("PANGROVA_REQUIRE_META_INTEROP"))) {
+            if (host.isPresent() || shuffle.isPresent() || "1".equals(System.getenv("PANGROVA_REQUIRE_META_INTEROP"))) {
                 throw new IllegalStateException("Rust meta-server binary is required for Java interop tests "
                         + "when PANGROVA_REQUIRE_META_INTEROP=1; build meta-server and set "
                         + "-Dpangrova.meta.server.bin");
@@ -284,6 +298,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             byte[] catalogPub = rawPublic(catalogKeys);
 
             long nowSec = Instant.now().getEpochSecond();
+            // One reserved custody batch includes immutable 8 KiB metadata pages and original receipts.
+            boolean fleet = host.isPresent()
+                    && host.orElseThrow().participants() instanceof LiveQueryHostScenario.Fleet<?>;
+            int groupRecords = fleet ? 65536 : shuffle.isPresent() ? 8192 : 4096;
+            int groupBytes = fleet ? 268435456 : shuffle.isPresent() ? 134217728 : 67108864;
+            Path userTrust = shuffle.isPresent() ? shuffle.orElseThrow().trust(authority.root()) : authority.root();
             String genesisSpec = "{"
                     + "\"cluster_incarnation_hex\":\"" + hex(CLUSTER) + "\","
                     + "\"group_id_hex\":\"" + hex(GROUP) + "\","
@@ -303,7 +323,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     + "},"
                     + "\"max_actors\":32,\"max_directory_bytes\":8388608,\"max_scopes\":8,"
                     + "\"max_receipt_count\":64,\"max_receipt_bytes\":262144,"
-                    + "\"max_group_records\":4096,\"max_group_bytes\":67108864,"
+                    + "\"max_group_records\":" + groupRecords + ",\"max_group_bytes\":" + groupBytes + ","
                     + "\"unreleased_max_log_entries\":1024,\"unreleased_max_log_bytes\":536870912,"
                     + "\"clock_epoch_second\":" + nowSec + ","
                     + "\"not_before_epoch_second\":" + (nowSec - 5) + ","
@@ -330,11 +350,13 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             System.arraycopy(manifestBody, 0, signedManifest, 0, manifestBody.length);
             System.arraycopy(manifestSig, 0, signedManifest, manifestBody.length, manifestSig.length);
             Path signedManifestPath = writePrivate(work.resolve("manifest.signed"), signedManifest);
-            boolean peersSelected = host.isPresent()
+            boolean recovery = host.isPresent()
+                    && host.orElseThrow().participants() instanceof LiveQueryHostScenario.Recovery<?>;
+            boolean peersSelected = recovery || host.isPresent()
                     && host.orElseThrow().participants() instanceof LiveQueryHostScenario.Peers<?>;
             Path configPath = writePrivate(work.resolve("config-0.json"),
                     nodeConfigJson(storageRoot, peerPort, userPort, providerPort, authority.root(), peerId, userId,
-                            adminId, providerLeafHex, peersSelected)
+                            adminId, providerLeafHex, peersSelected, userTrust, groupRecords, groupBytes)
                             .getBytes(StandardCharsets.UTF_8));
 
             // 1. Real fresh-root process; operator root recovery authority provisions the root backup provider.
@@ -432,6 +454,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var sourceRows = workload == Scenario.LANCE_APPEND ? LiveLanceTaskRegistration.history()
                     : catalogSeed.isPresent() ? catalogSeed.orElseThrow().initialRows()
                     : embedding ? LiveEmbeddingGrants.signedRows()
+                    : recovery ? ((LiveQueryHostScenario.Recovery<?>) host.orElseThrow().participants()).rows()
                     : host.isPresent() ? LiveManagedIcebergCatalog.emptyCatalogRows() : LiveManagedIcebergCatalog.rows();
             if (peersSelected) {
                 var signed = new java.util.ArrayList<>(sourceRows);
@@ -457,10 +480,15 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             int sourceRowsLimit = withHistory ? 96 + HOST_AUDIT_ROWS : 64;
             // Nine journaled SQL statements, each with submission and terminal audit rows plus both indexes.
             boolean materialization = host.filter(LiveQueryHostScenario::semantic).isPresent()
-                    && "--materialization".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+                    && ("--materialization".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"))
+                            || "--materialization-refresh".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO")));
             boolean stream = host.filter(LiveQueryHostScenario::semantic).isPresent()
-                    && "--stream".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+                    && ("--stream".equals(queryScenario) || "--stream-append".equals(queryScenario));
             if (stream && !withHistory) sourceRowsLimit += 9 * 2 * 2;
+            // Each physical output has a durable reservation, including after retirement.
+            int datasetOutputs = catalogSeed.filter(seed -> seed instanceof LiveFileAuthority file && file.datasetExport())
+                    .isPresent() ? 257 : 0;
+            sourceRowsLimit += datasetOutputs;
             if (peersSelected && "--sql-sessions".equals(queryScenario)) {
                 // Nine opens each retain a head, revision zero and key. One successful SET adds
                 // a revision and assignment. Six queries produce two indexed audit records apiece.
@@ -472,6 +500,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 // Acknowledged streams retain identities. Only one page needs live ready-index rows.
                 sourceRowsLimit += LINEAGE_PAGE_PAIRS * (LINEAGE_PAGE_COUNT + 1);
             }
+            // Process suites keep original terminal, lineage, audit and source records after client disconnect.
+            if (fleet) sourceRowsLimit += 128 * 16;
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(sourceRowsLimit, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
                             15 | (materialization ? 256 : stream ? 128 : host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
@@ -487,6 +517,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             summary.hash(), fill(18), summary.records(), summary.bytes(), 1, summary.maxKeyBytes(),
                             summary.maxValueBytes(), hasHistory ? 128 : 16, 65_536, 1));
             var sourceScope = scopeSpec(sourcePolicyProto(sourcePolicy), fill(21), "archive/source");
+            if (datasetOutputs > 0) {
+                // Per-object reservation and acknowledgment, plus one due-time update per batch.
+                int maintenance = 2 * datasetOutputs + (datasetOutputs + 3) / 4;
+                sourceScope = sourceScope.toBuilder().setReceipt(sourceScope.getReceipt().toBuilder()
+                        .setMaxCount(sourceScope.getReceipt().getMaxCount() + maintenance)).build();
+            }
             if (qualityPolicy.isPresent() || backlog) {
                 // Six HTTP operations per query: append, lease and acknowledge START and terminal.
                 int extraReceipts = 6 * (backlog ? LINEAGE_PAGE_PAIRS * LINEAGE_PAGE_COUNT : 16);
@@ -623,6 +659,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var journalSigner = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             var executionPolicy = LiveTaskWindowRecovery.policy(
                     Sha256Digests.sha256().digest(rawPublic(journalSigner)));
+            if (shuffle.isPresent()) {
+                executionPolicy = executionPolicy.toBuilder().setMaxLeaseMillis(300_000)
+                        .setMaxAnchors(64).setMaxProtections(64).build();
+            }
             if (host.isPresent() || election.isPresent()) {
                 var scope = host.map(LiveQueryHostScenario::journalScope)
                         .orElseGet(() -> election.orElseThrow().scope());
@@ -643,9 +683,14 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     boolean remoteQuality = host.orElseThrow().qualityResults();
                     // Local quality instead retains SET TAG and UNSET TAG across restart.
                     int retained = 16 + (remoteQuality ? 8 : qualityPolicy.isPresent() ? 2 : 0);
-                    if (remoteQuality) configured.setMaxTaskWindows(5);
+                    if (fleet) {
+                        retained = 128;
+                        configured.setMaxTaskWindows(retained);
+                    } else if (remoteQuality) {
+                        configured.setMaxTaskWindows(5);
+                    }
                     configured.setMaxAnchors(retained).setMaxProtections(retained)
-                            .setMaxJournalRecords(64).setMaxJournalBytes(2 * 1024 * 1024);
+                            .setMaxJournalRecords(fleet ? 512 : 64).setMaxJournalBytes(2 * 1024 * 1024);
                 }
                 executionPolicy = configured.build();
             }
@@ -669,6 +714,59 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             MetaClient adminFinal = client(clients, authority, adminId, userPort, userLeafHex);
             rootAdmin = adminFinal.rootRecoveryAuthority(rootRoute, adminRev);
             assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(executionScope, deadline(10), call(deadline(10))));
+
+            if (shuffle.isPresent()) {
+                var fixture = shuffle.orElseThrow();
+                var custodyId = RootSnapshotSlotChecks.SHUFFLE_SCOPE;
+                var custodySpec = scopeSpec(RootShuffleCustodyScopePolicy.newBuilder()
+                        .setMaxRecords(3072).setMaxBytes(32 * 1024 * 1024).build(), fill(25), "archive/shuffle");
+                var custody = provisionScope(rootAdmin, "provision-custody", custodySpec).provisionedRoute();
+                var pendingCustody = pending(rootAdmin.readScopeStatus(custodyId, deadline(10), call(deadline(10))));
+                assertEquals(custody, pendingCustody.route());
+                for (MetaRoute route : List.of(sourceRoute, workerRoute, coordRoute, execution, custody)) {
+                    stageRecovery(rootAdmin, custodyId, route, pendingCustody.created(), anchorFence, recoveryExpiry,
+                            rootTarget, maximumTarget);
+                }
+                adminFinal.close();
+                server.stopGracefully();
+                server = startRootRecover(binary, configPath, processes);
+                server.awaitRelease(WAIT);
+                MetaClient control = client(clients, authority, adminId, userPort, userLeafHex);
+                rootAdmin = control.rootRecoveryAuthority(rootRoute, adminRev);
+                assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(custodyId, deadline(10), call(deadline(10))));
+                var service = enroll(rootAdmin, actor(HexFormat.of().parseHex(leafSha256Hex(fixture.certificate())),
+                        RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_SHUFFLE, "shuffle", "shuffle-1", null,
+                        List.of(custodyId)), "enroll-shuffle", deadline(10));
+                enroll(rootAdmin, actor(coordALeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                        "coordinator-a", "inc-one", null, List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE)),
+                        "enroll-coord-a", deadline(10));
+                var backupEnrollment = enroll(rootAdmin, actor(coordBLeaf,
+                        RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR, "coordinator-b", "inc-two", null,
+                        List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE)),
+                        "enroll-coord-b", deadline(10));
+                var standby = client(clients, authority, coordBId, userPort, userLeafHex);
+                var backup = readyCoordinator(standby, coordRoute, workload, "coordinator-b", "inc-two");
+                var coordinator = client(clients, authority, coordAId, userPort, userLeafHex);
+                var ready = readyCoordinator(coordinator, coordRoute, workload, "coordinator-a", "inc-one");
+                var issuerHash = HexFormat.of().parseHex(leafSha256Hex(issuerId.certificateChain()));
+                var journalHash = HexFormat.of().parseHex(leafSha256Hex(journalId.certificateChain()));
+                enroll(rootAdmin, actor(issuerHash, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER,
+                        "issuer", "inc-issuer", null, List.of(SOURCE_SCOPE)), "enroll-issuer", deadline(10));
+                enroll(rootAdmin, actor(journalHash, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER,
+                        "journal", "inc-journal", null, List.of(executionScope)), "enroll-journal", deadline(10));
+                var providerClient = client(clients, authority, journalId, userPort, userLeafHex);
+                var authenticationClient = client(clients, authority, issuerId, userPort, userLeafHex);
+                var journal = new LiveShuffleJournal(work, executionSpec.getExecutionOwner().getJournalProvider(),
+                        sourceRoute, execution, custody, coordinator, ready, authenticationClient, providerClient,
+                        standby, backupEnrollment.appliedRevision());
+                fixture.serve(userPort, custody, execution, service.appliedRevision(), journal,
+                        coordinator.executionOwner(execution, ready.expectedPrivatePeerFence(), 8),
+                        standby.executionOwner(execution, backup.expectedPrivatePeerFence(), 8));
+                clients.forEach(MetaClient::close);
+                clients.clear();
+                server.stopGracefully();
+                return;
+            }
 
             var workerRoles = qualifyScopedArchiveRole(rootAdmin, workerRoute, anchorFence, recoveryExpiry, adminLeaf);
 
@@ -710,17 +808,21 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             if (host.isPresent()) {
                 var enrolled = rootAdmin;
                 Optional<TestTlsAuthority.Identity> catalogProvider = Optional.empty();
-                if (host.orElseThrow().seed().isPresent()) {
+                if (host.orElseThrow().seed().isPresent()
+                        || host.orElseThrow().participants() instanceof LiveQueryHostScenario.Recovery<?> fork
+                                && fork.catalog()) {
                     var config = authority.issueForMappedEndpoint("catalog-config", "localhost", loopback);
                     var leaf = HexFormat.of().parseHex(leafSha256Hex(config.certificateChain()));
                     enroll(rootAdmin, actor(leaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER,
                             "config", "inc-config", null, List.of(SOURCE_SCOPE)), "enroll-config", deadline(10));
-                    var writer = client(clients, authority, coordAId, userPort, userLeafHex);
-                    var registration = coordinatorRegistration("coordinator-a", "inc-one");
-                    var membership = writer.coordinatorMembership(coordRoute, registration, Duration.ofSeconds(180));
-                    host.orElseThrow().seed().orElseThrow().create(membership, sourceRoute, execution, writer,
-                            client(clients, authority, issuerId, userPort, userLeafHex),
-                            client(clients, authority, config, userPort, userLeafHex));
+                    if (host.orElseThrow().seed().isPresent()) {
+                        var writer = client(clients, authority, coordAId, userPort, userLeafHex);
+                        var registration = coordinatorRegistration("coordinator-a", "inc-one");
+                        var membership = writer.coordinatorMembership(coordRoute, registration, Duration.ofSeconds(180));
+                        host.orElseThrow().seed().orElseThrow().create(membership, sourceRoute, execution, writer,
+                                client(clients, authority, issuerId, userPort, userLeafHex),
+                                client(clients, authority, config, userPort, userLeafHex));
+                    }
                     catalogProvider = Optional.of(config);
                 }
                 Optional<TestTlsAuthority.Identity> definition = Optional.empty();
@@ -759,6 +861,54 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                                 RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                 identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
                                 "enroll-dedicated-host", deadline(10)));
+                if (participants instanceof LiveQueryHostScenario.Fleet<T> processes) {
+                    var config = catalogProvider.orElseThrow();
+                    processes.authority().serve((name, sequence, asWorker) -> {
+                        String suffix = "fleet-" + sequence;
+                        var certificate = authority.issueForMappedEndpoint(suffix, "localhost", loopback);
+                        var leaf = HexFormat.of().parseHex(leafSha256Hex(certificate.certificateChain()));
+                        var clientConfig = new MetaClientConfig("localhost", userPort, "localhost", CLUSTER, GROUP,
+                                authority.root(), certificate.certificateChain(), certificate.privateKey(), userLeafHex);
+                        if (asWorker) {
+                            processes.authority().worker(name, new LiveQueryHostScenario.WorkerDeployment(
+                                    work, rootRoute, workerRoute, clientConfig, HexFormat.of().formatHex(leaf),
+                                    ByteString.copyFrom(inventory), id -> enroll(enrolled, actor(leaf,
+                                            RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
+                                            name, id.getIncarnationId(), id.getAdmissionDomainId(),
+                                            List.of(WORKER_SCOPE)), suffix, deadline(10))));
+                        } else {
+                            processes.authority().coordinator(name, new LiveQueryHostScenario.Deployment(
+                                    work, rootRoute, clientConfig, issuerId, journalId, Optional.of(config),
+                                    Optional.empty(), Optional.empty(), id -> enroll(enrolled, actor(leaf,
+                                            RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                            name, id.getIncarnation(), null, coordScopes), suffix, deadline(10))));
+                        }
+                    });
+                    clients.forEach(MetaClient::close);
+                    clients.clear();
+                    server.stopGracefully();
+                    return;
+                }
+                if (participants instanceof LiveQueryHostScenario.Recovery<T> trial) {
+                    var deployments = new java.util.ArrayList<LiveQueryHostScenario.Deployment>();
+                    for (var name : List.of("query-observer", "query-successor")) {
+                        var certificate = authority.issueForMappedEndpoint(name, "localhost", loopback);
+                        var digest = HexFormat.of().parseHex(leafSha256Hex(certificate.certificateChain()));
+                        var clientConfig = new MetaClientConfig("localhost", userPort, "localhost", CLUSTER, GROUP,
+                                authority.root(), certificate.certificateChain(), certificate.privateKey(), userLeafHex);
+                        deployments.add(new LiveQueryHostScenario.Deployment(work, rootRoute, clientConfig,
+                                issuerId, journalId, catalogProvider, definition, results,
+                                identity -> enroll(enrolled, actor(digest,
+                                        RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                        identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                        "enroll-" + name, deadline(10))));
+                    }
+                    trial.verify().run(deployment, deployments.get(0), deployments.get(1));
+                    clients.forEach(MetaClient::close);
+                    clients.clear();
+                    server.stopGracefully();
+                    return;
+                }
                 if (participants instanceof LiveQueryHostScenario.Peers<T> peers) {
                     var ingress = authority.issueForMappedEndpoint("query-ingress", "localhost", loopback);
                     var leaf = HexFormat.of().parseHex(leafSha256Hex(ingress.certificateChain()));
@@ -825,6 +975,24 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 // enrollment channels before terminating the last owner of the authority.
                 clients.forEach(MetaClient::close);
                 clients.clear();
+                var postPublication = host.orElseThrow().seed()
+                        .filter(LiveQueryHostScenario.CatalogSeed::restartAfterPublication);
+                if (postPublication.isPresent()) {
+                    restarted = restartRegistryServer(binary, configPath, processes, restarted);
+                    var postId = authority.issueForMappedEndpoint("post-publication", "localhost", loopback);
+                    var leaf = HexFormat.of().parseHex(leafSha256Hex(postId.certificateChain()));
+                    var admin = client(clients, authority, adminId, userPort, userLeafHex)
+                            .rootRecoveryAuthority(rootRoute, adminRev);
+                    var reader = enroll(admin, actor(leaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                            "publication-reader", "inc-read", null, coordScopes), "enroll-publication", deadline(10));
+                    var verifier = client(clients, authority, postId, userPort, userLeafHex);
+                    var registration = coordinatorRegistration("publication-reader", "inc-read");
+                    var session = verifier.coordinatorMembership(coordRoute, registration, Duration.ofSeconds(180));
+                    postPublication.orElseThrow().verifyRestart(session, verifier, sourceRoute,
+                            () -> revokeActor(admin, reader, "revoke-publication"));
+                    clients.forEach(MetaClient::close);
+                    clients.clear();
+                }
                 restarted.stopGracefully();
                 return;
             }
@@ -870,6 +1038,47 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 return;
             }
             var coordSessionB = readyCoordinator(coordBClient, coordRoute, workload, "coordinator-b", "inc-two");
+            if (workload == Scenario.PLACEMENT) {
+                var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc,
+                        hardLease, inventory, true);
+                try (var active = watchReader(coordAClient, workerRoute);
+                        var standby = watchReader(coordBClient, workerRoute)) {
+                    assertEquals(List.of("worker-alpha"), readyWorkers(active.resync(deadline(10))));
+                    LiveWorkerRegistryAuthority.telemetry(alphaClient, workerRoute, active);
+                    alpha.renew(deadline(10));
+                    var beta = workerSession(betaClient, workerRoute, "worker-beta", DOMAIN, betaInc,
+                            hardLease, inventory, true);
+                    var both = active.follow(deadline(10));
+                    assertEquals(List.of("worker-alpha", "worker-beta"), readyWorkers(both));
+                    assertEquals(both.members(), standby.resync(deadline(10)).members());
+                    alpha.beginDrain(deadline(10));
+                    alpha.unregister(deadline(10));
+                    assertEquals(List.of("worker-beta"), readyWorkers(active.follow(deadline(10))));
+                    assertEquals(List.of("worker-beta"), readyWorkers(standby.resync(deadline(10))));
+                    beta.beginDrain(deadline(10));
+                    beta.unregister(deadline(10));
+                    assertTrue(readyWorkers(active.follow(deadline(10))).isEmpty());
+                    LiveWorkerRegistryAuthority.registerTwice(gammaClient, workerRoute,
+                            workerRegistration("worker-gamma", DOMAIN, gammaInc, inventory).build());
+                    assertEquals(1, standby.resync(deadline(10)).members().values().stream()
+                            .filter(member -> member.workerId().equals("worker-gamma")).count());
+                    var shortLived = workerSession(deltaClient, workerRoute, "worker-delta", DOMAIN, deltaInc,
+                            Duration.ofMillis(500), inventory, true);
+                    var grant = shortLived.current().orElseThrow();
+                    var expiry = MetaWireCodec.decodeInstant(grant.getCommittedExpiresAt());
+                    long remaining = Duration.between(Instant.now(), expiry).toNanos();
+                    assertTrue(remaining > 0);
+                    assertFalse(new CountDownLatch(1).await(remaining + Duration.ofMillis(20).toNanos(),
+                            TimeUnit.NANOSECONDS));
+                    var expired = active.point("worker-delta", grant.getFence(), null, deadline(10));
+                    assertTrue(expired.hasObservation() && expired.getObservation().hasFenced());
+                    assertFalse(shortLived.admissionOpen());
+                }
+                clients.forEach(MetaClient::close);
+                clients.clear();
+                server.stopGracefully();
+                return;
+            }
             if (election.isPresent()) {
                 var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, hardLease,
                         inventory, true);
@@ -1387,7 +1596,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         return client;
     }
 
-    private static WorkerRegistration.Builder workerRegistration(String id, String domain,
+    static WorkerRegistration.Builder workerRegistration(String id, String domain,
             String incarnation, byte[] inventory) {
         return WorkerRegistration.newBuilder()
                 .setIdentity(WorkerProcessIdentity.newBuilder().setWorkerId(id).setAdmissionDomainId(domain)
@@ -1945,6 +2154,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         else if (policy instanceof RootWorkerScopePolicy worker) scope.setWorker(worker);
         else if (policy instanceof RootCoordinatorScopePolicy coordinator) scope.setCoordinator(coordinator);
         else if (policy instanceof RootExecutionOwnerScopePolicy execution) scope.setExecutionOwner(execution);
+        else if (policy instanceof RootShuffleCustodyScopePolicy custody) scope.setShuffleCustody(custody);
         else throw new IllegalArgumentException("Unsupported provision scope policy");
         return scope.build();
     }
@@ -2041,7 +2251,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
     private static String nodeConfigJson(Path storageRoot, int peerPort, int userPort, int providerPort,
             Path caPem, TestTlsAuthority.Identity peer, TestTlsAuthority.Identity user,
-            TestTlsAuthority.Identity admin, String providerLeafHex, boolean twoQueryHosts) {
+            TestTlsAuthority.Identity admin, String providerLeafHex, boolean twoQueryHosts,
+            Path userTrust, int groupRecords, int groupBytes) {
         // Each Ready host has its own HTTP/2 channel. Share the existing eight source
         // slots using stream flow control and keep every caller's original deadline.
         int streams = twoQueryHosts ? 4 : 16;
@@ -2054,7 +2265,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 + "\",\"private_key_pem\":\"" + peer.privateKey() + "\"},"
                 + "\"authority\":{\"kind\":\"root\","
                 + "\"user_listener\":{\"bind\":\"127.0.0.1:" + userPort + "\","
-                + "\"tls\":{\"ca_pem\":\"" + caPem + "\",\"certificate_pem\":\"" + user.certificateChain()
+                + "\"tls\":{\"ca_pem\":\"" + userTrust + "\",\"certificate_pem\":\"" + user.certificateChain()
                 + "\",\"private_key_pem\":\"" + user.privateKey() + "\"},"
                 + "\"requests\":32,\"per_connection\":" + streams + ",\"admin_requests\":16,\"provider_control_requests\":2,"
                 + "\"admission\":{\"max_connections\":16,\"worker_list_sessions\":4,\"worker_scan_bytes\":8388608,"
@@ -2083,11 +2294,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 + "\"membership\":{\"max_configs\":4,\"max_voters_per_config\":16,\"max_nodes\":32,"
                 + "\"max_endpoint_bytes\":256,\"max_payload_bytes\":4096},"
                 + "\"apply\":{\"max_anchors\":16,\"max_receipt_bytes\":262144,\"scan_records\":512,\"scan_bytes\":8388608},"
-                + "\"snapshot\":{\"max_manifest_bytes\":131072,\"max_records\":4096,\"max_stream_bytes\":67108864,"
+                + "\"snapshot\":{\"max_manifest_bytes\":131072,\"max_records\":" + groupRecords + ",\"max_stream_bytes\":" + groupBytes + ","
                 + "\"max_key_bytes\":16384,\"max_value_bytes\":" + valueCap + "},"
                 + "\"artifact\":{\"stage_records\":64,\"stage_bytes\":16777216,\"artifact_files\":64,"
-                + "\"artifact_bytes\":268435456,\"max_inactive_records\":4096,\"max_inactive_bytes\":134217728,"
-                + "\"gc_records\":64,\"gc_bytes\":16777216,\"uniqueness_records\":4096,\"uniqueness_bytes\":134217728}},"
+                + "\"artifact_bytes\":" + (4L * groupBytes) + ",\"max_inactive_records\":" + groupRecords + ",\"max_inactive_bytes\":" + (2L * groupBytes) + ","
+                + "\"gc_records\":64,\"gc_bytes\":16777216,\"uniqueness_records\":" + groupRecords + ",\"uniqueness_bytes\":134217728}},"
                 + "\"raft\":{\"election_min_ms\":150,\"election_max_ms\":300,\"heartbeat_ms\":5,"
                 + "\"heartbeat_min_ms\":1,\"install_snapshot_timeout_ms\":10000,\"max_payload_entries\":1,"
                 + "\"max_append_entries\":1,\"replication_lag_threshold\":64,\"snapshot_logs_since_last\":64,"

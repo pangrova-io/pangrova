@@ -15,6 +15,7 @@ import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.metastore.client.task.ExternalWriteReservation;
 import org.pangrova.metastore.client.task.TaskWindowChecks;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.RealtimeEventAdmission;
 import org.pangrova.protocol.catalog.WorkerTerminalTaskReports;
 import org.pangrova.protocol.v2.CdcEventTimeReport;
 import org.pangrova.protocol.v2.CdcRangeEventTime;
@@ -151,6 +152,14 @@ final class TaskWindowRecoveryTest {
         try (var f = new Fixture()) {
             var deadline = now().plusSeconds(5);
             var request = RealtimeEventWindowFixture.request(originalSeal(deadline));
+            assertTrue(RealtimeEventAdmission.projection(request, 1).length > 0);
+            var cdc = request.getCdcIngest();
+            assertThrows(IllegalArgumentException.class, () -> RealtimeEventAdmission.projection(
+                    request.toBuilder().setCdcIngest(cdc.toBuilder().setCommitIntentId("different")).build(), 1));
+            var unnamed = cdc.getRealtimeOutput().toBuilder()
+                    .setCheckpointId(cdc.getRealtimeOutput().getCheckpointId().substring("stream:".length()));
+            assertThrows(IllegalArgumentException.class, () -> RealtimeEventAdmission.projection(
+                    request.toBuilder().setCdcIngest(cdc.toBuilder().setRealtimeOutput(unnamed)).build(), 1));
             var seal = CanonicalTaskAdmissionSeals.create(request);
             var source = ReadTaskWindow.Source.realtimeEvent(request);
             var roster = object("roster", seal.getSerializedSize());
@@ -557,6 +566,13 @@ final class TaskWindowRecoveryTest {
             var run = java.util.UUID.fromString("02020202-0202-0202-0202-020202020202");
             var table = java.util.UUID.fromString("01010101-0101-0101-0101-010101010101");
             var key = new CompactionWindow(table, run, 7, 3, 4);
+            var planning = CompactionWindow.planning(table, run, 7);
+            var planningBytes = ByteString.copyFromUtf8("lance-planning/v1\0").concat(ByteString.copyFrom(
+                    java.util.HexFormat.of().parseHex("01".repeat(16) + "02".repeat(16)
+                            + "000000000000000700000000000000000000000000000000")));
+            assertEquals(planningBytes, planning.id());
+            org.junit.jupiter.api.Assertions.assertNotEquals(planning.id(), new CompactionWindow(table, run, 7, 0, 0).id());
+            assertThrows(IllegalArgumentException.class, () -> new CompactionWindow(table, run, 7, 0, 1, true));
             assertThrows(IllegalArgumentException.class, () -> new CompactionWindow(table, run, 7, 3, 2));
             var encoded = ByteString.copyFromUtf8("table-compaction/v1\0").concat(ByteString.copyFrom(
                     java.util.HexFormat.of().parseHex("01".repeat(16) + "02".repeat(16)

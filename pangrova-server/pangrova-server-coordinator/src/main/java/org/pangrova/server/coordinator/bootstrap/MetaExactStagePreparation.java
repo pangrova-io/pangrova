@@ -1,0 +1,322 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.enums.StagePublicationMode;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.file.api.importing.StageImportAccess.Request;
+import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.file.api.importing.StageImportManifest.JoinedExactCopy;
+import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
+import org.pangrova.filesystem.api.blob.ManagedFileRevision;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.metastore.client.StageImportAuthorityClient.Phase;
+import org.pangrova.persistence.file.api.importing.StageImportStore.DisplacedVersion;
+import org.pangrova.persistence.file.api.importing.ExactStagePreparation;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore.Job;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourcePage;
+import org.pangrova.persistence.file.api.importing.StageImportStore.FrozenExactIntent;
+import org.pangrova.persistence.file.api.importing.StageImportStore.PendingMultipart;
+import org.pangrova.persistence.file.api.importing.StageImportStore.SnapshotPublication;
+import org.pangrova.persistence.file.api.importing.StageImportStore.StageWriteIntent;
+import org.pangrova.persistence.file.api.importing.StageImportStore.State;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
+import org.pangrova.security.api.identity.UserIdentity;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.pangrova.server.coordinator.bootstrap.MetaStageImportSubmission.id;
+import static org.pangrova.server.coordinator.bootstrap.MetaStageImportSubmission.text;
+import static org.pangrova.server.coordinator.bootstrap.MetaStageReservation.changed;
+
+/** Owns the private preparation release. A verified freeze grants neither a read issuance nor a child write. */
+record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation location,
+        ManagedFileCapabilityKeyring keys) implements MetaStageImportJobs.Delivery, ExactStagePreparation {
+    private MetaStageImportIntents.Request owned(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
+        var row = requests.owned(id, anchor);
+        var manifest = row.job().manifest().orElseThrow(MetaStageReservation::changed);
+        MetaStageImportIntents.requireActor(actor, manifest.tenantId(), manifest.principal());
+        if (!manifest.sha256().equals(hash) || manifest.publicationMode() != StagePublicationMode.EXACT_VERSIONED
+                || !manifest.backendSha256().equals(location.revisionScopeSha256())) throw changed();
+        return row;
+    }
+
+    private MetaStageExactTransfer transfer(Request request, UserIdentity actor, ExecutionAnchor anchor) {
+        return new MetaStageExactTransfer(requests, new MetaStagePreparations(requests, this),
+                location, request, actor, anchor);
+    }
+
+    @Override
+    public MetaStageExactTransfer activeExactSingle(Request request, UserIdentity actor, ExecutionAnchor anchor) {
+        return transfer(request, actor, anchor);
+    }
+
+    @Override
+    public MetaStageExactTransfer activeExactMultipart(Request request, UserIdentity actor, ExecutionAnchor anchor) {
+        return transfer(request, actor, anchor);
+    }
+
+    @Override
+    public Optional<org.pangrova.file.api.importing.StageExactPublication.Selection> exactSelection(
+            Request request, UserIdentity actor, ExecutionAnchor anchor) {
+        return transfer(request, actor, anchor).selection();
+    }
+
+    private MetaStageReservation reservation(MetaStageImportIntents.Request row, int ordinal, ExecutionAnchor anchor) {
+        var manifest = row.job().manifest().orElseThrow();
+        return MetaStageReservation.read(requests.exact(row, anchor, ordinal, null), manifest, ordinal, location)
+                .orElseThrow(MetaStageReservation::changed);
+    }
+
+    @Override
+    public UUID requireDisplacedCandidate(StageImportManifest manifest, String sourceSha256, UserIdentity actor,
+            ExecutionAnchor owner) {
+        var row = owned(manifest.importId(), manifest.sha256(), actor, owner);
+        if (row.job().terminal().isEmpty() || !manifest.equals(row.job().manifest().orElseThrow())) throw changed();
+        int index = manifest.sources().indexOf(manifest.requireSource(sourceSha256));
+        if (!BitSet.valueOf(row.stored().joinedSources().asReadOnlyByteBuffer()).get(index)) throw changed();
+        return displaced(reservation(row, index, owner)).orElseThrow(MetaStageReservation::changed).candidate();
+    }
+
+    private static Optional<DisplacedVersion> displaced(MetaStageReservation slot) {
+        var selected = slot.selected().orElseThrow(MetaStageReservation::changed);
+        var candidate = slot.original().publicationId();
+        if (candidate.equals(selected.publicationId())) return Optional.empty();
+        var version = slot.completed().orElseThrow(MetaStageReservation::changed);
+        if (version.objectKey().equals(selected.revision().objectKey())) throw changed();
+        return Optional.of(new DisplacedVersion(candidate, selected.publicationId(), version,
+                slot.original().content().object().checksum()));
+    }
+
+    private Optional<DisplacedVersion> displaced(MetaStageImportIntents.Request row, UUID candidate,
+            ExecutionAnchor owner) {
+        var index = requests.candidate(row, owner, candidate);
+        if (index.isEmpty()) return Optional.empty();
+        var slot = reservation(row, index.orElseThrow(), owner);
+        if (!candidate.equals(slot.original().publicationId())) throw changed();
+        return displaced(slot);
+    }
+
+    @Override
+    public Optional<DisplacedVersion> inspectDisplacedVersion(UUID id, String hash, UUID candidate,
+            UserIdentity actor, ExecutionAnchor owner) {
+        return displaced(owned(id, hash, actor, owner), candidate, owner);
+    }
+
+    @Override
+    public boolean reserveDisplacedVersion(UUID id, String hash, DisplacedVersion original,
+            UserIdentity actor, ExecutionAnchor owner) {
+        var row = owned(id, hash, actor, owner);
+        if (row.job().terminal().isEmpty() || displaced(row, original.candidate(), owner)
+                .filter(original::equals).isEmpty()) throw changed();
+        var bytes = java.nio.ByteBuffer.allocate(48);
+        bytes.putLong(original.candidate().getMostSignificantBits());
+        bytes.putLong(original.candidate().getLeastSignificantBits());
+        bytes.put(MetaObjectCustody.physical(original.revision()).toByteArray());
+        requests.publication(row, owner, Phase.RETIRE, ByteString.copyFrom(bytes.array()));
+        return true;
+    }
+
+    private static JoinedExactCopy joined(MetaStageReservation slot) {
+        var winner = slot.selected().orElseThrow(MetaStageReservation::changed);
+        var copy = slot.original().content();
+        return new JoinedExactCopy(copy, new ManagedFileRevision(winner.publicationId(), winner.object(),
+                copy.mimeType(), winner.revision()));
+    }
+
+    @Override
+    public ManagedFileRevision requireJoinedExactFile(Request request, UserIdentity actor, ExecutionAnchor anchor) {
+        var row = owned(request.importId(), request.manifestSha256(), actor, anchor);
+        var manifest = row.job().manifest().orElseThrow();
+        int index = manifest.sources().indexOf(manifest.requireSource(request.sourceSha256()));
+        if (!BitSet.valueOf(row.stored().joinedSources().asReadOnlyByteBuffer()).get(index)) throw changed();
+        var slot = reservation(row, index, anchor);
+        if (!slot.task().equals(request.attempt().taskId()) || !slot.nonce().equals(HexFormat.of().formatHex(
+                MetaStagePreparations.digest(request.ticket()).toByteArray()))) throw changed();
+        return joined(slot).revision();
+    }
+
+    private List<JoinedExactCopy> joined(MetaStageImportIntents.Request row, ExecutionAnchor anchor) {
+        var selected = BitSet.valueOf(row.stored().joinedSources().asReadOnlyByteBuffer());
+        var copies = new ArrayList<JoinedExactCopy>();
+        selected.stream().forEach(i -> copies.add(joined(reservation(row, i, anchor))));
+        return List.copyOf(copies);
+    }
+
+    @Override
+    public List<JoinedExactCopy> observeJoinedExactFiles(UUID id, String hash, UserIdentity actor,
+            ExecutionAnchor anchor) {
+        return joined(owned(id, hash, actor, anchor), anchor);
+    }
+
+    @Override
+    public List<JoinedExactCopy> requireJoinedExactFiles(UUID id, String hash, UserIdentity actor,
+            ExecutionAnchor anchor) {
+        var row = owned(id, hash, actor, anchor);
+        var copies = joined(row, anchor);
+        if (copies.size() != row.job().discovered().size()) throw changed();
+        return copies;
+    }
+
+    private void validate(MetaStageImportIntents.Request row, FrozenExactIntent frozen, ExecutionAnchor anchor) {
+        var manifest = row.job().manifest().orElseThrow();
+        var d = row.job().submission().destination();
+        var t = d.target();
+        var plan = StageImportRows.replayExactPlan(manifest, joined(row, anchor), frozen.rows(), keys, t);
+        var expected = new StageWriteIntent(plan.childExecutionId(), d.tableId(), t.catalog(), t.schema(), t.table(),
+                t.fileColumn(), d.physicalTableId(), d.catalogIncarnation(), d.catalogRevision(),
+                frozen.write().baseVersion(), plan.rowManifestSha256(), plan.sqlSha256(), plan.expectedRows());
+        if (!expected.equals(frozen.write())) throw changed();
+    }
+
+    private Optional<FrozenExactIntent> retained(MetaStageImportIntents.Request row, ExecutionAnchor anchor) {
+        var body = row.stored().publication().frozen();
+        var binding = MetaStageChildCommits.binding(row);
+        if (body.isEmpty() && binding.isEmpty()) return Optional.empty();
+        var b = binding.orElseThrow(MetaStageReservation::changed);
+        try (var in = new DataInputStream(body.newInput())) {
+            if (!id(in).equals(row.job().submission().importId()) || !text(in).equals(b.childExecutionId())
+                    || in.readLong() != b.baseVersion() || !readHash(in).equals(b.rowManifestSha256())
+                    || !readHash(in).equals(b.sqlSha256())) throw changed();
+            var generation = id(in);
+            if (row.job().discovered().size() != in.readUnsignedShort()) throw changed();
+            var locators = new ArrayList<StageImportRows.ExactLocator>();
+            for (var source : row.job().discovered()) {
+                locators.add(new StageImportRows.ExactLocator(source.sha256(), text(in)));
+            }
+            if (in.read() != -1) throw changed();
+            var frozen = new FrozenExactIntent(b, new StageImportRows.FrozenExactRows(generation, locators));
+            validate(row, frozen, anchor);
+            return Optional.of(frozen);
+        } catch (IOException malformed) {
+            throw new IllegalStateException("Invalid frozen Stage reference", malformed);
+        }
+    }
+
+    private static String readHash(DataInputStream in) throws IOException {
+        byte[] hash = new byte[32];
+        in.readFully(hash);
+        return HexFormat.of().formatHex(hash);
+    }
+
+    @Override
+    public FrozenExactIntent freezeExactIntent(UUID id, String hash, FrozenExactIntent intent, UserIdentity actor,
+            ExecutionAnchor anchor) {
+        var row = owned(id, hash, actor, anchor);
+        var previous = retained(row, anchor);
+        if (previous.isPresent()) return previous.filter(intent::equals).orElseThrow(MetaStageReservation::changed);
+        if (!keys.activeGeneration().equals(intent.rows().keyGeneration())) throw changed();
+        validate(row, intent, anchor);
+        var body = ByteString.newOutput();
+        var binding = intent.write();
+        try (var out = new DataOutputStream(body)) {
+            id(out, id);
+            text(out, binding.childExecutionId());
+            out.writeLong(binding.baseVersion());
+            out.write(HexFormat.of().parseHex(binding.rowManifestSha256()));
+            out.write(HexFormat.of().parseHex(binding.sqlSha256()));
+            id(out, intent.rows().keyGeneration());
+            out.writeShort(intent.rows().locators().size());
+            for (var locator : intent.rows().locators()) text(out, locator.uri());
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+        requests.publication(row, anchor, Phase.FREEZE, body.toByteString());
+        return intent;
+    }
+
+    @Override
+    public FrozenExactIntent requireFrozenExactIntent(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
+        return retained(owned(id, hash, actor, anchor), anchor).orElseThrow(MetaStageReservation::changed);
+    }
+
+    @Override
+    public Optional<FrozenExactIntent> observeFrozenExactIntent(StageImportManifest manifest, UserIdentity actor,
+            ExecutionAnchor anchor) {
+        return retained(owned(manifest.importId(), manifest.sha256(), actor, anchor), anchor);
+    }
+
+    @Override
+    public Optional<StageImportTerminal> observeFrozenWriteTerminal(StageImportManifest manifest, UserIdentity actor,
+            ExecutionAnchor anchor) {
+        return owned(manifest.importId(), manifest.sha256(), actor, anchor).job().terminal();
+    }
+
+    @Override
+    public boolean frozenReadMayRelease(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
+        // No read credentials are installed on this release. Never release an open preparation or started child.
+        var row = owned(id, hash, actor, anchor);
+        return row.stored().openTask() == null && !row.job().childSubmissionStarted()
+                && retained(row, anchor).isPresent();
+    }
+
+    @Override
+    public State read(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
+        var row = owned(id, hash, actor, anchor);
+        if (row.stored().publication().child() != null) throw changed();
+        var manifest = row.job().manifest().orElseThrow();
+        var copies = new ArrayList<StageImportManifest.CopyReceipt>();
+        for (int ordinal = 0; ordinal < manifest.sources().size(); ordinal++) {
+            var bytes = requests.exact(row, anchor, ordinal, null);
+            MetaStageReservation.read(bytes, manifest, ordinal, location)
+                    .ifPresent(slot -> copies.add(slot.original().content()));
+        }
+        return MetaStageResults.confirmed(new State(manifest, copies, List.of(), Set.of(),
+                Optional.empty(), Optional.empty(), row.stored().publication().stopped()), row.stored());
+    }
+
+    @Override
+    public State seal(StageImportManifest manifest, UserIdentity actor, ExecutionAnchor anchor) {
+        var state = read(manifest.importId(), manifest.sha256(), actor, anchor);
+        if (!manifest.equals(state.manifest())) throw changed();
+        return state;
+    }
+
+    @Override
+    public State abort(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
+        var row = owned(id, hash, actor, anchor);
+        if (!row.stored().publication().stopped()) requests.publication(row, anchor, Phase.STOP, ByteString.EMPTY);
+        var current = read(id, hash, actor, anchor);
+        if (!current.aborted()) throw changed();
+        return current;
+    }
+
+    @Override
+    public Optional<SourcePage> sources(Job sealed, int offset, int limit) {
+        var s = sealed.submission();
+        return requests.current(s.importId(), s.tenantId(), s.principal())
+                .map(row -> MetaStagePublication.page(row, offset, limit));
+    }
+
+    @Override
+    public Job finish(Job sealed, StageImportTerminal terminal, ExecutionAnchor anchor) {
+        var current = requests.owned(sealed.submission().importId(), anchor).job();
+        if (terminal != StageImportTerminal.ABORTED || current.terminal().orElseThrow() != terminal) throw changed();
+        return current;
+    }
+
+    // Exact multipart receipts use activeExactMultipart. Governed handles, child dispatch and publish
+    // are outside this release's authority.
+    @Override public boolean allowChildSubmission(Job sealed, ExecutionAnchor anchor) { throw changed(); }
+    @Override public State bindWrite(UUID id, String hash, StageWriteIntent binding, UserIdentity actor,
+            ExecutionAnchor anchor) { throw changed(); }
+    @Override public State publish(UUID id, String hash, SnapshotPublication root, UserIdentity actor,
+            ExecutionAnchor anchor) { throw changed(); }
+    @Override public void openMultipart(Request request, ManagedBlobStorage.MultipartHandle handle,
+            UserIdentity actor, ExecutionAnchor anchor) { throw changed(); }
+    @Override public void resolveMultipart(Request request, ManagedBlobStorage.MultipartResolution result,
+            UserIdentity actor, ExecutionAnchor anchor) { throw changed(); }
+    @Override public List<PendingMultipart> pendingMultipart(UUID id, String hash, UserIdentity actor,
+            ExecutionAnchor anchor) { throw changed(); }
+}

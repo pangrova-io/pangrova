@@ -16,7 +16,7 @@ mod scopes;
 mod table_read;
 pub use read_members::{IcebergReadMember, IcebergReadRole};
 pub use scopes::ScopePrivileges;
-pub use table_read::{GeneratedWritePolicy, IcebergReadPolicy, ReadColumn};
+pub use table_read::{GeneratedWritePolicy, IcebergReadPolicy, PaimonReadPolicy, ReadColumn};
 
 pub const FEATURE_SOURCE_PUBLICATION: u64 = 256;
 pub const MAX_ACL_CELL_BYTES: usize = 1024 * 1024;
@@ -431,6 +431,7 @@ pub enum AclCell {
         record: privilege::PrivilegeRecord,
     },
     AuthorizationRevision(u64),
+    PaimonRead(Box<PaimonReadPolicy>),
     IcebergRead(Box<IcebergReadPolicy>),
     GeneratedWrite(Box<GeneratedWritePolicy>),
 }
@@ -463,6 +464,10 @@ impl AclCell {
             }
             Self::GeneratedWrite(policy) => {
                 p.push(11);
+                policy.append(&mut p)?;
+            }
+            Self::PaimonRead(policy) => {
+                p.push(12);
                 policy.append(&mut p)?;
             }
             Self::IcebergRead(policy) => {
@@ -587,6 +592,7 @@ impl AclCell {
                 record: privilege::PrivilegeRecord::read(&mut r)?,
             },
             6 => Self::AuthorizationRevision(r.u64()?),
+            12 => Self::PaimonRead(Box::new(PaimonReadPolicy::read(&mut r)?)),
             11 => Self::GeneratedWrite(Box::new(GeneratedWritePolicy::read(&mut r)?)),
             7 => Self::IcebergRead(Box::new(IcebergReadPolicy::read(&mut r)?)),
             5 => {
@@ -629,6 +635,10 @@ impl AclCell {
                 policy.table.clone(),
                 policy.catalog_incarnation.clone(),
             ),
+            Self::PaimonRead(policy) => AclIdentity::PaimonRead(
+                policy.table.clone(),
+                policy.catalog_incarnation.clone(),
+            ),
             Self::IcebergRead(policy) => AclIdentity::IcebergRead(
                 policy.table.tenant.clone(),
                 policy.table_uuid,
@@ -649,6 +659,7 @@ pub enum AclIdentity {
     GrantLocation(u64),
     PrivilegeRecord(String, String, String),
     AuthorizationRevision,
+    PaimonRead(TableIdentity, String),
     IcebergRead(String, [u8; 16], String),
     GeneratedWrite(TableIdentity, String),
 }
@@ -821,6 +832,11 @@ impl AclIdentity {
             Self::AuthorizationRevision => identity.push(6),
             Self::GeneratedWrite(table, incarnation) => {
                 identity.push(11);
+                table.append(&mut identity)?;
+                string(&mut identity, incarnation)?;
+            }
+            Self::PaimonRead(table, incarnation) => {
+                identity.push(12);
                 table.append(&mut identity)?;
                 string(&mut identity, incarnation)?;
             }

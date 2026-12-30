@@ -33,7 +33,7 @@ class MetaPlanningCatalogTest {
 
     @Test
     void requiresSessionButDoesNotTouchCatalogForTableFreeQueries() {
-        var compiler = new SqlCompilerFactory(null, null, null)
+        var compiler = new SqlCompilerFactory(null)
                 .buildSqlCompiler(unavailable, new MetaCatalogDeploymentProjection(), unexpected);
         assertThatThrownBy(() -> compiler.compileToResult("SELECT 1")).hasMessageContaining("forSession");
         var bound = compiler.forSession(session(properties(), Optional.of(owner)));
@@ -74,6 +74,29 @@ class MetaPlanningCatalogTest {
         assertThat(planning.tables(name.catalog(), name.schema())).isEmpty();
         assertThat(planning.unpublishedInsert(name)).isEmpty();
         assertThat(owner.operations).isZero();
+    }
+
+    @Test
+    void verifiedHandlesCannotBecomeAnAlternateStatementWriter() {
+        var projection = new MetaCatalogDeploymentProjection();
+        var other = new MetaCatalogDeploymentProjection();
+        var stores = org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores();
+        var metadata = org.pangrova.coordinator.metadata.MetadataBootstrap.verified(projection,
+                descriptor -> { throw new AssertionError("No unverified descriptor may open a connector"); },
+                stores.maintenance(), Optional.empty(), new org.pangrova.metadata.cache.TieredMetadataCache());
+        try {
+            var compiler = new SqlCompilerFactory(metadata);
+            assertThat(compiler.buildSqlCompiler(unavailable, projection, unexpected)).isNotNull();
+            assertThat(QueryExecutionBootstrap.statementCatalog(metadata, projection)).isNull();
+            assertThatThrownBy(() -> compiler.buildSqlCompiler(unavailable, other, unexpected))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> QueryExecutionBootstrap.statementCatalog(metadata, other))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> org.pangrova.coordinator.metadata.TestMetadataBootstrap.metadataService(metadata))
+                    .isInstanceOf(IllegalArgumentException.class);
+        } finally {
+            metadata.shutdown();
+        }
     }
 
     private MetaPlanningCatalog catalog(ConnectorSession session) {

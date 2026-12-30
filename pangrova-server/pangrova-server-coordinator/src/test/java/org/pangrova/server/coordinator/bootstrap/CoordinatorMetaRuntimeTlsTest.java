@@ -1309,12 +1309,14 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
     }
 
-    private static final class FrameObjectProvider implements ObjectStoreAccessorProvider {
+    static final class FrameObjectProvider implements ObjectStoreAccessorProvider {
         final AtomicInteger closes = new AtomicInteger();
         volatile IllegalStateException closeFailure;
         final StorageType storage;
         final ObjectLocation externalLocation;
         final AtomicInteger puts = new AtomicInteger();
+        final AtomicInteger reads = new AtomicInteger();
+        final AtomicReference<Runnable> beforeNextPut = new AtomicReference<>();
         final AtomicInteger reusedHeads = new AtomicInteger();
         final AtomicInteger verifiedHeads = new AtomicInteger();
         private final java.util.concurrent.ConcurrentHashMap<String, ExactObjectRevision> revisions =
@@ -1353,6 +1355,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                             ObjectLocation route = (ObjectLocation) args[0];
                             String path = (String) args[1];
                             byte[] bytes = ((java.io.InputStream) args[2]).readAllBytes();
+                            var pause = beforeNextPut.getAndSet(null);
+                            if (pause != null) pause.run();
                             int ordinal = puts.incrementAndGet();
                             String version = "source-frame-version-" + ordinal;
                             var revision = route.exactTarget(path, (long) bytes.length).acknowledged(version);
@@ -1369,6 +1373,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                                     Instant.now(), null, null, revision.versionId(), null, revision.versionId());
                         }
                         case "openRevisionRange" -> {
+                            reads.incrementAndGet();
                             ObjectLocation route = (ObjectLocation) args[0];
                             ExactObjectRevision revision = (ExactObjectRevision) args[1];
                             long offset = (Long) args[2];
@@ -1770,8 +1775,15 @@ final class CoordinatorMetaRuntimeTlsTest {
                 var stage = org.pangrova.protocol.meta.v1.StageImportObservation.newBuilder()
                         .setCut(cut).setCanonicalSubmission(stageOriginal).setRevision(stageRevision)
                         .setCancelRequested(stageCancelled);
-                if (stageHead != null) stage.addDiscovered(stageHead);
                 if (stageSeal != null) stage.setSealedAt(at(stageSeal));
+                if (request.getStageWork().getOwned().getDiscoveryOnly()) {
+                    stage.setDiscoveryCount(stageHead == null ? 0 : 1);
+                } else {
+                    if (stageHead != null) stage.addDiscovered(stageHead);
+                    if (request.getStageWork().hasOwned()) {
+                        stage.setCopies(org.pangrova.protocol.meta.v1.StageImportCopies.getDefaultInstance());
+                    }
+                }
                 response.setStageImport(stage);
             } else if (request.hasListFileSpaces()) {
                 response.setFileSpaces(org.pangrova.protocol.meta.v1.FileRegistryFileSpaceListObservation
@@ -1931,9 +1943,9 @@ final class CoordinatorMetaRuntimeTlsTest {
         for (var authentication : List.of(CoordinatorBootstrapConfig.SecurityConfig.noop(),
                 CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly("internal"))) {
             var config = new CoordinatorBootstrapConfig(disabled.core(),
-                    new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false,
+                    new CoordinatorBootstrapConfig.FeatureFlags(false, true, false,
                             false, false, true, false),
-                    disabled.query(), disabled.transport(), disabled.workerHealth(), null, authentication, null);
+                    disabled.query(), disabled.transport(), disabled.workerHealth(), authentication, null);
             assertThatThrownBy(() -> SecurityBootstrap.meta(config, () -> null))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("non-NOOP");
         }
@@ -2023,7 +2035,17 @@ final class CoordinatorMetaRuntimeTlsTest {
         checks.checkCanShowColumns(user, "lake", "raw", "events");
         assertThat(source.lastCatalogAcl.getSchema()).isEqualTo("raw");
         assertThat(source.lastCatalogAcl.getTable()).isEqualTo("events");
+        checks.checkCanReferenceSource(user, "tenant-a", "lake", "raw", "events");
+        assertThat(source.lastCatalogAcl.getTable()).isEqualTo("events");
+        assertThat(source.lastCatalogAcl.getPrivilege())
+                .isEqualTo(SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_SELECT);
+        assertThatThrownBy(() -> checks.checkCanSelectFromTable(user, "lake", "raw", "events"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> checks.checkCanReferenceSource(user, "tenant-a", "lake", "raw", "*"))
+                .isInstanceOf(AuthorizationDeniedException.class);
         source.selectedSchemaAuthorized = false;
+        assertThatThrownBy(() -> checks.checkCanReferenceSource(user, "tenant-a", "lake", "raw", "events"))
+                .isInstanceOf(AuthorizationDeniedException.class);
         assertThatThrownBy(() -> checks.checkCanShowColumns(user, "lake", "raw", "events"))
                 .isInstanceOf(AuthorizationDeniedException.class);
         assertThatThrownBy(() -> checks.checkCanShowColumns(user, "lake", "raw", "other"))
@@ -2704,7 +2726,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                         d, new MetadataInventoryConnector()), null, null);
     }
 
-    private static final class MetadataInventoryConnector implements org.pangrova.connector.api.plugin.Connector {
+    static class MetadataInventoryConnector implements org.pangrova.connector.api.plugin.Connector {
         @Override public org.pangrova.connector.api.metadata.ConnectorMetadata getMetadata(
                 org.pangrova.connector.api.session.ConnectorSession session) {
             return new InventoryMetadata();
@@ -2717,7 +2739,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
     }
 
-    private static final class InventoryMetadata implements org.pangrova.connector.api.metadata.ConnectorMetadata {
+    static class InventoryMetadata implements org.pangrova.connector.api.metadata.ConnectorMetadata {
         @Override public List<String> listSchemaNames(org.pangrova.connector.api.session.ConnectorSession session) {
             return List.of("raw", "mixed", "hidden");
         }
@@ -3227,17 +3249,16 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     private static QueryBootstrap trainingQuery(Fixture fixture) {
-        var database = stagePort(javax.sql.DataSource.class, (method, args) -> {
-            throw new AssertionError("Training FILE access reached JDBC " + method);
-        });
+        assertThat(QueryBootstrap.class.getDeclaredConstructors()).allSatisfy(constructor ->
+                assertThat(constructor.getParameterTypes()).doesNotContain(javax.sql.DataSource.class));
         installStageGrants(fixture);
         var access = stagePort(AccessControl.class, null);
         var defaults = CoordinatorBootstrapConfig.withDefaults("training-read", 0);
         var config = new CoordinatorBootstrapConfig(defaults.core(), defaults.featureFlags(), defaults.query(),
-                defaults.transport(), defaults.workerHealth(), null,
+                defaults.transport(), defaults.workerHealth(),
                 CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly("training-read-internal-secret"), null);
         return new QueryBootstrap(config, new NoOpTracingProvider(), null, access, null, null,
-                database, Optional.empty(), null, null, null,
+                Optional.empty(), null, null, null,
                 Optional.empty(),
                 CoordinatorQueryReleasePolicies.unavailable(), fixture.runtime);
     }
@@ -4474,10 +4495,10 @@ final class CoordinatorMetaRuntimeTlsTest {
     void programmaticTenantBootstrapRejectsMissingAuthentication() throws Exception {
         var defaults = CoordinatorBootstrapConfig.withDefaults("coord-tenant-guard", 0);
         var flags = new CoordinatorBootstrapConfig.FeatureFlags(
-                false, false, false, false, false, false, true, false);
+                false, false, false, false, false, true, false);
         var config = new CoordinatorBootstrapConfig(
                 defaults.core(), flags, defaults.query(), defaults.transport(),
-                defaults.workerHealth(), null, null, null);
+                defaults.workerHealth(), null, null);
 
         try (var fixture = new MetaAuthorityFixture()) {
             var ledger = temporary.resolve("tenant-auth");
@@ -4494,10 +4515,10 @@ final class CoordinatorMetaRuntimeTlsTest {
     void programmaticTenantBootstrapRejectsNoOpAuthentication() throws Exception {
         var defaults = CoordinatorBootstrapConfig.withDefaults("coord-tenant-noop", 0);
         var flags = new CoordinatorBootstrapConfig.FeatureFlags(
-                false, true, false, false, false, false, true, false);
+                false, true, false, false, false, true, false);
         var config = new CoordinatorBootstrapConfig(
                 defaults.core(), flags, defaults.query(), defaults.transport(),
-                defaults.workerHealth(), null, CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
+                defaults.workerHealth(), CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
 
         try (var fixture = new MetaAuthorityFixture()) {
             var ledger = temporary.resolve("tenant-auth");
@@ -4518,12 +4539,12 @@ final class CoordinatorMetaRuntimeTlsTest {
                     CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                     org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.QUERY, "127.0.0.1");
             var flags = new CoordinatorBootstrapConfig.FeatureFlags(
-                    false, true, false, false, false, false, false, false);
+                    false, true, false, false, false, false, false);
             var security = new CoordinatorBootstrapConfig.SecurityConfig("NOOP", "internal-service-secret", Map.of());
             var bootstrap = new CoordinatorBootstrap(new CoordinatorBootstrapConfig(
                     core, flags, CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null), ledger);
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), security, null), ledger);
             bootstrap.configureMetaDeployment(fixture.selected);
             bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
             var journal = new FrameObjectProvider();
@@ -4564,7 +4585,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                         .hasMessageContaining("internalAuthSecret is required");
                 assertThat(bootstrap.isStarted()).isFalse();
                 assertThat(bootstrap.getHttpPort()).isEqualTo(-1);
-                assertThat(bootstrap.metadataDataSource()).isNull();
+                assertThat(bootstrap.getClass().getDeclaredFields()).noneMatch(field ->
+                        javax.sql.DataSource.class.isAssignableFrom(field.getType()));
                 assertThat(fixture.coordinator.events).isEmpty();
                 assertThat(journal.closes).hasValue(1);
                 assertThat(frames.closes).hasValue(1);
@@ -4747,7 +4769,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                 process = enroll(bootstrap, fixture, ledger, started);
                 started.get(30, TimeUnit.SECONDS);
                 assertThat(bootstrap.isStarted()).isTrue();
-                assertThat(bootstrap.metadataDataSource()).isNull();
+                assertThat(bootstrap.getClass().getDeclaredFields()).noneMatch(field ->
+                        javax.sql.DataSource.class.isAssignableFrom(field.getType()));
                 assertThat(bootstrap.metaRuntime().currentProcessFence().getIdentity().getIncarnation())
                         .isEqualTo(process.incarnationId());
                 assertThat(bootstrap.getQueryManager()).isNotNull();

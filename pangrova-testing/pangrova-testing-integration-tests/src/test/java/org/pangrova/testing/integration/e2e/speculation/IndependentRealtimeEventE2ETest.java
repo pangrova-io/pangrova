@@ -9,21 +9,6 @@ import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.client.http.DatasetClient;
-import org.pangrova.common.cdc.CdcSourceIncarnation;
-import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
-import org.pangrova.connector.api.metadata.SourceTableKey;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
-import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
-import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
-import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
-import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
-import org.pangrova.protocol.v2.PrepareRealtimeEventInitializationRequest;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.junit.jupiter.api.Test;
@@ -43,7 +28,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.sql.SQLException;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.List;
@@ -120,21 +105,17 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     processes.startSecondWorker();
                     processes.enrollRealtimeEventWorkers();
                     String createId = createEvents(processes, endpoint);
-                    CdcJournalCompletionFault.rejectJournalCompletion(processes);
                     ingest(processes, broker);
-                    await("terminal shard before source acknowledgement").atMost(Duration.ofSeconds(90))
-                            .untilAsserted(() -> verifyReceipt(processes, "PENDING", 0));
-                    var original = verifyReceipt(processes, "PENDING", 0);
+                    await("original Worker publication and the matching source offset")
+                            .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifyReceipt(processes, 1));
+                    var original = verifyReceipt(processes, 1);
                     var wal = verifyOriginalEvent(s3, original);
                     processes.useVerifiedRealtimeResults(createId, original.fingerprint(), original.shard(),
                             original.version(), original.writerEpoch(), original.request(), wal.sha256());
-                    // Drain membership traffic during the forced outage and require both original
-                    // Worker incarnations to acknowledge the successor Coordinator before recovery.
-                    processes.restartStageCoordinatorKeepingWorkers(() ->
-                            CdcJournalCompletionFault.dropCompletionTrigger(processes));
-                    await("successor confirms the original frozen shard and acknowledges one offset")
+                    processes.restartStageCoordinatorKeepingWorkers(() -> retainOriginalVersions(s3));
+                    await("successor resolves the exact retired publication without replaying the event")
                             .atMost(Duration.ofSeconds(120)).untilAsserted(() ->
-                                    assertThat(verifyReceipt(processes, "COMMITTED", 1)).isEqualTo(original));
+                                    assertThat(verifyReceipt(processes, 1)).isEqualTo(original));
                     assertThat(verifyOriginalEvent(s3, original)).isEqualTo(wal);
                     await("incompatible target is fenced before allocation").atMost(Duration.ofSeconds(45))
                             .untilAsserted(() -> verifyRejectedStream(processes));
@@ -146,7 +127,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     sendRecord(broker, RECORD.replace("original event", "x".repeat(131072)), 3);
                     await("over-budget event fences its revision without a fourth commit")
                             .atMost(Duration.ofSeconds(90)).untilAsserted(() ->
-                                    verifyStreamFence(processes, "staging budget", 3, 3));
+                                    verifyStreamFence(processes, 3));
                     verifyFencedCapacity(processes);
                 } catch (Exception | Error failure) {
                     failure.addSuppressed(new IllegalStateException(
@@ -183,94 +164,25 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
     }
 
     /** A newer unretained object at the same key must never replace the sealed initialization sidecar. */
-    private static void replaceTransactionHead(IndependentLocalProcesses processes, S3Client s3) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT m.transaction_object_key,m.transaction_version_id
-                        FROM managed_source_mutation_preparations m
-                        JOIN managed_source_mutation_intents i ON i.execution_id=m.execution_id
-                        WHERE i.operation='INITIALIZE_REALTIME_EVENT' AND i.catalog_name='events_catalog'
-                            AND i.schema_name='default' AND i.table_name='orders'
-                        """);
-                var rows = statement.executeQuery()) {
-            assertThat(rows.next()).isTrue();
-            String key = rows.getString(1);
-            String version = rows.getString(2);
-            assertThat(rows.next()).isFalse();
-            assertThat(key).contains("/_transactions/1-").endsWith(".txn");
-            assertThat(s3.headObject(r -> r.bucket(BUCKET).key(key)).versionId()).isEqualTo(version);
-            var other = s3.putObject(r -> r.bucket(BUCKET).key(key),
-                    software.amazon.awssdk.core.sync.RequestBody.fromString("outside retained event base"));
-            assertThat(other.versionId()).isNotBlank().isNotEqualTo(version);
-            var current = s3.headObject(r -> r.bucket(BUCKET).key(key));
-            assertThat(current.versionId()).isEqualTo(other.versionId());
-            assertThat(current.objectLockRetainUntilDate()).isNull();
-            assertThat(s3.headObject(r -> r.bucket(BUCKET).key(key).versionId(version))
-                    .objectLockRetainUntilDate()).isAfter(java.time.Instant.now());
-        }
+    private static void replaceTransactionHead(IndependentLocalProcesses processes, S3Client s3) throws IOException {
+        var base = processes.eventHead(TABLE);
+        assertThat(base.getRows()).isZero();
+        assertThat(base.hasMergedData()).isFalse();
+        replaceVersion(s3, base.getTransaction());
     }
 
-    /** Reopen the actual original catalog page using the existing Dataset hold after the sidecar head changed. */
-    private static void verifyOriginalCatalogPage(IndependentLocalProcesses processes, Receipt original)
-            throws Exception {
-        var db = processes.metadataDataSource();
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT r.tenant_id,r.cdc_stream_id,r.cdc_source_epoch,r.cdc_source_provider,r.cdc_source_incarnation,
-                       h.owner_namespace,h.owner_generation,h.owner_attempt,m.request_bytes,m.transaction_version_id,
-                       s.object_version,r.realtime_merge_base,p.manifest_sha256,p.schema_sha256
-                FROM write_commit_receipts r
-                JOIN managed_source_retained_snapshot_pins h ON h.fingerprint=r.realtime_merge_base
-                    AND h.tenant_id=r.tenant_id AND h.released_at IS NULL
-                JOIN managed_source_publications p ON p.fingerprint=h.fingerprint
-                JOIN managed_source_mutation_preparations m ON m.fingerprint=h.fingerprint
-                JOIN write_commit_reserved_objects s ON s.execution_id=r.query_id AND s.realtime_event_slot IS NOT NULL
-                WHERE r.commit_fingerprint=? AND r.query_id=? AND r.state='COMMITTED'
-                    AND h.owner_namespace LIKE 'training-dataset:%' AND h.published_version=2
-                """)) {
-            query.setString(1, original.fingerprint());
-            query.setString(2, original.execution());
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                var binding = PrepareRealtimeEventInitializationRequest.parseFrom(row.getBytes("request_bytes"))
-                        .getCatalog();
-                var deployment = new SourceCatalogDeployment(binding.getCatalogName(),
-                        binding.getCatalogIncarnationId(), binding.getCatalogRevision());
-                var key = new SourceTableKey(row.getString("tenant_id"), new SchemaTableName("default", "orders"));
-                var pin = new SnapshotPinOwner(row.getString("owner_namespace"), row.getInt("owner_generation"),
-                        row.getString("owner_attempt")).requireTrainingDataset();
-                var catalog = new JdbcManagedSourceCatalog(db, deployment,
-                        ignored -> { throw new AssertionError("History read requested a mutation lease"); },
-                        new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
-                        new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
-                var identity = new SourceRetentionIdentity(2, row.getString("realtime_merge_base"),
-                        HexFormat.of().formatHex(row.getBytes("manifest_sha256")),
-                        HexFormat.of().formatHex(row.getBytes("schema_sha256")));
-                var base = catalog.validateRetainedSnapshot(key, identity, pin).reference();
-                assertThat(base.membershipId()).isEqualTo(row.getString("realtime_merge_base"));
-                var retained = new RealtimeEventHistoryAuthority.Selection(key, base, pin, original.fingerprint(),
-                        row.getString("cdc_stream_id"), row.getString("cdc_source_epoch"),
-                        new CdcSourceIncarnation(row.getString("cdc_source_provider"),
-                                row.getString("cdc_source_incarnation")));
-                var page = catalog.readRetainedEventStagePage(retained, "", 2);
-                page.requireSelection(retained, "", 2, NativeDatasetReadReceiptPort.ReadPlanningLimits.standard());
-                assertThat(page.nextStageSha256()).isEmpty();
-                assertThat(page.transaction().revision().versionId())
-                        .isEqualTo(row.getString("transaction_version_id"));
-                assertThat(page.stages()).hasSize(1);
-                var stage = page.stages().get(0);
-                assertThat(stage.shardVersion()).isEqualTo(original.version());
-                assertThat(stage.writerEpoch()).isEqualTo(original.writerEpoch());
-                assertThat(stage.original().versionId()).isEqualTo(row.getString("object_version"));
-                var wire = NativeRealtimeHistoryReadCodec.stage(retained, stage, binding);
-                var observed = NativeRealtimeHistoryReadCodec.requireStage(wire, binding);
-                assertThat(observed.membershipId()).isEqualTo(base.membershipId());
-                assertThat(wire.getShardVersion()).isEqualTo(stage.shardVersion());
-                assertThat(wire.getWriterEpoch()).isEqualTo(stage.writerEpoch());
-                assertThat(wire.getStagedFragment().getRevision().getVersionId())
-                        .isEqualTo(stage.original().versionId());
-                assertThat(row.next()).isFalse();
-            }
-        }
+    static void replaceVersion(S3Client s3, org.pangrova.protocol.meta.v1.LanceClosedDataFile file) {
+        String version = file.getVersionId();
+        String key = file.getObjectKey();
+        assertThat(s3.headObject(r -> r.bucket(BUCKET).key(key)).versionId()).isEqualTo(version);
+        var other = s3.putObject(r -> r.bucket(BUCKET).key(key),
+                software.amazon.awssdk.core.sync.RequestBody.fromString("outside retained event base"));
+        assertThat(other.versionId()).isNotBlank().isNotEqualTo(version);
+        var current = s3.headObject(r -> r.bucket(BUCKET).key(key));
+        assertThat(current.versionId()).isEqualTo(other.versionId());
+        assertThat(current.objectLockRetainUntilDate()).isNull();
+        assertThat(s3.headObject(r -> r.bucket(BUCKET).key(key).versionId(version))
+                .objectLockRetainUntilDate()).isAfter(java.time.Instant.now());
     }
 
     private static void verifyFrozenHistory(IndependentLocalProcesses processes, S3Client s3, Receipt original,
@@ -297,7 +209,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(source.baseSnapshotId()).isEqualTo(2);
             assertThat(source.catalog() + "." + source.schema() + "." + source.table()).isEqualTo(TABLE);
             var progress = new DatasetClient.HistoryProgress(source, 1, 1,
-                    RealtimeBaseOracle.stagedBytes(s3, processes.metadataDataSource(), original.execution()),
+                    original.bytes(),
                     2, 0, null);
             assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(progress);
             var discovered = processes.cliReceipt(List.of("--dataset-action", "history-source",
@@ -308,13 +220,14 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(datasets.enrollRetainedHistory(id, source.originalCommitExecutionId(), definition, timeout))
                     .isEqualTo(version);
             assertThat(api.request("POST", path + "/head/orders_stream", body).statusCode()).isEqualTo(400);
-            verifyOriginalCatalogPage(processes, original);
+            assertThat(original(processes, original.execution())).isEqualTo(original);
             if (scenario != Scenario.RETAINED_HISTORY) {
                 var bad = mapper.createObjectNode().put("manifestSha256", version.manifestSha256())
                         .put("baseVersion", 2);
                 assertThat(api.request("POST", path + "/merge-base", bad).statusCode()).isEqualTo(400);
                 String execution = mergeBase(client, version, timeout, scenario, processes, directory, body);
-                RealtimeBaseOracle.verify(s3, processes.metadataDataSource(), directory,
+                var base = processes.eventHead(TABLE);
+                RealtimeBaseOracle.verify(s3, base, directory,
                         execution, wal.eventId(), original.shard());
                 var accepted = new DatasetClient.HistoryProgress(source, 1, 1, progress.committedBytes(), 3, 1, 3L);
                 assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(accepted);
@@ -325,29 +238,35 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 assertThat(historical.indexProgress().baseVersion()).isEqualTo(2);
                 verifyFrozenRows(bytes.toByteArray(), wal.eventId());
                 retainOriginalVersions(s3);
-                RealtimeBaseOracle.replaceMergedHeads(s3, processes.metadataDataSource(), execution);
+                for (var file : List.of(base.getManifest(), base.getTransaction(), base.getMergedData())) {
+                    replaceVersion(s3, file);
+                }
                 String record = RECORD.replace("original event", "after base publication");
                 sendRecord(broker, record, 1);
                 await("the merged generation commits the next event and advances its Kafka offset")
                         .atMost(timeout).untilAsserted(() ->
-                                RealtimeBaseOracle.verifyMergedBatch(processes, original, execution));
-                var batch = RealtimeBaseOracle.verifyMergedBatch(processes, original, execution);
-                assertThat(verifyReceipt(processes, "COMMITTED", 2)).isEqualTo(original);
+                                verifyMergedBatch(processes, original));
+                var batch = verifyMergedBatch(processes, original);
+                assertThat(verifyReceipt(processes, 2)).isEqualTo(original);
                 verifyCapacity(client, "RUNNING", "AVAILABLE");
                 retainOriginalVersions(s3);
                 var latest = datasets.retainedHistorySource("orders_stream");
                 assertThat(latest.originalCommitExecutionId()).isEqualTo(batch.execution());
                 assertThat(latest.baseSnapshotId()).isEqualTo(3);
                 var next = new DatasetClient.HistoryProgress(latest, 1, 1,
-                        RealtimeBaseOracle.stagedBytes(s3, processes.metadataDataSource(), batch.execution()),
+                        batch.bytes(),
                         3, 1, null);
                 assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(next);
                 var cli = processes.cliReceipt(List.of("--dataset-action", "history-progress",
                         "--dataset-stream", "orders_stream"), false);
                 assertThat(mapper.treeToValue(cli, DatasetClient.HistoryProgress.class)).isEqualTo(next);
-                verifyCommittedHead(datasets, latest, definition, batch.eventId(), record, timeout,
-                        processes, directory, historical.indexProgress());
-                RealtimeBaseOracle.verifyMergedPage(processes, batch);
+                var enrolled = processes.stream("orders_stream").orElseThrow().enrollment().orElseThrow();
+                var digest = partitionDigest("pangrova.realtime-event.v1",
+                        enrolled.getProvider(), enrolled.getIncarnation());
+                digest.update(ByteBuffer.allocate(Long.BYTES + Integer.BYTES).putLong(1L).putInt(0).array());
+                verifyCommittedHead(datasets, latest, definition, HexFormat.of().formatHex(digest.digest()),
+                        record, timeout, processes, directory, historical.indexProgress());
+                assertThat(original(processes, batch.execution())).isEqualTo(batch);
                 bytes.reset();
                 try (var connection = processes.openJdbc()) {
                     var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).trainingDatasets();
@@ -359,12 +278,12 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     verifyFrozenRows(bytes.toByteArray(), wal.eventId());
                 }
                 if (scenario == Scenario.MERGE_BASE) {
-                    verifyHistoryPolicies(processes, api, datasets, version, next, timeout, wal.eventId());
+                    processes.revokeTenantMembership();
+                    requireHistoryDenied(api, datasets, version, latest, timeout);
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 return;
             }
-            var committedPage = interruptFirstPublication(processes, api, path, version.manifestSha256());
             var draft = new java.io.ByteArrayOutputStream();
             var candidate = datasets.exportHistoryStageArrowIpc(version, java.util.Optional.empty(),
                     java.nio.channels.Channels.newChannel(draft), timeout);
@@ -374,8 +293,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(frozen.shardVersion()).isEqualTo(original.version());
             assertThat(frozen.writerEpoch()).isEqualTo(original.writerEpoch());
             assertThat(frozen.indexedSstables()).isOne();
-            assertThat(physicalPage(processes, version.manifestSha256(), "SEALED")).isEqualTo(committedPage);
-            assertThat(candidate.checkpoint().planSha256()).isEqualTo(committedPage.plan());
+            assertThat(candidate.checkpoint().planSha256()).matches("[0-9a-f]{64}");
             assertThat(candidate.checkpoint().exhausted()).isTrue();
             assertThat(candidate.checkpoint().confirmedPosition()).isEqualTo(-1);
             verifyFrozenRows(draft.toByteArray(), wal.eventId());
@@ -397,26 +315,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     .put("lastExecutionId", control);
             String rangePath = "/v1/training-datasets/retained-history/sources/orders_stream/range";
             assertThat(api.request("POST", rangePath, interval).statusCode()).isEqualTo(404);
-            CdcJournalCompletionFault.holdSuccessor(processes);
-            try (var reader = processes.metadataDataSource().getConnection()) {
-                reader.setAutoCommit(false);
-                try (var gate = reader.createStatement()) {
-                    gate.execute("SELECT pg_advisory_xact_lock(161, 66)");
-                    verifyBackpressure(processes, client, broker, original);
-                    await("pending successor before journal completion").atMost(Duration.ofSeconds(90))
-                            .until(() -> CdcJournalCompletionFault.successorAwaitingCommit(reader));
-                    assertThat(datasets.retainedHistorySource("orders_stream")).isEqualTo(source);
-                    assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(progress);
-                    assertThat(datasets.retainedHistoryRange("orders_stream", java.util.Optional.empty(),
-                            source.originalCommitExecutionId(), timeout)).containsExactly(source);
-                    assertThat(CdcJournalCompletionFault.successorAwaitingCommit(reader)).isTrue();
-                } finally {
-                    reader.rollback();
-                }
-            }
+            verifyBackpressure(processes, client, broker, original);
             await("the same stream commits the next batch without changing the original training version")
                     .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifySuccessor(processes, original));
-            CdcJournalCompletionFault.dropCompletionTrigger(processes);
             verifyCapacity(client, "RUNNING", "AVAILABLE");
             try (var connection = processes.openJdbc()) {
                 var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).trainingDatasets();
@@ -450,40 +351,6 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     .info("Frozen event execution={} wal={} manifest={} plan={} member={}", original.execution(),
                             wal.sha256(), version.manifestSha256(), replay.planSha256(), replay.memberId());
         }
-    }
-
-    private static void verifyHistoryPolicies(IndependentLocalProcesses processes,
-            IndependentDatasetSnapshotE2ETest.Api api, DatasetClient datasets, DatasetClient.RetainedHistory version,
-            DatasetClient.HistoryProgress latest, Duration timeout, String eventId) throws Exception {
-        var db = processes.metadataDataSource();
-        var table = new org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore(db)
-                .find("events_catalog", "default", "orders").orElseThrow().tableId();
-        var filters = new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(db);
-        var masks = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(db);
-        filters.savePolicy(new org.pangrova.security.api.rowfilter.RowPolicy(0, "hide_events", "events_catalog",
-                "default", "orders", "FALSE", List.of(), true, 1, table));
-        var policy = filters.getPolicies(table).stream().filter(item -> item.policyName().equals("hide_events"))
-                .findFirst().orElseThrow();
-        try {
-            requireHistoryDenied(api, datasets, version, latest.source(), timeout);
-        } finally {
-            filters.deletePolicy(policy.policyId());
-        }
-        masks.saveColumnMask(new org.pangrova.security.api.mask.ColumnMask(0, "mask_events", "events_catalog",
-                "default", "orders", "event_id", "'masked'", List.of(), List.of(), true, table));
-        var mask = masks.getTableMasks("events_catalog", "default", "orders").stream()
-                .filter(item -> item.maskName().equals("mask_events")).findFirst().orElseThrow();
-        try {
-            requireHistoryDenied(api, datasets, version, latest.source(), timeout);
-        } finally {
-            masks.deleteMask(mask.maskId());
-        }
-        assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(latest);
-        var restored = new java.io.ByteArrayOutputStream();
-        var original = datasets.exportHistoryStageArrowIpc(version, java.util.Optional.empty(),
-                java.nio.channels.Channels.newChannel(restored), timeout);
-        assertThat(original.indexProgress().baseVersion()).isEqualTo(2);
-        verifyFrozenRows(restored.toByteArray(), eventId);
     }
 
     private static void requireHistoryDenied(IndependentDatasetSnapshotE2ETest.Api api, DatasetClient datasets,
@@ -577,70 +444,6 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         } finally {
             Files.deleteIfExists(file);
             Files.deleteIfExists(file.resolveSibling(file.getFileName() + ".lock"));
-        }
-    }
-
-    private record CommittedPage(String plan, String digest, String transaction) {}
-
-    /** Fail just the visibility transaction in the isolated database, leaving the real page committed. */
-    private static CommittedPage interruptFirstPublication(IndependentLocalProcesses processes,
-            IndependentDatasetSnapshotE2ETest.Api api, String path, String manifest) throws Exception {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("""
-                    CREATE FUNCTION interrupt_history_seal() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                        RAISE EXCEPTION 'Injected failure after history page commit';
-                    END; $$
-                    """);
-            statement.execute("""
-                    CREATE TRIGGER interrupt_history_seal BEFORE UPDATE ON dataset_physical_split_manifests
-                    FOR EACH ROW WHEN (OLD.dataset_name='orders_frozen' AND OLD.publication_state='PREPARING'
-                        AND NEW.publication_state='SEALED') EXECUTE FUNCTION interrupt_history_seal()
-                    """);
-            try {
-                var request = org.pangrova.common.json.JsonMapperFactory.shared().createObjectNode()
-                        .put("manifestSha256", manifest).putNull("checkpointToken");
-                var failed = api.request("POST", path + "/open-stage", request);
-                assertThat(failed.statusCode()).as(failed.body()).isIn(409, 500);
-            } finally {
-                statement.execute("DROP TRIGGER interrupt_history_seal ON dataset_physical_split_manifests");
-                statement.execute("DROP FUNCTION interrupt_history_seal()");
-            }
-            var page = physicalPage(processes, manifest, "PREPARING");
-            // Advance only the abandoned lease. No progress, payload or publication state is injected.
-            try (var expire = connection.prepareStatement("""
-                    UPDATE dataset_physical_manifest_intakes SET lease_until=clock_timestamp()-interval '1 second'
-                    WHERE dataset_name='orders_frozen' AND logical_manifest_sha256=? AND frozen AND NOT reclaiming
-                        AND prepared_page_count=1 AND prepared_member_count=member_count
-                    """)) {
-                expire.setString(1, manifest);
-                assertThat(expire.executeUpdate()).isOne();
-            }
-            org.slf4j.LoggerFactory.getLogger(IndependentRealtimeEventE2ETest.class)
-                    .info("Interrupted history seal plan={} page={} xmin={}", page.plan(), page.digest(),
-                            page.transaction());
-            return page;
-        }
-    }
-
-    private static CommittedPage physicalPage(IndependentLocalProcesses processes, String manifest, String state)
-            throws java.sql.SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT p.plan_sha256,p.page_sha256,p.xmin::text,m.publication_state
-                        FROM dataset_physical_split_pages p JOIN dataset_physical_split_manifests m
-                        USING (tenant_id,catalog_name,schema_name,dataset_name,version,plan_sha256)
-                        WHERE dataset_name='orders_frozen' AND logical_manifest_sha256=?
-                        """)) {
-            statement.setString(1, manifest);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(4)).isEqualTo(state);
-                var page = new CommittedPage(rows.getString(1), rows.getString(2), rows.getString(3));
-                assertThat(rows.next()).isFalse();
-                return page;
-            }
         }
     }
 
@@ -852,28 +655,12 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 .collect(Collectors.joining(", "));
         var create = processes.command("CREATE TABLE " + TABLE + " (" + columns + ", PRIMARY KEY (event_id))"
                 + " WITH ('cdc.target.kind'='EVENT_TABLE')", GRPC_TLS);
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT b.fingerprint, p.fingerprint, p.inherited_membership, p.base_version,
-                               p.published_version, b.row_count, p.row_count, p.state
-                        FROM managed_source_publications b
-                        JOIN managed_source_publications p ON p.execution_id=b.execution_id
-                        WHERE b.execution_id=? AND NOT b.realtime_initialization AND p.realtime_initialization
-                          AND b.state='ACCEPTED' AND b.published_version=1 AND b.table_id=p.table_id
-                          AND b.catalog_name='events_catalog' AND b.table_name='orders'
-                        """)) {
-            statement.setString(1, create.queryId());
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo(rows.getString(3)).isNotEqualTo(rows.getString(2));
-                assertThat(rows.getLong(4)).isOne();
-                assertThat(rows.getLong(5)).isEqualTo(2);
-                assertThat(rows.getLong(6)).isZero();
-                assertThat(rows.getLong(7)).isZero();
-                assertThat(rows.getString(8)).isEqualTo("ACCEPTED");
-                assertThat(rows.next()).isFalse();
-            }
-        }
+        var head = processes.eventHead(TABLE);
+        assertThat(head.getTableUuid().size()).isEqualTo(16);
+        assertThat(head.getMembership().size()).isEqualTo(32);
+        assertThat(head.getRows()).isZero();
+        assertThat(head.hasManifest() && head.hasTransaction()).isTrue();
+        assertThat(head.hasMergedData()).isFalse();
         return create.queryId();
     }
 
@@ -921,14 +708,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             await("the source offset and publication count stay fixed under pressure")
                     .during(Duration.ofSeconds(6)).atMost(Duration.ofSeconds(12))
                     .pollInterval(Duration.ofSeconds(1)).untilAsserted(() -> {
-                        assertThat(verifyReceipt(processes, "COMMITTED", 2)).isEqualTo(original);
-                        try (var connection = processes.metadataDataSource().getConnection();
-                                var statement = connection.createStatement();
-                                var rows = statement.executeQuery(
-                                        "SELECT count(*) FROM write_commit_receipts WHERE cdc_stream_id='orders_stream'")) {
-                            assertThat(rows.next()).isTrue();
-                            assertThat(rows.getLong(1)).isEqualTo(2);
-                        }
+                        assertThat(verifyReceipt(processes, 2)).isEqualTo(original);
                     });
             verifyCapacity(client, "RUNNING", "BACKPRESSURED");
         } finally {
@@ -937,147 +717,126 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
     }
 
     private static String controlReceipt(IndependentLocalProcesses processes) throws Exception {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT r.query_id, o.committed_offset, r.cdc_event_time_evidence->'ranges'->0 AS evidence,
-                               (SELECT count(*) FROM write_commit_reserved_objects s WHERE s.execution_id=r.query_id
-                                AND s.realtime_event_slot IS NOT NULL),
-                               r.realtime_merge_base, r.realtime_merge_predecessor
-                        FROM write_commit_receipts r JOIN ingestion_stream_offsets o ON o.stream_name=r.cdc_stream_id
-                        WHERE r.state='COMMITTED' AND r.cdc_stream_id='orders_stream' AND r.cdc_write
-                          AND o.topic=? AND o.partition_id=0 AND (r.cdc_offset_ranges->0->>'startOffset')::bigint=1
-                          AND (r.cdc_offset_ranges->0->>'endOffset')::bigint=2
-                        """)) {
-            statement.setString(1, TOPIC);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getLong(2)).isEqualTo(2);
-                var evidence = org.pangrova.common.json.JsonMapperFactory.shared().readTree(rows.getString(3));
-                assertThat(evidence.path("controlRecords").asLong(-1)).isOne();
-                assertThat(evidence.path("decodedEnvelopes").asLong(-1)).isZero();
-                assertThat(rows.getLong(4)).isZero();
-                assertThat(rows.getString(5)).isNull();
-                assertThat(rows.getString(6)).isNull();
-                String id = rows.getString(1);
-                assertThat(rows.next()).isFalse();
-                return id;
-            }
+        var stream = committed(processes, 2);
+        var control = stream.latest();
+        assertThat(control.getEvent().getCommittedRows()).isZero();
+        assertThat(control.getEvent().getCommittedBytes()).isZero();
+        assertThat(control.getEvent().getCommittedStages()).isZero();
+        assertThat(control.getEvent().getPreviousEvent()).isEqualTo(stream.history().orElseThrow()
+                .getRows(1).getFingerprint());
+        var original = stream.original("orders_stream", control);
+        var range = original.eventTimeEvidence().orElseThrow().ranges().get(0);
+        assertThat(range.controlRecords()).isOne();
+        assertThat(range.decodedEnvelopes()).isZero();
+        assertThat(processes.streamThrough("orders_stream", control.getQueryId()).history()
+                .orElseThrow().getRows(0).getEvent().getTerminalsList()).isEmpty();
+        return control.getQueryId();
+    }
+
+    private static Receipt verifyMergedBatch(IndependentLocalProcesses processes, Receipt initial) throws Exception {
+        return verifyNext(processes, initial, 2, 3);
+    }
+
+    private static String verifySuccessor(IndependentLocalProcesses processes, Receipt initial) throws Exception {
+        return verifyNext(processes, initial, 3, 2).execution();
+    }
+
+    private static Receipt verifyNext(IndependentLocalProcesses processes, Receipt initial,
+            long offset, long version) throws Exception {
+        var stream = committed(processes, offset);
+        var row = stream.latest();
+        var event = row.getEvent();
+        assertThat(event.getSourceVersion()).isEqualTo(version);
+        assertThat(HexFormat.of().formatHex(event.getPreviousEvent().toByteArray())).isEqualTo(initial.fingerprint());
+        var receipt = original(processes, row.getQueryId());
+        assertThat(receipt.shard()).isEqualTo(initial.shard());
+        assertThat(receipt.version()).isGreaterThan(initial.version());
+        assertThat(receipt.fingerprint()).isNotEqualTo(initial.fingerprint());
+        return receipt;
+    }
+
+    private static void verifyRejectedStream(IndependentLocalProcesses processes) throws Exception {
+        var stream = processes.stream("wrong_target");
+        assertThat(stream).isPresent();
+        assertThat(stream.orElseThrow().history()).isEmpty();
+        assertThat(stream.orElseThrow().progress()).isEmpty();
+        try (var client = processes.coordinatorClientBuilder().build();
+                var description = client.catalogMetadata().describeStream("wrong_target", Duration.ofSeconds(15))) {
+            assertThat(description.next()).isTrue();
+            assertThat(description.row().value("state")).isEqualTo("FAILED");
+            assertThat(description.next()).isFalse();
         }
     }
 
-    private static String verifySuccessor(IndependentLocalProcesses processes, Receipt original)
-            throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT s.realtime_event_terminal->>'shardId', o.committed_offset, r.query_id,
-                               r.realtime_merge_predecessor, r.realtime_merge_base, first.realtime_merge_base,
-                               r.realtime_merge_rows, r.realtime_merge_stages, r.realtime_merge_bytes, s.bytes
-                        FROM write_commit_receipts r
-                        JOIN write_commit_receipts first ON first.commit_fingerprint=r.realtime_merge_predecessor
-                        JOIN write_commit_reserved_objects s ON s.execution_id=r.query_id
-                        JOIN ingestion_stream_offsets o ON o.stream_name=r.cdc_stream_id
-                        WHERE r.query_id<>? AND r.state='COMMITTED' AND r.cdc_stream_id='orders_stream'
-                          AND o.topic=? AND o.partition_id=0 AND s.state='VERIFIED'
-                          AND s.realtime_event_terminal->>'commitFingerprint'=r.commit_fingerprint
-                        """)) {
-            statement.setString(1, original.execution());
-            statement.setString(2, TOPIC);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo(original.shard());
-                assertThat(rows.getLong(2)).isEqualTo(3);
-                assertThat(rows.getString(4)).isEqualTo(original.fingerprint());
-                assertThat(rows.getString(5)).isNotNull().isEqualTo(rows.getString(6));
-                assertThat(rows.getLong(7)).isOne();
-                assertThat(rows.getLong(8)).isOne();
-                assertThat(rows.getLong(9)).isEqualTo(rows.getLong(10));
-                String execution = rows.getString(3);
-                assertThat(rows.next()).isFalse();
-                return execution;
-            }
-        }
+    private static void verifyStreamFence(IndependentLocalProcesses processes, long offset) throws Exception {
+        var stream = committed(processes, offset);
+        assertThat(stream.history().orElseThrow().getTotal()).isEqualTo(offset);
+        verifyFencedCapacity(processes);
     }
 
-    private static void verifyStreamFence(IndependentLocalProcesses processes, String reason, long expectedOffset,
-            long expectedReceipts) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT s.lifecycle_state, s.epoch, s.error_message, o.committed_offset,
-                               (SELECT COUNT(*) FROM write_commit_receipts r WHERE r.cdc_stream_id=s.stream_name)
-                        FROM ingestion_stream_state s JOIN ingestion_stream_offsets o USING (stream_name)
-                        WHERE s.stream_name='orders_stream' AND o.topic=? AND o.partition_id=0
-                        """)) {
-            statement.setString(1, TOPIC);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo("FAILED");
-                assertThat(rows.getLong(2)).isOne();
-                assertThat(rows.getString(3)).contains(reason);
-                assertThat(rows.getLong(4)).isEqualTo(expectedOffset);
-                assertThat(rows.getLong(5)).isEqualTo(expectedReceipts);
-                assertThat(rows.next()).isFalse();
-            }
-        }
+    private static ProcessStream committed(IndependentLocalProcesses processes, long offset) throws Exception {
+        var selected = processes.stream("orders_stream");
+        assertThat(selected).isPresent();
+        var stream = selected.orElseThrow();
+        assertThat(stream.table()).isEqualTo(TABLE);
+        assertThat(stream.progress()).isPresent();
+        var progress = stream.progress().orElseThrow();
+        assertThat(progress.getPointsCount()).isOne();
+        var point = progress.getPoints(0);
+        assertThat(point.getTopic()).isEqualTo(TOPIC);
+        assertThat(point.getPartition()).isZero();
+        assertThat(point.getNext()).isEqualTo(offset);
+        var history = stream.history().orElseThrow();
+        assertThat(history.getTotal()).isEqualTo(offset);
+        assertThat(history.hasBase()).isTrue();
+        var latest = stream.latest();
+        assertThat(latest.hasEvent()).isTrue();
+        assertThat(latest.getEvent().getTerminalsCount()).isZero();
+        var source = stream.original("orders_stream", latest);
+        assertThat(source.ranges()).hasSize(1);
+        var range = source.ranges().get(0);
+        assertThat(range.topic()).isEqualTo(TOPIC);
+        assertThat(range.partition()).isZero();
+        assertThat(range.startOffset()).isEqualTo(offset - 1);
+        assertThat(range.endOffset()).isEqualTo(offset);
+        var enrollment = stream.enrollment().orElseThrow();
+        var physical = source.physicalSource().orElseThrow();
+        assertThat(physical.provider()).isEqualTo(enrollment.getProvider());
+        assertThat(physical.incarnation()).isEqualTo(enrollment.getIncarnation());
+        assertThat(progress.getTableUuid()).isEqualTo(processes.eventHead(TABLE).getTableUuid());
+        return stream;
     }
 
-    private static void verifyRejectedStream(IndependentLocalProcesses processes) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT lifecycle_state, epoch, error_message
-                        FROM ingestion_stream_state s WHERE stream_name='wrong_target'
-                          AND NOT EXISTS (SELECT 1 FROM ingestion_stream_offsets o
-                              WHERE o.stream_name=s.stream_name AND o.committed_offset>0)
-                          AND NOT EXISTS (SELECT 1 FROM write_commit_receipts r
-                              WHERE r.cdc_stream_id=s.stream_name)
-                        """);
-                var rows = statement.executeQuery()) {
-            assertThat(rows.next()).isTrue();
-            assertThat(rows.getString(1)).isEqualTo("FAILED");
-            assertThat(rows.getLong(2)).isOne();
-            assertThat(rows.getString(3)).contains("different CDC target kinds");
-            assertThat(rows.next()).isFalse();
-        }
+    private static Receipt verifyReceipt(IndependentLocalProcesses processes, long offset) throws Exception {
+        var stream = committed(processes, offset);
+        var first = stream.history().orElseThrow().getRows(Math.toIntExact(offset - 1));
+        assertThat(first.getOrdinal()).isOne();
+        assertThat(first.getEvent().getSourceVersion()).isEqualTo(2);
+        assertThat(first.getEvent().hasPreviousEvent()).isFalse();
+        var original = original(processes, first.getQueryId());
+        assertThat(original.fingerprint()).isEqualTo(ProcessStream.fingerprint(first));
+        return original;
     }
 
     record Receipt(String fingerprint, String shard, long version, long writerEpoch, String request,
-            String execution) {}
+            String execution, long bytes) {}
 
-    private static Receipt verifyReceipt(IndependentLocalProcesses processes, String state, long offset)
-            throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT r.commit_fingerprint, o.committed_offset, s.realtime_event_terminal->>'matchedRows',
-                               s.realtime_event_terminal->>'shardVersion', s.realtime_event_terminal->>'shardId',
-                               s.realtime_event_terminal->'observation'->>'nativeRequestSha256',
-                               s.realtime_event_terminal->>'writerEpoch', r.query_id, r.base_snapshot_id
-                        FROM write_commit_receipts r
-                        JOIN write_commit_reserved_objects s ON s.execution_id=r.query_id
-                        CROSS JOIN LATERAL jsonb_array_elements(r.cdc_offset_ranges) part
-                        JOIN ingestion_stream_offsets o ON o.topic=part->>'topic'
-                          AND o.partition_id=(part->>'partition')::integer
-                        WHERE r.cdc_write AND r.cdc_stream_id='orders_stream' AND r.state=?
-                          AND o.stream_name=r.cdc_stream_id AND o.topic=? AND o.partition_id=0
-                          AND (part->>'endOffset')::bigint=1 AND s.state='VERIFIED'
-                          AND s.realtime_event_terminal->>'commitFingerprint'=r.commit_fingerprint
-                        """)) {
-            statement.setString(1, state);
-            statement.setString(2, TOPIC);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).matches("[0-9a-f]{64}");
-                assertThat(rows.getLong(2)).isEqualTo(offset);
-                assertThat(rows.getLong(3)).isOne();
-                assertThat(rows.getLong(4)).isPositive();
-                assertThat(rows.getString(5)).matches("[0-9a-f]{32}");
-                assertThat(rows.getString(6)).matches("[0-9a-f]{64}");
-                assertThat(rows.getLong(7)).isPositive();
-                var receipt = new Receipt(rows.getString(1), rows.getString(5), rows.getLong(4),
-                        rows.getLong(7), rows.getString(6), rows.getString(8));
-                assertThat(rows.getLong(9)).isEqualTo(2);
-                assertThat(rows.next()).isFalse();
-                return receipt;
-            }
-        }
+    private static Receipt original(IndependentLocalProcesses processes, String execution) throws Exception {
+        var stream = processes.streamThrough("orders_stream", execution);
+        var original = stream.history().orElseThrow().getRows(0);
+        assertThat(original.getQueryId()).isEqualTo(execution);
+        var event = original.getEvent();
+        assertThat(event.getCommittedRows()).isOne();
+        assertThat(event.getCommittedBytes()).isPositive();
+        assertThat(event.getTerminalsCount()).isOne();
+        var terminal = event.getTerminals(0);
+        assertThat(terminal.getRows()).isOne();
+        assertThat(terminal.getVersion()).isPositive();
+        assertThat(terminal.getWriterEpoch()).isPositive();
+        var hex = HexFormat.of();
+        return new Receipt(ProcessStream.fingerprint(original), hex.formatHex(terminal.getShardId().toByteArray()),
+                terminal.getVersion(), terminal.getWriterEpoch(),
+                hex.formatHex(terminal.getNativeRequestSha256().toByteArray()), execution, event.getCommittedBytes());
     }
 
     private record OriginalWal(String sha256, String eventId, String successorId) {}

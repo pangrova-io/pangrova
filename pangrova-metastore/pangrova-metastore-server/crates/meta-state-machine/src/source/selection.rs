@@ -4,6 +4,8 @@ use super::*;
 mod materialization;
 mod policy;
 mod profiles;
+mod spaces;
+pub(super) use spaces::GrantBindings;
 mod quality;
 mod semantic;
 
@@ -133,8 +135,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             Some(row) => row.effective(base).map_err(err)?,
             None => base,
         };
-        let inactive = self.inactive_bound_grants(&effective, local.as_ref())?;
-        effective.grants.retain(|g| !inactive.contains(&g.id));
+        self.grant_bindings(&effective, local.as_ref())?.apply(&mut effective);
         Ok((!self.exhausted).then_some(effective))
     }
     pub(super) fn acl(&mut self, id: AclIdentity) -> io::Result<Option<AclCell>> {

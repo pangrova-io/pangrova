@@ -323,7 +323,8 @@ class PublishedGenerationBindingResolverTest {
         var manifest = store.findPublishedGeneration(TENANT, "index-1", "7", "snapshot-1").orElseThrow();
         var identity = manifest.dependencySet().nativeGeneratedVectorIdentity(
                 manifest.sourceId(), manifest.sourceSnapshot()).orElseThrow();
-        resolver.installGeneratedAnnRead((index, indexGraph, sourceGraph, catalog) -> {});
+        resolver.installGeneratedAnnRead((principal, index, indexGraph, sourceGraph, catalog) ->
+                assertThat(principal).isEqualTo("owner"));
         store.generatedQuery = anchor;
         assertThat(resolver.resolveGeneratedAnn(intent(), selected, scope, identity.source(), "embedding"))
                 .isPresent();
@@ -352,7 +353,8 @@ class PublishedGenerationBindingResolverTest {
         var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
                 "query-1", "coordinator", "incarnation", 7, now, now.plusSeconds(20));
         var scope = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
-        resolver.installGeneratedAnnRead((index, indexGraph, sourceGraph, catalog) -> {});
+        resolver.installGeneratedAnnRead((principal, index, indexGraph, sourceGraph, catalog) ->
+                assertThat(principal).isEqualTo("owner"));
         store.generatedQuery = anchor;
         var selected = fixture.splits().stream().map(split -> split.toBuilder().setCatalog(
                 org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("catalog")).build())
@@ -393,7 +395,8 @@ class PublishedGenerationBindingResolverTest {
         var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
                 "query-1", "coordinator", "incarnation", 7, now, now.plusSeconds(20));
         var scope = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
-        resolver.installGeneratedAnnRead((index, indexGraph, sourceGraph, catalog) -> {});
+        resolver.installGeneratedAnnRead((principal, index, indexGraph, sourceGraph, catalog) ->
+                assertThat(principal).isEqualTo("owner"));
         store.generatedQuery = anchor;
         store.rejectRangeWindow = 2;
         var selected = fixture.splits().stream().map(split -> split.toBuilder().setCatalog(
@@ -417,7 +420,8 @@ class PublishedGenerationBindingResolverTest {
         var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
                 "query-1", "coordinator", "incarnation", 7, now, now.plusSeconds(20));
         var scope = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
-        resolver.installGeneratedAnnRead((index, indexGraph, sourceGraph, catalog) -> {});
+        resolver.installGeneratedAnnRead((principal, index, indexGraph, sourceGraph, catalog) ->
+                assertThat(principal).isEqualTo("owner"));
         store.generatedQuery = anchor;
         store.rejectGeneratedWindow = 2;
         var selected = fixture.splits().stream().map(split -> split.toBuilder().setCatalog(
@@ -438,7 +442,8 @@ class PublishedGenerationBindingResolverTest {
         var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
                 "query-1", "coordinator", "incarnation", 7, now, now.plusSeconds(20));
         var scope = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
-        resolver.installGeneratedAnnRead((index, indexGraph, sourceGraph, catalog) -> {});
+        resolver.installGeneratedAnnRead((principal, index, indexGraph, sourceGraph, catalog) ->
+                assertThat(principal).isEqualTo("owner"));
         store.generatedQuery = anchor;
         store.alterGeneratedWindow = 2;
         var selected = fixture.splits().stream().map(split -> split.toBuilder().setCatalog(
@@ -792,6 +797,10 @@ class PublishedGenerationBindingResolverTest {
                 GenerationJob observed, Instant available, String reason, Instant now) { throw unsupported(); }
         @Override public List<GenerationJobKey> listReadyForPublication(
                 int limit, Instant now) { throw unsupported(); }
+        @Override public void recordDispatch(GenerationLease lease, String workerId, String host, int port,
+                byte[] attempt) {
+            throw new AssertionError("Unexpected dispatch in publication reader");
+        }
         @Override public Optional<GenerationLease> claimNextPage(
                 String tenantId, String jobId, org.pangrova.execution.api.ownership.ExecutionAnchor owner,
                 long epoch, Duration duration, Instant now) { throw unsupported(); }

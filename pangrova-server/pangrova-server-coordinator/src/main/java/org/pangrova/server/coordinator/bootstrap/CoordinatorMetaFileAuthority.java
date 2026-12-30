@@ -15,6 +15,11 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.table.api.ownership.TableControlRecord;
+import org.pangrova.table.api.enums.OwnershipMode;
+import org.pangrova.table.api.enums.TableControlProvenance;
+import org.pangrova.table.api.enums.TableControlState;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import java.util.UUID;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -146,6 +151,49 @@ final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
         }
     }
 
+    Optional<TableControlRecord> stageTable(UUID id) {
+        var scope = activeScope.get();
+        if (scope == null || scope.selected == null) throw new AccessDeniedException("Missing FILE subject");
+        requireLive(scope);
+        var user = scope.selected.observation();
+        var result = runtime.fileRegistryAuthority().stageImports().locate(id, user.tenant(), user.principal(),
+                user.authorizationRevision(), scope.deadline, scope.workflow);
+        if (!(result instanceof FileRegistryAuthorityClient.Found<StageImportAuthorityClient.Located> found)) {
+            scope.failed = true;
+            if (result instanceof FileRegistryAuthorityClient.Rejected<StageImportAuthorityClient.Located> refused
+                    && refused.reason() != SourceAuthorityUnavailable.Reason.PERMISSION_DENIED) {
+                throw MetaFileRegistryCall.refused("resolve Stage table", refused.reason());
+            }
+            throw new AccessDeniedException("Stage destination is unavailable");
+        }
+        requireLive(scope);
+        var cut = found.value();
+        var target = cut.target();
+        scope.target = target;
+        // Read projection only. These timestamps describe the observation, never a writable registration.
+        return Optional.of(TableControlRecord.builder().tableId(id)
+                .name(target.catalog(), target.schema(), target.table()).format("lance")
+                .formatTableUuid(target.physicalId()).formatLocation(target.datasetUri())
+                .ownershipMode(OwnershipMode.MANAGED).state(TableControlState.ACTIVE)
+                .provenance(TableControlProvenance.CREATED).observationTenant(target.tenant())
+                .catalogIncarnationId(target.catalogIncarnation()).catalogRevision(target.catalogRevision())
+                .metadataRevision(cut.revision()).createdAt(cut.observed()).updatedAt(cut.observed()).build());
+    }
+
+    ConnectorTableMetadata stageDeclaration(TableControlRecord table, UserIdentity actor,
+            Optional<java.nio.file.Path> plugins) {
+        var scope = activeScope.get();
+        if (scope == null || scope.target == null || !scope.target.tableId().equals(table.tableId())
+                || !scope.target.principal().equals(actor.principal())
+                || !scope.target.tenant().equals(actor.attributes().get("tenant_id"))) {
+            throw new AccessDeniedException("Stage table changed during authorization");
+        }
+        requireLive(scope);
+        var declaration = new MetaStageTableDeclaration(runtime, plugins).read(scope.target);
+        requireLive(scope);
+        return declaration;
+    }
+
     /** Capture the current managed Lance head only inside the original FILE subject boundary. */
     long currentStageBase(TableControlRecord target, String tenant) {
         var scope = activeScope.get();
@@ -251,6 +299,7 @@ final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
         private final Instant deadline = MetaCallDeadline.absoluteAfter(CALL_TIMEOUT);
         private final MetaCallDeadline workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         private VerifiedCatalogAcl selected;
+        private StageImportAuthorityClient.Destination target;
         private boolean resolvedWithoutClaim;
         private boolean failed;
     }

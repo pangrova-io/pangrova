@@ -69,6 +69,10 @@ public final class PangrovaCoordinatorMain {
 
     /** Starts the coordinator from its command-line configuration. */
     public static void main(String[] args) {
+        launch(args, started -> { });
+    }
+
+    static void launch(String[] args, java.util.function.Consumer<CoordinatorBootstrap> started) {
         try {
             PangrovaConfiguration pangrovaConfig = ServerConfigurationLoader.load(args, CLASSPATH_DEFAULT);
             coordinatorValidator().validate(pangrovaConfig);
@@ -126,6 +130,7 @@ public final class PangrovaCoordinatorMain {
                     .ifPresent(bootstrap::configureNativeIndexRetirement);
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
             bootstrap.start();
+            started.accept(bootstrap);
             LOG.info("event=coordinator_process_started coordinatorId={}", config.coordinatorId());
             try {
                 bootstrap.awaitShutdown();
@@ -492,6 +497,10 @@ public final class PangrovaCoordinatorMain {
      * record hierarchy, bridging the new typed config system with the current bootstrap flow.
      */
     public static CoordinatorBootstrapConfig buildBootstrapConfig(PangrovaConfiguration config) {
+        if (config.toMap().keySet().stream().anyMatch(key ->
+                key.startsWith("metadata.jdbc-") || key.equals("metadata.enabled"))) {
+            throw new IllegalArgumentException("Remove retired metadata backend settings. Configure MetaServer instead");
+        }
         String coordinatorId = config.getString(CoordinatorOptions.COORDINATOR_ID);
         int httpPort = config.getInt(CoordinatorOptions.COORDINATOR_PORT);
         CoordinatorDeploymentRole role = parseRole(
@@ -500,7 +509,8 @@ public final class PangrovaCoordinatorMain {
                 coordinatorId, httpPort,
                 CoordinatorBootstrapConfig.CoreConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                 role, config.getString(CoordinatorOptions.COORDINATOR_HOST),
-                org.pangrova.config.constants.ConnectorOptions.pluginDirectory(config));
+                org.pangrova.config.constants.ConnectorOptions.pluginDirectory(config),
+                MetadataCacheDeployment.from(config));
         var queryConfig = new CoordinatorBootstrapConfig.QueryConfig(
                 config.getDuration(CoordinatorOptions.QUERY_TIMEOUT).toSeconds(),
                 CoordinatorBootstrapConfig.QueryConfig.DEFAULT_TIMEOUT_CHECK_INTERVAL_SECONDS,
@@ -520,8 +530,7 @@ public final class PangrovaCoordinatorMain {
         var bootstrap = new CoordinatorBootstrapConfig(
                 core, buildFeatureFlags(config), queryConfig,
                 loadTransportConfig(config),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, SecurityConfigurationLoader.load(config),
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), SecurityConfigurationLoader.load(config),
                 ObservabilityConfig.fromDeployment(config).orElse(null),
                 indexBasePath,
                 indexingEnabled ? CoordinatorIndexingConfiguration.from(config, indexBasePath) : null,
@@ -617,7 +626,6 @@ public final class PangrovaCoordinatorMain {
         return new CoordinatorBootstrapConfig.FeatureFlags(
                 config.getBoolean(CoordinatorOptions.OBSERVABILITY_ENABLED),
                 config.getBoolean(CoordinatorOptions.SECURITY_ENABLED),
-                false,
                 config.getBoolean(CoordinatorOptions.STREAMING_ENABLED),
                 config.getBoolean(CoordinatorOptions.GOVERNANCE_ENABLED),
                 config.getBoolean(CoordinatorOptions.RESILIENCE_ENABLED),

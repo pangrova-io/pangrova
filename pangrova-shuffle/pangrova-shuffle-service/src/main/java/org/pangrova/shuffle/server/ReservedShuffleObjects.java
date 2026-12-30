@@ -51,14 +51,10 @@ final class ReservedShuffleObjects {
     Winner verifyAndPublish(Slot slot) throws IOException {
         requireRoute(slot);
         try (var verification = ledger.beginVerification(slot)) {
-            return verify(slot, verification.receipt());
+            String digest = ExactObjectRangeTransfer.digestReservedRevision(storage, location,
+                    verification.receipt(), slot.path(), slot.size());
+            return ledger.publishVerified(slot, verification, digest);
         }
-    }
-
-    private Winner verify(Slot slot, ExactObjectRevision receipt) throws IOException {
-        String digest = ExactObjectRangeTransfer.digestReservedRevision(storage, location, receipt, slot.path(),
-                slot.size());
-        return ledger.publishVerified(slot, receipt, digest);
     }
 
     private ExactObjectRevision.Target requireWritableTarget(String path, long size) {

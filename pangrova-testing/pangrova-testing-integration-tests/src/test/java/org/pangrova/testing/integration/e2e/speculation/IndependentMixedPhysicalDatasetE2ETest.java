@@ -18,9 +18,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
-import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.generation.api.identity.GenerationJobKey;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskReport;
@@ -28,8 +26,6 @@ import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
 import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.Probe;
-import org.pangrova.testing.integration.catalog.IcebergJdbcPublicationIntegrationTest;
-import org.pangrova.testing.integration.catalog.PaimonIssuedWorkerIntegrationTest;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.MinioContainer;
@@ -49,9 +45,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
-import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -156,13 +150,13 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 processes.enrollOrdinaryWorkers();
                 processes.createSourceCatalog();
-                var db = processes.metadataDataSource();
                 var snapshots = new java.util.TreeMap<String, String>();
                 for (var item : new java.util.TreeMap<>(wholeCatalogs).entrySet()) {
-                    long version = publishWholeSource(processes, db, item.getKey(), item.getValue(), endpoint, credentials);
+                    long version = publishWholeSource(processes, item.getKey(), item.getValue(), endpoint, credentials);
                     snapshots.put(item.getKey() + ".db.docs", Long.toString(version));
                 }
-                snapshots.put(PARTITION_SOURCE, Long.toString(publishLanceSource(processes, db, endpoint)));
+                snapshots.put(PARTITION_SOURCE, Long.toString(publishLanceSource(processes, endpoint)));
+                var currentHeads = observeHeads(processes, wholeCatalogs, snapshots);
                 if (scenario == Scenario.HISTORICAL_JOIN) {
                     processes.startSecondWorker();
                     processes.enrollOrdinaryWorkers();
@@ -187,7 +181,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
                 String manifest = assertMetadata(api, snapshots);
                 var allocated = discoverMembers(api, manifest);
-                assertSealed(db, manifest, allocated);
+                assertSealed(new IndependentDatasetSnapshotE2ETest.Api(processes), manifest, allocated);
                 var first = read(processes, api, manifest, allocated.get(0));
                 assertThat(first.ids()).hasSize(1);
                 assertThat(first.checkpoint().exhausted()).isFalse();
@@ -201,8 +195,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 processes.stopAndRestartFirstWorker(() -> verified.addAll(resume(processes, reopened, manifest,
                         snapshots, wholeCatalogs, expected, allocated, first, original, relays)));
                 assertThat(assertMetadata(reopened, snapshots)).isEqualTo(manifest);
-                assertSealed(db, manifest, allocated);
-                String observationLog = processes.coordinatorLog();
+                assertSealed(new IndependentDatasetSnapshotE2ETest.Api(processes), manifest, allocated);
                 var source = LocalRuntimeArtifacts.optionalFixtureReleaseSourceCommit();
                 String python = System.getProperty("pangrova.e2e.dataset.python");
                 if (python != null && source.isEmpty()) {
@@ -220,15 +213,15 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                     if (python != null) {
                         processes.verifyInstalledPhysicalClient(Path.of(python), manifest, plan, expected.size());
                     }
-                    assertSealed(db, manifest, allocated);
+                    assertSealed(new IndependentDatasetSnapshotE2ETest.Api(processes), manifest, allocated);
                     if (wholeCatalogs.size() == 2 && python != null) {
                         IndependentMultiSourceMediaAssertion.verify(processes, snapshots, expected);
                     }
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
-                org.awaitility.Awaitility.await("periodic observer sees all current source heads")
-                        .atMost(Duration.ofSeconds(90)).untilAsserted(() -> assertObservationState(db, snapshots.keySet()));
-                assertThat(observationLog).doesNotContain("event=table_version_observation_failed",
+                assertThat(observeHeads(processes, wholeCatalogs, snapshots))
+                        .containsExactlyInAnyOrderEntriesOf(currentHeads);
+                assertThat(processes.coordinatorLog()).doesNotContain("event=table_version_observation_failed",
                         "event=table_version_observation_catalog_failed");
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Mixed physical Dataset diagnostics at "
@@ -287,7 +280,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         assertThat(range.rows()).containsExactlyElementsOf(full.rows().subList(1, expected.size() - 1));
         String execution = new GenerationJobKey(ProcessSecurityAuthority.TENANT, publication.job()).executionId();
         var digests = new java.util.TreeMap<String, String>();
-        var reports = completedAttempts(processes.metadataDataSource(), publication.job(), execution, digests);
+        var reports = completedAttempts(processes, publication.job(), execution, digests);
         var observed = new java.util.TreeMap<String, String>();
         for (var relay : relays) {
             for (var transfer : relay.transfers()) {
@@ -474,99 +467,91 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
     }
 
     static Map<String, org.pangrova.protocol.v2.TaskAttemptId> completedAttempts(
-            DataSource db, String job, String execution, Map<String, String> digests) throws Exception {
+            IndependentLocalProcesses processes, String job, String execution, Map<String, String> digests)
+            throws Exception {
         var attempts = new HashMap<String, org.pangrova.protocol.v2.TaskAttemptId>();
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT report_bytes, report_sha256, stage_id, partition_id, attempt_id, state
-                FROM artifact_build_pages WHERE tenant_id=? AND job_id=? ORDER BY stage_id, partition_id
-                """)) {
-            query.setString(1, ProcessSecurityAuthority.TENANT);
-            query.setString(2, job);
-            try (var rows = query.executeQuery()) {
-                while (rows.next()) {
-                    assertThat(rows.getString("state")).isEqualTo("SUCCEEDED");
-                    assertThat(rows.getInt("attempt_id")).isZero();
-                    byte[] bytes = rows.getBytes("report_bytes");
-                    assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(rows.getString("report_sha256"));
-                    var report = TaskReport.parseFrom(bytes);
-                    assertThat(report.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE);
-                    var attempt = report.getAttempt();
-                    assertThat(attempt.getQueryOrJobId()).isEqualTo(execution);
-                    assertThat(attempt.getStageId()).isEqualTo(rows.getInt("stage_id"));
-                    assertThat(attempt.getPartitionId()).isEqualTo(rows.getInt("partition_id"));
-                    assertThat(attempt.getAttemptId()).isZero();
-                    assertThat(attempt.getFencingToken()).isPositive();
-                    assertThat(attempts.put(attempt.getTaskId(), attempt)).isNull();
-                    digests.put(attempt.getTaskId(), rows.getString("report_sha256"));
-                }
-            }
+        var owner = processes.stageAuthority();
+        for (var receipt : owner.meta().generationReports(owner.coordinator(), job)) {
+            var report = TaskReport.parseFrom(receipt.report());
+            assertThat(report.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE);
+            var attempt = report.getAttempt();
+            assertThat(attempt.toByteArray()).containsExactly(receipt.attempt());
+            assertThat(attempt.hasWorkerExecutionIdentity()).isTrue();
+            assertThat(attempt.getQueryOrJobId()).isEqualTo(execution);
+            assertThat(attempt.getStageId()).isEqualTo(receipt.stage());
+            assertThat(attempt.getPartitionId()).isEqualTo(receipt.partition());
+            assertThat(attempt.getAttemptId()).isZero();
+            assertThat(attempt.getFencingToken()).isPositive();
+            assertThat(attempts.put(attempt.getTaskId(), attempt)).isNull();
+            digests.put(attempt.getTaskId(), Sha256Digests.sha256Hex(receipt.report()));
         }
         assertThat(attempts).isNotEmpty();
         return attempts;
     }
 
-    private static void assertObservationState(DataSource db, Set<String> sources) throws Exception {
-        long head = acceptedLanceVersion(db);
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT catalog_name, observation_tenant, state, version_token, format_table_uuid, table_id,
-                       schema_name, table_name
-                FROM table_control_registry r
-                JOIN table_control_version_observation o USING (table_id, version_token)
-                WHERE o.source='PERIODIC' AND (catalog_name, schema_name, table_name) IN
-                    (('lake','db','docs'), ('ice_archive','db','docs'), ('lance_physical','default','records'))
-                """); var rows = query.executeQuery()) {
-            var catalogs = new ArrayList<String>();
-            while (rows.next()) {
-                catalogs.add(rows.getString(1) + "." + rows.getString(7) + "." + rows.getString(8));
-                org.slf4j.LoggerFactory.getLogger(IndependentMixedPhysicalDatasetE2ETest.class)
-                        .info("Periodic Dataset source={} tableId={} token={}",
-                                rows.getString(1), rows.getString(6), rows.getString(4));
-                assertThat(rows.getString(2)).isEqualTo(ProcessSecurityAuthority.TENANT);
-                assertThat(rows.getString(3)).isEqualTo("ACTIVE");
-                assertThat(rows.getString(4)).isNotBlank();
-                if ("lance_physical".equals(rows.getString(1))) {
-                    assertThat(rows.getString(4)).startsWith(rows.getString(5) + ":" + head + ":");
-                }
+    private record SourceHead(org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
+            java.util.UUID table, long snapshot, String identity) {}
+
+    /** Read active versions independently of the historical split checkpoints. */
+    private static Map<String, SourceHead> observeHeads(IndependentLocalProcesses processes,
+            Map<String, String> formats, Map<String, String> historical) throws Exception {
+        var result = new HashMap<String, SourceHead>();
+        var owner = processes.stageAuthority();
+        for (var entry : formats.entrySet()) {
+            String catalog = entry.getKey();
+            String name = catalog + ".db.docs";
+            var deployment = processes.sourceDeclaration(catalog).deployment();
+            if (entry.getValue().equals("iceberg")) {
+                var head = owner.meta().iceberg(owner.coordinator(), catalog, "db", "docs");
+                assertThat(head.deployment()).isEqualTo(deployment);
+                assertThat(head.revision()).isPositive();
+                assertThat(head.digest()).matches("[0-9a-f]{64}");
+                result.put(name, new SourceHead(deployment, head.table(), head.snapshot(), head.digest()));
+            } else {
+                var host = processes.paimon(catalog);
+                var key = new org.pangrova.connector.api.metadata.SourceTableKey(ProcessSecurityAuthority.TENANT,
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "docs"));
+                var proof = host.select(key, java.util.OptionalLong.empty()).orElseThrow().publication();
+                assertThat(proof.root().tenant()).isEqualTo(key.tenant());
+                assertThat(proof.root().deployment()).isEqualTo(deployment);
+                result.put(name, new SourceHead(deployment, proof.root().tableUuid(),
+                        proof.snapshot(), proof.revision().toString()));
             }
-            assertThat(catalogs).containsExactlyInAnyOrderElementsOf(sources);
         }
+        var lance = processes.lance("lance_physical", "default", "records");
+        var selected = lance.reference();
+        assertThat(selected.tenant()).isEqualTo(ProcessSecurityAuthority.TENANT);
+        assertThat(selected.deployment()).isEqualTo(processes.sourceDeclaration("lance_physical").deployment());
+        result.put(PARTITION_SOURCE, new SourceHead(selected.deployment(), lance.table(),
+                selected.version(), selected.tableId() + ":" + selected.generation()));
+        assertThat(result.keySet()).isEqualTo(historical.keySet());
+        result.forEach((name, head) -> assertThat(head.snapshot()).isPositive()
+                .isNotEqualTo(Long.parseLong(historical.get(name))));
+        return Map.copyOf(result);
     }
 
-    private long publishWholeSource(IndependentLocalProcesses processes, DataSource db, String name, String connector,
+    private long publishWholeSource(IndependentLocalProcesses processes, String name, String connector,
             URI endpoint, StaticCredentialsProvider credentials) throws Exception {
-        String configuration;
-        if ("iceberg".equals(connector)) {
-            String database;
-            String schema;
-            try (var connection = db.getConnection()) {
-                database = connection.getMetaData().getURL().split("\\?", 2)[0];
-                schema = connection.getSchema();
-            }
-            configuration = "'connector'='iceberg','type'='jdbc','uri'='" + database.replace("'", "''")
-                    + "','jdbc.user'='pangrova','jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                    + "'jdbc.currentSchema'='" + schema + "',";
-        } else {
-            configuration = "'connector'='paimon','metastore'='pangrova',";
-        }
+        String configuration = switch (connector) {
+            case "iceberg" -> "'connector'='iceberg','type'='meta',";
+            case "paimon" -> "'connector'='paimon','metastore'='pangrova',";
+            default -> throw new IllegalArgumentException("Unrecognized publication format " + connector);
+        };
         String warehouse = "lake".equals(name) ? "warehouse" : name;
         processes.command("CREATE CATALOG " + name + " WITH (" + configuration + storage(warehouse, endpoint)
                 + ")", FLIGHT);
-        var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor(name).orElseThrow();
-        var catalog = deployed.sourceDeclaration();
         if ("iceberg".equals(connector)) {
-            var history = IcebergJdbcPublicationIntegrationTest.publishForSql(db, catalog,
-                    ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER,
-                    () -> new S3ObjectStoreAccessorProvider(credentials), drafts);
+            var history = IndependentPhysicalDatasetE2ETest.publishForSql(processes, name, endpoint, credentials);
             assertThat(history.second()).isNotEqualTo(history.first());
             return history.first();
         }
-        var history = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog, ProcessSecurityAuthority.TENANT, drafts);
-        assertThat(history.get(0).sdkRows(db)).containsExactly(7L);
-        assertThat(history.get(1).sdkRows(db)).containsExactly(7L, 9L);
+        var history = IndependentPaimonDatasetSnapshotE2ETest.publishForSql(processes, name);
+        assertThat(history.get(0).sdkRows()).containsExactly(7L);
+        assertThat(history.get(1).sdkRows()).containsExactly(7L, 9L);
         return history.get(0).publication().snapshot();
     }
 
-    private static long publishLanceSource(IndependentLocalProcesses processes, DataSource db, URI endpoint)
+    private static long publishLanceSource(IndependentLocalProcesses processes, URI endpoint)
             throws Exception {
         processes.command("CREATE CATALOG lance_physical WITH ('connector'='lance',"
                 + storage("lance", endpoint) + ")", FLIGHT);
@@ -574,9 +559,9 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         processes.command("CREATE TABLE " + PARTITION_SOURCE + " (id BIGINT)", FLIGHT);
         processes.command("INSERT INTO " + PARTITION_SOURCE + " VALUES (101), (102), (103)", FLIGHT);
         processes.command("INSERT INTO " + PARTITION_SOURCE + " VALUES (104), (105)", FLIGHT);
-        long snapshot = acceptedLanceVersion(db);
+        long snapshot = acceptedLanceVersion(processes);
         processes.command("INSERT INTO " + PARTITION_SOURCE + " VALUES (999)", FLIGHT);
-        assertThat(acceptedLanceVersion(db)).isGreaterThan(snapshot);
+        assertThat(acceptedLanceVersion(processes)).isGreaterThan(snapshot);
         return snapshot;
     }
 
@@ -587,17 +572,13 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 + "'native.storage.s3.secret-key'='minioadmin'";
     }
 
-    static long acceptedLanceVersion(DataSource db) throws Exception {
-        try (var c = db.getConnection(); var q = c.prepareStatement("""
-                SELECT visible_version FROM managed_source_heads
-                WHERE catalog_name='lance_physical' AND schema_name='default' AND table_name='records'
-                """); var rows = q.executeQuery()) {
-            assertThat(rows.next()).isTrue();
-            long version = rows.getLong(1);
-            assertThat(version).isPositive();
-            assertThat(rows.next()).isFalse();
-            return version;
-        }
+    static long acceptedLanceVersion(IndependentLocalProcesses processes) throws Exception {
+        var original = processes.lance("lance_physical", "default", "records");
+        var reference = original.reference();
+        assertThat(reference.tenant()).isEqualTo(ProcessSecurityAuthority.TENANT);
+        assertThat(reference.deployment()).isEqualTo(processes.sourceDeclaration("lance_physical").deployment());
+        assertThat(reference.version()).isPositive();
+        return reference.version();
     }
 
     private static void publishDataset(IndependentLocalProcesses processes, Map<String, String> snapshots)
@@ -722,21 +703,8 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         return List.copyOf(values);
     }
 
-    private static void assertSealed(DataSource db, String manifest, List<DatasetPhysicalSplitPlan.Checkpoint> members)
-            throws Exception {
-        try (var c = db.getConnection(); var q = c.prepareStatement("""
-                SELECT plan_sha256, logical_manifest_sha256, member_count FROM dataset_physical_split_manifests
-                WHERE tenant_id=? AND catalog_name='spec_catalog' AND schema_name='default'
-                    AND dataset_name='mixed_physical_dataset' AND version=1
-                """)) {
-            q.setString(1, ProcessSecurityAuthority.TENANT);
-            try (var rows = q.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo(members.get(0).planSha256());
-                assertThat(rows.getString(2)).isEqualTo(manifest);
-                assertThat(rows.getInt(3)).isEqualTo(members.size());
-                assertThat(rows.next()).isFalse();
-            }
-        }
+    private static void assertSealed(IndependentDatasetSnapshotE2ETest.Api api, String manifest,
+            List<DatasetPhysicalSplitPlan.Checkpoint> members) throws Exception {
+        assertThat(discoverMembers(api, manifest)).containsExactlyElementsOf(members);
     }
 }

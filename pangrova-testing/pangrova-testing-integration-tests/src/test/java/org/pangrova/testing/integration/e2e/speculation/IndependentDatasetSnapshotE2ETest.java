@@ -1,10 +1,6 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import org.apache.iceberg.catalog.Namespace;
-import org.apache.iceberg.inmemory.InMemoryFileIO;
-import org.apache.iceberg.jdbc.JdbcCatalog;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.client.http.authentication.ClientAuthentication;
@@ -14,12 +10,8 @@ import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
 import org.pangrova.testing.integration.catalog.DatasetProducerConsistencyFixture;
 import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.worker.function.NativeFunctionConfig;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -111,23 +103,16 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                     IndependentLancePartitionDatasetE2ETest.createLanceCatalog(processes, endpoint, catalog, prefix);
                 } else {
                     IndependentIcebergWriteE2ETest.declareCatalog(processes, endpoint, catalog, prefix);
-                    var db = processes.metadataDataSource();
-                    var deployment = new PostgresCatalogDeploymentRepository(db)
-                            .getCatalogDescriptor(catalog).orElseThrow().sourceDeclaration();
-                    try (var sdk = new JdbcCatalog(ignored -> new InMemoryFileIO(), null, true)) {
-                        sdk.initialize(catalog, deployment.properties());
-                        if (!sdk.namespaceExists(Namespace.of("default"))) {
-                            sdk.createNamespace(Namespace.of("default"));
-                        }
-                    }
+                    processes.command("CREATE SCHEMA IF NOT EXISTS " + catalog + ".default", FLIGHT);
                     processes.command("CREATE TABLE " + catalog + ".default.ordinary (id BIGINT)"
                             + " WITH ('format-version'='2')", FLIGHT);
-                    var ordinary = new SourceTableKey(ProcessSecurityAuthority.TENANT,
-                            new SchemaTableName("default", "ordinary"));
-                    var reads = new JdbcIcebergOriginalWriteReads(db);
-                    var refusal = assertThrows(IllegalStateException.class,
-                            () -> reads.parent(deployment.deployment(), ordinary, OptionalLong.empty()));
-                    assertThat(refusal.getMessage()).contains("No original accepted Iceberg write parent");
+                    java.sql.SQLException refusal;
+                    try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                        refusal = assertThrows(java.sql.SQLException.class,
+                                () -> sql.execute("INSERT INTO " + catalog + ".default.ordinary VALUES (1)"));
+                    }
+                    assertThat(refusal.getMessage()).containsIgnoringCase("Iceberg");
+                    assertThat(scalar(processes, "SELECT COUNT(*) FROM " + catalog + ".default.ordinary")).isZero();
                     var report = Files.writeString(reports.resolve("ordinary-create.txt"), refusal.getMessage());
                     processes.enrollIcebergWrites(catalog, report);
                 }
@@ -175,8 +160,13 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
             throws Exception {
         return incarnation.isEmpty()
                 ? scalar(processes, "SELECT snapshot_id FROM " + source + "$refs WHERE name='main'")
-                : metadataScalar(processes, "SELECT visible_version FROM managed_source_heads WHERE table_id=?",
-                        incarnation);
+                : lanceVersion(processes, incarnation);
+    }
+
+    private static long lanceVersion(IndependentLocalProcesses processes, String incarnation) throws Exception {
+        var current = processes.lance("dataset_lance", "default", "reference_source").reference();
+        assertThat(current.tableId()).isEqualTo(incarnation);
+        return current.version();
     }
 
     private static void verifyFixedTensorSnapshot(boolean lance) throws Exception {
@@ -197,8 +187,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                         + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))",
                         FLIGHT);
                 seedTensorRows(processes, source);
-                long snapshot = lance ? metadataScalar(processes, "SELECT visible_version FROM managed_source_heads "
-                        + "WHERE table_id=?", lanceIncarnation(processes))
+                long snapshot = lance ? lanceVersion(processes, lanceIncarnation(processes))
                         : scalar(processes, "SELECT snapshot_id FROM " + source + "$refs WHERE name='main'");
                 assertThat(snapshot).isPositive();
                 publishAndReadTensors(processes, source, snapshot);
@@ -227,17 +216,16 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
                 processes.command("CREATE SCHEMA IF NOT EXISTS lake.db", FLIGHT);
                 processes.startSecondWorker();
+                var report = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes,
+                        Files.createTempDirectory(processes.warehouse(), "tensor-preflight-"), "lake");
+                processes.enrollPaimonCompaction("lake", report);
                 processes.command("CREATE TABLE " + source
                         + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))"
                         + " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')", FLIGHT);
                 seedPartitionedTensorRows(processes, source);
-                var db = processes.metadataDataSource();
-                var catalog = new PostgresCatalogDeploymentRepository(db)
-                        .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
                 var key = new SourceTableKey(ProcessSecurityAuthority.TENANT,
                         new SchemaTableName("db", "docs"));
-                var serving = new JdbcPaimonServingCatalog(
-                        db, catalog.deployment());
+                var serving = processes.paimon("lake");
                 var selected = serving.select(key, java.util.OptionalLong.empty()).orElseThrow().publication();
                 long snapshot = selected.snapshot();
                 assertThat(snapshot).isPositive();
@@ -325,16 +313,14 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
 
     private static void verifyRemoteTensorReopen(IndependentLocalProcesses processes, String source, long snapshot,
             TensorReadOwner owner, String manifest, S3TensorSourceWorkerProof.Observation original) throws Exception {
-        requireOriginalTensorHold(processes, source, snapshot, owner);
+        var held = requireOriginalTensorHold(processes, source, snapshot, owner);
         String otherManifest = (manifest.startsWith("0") ? "1" : "0").repeat(64);
         var request = JsonMapperFactory.shared().valueToTree(Map.of("manifestSha256", otherManifest));
         assertThat(new Api(processes).request("POST", API + "/open-snapshot", request).statusCode())
                 .isEqualTo(409);
-        assertThat(metadataScalar(processes, """
-                SELECT COUNT(*) FROM training_dataset_read_leases
-                WHERE manifest_sha256=? AND catalog_name='spec_catalog' AND schema_name='default'
-                    AND dataset_name='reference_dataset' AND version=1
-                """, otherManifest)).isZero();
+        var refused = processes.datasetEvidence(DATASET, 1, source, "");
+        assertThat(refused.reads()).isEqualTo(held.reads());
+        assertThat(refused.identity()).isEqualTo(held.identity());
 
         // All three versioned fixtures already have two original Workers. The Iceberg
         // fixture has a signed SDK write deployment bound to those exact incarnations.
@@ -358,7 +344,9 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
         assertThat(reopened.path("sourceVersions").get(0).path("snapshot").asText())
                 .isEqualTo(Long.toString(snapshot));
         assertThat(reopened.path("sourceVersions").get(0).path("format").asText()).isEqualTo(owner.format());
-        requireOriginalTensorHold(processes, source, snapshot, owner);
+        var restored = requireOriginalTensorHold(processes, source, snapshot, owner);
+        assertThat(restored.identity()).isEqualTo(held.identity());
+        assertThat(restored.paimon()).isEqualTo(held.paimon());
         var successor = observeTensorSource(processes, source, snapshot, owner, manifest);
         assertThat(successor.splits()).containsExactlyInAnyOrderElementsOf(original.splits());
         assertThat(successor.identities()).allSatisfy((worker, identity) -> {
@@ -379,14 +367,27 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
         return observed.get();
     }
 
-    private static void requireOriginalTensorHold(IndependentLocalProcesses processes, String source, long snapshot,
-            TensorReadOwner owner) throws Exception {
+    private static ProcessMetaAuthority.DatasetEvidence requireOriginalTensorHold(
+            IndependentLocalProcesses processes, String source, long snapshot, TensorReadOwner owner) throws Exception {
+        var evidence = processes.datasetEvidence(DATASET, 1, source, "");
+        assertThat(evidence.held()).isTrue();
         if (owner.format().equals("PAIMON")) {
-            assertThat(IndependentPaimonDatasetSnapshotE2ETest.activeOwners(
-                    processes.metadataDataSource(), owner.originalIdentity())).isOne();
+            var pin = evidence.paimon().orElseThrow();
+            var host = processes.paimon("lake");
+            var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
+            var selected = host.select(key, OptionalLong.of(snapshot)).orElseThrow().publication();
+            assertThat(pin.owner()).isNotBlank();
+            assertThat(pin.snapshot()).isEqualTo(snapshot);
+            assertThat(pin.table()).isEqualTo(selected.root().tableUuid());
+            assertThat(pin.reference()).isEqualTo(selected.revision());
+            assertThat(pin.fingerprint()).isEqualTo(selected.fingerprint()).isEqualTo(owner.originalIdentity());
+            assertThat(host.original(selected).members()).hasSize(Math.toIntExact(selected.memberCount()));
+        } else if (owner.format().equals("ICEBERG")) {
+            assertThat(icebergTags(processes, source, snapshot)).isPositive();
         } else {
-            assertThat(activeHolds(processes, source, snapshot, owner.originalIdentity())).isPositive();
+            assertThat(lanceIncarnation(processes)).isEqualTo(owner.originalIdentity());
         }
+        return evidence;
     }
 
     private static void verifySnapshot(Sources sources) throws Exception {
@@ -410,8 +411,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 processes.command("CREATE TABLE " + source + " (id BIGINT, score BIGINT)", FLIGHT);
                 processes.command("INSERT INTO " + source + " VALUES (1, 14), (7, 28), (9, 35)", FLIGHT);
                 String incarnation = lance ? lanceIncarnation(processes) : "";
-                long snapshot = lance ? metadataScalar(processes, "SELECT visible_version FROM managed_source_heads "
-                        + "WHERE table_id=?", incarnation)
+                long snapshot = lance ? lanceVersion(processes, incarnation)
                         : scalar(processes, "SELECT snapshot_id FROM " + source + "$refs WHERE name='main'");
                 assertThat(snapshot).isPositive();
                 var snapshots = new java.util.TreeMap<String, String>();
@@ -438,7 +438,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION 1", FLIGHT);
                 if (joined) {
                     processes.command("INSERT INTO " + secondary + " VALUES (1, 14)", FLIGHT);
-                    assertThat(activeHolds(processes, secondary, secondarySnapshot, "")).isPositive();
+                    assertThat(icebergTags(processes, secondary, secondarySnapshot)).isPositive();
                 }
                 var api = new Api(processes);
                 var metadata = api.get(API);
@@ -449,7 +449,9 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                     assertThat(metadata.path(absent).isNull() || metadata.path(absent).isMissingNode()).isTrue();
                 }
                 assertThat(metadata.path("manifestSha256").asText()).matches("[0-9a-f]{64}");
-                assertThat(activeHolds(processes, source, snapshot, incarnation)).isPositive();
+                if (!lance) assertThat(icebergTags(processes, source, snapshot)).isPositive();
+                var hold = processes.datasetEvidence(DATASET, 1, source, "");
+                assertThat(hold.held()).isTrue();
 
                 var request = JsonMapperFactory.shared().valueToTree(Map.of(
                         "manifestSha256", metadata.path("manifestSha256").asText()));
@@ -474,7 +476,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode())
                         .isEqualTo(204);
                 await("whole ordinary execution retires").atMost(Duration.ofSeconds(60)).untilAsserted(() ->
-                        assertThat(readState(processes, readId)).isEqualTo("DRAINED"));
+                        assertThat(processes.datasetEvidence(DATASET, 1, source, readId).drained()).isTrue());
                 if (lance) {
                     processes.command("DROP TABLE " + source, FLIGHT);
                     processes.command("CREATE TABLE " + source + " (id BIGINT, score BIGINT)", FLIGHT);
@@ -482,7 +484,9 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                     assertThat(lanceIncarnation(processes)).isNotEqualTo(incarnation);
                     assertThat(api.request("POST", API + "/open-snapshot", request).statusCode())
                             .isBetween(400, 599);
-                    assertThat(activeHolds(processes, source, snapshot, incarnation)).isEqualTo(1);
+                    var pinned = processes.datasetEvidence(DATASET, 1, source, "");
+                    assertThat(pinned.held()).isTrue();
+                    assertThat(pinned.identity()).isEqualTo(hold.identity());
                 }
                 processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
                 assertThat(api.request("POST", API + "/open-snapshot", request).statusCode()).isEqualTo(409);
@@ -490,13 +494,14 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                         .atMost(Duration.ofMinutes(4)).untilAsserted(() ->
                                 assertThat(api.get(API).path("state").asText()).isEqualTo("RETIRED"));
                 assertThat(Instant.now()).isAfterOrEqualTo(retention);
-                assertThat(activeHolds(processes, source, snapshot, incarnation)).isZero();
+                if (!lance) assertThat(icebergTags(processes, source, snapshot)).isZero();
                 if (joined) {
-                    assertThat(activeHolds(processes, secondary, secondarySnapshot, "")).isZero();
+                    assertThat(icebergTags(processes, secondary, secondarySnapshot)).isZero();
                 }
                 if (lance) {
-                    assertThat(metadataScalar(processes, "SELECT COUNT(*) FROM managed_source_retained_snapshot_pins "
-                            + "WHERE table_id=? AND released_at IS NOT NULL", incarnation)).isEqualTo(1);
+                    var released = processes.datasetEvidence(DATASET, 1, source, "");
+                    assertThat(released.retired()).isTrue();
+                    assertThat(released.identity()).isEqualTo(hold.identity());
                     assertThat(scalar(processes, "SELECT id FROM " + source)).isEqualTo(999);
                 }
             } catch (Exception | Error failure) {
@@ -508,38 +513,13 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
     }
 
     private static String lanceIncarnation(IndependentLocalProcesses processes) throws Exception {
-        try (var c = processes.metadataDataSource().getConnection(); var query = c.createStatement();
-             var rows = query.executeQuery("SELECT table_id FROM managed_source_heads"
-                     + " WHERE catalog_name='dataset_lance'"
-                     + " AND schema_name='default' AND table_name='reference_source'")) {
-            assertThat(rows.next()).isTrue();
-            String id = rows.getString(1);
-            assertThat(rows.next()).isFalse();
-            return id;
-        }
+        return processes.lance("dataset_lance", "default", "reference_source").reference().tableId();
     }
 
-    private static long activeHolds(IndependentLocalProcesses processes, String source, long snapshot,
-            String incarnation) throws Exception {
-        if (!incarnation.isEmpty()) {
-            return metadataScalar(processes, "SELECT COUNT(*) FROM managed_source_retained_snapshot_pins "
-                    + "WHERE published_version=" + snapshot + " AND released_at IS NULL AND table_id=?", incarnation);
-        }
+    private static long icebergTags(IndependentLocalProcesses processes, String source, long snapshot)
+            throws Exception {
         return scalar(processes, "SELECT COUNT(*) FROM " + source + "$refs WHERE type='TAG' AND snapshot_id="
                 + snapshot);
-    }
-
-    private static long metadataScalar(IndependentLocalProcesses processes, String sql, String incarnation)
-            throws Exception {
-        try (var c = processes.metadataDataSource().getConnection(); var query = c.prepareStatement(sql)) {
-            query.setString(1, incarnation);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                long value = rows.getLong(1);
-                assertThat(rows.next()).isFalse();
-                return value;
-            }
-        }
     }
 
     private static long scalar(IndependentLocalProcesses processes, String sql) throws Exception {
@@ -548,17 +528,6 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
             long value = rows.getLong(1);
             assertThat(rows.next()).isFalse();
             return value;
-        }
-    }
-
-    private static String readState(IndependentLocalProcesses processes, String queryId) throws Exception {
-        try (var c = processes.metadataDataSource().getConnection(); var query = c.prepareStatement(
-                "SELECT state FROM training_dataset_read_leases WHERE read_id=?")) {
-            query.setString(1, queryId);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                return rows.getString(1);
-            }
         }
     }
 

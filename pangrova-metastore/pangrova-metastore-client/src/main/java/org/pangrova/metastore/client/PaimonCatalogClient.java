@@ -28,7 +28,7 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 
-/** Declares a Paimon schema in Meta. Does not authorize data writes or publish snapshots. */
+/** Meta Paimon schema and publication entry points for one authenticated Coordinator. */
 @Internal
 public final class PaimonCatalogClient {
     public static final int MAX_SCHEMA_BYTES = 48 * 1024;
@@ -53,6 +53,17 @@ public final class PaimonCatalogClient {
         if (!this.route.getScopeId().equals(ByteString.copyFromUtf8("system/security-source-publication/v1"))) {
             throw new IllegalArgumentException("Expected the security source route");
         }
+    }
+
+    /** An authorized first append carries its original execution and one workflow deadline. */
+    public PaimonPublicationClient publication(Schema parent, WriteQualityRules.Permit permit, Instant deadline,
+            MetaCallDeadline workflow) {
+        if (!certificate.equals(permit.original().owner().coordinatorCertificate()) || permit.proof().isPresent()
+                || parent.headRevision()!=permit.original().expectedHeadRevision()
+                || !parent.uuid().equals(permit.original().scope().tableUuid())) {
+            throw new SecurityException("Paimon publication does not match the admitted writer and empty roster");
+        }
+        return new PaimonPublicationClient(channel, route, parent, permit, deadline, workflow);
     }
 
     public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, String tenant,
@@ -155,9 +166,15 @@ public final class PaimonCatalogClient {
     public record Schema(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
             String schema, String table, UUID uuid, String root, String storageNamespaceSha256,
             ByteString nativeNamespace, long schemaId, String fingerprint, String schemaSha256, byte[] schemaJson,
-            String declarationSha256, long authorizationRevision, UUID reference, long schemaRevision) {
+            String declarationSha256, long authorizationRevision, UUID reference, long schemaRevision,
+            java.util.Optional<PaimonPublicationReader.Head> published) {
         public Schema {
             org.pangrova.protocol.catalog.PaimonWriteTaskContract.requireReference(reference);
+            Objects.requireNonNull(published);
+            if (published.isPresent() && (published.get().applied() <= schemaRevision
+                    || published.get().reference().equals(reference))) {
+                throw invalid("Paimon publication must follow its original parent");
+            }
             digestBytes(fingerprint);
             digestBytes(declarationSha256);
             digestBytes(storageNamespaceSha256);
@@ -171,15 +188,39 @@ public final class PaimonCatalogClient {
             }
         }
 
+        public UUID currentReference() {
+            return published.map(PaimonPublicationReader.Head::reference).orElse(reference);
+        }
+
+        public long parentSnapshot() {
+            return published.map(PaimonPublicationReader.Head::snapshot).orElse(0L);
+        }
+
+        public long headRevision() {
+            return published.map(PaimonPublicationReader.Head::applied).orElse(schemaRevision);
+        }
+
         @Override
         public byte[] schemaJson() { return schemaJson.clone(); }
     }
 
-    public enum SchemaPurpose { DESCRIBE, ALTER, APPEND }
+    public enum SchemaPurpose { DESCRIBE, ALTER, APPEND, READ }
 
     /** Resolve one authorized table and its exact SDK schema in a single applied view. */
     public Schema read(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
             String schema, String table, SchemaPurpose purpose, Instant deadline, MetaCallDeadline workflow) {
+        return read(tenant, actor, catalog, incarnation, catalogRevision, schema, table, purpose, 0, deadline, workflow);
+    }
+
+    public Schema dataset(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
+            String schema, String table, long snapshot, Instant deadline, MetaCallDeadline workflow) {
+        if (snapshot <= 0) throw invalid("Missing retained Paimon version");
+        return read(tenant, actor, catalog, incarnation, catalogRevision, schema, table, SchemaPurpose.READ, snapshot,
+                deadline, workflow);
+    }
+
+    private Schema read(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
+            String schema, String table, SchemaPurpose purpose, long snapshot, Instant deadline, MetaCallDeadline workflow) {
         Objects.requireNonNull(purpose);
         workflow.limit(deadline);
         var request = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
@@ -187,11 +228,18 @@ public final class PaimonCatalogClient {
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setPaimonSchema(ManagedPaimonSchemaQuery.newBuilder().setNamespace(schema).setTable(table)
                         .setForAlter(purpose == SchemaPurpose.ALTER)
+                        .setForRead(purpose == SchemaPurpose.READ).setRetainedSnapshot(snapshot)
                         .setForAppend(purpose == SchemaPurpose.APPEND)).build();
         var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadManagedIcebergCatalogMethod(),
                 ReadManagedIcebergCatalogResponse.parser(), MAX_FRAME);
         var response = MetaClient.unary(channel, method, request, MAX_FRAME, workflow);
-        if (response.hasUnavailable()) throw new IllegalStateException("Paimon schema unavailable");
+        if (response.hasUnavailable()) {
+            if (response.getUnavailable().getReason()
+                    == org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.PERMISSION_DENIED) {
+                throw new SecurityException("Paimon schema purpose is not authorized");
+            }
+            throw new IllegalStateException("Paimon schema unavailable");
+        }
         var expires = ManagedCatalogObservation.require(route, response, catalog, incarnation,
                 catalogRevision, deadline);
         var value = response.getObservation();
@@ -204,6 +252,19 @@ public final class PaimonCatalogClient {
                 || row.getReferenceRevision().size() != 2 * Long.BYTES) {
             throw invalid("Inconsistent Paimon schema observation");
         }
+        if (snapshot != 0 && row.getPublication().getSnapshotId() != snapshot) {
+            throw invalid("The retained Paimon version differs from the Dataset input");
+        }
+        if (row.getRawRead() != (purpose == SchemaPurpose.READ)
+                || row.getRawRead() && !row.hasPublication()) {
+            throw invalid("Missing or unexpected Paimon row authorization");
+        }
+        if (row.hasPublication() && (purpose == SchemaPurpose.ALTER
+                || row.getPublication().getImmutableMembersCount() != 0
+                || !row.getPublication().getRequestChunk().isEmpty()
+                || row.getPublication().getOrdinal() != 0)) {
+            throw invalid("Unexpected Paimon publication detail");
+        }
         var id = row.getTableUuid().asReadOnlyByteBuffer();
         var reference = row.getReferenceRevision().asReadOnlyByteBuffer();
         var hex = HexFormat.of();
@@ -214,7 +275,18 @@ public final class PaimonCatalogClient {
                 row.getSchemaId(), hex.formatHex(row.getFingerprint().toByteArray()),
                 hex.formatHex(row.getSchemaSha256().toByteArray()), row.getSchemaJson().toByteArray(),
                 hex.formatHex(row.getDeclarationSha256().toByteArray()), row.getAuthorizationRevision(),
-                new UUID(reference.getLong(), reference.getLong()), row.getSchemaRevision());
+                new UUID(reference.getLong(), reference.getLong()), row.getSchemaRevision(),
+                row.hasPublication() ? java.util.Optional.of(PaimonPublicationReader.head(
+                        row.getPublication(), value.getApplied().getIndex())) : java.util.Optional.empty());
+    }
+
+    /** Resolve only the immutable SDK original from a previously selected published head. */
+    public PaimonPublicationReader.Original retained(Schema schema, Instant deadline, MetaCallDeadline workflow) {
+        return PaimonPublicationReader.read(channel, route, schema, false, deadline, workflow);
+    }
+
+    public PaimonPublicationReader.Original datasetOriginal(Schema schema, Instant deadline, MetaCallDeadline workflow) {
+        return PaimonPublicationReader.read(channel, route, schema, true, deadline, workflow);
     }
 
     public record AddColumn(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,

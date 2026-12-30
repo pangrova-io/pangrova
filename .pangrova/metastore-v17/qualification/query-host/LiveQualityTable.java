@@ -44,6 +44,7 @@ public final class LiveQualityTable {
     private static final int MAX_BYTES = 1024 * 1024;
     private final VersionedTestBucket bucket;
     private final Map<String, Original> originals = new LinkedHashMap<>();
+    private final Map<String, ExactObjectRevision> replacements = new LinkedHashMap<>();
     private String manifestList;
     private String manifest;
     private String data;
@@ -162,8 +163,76 @@ public final class LiveQualityTable {
         }
     }
 
+    /** Replace only the unqualified object heads after Meta has committed all five immutable members. */
+    public void replacePublishedKeys() throws IOException {
+        assertEquals(5, originals.size());
+        assertTrue(replacements.isEmpty());
+        var location = bucket.location();
+        try (var access = bucket.newProvider()) {
+            var store = access.accessor(location.profile());
+            for (var entry : originals.entrySet()) {
+                String key = entry.getKey().substring(tableRoot().length() + 1);
+                var original = entry.getValue();
+                byte[] invalid = new byte[Math.toIntExact(original.revision().sizeBytes())];
+                assertFalse(original.sha256().equals(Sha256Digests.sha256Hex(invalid)));
+                var put = store.put(location, key, new ByteArrayInputStream(invalid), invalid.length,
+                        "application/octet-stream");
+                var replacement = location.exactTarget(key, invalid.length).acknowledged(put.immutableVersionId());
+                assertFalse(original.revision().equals(replacement));
+                assertEquals(replacement.versionId(), store.head(location, key).immutableVersionId());
+                replacements.put(entry.getKey(), replacement);
+            }
+        }
+        verify();
+        System.out.println("PASS all five current Iceberg keys replaced after authoritative publication");
+    }
+
     public TableMetadata verify() throws IOException {
         return original(5);
+    }
+
+    public TableMetadata verifyRefreshSource() throws IOException {
+        return original(10);
+    }
+
+    public TableMetadata verifyRefresh(String execution) throws IOException {
+        var source = verifyRefreshSource();
+        var root = warehouse() + "/__pangrova_materializations/" + Sha256Digests.sha256Hex("tenant-a")
+                + "/" + Sha256Digests.sha256Hex(execution);
+        var retained = new LinkedHashMap<String, ExactObjectRevision>();
+        for (var version : bucket.versions()) {
+            String uri = "s3://" + bucket.location().profile().bucket() + "/" + version.objectKey();
+            if (uri.startsWith(root + "/")) org.junit.jupiter.api.Assertions.assertNull(retained.put(uri, version));
+        }
+        assertEquals(5, retained.size());
+        var metadata = retained.keySet().stream().filter(uri -> uri.endsWith(".metadata.json")).toList();
+        assertEquals(2, metadata.size());
+        try (var exact = IcebergRetainedFileIO.open(root, bucket.location(), bucket.newProvider(),
+                retained, 64 * 1024, 16)) {
+            var a = TableMetadataParser.read(exact, metadata.get(0));
+            var b = TableMetadataParser.read(exact, metadata.get(1));
+            var initial = a.currentSnapshot() == null ? a : b;
+            var table = a.currentSnapshot() == null ? b : a;
+            assertTrue(initial.snapshots().isEmpty());
+            assertTrue(initial.previousFiles().isEmpty());
+            assertEquals(initial.uuid(), table.uuid());
+            assertFalse(source.uuid().equals(table.uuid()));
+            assertEquals(root, table.location());
+            assertEquals(1, table.previousFiles().size());
+            assertEquals(initial.metadataFileLocation(), table.previousFiles().get(0).file());
+            var snapshot = table.currentSnapshot();
+            assertEquals(1L, snapshot.sequenceNumber());
+            assertEquals("5", snapshot.summary().get("total-records"));
+            var manifests = snapshot.allManifests(exact);
+            assertEquals(1, manifests.size());
+            try (var files = ManifestFiles.read(manifests.get(0), exact, table.specsById())) {
+                var it = files.iterator();
+                assertTrue(it.hasNext());
+                verifyRows(table.schema(), exact, it.next());
+                assertFalse(it.hasNext());
+            }
+        }
+        return source;
     }
 
     public TableMetadata reopenGeneratedAppend() throws IOException {
@@ -264,7 +333,11 @@ public final class LiveQualityTable {
     private TableMetadata original(int expected) throws IOException {
         assertEquals(5, originals.size());
         var inventory = bucket.versions();
-        assertEquals(expected, inventory.size());
+        assertEquals(expected + replacements.size(), inventory.size());
+        if (!replacements.isEmpty()) {
+            assertEquals(originals.keySet(), replacements.keySet());
+            assertTrue(inventory.containsAll(replacements.values()));
+        }
         Map<String, ExactObjectRevision> retained = new LinkedHashMap<>();
         for (var entry : originals.entrySet()) {
             var original = entry.getValue();
@@ -306,6 +379,14 @@ public final class LiveQualityTable {
     }
 
     public void verifyAppend(String next) throws IOException {
+        verifyAppend(next, 1);
+    }
+
+    public void verifyCdc(String next) throws IOException {
+        verifyAppend(next, 11);
+    }
+
+    private void verifyAppend(String next, int added) throws IOException {
         var retained = new LinkedHashMap<String, ExactObjectRevision>();
         for (var version : bucket.versions()) {
             String uri = "s3://" + bucket.location().profile().bucket() + "/" + version.objectKey();
@@ -319,8 +400,22 @@ public final class LiveQualityTable {
             var snapshot = after.currentSnapshot();
             assertEquals(snapshotId, snapshot.parentId().longValue());
             assertEquals(2, snapshot.sequenceNumber());
-            assertEquals("6", snapshot.summary().get("total-records"));
-            assertEquals("1", snapshot.summary().get("added-records"));
+            assertEquals(Integer.toString(IDS.size() + added), snapshot.summary().get("total-records"));
+            assertEquals(Integer.toString(added), snapshot.summary().get("added-records"));
+            if (added == 11) {
+                var files = snapshot.addedDataFiles(exact).iterator();
+                var data = files.next();
+                assertFalse(files.hasNext());
+                var input = exact.newInputFile(data.location());
+                try (var rows = Parquet.read(input).project(after.schema())
+                        .createReaderFunc(value -> GenericParquetReaders.buildReader(after.schema(), value))
+                        .<Record>build()) {
+                    var values = new ArrayList<Long>();
+                    for (var row : rows) values.add((Long) row.getField("id"));
+                    assertEquals(java.util.stream.LongStream.range(0, added)
+                            .map(index -> index + 4_294_967_296L).boxed().toList(), values);
+                }
+            }
         }
     }
 

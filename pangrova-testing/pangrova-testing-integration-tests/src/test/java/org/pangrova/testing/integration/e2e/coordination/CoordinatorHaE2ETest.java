@@ -32,7 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *   <li>Journal ownership isolation</li>
  *   <li>Grace window before declaring worker dead</li>
  *   <li>becameLeader idempotent re-trigger</li>
- *   <li>External DB as truth source for HA state</li>
+ *   <li>Durable table visibility for HA state</li>
  *   <li>Split-brain protection via epoch monotonicity</li>
  * </ol>
  *
@@ -228,21 +228,21 @@ class CoordinatorHaE2ETest extends PangrovaE2ETestBase {
     }
 
     // -----------------------------------------------------------------------
-    // Scenario 9: External DB as truth source
+    // Scenario 9: Durable table visibility
     // -----------------------------------------------------------------------
 
     @Nested
-    @DisplayName("Scenario 9: External DB Truth Source")
-    class ExternalDbTruthSource {
+    @DisplayName("Scenario 9: Durable table visibility")
+    class DurableTableVisibility {
 
         @Test
-        @DisplayName("Metadata persisted to PostgreSQL survives query lifecycle")
-        void metadataPersistedToPostgres() {
+        @DisplayName("Committed data survives the creating query")
+        void committedDataVisibleToIndependentQuery() {
             String tbl = CATALOG + "." + SCHEMA + ".t02_persist_" + System.nanoTime();
             executeDdl("CREATE TABLE " + tbl + " (id BIGINT, val VARCHAR)");
             executeDml("INSERT INTO " + tbl + " VALUES (1, 'persisted')");
 
-            // Data survives — backed by real PostgreSQL metadata store
+            // A separate query must read the committed row.
             List<TypedRow> rows = executeQuery("SELECT * FROM " + tbl);
             assertThat(rows).hasSize(1);
         }

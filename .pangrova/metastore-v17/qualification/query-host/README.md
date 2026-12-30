@@ -34,8 +34,17 @@ managed Iceberg source. The first host creates a definition, encounters a
 duplicate name, drops and recreates it, then suspends the new incarnation.
 The qualification checks both exact protected objects and the source UUID,
 enrollment revocation and the absence of a published generation. A new JVM
-reads the original declaration, resumes it, checks its revision, drops it
-and confirms absence. Original tickets must replay without another transfer.
+reads the suspended declaration with `SHOW MATERIALIZATIONS`, resumes it,
+checks its revision, drops it and confirms absence. It also confirms that
+`DESCRIBE DYNAMIC TABLE` and `SHOW DYNAMIC TABLES` do not expose an object
+without a published generation. Original tickets must replay without another transfer.
+
+With a matched Native Worker, pass `--materialization-refresh` to create
+a materialized view and refresh it from one managed Iceberg split. Check
+the original write receipt, the native task window, the five published
+rows and their source. Repeat DESCRIBE in a fresh JVM and compare the
+generation with the original refresh execution. The owner replays each
+accepted request. Anonymous and foreign-session submissions must fail.
 
 ## Durable lineage delivery
 

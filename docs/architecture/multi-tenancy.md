@@ -69,6 +69,15 @@ same authorization view. A signed tenant claim must match that membership.
 Ambiguous membership, a suspended tenant or an unavailable authority prevents
 admission. The Coordinator does not create a default tenant on lookup failure.
 
+A Ready Coordinator authorized for both source metadata and execution
+ownership can request the active query count for a specific tenant and
+principal. MetaServer resolves the membership and checks that tenant's
+charged slots against their execution anchors in one snapshot. A borrowed
+quality check shares its parent's slot. A lease expiring does not free the
+slot. Fenced retirement releases it. Ordinary membership reads omit the
+count, so an omitted value must never be interpreted as zero. Admission
+checks the limit again when committing a new grant.
+
 Membership DDL binds the tenant, administrator, target principal, operation
 and authorization revision to the admitted statement. The state machine
 checks the administrator again when applying the command. A new member

@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
@@ -26,7 +27,13 @@ import java.util.function.Consumer;
 
 /** Internal bundled format SPI. The host owns journals/authorization; the implementation alone knows the SDK. */
 @Internal
-public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess> {
+public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess>,
+        RecordedCompactionPlanningFactory<PaimonCompactionAuthority.Provider> {
+    /** Recover only the originally issued plan and its exact settled pages. */
+    CompactionMaintenance.Publication recoverCompaction(CompactionPlanningRequest request,
+            PaimonCompactionAuthority.Provider provider, Map<String, String> resolved, CompactionPlan plan,
+            CompactionMaintenance.SettlementSource settlements, Runnable checkpoint);
+
     @Override default boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration,
             TaskRequest request, CompactionStageCodec.Work work,
             long spoolLimit) {

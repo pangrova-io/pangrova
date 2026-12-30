@@ -7,7 +7,7 @@ struct Role {
     base: RoleGrants,
     before: Option<Delegations>,
     row: Delegations,
-    inactive: BTreeSet<u64>,
+    bindings: crate::source::selection::GrantBindings,
 }
 impl Role {
     fn visible(&self) -> Result<RoleGrants, PlanError> {
@@ -15,7 +15,7 @@ impl Role {
             .row
             .effective(self.base.clone())
             .map_err(|_| capacity())?;
-        visible.grants.retain(|g| !self.inactive.contains(&g.id));
+        self.bindings.apply(&mut visible);
         Ok(visible)
     }
     fn change_option(&mut self, id: u64, option: Option<bool>) {
@@ -25,6 +25,7 @@ impl Role {
                 None => {
                     self.row.issued.remove(i);
                     self.row.profiles.remove(&id);
+                    self.row.spaces.remove(&id);
                     self.row.external_reads.remove(&id);
                 }
             }
@@ -81,9 +82,7 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
                 .clone()
                 .unwrap_or_else(|| Delegations::new(self.tenant, name));
             let effective = row.effective(base.clone()).map_err(|_| capacity())?;
-            let inactive = self
-                .selected
-                .inactive_bound_grants(&effective, Some(&row))?;
+            let bindings = self.selected.grant_bindings(&effective, Some(&row))?;
             if self.selected.exhausted {
                 return Err(capacity());
             }
@@ -93,7 +92,7 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
                     base,
                     before,
                     row,
-                    inactive,
+                    bindings,
                 },
             );
         }
@@ -124,6 +123,26 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
         now: InstantValue,
         external: Option<([u8; 16], [u8; 32])>,
     ) -> Result<u32, PlanError> {
+        use meta_protocol::source::file::FileSpaceType::{Stage, Volume};
+        let space = match change.object_type.as_str() {
+            "STAGE" => Some(Stage),
+            "VOLUME" => Some(Volume),
+            _ => None,
+        };
+        let space = if let Some(kind) = space {
+            let selected = self.selected.current_grant_space(
+                kind,
+                &change.catalog,
+                change.schema.as_deref().ok_or(PlanError::Denied)?,
+                change.object.as_deref().ok_or(PlanError::Denied)?,
+            )?;
+            if self.selected.exhausted {
+                return Err(capacity());
+            }
+            Some(selected.ok_or(PlanError::Denied)?)
+        } else {
+            None
+        };
         let profile = if change.object_type == "STORAGE_PROFILE"
             && change
                 .privileges
@@ -188,6 +207,9 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
                 );
                 self.added.insert(id, name.clone());
                 let recipient = &mut self.role(name)?.row;
+                if let Some(target) = space {
+                    recipient.spaces.insert(id, target);
+                }
                 if let Some(incarnation) = profile.filter(|_| privilege != "MANAGE_STORAGE_PROFILE")
                 {
                     recipient.profiles.insert(id, incarnation);
@@ -229,12 +251,15 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
             // Inactive grants cannot support new grants, but their original
             // owner must still be able to withdraw the whole dependency tree.
             let role = self.role(name)?;
-            for g in role
-                .row
-                .effective(role.base.clone())
-                .map_err(|_| capacity())?
-                .grants
-            {
+            // An exact FILE operation names the current ID. A replacement
+            // must never revoke a renamed predecessor. The descendant walk
+            // below still follows the complete grant ID graph.
+            let targets_for_role = if matches!(change.object_type.as_str(), "STAGE" | "VOLUME") {
+                role.visible()?
+            } else {
+                role.row.effective(role.base.clone()).map_err(|_| capacity())?
+            };
+            for g in targets_for_role.grants {
                 if change.exact(&g)
                     && g.privilege != "OWNER"
                     && (owner || g.granted_by.as_deref() == Some(principal))

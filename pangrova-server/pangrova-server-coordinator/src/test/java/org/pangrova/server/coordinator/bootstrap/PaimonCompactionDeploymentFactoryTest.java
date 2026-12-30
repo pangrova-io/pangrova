@@ -149,7 +149,7 @@ class PaimonCompactionDeploymentFactoryTest {
                     assertThat(deployment.ordinaryIceberg()).isEmpty();
                 }
                 var conflicting = new CoordinatorBootstrapConfig(config.core(), config.featureFlags(), config.query(),
-                        config.transport(), config.workerHealth(), null,
+                        config.transport(), config.workerHealth(),
                         CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly(peerCredential), null);
                 var invalid = CoordinatorCompactionDeployments.prepare(configured, conflicting).orElseThrow();
                 assertThatThrownBy(() -> invalid.stageControl().start(services))
@@ -458,7 +458,7 @@ class PaimonCompactionDeploymentFactoryTest {
     private record OriginalWire(StaticCompactionAdmission.CatalogScope catalog,
             SourceCatalogDeclaration declaration, PaimonCompactionAuthority.Recorded recorded,
             TaskRequest request, AtomicInteger checkpoints) {
-        CompactionWorkerTaskAuthority authority() {
+        IssuedCompactionStages.Source authority() {
             var attempt = request.getAttempt();
             var work = CompactionStageCodec.decodeTask(request);
             var event = new TaskStateEvent(new JournalEventContext(work.attempt().attemptId(),
@@ -466,16 +466,10 @@ class PaimonCompactionDeploymentFactoryTest {
                     attempt.getTaskId(), "worker", "SCHEDULED", 0, 0,
                     new TaskIssuance("localhost", 8080, "coordinator-incarnation", 1,
                             CanonicalTaskAdmissionSeals.create(request).toByteArray()));
-            return (CompactionWorkerTaskAuthority) Proxy.newProxyInstance(getClass().getClassLoader(),
-                    new Class<?>[] {CompactionWorkerTaskAuthority.class}, (proxy, method, arguments) -> {
-                        return switch (method.getName()) {
-                            case "original" -> Optional.of(new CompactionWorkerTaskAuthority.Original(
-                                    1, Optional.of(event), true, false));
-                            case "originalRequest" -> Optional.of(
-                                    new CompactionWorkerTaskAuthority.CanonicalRequest(request.toByteArray()));
-                            default -> throw new AssertionError("Unexpected stage lookup: " + method);
-                        };
-                    });
+            return locator -> {
+                assertThat(locator).isEqualTo(org.pangrova.protocol.catalog.CompactionStageLocator.of(request));
+                return new IssuedCompactionStages.Dispatched(event, request);
+            };
         }
 
         PaimonWorkerStageOperations operations() {

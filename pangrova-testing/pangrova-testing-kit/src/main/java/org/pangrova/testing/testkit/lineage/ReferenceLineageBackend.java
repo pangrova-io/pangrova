@@ -10,10 +10,10 @@ import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.utility.DockerImageName;
 
 import java.net.URI;
-import java.sql.Connection;
-import java.sql.DriverManager;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 
@@ -83,27 +83,23 @@ public final class ReferenceLineageBackend implements AutoCloseable {
     /** Returns the isolated job namespace for this reference server owner. */
     public String namespace() { return namespace; }
 
-    /** Opens a real backend database connection, including for actual row-lock failure experiments. */
-    public Connection connection() throws java.sql.SQLException {
-        String jdbc = "jdbc:postgresql://" + database.getHost() + ":"
-                + database.getMappedPort(5432) + "/lineage";
-        return DriverManager.getConnection(jdbc, "lineage", password);
-    }
-
-    /** Reads actual persisted events for an exact run UUID rather than counting transport invocations. */
-    public List<JsonNode> events(UUID runId) throws Exception {
-        try (var connection = connection(); var query = connection.prepareStatement("""
-                SELECT event::text FROM lineage_events
-                WHERE run_uuid = ? AND _event_type = 'RUN_EVENT'
+    /** Read the external reference server's persisted events without installing its driver in the test kit. */
+    public List<JsonNode> events(UUID runId) throws IOException, InterruptedException {
+        String query = """
+                SELECT encode(convert_to(event::text, 'UTF8'), 'hex') FROM lineage_events
+                WHERE run_uuid = '%s'::uuid AND _event_type = 'RUN_EVENT'
                 ORDER BY event_time, CASE WHEN event_type = 'START' THEN 0 ELSE 1 END
-                """)) {
-            query.setObject(1, runId);
-            try (var rows = query.executeQuery()) {
-                List<JsonNode> events = new ArrayList<>();
-                while (rows.next()) events.add(json.readTree(rows.getString(1)));
-                return List.copyOf(events);
-            }
+                """.formatted(java.util.Objects.requireNonNull(runId));
+        var result = database.execInContainer("psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+                "-U", "lineage", "-d", "lineage", "-c", query);
+        if (result.getExitCode() != 0) {
+            throw new IOException("Cannot inspect OpenLineage reference events: " + result.getStderr());
         }
+        List<JsonNode> events = new ArrayList<>();
+        for (String row : result.getStdout().lines().toList()) {
+            events.add(json.readTree(HexFormat.of().parseHex(row)));
+        }
+        return List.copyOf(events);
     }
 
     @Override

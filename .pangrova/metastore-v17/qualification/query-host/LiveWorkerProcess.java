@@ -73,7 +73,8 @@ final class LiveWorkerProcess {
         assertTrue(!cp.isBlank());
         Path output = work.resolve("process.log");
         var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx512m", "-XX:MaxDirectMemorySize=512m", "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                workerOptions.containsKey("worker.cdc.kafka.bootstrap-servers") ? "-Xmx1024m" : "-Xmx512m",
+                "-XX:MaxDirectMemorySize=512m", "--add-opens=java.base/java.nio=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "-Djava.io.tmpdir=" + work,
                 "-cp", cp, "org.pangrova.server.worker.bootstrap.PangrovaWorkerMain", "--config", config.toString())
                 .directory(work.toFile()).redirectErrorStream(true).redirectOutput(output.toFile());

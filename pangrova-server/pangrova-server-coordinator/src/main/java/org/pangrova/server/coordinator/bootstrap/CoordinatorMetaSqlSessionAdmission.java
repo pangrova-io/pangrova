@@ -143,6 +143,27 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 permit.owner().anchor().executionId(), statement, expires, workflow);
     }
 
+    static void attestLanceNamespace(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            org.pangrova.metastore.client.LanceNamespaceClient.Intent intent, Instant expires,
+            MetaCallDeadline workflow) {
+        if (!initialQueryEvent(selection).acceptanceSha256().equals(intent.acceptanceSha256())) {
+            throw new SecurityException("Lance namespace admission changed");
+        }
+        var name = intent.original().name();
+        attestDdl(selection, client, intent.owner(), name.tenant(), name.principal(),
+                intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
+    }
+
+    static void attestLance(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            org.pangrova.metastore.client.LanceDeclarationClient.Intent intent,
+            Instant expires, MetaCallDeadline workflow) {
+        if (!initialQueryEvent(selection).acceptanceSha256().equals(intent.acceptanceSha256())) {
+            throw new SecurityException("Lance CREATE admission changed");
+        }
+        attestDdl(selection, client, intent.owner(), intent.source().tenant(), intent.actor(),
+                intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
+    }
+
     static void attestPaimon(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             org.pangrova.metastore.client.PaimonCatalogClient.Intent intent,
             Instant expires, MetaCallDeadline workflow) {

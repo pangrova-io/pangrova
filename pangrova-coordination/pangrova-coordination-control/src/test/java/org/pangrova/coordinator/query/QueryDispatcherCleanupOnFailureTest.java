@@ -1,4 +1,6 @@
 package org.pangrova.coordinator.query;
+
+import org.pangrova.coordinator.metadata.TestMetadataBootstrap;
 import org.pangrova.query.runtime.QueryManager;
 
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
@@ -34,13 +36,12 @@ import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.scheduler.strategies.placement.LoadBalancedStrategy;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.coordinator.testinfra.TestCatalogDeployments;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.pangrova.planner.analysis.SqlCompiler;
@@ -54,15 +55,14 @@ import org.pangrova.security.api.policy.Role;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.testing.testkit.security.mask.InMemoryEnrichedColumnMaskStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.metadata.testinfra.CatalogPolicyRecords;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.constants.TestObservability;
 import org.pangrova.testing.testkit.ContainerTestBase;
-import javax.sql.DataSource;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
@@ -71,12 +71,9 @@ import java.util.Optional;
 import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository;
-import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
-import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository;
 
 /**
- * Real PostgreSQL directory, durable authority and Iceberg snapshot lifecycle component test.
+ * Catalog, mutable policy and Iceberg snapshot lifecycle component test.
  * No Worker executes rows: valid SQL deliberately reaches the no-Worker dispatch failure.
  * Pins are actual connector resources seeded before dispatch, not invocation counters or Native E2E proof.
  */
@@ -98,9 +95,8 @@ class QueryDispatcherCleanupOnFailureTest extends ContainerTestBase {
 
     @BeforeEach
     void setUp() throws Exception {
-        var dataSource = SharedPostgresContainer.migratedDataSource("query_cleanup");
         createSdkTable();
-        var store = new PostgresCatalogDeploymentRepository(dataSource);
+        var store = new TestCatalogDeployments();
         for (String name : List.of(CATALOG, UNREFERENCED_CATALOG)) {
             store.saveCatalogDescriptor(new CatalogDescriptor(name, CatalogType.CONNECTOR, "iceberg",
                     CatalogState.ACTIVE, Map.of("warehouse", warehouse.toString(), "type", "hadoop"),
@@ -108,13 +104,13 @@ class QueryDispatcherCleanupOnFailureTest extends ContainerTestBase {
         }
         connectors = new PluginConnectorHandleFactory(getClass().getClassLoader(),
                 new SecretResolverRegistry(), ignored -> Optional.empty());
-        metadata = MetadataBootstrap.initialize(memoryTableStores(), store, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource), new PostgresMetadataSyncRepository(dataSource), connectors);
+        metadata = TestMetadataBootstrap.connector(memoryTableStores(), store, connectors);
         var compiler = new SqlCompiler().withSessionPlanner((session, revision) ->
                 new PangrovaPlanner(new MetadataSchemaBuilder(
-                        metadata.metadataService(), metadata.catalogRegistry())
+                        TestMetadataBootstrap.metadataService(metadata), metadata.catalogRegistry())
                         .buildRootSchema(session), List.of(CATALOG, SCHEMA)));
         remoteDispatcher = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING);
-        var authority = createAuthority(dataSource);
+        var authority = createAuthority();
         var context = QueryDispatcherContext.withDefaults(compiler,
                 new AccessControlEnforcer(authority), new ColumnMaskApplier(authority), new RowFilterApplier(authority),
                 remoteDispatcher, new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.empty()),
@@ -241,15 +237,15 @@ class QueryDispatcherCleanupOnFailureTest extends ContainerTestBase {
         snapshotId = table.currentSnapshot().snapshotId();
     }
 
-    private static DynamicRbacAccessControl createAuthority(DataSource dataSource) {
-        var roles = new JdbcRoleStore(dataSource);
+    private static DynamicRbacAccessControl createAuthority() {
+        var roles = new InMemoryRoleStore();
         roles.createRole(Role.of(READER));
         roles.mapGroupToRole(GroupRoleMapping.of(READER, READER));
-        var grants = new JdbcGrantStore(dataSource);
+        var grants = new MutableGrantStore();
         grants.addGrant(PrivilegeGrant.of(READER, Privilege.SELECT, "TABLE", CATALOG, SCHEMA, TABLE, null));
         return new DynamicRbacAccessControl(grants, roles,
-                new RowLevelSecurityFilter(new JdbcRowPolicyStore(dataSource)),
-                new ColumnMaskingProcessor(new JdbcColumnMaskStore(dataSource)));
+                new RowLevelSecurityFilter(new CatalogPolicyRecords()),
+                new ColumnMaskingProcessor(new InMemoryEnrichedColumnMaskStore()));
     }
 
     private IcebergMetadata connectorMetadata(String catalog, QuerySession session) {

@@ -82,6 +82,29 @@ public final class SourcePublicationAuthorityClient {
         }
     }
 
+    /** Training definitions and their source holds are one logical row. */
+    public TrainingDatasetClient trainingDatasets() {
+        return new TrainingDatasetClient(channel, route);
+    }
+
+    public FeatureCatalogClient featureCatalog() {
+        return new FeatureCatalogClient(channel, route);
+    }
+
+    /** Ordinary physical files are owned by the source publication group. */
+    public LanceOrdinarySlotClient ordinarySlots() {
+        return new LanceOrdinarySlotClient(channel, route);
+    }
+
+    /** Bound format declarations share the publication route and authenticated channel. */
+    public LanceNamespaceClient lanceNamespaces() {
+        return new LanceNamespaceClient(channel, route);
+    }
+
+    public LanceDeclarationClient lanceDeclarations() {
+        return new LanceDeclarationClient(channel, route);
+    }
+
     /** Caller retains the exact original operation before its one actual submission. */
     public static final class OriginalCall {
         private final SourcePublicationAuthorityClient owner;

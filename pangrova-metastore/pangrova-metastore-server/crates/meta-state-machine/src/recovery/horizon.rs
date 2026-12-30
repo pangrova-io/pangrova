@@ -73,6 +73,8 @@ pub fn source_custody_completion(
         SourceIntent::Materialization(i) => i.custody_only(),
         SourceIntent::MaterializationSeed(i) => i.custody_only(),
         SourceIntent::EventSlot(i) => i.custody_only(),
+        SourceIntent::LanceOrdinarySlot(i) => i.custody_only(),
+        SourceIntent::PaimonPublication(i) => i.custody_only(),
         SourceIntent::Stream(i) => i.custody_only(),
         SourceIntent::Semantic(i) => i.custody_only(),
         SourceIntent::Catalog(i) => matches!(&i.action, CatalogMutation::Ack { .. }),
@@ -191,6 +193,7 @@ pub fn requires_live_ordinary_floor(
         | TypedCommand::CoordinatorMembership(_)
         | TypedCommand::ExecutionOwner(_)
         | TypedCommand::TaskWindow(_)
+        | TypedCommand::Shuffle(_)
         | TypedCommand::RootScope(_) => true,
         TypedCommand::RootActor(c) => {
             matches!(&c.intent.change,RootActorChange::Enroll(a) if a.role!=RootActorRole::BackupProvider)

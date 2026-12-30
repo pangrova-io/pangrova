@@ -1,6 +1,46 @@
 package org.pangrova.testing.integration.e2e.file;
 
+import org.eclipse.jetty.server.Server;
+import org.eclipse.jetty.servlet.ServletContextHandler;
+import org.eclipse.jetty.servlet.ServletHolder;
+import org.glassfish.jersey.jackson.JacksonFeature;
+import org.glassfish.jersey.server.ResourceConfig;
+import org.glassfish.jersey.servlet.ServletContainer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.file.access.FileGrantAudit;
+import org.pangrova.file.access.FileSpaceAccessService;
+import org.pangrova.file.access.FileUrlService;
 import org.pangrova.file.api.access.FileAccessGrant;
+import org.pangrova.file.api.authority.FileSpaceAuthority;
+import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.file.api.space.FileSpace;
+import org.pangrova.file.api.space.FileSpaceDefinition;
+import org.pangrova.file.api.space.FileSpaceLayout;
+import org.pangrova.file.worker.WorkerFileClient;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
+import org.pangrova.security.api.authentication.AuthenticationRequest;
+import org.pangrova.security.api.authentication.AuthenticationResult;
+import org.pangrova.security.api.authentication.Authenticator;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.authentication.AuthenticationManager;
+import org.pangrova.server.coordinator.bootstrap.MetaFileFixture;
+import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
+import org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper;
+import org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource;
+import org.pangrova.server.coordinator.http.endpoint.file.StageFileUrlService;
+import org.pangrova.testing.testkit.E2ETest;
+import org.pangrova.transport.http.EmbeddedHttpServerFactory;
+import org.pangrova.worker.file.FileSpaceFileResource;
+import org.pangrova.worker.file.ObjectStoreAccessorFactory;
+import org.pangrova.worker.http.endpoint.InternalAuthFilter;
+import org.pangrova.worker.http.endpoint.WorkerExceptionMapper;
 
 import java.net.ProxySelector;
 import java.net.URI;
@@ -14,82 +54,24 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-
-import org.eclipse.jetty.server.Server;
-import org.eclipse.jetty.servlet.ServletContextHandler;
-import org.eclipse.jetty.servlet.ServletHolder;
-import org.glassfish.jersey.jackson.JacksonFeature;
-import org.glassfish.jersey.server.ResourceConfig;
-import org.glassfish.jersey.servlet.ServletContainer;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-import org.postgresql.ds.PGSimpleDataSource;
-import org.pangrova.transport.http.EmbeddedHttpServerFactory;
-import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.file.access.FileSpaceAccessService;
-import org.pangrova.file.access.FileUrlService;
-import org.pangrova.server.coordinator.http.endpoint.file.StageFileUrlService;
-import org.pangrova.file.worker.WorkerFileClient;
-import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
-import org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper;
-import org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource;
-import org.pangrova.file.access.FileGrantAudit;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
-import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
-import org.pangrova.security.authentication.AuthenticationManager;
-import org.pangrova.security.api.authentication.AuthenticationRequest;
-import org.pangrova.security.api.authentication.AuthenticationResult;
-import org.pangrova.security.api.authentication.Authenticator;
-import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
-import org.pangrova.security.api.policy.Role;
-import org.pangrova.security.api.policy.UserRoleAssignment;
-import org.pangrova.security.mask.ColumnMaskingProcessor;
-import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
-import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
-import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.common.enums.StorageType;
-import org.pangrova.file.api.space.FileSpace;
-import org.pangrova.file.api.space.FileSpaceDefinition;
-import org.pangrova.file.api.space.FileSpaceLayout;
-import org.pangrova.file.api.enums.FileSpaceType;
-import org.pangrova.testing.testkit.E2ETest;
-import org.pangrova.testing.testkit.postgres.PostgresTestDatabases;
-import org.pangrova.worker.file.FileSpaceFileResource;
-import org.pangrova.worker.file.ObjectStoreAccessorFactory;
-import org.pangrova.worker.http.endpoint.InternalAuthFilter;
-import org.pangrova.worker.http.endpoint.WorkerExceptionMapper;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.awaitility.Awaitility.await;
 
 /** Actual HTTP authentication, durable RBAC, Stage identity and Worker byte transfer. */
 @E2ETest
-@Testcontainers
 class StageFileUrlHttpIntegrationTest {
-    @Container
-    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
+    private final AtomicReference<Barrier> nextRead = new AtomicReference<>();
+    private MetaFileFixture meta;
     private static final String SECRET = "stage-url-integration-secret";
     private static final HttpClient CLIENT = HttpClient.newBuilder().proxy(ProxySelector.of(null))
             .connectTimeout(Duration.ofSeconds(10)).build();
     @TempDir
     Path root;
-    private PGSimpleDataSource source;
-    private JdbcFileSpaceRegistry spaces;
-    private JdbcGrantStore grants;
+    private FileSpaceRegistry spaces;
     private FileSpace stage;
     private Server coordinator;
     private Server worker;
@@ -100,43 +82,17 @@ class StageFileUrlHttpIntegrationTest {
 
     @BeforeEach
     void setup() throws Exception {
-        var administrator = new PGSimpleDataSource();
-        administrator.setURL(POSTGRES.getJdbcUrl());
-        administrator.setUser(POSTGRES.getUsername());
-        administrator.setPassword(POSTGRES.getPassword());
-        source = PostgresTestDatabases.create(administrator, "stage_url");
-        SchemaMigrationRunner.migrate(source);
-        var tenants = new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(source);
-
-        tenants.createTenant(new org.pangrova.security.api.tenant.Tenant("tenant-a", "HTTP file tests",
-                org.pangrova.security.api.enums.TenantStatus.ACTIVE,
-                new org.pangrova.security.api.tenant.ResourceQuota(0, 0, 0, 0, 0, 0, 0, 0),
-                List.of(), List.of(), "", Map.of(), Instant.EPOCH, "fixture"));
-        for (String principal : List.of("alice", "bob")) {
-            tenants.addUserToTenant("tenant-a", principal, org.pangrova.security.api.enums.TenantRole.MEMBER);
-        }
-        grants = new JdbcGrantStore(source);
-        var roles = new JdbcRoleStore(source);
-        roles.createRole(Role.of("reader"));
-        roles.grantRoleToUser(UserRoleAssignment.of("alice", "reader"));
-        var rbac = new DynamicRbacAccessControl(grants, roles,
-                new RowLevelSecurityFilter(new JdbcRowPolicyStore(source)),
-                new ColumnMaskingProcessor(new JdbcColumnMaskStore(source)));
-        spaces = new JdbcFileSpaceRegistry(source);
-        stage = spaces.create(definition("landing", false), false);
-        grant("landing", Privilege.READ_STAGE);
-        profile = new StorageProfile("local", StorageType.LOCAL, root.toString(), "",
-                "", "", Map.of(), Map.of());
-        var profiles = new JdbcStorageProfileRegistry(source);
-        assertThat(profiles.createIfAbsent(profile)).isTrue();
+        meta = MetaFileFixture.spaces(root);
+        root = Files.createDirectory(root.resolve("files"));
+        spaces = meta.spaces();
+        var profiles = meta.profiles();
         accessors = ObjectStoreAccessorFactory.discover();
         worker = start(new ResourceConfig().register(new FileSpaceFileResource(accessors, SECRET, event -> {}))
                 .register(new InternalAuthFilter(SECRET)).register(WorkerExceptionMapper.class));
         var context = FileSpaceAccessService.FileSpaceAccessContext.of("local",
                 () -> List.of(base(worker).toString()), new FileGrantAudit(event -> {}), SECRET,
-                new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority(source,
-                        new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(source)));
-        var access = new FileSpaceAccessService(spaces, profiles, rbac, context);
+                new QueuedAuthority(meta.subjects(), nextRead));
+        var access = new FileSpaceAccessService(spaces, profiles, meta.authorization(), context);
         authentication = new AuthenticationManager(List.of(new TestAuthenticator()));
         coordinator = start(new ResourceConfig().register(new FileSpaceFilesResource(access,
                 new FileUrlService(access, new WorkerFileClient(CLIENT, SECRET)),
@@ -144,18 +100,20 @@ class StageFileUrlHttpIntegrationTest {
                 .register(new AuthenticationFilter(authentication, SECRET))
                 .register(CoordinatorExceptionMapper.class));
         base = base(coordinator);
+        meta.startControlPlane(base.getPort());
+        profile = new StorageProfile("local", StorageType.LOCAL, root.toString(), "", "", "", Map.of(), Map.of());
+        assertThat(profiles.createIfAbsent(profile)).isTrue();
+        stage = spaces.create(definition("landing", false), false);
+        grant("landing", Privilege.READ_STAGE);
     }
 
     @AfterEach
     void stop() throws Exception {
-        try {
-            if (coordinator != null) coordinator.stop();
-        } finally {
+        try (var fixture = meta; var stores = accessors; var auth = authentication) {
             try {
-                if (worker != null) worker.stop();
+                if (coordinator != null) coordinator.stop();
             } finally {
-                if (accessors != null) accessors.close();
-                if (authentication != null) authentication.close();
+                if (worker != null) worker.stop();
             }
         }
     }
@@ -193,7 +151,7 @@ class StageFileUrlHttpIntegrationTest {
                 .GET().build(), HttpResponse.BodyHandlers.ofString());
         assertThat(internal.statusCode()).isEqualTo(403);
         assertThat(get(link, "alice").statusCode()).isEqualTo(307);
-        grants.revokeGrants("reader", Privilege.READ_STAGE, "media", "raw", "landing");
+        meta.change(false, "STAGE", "landing", "reader", "READ_STAGE");
         assertThat(get(link, "alice").statusCode()).isEqualTo(403);
         assertThat(post("landing", "a.txt", "alice").statusCode()).isEqualTo(403);
     }
@@ -207,10 +165,16 @@ class StageFileUrlHttpIntegrationTest {
         assertThat(spaces.find(stage.id())).contains(renamed);
         assertThat(download(link)).isEqualTo("original");
         var replacement = spaces.create(definition("landing", false), false);
+        assertThat(post("landing", "a.txt", "alice").statusCode()).isEqualTo(403);
         grant("landing", Privilege.READ_STAGE);
         put(replacement, "a.txt", "replacement");
         assertThat(download(link)).isEqualTo("original");
         assertThat(download(build("landing", "a.txt"))).isEqualTo("replacement");
+        meta.change(false, "STAGE", "renamed", "reader", "READ_STAGE");
+        assertThat(get(link, "alice").statusCode()).isEqualTo(403);
+        assertThat(download(build("landing", "a.txt"))).isEqualTo("replacement");
+        grant("renamed", Privilege.READ_STAGE);
+        assertThat(download(link)).isEqualTo("original");
         spaces.drop(FileSpaceType.STAGE, "media", "raw", "renamed", false);
         assertThat(spaces.find(stage.id())).isEmpty();
         assertThat(get(link, "alice").statusCode()).isEqualTo(404);
@@ -224,7 +188,7 @@ class StageFileUrlHttpIntegrationTest {
         Files.createDirectories(root.resolve("external"));
         Files.writeString(root.resolve("external/a.txt"), "external bytes");
         assertThat(download(build("external", "a.txt"))).isEqualTo("external bytes");
-        grants.revokeGrants("reader", Privilege.USAGE_STAGE, "media", "raw", "external");
+        meta.change(false, "STAGE", "external", "reader", "USAGE_STAGE");
         grant("external", Privilege.READ_STAGE);
         assertThat(post("external", "a.txt", "alice").statusCode()).isEqualTo(403);
         assertThat(get(base.resolve("v1/stage-files/" + external.id() + "?path=a.txt"), "alice")
@@ -238,12 +202,9 @@ class StageFileUrlHttpIntegrationTest {
     @Test
     void realGrantsCannotResumeAnotherSubjectsOrRecreatedNamespacesMultipartSession() throws Exception {
         spaces.create(definition("external", true), false);
-        for (String name : List.of("external")) {
-            for (Privilege privilege : List.of(Privilege.USAGE_STAGE, Privilege.READ_STAGE, Privilege.WRITE_STAGE)) {
-                grant(name, privilege);
-            }
+        for (var role : List.of("reader", "second-reader")) {
+            meta.change(true, "STAGE", "external", role, "USAGE_STAGE", "READ_STAGE", "WRITE_STAGE");
         }
-        new JdbcRoleStore(source).grantRoleToUser(UserRoleAssignment.of("bob", "reader"));
         var original = accessGrant("external", "alice", "write");
         var mapper = JsonMapperFactory.create();
         URI endpoint = base(worker).resolve("v1/file-space/");
@@ -260,9 +221,8 @@ class StageFileUrlHttpIntegrationTest {
         var part = mapper.readValue(resumed.body(), org.pangrova.filesystem.api.object.UploadedPart.class);
         spaces.drop(FileSpaceType.STAGE, "media", "raw", "renamed_upload", false);
         spaces.create(definition("external", true), false);
-        for (Privilege privilege : List.of(Privilege.USAGE_STAGE, Privilege.READ_STAGE, Privilege.WRITE_STAGE)) {
-            grant("external", privilege);
-        }
+        assertThat(post("external", "scoped.bin", "alice").statusCode()).isEqualTo(403);
+        meta.change(true, "STAGE", "external", "reader", "USAGE_STAGE", "READ_STAGE", "WRITE_STAGE");
         var replacement = multipartPart(endpoint, accessGrant("external", "alice", "write"), session.uploadId());
         assertThat(replacement.statusCode()).as(replacement.body()).isEqualTo(409);
         // A previously issued bearer ticket retains its original bounded lifetime.
@@ -317,19 +277,8 @@ class StageFileUrlHttpIntegrationTest {
     @Test
     void concurrentRevocationCompletesBeforeQueuedLinkCanIssueTicket() throws Exception {
         URI link = build("landing", "a.txt");
-        try (var mutation = source.getConnection()) {
-            mutation.setAutoCommit(false);
-            AuthorizationTransactionGate.lockMutation(mutation);
-            try (var revoke = mutation.prepareStatement("DELETE FROM security_grants WHERE role_name='reader'")) {
-                revoke.executeUpdate();
-            }
-            var pending = CLIENT.sendAsync(HttpRequest.newBuilder(link)
-                    .header("Authorization", "Bearer alice-token").GET().build(), HttpResponse.BodyHandlers.ofString());
-            await().atMost(Duration.ofSeconds(4)).until(this::waitingForAuthority);
-            assertThat(pending.isDone()).isFalse();
-            mutation.commit();
-            assertThat(pending.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(403);
-        }
+        var request = HttpRequest.newBuilder(link).header("Authorization", "Bearer alice-token").GET().build();
+        requireRevocation(request, () -> meta.change(false, "STAGE", "landing", "reader", "READ_STAGE"));
     }
 
     @Test
@@ -342,33 +291,64 @@ class StageFileUrlHttpIntegrationTest {
                 .POST(HttpRequest.BodyPublishers.ofString(body)).build();
         grant("landing", Privilege.USAGE_STAGE);
         assertThat(CLIENT.send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
-        try (var mutation = source.getConnection()) {
-            mutation.setAutoCommit(false);
-            AuthorizationTransactionGate.lockMutation(mutation);
-            try (var remove = mutation.prepareStatement(
-                    "DELETE FROM tenant_user_memberships WHERE user_principal='alice'")) {
-                remove.executeUpdate();
-            }
-            var pending = CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofString());
-            await().atMost(Duration.ofSeconds(4)).until(this::waitingForAuthority);
-            assertThat(pending.isDone()).isFalse();
-            mutation.commit();
-            assertThat(pending.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(403);
-        }
+        requireRevocation(request, () -> meta.change(false, "TENANT", "alice", "reader", "MEMBER"));
         assertThat(get(link, "alice").statusCode()).isEqualTo(403);
     }
 
-    private boolean waitingForAuthority() throws Exception {
-        try (var connection = source.getConnection(); var query = connection.prepareStatement(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event='advisory' "
-                        + "AND query LIKE 'SELECT pg_advisory_xact_lock_shared%')"); var row = query.executeQuery()) {
-            row.next();
-            return row.getBoolean(1);
+    @FunctionalInterface
+    private interface Revoke {
+        void commit() throws Exception;
+    }
+
+    private void requireRevocation(HttpRequest request, Revoke mutation) throws Exception {
+        var queued = new Barrier();
+        assertThat(nextRead.compareAndSet(null, queued)).isTrue();
+        var pending = CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        try {
+            assertThat(queued.entered.await(4, TimeUnit.SECONDS)).isTrue();
+            mutation.commit();
+            assertThat(pending.isDone()).isFalse();
+        } finally {
+            queued.issued.countDown();
+        }
+        assertThat(pending.get(10, TimeUnit.SECONDS).statusCode()).isEqualTo(403);
+    }
+
+    private static final class Barrier {
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch issued = new CountDownLatch(1);
+
+        void awaitCommit() {
+            entered.countDown();
+            try {
+                if (!issued.await(30, TimeUnit.SECONDS)) throw new AssertionError("Revocation not completed");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            }
         }
     }
 
-    private void grant(String name, Privilege privilege) {
-        grants.addGrant(PrivilegeGrant.of("reader", privilege, "STAGE", "media", "raw", name, null));
+    /** Pause one already authenticated HTTP request immediately before selecting its real Meta authority. */
+    private record QueuedAuthority(FileSpaceAuthority delegate, AtomicReference<Barrier> next)
+            implements FileSpaceAuthority {
+        @Override public <T> T read(Supplier<T> operation) {
+            var queued = next.getAndSet(null);
+            if (queued != null) queued.awaitCommit();
+            return delegate.read(operation);
+        }
+
+        @Override public UserIdentity resolve(UserIdentity authenticated, FileSpace space) {
+            return delegate.resolve(authenticated, space);
+        }
+
+        @Override public void requireCurrentSubject(UserIdentity subject, FileSpace space) {
+            delegate.requireCurrentSubject(subject, space);
+        }
+    }
+
+    private void grant(String name, Privilege privilege) throws Exception {
+        meta.change(true, "STAGE", name, "reader", privilege.name());
     }
 
     private FileSpaceDefinition definition(String name, boolean external) {

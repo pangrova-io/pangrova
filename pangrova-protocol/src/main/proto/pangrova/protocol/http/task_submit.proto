@@ -34,6 +34,13 @@ message TaskSubmission {
   bytes embedding_approval = 9;
   // A single original materialization scan and its private candidate write.
   bytes materialization_approval = 10;
+  bytes realtime_event_approval = 11;
+  // Binds the original Lance task and the elected file custodian.
+  bytes lance_ordinary_approval = 12;
+  // Original signed read partition, exclusive with direct and write purposes.
+  bytes remote_shuffle_approval = 13;
+  bytes iceberg_cdc_approval = 14;
+  bytes paimon_read_approval = 15;
 }
 
 message CopyTaskSubmission {

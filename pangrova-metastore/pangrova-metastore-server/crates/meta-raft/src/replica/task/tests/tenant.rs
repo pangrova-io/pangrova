@@ -1043,3 +1043,211 @@ async fn close_empty_cannot_erase_a_prior_reservation_even_if_no_credit_remains(
     assert!(!ready(&db, &f, "query-a", 11));
     sm.qualification_records().await.unwrap();
 }
+
+#[tokio::test]
+async fn grant_replays_exact_tenant_publication_revision_without_changing_anchor() {
+    use meta_protocol::source::materialization::MaterializationCell;
+    use meta_storage::{AtomicBatch, CommitOutcome};
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture.qualified().await;
+    let revision = f.root.next_index - 1;
+    let g = generation(&db);
+    let clock = MaterializationCell::Clock("tenant-a".into());
+    let mut batch = AtomicBatch::new(fixture.batch);
+    batch
+        .put(
+            Family::State,
+            &clock.key(g).unwrap(),
+            &clock.encode(revision).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    let response = f
+        .operation(
+            &db,
+            &sm,
+            b"grant-cut",
+            "query-a",
+            request("tenant-a"),
+            4,
+            90,
+        )
+        .await;
+    let TypedResponse::ExecutionOwner(receipt) = &response else {
+        panic!("expected owner grant: {response:?}");
+    };
+    let ExecutionOwnerOutcome::Anchor {
+        anchor,
+        publication_revision,
+        ..
+    } = &receipt.outcome
+    else {
+        panic!("expected tenant anchor");
+    };
+    assert_eq!(*publication_revision, Some(revision));
+    let key = state::authoritative_anchor_key(g, "query-a").unwrap();
+    let raw = db
+        .read_view()
+        .unwrap()
+        .read(Family::State, &key)
+        .unwrap()
+        .unwrap();
+    let (_, current) = state::AnchorState::decode(&raw).unwrap();
+    assert_eq!(&current.anchor, anchor);
+    drop(sm);
+    drop(db);
+    let (db, sm) = fixture.reopen().await;
+    let sm = sm.unwrap();
+    let replay = f
+        .operation(
+            &db,
+            &sm,
+            b"grant-cut",
+            "query-a",
+            request("tenant-a"),
+            5,
+            90,
+        )
+        .await;
+    assert_eq!(response, replay);
+}
+
+/// Lose admission at the storage boundary after every condition has been checked.
+/// Neither a reservation nor its retirement can partially update the tenant index.
+fn refuse_slot_commit(
+    fixture: &Fixture,
+    db: &GroupDb,
+    f: &QualifiedExecutionFixture,
+    command: TypedCommand,
+) {
+    use meta_state_machine::{plan, ApplyInput, PlanContext};
+    use meta_storage::GroupError;
+    let entry = PersistedEntry {
+        log_id: PersistedLogId {
+            term: 1,
+            node_id: 1,
+            index: f.root.next_index,
+        },
+        body: EntryBody::Normal(command),
+    };
+    let context = PlanContext {
+        batch: fixture.batch,
+        provider: Some(&fixture.crypto),
+        placement: Some(&fixture.placement),
+        snapshot: None,
+    };
+    let (result, batch) = plan(
+        ApplyInput::Entry(&entry),
+        &db.read_view().unwrap(),
+        &context,
+    )
+    .unwrap()
+    .into_apply()
+    .unwrap();
+    granted(&result);
+    let blocked = crate::replica::apply::commit_planned_checked(db, batch, || {
+        Err(GroupError::CommitAdmissionRejected)
+    });
+    assert!(matches!(blocked, Err(GroupError::CommitAdmissionRejected)));
+}
+
+#[tokio::test]
+async fn storage_rejection_cannot_split_slot_and_anchor_on_grant_or_retirement() {
+    use meta_protocol::execution::tenant::QuerySlot;
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture.qualified().await;
+    let g = generation(&db);
+    let id = "query-a";
+    let tenant = "tenant-a";
+    let key = state::authoritative_anchor_key(g, id).unwrap();
+    let slot = QuerySlot {
+        tenant_id: tenant.into(),
+        execution_id: id.into(),
+    }
+    .key(g)
+    .unwrap();
+    let read = |family, key: &[u8]| db.read_view().unwrap().read(family, key).unwrap();
+    refuse_slot_commit(
+        &fixture,
+        &db,
+        &f,
+        f.command(&db, b"grant", id, request(tenant), 4, 90),
+    );
+    assert!(read(Family::State, &key).is_none());
+    assert!(read(Family::Auxiliary, &slot).is_none());
+    let acquire = f
+        .operation(&db, &sm, b"grant", id, request(tenant), 4, 90)
+        .await;
+    let (_, old, _) = granted(&acquire);
+    let original = read(Family::Auxiliary, &slot).unwrap();
+    refusal(
+        f.operation(&db, &sm, b"full", "denied", request(tenant), 5, 90)
+            .await,
+        Reject::TenantCapacity,
+    );
+    assert!(read(
+        Family::State,
+        &state::authoritative_anchor_key(g, "denied").unwrap()
+    )
+    .is_none());
+    let yielded = f
+        .operation(
+            &db,
+            &sm,
+            b"yield",
+            id,
+            ExecutionAction::Yield { old: old.clone() },
+            6,
+            90,
+        )
+        .await;
+    let (_, lost, _) = granted(&yielded);
+    let takeover = f
+        .operation(
+            &db,
+            &sm,
+            b"replace",
+            id,
+            ExecutionAction::ReplaceExpired {
+                old: lost,
+                lease_millis: 50_000,
+            },
+            7,
+            90,
+        )
+        .await;
+    let (_, replacement, _) = granted(&takeover);
+    assert!(replacement.token > old.token);
+    refusal(
+        f.operation(
+            &db,
+            &sm,
+            b"stale",
+            id,
+            ExecutionAction::Retire { old },
+            8,
+            90,
+        )
+        .await,
+        Reject::Conflict,
+    );
+    let current = read(Family::State, &key).unwrap();
+    let retire = ExecutionAction::Retire { old: replacement };
+    refuse_slot_commit(
+        &fixture,
+        &db,
+        &f,
+        f.command(&db, b"retire", id, retire.clone(), 9, 90),
+    );
+    assert_eq!(read(Family::State, &key).unwrap(), current);
+    assert_eq!(read(Family::Auxiliary, &slot).unwrap(), original);
+    let retired = f.operation(&db, &sm, b"retire", id, retire, 9, 90).await;
+    assert!(granted(&retired).2);
+    assert!(read(Family::Auxiliary, &slot).is_none());
+    assert!(
+        state::AnchorState::decode(&read(Family::State, &key).unwrap())
+            .unwrap()
+            .1
+            .retired
+    );
+}

@@ -91,6 +91,36 @@ class MetaWorkerCatalogLookupTest {
         assertThat(MetaWorkerCatalogLookup.externalReferences(target.get(), Set.of(StorageType.S3))).isFalse();
     }
 
+    @Test
+    void ordinaryWritesRequireEnrollmentAndProviderScopedReferences() {
+        var storage = new ConnectorStorageContract("lance", 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OTHER, RoutePolicy.REQUIRE_STANDARD_BINDING));
+        for (String scheme : Set.of("s3", "oss")) {
+            String prefix = "native.storage." + scheme + ".";
+            var properties = new HashMap<>(Map.of("warehouse", scheme + "://bucket/managed",
+                    prefix + "endpoint", "https://localhost:9443", prefix + "region", "us-east-1",
+                    prefix + "tls-enabled", "true", prefix + "path-style-access", "true",
+                    prefix + "access-key", "${ENV:ACCESS}", prefix + "secret-key", "${ENV:PRIVATE}"));
+            if (scheme.equals("oss")) properties.put(prefix + "sse-type", "AES256");
+            java.util.function.Supplier<CatalogDescriptor> target = () -> new CatalogDescriptor(
+                    "lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE, properties, "", Set.of("tenant"),
+                    "inc", 1, CatalogDeploymentUse.SERVING, storage);
+            assertThat(MetaWorkerCatalogLookup.ordinaryReferences(target.get(), false)).isFalse();
+            assertThat(MetaWorkerCatalogLookup.ordinaryReferences(target.get(), true)).isTrue();
+            properties.put("external_read_root", scheme + "://bucket/external");
+            assertThat(MetaWorkerCatalogLookup.ordinaryReferences(target.get(), true)).isFalse();
+            properties.remove("external_read_root");
+            for (String name : Set.of("access-key", "secret-key", "security-token")) {
+                var previous = properties.put(prefix + name, "literal");
+                assertThat(MetaWorkerCatalogLookup.ordinaryReferences(target.get(), true)).isFalse();
+                if (previous == null) properties.remove(prefix + name);
+                else properties.put(prefix + name, previous);
+            }
+        }
+    }
+
     private CatalogDescriptor descriptor(Map<String, String> properties) {
         return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                 properties, "", Set.of("tenant"), "inc", 1);

@@ -344,6 +344,11 @@ public final class ExecutionOwnerClient {
                 && receipt.hasAppliedRevision() && receipt.getAppliedRevision() != 0
                 && Long.compareUnsigned(receipt.getAppliedRevision(), route.directoryRevision()) >= 0
                 && receipt.hasOwner() && receipt.getOwner().equals(owner), "Foreign exact execution receipt");
+        boolean tenantGrant = original.hasAcquireQualityRead() || original.getAcquireFresh().hasTenantPermit();
+        require(tenantGrant == receipt.hasPublicationRevision()
+                && (!tenantGrant || (receipt.getPublicationRevision() >= 0
+                        && Long.compareUnsigned(receipt.getPublicationRevision(), receipt.getAppliedRevision()) < 0)),
+                "Invalid original query publication revision");
         if (original.hasCloseExpiredScheduledQuality()) {
             ScheduledQualityRecoveryCodec.requirePage(original, receipt);
             return;
@@ -396,7 +401,8 @@ public final class ExecutionOwnerClient {
             PersistedExecutionOwnership persisted) {
         var anchor = persisted.getAnchor();
         requirePersisted(persisted, original.getExecutionId());
-        require(persisted.getRetired() == original.hasRetireOwner(), "Inconsistent execution retirement receipt");
+        require(persisted.getRetired() == (original.hasRetireOwner() || original.hasRecoverCoordinatorWork()),
+                "Inconsistent execution retirement receipt");
         requireOwn(anchor);
         var acquired = MetaWireCodec.decodeInstant(anchor.getAcquiredAt());
         var expires = MetaWireCodec.decodeInstant(anchor.getExpiresAt());
@@ -411,6 +417,18 @@ public final class ExecutionOwnerClient {
                 if (persisted.hasCoordinatorWork()) {
                     requireWorkGrant(persisted.getCoordinatorWork(), old.getFencingToken(), old.getOwnerIncarnation());
                 }
+            }
+            case RECOVER_COORDINATOR_WORK -> {
+                var action = original.getRecoverCoordinatorWork();
+                var old = action.getExpected();
+                var work = persisted.getCoordinatorWork();
+                require(old.getVersion() < Long.MAX_VALUE && persisted.getVersion() == old.getVersion() + 1
+                        && anchor.getFencingToken() > old.getFencingToken() && persisted.getRecoveryDrainState() == 2
+                        && expires.equals(acquired) && persisted.hasQueryTenant() && persisted.hasCoordinatorWork()
+                        && work.getExited() && work.getToken() == old.getFencingToken()
+                        && work.getDomainId().equals(action.getDomainId())
+                        && work.getIncarnationId().equals(old.getOwnerIncarnation()),
+                        "Different recovered Coordinator reservation");
             }
             case YIELD_OWNER, RETIRE_OWNER -> {
                 var old = original.hasRetireOwner()

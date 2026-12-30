@@ -11,6 +11,8 @@ use crate::{
     state::generation_prefix,
     storage::{CodecError, Cursor},
 };
+pub mod build;
+pub mod publication;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -278,6 +280,7 @@ impl Directory {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
+    pub detail: Option<build::Id>,
     pub name: crate::source::acl::TableIdentity,
     pub catalog_incarnation: String,
     pub catalog_revision: u64,
@@ -286,6 +289,8 @@ pub struct Query {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Observation {
+    pub active: Vec<publication::Head>,
+    pub publication: Option<publication::Published>,
     pub table_uuid: Id,
     pub revision: u64,
     pub rows: Vec<Entry>,

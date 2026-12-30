@@ -54,8 +54,8 @@ public final class ManagedIndexDeclarations {
         }
     }
 
-    public static List<TypedRow> building(UUID id) {
-        return IndexDdlExecutor.buildCreateResult(id.toString(), IndexState.BUILDING);
+    public static List<TypedRow> createResult(UUID id, IndexState state) {
+        return IndexDdlExecutor.buildCreateResult(id.toString(), state);
     }
 
     public static TypedRow show(IndexDescriptor descriptor, boolean status) {

@@ -10,7 +10,7 @@ import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.publication.GenerationManifest;
-import org.pangrova.persistence.generation.api.job.GenerationJobStore;
+import org.pangrova.persistence.generation.api.job.GenerationPageControl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,7 +35,7 @@ public final class TrainingDatasetRetentionMaintenance {
     private static final long VERSION_RECLAIM_NANOS = Duration.ofMillis(250).toNanos();
     private static final long RETRY_BACKOFF_SECONDS = 900;
     private final TrainingDatasetLifecycleStore lifecycle;
-    private final GenerationJobStore jobs;
+    private final GenerationPageControl jobs;
     private final BiConsumer<Version, List<SourceReleaseClaim>> release;
     private final Function<Version, GenerationManifest> manifest;
     private final Reclaimer reclaimer;
@@ -53,14 +53,14 @@ public final class TrainingDatasetRetentionMaintenance {
     }
 
     /** Uses the same durable lifecycle and authorized source and object owners as SQL retirement. */
-    public TrainingDatasetRetentionMaintenance(TrainingDatasetLifecycleStore lifecycle, GenerationJobStore jobs,
+    public TrainingDatasetRetentionMaintenance(TrainingDatasetLifecycleStore lifecycle, GenerationPageControl jobs,
             BiConsumer<Version, List<SourceReleaseClaim>> release, Function<Version, GenerationManifest> manifest,
             Reclaimer reclaimer, Clock clock) {
         this(lifecycle, jobs, release, manifest, reclaimer, clock, System::nanoTime,
                 METADATA_RECLAIM_NANOS, VERSION_RECLAIM_NANOS);
     }
 
-    TrainingDatasetRetentionMaintenance(TrainingDatasetLifecycleStore lifecycle, GenerationJobStore jobs,
+    TrainingDatasetRetentionMaintenance(TrainingDatasetLifecycleStore lifecycle, GenerationPageControl jobs,
             BiConsumer<Version, List<SourceReleaseClaim>> release, Function<Version, GenerationManifest> manifest,
             Reclaimer reclaimer, Clock clock, LongSupplier nanoTime,
             long metadataBudgetNanos, long versionBudgetNanos) {

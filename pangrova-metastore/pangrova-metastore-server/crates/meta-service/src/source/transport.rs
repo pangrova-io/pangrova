@@ -26,14 +26,38 @@ const SELF_ACTOR_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
 const EMBEDDING_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadEmbeddingModels";
+const EVENT_POSTING_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadRealtimeEventPublication";
 const EVENT_SLOT_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadRealtimeEventSlot";
+const LANCE_ORDINARY_SLOT_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadLanceOrdinarySlot";
+const GENERATED_WORK_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadGeneratedWork";
+const TRAINING_DATASET_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadTrainingDataset";
+const FEATURE_CATALOG_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadFeatureCatalog";
+const LANCE_MAINTENANCE_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadLanceMaintenanceSource";
+const LANCE_NAMESPACE_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadLanceNamespace";
+const LANCE_BLOB_ACCEPTANCE_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadLanceBlobAcceptance";
+const LANCE_DECLARATION_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadLanceDeclaration";
 const RUNNING_STREAMS_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadRunningStreams";
 const STREAM_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadStreamDefinitions";
 const SECURITY_AUDIT_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSecurityAudit";
+const GENERATION_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadGeneration";
+const COMPACTION_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCompactionPage";
+const MAINTENANCE_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadTableMaintenance";
 const FILE_REGISTRY_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadFileRegistry";
 const SQL_SESSION_READ_PATH: &str =
@@ -158,11 +182,22 @@ where
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
         let service = match req.uri().path() {
             MUTATE_PATH | RESOLVE_PATH => &mut self.receipt,
-            EMBEDDING_READ_PATH | SECURITY_AUDIT_READ_PATH => &mut self.security_audit,
-            EVENT_SLOT_PATH | RUNNING_STREAMS_PATH | STREAM_READ_PATH => &mut self.stream,
+            EMBEDDING_READ_PATH | SECURITY_AUDIT_READ_PATH | COMPACTION_READ_PATH | MAINTENANCE_READ_PATH => {
+                &mut self.security_audit
+            }
+            EVENT_SLOT_PATH | EVENT_POSTING_PATH | RUNNING_STREAMS_PATH | STREAM_READ_PATH | GENERATED_WORK_PATH
+            | GENERATION_PATH | TRAINING_DATASET_PATH | FEATURE_CATALOG_PATH => {
+                &mut self.stream
+            }
             FILE_REGISTRY_READ_PATH => &mut self.file_registry,
-            SELF_ACTOR_PATH | SQL_SESSION_READ_PATH | QUALITY_RESULT_PATH => &mut self.ordinary,
-            CATALOG_ACL_READ_PATH => &mut self.catalog_acl,
+            SELF_ACTOR_PATH
+            | SQL_SESSION_READ_PATH
+            | QUALITY_RESULT_PATH
+            | LANCE_NAMESPACE_PATH
+            | LANCE_BLOB_ACCEPTANCE_PATH
+            | LANCE_DECLARATION_PATH
+            | LANCE_ORDINARY_SLOT_PATH => &mut self.ordinary,
+            CATALOG_ACL_READ_PATH | LANCE_MAINTENANCE_PATH => &mut self.catalog_acl,
             ICEBERG_INPUT_PATH
             | QUALITY_READ_PATH
             | WRITE_QUALITY_READ_PATH

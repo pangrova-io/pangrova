@@ -26,7 +26,7 @@ import java.util.Optional;
 public final class StageImportChildWriter implements StageImportJobService.ChildWriter {
     private final AcceptedQueryControl queries;
     private final ChildHistory history;
-    private final WriteCommitJournal writes;
+    private final ChildCommits writes;
     private final ExecutionTraceContextFactory traces;
 
     /** An empty result requires confirmed absence of both the original query and its acceptance key. */
@@ -35,13 +35,27 @@ public final class StageImportChildWriter implements StageImportJobService.Child
         Optional<QueryState> observe(String tenant, String childId, QueryAcceptanceRequest request);
     }
 
-    /** Binds normal query admission and durable journals. */
+    /** Read only the original fenced child. Missing and unresolved permit different actions. */
+    public interface ChildCommits {
+        boolean exists(StageImportManifest manifest, String childId, ExecutionAnchor owner);
+        Optional<StageImportStore.SnapshotPublication> accepted(StageImportStore.State state,
+                StageImportStore.StageWriteIntent binding, ExecutionAnchor owner);
+        boolean aborted(StageImportManifest manifest, String childId);
+    }
+
+    /** Binds the exact child history and publication authority to the same admission path. */
     public StageImportChildWriter(AcceptedQueryControl queries, ChildHistory history,
-                                  WriteCommitJournal writes, ExecutionTraceContextFactory traces) {
+            ChildCommits writes, ExecutionTraceContextFactory traces) {
         this.queries = Objects.requireNonNull(queries);
         this.history = Objects.requireNonNull(history);
         this.writes = Objects.requireNonNull(writes);
         this.traces = Objects.requireNonNull(traces);
+    }
+
+    /** Binds normal query admission and durable journals. */
+    public StageImportChildWriter(AcceptedQueryControl queries, ChildHistory history,
+                                  WriteCommitJournal writes, ExecutionTraceContextFactory traces) {
+        this(queries, history, new OriginalJournal(Objects.requireNonNull(writes)), traces);
     }
 
     @Override
@@ -55,7 +69,7 @@ public final class StageImportChildWriter implements StageImportJobService.Child
                 || !binding.rowManifestSha256().equals(plan.rowManifestSha256())) throw denied();
         var permit = StageImportWriteAdmission.permit(binding, manifest.importId(), manifest.sha256(), parent);
         return submitOriginal(manifest, plan, actor, permit, allowSubmission) == StageImportChildObservation.ACCEPTED
-                ? publication(state, binding) : Optional.empty();
+                ? writes.accepted(state, binding, parent) : Optional.empty();
     }
 
 
@@ -82,8 +96,7 @@ public final class StageImportChildWriter implements StageImportJobService.Child
             return StageImportChildObservation.ACCEPTED;
         }
         // A durable write or a running candidate also prevents submitting a second child.
-        if (writes.getReceipt(childId).isPresent()
-                || writes.getEntry(childId).isPresent() || queries.getQueryState(childId).isPresent()
+        if (writes.exists(manifest, childId, permit.parentAnchor()) || queries.getQueryState(childId).isPresent()
                 || !allowSubmission) return StageImportChildObservation.UNRESOLVED;
         var session = new QuerySession(childId, Map.of(), actor, manifest.tenantId(), Optional.empty(),
                 traces.capture(),
@@ -96,24 +109,39 @@ public final class StageImportChildWriter implements StageImportJobService.Child
         return StageImportChildObservation.SUBMITTED;
     }
 
-    private Optional<StageImportStore.SnapshotPublication> publication(StageImportStore.State state,
-            StageImportStore.StageWriteIntent binding) {
-        return writes.getReceipt(binding.childExecutionId()).flatMap(receipt -> {
-            if (receipt.state() != WriteCommitState.COMMITTED) return Optional.empty();
-            var actual = receipt.publication();
-            if (actual == null || actual.outcome() != NativeWriteCommitOutcome.COMMITTED
-                    || !receipt.queryId().equals(binding.childExecutionId())
-                    || !receipt.tenantId().equals(state.manifest().tenantId())
-                    || !receipt.catalogName().equals(binding.catalogName())
-                    || !receipt.tableName().equals(binding.schemaName() + "." + binding.tableName())
-                    || !"INSERT".equals(receipt.writeMode()) || receipt.copyWrite() || receipt.cdcWrite()
-                    || receipt.baseSnapshotId() != binding.baseVersion()
-                    || actual.publishedVersion() != Math.addExact(binding.baseVersion(), 1)) throw denied();
-            // V160 independently verifies accepted source identity and exact durable commit/current authority.
-            return Optional.of(new StageImportStore.SnapshotPublication(binding.destinationTableId(),
-                    actual.publishedVersion(), receipt.commitFingerprint(), state.manifest().sha256(),
-                    HexFormat.of().formatHex(actual.manifestSha256())));
-        });
+    private record OriginalJournal(WriteCommitJournal writes) implements ChildCommits {
+        @Override
+        public boolean exists(StageImportManifest manifest, String childId, ExecutionAnchor owner) {
+            return writes.getReceipt(childId).isPresent() || writes.getEntry(childId).isPresent();
+        }
+
+        @Override
+        public boolean aborted(StageImportManifest manifest, String id) {
+            return writes.getReceipt(id).filter(receipt -> receipt.queryId().equals(id)
+                    && receipt.tenantId().equals(manifest.tenantId())
+                    && receipt.state() == WriteCommitState.ABORTED).isPresent();
+        }
+
+        @Override
+        public Optional<StageImportStore.SnapshotPublication> accepted(StageImportStore.State state,
+                StageImportStore.StageWriteIntent binding, ExecutionAnchor owner) {
+            return writes.getReceipt(binding.childExecutionId()).flatMap(receipt -> {
+                if (receipt.state() != WriteCommitState.COMMITTED) return Optional.empty();
+                var actual = receipt.publication();
+                if (actual == null || actual.outcome() != NativeWriteCommitOutcome.COMMITTED
+                        || !receipt.queryId().equals(binding.childExecutionId())
+                        || !receipt.tenantId().equals(state.manifest().tenantId())
+                        || !receipt.catalogName().equals(binding.catalogName())
+                        || !receipt.tableName().equals(binding.schemaName() + "." + binding.tableName())
+                        || !"INSERT".equals(receipt.writeMode()) || receipt.copyWrite() || receipt.cdcWrite()
+                        || receipt.baseSnapshotId() != binding.baseVersion()
+                        || actual.publishedVersion() != Math.addExact(binding.baseVersion(), 1)) throw denied();
+                // V160 independently verifies accepted source identity and exact durable commit/current authority.
+                return Optional.of(new StageImportStore.SnapshotPublication(binding.destinationTableId(),
+                        actual.publishedVersion(), receipt.commitFingerprint(), state.manifest().sha256(),
+                        HexFormat.of().formatHex(actual.manifestSha256())));
+            });
+        }
     }
 
     @Override
@@ -127,12 +155,10 @@ public final class StageImportChildWriter implements StageImportJobService.Child
         var request = original(manifest, id, binding.sqlSha256(), binding.rowManifestSha256());
         var status = history.observe(manifest.tenantId(), id, request);
         return status.filter(state -> state == QueryState.FAILED || state == QueryState.CANCELLED).isPresent()
-                || writes.getReceipt(id).filter(receipt -> receipt.queryId().equals(id)
-                        && receipt.tenantId().equals(manifest.tenantId())
-                        && receipt.state() == WriteCommitState.ABORTED).isPresent();
+                || writes.aborted(manifest, id);
     }
 
-    private static QueryAcceptanceRequest original(StageImportManifest manifest, String childId,
+    static QueryAcceptanceRequest original(StageImportManifest manifest, String childId,
             String sqlSha256, String rowManifestSha256) {
         if (!StageImportRows.childExecutionId(manifest.importId()).equals(childId)) throw denied();
         return new QueryAcceptanceRequest(manifest.principal(),

@@ -6,7 +6,7 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
-import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.metastore.client.LanceDeclarationClient.BlobAcceptance;
 import org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -15,9 +15,6 @@ import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmi
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.parser.syntax.AntlrSqlParser;
-import org.pangrova.persistence.query.api.commit.WriteCommitReceipt;
-import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryDispatchOutcome;
@@ -181,7 +178,7 @@ public final class ManagedBlobQualificationMain {
         // from fragment names or reconstructed from a test-side raw URI.
         var mediaSource = receipt(bootstrap, caller, appended, 2, 1);
         var selected = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell(
-                "payload", mediaSource.partitionId(), 0, 1, acceptedFieldId(bootstrap, appended.commitFingerprint(), 2),
+                "payload", mediaSource.partitionId(), 0, 1, acceptedFieldId(bootstrap, caller, appended.commitFingerprint(), 2),
                 0, MEDIA_BYTES);
         var referenced = submitWrite(bootstrap, caller, input.tenant(), 3, Optional.of(selected));
         // Reopen both earlier immutable versions *after* the retained-input publication.
@@ -239,30 +236,37 @@ public final class ManagedBlobQualificationMain {
                 || !expected.tenant().equals(input.tenant())) {
             throw new IllegalArgumentException("Original genesis continuation requires its actual private definition");
         }
-        try (var db = bootstrap.metadataDataSource().getConnection(); var query = db.prepareStatement("""
-                SELECT h.catalog_incarnation,d.revision,h.tenant_id,h.table_id,h.generation,h.revision,
-                       h.dataset_uri,encode(h.schema_sha256,'hex'),h.visible_version,h.row_count,
-                       (SELECT count(*) FROM managed_source_publications p
-                        WHERE p.catalog_name=h.catalog_name AND p.catalog_incarnation=h.catalog_incarnation
-                          AND p.tenant_id=h.tenant_id AND p.table_id=h.table_id AND p.generation=h.generation)
-                  FROM managed_source_heads h JOIN catalog_definitions d
-                    ON d.name=h.catalog_name AND d.incarnation_id=h.catalog_incarnation AND d.state='ACTIVE'
-                 WHERE h.catalog_name=? AND h.schema_name=? AND h.table_name=? AND h.tenant_id=?
-                """)) {
-            query.setString(1, CATALOG);
-            query.setString(2, SCHEMA);
-            query.setString(3, TABLE);
-            query.setString(4, input.tenant());
-            try (var row = query.executeQuery()) {
-                if (!row.next()) throw new IllegalStateException("Original genesis definition disappeared");
-                var actual = new GenesisDefinition(row.getString(1), row.getLong(2), row.getString(3), row.getString(4),
-                        row.getLong(5), row.getLong(6), row.getString(7), row.getString(8));
-                if (!actual.equals(expected) || row.getLong(9) != 0 || row.getLong(10) != 0
-                        || row.getLong(11) != 0 || row.next()) {
-                    throw new IllegalStateException("Original genesis continuation differs from its exact empty head");
-                }
-            }
+        var original = selectedHead(bootstrap, input);
+        var head = original.head();
+        var actual = new GenesisDefinition(original.catalog(), original.revision(), input.tenant(), head.physicalId(),
+                head.generation(), head.revision(), head.uri(), HexFormat.of().formatHex(head.schema().toByteArray()));
+        if (!expected.equals(actual) || head.version() != 0 || head.rows() != 0 || head.parent().isPresent()) {
+            throw new IllegalStateException("Original genesis continuation differs from its exact empty head");
         }
+    }
+
+    private record Selected(String catalog, long revision, org.pangrova.metastore.client.LanceDeclarationClient.Observed head) {}
+
+    private static Selected selectedHead(CoordinatorBootstrap bootstrap, Input input) {
+        var runtime = bootstrap.metaRuntime();
+        var access = new CoordinatorMetaCatalogAuthority(runtime).read(input.actor());
+        var descriptor = bootstrap.getMetadataBootstrap().catalogRegistry().getCatalog(CATALOG).getDescriptor();
+        var catalog = access.catalog(CATALOG).filter(snapshot -> snapshot.matches(descriptor)).orElseThrow();
+        if (!input.tenant().equals(access.tenant()) || !input.actor().principal().equals(access.principal())
+                || !"lance".equals(descriptor.provider())) {
+            throw new SecurityException("Blob qualification actor, tenant or catalog changed");
+        }
+        var target = new org.pangrova.metastore.client.LanceDeclarationClient.Name(access.tenant(), access.principal(),
+                access.revision(), CATALOG, catalog.incarnationId(), catalog.revision(), SCHEMA, TABLE);
+        var head = runtime.sourcePublicationAuthority().lanceDeclarations().read(runtime.sourceActor(access.deadline()),
+                target, access.deadline(), access.workflow());
+        if (!catalog.matches(bootstrap.getMetadataBootstrap().catalogRegistry().getCatalog(CATALOG).getDescriptor())
+                || !head.storageScope().equals(org.pangrova.coordinator.metadata.OrdinaryPublicationStorage
+                        .declarationScope(descriptor, head.uri()))) {
+            throw new SecurityException("Blob qualification storage deployment changed");
+        }
+        access.requireLive();
+        return new Selected(catalog.incarnationId(), catalog.revision(), head);
     }
 
     private static void continueExtentFixture(CoordinatorBootstrap bootstrap, Path directory, Input input,
@@ -272,35 +276,16 @@ public final class ManagedBlobQualificationMain {
         }
         var continuation = JsonMapperFactory.shared().readValue(
                 directory.resolve("extent-continuation.json").toFile(), ExtentContinuation.class);
-        try (var db = bootstrap.metadataDataSource().getConnection(); var query = db.prepareStatement("""
-                SELECT p.published_version,p.row_count,p.dataset_uri
-                  FROM managed_source_publications p JOIN managed_source_heads h
-                    ON h.catalog_name=p.catalog_name AND h.catalog_incarnation=p.catalog_incarnation
-                   AND h.tenant_id=p.tenant_id AND h.schema_name=p.schema_name AND h.table_name=p.table_name
-                   AND h.table_id=p.table_id AND h.generation=p.generation AND h.dataset_uri=p.dataset_uri
-                   AND h.schema_sha256=p.schema_sha256 AND h.visible_version=p.published_version
-                   AND h.row_count=p.row_count
-                 WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.tenant_id=? AND p.catalog_name=?
-                   AND p.schema_name=? AND p.table_name=?
-                """)) {
-            query.setString(1, continuation.parentFingerprint());
-            query.setString(2, input.tenant());
-            query.setString(3, CATALOG);
-            query.setString(4, SCHEMA);
-            query.setString(5, TABLE);
-            try (var row = query.executeQuery()) {
-                if (!row.next() || row.getInt(1) != continuation.parentVersion()
-                        || row.getInt(2) != continuation.parentVersion() || !row.getString(3).startsWith("oss://")
-                        || row.next()) {
-                    throw new IllegalStateException("Continuation has no original exact accepted OSS head");
-                }
-            }
+        var head = acceptance(bootstrap, caller, continuation.parentVersion(), Optional.empty(),
+                Optional.of(continuation.parentFingerprint()));
+        if (!head.currentHead() || !head.uri().startsWith("oss://")) {
+            throw new IllegalStateException("Continuation has no original exact accepted OSS head");
         }
         Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell> media =
                 continuation.heldMedia()
                         ? Optional.of(new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell(
                                 "payload", 0, 0, 0,
-                                acceptedFieldId(bootstrap, continuation.parentFingerprint(), continuation.parentVersion()),
+                                head.fieldId(),
                                 HELD_OSS_OFFSET, HELD_OSS_BYTES))
                         : Optional.empty();
         var next = submitWrite(bootstrap, caller, input.tenant(), continuation.parentVersion() + 1, media);
@@ -310,7 +295,7 @@ public final class ManagedBlobQualificationMain {
         Files.move(staged, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
-    private static WriteCommitReceipt submitWrite(CoordinatorBootstrap bootstrap, QuerySession caller,
+    private static BlobAcceptance submitWrite(CoordinatorBootstrap bootstrap, QuerySession caller,
             String tenant, int version,
             Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell> media)
             throws Exception {
@@ -333,16 +318,10 @@ public final class ManagedBlobQualificationMain {
         if (queries.getQueryStateWithJournalFallback(queryId).orElseThrow() != QueryState.FINISHED) {
             throw new IllegalStateException("Original Blob write failed: " + queryId);
         }
-        var journal = new JdbcWriteCommitJournal(bootstrap.metadataDataSource());
-        var entry = journal.getReceipt(queryId).orElseThrow();
-        if (entry.state() != WriteCommitState.COMMITTED || entry.publication() == null
-                || entry.publication().publishedVersion() != version) {
-            throw new IllegalStateException("Original Blob write has no actual committed publication");
-        }
-        return entry;
+        return acceptance(bootstrap, caller, version, Optional.of(queryId), Optional.empty());
     }
 
-    private static Receipt receipt(CoordinatorBootstrap bootstrap, QuerySession caller, WriteCommitReceipt entry,
+    private static Receipt receipt(CoordinatorBootstrap bootstrap, QuerySession caller, BlobAcceptance entry,
             int version, int row) throws Exception {
         var read = readRetainedBlob(bootstrap, caller, entry.commitFingerprint(), version, row);
         return new Receipt(entry.queryId(), entry.commitFingerprint(), read.owner(), read.payload().bytes(),
@@ -353,7 +332,7 @@ public final class ManagedBlobQualificationMain {
 
     private static RetainedRead readRetainedBlob(CoordinatorBootstrap bootstrap, QuerySession caller,
             String fingerprint, int version, int row) throws Exception {
-        int fieldId = acceptedFieldId(bootstrap, fingerprint, version);
+        int fieldId = acceptedFieldId(bootstrap, caller, fingerprint, version);
         String id = UUID.randomUUID().toString();
         var result = new AtomicReference<RetainedRead>();
         String select = "SELECT payload FROM " + CATALOG + "." + SCHEMA + "." + TABLE;
@@ -437,26 +416,35 @@ public final class ManagedBlobQualificationMain {
         return new RetainedRead(owner.indexId(), media);
     }
 
-    private static int acceptedFieldId(CoordinatorBootstrap bootstrap, String fingerprint, int version)
-            throws Exception {
-        try (var connection = bootstrap.metadataDataSource().getConnection();
-                var query = connection.prepareStatement("""
-                        SELECT b.inventory_bytes FROM managed_lance_blob_stages b
-                        JOIN managed_source_publications p USING(fingerprint)
-                        WHERE b.fingerprint=? AND p.state='ACCEPTED'
-                        """)) {
-            query.setString(1, fingerprint);
-            try (var row = query.executeQuery()) {
-                if (!row.next()) throw new IllegalStateException("Accepted Blob inventory is absent");
-                var inventory = LanceBlobStageInventory.parseFrom(row.getBytes(1));
-                if (inventory.getBlobFieldIdsCount() != 1 || inventory.getBlobFieldIds(0) < 0
-                        || inventory.getVersion() != version || inventory.getRows() != version
-                        || row.next()) {
-                    throw new IllegalStateException("Retained Blob fixture lacks the exact accepted SDK field");
-                }
-                return inventory.getBlobFieldIds(0);
-            }
+    private static int acceptedFieldId(CoordinatorBootstrap bootstrap, QuerySession caller,
+            String fingerprint, int version) {
+        return acceptance(bootstrap, caller, version, Optional.empty(), Optional.of(fingerprint)).fieldId();
+    }
+
+    private static BlobAcceptance acceptance(CoordinatorBootstrap bootstrap, QuerySession caller, int version,
+            Optional<String> execution, Optional<String> fingerprint) {
+        var runtime = bootstrap.metaRuntime();
+        var access = new CoordinatorMetaCatalogAuthority(runtime).read(caller.userIdentity());
+        var registry = bootstrap.getMetadataBootstrap().catalogRegistry();
+        var descriptor = registry.getCatalog(CATALOG).getDescriptor();
+        var catalog = access.catalog(CATALOG).filter(snapshot -> snapshot.matches(descriptor)).orElseThrow();
+        if (!caller.tenantId().equals(access.tenant()) || !caller.userIdentity().principal().equals(access.principal())
+                || !"lance".equals(descriptor.provider())) {
+            throw new SecurityException("Original Blob actor, tenant or deployment changed");
         }
+        var target = new org.pangrova.metastore.client.LanceDeclarationClient.Name(access.tenant(), access.principal(),
+                access.revision(), CATALOG, catalog.incarnationId(), catalog.revision(), SCHEMA, TABLE);
+        var receipt = runtime.sourcePublicationAuthority().lanceDeclarations().acceptedBlob(
+                runtime.sourceActor(access.deadline()), target, version, execution, fingerprint,
+                access.deadline(), access.workflow());
+        if (!catalog.matches(registry.getCatalog(CATALOG).getDescriptor()) || receipt.rows() != version
+                || receipt.version() != version || receipt.fieldId() < 0
+                || !receipt.storageScope().equals(org.pangrova.coordinator.metadata.OrdinaryPublicationStorage
+                        .declarationScope(descriptor, receipt.uri()))) {
+            throw new IllegalStateException("Retained Blob fixture lacks the exact accepted SDK field");
+        }
+        access.requireLive();
+        return receipt;
     }
 
     private static void createDefinition(CoordinatorBootstrap bootstrap, QuerySession caller,

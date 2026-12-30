@@ -100,11 +100,20 @@ public final class StageSplitFetcher {
         var sources = sourcePlan.descriptors();
         if (sources.stream().anyMatch(source -> source.relationAuthority().selected().isPresent())) {
             if (sources.size() != 1 || materialization.isPresent() || writeMode != null || filter != null
-                    || !overrides.equals(session.sourceSnapshots())
-                    || fileGranularity != FileGranularity.WHOLE_OBJECT) {
+                    || !overrides.equals(session.sourceSnapshots()) || fileGranularity == null) {
                 throw new SecurityException("Selected table reads require one exact whole-file source");
             }
             var prepared = splitSource.prepareSelected(sources.get(0), session);
+            // BYTE_RANGES denotes consumer capability. A selected Iceberg file remains one whole object
+            // even when the exchange has several physical producers.
+            if (fileGranularity == FileGranularity.BYTE_RANGES) {
+                var split = prepared.split().data();
+                if (!split.hasIcebergExactTableRoot() || split.getStartOffset() != 0
+                        || split.getLength() != org.pangrova.protocol.source.ExactSourceReadContract
+                                .require(split).sizeBytes()) {
+                    throw new SecurityException("Selected exchange scan lost the complete Iceberg object");
+                }
+            }
             sourcePlan.requireCurrent();
             return new FetchedSplits(List.of(prepared.split()), sourcePlan, false, Optional.of(prepared));
         }

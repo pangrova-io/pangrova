@@ -159,6 +159,11 @@ pub(super) fn mutation(
             old: old(v.expected)?,
             domain_id: v.domain_id,
         },
+        A::RecoverCoordinatorWork(v) => ExecutionAction::RecoverCoordinatorWork {
+            old: old(v.expected)?,
+            domain_id: v.domain_id,
+            reservation_operation_id: v.reservation_operation_id,
+        },
         A::RetireOwner(v) => ExecutionAction::Retire {
             old: old(v.expected)?,
         },
@@ -253,6 +258,10 @@ pub(super) fn receipt(
     if v.encode(1024 * 1024).is_err() {
         return Err(ReadFailure::Unavailable);
     }
+    let publication_revision = match &v.outcome {
+        ExecutionOwnerOutcome::Anchor { publication_revision, .. } => *publication_revision,
+        _ => None,
+    };
     use wire::execution_owner_mutation_receipt::Outcome;
     let outcome = match v.outcome {
         ExecutionOwnerOutcome::ScheduledQuality { closed, next } => {
@@ -275,6 +284,7 @@ pub(super) fn receipt(
             coordinator_work,
             quality_parent,
             query_tenant,
+            ..
         } => Outcome::Anchor(ownership(AnchorState {
             anchor,
             version: anchor_version,
@@ -306,6 +316,7 @@ pub(super) fn receipt(
         intent_sha256: v.intent_sha256.to_vec(),
         original_deadline: Some(wire_time(v.absolute_deadline)),
         applied_revision: Some(v.applied_revision),
+        publication_revision,
         owner: Some(wire_coordinator_fence(v.owner)),
         outcome: Some(outcome),
     };
@@ -455,6 +466,7 @@ mod bulk_wire_tests {
                 anchor: anchors[0].clone(),
                 quality_parent: None,
                 query_tenant: Some("tenant".into()),
+                publication_revision: None,
                 coordinator_work: Some(CoordinatorWork {
                     token: anchors[0].fencing_token,
                     domain_id: "12345678-1234-4234-9234-123456789abc".into(),

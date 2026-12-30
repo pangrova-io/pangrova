@@ -15,7 +15,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
-import javax.sql.DataSource;
 
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import com.sun.net.httpserver.HttpExchange;
@@ -40,19 +39,10 @@ import org.pangrova.file.worker.WorkerFileClient;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.file.postgresql.directory.JdbcFileDirectoryIndex;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
-import org.pangrova.security.api.authorization.FileSpaceAccessControl;
-import org.pangrova.security.api.enums.TenantRole;
-import org.pangrova.security.api.enums.TenantStatus;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.security.api.tenant.ResourceQuota;
-import org.pangrova.security.api.tenant.Tenant;
+import org.pangrova.persistence.file.api.directory.FileDirectoryIndex;
+import org.pangrova.server.coordinator.bootstrap.MetaFileFixture;
 import org.pangrova.testing.testkit.E2ETest;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
@@ -63,47 +53,36 @@ import org.pangrova.worker.http.endpoint.WorkerExceptionMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** A real SDK, Worker HTTP, Coordinator issuer/refresh and PostgreSQL publication over an isolated OSS TLS fixture. */
+/** A real SDK, Worker HTTP, Coordinator issuer/refresh and Meta publication over an isolated OSS TLS fixture. */
 @E2ETest
 class OssStageDirectoryRefreshIntegrationTest {
     private static final String SECRET = "directory-refresh-integration";
-    private static final UserIdentity USER = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant-a"),
+    private static final UserIdentity USER = new UserIdentity("lake-owner", Set.of(), Map.of("tenant_id", "tenant-a"),
             Instant.EPOCH);
 
     @TempDir Path directory;
 
     @Test
     void listsEveryOpaquePageAndPublishesFullThenScopedDirectoryGenerations() throws Exception {
-        verify(MigratedPostgres.create(), directory);
-    }
-
-    static void verify(DataSource source, Path directory) throws Exception {
-        var registry = new JdbcFileSpaceRegistry(source);
-        var profiles = new JdbcStorageProfileRegistry(source);
-        var tenants = new JdbcTenantStore(source);
-        tenants.createTenant(new Tenant("tenant-a", "Directory tenant", TenantStatus.ACTIVE,
-                new ResourceQuota(0, 0, 0, 0, 0, 0, 0, 0), List.of(), List.of(), "", Map.of(), Instant.EPOCH,
-                "fixture"));
-        tenants.addUserToTenant("tenant-a", USER.principal(), TenantRole.MEMBER);
-        var authority = new JdbcFileSpaceAuthority(source, tenants);
-        var authorization = new FileSpaceAccessControl() {
-            @Override public void checkCanManageStage(UserIdentity user, String catalog, String schema, String name) {}
-            @Override public void checkCanReadStage(UserIdentity user, String catalog, String schema, String name) {}
-            @Override public void checkCanUseStage(UserIdentity user, String catalog, String schema, String name) {}
-        };
-        var index = new JdbcFileDirectoryIndex(source);
-        try (var tls = new TestTlsAuthority(directory);
+        try (var meta = MetaFileFixture.spaces(directory);
+                var tls = new TestTlsAuthority(directory);
                 var oss = new PagedOssDirectory(tls);
                 var resource = new FileSpaceFileResource(new ObjectStoreAccessorFactory(List.of(
                         new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("test-id", "test-secret"),
                                 TestHttpsEndpoint.trustContext(tls.root())))), SECRET, event -> {})) {
-            profiles.createIfAbsent(new StorageProfile("files", StorageType.OSS, "test-bucket", "files",
-                    oss.endpoint(), "cn-hangzhou", Map.of(), Map.of("path-style-access", "true")));
-            var stage = registry.create(new FileSpaceDefinition(FileSpaceType.STAGE, "media", "raw", "landing",
-                    true, "files", "oss://test-bucket/files", true, "", USER.principal()), false);
             Server worker = server(resource);
             try {
                 worker.start();
+                meta.startControlPlane(EmbeddedHttpServerFactory.getPort(worker));
+                var registry = meta.spaces();
+                var profiles = meta.profiles();
+                var authority = meta.subjects();
+                var authorization = meta.authorization();
+                var index = meta.directory(USER);
+                profiles.createIfAbsent(new StorageProfile("files", StorageType.OSS, "test-bucket", "files",
+                        oss.endpoint(), "cn-hangzhou", Map.of(), Map.of("path-style-access", "true")));
+                var stage = registry.create(new FileSpaceDefinition(FileSpaceType.STAGE, "media", "raw", "landing",
+                        true, "files", "oss://test-bucket/files", true, "", USER.principal()), false);
                 String endpoint = "http://127.0.0.1:" + EmbeddedHttpServerFactory.getPort(worker);
                 var access = new FileSpaceAccessService(registry, profiles, authorization,
                         FileSpaceAccessService.FileSpaceAccessContext.of("", () -> List.of(endpoint),
@@ -125,7 +104,7 @@ class OssStageDirectoryRefreshIntegrationTest {
                 assertThat(first).extracting(FileStat::size).containsExactly(11L, 19L, 5L);
                 assertThat(first).allSatisfy(file -> assertThat(file.immutableVersionId()).isNull());
 
-                try (var retained = PostgresDirectorySnapshot.open(source, original, 1,
+                try (var retained = MetaDirectorySnapshot.open(index, original, 1,
                         Instant.now().plusSeconds(30))) {
                     assertThat(retained.nextPage()).containsExactly(first.get(0));
                     oss.requests.clear();
@@ -143,7 +122,7 @@ class OssStageDirectoryRefreshIntegrationTest {
                     var latest = index.page(stage, null, 1000);
                     assertThat(latest).extracting(FileStat::path).containsExactly("images/c.jpg", "root.txt");
                     assertThat(latest).extracting(FileStat::size).containsExactly(23L, 5L);
-                    verifyReopened(source, revised, latest);
+                    verifyReopened(meta.directory(USER), revised, latest);
                 }
             } finally {
                 worker.stop();
@@ -151,9 +130,9 @@ class OssStageDirectoryRefreshIntegrationTest {
         }
     }
 
-    private static void verifyReopened(DataSource source, FileDirectoryReference reference,
+    private static void verifyReopened(FileDirectoryIndex source, FileDirectoryReference reference,
             List<FileStat> expected) {
-        try (var reopened = PostgresDirectorySnapshot.open(source, reference, 1,
+        try (var reopened = MetaDirectorySnapshot.open(source, reference, 1,
                 Instant.now().plusSeconds(30))) {
             for (FileStat file : expected) {
                 assertThat(reopened.nextPage()).containsExactly(file);

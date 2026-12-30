@@ -82,7 +82,7 @@ class ControlPlaneResultTransportBootstrapTest {
                 authority.root(), "localhost") : null;
         var config = new CoordinatorBootstrapConfig(defaults.core(), defaults.featureFlags(), defaults.query(),
                 new CoordinatorBootstrapConfig.TransportConfig(0, 16 * 1024 * 1024, "localhost", tls),
-                defaults.workerHealth(), null, null, null);
+                defaults.workerHealth(), null, null);
         var scheduler = ManagedExecutorFactory.newSingleThreadScheduledExecutor("control-transport-test");
         ControlPlaneResultTransportBootstrap.Started started = null;
         try {

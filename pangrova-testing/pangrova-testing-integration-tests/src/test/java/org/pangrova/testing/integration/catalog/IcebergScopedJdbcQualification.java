@@ -14,7 +14,6 @@ import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.TypedRow;
 import org.slf4j.Logger;
@@ -44,9 +43,7 @@ public final class IcebergScopedJdbcQualification {
         if (args.length != 2) throw new IllegalArgumentException("Expected installed plugin root and fresh scratch path");
         Path plugins = Path.of(args[0]).toRealPath();
         Path scratch = Files.createDirectory(Path.of(args[1]));
-        String url = System.getenv("PANGROVA_TEST_PG_URL");
-        var db = url == null ? MigratedPostgres.create() : MigratedPostgres.create(url,
-                System.getenv("PANGROVA_TEST_PG_USER"), System.getenv("PANGROVA_TEST_PG_PASSWORD"));
+        var db = ExternalIcebergCatalog.open();
         exercise(db, scratch, plugins);
         LOG.info("event=isolated_iceberg_jdbc_qualified catalogs=4 independentLoaders=2 privateDriverRegistered=false");
     }
@@ -128,11 +125,9 @@ public final class IcebergScopedJdbcQualification {
             properties.put("jdbc.schema-version", "V1");
             properties.put("jdbc.currentSchema", connection.getSchema());
         }
-        String password = System.getenv("PANGROVA_TEST_PG_PASSWORD");
         if (db instanceof org.postgresql.ds.PGSimpleDataSource pg && pg.getPassword() != null) {
-            password = pg.getPassword();
+            properties.put("jdbc.password", pg.getPassword());
         }
-        if (password != null) properties.put("jdbc.password", password);
         var descriptor = factory.sealForPublication(new CatalogDescriptor(name, CatalogType.CONNECTOR, "iceberg",
                 CatalogState.ACTIVE, properties, "", Set.of("fixture")));
         var handle = factory.create(descriptor);

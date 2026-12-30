@@ -334,6 +334,21 @@ final class MetaQueryJournalPublisher {
                 selected.requireCurrent(), deadline, freeze, selected.workflow());
     }
 
+    ScheduledEvent publishCdc(SourceIssuerIntentCodec.Owner subject, SourceIssuerIntentCodec.ScheduledCdc origin,
+            ExecutionAnchor anchor, CoordinatorProcessFence holder, Runnable current) {
+        if (!holder.equals(authorities.process().currentProcessFence())
+                || !origin.queryId(subject.tenant()).equals(anchor.executionId())) {
+            throw new SecurityException("CDC execution process changed");
+        }
+        var key = origin.key(subject.tenant());
+        var scoped = SourceIssuerIntentCodec.scopedRequestCommitment(subject, origin, key);
+        var request = new QueryAcceptanceRequest(subject.principal(), key, scoped, null, false);
+        var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), anchor.expiresAt());
+        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        return publishSessionless(subject, origin, key, request, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
+                current, deadline, anchor.expiresAt(), workflow);
+    }
+
     private ScheduledEvent publishSessionless(SourceIssuerIntentCodec.Owner subject,
             SourceIssuerIntentCodec.QueryOrigin origin, String rawFingerprint, QueryAcceptanceRequest request,
             ExecutionAnchor anchor, long retentionMs, Runnable requireCurrent, Instant deadline,
@@ -398,15 +413,20 @@ final class MetaQueryJournalPublisher {
                 Optional.of(recordedState(accepted.record())));
     }
 
-    /** An old execution id and the stable acceptance key must both be absent before a Stage child may start. */
-    Optional<QueryState> stageChild(String tenant, String queryId, QueryAcceptanceRequest request) {
-        if (!request.explicitKey() || request.ownerEndpoint() != null) {
+    static QueryAcceptanceRequest stageRequest(SourceIssuerIntentCodec.Owner subject, QueryAcceptanceRequest request) {
+        if (!request.explicitKey() || request.ownerEndpoint() != null
+                || !subject.principal().equals(request.principal())) {
             throw new QueryRejectedException("Expected a stable Stage child key without a routing ticket");
         }
-        var subject = new SourceIssuerIntentCodec.Owner(tenant, request.principal());
-        var scoped = new QueryAcceptanceRequest(request.principal(), request.idempotencyKeyDigest(),
+        return new QueryAcceptanceRequest(request.principal(), request.idempotencyKeyDigest(),
                 SourceIssuerIntentCodec.scopedRequestCommitment(subject, new SourceIssuerIntentCodec.Ordinary(),
                         request.requestFingerprint()));
+    }
+
+    /** An old execution id and the stable acceptance key must both be absent before a Stage child may start. */
+    Optional<QueryState> stageChild(String tenant, String queryId, QueryAcceptanceRequest request) {
+        var subject = new SourceIssuerIntentCodec.Owner(tenant, request.principal());
+        var scoped = stageRequest(subject, request);
         var state = readHistory(queryId, request.principal(), tenant, HistoryPurpose.STAGE_CHILD,
                 (accepted, actor, selected) -> Optional.of(requireStageChild(
                         accepted.record(), queryId, subject, scoped)));
@@ -525,17 +545,22 @@ final class MetaQueryJournalPublisher {
     /** A committed CAS can precede its query terminal. Verify both originals before confirming it. */
     Optional<QueryJournalWrite> resolveWrite(WriteQualityRules.Original original, Instant deadline,
             MetaCallDeadline workflow) throws IOException {
-        var issuer = authorities.issuer();
         var subject = new SourceIssuerIntentCodec.Owner(original.scope().tenant(), original.scope().principal());
+        return resolveWrite(subject, original.owner(), original.acceptanceSha256(), deadline, workflow);
+    }
+
+    Optional<QueryJournalWrite> resolveWrite(SourceIssuerIntentCodec.Owner subject, DdlOwner owner,
+            String acceptance, Instant deadline, MetaCallDeadline workflow) throws IOException {
+        var issuer = authorities.issuer();
         var provider = authorities.providerJournal();
         authorities.requireExistingExecution().accept(workflow);
         var actor = provider.currentProviderActor(deadline, workflow);
         var selected = authorities.issuerJournal().readQueryHistory(issuer, subject,
-                original.owner().anchor().executionId(), issuer.currentIssuerActor(deadline, workflow),
+                owner.anchor().executionId(), issuer.currentIssuerActor(deadline, workflow),
                 provider, actor, deadline, workflow);
         if (!(selected instanceof VerifiedAcceptance accepted)
-                || !accepted.record().owner().equals(historicalOwner(original.owner()))
-                || !accepted.record().accepted().acceptanceSha256().equals(original.acceptanceSha256())
+                || !accepted.record().owner().equals(historicalOwner(owner))
+                || !accepted.record().accepted().acceptanceSha256().equals(acceptance)
                 || accepted.committedWrite(workflow).isEmpty()) {
             return Optional.empty();
         }

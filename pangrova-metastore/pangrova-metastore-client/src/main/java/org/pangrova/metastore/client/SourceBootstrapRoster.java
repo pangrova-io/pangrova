@@ -65,6 +65,7 @@ final class SourceBootstrapRoster {
     private static final int SESSION_ROSTER_TAG = 36;
     private static final int ACL_MEMBERSHIP_TAG = 2;
     private static final int ACL_REVISION_TAG = 6;
+    private static final int ACL_PAIMON_READ_TAG = 12;
     private static final int ACL_ICEBERG_READ_TAG = 7;
     private static final int ACL_GENERATED_WRITE_TAG = 11;
     private static final int MAX_READ_COLUMNS = 1024;
@@ -146,6 +147,31 @@ final class SourceBootstrapRoster {
         key.writeBytes(new byte[] {ACL_TAG, 1});
         frame(key, SOURCE_SCOPE.toByteArray());
         frame(key, identity.toByteArray());
+        return new Row(key.toByteArray(), value, 1, false);
+    }
+
+    /** Only CREATE may claim this exact declaration. A later table cannot inherit the raw-read policy. */
+    static Row aclPaimonRead(String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, long catalogRevision, String fingerprint, ReadSubject subject) {
+        if (catalogRevision <= 0 || ZERO_DIGEST.equals(fingerprint)) {
+            throw new IllegalArgumentException("Invalid Paimon catalog revision or schema fingerprint");
+        }
+        var payload = new ByteArrayOutputStream();
+        payload.write(ACL_PAIMON_READ_TAG);
+        for (String value : List.of(tenant, catalog, schema, table, catalogIncarnation)) {
+            frame(payload, policyName(value));
+        }
+        var key = new ByteArrayOutputStream();
+        key.writeBytes(new byte[] {ACL_TAG, 1});
+        frame(key, SOURCE_SCOPE.toByteArray());
+        frame(key, payload.toByteArray());
+        writeU64(payload, catalogRevision);
+        frame(payload, utf8(subject.principal()));
+        writeU64(payload, subject.authorizationRevision());
+        texts(payload, subject.directRoles());
+        payload.writeBytes(SourceCatalogIntentCodec.digestBytes(fingerprint));
+        payload.write(0);
+        byte[] value = envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, payload.toByteArray());
         return new Row(key.toByteArray(), value, 1, false);
     }
 
@@ -413,11 +439,11 @@ final class SourceBootstrapRoster {
         frame(key, SOURCE_SCOPE.toByteArray());
         try (var in = new DataInputStream(new ByteArrayInputStream(raw, start, length))) {
             int tag = in.readUnsignedByte();
-            if (tag == ACL_ICEBERG_READ_TAG || tag == ACL_GENERATED_WRITE_TAG) {
-                Row original = readIcebergPolicy(in, tag == ACL_GENERATED_WRITE_TAG);
+            if (tag == ACL_ICEBERG_READ_TAG || tag == ACL_GENERATED_WRITE_TAG || tag == ACL_PAIMON_READ_TAG) {
+                Row original = readTablePolicy(in, tag);
                 if (in.read() != -1 || !Arrays.equals(relative, original.relativeKey())
                         || !Arrays.equals(raw, original.value())) {
-                    throw new IllegalArgumentException("Iceberg read policy differs from original");
+                    throw new IllegalArgumentException("Table read policy differs from original");
                 }
                 return;
             }
@@ -458,14 +484,16 @@ final class SourceBootstrapRoster {
         }
     }
 
-    private static Row readIcebergPolicy(DataInputStream in, boolean write) throws IOException {
+    private static Row readTablePolicy(DataInputStream in, int tag) throws IOException {
+        boolean write = tag == ACL_GENERATED_WRITE_TAG;
+        boolean paimon = tag == ACL_PAIMON_READ_TAG;
         String tenant = CatalogCellVerifier.text(in);
         String catalog = CatalogCellVerifier.text(in);
         String schema = CatalogCellVerifier.text(in);
         String table = CatalogCellVerifier.text(in);
         String incarnation = CatalogCellVerifier.text(in);
-        UUID tableUuid = write ? null : new UUID(in.readLong(), in.readLong());
-        long catalogRevision = write ? in.readLong() : 0;
+        UUID tableUuid = write || paimon ? null : new UUID(in.readLong(), in.readLong());
+        long catalogRevision = write || paimon ? in.readLong() : 0;
         String declaration = write ? java.util.HexFormat.of().formatHex(in.readNBytes(32)) : null;
         String principal = CatalogCellVerifier.text(in);
         long revision = in.readLong();
@@ -474,6 +502,11 @@ final class SourceBootstrapRoster {
         var roles = new ArrayList<String>(roleCount);
         for (int i = 0; i < roleCount; i++) roles.add(CatalogCellVerifier.text(in));
         var subject = new ReadSubject(principal, revision, roles);
+        if (paimon) {
+            String fingerprint = java.util.HexFormat.of().formatHex(in.readNBytes(32));
+            if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed Paimon read policy");
+            return aclPaimonRead(tenant, catalog, schema, table, incarnation, catalogRevision, fingerprint, subject);
+        }
         var snapshot = write ? null : new ReadSnapshot(in.readLong(), CatalogCellVerifier.text(in), in.readLong(),
                 TransferObject.read(in), IcebergReadRoster.read(in));
         Optional<String> filter = readExpression(in);

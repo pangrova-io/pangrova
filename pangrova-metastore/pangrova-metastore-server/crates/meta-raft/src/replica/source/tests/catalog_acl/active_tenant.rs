@@ -50,12 +50,22 @@ impl Reader {
         view: &ReadView<'_>,
         principal: &str,
     ) -> std::io::Result<SourceActiveTenantRead> {
+        self.with_usage(view, principal, None)
+    }
+
+    fn with_usage(
+        &self,
+        view: &ReadView<'_>,
+        principal: &str,
+        tenant: Option<&str>,
+    ) -> std::io::Result<SourceActiveTenantRead> {
         read_source_active_tenant(
             view,
             self.generation,
             self.applied,
             &self.source,
             principal,
+            tenant,
             &self.actor,
             self.now,
             self.membership.clone(),
@@ -76,6 +86,7 @@ async fn signed_tenant_resolution_requires_a_live_ready_coordinator_and_current_
     let floor = GroupRecoveryFloor::decode(&value(&db, Family::State, &floor_key)).unwrap();
     let valid_through = cell.member.expires_at.min(floor.effective_deadline());
     let active = Active {
+        active_execution_count: None,
         tenant_id: "tenant-a".into(),
         query_limits: meta_protocol::source::acl::TenantQueryLimits {
             max_concurrent_queries: 32,
@@ -88,6 +99,17 @@ async fn signed_tenant_resolution_requires_a_live_ready_coordinator_and_current_
     };
     let pinned = db.read_view().unwrap();
     assert_eq!(reader.read(&pinned, "alice").unwrap(), active);
+    assert!(matches!(
+        reader.with_usage(&pinned, "alice", Some("tenant-a")).unwrap(),
+        Active {
+            active_execution_count: Some(0),
+            ..
+        }
+    ));
+    assert_eq!(
+        reader.with_usage(&pinned, "alice", Some("tenant-b")).unwrap(),
+        Unavailable
+    );
     assert_eq!(
         reader.read(&pinned, "alic").unwrap(),
         Absent {
@@ -179,6 +201,7 @@ async fn membership_alone_resolves_even_a_zero_limit_but_unproven_absence_is_una
     let observed = reader.read(&pinned, "alice-guest").unwrap();
     let Active {
         ref tenant_id,
+        active_execution_count: None,
         query_limits,
         authorization_revision,
         valid_through,

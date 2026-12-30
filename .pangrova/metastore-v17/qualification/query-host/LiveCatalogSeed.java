@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost;
+import org.pangrova.server.coordinator.bootstrap.LiveStreamAppend;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 
 import org.pangrova.common.crypto.Sha256Digests;
@@ -45,7 +46,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Publish a first revision with the real SDK before a separately enrolled SQL process alters it. */
 record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQualityTable> warehouse,
-        Optional<Schedule> schedule, boolean columnTags, QualityWrite write,
+        Optional<Schedule> schedule, boolean columnTags, boolean replacePublishedKeys, QualityWrite write,
         Optional<VersionedTestBucket> paimon, Optional<StreamCase> stream) implements LiveQueryHostScenario.CatalogSeed {
     static final class StreamCase {
         final org.pangrova.server.coordinator.bootstrap.LiveStreamCheckpoint source;
@@ -54,6 +55,22 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         private SourceCoordinatorActor actor;
         private SelectedMetaScope metadata;
         private StreamDefinitionClient definitions;
+        private LiveStreamAppend.Published publication;
+        private boolean initialRead;
+
+        void published(LiveStreamAppend.Published result) {
+            assertTrue(initialRead && publication == null);
+            publication = java.util.Objects.requireNonNull(result);
+        }
+
+        void verifyRestored(SelectedMetaScope scope) throws Exception {
+            if (!initialRead) {
+                source.verifyRestored(scope);
+                initialRead = true;
+            } else {
+                LiveStreamAppend.verifyRestored(scope, source, java.util.Objects.requireNonNull(publication));
+            }
+        }
 
         StreamCase(org.pangrova.server.coordinator.bootstrap.LiveStreamCheckpoint source) {
             this.source = source;
@@ -94,7 +111,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             var observation = source.observe(row, definition, guard);
             var exact = new StreamCheckpointClient.Selection(row.scope(), definition, observation, actor, fence,
                     term.getEpoch());
-            var saved = client.freeze(exact, page.expiresAt(), guard);
+            var saved = source.freeze(client, exact, page.expiresAt());
             assertTrue(saved instanceof StreamCheckpointClient.Confirmed, saved::toString);
             assertEquals(saved, client.freeze(exact, page.expiresAt(), guard));
             var changed = observation.toBuilder().setIncarnation("replacement").build();
@@ -114,6 +131,13 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
 
     @Override
     public List<SourceBootstrapCodec.Row> initialRows() throws IOException {
+        if (paimon.isPresent()) {
+            var rows = new java.util.ArrayList<>(LiveQueryHostScenario.CatalogSeed.super.initialRows());
+            var fingerprint = LiveMetaQueryHost.paimonFingerprint(descriptor(1).properties().get("warehouse"));
+            rows.add(SourceBootstrapCodec.aclPaimonRead("tenant-a", "lake", "sales", "orders",
+                    "paimon-inc", 1, fingerprint, new SourceBootstrapCodec.ReadSubject("lake-owner", 1, List.of("ddl"))));
+            return List.copyOf(rows);
+        }
         if (!LiveMetaQueryHost.GENERATED_CREATE) return LiveQueryHostScenario.CatalogSeed.super.initialRows();
         var rows = new java.util.ArrayList<>(LiveEmbeddingGrants.signedRows());
         if (LiveMetaQueryHost.GENERATED_APPEND) {
@@ -279,6 +303,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                     new ManagedIcebergCatalogIntentCodec.CreateNamespace("sales", Map.of()));
         } else if (warehouse.isPresent() && !LiveMetaQueryHost.ICEBERG_CREATE) {
             createQualityTable(coordinator.managedIcebergCatalogAuthority(source));
+            if (replacePublishedKeys) warehouse.orElseThrow().replacePublishedKeys();
         }
         if (stream.isPresent()) {
             // The seed installed an empty baseline. The maintenance term requires the published catalog.
@@ -371,6 +396,11 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
     }
 
     @Override
+    public boolean restartAfterPublication() {
+        return LiveStreamAppend.ENABLED;
+    }
+
+    @Override
     public void verifyRestart(CoordinatorMembershipSession reader, MetaClient coordinator, MetaRoute source,
             Runnable revokeReader) throws Exception {
         var end = MetaCallDeadline.absoluteAfter(LIMIT);
@@ -403,15 +433,33 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         }
         reader.markReady(baseline, end);
         if (stream.isPresent()) {
-            stream.get().source.verifyRestored(SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source)));
+            stream.get().verifyRestored(SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source)));
         }
-        if (write.enabled()) {
+        if (org.pangrova.server.coordinator.bootstrap.LiveStreamAppend.ENABLED) {
+            reader.beginDrain(end);
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
+        } else if (write.enabled()) {
             verifyPublication(coordinator.managedIcebergCatalogAuthority(source));
             reader.beginDrain(end);
             assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
         } else if (warehouse.isPresent() && !LiveMetaQueryHost.ICEBERG_CREATE) {
             verifyRevocation(reader, coordinator, source, revokeReader);
         } else {
+            if (paimon.isPresent()) {
+                var client = coordinator.paimonCatalog(source);
+                var schema = client.read("tenant-a", "lake-owner", "lake", "paimon-inc", 1,
+                        "sales", "orders", PaimonCatalogClient.SchemaPurpose.DESCRIBE, end,
+                        MetaCallDeadline.start(end, LIMIT));
+                assertTrue(schema.published().isEmpty());
+                assertEquals(LiveMetaQueryHost.PAIMON_EVOLVE ? 1 : 0, schema.schemaId());
+                if (!LiveMetaQueryHost.PAIMON_EVOLVE) {
+                    assertEquals(LiveMetaQueryHost.paimonFingerprint(expected.properties().get("warehouse")),
+                            schema.fingerprint());
+                }
+                org.junit.jupiter.api.Assertions.assertThrows(SecurityException.class, () -> client.read(
+                        "tenant-a", "lake-owner", "lake", "paimon-inc", 1, "sales", "orders",
+                        PaimonCatalogClient.SchemaPurpose.READ, end, MetaCallDeadline.start(end, LIMIT)));
+            }
             if (LiveMetaQueryHost.ICEBERG_CREATE) {
                 verifyInitialHead(coordinator.managedIcebergCatalogAuthority(source));
             }
@@ -467,13 +515,14 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
     private void verifyRevocation(CoordinatorMembershipSession reader, MetaClient coordinator, MetaRoute source,
             Runnable revokeReader) throws Exception {
         var end = MetaCallDeadline.absoluteAfter(LIMIT);
-        var metadata = warehouse.orElseThrow().verify();
+        var metadata = LiveMetaQueryHost.MATERIALIZATION_REFRESH
+                ? warehouse.orElseThrow().verifyRefreshSource() : warehouse.orElseThrow().verify();
         requireHead(coordinator.managedIcebergCatalogAuthority(source), metadata, columnTags ? 2 : 0);
         var acl = coordinator.sourceCatalogAuthority(source).readCatalogAcl("tenant-a", "lake-owner",
                 Optional.empty(), java.util.OptionalLong.empty(), end, MetaCallDeadline.start(end, LIMIT));
         assertTrue(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl, acl::toString);
         var verified = (SourceCatalogAuthorityClient.VerifiedCatalogAcl) acl;
-        if (org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.MATERIALIZATION) {
+        if (LiveMetaQueryHost.MATERIALIZATION || LiveMetaQueryHost.MATERIALIZATION_REFRESH) {
             var target = new org.pangrova.metastore.client.MaterializationAuthorityClient.Scope(
                     "tenant-a", "lake-owner", verified.observation().authorizationRevision(), 0);
             verified.requireLive();
@@ -486,16 +535,18 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             assertTrue(seen.heads().isEmpty());
             assertEquals(1, seen.declarations().size());
             var current = seen.declarations().get(0);
-            assertEquals("order_projection", current.name().table());
+            assertEquals(LiveMetaQueryHost.MATERIALIZATION_REFRESH ? "order_refresh" : "order_projection", current.name().table());
             assertEquals(1L, current.epoch());
-            assertTrue(current.suspended());
+            assertEquals(!LiveMetaQueryHost.MATERIALIZATION_REFRESH, current.suspended());
+            assertEquals(!LiveMetaQueryHost.MATERIALIZATION_REFRESH, current.dynamicTable());
+            assertEquals(LiveMetaQueryHost.MATERIALIZATION_REFRESH, current.active().isPresent());
             assertEquals(metadata.uuid(), current.sources().get(0).tableUuid().toString());
             revokeReader.run();
             end = MetaCallDeadline.absoluteAfter(LIMIT);
             assertEquals(new org.pangrova.metastore.client.MaterializationAuthorityClient.Unavailable(
                     org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.PERMISSION_DENIED),
                     client.readList(request, end, MetaCallDeadline.start(end, LIMIT)));
-            System.out.println("PASS materialization ownership and enrollment revocation, no published generation");
+            System.out.println("PASS materialization ownership and enrollment revocation");
             return;
         }
         if (org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.INDEX) {

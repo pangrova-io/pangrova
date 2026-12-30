@@ -16,8 +16,21 @@ public final class LanceRecordedPlanningSourceEndpoint {
     private LanceRecordedPlanningSourceEndpoint() {}
 
     /** Not taken from a request: the original current run is resolved by the installed Coordinator. */
-    public record Assignment(LanceCompactionAuthority authority, LanceCompactionAuthority.PlanningAdmission original,
+    @FunctionalInterface
+    public interface AssignedSource {
+        LanceCompactionAuthority.AssignedPlanningSource openAssignedPlanningSource(
+                LanceCompactionAuthority.PlanningAdmission admission, LanceRecordedPlanningCommand locator,
+                LanceOrdinaryRewriteGroup.Profile profile, String workerId,
+                org.pangrova.protocol.execution.identity.WorkerExecutionIdentity worker);
+    }
+
+    public record Assignment(AssignedSource authority, LanceCompactionAuthority.PlanningAdmission original,
             LanceOrdinaryRewriteGroup.Profile profile) {
+        public Assignment(LanceCompactionAuthority source, LanceCompactionAuthority.PlanningAdmission original,
+                LanceOrdinaryRewriteGroup.Profile profile) {
+            this(source::openAssignedPlanningSource, original, profile);
+        }
+
         public Assignment {
             Objects.requireNonNull(authority);
             Objects.requireNonNull(original);

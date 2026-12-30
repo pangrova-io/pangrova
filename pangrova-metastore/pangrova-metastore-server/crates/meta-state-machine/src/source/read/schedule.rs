@@ -60,32 +60,22 @@ fn active_holder(
     transport: &SourceTransportActor,
     now: InstantValue,
 ) -> io::Result<Option<InstantValue>> {
-    let holder = &query.holder;
+    maintenance_term(selected, target, &query.holder, query.epoch, transport, now)
+}
+
+pub(in crate::source) fn maintenance_term(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    holder: &coordinator::CoordinatorFence,
+    term: i64,
+    transport: &SourceTransportActor,
+    now: InstantValue,
+) -> io::Result<Option<InstantValue>> {
     let Some(ready) = reader_deadline(selected, target, transport, now, Some(&holder.identity))?
     else {
         return Ok(None);
     };
-    maintenance_deadline(selected, target, holder, query.epoch, ready, now)
-}
-
-pub(in crate::source) fn stream_term(
-    selected: &mut Selected<'_, '_>,
-    target: &MetaScopeRoute,
-    query: &meta_protocol::source::stream::RunningQuery,
-    transport: &SourceTransportActor,
-    now: InstantValue,
-) -> io::Result<Option<InstantValue>> {
-    let Some(ready) = reader_deadline(
-        selected,
-        target,
-        transport,
-        now,
-        Some(&query.holder.identity),
-    )?
-    else {
-        return Ok(None);
-    };
-    maintenance_deadline(selected, target, &query.holder, query.term, ready, now)
+    maintenance_deadline(selected, target, holder, term, ready, now)
 }
 
 fn maintenance_deadline(

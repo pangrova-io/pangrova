@@ -173,14 +173,12 @@ with that instruction set.
 
 The Linux classifier JAR is built and installed explicitly, then Java is built
 with `native-runtime`. Runtime dependencies are copied from the actual Maven
-dependency graph, including the Iceberg, Paimon and Lance providers and JDBC drivers.
-Each packaged role requires its ordered `lib/<role>/classpath.list`. Staging checks
-the process entry point and role-specific class and native library exclusions inside
-the JARs, including multi-release entries. The Coordinator
-classpath excludes Worker Core and its JNI bundle. The Worker classpath excludes
-the planner, Coordinator and `pangrova-metastore-jdbc-api`. Workers use the
-log audit writer from `pangrova-security-access`. The Coordinator retains the
-JDBC contracts used for deferred authorization. Standalone starts an embedded
+dependency graph, including the Iceberg, Paimon and Lance providers.
+Each packaged role requires its ordered `lib/<role>/classpath.list`. Staging
+checks the entry point and role-specific exclusions, including multi-release
+entries. Coordinator excludes Worker Core and its JNI bundle. Worker excludes
+the planner and Coordinator. Keep external JDBC catalog drivers in the private
+plugin directory. Internal storage uses MetaServer. Standalone starts an embedded
 Worker on its combined classpath. The flat JAR inventory under `lib/` is the
 Standalone closure used for frozen-artifact regression. Native loading
 remains classpath resource extraction followed by `System.load()`; no environment

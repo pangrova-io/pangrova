@@ -66,7 +66,20 @@ pub enum Action {
     Seal,
     AbortCancelled,
     Defer,
-    Reserve(Box<Preparation>),
+    Reserve(Box<Preparation>, Hash),
+    Redeem(Box<Preparation>, Hash),
+    Finish(Box<Preparation>, Completion),
+    Record(Box<Preparation>, Hash, CopyEvidence),
+    Transfer(Box<Preparation>, Hash, Upload),
+    Exact(Box<Preparation>, Hash, Box<exact::Command>),
+    Freeze(Box<exact::Frozen>),
+    Retire(exact::Id, Hash),
+    Bind(Binding),
+    Start,
+    Publish(Accepted),
+    Stop,
+    Intake(u16, Hash),
+    Activate,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,7 +89,8 @@ pub struct Change {
 }
 impl Change {
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        if self.fence <= 0 {
+        let draft = matches!(self.action, Action::Intake(..) | Action::Activate);
+        if self.fence < 0 || draft != (self.fence == 0) {
             return Err(CodecError::Bounds);
         }
         p.extend(self.fence.to_be_bytes());
@@ -93,15 +107,75 @@ impl Change {
             Action::Seal => p.push(3),
             Action::AbortCancelled => p.push(4),
             Action::Defer => p.push(5),
-            Action::Reserve(v) => {
-                p.push(6);
+            Action::Reserve(v, nonce) | Action::Redeem(v, nonce) => {
+                p.push(if matches!(self.action, Action::Reserve(..)) {
+                    6
+                } else {
+                    7
+                });
                 v.append(p)?;
+                require_hash(nonce)?;
+                p.extend(nonce)
+            }
+            Action::Record(v, nonce, proof) => {
+                p.push(9);
+                v.append(p)?;
+                require_hash(nonce)?;
+                p.extend(nonce);
+                proof.append(p)?;
+            }
+            Action::Exact(v, nonce, proof) => {
+                p.push(17);
+                v.append(p)?;
+                require_hash(nonce)?;
+                p.extend(nonce);
+                proof.append(p)?;
+            }
+            Action::Transfer(v, nonce, upload) => {
+                p.push(10);
+                v.append(p)?;
+                require_hash(nonce)?;
+                p.extend(nonce);
+                upload.append(p)?;
+            }
+            Action::Retire(candidate, digest) => {
+                exact::owner(1, *candidate)?;
+                require_hash(digest)?;
+                p.push(19);
+                p.extend(candidate);
+                p.extend(digest);
+            }
+            Action::Freeze(f) => {
+                p.push(18);
+                f.append(p)?;
+            }
+            Action::Bind(b) => {
+                p.push(11);
+                b.append(p)?;
+            }
+            Action::Start => p.push(12),
+            Action::Publish(a) => {
+                p.push(13);
+                a.append(p)?;
+            }
+            Action::Stop => p.push(14),
+            Action::Intake(total, digest) => {
+                p.push(15);
+                p.extend(total.to_be_bytes());
+                require_hash(digest)?;
+                p.extend(digest);
+            }
+            Action::Activate => p.push(16),
+            Action::Finish(v, done) => {
+                p.push(8);
+                v.append(p)?;
+                done.append(p, v)?;
             }
         }
         Ok(())
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        let fence = positive(r)? as i64;
+        let fence = r.u64()? as i64;
         let action = match r.u8()? {
             kind @ (1 | 2) => Action::Observe {
                 ordinal: r.u16()?,
@@ -111,7 +185,41 @@ impl Change {
             3 => Action::Seal,
             4 => Action::AbortCancelled,
             5 => Action::Defer,
-            6 => Action::Reserve(Box::new(Preparation::read(r)?)),
+            kind @ (6 | 7) => {
+                let task = Box::new(Preparation::read(r)?);
+                let nonce = hash(r)?;
+                require_hash(&nonce)?;
+                if kind == 6 {
+                    Action::Reserve(task, nonce)
+                } else {
+                    Action::Redeem(task, nonce)
+                }
+            }
+            10 => Action::Transfer(Box::new(Preparation::read(r)?), hash(r)?, Upload::read(r)?),
+            11 => Action::Bind(Binding::read(r)?),
+            12 => Action::Start,
+            13 => Action::Publish(Accepted::read(r)?),
+            14 => Action::Stop,
+            15 => Action::Intake(r.u16()?, hash(r)?),
+            16 => Action::Activate,
+            18 => Action::Freeze(Box::new(exact::Frozen::read(r)?)),
+            19 => Action::Retire(id(r)?, hash(r)?),
+            17 => Action::Exact(
+                Box::new(Preparation::read(r)?),
+                hash(r)?,
+                Box::new(exact::Command::read(r)?),
+            ),
+            9 => {
+                let task = Box::new(Preparation::read(r)?);
+                let nonce = hash(r)?;
+                require_hash(&nonce)?;
+                Action::Record(task, nonce, CopyEvidence::read(r)?)
+            }
+            8 => {
+                let task = Box::new(Preparation::read(r)?);
+                let done = Completion::read(r, &task)?;
+                Action::Finish(task, done)
+            }
             _ => return Err(CodecError::Kind),
         };
         Ok(Self { fence, action })
@@ -119,12 +227,34 @@ impl Change {
 }
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct Progress {
+    /// Little-endian ordinal bitset over the immutable selection. No trailing zero bytes.
+    pub joined: Vec<u8>,
+    pub copied: Vec<u8>,
+    pub lifecycle: Lifecycle,
+    pub intake: Option<Intake>,
+    pub open: Option<Open>,
     pub discovered: Vec<Head>,
     pub rejected: Option<Head>,
     pub sealed: Option<InstantValue>,
     pub aborted: bool,
 }
 impl Progress {
+    pub fn joined(&self, ordinal: usize) -> bool {
+        self.joined
+            .get(ordinal / 8)
+            .is_some_and(|byte| byte & (1 << (ordinal % 8)) != 0)
+    }
+    pub fn mark_joined(&mut self, ordinal: usize) -> Result<(), CodecError> {
+        if self.sealed.is_none() || ordinal >= self.discovered.len() || self.joined(ordinal) {
+            return Err(CodecError::Inconsistent);
+        }
+        if self.joined.len() <= ordinal / 8 {
+            self.joined.resize(ordinal / 8 + 1, 0)
+        }
+        self.joined[ordinal / 8] |= 1 << (ordinal % 8);
+        Ok(())
+    }
+
     pub(super) fn append(
         &self,
         p: &mut Vec<u8>,
@@ -132,7 +262,17 @@ impl Progress {
         cancelled: bool,
     ) -> Result<(), CodecError> {
         let n = self.discovered.len();
-        if n > o.paths.len()
+        if self.lifecycle != Lifecycle::default() && self.sealed.is_none()
+            || n > o.paths.len()
+            || (self.open.is_some() || !self.joined.is_empty()) && self.sealed.is_none()
+            || !self.copied.is_empty() && self.sealed.is_none()
+            || self.copied.len() > n.div_ceil(8)
+            || self.copied.last() == Some(&0)
+            || (n..self.copied.len() * 8).any(|i| self.copied(i))
+            || (0..n).any(|i| self.joined(i) && !self.copied(i))
+            || self.joined.len() > n.div_ceil(8)
+            || self.joined.last() == Some(&0)
+            || (n..self.joined.len() * 8).any(|i| self.joined(i))
             || self.aborted != (self.rejected.is_some() || self.aborted && cancelled)
             || self.sealed.is_some() && (self.aborted || n != o.paths.len())
         {
@@ -144,6 +284,19 @@ impl Progress {
                 return Err(CodecError::Inconsistent);
             }
             head.append(p)?;
+        }
+        if let Some(intake) = &self.intake {
+            if cancelled
+                || self.rejected.is_some()
+                || self.aborted
+                || n != 0
+                || self.sealed.is_some()
+                || !intake.valid(o.paths.len())
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            p.push(19);
+            return intake.append(p);
         }
         match &self.rejected {
             Some(head) => {
@@ -160,8 +313,29 @@ impl Progress {
                     if at < o.stage_revision {
                         return Err(CodecError::Inconsistent);
                     }
-                    p.push(3);
+                    let phase = 3
+                        + u8::from(self.open.is_some())
+                        + 2 * u8::from(!self.joined.is_empty())
+                        + 4 * u8::from(!self.copied.is_empty())
+                        + 8 * u8::from(self.lifecycle != Lifecycle::default());
+                    p.push(phase);
                     at.append(p);
+                    if !self.joined.is_empty() {
+                        framed(p, &self.joined)?;
+                    }
+                    if !self.copied.is_empty() {
+                        framed(p, &self.copied)?;
+                    }
+                    if let Some(active) = &self.open {
+                        preparation_key(1, &o.import_id, &active.task)?;
+                        require_hash(&active.nonce)?;
+                        framed(p, active.task.as_bytes())?;
+                        p.extend(active.nonce);
+                        p.push(active.redeemed.into());
+                    }
+                    if self.lifecycle != Lifecycle::default() {
+                        self.lifecycle.append(p, self, o, cancelled)?;
+                    }
                 } else {
                     p.push(0);
                 }
@@ -185,7 +359,32 @@ impl Progress {
                 v.rejected = Some(Head::read(r)?);
             }
             2 => v.aborted = true,
-            3 => v.sealed = Some(InstantValue::read(r)?),
+            19 => v.intake = Some(Intake::read(r)?),
+            phase @ 3..=18 => {
+                v.sealed = Some(InstantValue::read(r)?);
+                if (phase - 3) & 2 != 0 {
+                    v.joined = read_frame(r, 512)?;
+                    if v.joined.is_empty() {
+                        return Err(CodecError::NonCanonical);
+                    }
+                }
+                if (phase - 3) & 4 != 0 {
+                    v.copied = read_frame(r, 512)?;
+                    if v.copied.is_empty() {
+                        return Err(CodecError::NonCanonical);
+                    }
+                }
+                if (phase - 3) & 1 != 0 {
+                    v.open = Some(Open {
+                        task: text(r, 128)?,
+                        nonce: hash(r)?,
+                        redeemed: flag(r)?,
+                    });
+                }
+                if (phase - 3) & 8 != 0 {
+                    v.lifecycle = Lifecycle::read(r)?;
+                }
+            }
             _ => return Err(CodecError::Kind),
         }
         Ok(v)
@@ -197,14 +396,17 @@ pub fn execution(id: &[u8; 16]) -> String {
 }
 impl Intent {
     pub fn owner(&self) -> Option<DdlExecutionOwner> {
-        self.change.as_ref().map(|c| DdlExecutionOwner {
-            execution_id: execution(&self.original.import_id),
-            owner_id: self.coordinator.clone(),
-            owner_incarnation: self.incarnation.clone(),
-            fence: c.fence,
-            coordinator_certificate_sha256: self.certificate,
-            coordinator_enrollment_revision: self.enrollment,
-        })
+        self.change
+            .as_ref()
+            .filter(|v| v.fence > 0)
+            .map(|c| DdlExecutionOwner {
+                execution_id: execution(&self.original.import_id),
+                owner_id: self.coordinator.clone(),
+                owner_incarnation: self.incarnation.clone(),
+                fence: c.fence,
+                coordinator_certificate_sha256: self.certificate,
+                coordinator_enrollment_revision: self.enrollment,
+            })
     }
 }
 
@@ -246,7 +448,11 @@ impl Pending {
 }
 impl Job {
     pub fn pending(&self, revision: u64) -> Option<Pending> {
-        (!self.progress.aborted).then_some(Pending {
+        (self.progress.intake.is_none()
+            && !self.progress.aborted
+            && !self.progress.lifecycle.terminal()
+            && !(self.original.exact && self.progress.lifecycle.binding.is_some()))
+        .then_some(Pending {
             exact: self.original.exact,
             revision,
             id: self.original.import_id,
@@ -294,7 +500,17 @@ impl Capture {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Work {
+    Directory(Box<directory::Query>),
+    Copy(Box<CopyRequest>),
+    CopyRecovery(Box<CopyOwner>),
+    Expired(usize),
     Base(Box<Capture>),
+    Lookup {
+        tenant: String,
+        principal: String,
+        acl: u64,
+        id: [u8; 16],
+    },
     List {
         exact: bool,
         after: u64,
@@ -306,6 +522,11 @@ pub enum Work {
         incarnation: String,
         fence: i64,
         task: Option<String>,
+        nonce: Option<Hash>,
+        discovery_only: bool,
+        joined_result_only: bool,
+        candidate: Option<[u8; 16]>,
+        exact: Option<(u16, Option<u16>)>,
     },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -1,9 +1,9 @@
 //! Bounded authoritative FILE/Stage namespace and immutable storage-profile
-//! registry for the existing source-publication scope. Meta owns only stable
-//! namespace IDs, names, bindings, profile definitions and revisions. File
-//! bytes, provider versions, directory pages and per-object facts remain in
-//! object storage and the existing derived projections.
+//! registry for the existing source-publication scope. Meta pins directory
+//! observations and grants against stable Stage IDs and profile revisions.
+//! File contents remain in the original object store.
 pub mod declaration;
+pub mod identity;
 pub mod import;
 use crate::{
     command::{framed, read_frame, InstantValue},
@@ -1138,7 +1138,14 @@ pub enum FileRegistryObservation {
     StorageProfile(Option<StorageProfileState>),
     StorageProfiles(Vec<StorageProfileState>),
     StageImport(import::Observation),
-    Preparation(u64, Box<import::Job>, Vec<u8>),
+    Directory(Box<import::directory::Published>, [u8;32], Vec<Vec<u8>>),
+    CopySource(Box<import::CopyRow>, [u8;32], InstantValue),
+    StageDiscovery(u64, Box<import::Job>),
+    StageExact(u64, u16, Vec<u8>),
+    StageOwned(u64, Box<import::Job>, Vec<import::CopyEntry>, Option<import::Child>,Vec<u8>),
+    StageProgress(u64, Box<import::Job>, Vec<(u16, Option<[u8; 32]>)>),
+    Preparation(u64, Box<import::Job>, Vec<u8>, Vec<u8>),
+    StageCandidate(u64,Option<u16>),
     StageWork(import::Page),
     StageBase(Box<import::Capture>, u64),
     ExternalRegistration(Option<Box<crate::source::external::Observation>>),

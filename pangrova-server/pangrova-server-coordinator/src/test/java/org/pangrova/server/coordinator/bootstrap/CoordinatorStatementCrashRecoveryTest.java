@@ -1,330 +1,205 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
-import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
-import org.pangrova.persistence.query.api.state.StateJournalConfig;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
-import org.pangrova.security.api.enums.TenantRole;
-import org.pangrova.security.api.enums.TenantStatus;
-import org.pangrova.security.api.tenant.ResourceQuota;
-import org.pangrova.security.api.tenant.Tenant;
-import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction;
+import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
+import org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation;
+import org.pangrova.server.coordinator.http.endpoint.LiveReceiptRecovery;
+import org.pangrova.server.coordinator.testinfra.SignedOidcCoordinatorTestBaseTest;
 import org.pangrova.transport.client.FlightResultFetcher;
-import org.postgresql.ds.PGSimpleDataSource;
 
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.TimeUnit;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
-import static org.pangrova.server.coordinator.testinfra.SecuredCoordinatorFixtures.withAuthority;
 
-class CoordinatorStatementCrashRecoveryTest {
-    private static final String TENANT = "crash-slot";
-    private static final String AUDIENCE = "bootstrap-tests";
-
-    @TempDir
-    Path tempDirectory;
+/** Local locator integrity and the --query-recovery real three-process registration scenario. */
+public final class CoordinatorStatementCrashRecoveryTest {
+    public static final String OWNER = "crash-owner";
+    private static final Duration LIMIT = Duration.ofSeconds(60);
 
     @Test
-    void killedIndependentCoordinatorKeepsSlotUntilSameDomainPublishesExit() throws Exception {
-        try (var issuer = new SignedOidcIssuer()) {
-            var configuration = withAuthority(configuration("prior-coordinator", issuer.uri(), null));
-            var jdbc = configuration.metadataJdbcConfig();
-            var source = source(jdbc);
-            SchemaMigrationRunner.migrate(source);
-            createTenant(source);
-            var originalDirectory = tempDirectory.resolve("original");
-            var child = startChild(jdbc, issuer.uri(), originalDirectory);
-            try {
-                int port = awaitChild(child);
-                var receipt = submit(issuer, port);
-                assertThat(receipt.resultDisposition()).isEqualTo(ResultDisposition.PENDING);
-                String query = receipt.queryId();
-                var anchors = new JdbcExecutionAnchorStore(source);
-                var owner = anchors.current(query).orElseThrow();
-                var stateConfig = new StateJournalConfig(20, 20, 1024);
-                try (var journal = new JdbcQueryStateJournal(source, stateConfig)) {
-                    await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
-                            assertThat(journal.latestQueryEvent(query)).hasValueSatisfying(event -> {
-                                assertThat(event.state()).isEqualTo("FINISHED");
-                                assertThat(event.terminalOutcome().resultDisposition())
-                                        .isEqualTo(ResultDisposition.UNAVAILABLE);
-                            }));
-                }
-                assertThat(status(issuer, port, query).resultEndpoint()).isNotNull();
-                assertThat(slots(source)).isOne();
-
-                child.destroyForcibly();
-                assertThat(child.waitFor(10, TimeUnit.SECONDS)).isTrue();
-                expire(source, query);
-
-                var foreign = new CoordinatorBootstrap(configuration("foreign-coordinator", issuer.uri(), jdbc),
-                        tempDirectory.resolve("foreign"));
-                foreign.start();
-                try {
-                    assertThat(anchors.claimExpired("foreign-probe", "foreign-probe", Duration.ofSeconds(30), 10))
-                            .isEmpty();
-                    assertThat(slots(source)).isOne();
-                    assertUnresolved(source, query, owner.ownerIncarnation());
-                    assertSameDomainReleases(source, issuer.uri(), jdbc, originalDirectory, query);
-                } finally {
-                    foreign.shutdown();
-                }
-            } finally {
-                if (child.isAlive()) child.destroyForcibly();
-                assertThat(child.waitFor(10, TimeUnit.SECONDS)).isTrue();
-            }
+    void onlyTheSameExclusiveLedgerCanRecoverTheExactOperation(@TempDir Path directory) throws Exception {
+        var original = ProcessIncarnationStore.open(directory.resolve("owner"));
+        ExecutionOwnerMutationRequest request;
+        try {
+            var store = new CoordinatorReservations(original);
+            var id = original.identity();
+            request = ExecutionOwnerMutationRequest.newBuilder().setExecutionId("same-operation")
+                    .setOperationId(ByteString.copyFromUtf8(UUID.randomUUID().toString()))
+                    .setReserveCoordinatorWork(ExecutionCoordinatorWorkAction.newBuilder()
+                            .setDomainId(id.ownershipDomainId()).setExpected(ExecutionExpectedOwner.newBuilder()
+                                    .setOwnerId(OWNER).setOwnerIncarnation(id.incarnationId())
+                                    .setVersion(1).setFencingToken(4))).build();
+            store.save(request);
+            assertThat(store.pending()).isFalse();
+            assertThatThrownBy(() -> ProcessIncarnationStore.open(directory.resolve("owner")))
+                    .isInstanceOf(IllegalStateException.class);
+        } finally {
+            original.closeAfterDrain(() -> {});
+        }
+        var foreign = ProcessIncarnationStore.open(directory.resolve("foreign"));
+        try {
+            var location = Path.of("coordinator-reservations", "4.reservation");
+            Files.createDirectory(directory.resolve("foreign").resolve(location.getParent()),
+                    java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                            java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+            Files.copy(directory.resolve("owner").resolve(location), directory.resolve("foreign").resolve(location));
+            assertThatThrownBy(() -> new CoordinatorReservations(foreign))
+                    .isInstanceOf(java.io.UncheckedIOException.class);
+        } finally {
+            foreign.closeAfterDrain(() -> {});
+        }
+        var successor = ProcessIncarnationStore.open(directory.resolve("owner"));
+        try {
+            var store = new CoordinatorReservations(successor);
+            assertThat(store.next()).isEqualTo(request);
+            store.resolved(request);
+            assertThat(store.pending()).isFalse();
+        } finally {
+            successor.closeAfterDrain(() -> {});
         }
     }
 
-    @Test
-    void expiredCoordinatorGrantWaitsForFlightDrainAndRecoversWithoutRestart() throws Exception {
+    /** Runs in the independent owner JVM. Only the parent can terminate it after the terminal publication. */
+    public static void awaitCrash(LiveMetaQueryHost.Configuration configuration, String peer, Path ready)
+            throws Exception {
         try (var issuer = new SignedOidcIssuer()) {
-            var config = withAuthority(configuration("live-original", issuer.uri(), null));
-            var jdbc = config.metadataJdbcConfig();
-            var source = source(jdbc);
-            var original = new CoordinatorBootstrap(config, tempDirectory.resolve("original"));
-            var successor = new CoordinatorBootstrap(configuration("live-successor", issuer.uri(), jdbc),
-                    tempDirectory.resolve("successor"));
-            successor.start();
-            try {
-                createTenant(source);
-                original.start();
-                try {
-                    assertLiveDrain(issuer, source, original, successor);
-                } finally {
-                    original.shutdown();
-                }
-            } finally {
-                successor.shutdown();
-            }
+            LiveMetaQueryHost.withHost(OWNER, configuration, new LiveReceiptRecovery(peer), 0,
+                    UUID.randomUUID().toString(), List.of(), issuer, (host, identity, signer) -> {
+                        String id = submitUnconsumed(host, signer);
+                        var work = ownership(host, id).getOwner().getCoordinatorWork();
+                        assertThat(work.getIncarnationId()).isEqualTo(identity.getIncarnation());
+                        assertThat(work.getExited()).isFalse();
+                        var staged = Files.writeString(ready.resolveSibling("pending-query"), id);
+                        Files.move(staged, ready, StandardCopyOption.ATOMIC_MOVE);
+                        host.awaitShutdown();
+                        throw new AssertionError("Expected process kill while Flight result was held");
+                    });
         }
     }
 
-    private static void assertLiveDrain(SignedOidcIssuer issuer, PGSimpleDataSource source,
-            CoordinatorBootstrap original, CoordinatorBootstrap successor) throws Exception {
-        var receipt = submit(issuer, original.getHttpPort());
-        var query = receipt.queryId();
-        var state = original.getQueryManager().getStateMachine(query);
-        await().atMost(Duration.ofSeconds(10)).until(() -> state.status().state().name().equals("FINISHED"));
+    /** Enrollment uses three distinct mTLS leaves. The replacement alone reopens the original ledger. */
+    public static void verify(LiveMetaQueryHost.Configuration observer, LiveMetaQueryHost.Configuration successor,
+            String query) throws Exception {
+        var workerKey = UUID.randomUUID().toString();
+        var receipts = new LiveReceiptRecovery(UUID.randomUUID().toString());
+        var prior = ProcessIncarnationStore.readPublishedIdentity(successor.directory().resolve(OWNER));
+        try (var issuer = new SignedOidcIssuer()) {
+            LiveMetaQueryHost.withHost("foreign-observer", observer, receipts, 0, workerKey, List.of(), issuer,
+                    (foreign, ignored, signer) -> {
+                        await().atMost(LIMIT).until(() -> {
+                            var observation = ownership(foreign, query);
+                            var current = observation.getOwner();
+                            assertThat(current.getRetired()).isFalse();
+                            assertThat(current.getCoordinatorWork().getExited()).isFalse();
+                            assertThat(current.getCoordinatorWork().getDomainId()).isEqualTo(prior.ownershipDomainId());
+                            assertThat(current.getAnchor().getOwnerIncarnation()).isEqualTo(prior.incarnationId());
+                            return !MetaWireCodec.decodeInstant(current.getAnchor().getExpiresAt())
+                                    .isAfter(MetaWireCodec.decodeInstant(observation.getObservedAt()));
+                        });
+                        var original = ownership(foreign, query).getOwner();
+                        SignedOidcCoordinatorTestBaseTest.requireExhausted(foreign, signer);
+                        var running = LiveMetaQueryHost.withHost(OWNER, successor, receipts, 0, workerKey, List.of(),
+                                issuer, (host, identity, ownerIssuer) -> {
+                                    assertThat(identity.getIncarnation()).isNotEqualTo(prior.incarnationId());
+                                    await().atMost(LIMIT).until(() -> ownership(foreign, query).getOwner().getRetired());
+                                    var closed = ownership(foreign, query).getOwner();
+                                    assertThat(closed.getAnchor().getOwnerIncarnation())
+                                            .isEqualTo(identity.getIncarnation());
+                                    assertThat(closed.getCoordinatorWork()).isEqualTo(
+                                            original.getCoordinatorWork().toBuilder().setExited(true).build());
+                                    assertThat(closed.getAnchor().getFencingToken())
+                                            .isGreaterThan(original.getAnchor().getFencingToken());
+                                    assertThat(closed.getAnchor().getExpiresAt())
+                                            .isEqualTo(closed.getAnchor().getAcquiredAt());
+                                    assertLiveDrain(host, foreign, signer);
+                                    return host;
+                                });
+                        assertThat(running.isStarted()).isFalse();
+                        SignedOidcCoordinatorTestBaseTest.requireAdmission(foreign, signer);
+                        return foreign;
+                    });
+        }
+    }
 
-        var anchors = new JdbcExecutionAnchorStore(source);
-        var owner = anchors.current(query).orElseThrow();
-        var readWindow = java.util.UUID.randomUUID();
-        setReadWindow(source, query, readWindow);
-        expire(source, query);
-        assertThat(anchors.release(owner)).isFalse();
-        assertThat(anchors.claimExpired("probe", "probe-incarnation", Duration.ofSeconds(30), 1)).isEmpty();
+    static ExecutionOwnershipObservation ownership(CoordinatorBootstrap host, String id) {
+        var response = host.metaRuntime().executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS)
+                .read(id, Instant.now().plusSeconds(5));
+        assertThat(response.hasObservation()).isTrue();
+        assertThat(response.getObservation().hasOwner()).isTrue();
+        var owner = response.getObservation().getOwner();
+        assertThat(owner.getQueryTenant()).isEqualTo(LiveMetaQueryHost.TENANT);
+        assertThat(owner.hasCoordinatorWork()).isTrue();
+        return response.getObservation();
+    }
+
+    private static String base(CoordinatorBootstrap host) {
+        return "http://127.0.0.1:" + host.getHttpPort() + "/v1/query/";
+    }
+
+    static String submitUnconsumed(CoordinatorBootstrap host, SignedOidcIssuer issuer) throws Exception {
+        var client = HttpClient.newHttpClient();
+        var token = issuer.token("pangrova", true, "lake-owner");
+        var request = LiveMetaQueryHost.bearer(HttpRequest.newBuilder(URI.create(base(host) + "submit")), token)
+                .header("Idempotency-Key", UUID.randomUUID().toString()).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"query\":\"SHOW CATALOGS\"}"));
+        var receipt = JsonMapperFactory.shared().readValue(LiveMetaQueryHost.execute(client, request, 200),
+                SubmitQueryResponse.class);
+        assertThat(receipt.resultDisposition()).isEqualTo(ResultDisposition.PENDING);
+        var state = base(host) + receipt.queryId() + "/state";
+        await().atMost(LIMIT).untilAsserted(() -> {
+            var terminal = LiveMetaQueryHost.readState(client, state + "?history=true", token);
+            assertThat(terminal.state()).isEqualTo("FINISHED");
+            assertThat(terminal.resultDisposition()).isEqualTo(ResultDisposition.UNAVAILABLE);
+        });
+        var ready = LiveMetaQueryHost.readState(client, state, token);
+        assertThat(ready.resultEndpoint()).isNotNull();
+        assertThat(ready.drained()).isFalse();
+        return receipt.queryId();
+    }
+
+    private static void assertLiveDrain(CoordinatorBootstrap host, CoordinatorBootstrap observer,
+            SignedOidcIssuer issuer) throws Exception {
+        var query = submitUnconsumed(host, issuer);
+        var state = host.getQueryManager().getStateMachine(query);
         assertThat(state.status().drained()).isFalse();
-        assertThat(slots(source)).isOne();
-        assertUnresolved(source, query, owner.ownerIncarnation());
-
+        assertThat(ownership(observer, query).getRetirementReady()).isFalse();
+        SignedOidcCoordinatorTestBaseTest.requireExhausted(observer, issuer);
+        var client = HttpClient.newHttpClient();
+        String path = base(host) + query + "/state";
+        var token = issuer.token("pangrova", true, "lake-owner");
+        var pending = LiveMetaQueryHost.readState(client, path, token);
         try (var fetcher = new FlightResultFetcher();
              var cursor = fetcher.open(state.status().endpoint(), System.currentTimeMillis() + 5_000)) {
             assertThat(cursor.next()).isFalse();
         }
-        await().atMost(Duration.ofSeconds(10)).until(state::physicalCleanupApplied);
-        var pending = status(issuer, original.getHttpPort(), query);
-        assertThat(pending.drained()).isFalse();
-        assertThat(slots(source)).isOne();
-
-        releaseReadWindow(source, readWindow);
-        await().atMost(Duration.ofSeconds(45)).until(() -> slots(source) == 0);
-        assertThat(state.status().drained()).isFalse();
-        var drained = status(issuer, original.getHttpPort(), query);
+        await().atMost(LIMIT).until(state::physicalCleanupApplied);
+        await().atMost(LIMIT).until(() -> ownership(observer, query).getOwner().getRetired());
+        var drained = LiveMetaQueryHost.readState(client, path, token);
         assertThat(drained.drained()).isTrue();
         assertThat(drained.version()).isGreaterThan(pending.version());
-        assertThat(status(issuer, original.getHttpPort(), query)).isEqualTo(drained);
-        assertThat(original.isStarted()).isTrue();
-        assertThat(successor.isStarted()).isTrue();
-        var next = submit(issuer, successor.getHttpPort());
-        var nextStatus = org.pangrova.server.coordinator.testinfra.QuerySubmissionTestSupport
-                .awaitResultOrTerminal(successor.getQueryManager(), next);
-        try (var fetcher = new FlightResultFetcher();
-             var cursor = fetcher.open(nextStatus.endpoint(), System.currentTimeMillis() + 5_000)) {
-            assertThat(cursor.next()).isFalse();
-        }
-    }
-
-    private static QueryStatusResponse status(SignedOidcIssuer issuer, int port, String query) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/v1/query/" + query + "/state"))
-                .timeout(Duration.ofSeconds(10))
-                .header("Authorization", "Bearer " + issuer.token(AUDIENCE, true))
-                .GET().build();
-        var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
-        assertThat(response.statusCode()).as("%s", response.body()).isEqualTo(200);
-        return JsonMapperFactory.create().readValue(response.body(), QueryStatusResponse.class);
-    }
-
-    private static void setReadWindow(PGSimpleDataSource source, String query, java.util.UUID readId) throws Exception {
-        try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                INSERT INTO execution_read_window (read_id, execution_id, protected_until)
-                VALUES (?, ?, clock_timestamp() + INTERVAL '5 minutes')
-                """)) {
-            statement.setObject(1, readId);
-            statement.setString(2, query);
-            assertThat(statement.executeUpdate()).isOne();
-        }
-    }
-
-    private static void releaseReadWindow(PGSimpleDataSource source, java.util.UUID readId) throws Exception {
-        try (var connection = source.getConnection(); var statement = connection.prepareStatement(
-                "DELETE FROM execution_read_window WHERE read_id=?")) {
-            statement.setObject(1, readId);
-            assertThat(statement.executeUpdate()).isOne();
-        }
-    }
-
-    private static void expire(PGSimpleDataSource source, String query) throws Exception {
-        try (var connection = source.getConnection();
-             var statement = connection.prepareStatement("UPDATE execution_anchor "
-                     + "SET expires_at=clock_timestamp(), version=version+1 WHERE execution_id=?")) {
-            statement.setString(1, query);
-            assertThat(statement.executeUpdate()).isOne();
-        }
-    }
-
-    private static void assertSameDomainReleases(PGSimpleDataSource source, String issuer,
-            CoordinatorBootstrapConfig.MetadataJdbcConfig jdbc, Path directory, String query) throws Exception {
-        var restart = new CoordinatorBootstrap(configuration("replacement-coordinator", issuer, jdbc), directory);
-        restart.start();
-        try {
-            await().atMost(Duration.ofSeconds(45)).until(() -> slots(source) == 0);
-            try (var connection = source.getConnection();
-                 var statement = connection.prepareStatement("SELECT 1 FROM execution_anchor WHERE execution_id=?")) {
-                statement.setString(1, query);
-                try (var result = statement.executeQuery()) {
-                    assertThat(result.next()).isFalse();
-                }
-            }
-        } finally {
-            restart.shutdown();
-        }
-    }
-
-    private static void assertUnresolved(PGSimpleDataSource source, String query, String incarnation) throws Exception {
-        try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                SELECT owner_incarnation, coordinator_work_incarnation, coordinator_work_domain, coordinator_work_exited
-                FROM execution_anchor WHERE execution_id=?
-                """)) {
-            statement.setString(1, query);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo(incarnation);
-                assertThat(rows.getString(2)).isEqualTo(incarnation);
-                assertThat(rows.getString(3)).isNotBlank();
-                assertThat(rows.getBoolean(4)).isFalse();
-            }
-        }
-    }
-
-    private Process startChild(CoordinatorBootstrapConfig.MetadataJdbcConfig jdbc, String issuer, Path directory)
-            throws Exception {
-        var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx512m", "-XX:MaxDirectMemorySize=256m", "--add-opens=java.base/java.nio=ALL-UNNAMED",
-                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                OwnerProcess.class.getName(), issuer, directory.toString(), tempDirectory.resolve("ready").toString())
-                .redirectErrorStream(true).redirectOutput(tempDirectory.resolve("owner.log").toFile());
-        builder.environment().put("TEST_COORDINATOR_JDBC_URL", jdbc.jdbcUrl());
-        builder.environment().put("TEST_COORDINATOR_JDBC_USER", jdbc.username());
-        builder.environment().put("TEST_COORDINATOR_JDBC_PASSWORD", jdbc.password());
-        return builder.start();
-    }
-
-    private int awaitChild(Process child) throws Exception {
-        Path readiness = tempDirectory.resolve("ready");
-        await().atMost(Duration.ofSeconds(35)).until(() ->
-                (Files.exists(readiness) && Files.size(readiness) > 0) || !child.isAlive());
-        assertThat(child.isAlive()).as("Coordinator child log at %s", tempDirectory.resolve("owner.log")).isTrue();
-        return Integer.parseInt(Files.readString(readiness));
-    }
-
-    private static CoordinatorBootstrapConfig configuration(String id, String issuer,
-            CoordinatorBootstrapConfig.MetadataJdbcConfig jdbc) {
-        var core = new CoordinatorBootstrapConfig.CoreConfig(id, 0, CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
-                CoordinatorDeploymentRole.QUERY, "127.0.0.1");
-        var base = CoordinatorBootstrapConfig.FeatureFlags.allDisabled();
-        var flags = new CoordinatorBootstrapConfig.FeatureFlags(false, jdbc != null, jdbc != null, false, false,
-                false, true, false, false, false, false, false, false,
-                base.shuffleMode(), List.of(), base.shuffleProvider(), Map.of());
-        var security = new CoordinatorBootstrapConfig.SecurityConfig("OAUTH2", "crash-test-internal-service-secret",
-                Map.of("issuerUri", issuer, "audience", AUDIENCE));
-        return new CoordinatorBootstrapConfig(core, flags, CoordinatorBootstrapConfig.QueryConfig.defaults(),
-                CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), jdbc, security, null);
-    }
-
-    private static PGSimpleDataSource source(CoordinatorBootstrapConfig.MetadataJdbcConfig jdbc) {
-        var source = new PGSimpleDataSource();
-        source.setURL(jdbc.jdbcUrl());
-        source.setUser(jdbc.username());
-        source.setPassword(jdbc.password());
-        return source;
-    }
-
-    private static void createTenant(PGSimpleDataSource source) {
-        var store = new JdbcTenantStore(source);
-        var quota = new ResourceQuota(1L << 30, 1, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
-        store.createTenant(new Tenant(TENANT, "Crash recovery", TenantStatus.ACTIVE, quota,
-                List.of(), List.of(), null, Map.of(), Instant.EPOCH, "test"));
-        store.addUserToTenant(TENANT, "alice", TenantRole.MEMBER);
-    }
-
-    private static int slots(PGSimpleDataSource source) throws Exception {
-        try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                SELECT s.active_count, (SELECT COUNT(*) FROM tenant_concurrency_queries q
-                    WHERE q.tenant_id=s.tenant_id AND q.execution_bound)
-                FROM tenant_concurrency_slots s WHERE s.tenant_id=?
-                """)) {
-            statement.setString(1, TENANT);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).isEqualTo(rows.getInt(2));
-                return rows.getInt(1);
-            }
-        }
-    }
-
-    private static SubmitQueryResponse submit(SignedOidcIssuer issuer, int port) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/v1/query/submit"))
-                .timeout(Duration.ofSeconds(15))
-                .header("Content-Type", "application/json")
-                .header("Authorization", "Bearer " + issuer.token(AUDIENCE, true))
-                .POST(HttpRequest.BodyPublishers.ofString("{\"query\":\"SHOW DYNAMIC TABLES\"}")).build();
-        var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
-        assertThat(response.statusCode()).as("%s", response.body()).isEqualTo(200);
-        return JsonMapperFactory.create().readValue(response.body(), SubmitQueryResponse.class);
-    }
-
-    public static final class OwnerProcess {
-        private OwnerProcess() {}
-
-        public static void main(String[] args) throws Exception {
-            var jdbc = new CoordinatorBootstrapConfig.MetadataJdbcConfig(System.getenv("TEST_COORDINATOR_JDBC_URL"),
-                    System.getenv("TEST_COORDINATOR_JDBC_USER"), System.getenv("TEST_COORDINATOR_JDBC_PASSWORD"));
-            var coordinator = new CoordinatorBootstrap(configuration("prior-coordinator", args[0], jdbc),
-                    Path.of(args[1]));
-            coordinator.start();
-            Files.writeString(Path.of(args[2]), Integer.toString(coordinator.getHttpPort()));
-            coordinator.awaitShutdown();
-        }
+        assertThat(LiveMetaQueryHost.readState(client, path, token)).isEqualTo(drained);
+        assertThat(host.isStarted()).isTrue();
+        assertThat(observer.isStarted()).isTrue();
     }
 }

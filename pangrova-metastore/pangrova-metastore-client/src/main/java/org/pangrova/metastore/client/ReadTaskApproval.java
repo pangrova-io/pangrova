@@ -34,6 +34,14 @@ public final class ReadTaskApproval {
 
     private ReadTaskApproval() {}
 
+    /** Bind the exact original file roster to the selected SQL INSERT. */
+    public static ByteString ordinaryFile(org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Issued task,
+            String scope) {
+        var allocation = LanceOrdinarySlotClient.allocation(task, scope);
+        return SubmitTaskRequest.LANCE_ORDINARY_PREFIX.concat(ByteString.copyFrom(
+                SourceCatalogIntentCodec.encode(out -> frame(out, allocation))));
+    }
+
     /** Original signed external snapshot and inventory, distinct from every managed publication. */
     public static ByteString externalLance(ExternalRegistrationClient.Scope target,
             ExternalRegistrationClient.Registration registration, TaskRequest task) {
@@ -100,9 +108,21 @@ public final class ReadTaskApproval {
         }));
     }
 
+    /** Every partition, including a consumer, remains subject to the original Iceberg read authority. */
+    public static ByteString remoteShuffle(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, org.pangrova.protocol.v2.DataSplit admitted, ByteString caller, int workerPort) {
+        var prefix = org.pangrova.protocol.catalog.RemoteShuffleAdmission.selection(task, admitted,
+                caller, workerPort);
+        return selected(target, input, task, prefix, admitted);
+    }
+
     private static ByteString selected(IcebergInputReader.Target target, IcebergInputReader.Input input,
             TaskRequest task, ByteString prefix) {
-        var split = task.getSplits(0);
+        return selected(target, input, task, prefix, task.getSplits(0));
+    }
+
+    private static ByteString selected(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, ByteString prefix, org.pangrova.protocol.v2.DataSplit split) {
         var deployment = split.getCatalog();
         var table = input.table();
         var snapshot = input.snapshot();
@@ -117,6 +137,19 @@ public final class ReadTaskApproval {
             throw new IllegalArgumentException("Missing the exact admitted Iceberg source");
         }
         return binding(target, input, task, deployment, prefix, false);
+    }
+
+    /** The selected stream can append only to the exact writable snapshot at this authority revision. */
+    public static ByteString icebergCdc(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task) {
+        var cdc = task.getCdcIngest();
+        if (!input.uuid().toString().equals(cdc.getTargetTableUuid())
+                || cdc.getBaseSnapshotId() != input.snapshot().snapshotId()
+                || input.snapshot().writePolicy().isPresent()) {
+            throw new IllegalArgumentException("Mismatched Iceberg CDC input");
+        }
+        return binding(target, input, task, cdc.getWrite().getConnector().getCatalog(),
+                org.pangrova.protocol.catalog.IcebergCdcAdmission.prefix(task), true);
     }
 
     /** Sign an INSERT only for the original unfiltered target and the exact physical write binding. */
@@ -171,7 +204,40 @@ public final class ReadTaskApproval {
         })));
     }
 
-    /** The Worker compares the independently decoded allocation with this exact empty parent. */
+    /** A raw row selection is bound to a committed slot, never just the table name. */
+    public static ByteString paimonRead(PaimonCatalogClient.Schema row, TaskRequest task, int ordinal) {
+        var prefix = org.pangrova.protocol.catalog.PaimonReadTaskContract.prefix(task);
+        var head = row.published().orElseThrow();
+        var split = task.getSplits(0);
+        var deployment = split.getCatalog();
+        if (!task.getSecurity().getPrincipal().equals(row.actor())
+                || !task.getSecurity().getTenantId().equals(row.tenant())
+                || !deployment.getCatalogName().equals(row.catalog())
+                || !deployment.getCatalogIncarnationId().equals(row.incarnation())
+                || deployment.getCatalogRevision() != row.catalogRevision()
+                || !String.join(".", row.catalog(), row.schema(), row.table()).equals(split.getSourceId())
+                || head.snapshot() != split.getFileDetail().getPaimon().getSnapshotId()
+                || ordinal < 0 || ordinal >= head.members()) {
+            throw new IllegalArgumentException("Changed Paimon read deployment, subject or original");
+        }
+        return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            prefix.writeTo(out);
+            out.writeLong(row.authorizationRevision());
+            text(out, row.catalog());
+            text(out, row.incarnation());
+            out.writeLong(row.catalogRevision());
+            text(out, row.schema());
+            text(out, row.table());
+            out.writeLong(row.uuid().getMostSignificantBits());
+            out.writeLong(row.uuid().getLeastSignificantBits());
+            out.writeLong(head.applied());
+            out.writeLong(head.snapshot());
+            out.write(HexFormat.of().parseHex(head.requestDigest()));
+            out.writeInt(ordinal);
+        }));
+    }
+
+    /** The Worker compares the independently decoded allocation with the selected parent. */
     public static ByteString paimonInsert(PaimonCatalogClient.Schema row, TaskRequest task,
             String writeOutputSha256, String authorizationSha256) {
         var prefix = org.pangrova.protocol.catalog.PaimonWriteTaskContract.prefix(task);
@@ -190,6 +256,7 @@ public final class ReadTaskApproval {
         }
         return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
             prefix.writeTo(out);
+            out.writeLong(row.parentSnapshot());
             out.writeLong(row.authorizationRevision());
             text(out, row.catalog());
             text(out, row.incarnation());
@@ -199,8 +266,8 @@ public final class ReadTaskApproval {
             out.writeLong(row.uuid().getMostSignificantBits());
             out.writeLong(row.uuid().getLeastSignificantBits());
             out.writeLong(row.schemaId());
-            out.writeLong(row.reference().getMostSignificantBits());
-            out.writeLong(row.reference().getLeastSignificantBits());
+            out.writeLong(row.currentReference().getMostSignificantBits());
+            out.writeLong(row.currentReference().getLeastSignificantBits());
             out.write(HexFormat.of().parseHex(row.declarationSha256()));
             out.write(HexFormat.of().parseHex(row.schemaSha256()));
             out.write(HexFormat.of().parseHex(writeOutputSha256));
@@ -273,6 +340,11 @@ public final class ReadTaskApproval {
                         && !selection.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX))
@@ -346,6 +418,11 @@ public final class ReadTaskApproval {
         }
         if (selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)) return "pangrova.embedding-task.v1";
         if (selection.isEmpty()) return "pangrova.table-free-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) return "pangrova.remote-shuffle-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)) return "pangrova.lance-ordinary-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) return "pangrova.iceberg-cdc-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)) return "pangrova.realtime-event-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) return "pangrova.paimon-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v2";
         if (selection.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
             return "pangrova.materialization-task.v1";

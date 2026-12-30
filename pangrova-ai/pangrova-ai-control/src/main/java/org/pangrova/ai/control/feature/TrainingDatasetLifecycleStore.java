@@ -32,7 +32,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 
 /** The independent durable Training Dataset lifecycle, not a second export engine. */
 @Internal
-public interface TrainingDatasetLifecycleStore extends AuthorizationPublication.Participant {
+public interface TrainingDatasetLifecycleStore extends TrainingDatasetDefinitions, AuthorizationPublication.Participant {
     String ORDER_VERSION = "artifact-manifest-order-v1";
     int MAX_INDEX_PAGE_OBJECTS = 256;
 
@@ -382,19 +382,12 @@ public interface TrainingDatasetLifecycleStore extends AuthorizationPublication.
         }
     }
 
-    /** Enrolls every retained source atomically with the immutable catalog version. */
-    Version createWithSources(TrainingDatasetVersion version, Definition definition,
-            List<DatasetSourceHold> holds, boolean ifNotExists, Instant now);
-
     record SourceHoldStatus(DatasetSourceHold hold, TrainingDatasetPinState state) {
         public SourceHoldStatus {
             Objects.requireNonNull(hold);
             Objects.requireNonNull(state);
         }
     }
-
-    /** The complete nonempty canonical bounded list of retained sources. */
-    List<SourceHoldStatus> sourceHolds(Key key);
 
     /** Metadata-only planning receipt reconstructed from one locked, complete retained member set. */
     record SnapshotPlanningReceipt(Version version, TrainingDatasetVersion logical,
@@ -475,12 +468,6 @@ public interface TrainingDatasetLifecycleStore extends AuthorizationPublication.
     default SnapshotQualifications snapshotQualifications() {
         throw new UnsupportedOperationException("Dataset snapshot qualification unavailable");
     }
-
-    /** Holding one source does not make a multi-source publication readable. */
-    Version confirmSourceHold(Key key, Intent intent, DatasetSourceHold hold,
-            java.util.function.Consumer<DatasetSourceHold> effect, Instant now);
-
-    Optional<Version> find(Key key);
 
     record ArtifactReclaim(String jobId, String pageId, String objectId, String uri, long sizeBytes,
                            String checksumSha256, String s3VersionId, Optional<ExactObjectRevision> exactRevision) {
@@ -566,9 +553,6 @@ public interface TrainingDatasetLifecycleStore extends AuthorizationPublication.
 
     /** Acknowledges only the exact completed connector effect; artifact reclaim remains separate. */
     Version acknowledgeSourceRelease(SourceReleaseClaim claim, Instant now);
-
-    /** Persist the exact reauthorized intent before any connector effect. */
-    Version reservePublication(Key key, Intent intent, Instant now);
 
     /** Atomically binds the exact PINNED intent, generic export job, graph, and catalog association. */
     Version bindExport(Key key, CatalogExportRequest request, GenerationJob job,
@@ -917,7 +901,7 @@ public interface TrainingDatasetLifecycleStore extends AuthorizationPublication.
      * False means no lease exists after the same version-row serialization as prepare;
      * a mismatched existing lease is rejected, never treated as absence.
      */
-    boolean recordDrained(ReadRequest request, Instant now);
+    boolean recordDrained(ReadRequest request, byte[] drainEvidence, Instant now);
 
     private static void requireColumns(List<String> columns) {
         if (columns.isEmpty() || columns.stream().anyMatch(String::isBlank)

@@ -44,6 +44,7 @@ record LiveIndexSql(HttpClient client, String root, String member, String outsid
         var head = directory.resolve("index-snapshot");
         if (!restart) {
             String id = sql.run("create", CREATE);
+            assertEquals(id, sql.run("existing", CREATE.replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ")));
             sql.run("duplicate", CREATE);
             var show = sql.run("show", SHOW);
             assertThat(show).startsWith(id + "/0/");

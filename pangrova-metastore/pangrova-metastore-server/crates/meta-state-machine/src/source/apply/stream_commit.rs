@@ -41,6 +41,35 @@ pub(super) fn plan(
     {
         return Err(PlanError::Denied);
     }
+    let Some(window) = crate::source::journal::cdc::active(
+        selected,
+        &permit.owner.execution_id,
+        &intent.tenant,
+        &intent.principal,
+        cmd.observed_at,
+        None,
+    )?
+    else {
+        return Err(PlanError::Denied);
+    };
+    let proof = commit
+        .selection(permit.commit_fingerprint)
+        .map_err(|_| PlanError::Denied)?;
+    let [interval] = proof.ranges.as_slice() else {
+        return Err(PlanError::Denied);
+    };
+    let run = window.run;
+    if run.term != commit.maintenance_term
+        || run.stream_epoch != commit.stream_epoch
+        || run.checkpoint != proof.checkpoint
+        || run.topic != meta_common::digest::sha256(interval.topic.as_bytes())
+        || run.partition != interval.partition
+        || run.start != interval.start
+        || run.end != interval.end
+        || run.authorization_revision != permit.authorization_revision
+    {
+        return Err(PlanError::Denied);
+    }
     let target = permit
         .selection(intent)
         .map_err(|_| PlanError::Denied)?
@@ -416,6 +445,48 @@ mod tests {
         assert!(late.blocked);
         assert_eq!(late.frontier, second.frontier);
         assert_eq!(late.points[1].next, 8);
+    }
+    #[test]
+    fn a_gap_in_the_second_partition_cannot_publish_the_first_or_its_watermark() {
+        let (initial, mut proof) = sample();
+        let first = advance(&initial, None, &proof, [6; 16], [4; 32], 12).unwrap();
+        let persisted = SourceCell::Stream(Box::new(Cell::Progress(Box::new(first))));
+        let bytes = persisted.encode(12).unwrap();
+        let reopen = || {
+            let (revision, SourceCell::Stream(cell)) = SourceCell::decode(&bytes).unwrap() else {
+                panic!("missing stream progress");
+            };
+            assert_eq!(revision, 12);
+            let Cell::Progress(row) = *cell else {
+                panic!("wrong stream cell");
+            };
+            *row
+        };
+        proof.ranges[0].start = 5;
+        proof.ranges[0].end = 10;
+        proof.ranges.push(Interval {
+            topic: "orders".into(),
+            partition: 1,
+            start: 1,
+            end: 6,
+            decoded: 2,
+            missing: false,
+            times: Some((at(15), at(25))),
+        });
+        assert!(advance(&initial, Some(reopen()), &proof, [6; 16], [5; 32], 13).is_none());
+        let original = reopen();
+        assert_eq!(original.points[0].next, 5);
+        assert_eq!(original.points[1].next, 0);
+        assert_eq!(original.ordinal, 1);
+        assert!(original.frontier.is_none());
+        proof.ranges[1].start = 0;
+        let next = advance(&initial, Some(original), &proof, [6; 16], [5; 32], 13).unwrap();
+        assert_eq!(next.points[0].next, 10);
+        assert_eq!(next.points[1].next, 6);
+        assert_eq!(next.ordinal, 2);
+        assert!(next.frontier.is_some());
+        assert!(advance(&initial, Some(next.clone()), &proof, [6; 16], [5; 32], 14).is_none());
+        assert!(advance(&initial, Some(next), &proof, [6; 16], [7; 32], 14).is_none());
     }
     #[test]
     fn cdc_commit_changed_source_is_denied_and_unproved_time_never_qualifies() {

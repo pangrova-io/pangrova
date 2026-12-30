@@ -80,6 +80,14 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
                              Optional<org.pangrova.protocol.meta.v1.StreamEnrollment> enrollment,
                              Optional<org.pangrova.protocol.meta.v1.StreamCommitProgress> progress) {}
 
+    public RealtimeEventPublicationClient eventPublications() {
+        return new RealtimeEventPublicationClient(channel, route);
+    }
+
+    public RealtimeEventPostingClient eventPostings() {
+        return new RealtimeEventPostingClient(channel, route);
+    }
+
     public RealtimeEventSlotClient eventSlots() {
         return new RealtimeEventSlotClient(channel, route);
     }
@@ -243,6 +251,24 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
         if (definition.progress().isEmpty() || commits.getTotal() <= 0 || !commits.hasBase()
                 || commits.getRowsCount() != 1 || !commits.getRows(0).hasEvent()
                 || !executionId.equals(commits.getRows(0).getQueryId())) throw invalid(INVALID);
+        var event = commits.getRows(0).getEvent();
+        if (event.getTerminalsCount() != event.getCommittedStages() || event.getTerminalsCount() > 512
+                || event.getSourceDigest().size() != 32) throw invalid(INVALID);
+        ByteString previous = null;
+        long rows = 0;
+        for (var original : event.getTerminalsList()) {
+            var template = original.getTemplateSha256();
+            if (template.size() != 32 || original.getStageSha256().size() != 32
+                    || original.getNativeRequestSha256().size() != 32 || original.getShardId().size() != 16
+                    || original.getVersion() <= 0 || original.getWriterEpoch() <= 0
+                    || original.getRows() <= 0 || original.getRows() > 10_000
+                    || original.getInserted() < 0 || original.getInserted() > original.getRows()
+                    || previous != null && ByteString.unsignedLexicographicalComparator().compare(
+                            previous, template) >= 0) throw invalid(INVALID);
+            rows += original.getRows();
+            previous = template;
+        }
+        if (rows != event.getCommittedRows()) throw invalid(INVALID);
         return Optional.of(new EventOriginal(definition, commits));
     }
 

@@ -3,8 +3,6 @@ package org.pangrova.testing.integration.e2e.speculation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.server.bootstrap.GeneratedInputWitnessVersionedDeployment;
 import org.pangrova.server.bootstrap.GeneratedValuesOutputConfiguration;
@@ -133,9 +131,7 @@ final class GeneratedValuesVersionedFixture {
             LocalRuntimeArtifacts artifacts, byte[] inventory, String uri, StorageType provider, String endpoint,
             String region, Map<String, String> routing, Map<String, String> environment, String writeProof,
             String readProof, String privateProof) throws Exception {
-        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                .getCatalogDescriptor(CATALOG).orElseThrow();
-        var catalog = CatalogExecutionBindingFactory.from(descriptor);
+        var catalog = processes.catalogBinding(CATALOG);
         var output = new GeneratedValuesOutputConfiguration.Settings(worker, ProcessSecurityAuthority.TENANT,
                 uri, provider, endpoint, region, routing, catalog.toByteArray(), MAX);
         var writeGeometry = new GeneratedValuesOutputConfiguration(worker, ProcessSecurityAuthority.TENANT,

@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap.catalog;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
@@ -20,6 +21,32 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.server.coordinator.bootstrap.catalog.CatalogInstallationFixtures.entries;
 
 final class MetaCatalogDeploymentProjectionTest {
+    @Test
+    void publicationRequiresCurrentLanceDeploymentAndOriginalTenant() {
+        var projection = new MetaCatalogDeploymentProjection();
+        var descriptor = CatalogInstallationFixtures.descriptor();
+        var selected = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
+                descriptor.revision());
+        assertThatThrownBy(() -> projection.requireLancePublication(selected, "tenant-a"))
+                .isInstanceOf(CatalogBackendException.class);
+        assertThat(projection.prepare(entries(List.of(descriptor)), 1).publish()).isTrue();
+        assertThat(projection.requireLancePublication(selected, "tenant-a")).isEqualTo(descriptor);
+        for (var tenant : List.of("tenant-b", " ")) {
+            assertThatThrownBy(() -> projection.requireLancePublication(selected, tenant))
+                    .isInstanceOf(CatalogBackendException.class);
+        }
+        for (var different : List.of(new SourceCatalogDeployment(descriptor.name(), "other", descriptor.revision()),
+                new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(), descriptor.revision() + 1))) {
+            assertThatThrownBy(() -> projection.requireLancePublication(different, "tenant-a"))
+                    .isInstanceOf(CatalogBackendException.class);
+        }
+        assertThat(projection.prepare(List.of(), 1).publish()).isTrue();
+        assertThat(projection.findCatalogDescriptorRevision(selected.catalog(), selected.incarnation(),
+                selected.revision())).contains(descriptor);
+        assertThatThrownBy(() -> projection.requireLancePublication(selected, "tenant-a"))
+                .isInstanceOf(CatalogBackendException.class);
+    }
+
     @Test
     void readinessFollowsPublishedServingCatalogsAndExcludesSupersededRevisions() {
         var projection = new MetaCatalogDeploymentProjection();

@@ -27,7 +27,6 @@ public record CoordinatorBootstrapConfig(
         QueryConfig query,
         TransportConfig transport,
         WorkerHealthConfig workerHealth,
-        MetadataJdbcConfig metadataJdbcConfig,
         SecurityConfig securityConfig,
         ObservabilityConfig observabilityBootstrapConfig,
         String indexBasePath,
@@ -65,7 +64,7 @@ public record CoordinatorBootstrapConfig(
         java.util.Objects.requireNonNull(realtimeEventIoBudget, "Realtime event I/O budget");
         java.util.Objects.requireNonNull(datasetMediaCache, "Dataset media cache settings");
         requireQualifiedDatasetMediaCache(datasetMediaCache, core, featureFlags, securityConfig);
-        // metadataJdbcConfig, securityConfig, observabilityBootstrapConfig are
+        // securityConfig, observabilityBootstrapConfig are
         // nullable — they are only required when the corresponding feature flag
         // is enabled. Callers must check featureFlags before accessing them.
     }
@@ -74,7 +73,7 @@ public record CoordinatorBootstrapConfig(
             CoreConfig core, FeatureFlags featureFlags, SecurityConfig securityConfig) {
         if (datasetMediaCache.externalReplica()
                 && (!Boolean.getBoolean("pangrova.dataset.external-stage-media-qualification")
-                        || !core.role().isQuery() || !featureFlags.metadata() || !featureFlags.indexing()
+                        || !core.role().isQuery() || !featureFlags.indexing()
                         || !featureFlags.tenant() || !featureFlags.security() || securityConfig == null
                         || !securityConfig.authenticatesClients() || securityConfig.internalAuthSecret() == null
                         || securityConfig.internalAuthSecret().isBlank())) {
@@ -103,38 +102,38 @@ public record CoordinatorBootstrapConfig(
 
     /** Existing callers preserve the default in-memory cache. */
     public CoordinatorBootstrapConfig(CoreConfig core, FeatureFlags featureFlags, QueryConfig query,
-            TransportConfig transport, WorkerHealthConfig workerHealth, MetadataJdbcConfig metadataJdbcConfig,
+            TransportConfig transport, WorkerHealthConfig workerHealth,
             SecurityConfig securityConfig, ObservabilityConfig observabilityBootstrapConfig,
             String indexBasePath, IndexingConfig indexingConfig,
             org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
             org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings,
             long trainingDatasetSourceReadBytesPerTask, RealtimeEventIoBudget realtimeEventIoBudget) {
-        this(core, featureFlags, query, transport, workerHealth, metadataJdbcConfig, securityConfig,
+        this(core, featureFlags, query, transport, workerHealth, securityConfig,
                 observabilityBootstrapConfig, indexBasePath, indexingConfig, artifactDispatchSettings,
                 artifactPublicationSettings, trainingDatasetSourceReadBytesPerTask, realtimeEventIoBudget,
                 DatasetMediaCacheSettings.defaults());
     }
 
     public CoordinatorBootstrapConfig(CoreConfig core, FeatureFlags featureFlags, QueryConfig query,
-            TransportConfig transport, WorkerHealthConfig workerHealth, MetadataJdbcConfig metadataJdbcConfig,
+            TransportConfig transport, WorkerHealthConfig workerHealth,
             SecurityConfig securityConfig, ObservabilityConfig observabilityBootstrapConfig,
             String indexBasePath, IndexingConfig indexingConfig,
             org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
             org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings,
             long trainingDatasetSourceReadBytesPerTask) {
-        this(core, featureFlags, query, transport, workerHealth, metadataJdbcConfig, securityConfig,
+        this(core, featureFlags, query, transport, workerHealth, securityConfig,
                 observabilityBootstrapConfig, indexBasePath, indexingConfig, artifactDispatchSettings,
                 artifactPublicationSettings, trainingDatasetSourceReadBytesPerTask, RealtimeEventIoBudget.disabled());
     }
 
     /** Default unqualified retained source I/O for existing bootstrap callers. */
     public CoordinatorBootstrapConfig(CoreConfig core, FeatureFlags featureFlags, QueryConfig query,
-            TransportConfig transport, WorkerHealthConfig workerHealth, MetadataJdbcConfig metadataJdbcConfig,
+            TransportConfig transport, WorkerHealthConfig workerHealth,
             SecurityConfig securityConfig, ObservabilityConfig observabilityBootstrapConfig,
             String indexBasePath, IndexingConfig indexingConfig,
             org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
             org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings) {
-        this(core, featureFlags, query, transport, workerHealth, metadataJdbcConfig, securityConfig,
+        this(core, featureFlags, query, transport, workerHealth, securityConfig,
                 observabilityBootstrapConfig, indexBasePath, indexingConfig, artifactDispatchSettings,
                 artifactPublicationSettings, 0);
     }
@@ -146,10 +145,9 @@ public record CoordinatorBootstrapConfig(
             QueryConfig query,
             TransportConfig transport,
             WorkerHealthConfig workerHealth,
-            MetadataJdbcConfig metadataJdbcConfig,
             SecurityConfig securityConfig,
             ObservabilityConfig observabilityBootstrapConfig) {
-        this(core, featureFlags, query, transport, workerHealth, metadataJdbcConfig,
+        this(core, featureFlags, query, transport, workerHealth,
                 securityConfig, observabilityBootstrapConfig,
                 System.getProperty("pangrova.index.basePath"), null,
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
@@ -165,8 +163,7 @@ public record CoordinatorBootstrapConfig(
                 FeatureFlags.allDisabled(),
                 QueryConfig.defaults(),
                 TransportConfig.defaults(),
-                WorkerHealthConfig.defaults(),
-                null, null, null,
+                WorkerHealthConfig.defaults(), null, null,
                 System.getProperty("pangrova.index.basePath"), null,
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                         java.time.Duration.ofMinutes(2), java.time.Duration.ofSeconds(5), 32),
@@ -183,7 +180,6 @@ public record CoordinatorBootstrapConfig(
 
     public boolean observabilityEnabled() { return featureFlags.observability(); }
     public boolean securityEnabled() { return featureFlags.security(); }
-    public boolean metadataEnabled() { return featureFlags.metadata(); }
     public boolean streamingEnabled() { return featureFlags.streaming(); }
     public boolean governanceEnabled() { return featureFlags.governance(); }
     public boolean resilienceEnabled() { return featureFlags.resilience(); }
@@ -290,7 +286,14 @@ public record CoordinatorBootstrapConfig(
 
     /** Core identity and lifecycle parameters. */
     public record CoreConfig(String coordinatorId, int httpPort, long shutdownTimeoutMs,
-                             CoordinatorDeploymentRole role, String httpHost, Optional<Path> pluginDirectory) {
+                             CoordinatorDeploymentRole role, String httpHost, Optional<Path> pluginDirectory,
+                             MetadataCacheDeployment metadataCache) {
+        public CoreConfig(String coordinatorId, int httpPort, long shutdownTimeoutMs,
+                          CoordinatorDeploymentRole role, String httpHost, Optional<Path> pluginDirectory) {
+            this(coordinatorId, httpPort, shutdownTimeoutMs, role, httpHost, pluginDirectory,
+                    MetadataCacheDeployment.defaults());
+        }
+
         public CoreConfig(String coordinatorId, int httpPort, long shutdownTimeoutMs,
                           CoordinatorDeploymentRole role, String httpHost) {
             this(coordinatorId, httpPort, shutdownTimeoutMs, role, httpHost, Optional.empty());
@@ -299,6 +302,7 @@ public record CoordinatorBootstrapConfig(
         public static final long DEFAULT_SHUTDOWN_TIMEOUT_MS = 30_000;
 
         public CoreConfig {
+            java.util.Objects.requireNonNull(metadataCache, "metadataCache");
             java.util.Objects.requireNonNull(pluginDirectory, "pluginDirectory");
             if (coordinatorId == null || coordinatorId.isBlank()) {
                 throw new IllegalArgumentException("coordinatorId must not be blank");
@@ -318,7 +322,7 @@ public record CoordinatorBootstrapConfig(
 
     /** Feature toggle flags for optional modules. */
     public record FeatureFlags(
-            boolean observability, boolean security, boolean metadata,
+            boolean observability, boolean security,
             boolean streaming, boolean governance, boolean resilience,
             boolean tenant, boolean operations,
             boolean speculation,
@@ -336,38 +340,38 @@ public record CoordinatorBootstrapConfig(
             else shuffleEndpoints = List.copyOf(shuffleEndpoints);
         }
 
-        public FeatureFlags(boolean observability, boolean security, boolean metadata, boolean streaming,
+        public FeatureFlags(boolean observability, boolean security, boolean streaming,
                 boolean governance, boolean resilience, boolean tenant, boolean operations, boolean speculation,
                 boolean cacheWriteback, boolean indexing, boolean embedding,
                 boolean ddlLeaderRouting, ShuffleMode shuffleMode, List<String> shuffleEndpoints) {
-            this(observability, security, metadata, streaming, governance, resilience, tenant, operations, speculation,
+            this(observability, security, streaming, governance, resilience, tenant, operations, speculation,
                     cacheWriteback, indexing, embedding, ddlLeaderRouting, shuffleMode,
                     shuffleEndpoints, CoordinatorOptions.SHUFFLE_PROVIDER.defaultValue(), java.util.Map.of());
         }
 
         // Existing positional config adapter preserves the declared feature ordering.
         @SuppressWarnings("checkstyle:ParameterNumber")
-        public FeatureFlags(boolean observability, boolean security, boolean metadata,
+        public FeatureFlags(boolean observability, boolean security,
                             boolean streaming, boolean governance, boolean resilience,
                             boolean tenant, boolean operations,
                             boolean speculation,
                             boolean cacheWriteback, boolean indexing) {
-            this(observability, security, metadata, streaming, governance, resilience,
+            this(observability, security, streaming, governance, resilience,
                     tenant, operations, speculation,
                     cacheWriteback, indexing, false, false, ShuffleMode.NATIVE, List.of());
         }
 
-        public FeatureFlags(boolean observability, boolean security, boolean metadata,
+        public FeatureFlags(boolean observability, boolean security,
                             boolean streaming, boolean governance, boolean resilience,
                             boolean tenant, boolean operations) {
-            this(observability, security, metadata, streaming, governance, resilience,
+            this(observability, security, streaming, governance, resilience,
                     tenant, operations, false, false, false,
                     false, false, ShuffleMode.NATIVE, List.of());
         }
 
         @Override
         public String toString() {
-            return "FeatureFlags[observability=" + observability + ", security=" + security + ", metadata=" + metadata
+            return "FeatureFlags[observability=" + observability + ", security=" + security
                     + ", streaming=" + streaming + ", governance=" + governance + ", resilience=" + resilience
                     + ", tenant=" + tenant + ", operations=" + operations + ", speculation=" + speculation
                     + ", cacheWriteback=" + cacheWriteback
@@ -378,7 +382,7 @@ public record CoordinatorBootstrapConfig(
         }
 
         public static FeatureFlags allDisabled() {
-            return new FeatureFlags(false, false, false, false, false, false, false, false,
+            return new FeatureFlags(false, false, false, false, false, false, false,
                     false, false, false, false, false, ShuffleMode.NATIVE, List.of());
         }
     }
@@ -504,30 +508,6 @@ public record CoordinatorBootstrapConfig(
                     DEFAULT_SUSPECT_THRESHOLD_MS,
                     DEFAULT_DEAD_THRESHOLD_MS,
                     DEFAULT_CHECK_INTERVAL_MS);
-        }
-    }
-
-    /** JDBC connection parameters for the metadata store backend. */
-    public record MetadataJdbcConfig(String jdbcUrl, String username, String password,
-            MetadataCacheDeployment cache, Optional<Path> catalogSeedDirectory) {
-        public MetadataJdbcConfig(String jdbcUrl, String username, String password, MetadataCacheDeployment cache) {
-            this(jdbcUrl, username, password, cache, Optional.empty());
-        }
-
-        public MetadataJdbcConfig(String jdbcUrl, String username, String password) {
-            this(jdbcUrl, username, password, MetadataCacheDeployment.defaults());
-        }
-        public MetadataJdbcConfig {
-            java.util.Objects.requireNonNull(cache);
-            java.util.Objects.requireNonNull(catalogSeedDirectory);
-            if (jdbcUrl == null || jdbcUrl.isBlank()) {
-                throw new IllegalArgumentException("jdbcUrl must not be blank");
-            }
-        }
-
-        @Override
-        public String toString() {
-            return "MetadataJdbcConfig[jdbcUrl=<redacted>, username=<redacted>, password=<redacted>]";
         }
     }
 

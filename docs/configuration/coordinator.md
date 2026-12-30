@@ -97,17 +97,51 @@ embedding.enabled: false
 coordinator.ha.ddl-leader-routing: false
 ```
 
-Omit `metadata.jdbc-url`, the catalog seed directory and the
-`pangrova.coordination.lease.backend` system property. The dedicated
+Coordinator startup rejects `metadata.enabled` and all `metadata.jdbc-*` settings.
+Remove those keys from the launch configuration. The `metadata.cache.*` settings
+configure connector caches independently of MetaServer. Omit the catalog seed
+directory and the `pangrova.coordination.lease.backend` system property. The dedicated
 process serves queries under its registered Meta identity and cannot
 elect itself as control leader. It resolves tenant membership and catalog
 privileges through Meta. `SHOW CATALOGS` requires a published baseline even
-for an empty result. The deployment does not install table connectors,
-a maintenance scheduler or the PostgreSQL journal reclaimer. A signed
-managed Iceberg snapshot permits the limited reads described under
+for an empty result. Before the Coordinator becomes ready, it opens one
+local connector registry and populates it from the verified MetaServer
+baseline. Each update reconciles the affected catalog handles and invalidates
+their cache entries. Private retained declarations never become serving
+handles. Deployment changes cannot authorize a statement. SQL planning,
+DDL and table reads still check the session, tenant and current MetaServer
+permissions. Qualified maintenance additionally requires the original
+deployment revision, authorized Worker roles and a live execution grant.
+For managed Lance tables, create the schema with `CREATE SCHEMA catalog.schema`.
+An initial table declaration may also create an absent schema if its holder
+has both `CREATE_SCHEMA` on the catalog and `CREATE_TABLE` on the schema.
+A previously dropped schema requires explicit creation. Each statement binds
+the observed namespace generation. Dropping an empty table checks its original
+physical identity, schema digest and unchanged initial head together. It
+does not delete external files. Published tables require separate retirement
+of their retained versions.
+
+For a managed Lance `INSERT`, enroll the Worker process and its certificate
+in the Coordinator's private custody roster. The Worker receives the current
+catalog revision with secret references. Use separate references for the S3
+or OSS access key and secret key. External registration requires its own
+release and cannot authorize a managed write. To inspect the original data
+files after publication, the original writer needs current `SELECT` and
+`INSERT` grants. The operation checks the physical table identity,
+head version, commit fingerprint and authorization revision against the
+recorded publications. A failed check returns no partial inventory.
+
+An authorized Lance maintenance run reads the exact original data files under
+its live table term and execution owner. The maintenance principal needs both
+`SELECT` and `ALTER`. Planning occupies its own task window. Only the assigned
+Worker can open the original request, and its exit receipt releases the
+planning credit without publishing a rewrite. Nonempty plans require a
+separately qualified publisher. The Blob qualification reader checks its
+authenticated principal and current `SELECT` grant against the accepted original
+execution, manifest and table generation before returning the SDK field ID.
+
+For signed managed Iceberg snapshots, see
 [data quality](../architecture/data-governance.md#dedicated-meta-query).
-This configuration cannot perform data writes or apply row filters or
-column masks to these reads.
 
 An authenticated Meta SQL session can use `ALTER CATALOG` to update
 properties on an installed catalog. It requires a current catalog-level
@@ -1184,11 +1218,12 @@ to Standalone, which uses the same Coordinator configuration loader.
 | `coordinator.shuffle.provider` | string | `pangrova` | Selects the external control provider in REMOTE mode. Scope its options under `coordinator.shuffle.provider.<id>.*`. Startup checks the installed factory, configuration and required capabilities. Worker registration, refresh and recovery admit only a matching mode and external provider ID. |
 | `coordinator.shuffle.endpoints` | string (comma-separated `host:port`) | `""` | Pangrova service addresses. Set this or `coordinator.shuffle.provider.pangrova.endpoints` once for REMOTE mode with the Pangrova provider. |
 
-The production Pangrova remote service requires shared PostgreSQL execution authority, Coordinator
-transport TLS plus `coordinator.shuffle.tls.server-identity` (the shuffle service
-demands mutual TLS), matching `worker.shuffle.mode=REMOTE` on every Worker, and a
-deployed shuffle service with a PostgreSQL database, an S3 bucket and the
-capability secret. `BROADCAST` exchange is not supported in `REMOTE` mode.
+The Coordinator and Shuffle service must use the same MetaServer group for
+execution ownership and Shuffle custody. Configure Coordinator transport TLS,
+`coordinator.shuffle.tls.server-identity`, matching `worker.shuffle.mode=REMOTE`
+and a nonzero `worker.copy.task-tls-port` on every participating Worker.
+The [Shuffle service](shuffle-service.md) requires an S3 bucket and a capability
+secret. `BROADCAST` exchange is not supported in `REMOTE` mode.
 
 ## coordinator.worker
 
@@ -1415,3 +1450,13 @@ execution-lease renewal acknowledged atomically by Native, not a widened timeout
 contains the provider JAR and its dependency JARs. The role discovers these
 alongside its bundled providers at startup. Install the matching plugin version
 in each role that will execute the connector. [Plugin layout and lifecycle](../architecture/connectors.md#23-connector-plugin-deployment-and-lifetime)
+
+### Realtime event publication
+
+A verified realtime publication release requires the event I/O budget and the authenticated Worker roster.
+Publishing uses a different authority from staging. The publisher must match the pending CDC write,
+the current maintenance owner, the exact accepted table and the completed Worker attempt.
+MetaServer records the selected publisher and Native request before admitting the shard write.
+A missing acknowledgement leaves that request pending. Retain the original stage and request identity
+for reconciliation. A completed request can reopen only its recorded shard version and writer epoch.
+An initialization release grants no publication or history access.

@@ -18,6 +18,11 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.server.coordinator.bootstrap.MetaFileFixture;
+import org.pangrova.server.coordinator.bootstrap.MetaDatasetReleaseFixture;
+import org.pangrova.server.coordinator.bootstrap.catalog.CatalogInstallationFixtures;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
@@ -143,24 +148,93 @@ class PaimonMixedDatasetServiceIntegrationTest {
     }
 
     static void verify(DataSource db, Path directory, String endpoint, boolean includeLance) throws Exception {
-        verify(db, directory, endpoint, includeLance, Optional.empty());
+        verifyMixed(db, directory, endpoint, includeLance);
     }
 
     @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     @Timeout(180)
     void originalStageWorkerVersionsDriveOrdinaryDerivedDatasetPublication() throws Exception {
-        var db = MigratedPostgres.create();
-        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
-                verifyStageDerivation(db, directory, fixture));
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", session -> {
+            var journal = DatasetStageDerivationFixture.journal(session);
+            try (var meta = MetaFileFixture.datasetStage(directory, journal.revisionScopeSha256())) {
+                var endpoint = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+                endpoint.start();
+                try {
+                    meta.startControlPlane(endpoint.getAddress().getPort());
+                    verifyStageDerivation(meta, directory, session);
+                } finally {
+                    endpoint.stop(0);
+                }
+            }
+        });
     }
 
-    static void verifyStageDerivation(DataSource db, Path directory, S3SdkWireFixture.Session fixture) throws Exception {
-        verify(db, directory, fixture.wire().endpoint(), false, Optional.of(fixture));
+    private static void verifyStageDerivation(MetaFileFixture meta, Path directory, S3SdkWireFixture.Session session)
+            throws Exception {
+        var warehouse = Files.createDirectory(directory.resolve("iceberg"));
+        var ice = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("warehouse", warehouse.toString()), "", Set.of(TENANT));
+        var iceberg = new HadoopCatalog(new Configuration(), warehouse.toString());
+        iceberg.createNamespace(Namespace.of("raw"));
+        iceberg.createNamespace(Namespace.of("ml"));
+        var table = iceberg.createTable(TableIdentifier.of("raw", "labels"),
+                new Schema(Types.NestedField.optional(1, "id", Types.LongType.get())));
+        append(table, "first", 7L);
+        String icebergSnapshot = Long.toString(table.currentSnapshot().snapshotId());
+        var projection = new MetaCatalogDeploymentProjection();
+        assertThat(CatalogInstallationFixtures.prepare(projection, List.of(ice), 8).publish()).isTrue();
+        try (var cache = new TieredMetadataCache(); var events = new MetadataEventDispatcher();
+                var transport = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING)) {
+            var registry = new CatalogRegistry(projection, descriptor ->
+                    new ConnectorCatalogHandle(descriptor, new IcebergConnector(descriptor.name(), iceberg)),
+                    events, MetaDatasetReleaseFixture.maintenance(meta));
+            try {
+                registry.initialize();
+                assertThat(registry.reconcileVerifiedRoster(List.of(ice), 8, cache).loadFailed()).isEmpty();
+                runStage(meta, session, registry, cache, events, transport, icebergSnapshot);
+            } finally {
+                registry.shutdown();
+            }
+        }
     }
 
-    private static void verify(DataSource db, Path directory, String endpoint, boolean includeLance,
-            Optional<S3SdkWireFixture.Session> retainedStage) throws Exception {
+    private static void runStage(MetaFileFixture meta, S3SdkWireFixture.Session session, CatalogRegistry registry,
+            TieredMetadataCache cache, MetadataEventDispatcher events, RemoteTaskDispatcher transport,
+            String icebergSnapshot) throws Exception {
+        var access = meta.authorization();
+        var metadata = new CatalogMetadata(registry, cache, events, new SchemaEvolutionValidator());
+        var compiler = new SqlCompiler().withSessionPlanner((scope, revision) -> new PangrovaPlanner(
+                new MetadataSchemaBuilder(metadata, registry).buildRootSchema(scope),
+                List.of(scope.getCatalog().orElseThrow(), scope.getSchema().orElseThrow())));
+        var tracker = new CoordinatorTaskTracker();
+        var dispatch = new QueryDispatcher(QueryDispatcherContext.withDefaults(compiler,
+                new AccessControlEnforcer(access), new ColumnMaskApplier(access), new RowFilterApplier(access),
+                transport, new TaskScheduler(new LoadBalancedStrategy(), ignored -> Optional.empty()),
+                new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry()), tracker, registry, null, null, 0),
+                new StatementDispatcher(new StatementDispatcherContext(null, List.of(), List.of(), access)));
+        String queryId = "mixed-dataset-service-create";
+        var state = new QueryStateMachine();
+        var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
+        var caller = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "ml"),
+                new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(authority);
+        try {
+            verifyStageDerivedPublication(meta, MetaDatasetReleaseFixture.lifecycle(meta), registry, dispatch,
+                    caller, Instant.now().truncatedTo(ChronoUnit.MILLIS).plusSeconds(120), icebergSnapshot,
+                    new StageHttpAdmission(session, tracker));
+        } finally {
+            state.tryTransition(QueryState.CANCELLED);
+            tracker.sealQueryIssuance(queryId);
+            authority.cleanupMetadata().requireSuccess();
+            tracker.retireQueryIssuance(queryId);
+        }
+    }
+
+    private static void verifyMixed(DataSource db, Path directory, String endpoint, boolean includeLance) throws Exception {
         try (var connection = db.getConnection(); var insert = connection.prepareStatement("""
                 INSERT INTO tenants(tenant_id,name,status,created_at,updated_at) VALUES(?,?,'ACTIVE',now(),now())
                 """)) {
@@ -209,7 +283,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
                         repository.getCatalogDescriptor(name).orElseThrow()).toByteArray()) : null) {
             verifyConnectorCohort(db, repository, iceberg, lance, host, icebergSnapshot,
                     new ServiceCatalogs(stores, models, tableAuthority, factory, table, accepted.get(0).publication(),
-                            paimonSnapshot), retainedStage);
+                            paimonSnapshot));
         } finally {
             iceberg.close();
         }
@@ -223,7 +297,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
 
     private static void verifyConnectorCohort(DataSource db, PostgresCatalogDeploymentRepository repository,
             HadoopCatalog iceberg, LanceHistoricalReadFixture lance, JdbcManagedSourceCatalog host,
-            String icebergSnapshot, ServiceCatalogs cohort, Optional<S3SdkWireFixture.Session> retainedStage)
+            String icebergSnapshot, ServiceCatalogs cohort)
             throws Exception {
         var registry = new CatalogRegistry(cohort.stores(), repository, descriptor -> {
             if (descriptor.provider().equals("iceberg")) {
@@ -254,7 +328,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
                 sql += " JOIN " + source + " l ON a.id=CAST(l.id AS BIGINT)+6";
             }
             verifyService(db, registry, grant, generation, cohort.factory(), cohort.iceberg(),
-                    cohort.retainedPaimon(), Map.copyOf(snapshots), sql, retainedStage);
+                    cohort.retainedPaimon(), Map.copyOf(snapshots), sql);
         } finally {
             registry.shutdown();
         }
@@ -293,8 +367,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
 
     private static void verifyService(DataSource db, CatalogRegistry registry, DynamicRbacAccessControl access,
             GenerationStoreFixture generation, PaimonCatalogFixture factory,
-            Table iceberg, PaimonRetainedPublication selectedPaimon, Map<String, String> snapshots, String sql,
-            Optional<S3SdkWireFixture.Session> retainedStage) throws Exception {
+            Table iceberg, PaimonRetainedPublication selectedPaimon, Map<String, String> snapshots, String sql) throws Exception {
         var paimon = factory.datasetSourceAuthority();
         try (var cache = new TieredMetadataCache(); var events = new MetadataEventDispatcher();
              var transport = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING)) {
@@ -323,12 +396,6 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     java.util.Map.of(), false, java.util.OptionalLong.empty(),
                     java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(authority);
             try {
-                if (retainedStage.isPresent()) {
-                    verifyStageDerivedPublication(db, store, generation, registry, access, dispatch, caller,
-                            retention, snapshots.get("ice.db.labels"),
-                            new StageHttpAdmission(retainedStage.orElseThrow(), tracker));
-                    return;
-                }
                 var name = Identifier.of("ice", "ml", "mixed_service");
                 var inputs = Map.of("source_query", sql,
                         "source_snapshots", snapshots, "schema", Map.of("id", "BIGINT"),
@@ -661,24 +728,25 @@ class PaimonMixedDatasetServiceIntegrationTest {
 
     private record StageHttpAdmission(S3SdkWireFixture.Session storage, CoordinatorTaskTracker tracker) {}
 
-    private static void verifyStageDerivedPublication(DataSource db, JdbcTrainingDatasetLifecycleStore store,
-            GenerationStoreFixture generation, CatalogRegistry registry, DynamicRbacAccessControl access,
+    private static void verifyStageDerivedPublication(MetaFileFixture meta, TrainingDatasetLifecycleStore store,
+            CatalogRegistry registry,
             QueryDispatcher dispatch, QuerySession caller, Instant horizon, String snapshot,
             StageHttpAdmission http) throws Exception {
         var storage = http.storage();
-        DatasetStageDerivationFixture.exercise(db, storage, access, TENANT, horizon.plusSeconds(30),
+        DatasetStageDerivationFixture.exercise(meta, storage, horizon.plusSeconds(30),
                 (proofs, original, outputs, grants) -> {
                     var config = new TrainingDatasetStatementService.ExportStorage("file:/unused-export",
                             ignored -> Optional.empty(),
                             org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy.unavailable(),
                             0, Optional.empty(), Optional.of(proofs));
-                    var service = new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), store,
-                            generation.builds(db), access, dispatch::compileAuthorizedRelation,
+                    var service = TrainingDatasetStatementService.catalogExports(
+                            MetaDatasetReleaseFixture.catalog(meta), store, MetaDatasetReleaseFixture.exports(meta),
+                            meta.authorization(), dispatch::compileAuthorizedRelation,
                             new SnapshotGenerationSplitPlanner(registry), config, registry,
                             ignored -> { throw new AssertionError("Fixture uses literal storage identity"); },
                             Optional.empty());
-                    var sourceName = Identifier.of("ice", "ml", "source_media");
-                    var targetName = Identifier.of("ice", "ml", "derived_media");
+                    var sourceName = Identifier.of("lake", "ml", "source_media");
+                    var targetName = Identifier.of("lake", "ml", "derived_media");
                     String inputDefinition = mediaDatasetDefinition(horizon, snapshot, original).toString();
                     service.create(new CreateTrainingDatasetStatement(sourceName, 1, false, inputDefinition), caller);
                     var source = service.publish(new PublishTrainingDatasetStatement(sourceName, 1), caller);
@@ -701,7 +769,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     var approval = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
                             annotationId, submission.eventId(), DatasetExternalMediaAnnotation.Action.APPROVE,
                             targetMedia, submission.annotationSha256());
-                    DatasetStagePublicHttpAssertions.approve(db, service, dispatch, http.tracker(),
+                    DatasetStagePublicHttpAssertions.approve(meta, storage, service, dispatch, http.tracker(),
                             new DatasetStagePublicHttpAssertions.PublishedMedia(source, sourceRoot), approval);
                     String originalLabels = new String(sourceBytes, java.nio.charset.StandardCharsets.UTF_8);
                     var derived = outputs.write("derived", feedback + originalLabels.substring("raw".length()));
@@ -711,7 +779,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
                             .putNull("modelSha256").putNull("supersedes")
                             .put("outputSchemaSha256", source.definition().outputSchemaSha256());
                     recipe.putObject("outputMembers").put(derived.memberId(), derived.objectSha256());
-                    var input = recipe.putObject("original").put("catalog", "ice").put("schema", "ml")
+                    var input = recipe.putObject("original").put("catalog", "lake").put("schema", "ml")
                             .put("dataset", "source_media").put("version", 1)
                             .put("manifestSha256", source.readManifestSha256().orElseThrow())
                             .put("mediaRootSha256", "3".repeat(64));
@@ -746,10 +814,12 @@ class PaimonMixedDatasetServiceIntegrationTest {
                             result.readManifestSha256().orElseThrow(), Instant.now())).isTrue();
                     assertThat(service.publish(new PublishTrainingDatasetStatement(targetName, 2), caller))
                             .isEqualTo(result);
-                    assertThat(grants.revokeGrants("mixed-dataset-service", Privilege.READ_STORAGE_PROFILE,
-                            DatasetStageDerivationFixture.PROFILE, null, null)).isOne();
+                    long authorized = grants.authorizationRevision();
+                    grants.change(false, "STORAGE_PROFILE", DatasetStageDerivationFixture.PROFILE,
+                            "dataset-owner", "READ_STORAGE_PROFILE");
+                    assertThat(grants.authorizationRevision()).isEqualTo(authorized + 1);
                     recipe.put("programVersion", "labels-v2");
-                    recipe.putObject("supersedes").put("catalog", "ice").put("schema", "ml")
+                    recipe.putObject("supersedes").put("catalog", "lake").put("schema", "ml")
                             .put("dataset", "derived_media").put("version", 2)
                             .put("manifestSha256", result.readManifestSha256().orElseThrow())
                             .put("mediaRootSha256", targetRoot.sha256());
@@ -760,28 +830,29 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     assertThat(store.externalMedia(sourceKey)).contains(sourceRoot);
                     assertThatThrownBy(() -> service.publish(new PublishTrainingDatasetStatement(targetName, 2),
                             caller)).hasMessageContaining("READ_STORAGE_PROFILE");
-                    grants.addGrant(PrivilegeGrant.of("mixed-dataset-service", Privilege.READ_STORAGE_PROFILE,
-                            "STORAGE_PROFILE", DatasetStageDerivationFixture.PROFILE, null, null, null));
+                    grants.change(true, "STORAGE_PROFILE", DatasetStageDerivationFixture.PROFILE,
+                            "dataset-owner", "READ_STORAGE_PROFILE");
+                    assertThat(grants.authorizationRevision()).isEqualTo(authorized + 2);
                     assertThat(service.publish(new PublishTrainingDatasetStatement(targetName, 2), caller))
                             .isEqualTo(result);
-                    var anchorStore = new JdbcExecutionAnchorStore(db);
-                    var activeAnchor = anchorStore.tryAcquire("derived-active", "coordinator", "derived",
-                            Duration.ofMinutes(2)).orElseThrow();
-                    var preparingAnchor = anchorStore.tryAcquire("derived-preparing", "coordinator", "derived",
-                            Duration.ofMinutes(2)).orElseThrow();
-                    var forbiddenAnchor = anchorStore.tryAcquire("derived-forbidden", "coordinator", "derived",
-                            Duration.ofMinutes(2)).orElseThrow();
-                    var active = ReadRequest.snapshot(resultKey, manifest, "alice", activeAnchor.executionId(),
+                    var anchorStore = meta.anchors();
+                    var activeAnchor = anchorStore.tryAcquireQuery("derived-active", MetaFileFixture.OWNER,
+                            MetaFileFixture.INCARNATION, Duration.ofSeconds(60), TENANT).orElseThrow().anchor();
+                    var preparingAnchor = anchorStore.tryAcquireQuery("derived-preparing", MetaFileFixture.OWNER,
+                            MetaFileFixture.INCARNATION, Duration.ofSeconds(60), TENANT).orElseThrow().anchor();
+                    var forbiddenAnchor = anchorStore.tryAcquireQuery("derived-forbidden", MetaFileFixture.OWNER,
+                            MetaFileFixture.INCARNATION, Duration.ofSeconds(60), TENANT).orElseThrow().anchor();
+                    var active = ReadRequest.snapshot(resultKey, manifest, "owner", activeAnchor.executionId(),
                             result.definition().columns(), activeAnchor.ownerId(), activeAnchor.ownerIncarnation(),
-                            activeAnchor.fencingToken(), Instant.now().plusSeconds(60));
-                    var preparing = ReadRequest.snapshot(resultKey, manifest, "alice", preparingAnchor.executionId(),
+                            activeAnchor.fencingToken(), Instant.now().plusSeconds(45));
+                    var preparing = ReadRequest.snapshot(resultKey, manifest, "owner", preparingAnchor.executionId(),
                             result.definition().columns(), preparingAnchor.ownerId(),
                             preparingAnchor.ownerIncarnation(), preparingAnchor.fencingToken(),
-                            Instant.now().plusSeconds(60));
-                    var forbidden = ReadRequest.snapshot(resultKey, manifest, "alice", forbiddenAnchor.executionId(),
+                            Instant.now().plusSeconds(45));
+                    var forbidden = ReadRequest.snapshot(resultKey, manifest, "owner", forbiddenAnchor.executionId(),
                             result.definition().columns(), forbiddenAnchor.ownerId(),
                             forbiddenAnchor.ownerIncarnation(), forbiddenAnchor.fencingToken(),
-                            Instant.now().plusSeconds(60));
+                            Instant.now().plusSeconds(45));
                     var intent = result.intent().orElseThrow();
                     assertThat(store.prepareRead(active, intent, Instant.now()).state())
                             .isEqualTo(TrainingDatasetReadState.PREPARING);
@@ -794,7 +865,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     var withdrawal = new DatasetExternalMediaAnnotation.Command(java.util.UUID.randomUUID(),
                             annotationId, approval.eventId(), DatasetExternalMediaAnnotation.Action.WITHDRAW,
                             targetMedia, approval.annotationSha256());
-                    verifyWithdrawalFencesWaiter(db, store, sourceKey, withdrawal, forbidden, intent);
+                    verifyWithdrawalFencesWaiter(meta, store, sourceKey, withdrawal, forbidden);
                     var denial = org.pangrova.security.api.exception.AuthorizationDeniedException.class;
                     assertThatThrownBy(() -> store.prepareRead(forbidden, intent, Instant.now()))
                             .isInstanceOf(denial);
@@ -804,7 +875,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
                             .isInstanceOf(denial);
                     assertThat(store.requestCloseIfAuthorizationRevoked(active, Instant.now()).orElseThrow().state())
                             .isEqualTo(TrainingDatasetReadState.CLOSING);
-                    assertThat(store.requestClose(TENANT, preparing.readId(), "alice", Instant.now())
+                    assertThat(store.requestClose(TENANT, preparing.readId(), "owner", Instant.now())
                             .orElseThrow().state()).isEqualTo(TrainingDatasetReadState.CLOSING);
                     assertThat(anchorStore.releaseLocallyDrainedQuery(activeAnchor)).isTrue();
                     assertThat(anchorStore.releaseLocallyDrainedQuery(preparingAnchor)).isTrue();
@@ -830,7 +901,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
                             service, store, caller, storage, outputs, targetName, inputFeedback, withdrawn);
                     var correctionKey = TrainingDatasetStatementService.key(targetName, 4, caller);
                     var correction = store.find(correctionKey).orElseThrow();
-                    DatasetStagePublicHttpAssertions.verify(db, service, dispatch, http.tracker(), storage,
+                    DatasetStagePublicHttpAssertions.verify(meta, service, dispatch, http.tracker(), storage,
                             new DatasetStagePublicHttpAssertions.PublishedMedia(correction,
                                     store.externalMedia(correctionKey).orElseThrow()),
                             new DatasetStagePublicHttpAssertions.PublishedMedia(result, targetRoot),
@@ -838,72 +909,24 @@ class PaimonMixedDatasetServiceIntegrationTest {
                 });
     }
 
-    private static void verifyWithdrawalFencesWaiter(DataSource db, JdbcTrainingDatasetLifecycleStore store,
-            Key source, DatasetExternalMediaAnnotation.Command withdrawal, ReadRequest waiting,
-            org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent intent) throws Exception {
-        // A transaction which already inserted WITHDRAW holds the original source version lock.
-        // Force the new public read to wait on that lock, then commit the withdrawal.
-        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
-        try (var barrier = db.getConnection(); var ddl = barrier.createStatement()) {
-            ddl.execute("""
-                    CREATE FUNCTION fixture_hold_media_withdrawal() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                        IF NEW.action = 'WITHDRAW' THEN PERFORM pg_advisory_xact_lock(94822871); END IF;
-                        RETURN NEW;
-                    END;
-                    $$;
-                    CREATE TRIGGER fixture_hold_media_withdrawal AFTER INSERT ON
-                        training_dataset_external_media_annotation_events
-                        FOR EACH ROW EXECUTE FUNCTION fixture_hold_media_withdrawal();
-                    """);
-            ddl.execute("SELECT pg_advisory_lock(94822871)");
-            var writer = pool.submit(() -> store.appendExternalMediaAnnotation(source, withdrawal,
-                    "alice", Instant.now()));
-            java.util.concurrent.Future<?> reader = null;
-            try {
-                org.awaitility.Awaitility.await("withdrawal inserted and waiting before commit")
-                        .atMost(Duration.ofSeconds(15)).until(() -> {
-                            try (var rows = ddl.executeQuery("""
-                                    SELECT EXISTS(SELECT 1 FROM pg_locks
-                                    WHERE locktype='advisory' AND objid=94822871 AND NOT granted)
-                                    """)) {
-                                return rows.next() && rows.getBoolean(1);
-                            }
-                        });
-                reader = pool.submit(() -> store.prepareRead(waiting, intent, Instant.now()));
-                org.awaitility.Awaitility.await("public read waiting on the original media ancestor")
-                        .atMost(Duration.ofSeconds(15)).until(() -> {
-                            try (var rows = ddl.executeQuery("""
-                                    SELECT EXISTS(SELECT 1 FROM pg_stat_activity
-                                    WHERE datname=current_database() AND wait_event_type='Lock'
-                                      AND query LIKE '%WITH RECURSIVE lineage(catalog_name,schema_name,%'
-                                      AND pid<>pg_backend_pid())
-                                    """)) {
-                                return rows.next() && rows.getBoolean(1);
-                            }
-                        });
-            } finally {
-                ddl.execute("SELECT pg_advisory_unlock(94822871)");
-            }
-            writer.get(15, java.util.concurrent.TimeUnit.SECONDS);
-            var blocked = reader;
-            assertThatThrownBy(() -> blocked.get(15, java.util.concurrent.TimeUnit.SECONDS))
-                    .isInstanceOf(java.util.concurrent.ExecutionException.class)
-                    .hasCauseInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
-            ddl.execute("DROP TRIGGER fixture_hold_media_withdrawal ON training_dataset_external_media_annotation_events");
-            ddl.execute("DROP FUNCTION fixture_hold_media_withdrawal()");
-        } finally {
-            pool.shutdownNow();
-        }
+    private static void verifyWithdrawalFencesWaiter(MetaFileFixture meta, TrainingDatasetLifecycleStore store,
+            Key source, DatasetExternalMediaAnnotation.Command withdrawal, ReadRequest waiting) {
+        var pending = MetaDatasetReleaseFixture.pendingAdmission(meta, waiting);
+        var event = store.appendExternalMediaAnnotation(source, withdrawal, "stage-fixture-reviewer", Instant.now());
+        assertThat(event.command()).isEqualTo(withdrawal);
+        // No target version changed. A successful stale CAS here would consume a withdrawn original.
+        assertThatThrownBy(pending::run).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Training Dataset refused DENIED");
+        assertThat(store.findRead(TENANT, waiting.readId())).isEmpty();
     }
 
     private static com.fasterxml.jackson.databind.node.ObjectNode mediaDatasetDefinition(Instant horizon,
             String snapshot, org.pangrova.ai.control.feature.DatasetExternalMediaManifest.DeclaredMember member) {
-        var json = CanonicalJsonMapper.createObjectNode().put("source_query", "SELECT id FROM ice.db.labels")
+        var json = CanonicalJsonMapper.createObjectNode().put("source_query", "SELECT id FROM lake.raw.labels")
                 .put("retention_until_epoch_ms", horizon.toEpochMilli()).put("read_strategy", "SNAPSHOT");
-        json.putObject("source_snapshots").put("ice.db.labels", snapshot);
+        json.putObject("source_snapshots").put("lake.raw.labels", snapshot);
         json.putObject("schema").put("id", "BIGINT");
-        json.putArray("lineage").add("ice.db.labels");
+        json.putArray("lineage").add("lake.raw.labels");
         json.set("external_media", org.pangrova.common.json.JsonMapperFactory.create().valueToTree(
                 new org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration(List.of(member))));
         return json;

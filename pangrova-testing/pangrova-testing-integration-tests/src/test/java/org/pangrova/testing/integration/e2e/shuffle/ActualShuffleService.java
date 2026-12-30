@@ -108,17 +108,17 @@ final class ActualShuffleService implements AutoCloseable {
         for (var endpoint : endpoints) {
             var config = new ShuffleServiceConfig(
                     new ShuffleServiceConfig.Server(endpoint.port(), "localhost", "localhost", endpoints),
-                    backend.databaseConfig(), backend.objectConfig(), backend.securityConfig(),
+                    backend.metaConfig(), backend.objectConfig(), backend.securityConfig(),
                     new ShuffleServiceConfig.Limits(1024 * 1024, 16 * 1024 * 1024,
                             48 * 1024 * 1024, 4, 4, 16));
             servers.add(ShuffleServerRuntime.start(config));
             var credentials = TlsChannelCredentials.newBuilder()
-                    .keyManager(backend.certificate().toFile(), backend.privateKey().toFile())
-                    .trustManager(backend.certificate().toFile()).build();
+                    .keyManager(backend.coordinatorCertificate().toFile(), backend.coordinatorPrivateKey().toFile())
+                    .trustManager(backend.trustedPeers().toFile()).build();
             channels.add(Grpc.newChannelBuilderForAddress("localhost", endpoint.port(), credentials).build());
             var workerCredentials = TlsChannelCredentials.newBuilder()
                     .keyManager(backend.workerCertificate().toFile(), backend.workerPrivateKey().toFile())
-                    .trustManager(backend.certificate().toFile()).build();
+                    .trustManager(backend.trustedPeers().toFile()).build();
             var workerChannel = Grpc.newChannelBuilderForAddress(
                     "localhost", endpoint.port(), workerCredentials).build();
             channels.add(workerChannel);
@@ -137,7 +137,7 @@ final class ActualShuffleService implements AutoCloseable {
         return factory.open(new org.pangrova.shuffle.nativewire.NativeShuffleWorkerFactory.Configuration(
                 new org.pangrova.shuffle.api.worker.ShuffleChannelLimits(100, 8),
                 new org.pangrova.shuffle.nativewire.NativeShuffleWorkerFactory.Tls(
-                        backend.workerCertificate(), backend.workerPrivateKey(), backend.certificate()), java.util.Map.of()));
+                        backend.workerCertificate(), backend.workerPrivateKey(), backend.trustedPeers()), java.util.Map.of()));
     }
 
     RemoteShuffleClientPool clientPool() {
@@ -149,7 +149,7 @@ final class ActualShuffleService implements AutoCloseable {
         return new RemoteShuffleClientPool(5_000, 5_000,
                 RemoteShuffleClientPool.PoolOptions.mutualTls(new RemoteShuffleClientPool.PemTlsConfig(
                         backend.workerCertificate(), backend.workerPrivateKey(),
-                        backend.certificate())), admission);
+                        backend.trustedPeers())), admission);
     }
 
     RemoteShuffleClientPool shortIdleClientPool() {
@@ -162,11 +162,16 @@ final class ActualShuffleService implements AutoCloseable {
                 new RemoteShuffleClientPool.PoolOptions(100, TimeUnit.MILLISECONDS, 100, true, null,
                         new RemoteShuffleClientPool.PemTlsConfig(
                                 backend.workerCertificate(), backend.workerPrivateKey(),
-                                backend.certificate())),
+                                backend.trustedPeers())),
                 admission);
     }
 
     ActualShuffleBackend backend() { return backend; }
+
+    ShuffleServerRuntime.DurableInventory inventory(AdmittedProducer producer) {
+        return servers.get(0).inventory(producer.registration().getShuffleId(), producer.request().getAttempt().getExecutionOwner());
+    }
+
     List<ShuffleServiceConfig.Endpoint> endpoints() { return endpoints; }
     ShuffleWireRelay wire(int serviceIndex) { return relays.get(serviceIndex); }
 
@@ -193,12 +198,12 @@ final class ActualShuffleService implements AutoCloseable {
                 ttl);
         servers.add(ShuffleServerRuntime.start(new ShuffleServiceConfig(
                 new ShuffleServiceConfig.Server(port, "localhost", "localhost", endpoints),
-                backend.databaseConfig(), backend.objectConfig(), shortPolicy,
+                backend.metaConfig(), backend.objectConfig(), shortPolicy,
                 new ShuffleServiceConfig.Limits(1024 * 1024, 16 * 1024 * 1024,
                         48 * 1024 * 1024, 4, 4, 16))));
         var credentials = TlsChannelCredentials.newBuilder()
-                .keyManager(backend.certificate().toFile(), backend.privateKey().toFile())
-                .trustManager(backend.certificate().toFile()).build();
+                .keyManager(backend.coordinatorCertificate().toFile(), backend.coordinatorPrivateKey().toFile())
+                .trustManager(backend.trustedPeers().toFile()).build();
         var channel = Grpc.newChannelBuilderForAddress("localhost", port, credentials).build();
         channels.add(channel);
         return ShuffleServiceGrpc.newBlockingStub(channel).withDeadlineAfter(30, TimeUnit.SECONDS)
@@ -209,7 +214,7 @@ final class ActualShuffleService implements AutoCloseable {
                         .setTaskAttempt(request.getAttempt()).build()).getAccessCapability();
     }
 
-    /** Acquires an actual DB-clock owner, registers over mTLS, and delegates an exact task capability. */
+    /** Acquires a MetaServer execution anchor, registers over mTLS, and delegates an exact task capability. */
     AdmittedProducer registerProducer() {
         var identity = workerIncarnation.identity();
         return registerProducer(request -> request.toBuilder().setAttempt(request.getAttempt().toBuilder()
@@ -221,8 +226,7 @@ final class ActualShuffleService implements AutoCloseable {
     AdmittedProducer registerProducer(java.util.function.UnaryOperator<TaskRequest> bindWorker) {
         var base = bindWorker.apply(ActualNativeShuffleRequests.pendingProducer(partitions));
         String query = "actual-shuffle-" + UUID.randomUUID();
-        var lease = backend.anchors().tryAcquire(query, "acceptance-coordinator",
-                UUID.randomUUID().toString(), Duration.ofMinutes(5)).orElseThrow();
+        var lease = backend.anchors().acquire(query, Duration.ofMinutes(5));
         var owner = ExecutionOwnerIdentity.newBuilder().setOwnerId(lease.ownerId())
                 .setOwnerIncarnation(lease.ownerIncarnation()).setFencingToken(lease.fencingToken()).build();
         var attempt = base.getAttempt().toBuilder().setQueryOrJobId(query).setStageId(3)
@@ -290,10 +294,11 @@ final class ActualShuffleService implements AutoCloseable {
 
     ShuffleCommitReceipt finalizeProducer(AdmittedProducer producer) {
         var attempt = producer.request().getAttempt();
-        var tls = new RemoteShuffleClientPool.PemTlsConfig(backend.certificate(), backend.privateKey(), backend.certificate());
+        var tls = new RemoteShuffleClientPool.PemTlsConfig(backend.coordinatorCertificate(),
+                backend.coordinatorPrivateKey(), backend.trustedPeers());
         var controlEndpoints = List.of(new ShuffleServiceAddress("localhost", endpoints.get(0).port(), "localhost"));
         try (var lifecycle = new PangrovaShuffleCoordinator(controlEndpoints, queryId -> {
-            var current = backend.anchors().current(queryId).orElseThrow();
+            var current = backend.anchors().current(queryId);
             return new ShuffleExecutionOwner(current.ownerId(), current.ownerIncarnation(), current.fencingToken());
         }, tls)) {
             var handle = lifecycle.registerShuffle(new ShuffleRegistration(attempt.getQueryOrJobId(),

@@ -15,7 +15,7 @@ import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.worker.function.NativeFunctionConfig;
 
-import javax.sql.DataSource;
+import org.pangrova.server.coordinator.bootstrap.MetaMaintenanceObservation;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -55,26 +55,23 @@ public final class PackagedLanceOssCompactionQualification {
             processes.allowCatalog("lake", "db");
             boolean deleteOnly = "oss-stable-delete".equals(args[2]);
             boolean mutation = deleteOnly || "oss-stable-mutation".equals(args[2]);
-            if (mutation || scalar) {
-                processes.allowCatalog("lance_physical", "default");
-                processes.enableOrdinaryWriteReceipts();
-            }
+            if (mutation || scalar) processes.allowCatalog("lance_physical", "default");
+            processes.enableOrdinaryWriteReceipts();
             if (scalar) reader.observe(processes);
             processes.startCoordinatorAndFirstWorker();
             processes.startSecondWorker();
+            processes.enrollOrdinaryWorkers();
             try {
-                var input = OrdinaryPublicationNativeQualification.writeCompactionInput(
-                        processes.metadataDataSource(), root, ca, wire, ProcessSecurityAuthority.TENANT,
-                        processes.authenticatedFixtureActor().principal(), scalar);
+                var versions = PublishedOssVersions.create(processes, ca, wire, scalar, root);
+                var input = versions.input();
                 if (scalar) {
                     OssScalarIndexQualification.verify(root, processes, input, ca, wire, reader);
                     verifyHistoricalVersions(input, wire);
-                    OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(
-                            processes.metadataDataSource(), root, ca, wire.endpoint(), input, true);
+                    versions.verifyHistory(root.resolve("historical"));
                     return;
                 }
                 if (mutation) {
-                    stableMutation(root, processes, input, ca, wire, deleteOnly);
+                    stableMutation(root, processes, versions, ca, wire, deleteOnly);
                     return;
                 }
                 var reports = observedInput(root, input);
@@ -83,16 +80,15 @@ public final class PackagedLanceOssCompactionQualification {
                 assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                         processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
                 var first = processes.query("COMPACT lake.db.docs", ResultProtocol.GRPC_TLS);
-                var terminal = acceptedRun(processes.metadataDataSource(), input.current().version() + 1, ports);
+                var terminal = acceptedRun(versions, input.current().version() + 1, ports);
                 assertThat(first.output()).contains(terminal.toString());
                 var status = processes.query("CALL lake.system.compaction_status('db.docs','" + terminal + "')",
                         ResultProtocol.GRPC_TLS);
                 assertThat(status.output()).contains(terminal.toString(), "SUCCEEDED");
                 var next = processes.executeSql("COMPACT lake.db.docs", ResultProtocol.GRPC_TLS);
-                verifySuccessorRun(processes, terminal, input.current().version() + 1, ports, next);
+                verifySuccessorRun(processes, versions, terminal, input.current().version() + 1, ports, next);
                 verifyHistoricalVersions(input, wire);
-                OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(
-                        processes.metadataDataSource(), root, ca, wire.endpoint(), input);
+                versions.verifyHistory(root.resolve("historical"));
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 String operation = scalar ? "OSS scalar index" : mutation ? "OSS stable mutation" : "OSS COMPACT";
@@ -104,12 +100,11 @@ public final class PackagedLanceOssCompactionQualification {
     }
 
     private static void stableMutation(Path root, IndependentLocalProcesses processes,
-            OrdinaryPublicationNativeQualification.CompactionInput input, TestTlsAuthority ca,
+            PublishedOssVersions versions, TestTlsAuthority ca,
             OssVersionedObjectFixture wire, boolean deleteOnly) throws Exception {
-        var db = processes.metadataDataSource();
+        var input = versions.input();
         long initial = input.current().version();
-        var before = OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("target-before"), ca,
-                wire.endpoint(), input, initial, input.rows().size());
+        var before = versions.stableRows(root.resolve("target-before"), initial, input.rows().size());
         assertThat(before.values()).containsExactlyInAnyOrderElementsOf(input.rows());
         String update = "UPDATE lake.db.docs SET id = id + 1000 WHERE id = 31";
         assertThat(processes.executeSql(update, ResultProtocol.GRPC_TLS).exitCode()).isNotZero();
@@ -125,7 +120,7 @@ public final class PackagedLanceOssCompactionQualification {
         processes.restartWithOssStableMutation(input.current(), readReport, writeReport, deleteOnly);
         if (deleteOnly) {
             assertThat(processes.executeSql(update, ResultProtocol.GRPC_TLS).exitCode()).isNotZero();
-            stableDeletion(root, processes, input, ca, wire, delete);
+            stableDeletion(root, processes, versions, ca, wire, delete);
             return;
         }
         assertThat(processes.executeSql(delete, ResultProtocol.GRPC_TLS).exitCode()).isNotZero();
@@ -149,108 +144,59 @@ public final class PackagedLanceOssCompactionQualification {
                             && request.path().equals("/bucket/" + object.revision().objectKey())
                             && request.query().equals("versionId=" + object.revision().versionId()));
                 }
-                var changed = OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("target-update"),
-                        ca, wire.endpoint(), input, initial + 1, before.size());
+                var changed = versions.stableRows(root.resolve("target-update"), initial + 1, before.size());
+                var updateVersion = versions.current(initial + 1);
                 var expected = new java.util.TreeMap<>(before);
                 expected.replaceAll((row, value) -> value == 31 ? 1031 : value);
                 assertThat(changed).isEqualTo(expected);
                 sql.execute("MERGE INTO lake.db.docs t USING " + changes + " s ON t.id = s.id "
                         + "WHEN MATCHED THEN UPDATE SET id = s.replacement "
                         + "WHEN NOT MATCHED THEN INSERT (id) VALUES (s.replacement)");
-                var merged = OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("target-merge"),
-                        ca, wire.endpoint(), input, initial + 2, before.size() + 1L);
+                var merged = versions.stableRows(root.resolve("target-merge"), initial + 2, before.size() + 1L);
                 expected.replaceAll((row, value) -> value == 401 ? 1401 : value);
                 expected.put(java.util.Collections.max(before.keySet()) + 1, 1900);
                 assertThat(merged).isEqualTo(expected);
-                requireOrdinaryMutationChain(db, input);
+                requireOrdinaryMutationChain(versions.append(), updateVersion, versions.current(initial + 2));
             }
         }
         verifyHistoricalVersions(input, wire);
-        OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(db, root, ca, wire.endpoint(), input);
+        versions.verifyHistory(root.resolve("historical"));
     }
 
     private static void stableDeletion(Path root, IndependentLocalProcesses processes,
-            OrdinaryPublicationNativeQualification.CompactionInput input, TestTlsAuthority ca,
+            PublishedOssVersions versions, TestTlsAuthority ca,
             OssVersionedObjectFixture wire, String delete) throws Exception {
-        var db = processes.metadataDataSource();
+        var input = versions.input();
         assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                 processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
         long version = input.current().version() + 1;
         wire.clearRequests();
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             sql.execute(delete);
-            assertThat(OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("deleted"), ca,
-                    wire.endpoint(), input, version, 0)).isEmpty();
+            assertThat(versions.stableRows(root.resolve("deleted"), version, 0)).isEmpty();
             sql.execute(delete);
-            assertThat(OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("unchanged"), ca,
-                    wire.endpoint(), input, version, 0)).isEmpty();
+            assertThat(versions.stableRows(root.resolve("unchanged"), version, 0)).isEmpty();
         }
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT p.published_version, p.inherited_membership, s.data_count, i.operation
-                FROM managed_source_publications p
-                JOIN managed_source_exact_closure_seals s USING (fingerprint)
-                JOIN managed_source_mutation_preparations m USING (fingerprint)
-                JOIN managed_source_mutation_intents i ON i.execution_id=m.execution_id
-                WHERE p.tenant_id=? AND p.table_id=? AND p.dataset_uri=? AND p.exact_revision_scope_sha256=?
-                    AND p.state='ACCEPTED' AND p.published_version>=?
-                """)) {
-            query.setString(1, input.current().tenant());
-            query.setString(2, input.current().tableId());
-            query.setString(3, input.current().datasetUri());
-            query.setString(4, input.current().exactRevisionScopeSha256());
-            query.setLong(5, version);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getLong(1)).isEqualTo(version);
-                assertThat(rows.getString(2)).isEqualTo(input.current().membershipId());
-                assertThat(rows.getLong(3)).isZero();
-                assertThat(rows.getString(4)).isEqualTo("DELETE_ROWS");
-                assertThat(rows.next()).isFalse();
-            }
-        }
+        var deleted = versions.current(version);
+        assertThat(deleted.rows()).isZero();
+        assertThat(deleted.members()).isEmpty();
+        assertThat(deleted.reference().membershipId()).isNotEqualTo(input.current().membershipId());
         verifyHistoricalVersions(input, wire);
-        OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(db, root, ca, wire.endpoint(), input);
+        versions.verifyHistory(root.resolve("historical"));
     }
 
-    /** The two accepted OSS generations preserve their actual ordinary parent and never invent index retirement. */
-    private static void requireOrdinaryMutationChain(DataSource db,
-            OrdinaryPublicationNativeQualification.CompactionInput input) throws java.sql.SQLException {
-        var parent = input.current();
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT p.published_version,p.fingerprint,p.inherited_membership,s.data_count,
-                       (SELECT count(*) FROM managed_source_exact_closure_members m
-                        JOIN managed_source_exact_closure_receipts r
-                          ON r.fingerprint=m.receipt_fingerprint AND r.relative_path=m.relative_path
-                        WHERE m.fingerprint=p.fingerprint AND m.relative_path LIKE 'data/%.lance'
-                          AND r.provider='OSS' AND r.scope_sha256=p.exact_revision_scope_sha256) AS exact_data,
-                       EXISTS (SELECT 1 FROM managed_lance_btree_invalidations v
-                               WHERE v.invalidated_membership=p.fingerprint) AS invalidated
-                FROM managed_source_publications p
-                JOIN managed_source_exact_closure_seals s USING(fingerprint)
-                JOIN iceberg_object_owners o ON o.fingerprint=p.fingerprint
-                    AND o.ordinary_publication_fingerprint=p.fingerprint
-                WHERE p.tenant_id=? AND p.table_id=? AND p.dataset_uri=? AND p.exact_revision_scope_sha256=?
-                    AND p.state='ACCEPTED' AND p.published_version BETWEEN ? AND ?
-                ORDER BY p.published_version
-                """)) {
-            query.setString(1, parent.tenant());
-            query.setString(2, parent.tableId());
-            query.setString(3, parent.datasetUri());
-            query.setString(4, parent.exactRevisionScopeSha256());
-            query.setLong(5, parent.version() + 1);
-            query.setLong(6, parent.version() + 2);
-            try (var rows = query.executeQuery()) {
-                String expectedParent = parent.membershipId();
-                for (long version = parent.version() + 1; version <= parent.version() + 2; version++) {
-                    assertThat(rows.next()).isTrue();
-                    assertThat(rows.getLong("published_version")).isEqualTo(version);
-                    assertThat(rows.getString("inherited_membership")).isEqualTo(expectedParent);
-                    assertThat(rows.getLong("exact_data")).isPositive().isEqualTo(rows.getLong("data_count"));
-                    assertThat(rows.getBoolean("invalidated")).isFalse();
-                    expectedParent = rows.getString("fingerprint");
-                }
-                assertThat(rows.next()).isFalse();
-            }
+    private static void requireOrdinaryMutationChain(ProcessMetaAuthority.OriginalLance before,
+            ProcessMetaAuthority.OriginalLance update, ProcessMetaAuthority.OriginalLance merge) {
+        var parent = before;
+        for (var next : List.of(update, merge)) {
+            assertThat(next.table()).isEqualTo(parent.table());
+            assertThat(next.reference().version()).isEqualTo(parent.reference().version() + 1);
+            assertThat(next.reference().membershipId()).isNotEqualTo(parent.reference().membershipId());
+            assertThat(next.members()).isNotEmpty().allSatisfy(receipt -> {
+                assertThat(receipt.revision().provider()).isEqualTo(org.pangrova.common.enums.StorageType.OSS);
+                assertThat(receipt.revision().scopeSha256()).isEqualTo(before.reference().exactRevisionScopeSha256());
+            });
+            parent = next;
         }
     }
 
@@ -269,71 +215,53 @@ public final class PackagedLanceOssCompactionQualification {
         return Map.copyOf(reports);
     }
 
-    private static UUID acceptedRun(DataSource database, long version, IndependentLocalProcesses.CompactionPorts ports)
+    private static org.pangrova.table.api.maintenance.TableMaintenanceRun latest(PublishedOssVersions versions)
             throws Exception {
-        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
-                SELECT r.run_id, p.worker_endpoint AS producer, o.worker_endpoint AS observer
-                FROM managed_source_publications m
-                JOIN managed_source_exact_closure_seals s USING(fingerprint)
-                JOIN table_control_maintenance_run r ON r.run_id::text=m.execution_id
-                    AND r.details->>'lance_compaction_membership'=m.fingerprint
-                    AND r.details->>'lance_compaction_observer_invocation'=s.invocation_id
-                JOIN managed_source_prepare_invocations p ON p.fingerprint=m.fingerprint
-                    AND p.execution_id=m.execution_id AND p.after_path=? AND p.state='DRAINED'
-                JOIN managed_source_prepare_invocations o ON o.fingerprint=m.fingerprint
-                    AND o.invocation_id=s.invocation_id AND o.execution_id=m.execution_id
-                    AND o.after_path=? AND o.state='DRAINED' AND o.response_sha256=s.response_sha256
-                WHERE m.catalog_name='lake' AND m.schema_name='db' AND m.table_name='docs'
-                    AND m.published_version=? AND m.state='ACCEPTED' AND r.state='SUCCEEDED'
-                """)) {
-            query.setString(1, LanceCompactionFinalCommand.afterPath(LanceFinalizationRole.PRODUCER));
-            query.setString(2, LanceCompactionFinalCommand.afterPath(LanceFinalizationRole.OBSERVER));
-            query.setLong(3, version);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                var id = rows.getObject("run_id", UUID.class);
-                assertThat(URI.create(rows.getString("producer")).getPort()).isEqualTo(ports.producer());
-                assertThat(URI.create(rows.getString("observer")).getPort()).isEqualTo(ports.observer());
-                assertThat(rows.next()).isFalse();
-                return id;
-            }
-        }
+        var context = versions.processes().stageAuthority();
+        var table = versions.append().table();
+        var id = MetaMaintenanceObservation.latestCompact(
+                context.meta().maintenance(context.coordinator(), table, true), table);
+        return MetaMaintenanceObservation.compact(
+                context.meta().maintenance(context.coordinator(), id, false), table, id);
     }
 
-    private static void verifySuccessorRun(IndependentLocalProcesses processes, UUID first, long firstVersion,
-            IndependentLocalProcesses.CompactionPorts ports, IndependentLocalProcesses.CliOutcome command) throws Exception {
-        var database = processes.metadataDataSource();
-        UUID runId;
-        String state;
-        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
-                SELECT next.run_id, next.state, next.version_after, first.version_after AS first_version,
-                       next.details->>'lance_no_rewrite_source' AS no_rewrite_source,
-                       first.details->>'lance_compaction_membership' AS first_membership,
-                       next.details->>'lance_no_rewrite_plan' AS no_rewrite_plan
-                FROM table_control_maintenance_run first
-                JOIN table_control_maintenance_run next ON next.table_id=first.table_id
-                    AND next.version_before=first.version_after AND next.run_id<>first.run_id
-                    AND next.details->>'maintenance_tenant'=first.details->>'maintenance_tenant'
-                WHERE first.run_id=? AND next.operation='COMPACT' AND next.state IN ('SUCCEEDED','SKIPPED')
-                """)) {
-            query.setObject(1, first);
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                runId = row.getObject("run_id", UUID.class);
-                state = row.getString("state");
-                if ("SKIPPED".equals(state)) {
-                    assertThat(row.getString("version_after")).isEqualTo(row.getString("first_version"));
-                    assertThat(row.getString("no_rewrite_source")).isEqualTo(row.getString("first_membership"));
-                    assertThat(row.getString("no_rewrite_plan")).matches("[0-9a-f]{64}");
-                }
-                assertThat(row.next()).isFalse();
-            }
+    private static UUID acceptedRun(PublishedOssVersions versions, long version,
+            IndependentLocalProcesses.CompactionPorts ports) throws Exception {
+        var run = latest(versions);
+        var published = versions.current(version);
+        assertThat(run.state().name()).isEqualTo("SUCCEEDED");
+        assertThat(run.details()).containsEntry("lance_compaction_membership", published.reference().membershipId());
+        assertThat(run.details().get("lance_compaction_observer_invocation")).isNotBlank();
+        for (var role : List.of(LanceFinalizationRole.PRODUCER, LanceFinalizationRole.OBSERVER)) {
+            var endpoint = run.details().get(LanceCompactionFinalCommand.afterPath(role));
+            assertThat(URI.create(endpoint).getPort()).isEqualTo(role == LanceFinalizationRole.PRODUCER
+                    ? ports.producer() : ports.observer());
+        }
+        return run.runId();
+    }
+    private static void verifySuccessorRun(IndependentLocalProcesses processes, PublishedOssVersions versions,
+            UUID first, long firstVersion, IndependentLocalProcesses.CompactionPorts ports,
+            IndependentLocalProcesses.CliOutcome command) throws Exception {
+        var next = latest(versions);
+        UUID runId = next.runId();
+        assertThat(runId).isNotEqualTo(first);
+        String state = next.state().name();
+        assertThat(state).isIn("SUCCEEDED", "SKIPPED");
+        var context = processes.stageAuthority();
+        var previous = MetaMaintenanceObservation.compact(
+                context.meta().maintenance(context.coordinator(), first, false), versions.append().table(), first);
+        assertThat(next.versionBefore()).isEqualTo(previous.versionAfter());
+        if ("SKIPPED".equals(state)) {
+            assertThat(next.versionAfter()).isEqualTo(previous.versionAfter());
+            assertThat(next.details().get("lance_no_rewrite_source"))
+                    .isEqualTo(versions.current(firstVersion).reference().membershipId());
+            assertThat(next.details().get("lance_no_rewrite_plan")).matches("[0-9a-f]{64}");
         }
         var disposition = "SKIPPED".equals(state) ? ResultDisposition.NONE : ResultDisposition.STREAM;
         var receipt = processes.requireSuccessfulExecution(command, disposition, ResultProtocol.GRPC_TLS);
         if ("SUCCEEDED".equals(state)) {
             assertThat(receipt.output()).contains(runId.toString());
-            assertThat(acceptedRun(database, firstVersion + 1, ports)).isEqualTo(runId);
+            assertThat(acceptedRun(versions, firstVersion + 1, ports)).isEqualTo(runId);
         }
         assertThat(processes.query("CALL lake.system.compaction_status('db.docs','" + runId + "')",
                 ResultProtocol.GRPC_TLS).output()).contains(runId.toString(), state);

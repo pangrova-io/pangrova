@@ -19,11 +19,11 @@ class HaLeaseBackendFallbackTest {
                     new CoordinatorBootstrapConfig.CoreConfig("coord", 0,
                             CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                             org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "127.0.0.1"),
-                    new CoordinatorBootstrapConfig.FeatureFlags(false, false, false, false, false, false,
+                    new CoordinatorBootstrapConfig.FeatureFlags(false, false, false, false, false,
                             false, false, false, false, false),
                     CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     new CoordinatorBootstrapConfig.TransportConfig(0, 1024L, "localhost", null),
-                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null, null);
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
             for (String backend : java.util.List.of("jdbc", "zk", "misspelt")) {
                 System.setProperty(key, backend);
                 assertThatThrownBy(() -> new CoordinatorBootstrap(config).start())
@@ -43,13 +43,12 @@ class HaLeaseBackendFallbackTest {
                 new CoordinatorBootstrapConfig.CoreConfig(
                         "coord-1", 0, CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, false, false, false, false, false, false, false,
+                        false, false, false, false, false, false, false,
                         false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 new CoordinatorBootstrapConfig.TransportConfig(0, 256L * 1024 * 1024,
                         "10.0.0.5", null),  // non-loopback → multi-node
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, null, null);  // no metadata JDBC config → no datasource
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);  // no metadata JDBC config → no datasource
 
         CoordinatorBootstrap bootstrap = new CoordinatorBootstrap(config);
 
@@ -66,13 +65,12 @@ class HaLeaseBackendFallbackTest {
                 new CoordinatorBootstrapConfig.CoreConfig(
                         "coord-2", 0, CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, false, false, false, false, false, false, false,
+                        false, false, false, false, false, false, false,
                         false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 new CoordinatorBootstrapConfig.TransportConfig(0, 256L * 1024 * 1024,
                         "192.168.1.100", null),  // non-loopback → multi-node
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, null, null);  // no metadata JDBC config → no datasource
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);  // no metadata JDBC config → no datasource
 
         CoordinatorBootstrap bootstrap = new CoordinatorBootstrap(config);
 

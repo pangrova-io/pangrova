@@ -65,6 +65,7 @@ public final class SourceBootstrapCodec {
     private static final int REQUIRED_FRAME_PURPOSES = 15;
     private static final int SEMANTIC_DEFINITIONS = 16;
     private static final int TASK_WINDOW_ORIGINALS = 32;
+    private static final int GENERATED_PUBLICATIONS = 512;
     private static final int MATERIALIZATION_DEFINITIONS = 256;
     private static final int STREAM_DEFINITIONS = 128;
     private static final int QUALITY_RESULTS = 64;
@@ -130,7 +131,7 @@ public final class SourceBootstrapCodec {
             scopeSha256 = copyDigest(scopeSha256, "frame scope");
             requirePrefix(keyPrefix);
             int optional = SEMANTIC_DEFINITIONS | TASK_WINDOW_ORIGINALS | QUALITY_RESULTS
-                    | STREAM_DEFINITIONS | MATERIALIZATION_DEFINITIONS;
+                    | STREAM_DEFINITIONS | MATERIALIZATION_DEFINITIONS | GENERATED_PUBLICATIONS;
             if ((purposeMask & ~optional) != REQUIRED_FRAME_PURPOSES) {
                 throw new IllegalArgumentException("Invalid source frame purposes");
             }
@@ -438,6 +439,13 @@ public final class SourceBootstrapCodec {
     public static Row aclTenant(String tenant, boolean active, List<String> allowedCatalogs,
             List<String> allowedSchemas, TenantQueryLimits limits) {
         return SourceBootstrapRoster.aclTenant(tenant, active, allowedCatalogs, allowedSchemas, limits);
+    }
+
+    /** Authorize unmasked rows for the first exact Paimon declaration and original subject only. */
+    public static Row aclPaimonRead(String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, long catalogRevision, String fingerprint, ReadSubject subject) {
+        return SourceBootstrapRoster.aclPaimonRead(tenant, catalog, schema, table, catalogIncarnation,
+                catalogRevision, fingerprint, subject);
     }
 
     /** Signed permission for the first UUID occupying one future generated table name. */

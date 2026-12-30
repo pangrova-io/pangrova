@@ -5,10 +5,8 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcRealtimeEventPublicationAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
-import org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority;
 
 import javax.sql.DataSource;
 import java.util.function.Supplier;
@@ -32,11 +30,6 @@ final class NativeCatalogFixtures {
                         PaimonCompactionAuthority.LookupMorQualification.NONE);
             }
 
-            @Override
-            public RealtimeEventPublicationAuthority eventPublication() {
-                return new JdbcRealtimeEventPublicationAuthority(dataSource, models,
-                        CoordinatorTableWriteAuthority.create());
-            }
         };
     }
 }

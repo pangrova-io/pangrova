@@ -4,6 +4,11 @@
 //! a batch and has no independent keyspace or storage entry point.
 use crate::codec::{CodecError, Cursor};
 mod page;
+pub mod budget;
+pub mod ledger;
+pub mod record;
+pub mod proof;
+pub mod registration;
 pub use page::{AttemptPage, AttemptPageBuilder, AttemptPageProgress};
 
 const MAX_OBJECT_KEY_CHARS: usize = 2048;

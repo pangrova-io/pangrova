@@ -1,0 +1,219 @@
+package org.pangrova.protocol.catalog;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
+import io.substrait.proto.Rel;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.substrait.SubstraitRelationLayout;
+import org.pangrova.protocol.v2.BatchSerde;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.ExchangeInputBinding;
+import org.pangrova.protocol.v2.RelationDetailEnvelope;
+import org.pangrova.protocol.v2.ShufflePersistenceMode;
+import org.pangrova.protocol.v2.ShuffleServiceAddress;
+import org.pangrova.protocol.v2.ShuffleServiceEndpoint;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+
+import java.nio.ByteBuffer;
+import java.util.HashMap;
+import java.util.List;
+
+/** A managed read partition, with every network endpoint and capability inside the signed canonical request. */
+@Internal
+public final class RemoteShuffleAdmission {
+    private static final ByteString MARKER = SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX;
+    private static final int COORDINATES = 2 * Integer.BYTES;
+    private static final int DIGEST = 32;
+
+    private RemoteShuffleAdmission() {}
+
+    /** Includes malformed or partially detached bindings. They cannot fall through to a local approval. */
+    public static boolean remote(TaskRequest task) {
+        var options = task.getExecutionOptions().getShuffle();
+        return options.hasExecutionBinding()
+                || options.getPersistenceMode() == ShufflePersistenceMode.SHUFFLE_PERSISTENCE_MODE_MEMORY_AND_REMOTE
+                || task.getExchangeInputsList().stream().anyMatch(ExchangeInputBinding::hasExternal);
+    }
+
+    /** One durable slot per physical partition. Changing Worker, attempt or plan cannot create a second slot. */
+    public static ByteString window(TaskRequest task) {
+        if (!remote(task)) throw denied();
+        return ByteString.copyFromUtf8("remote-shuffle/v1/").concat(coordinates(task));
+    }
+
+    private static ByteString coordinates(TaskRequest task) {
+        var attempt = task.getAttempt();
+        if (attempt.getStageId() < 0 || attempt.getPartitionId() < 0) throw denied();
+        return ByteString.copyFrom(ByteBuffer.allocate(COORDINATES)
+                .putInt(attempt.getStageId()).putInt(attempt.getPartitionId()).array());
+    }
+
+    /** The downstream stages retain the protected source selected for the original producer. */
+    public static ByteString selection(TaskRequest task, DataSplit admitted, ByteString caller, int workerPort) {
+        if (caller.size() != DIGEST || workerPort <= 0 || workerPort > 65535) throw denied();
+        if (task.getSplitsCount() > 0 && !task.getSplits(0).equals(admitted)) throw denied();
+        return prefix(task).concat(caller)
+                .concat(ByteString.copyFrom(ByteBuffer.allocate(Short.BYTES).putShort((short) workerPort).array()))
+                .concat(task.getSubstraitPlanChecksum().getDigest()).concat(snapshot(admitted));
+    }
+
+    /** Verify that the final dispatch still targets the exact private listener selected at issuance. */
+    public static boolean targets(ByteString approval, int workerPort) {
+        int offset = MARKER.size() + COORDINATES + DIGEST;
+        return workerPort > 0 && approval.startsWith(MARKER) && approval.size() > offset + Short.BYTES
+                && Short.toUnsignedInt(approval.asReadOnlyByteBuffer().getShort(offset)) == workerPort;
+    }
+
+    /** Verify the actual mTLS leaf before presenting the signed selection to MetaServer. */
+    public static boolean transportMatches(ByteString approval, java.security.cert.X509Certificate caller) {
+        int start = MARKER.size() + COORDINATES;
+        if (caller == null || !approval.startsWith(MARKER) || approval.size() <= start + DIGEST + Short.BYTES) {
+            return false;
+        }
+        try {
+            caller.checkValidity();
+            return approval.substring(start, start + DIGEST)
+                    .equals(ByteString.copyFrom(Sha256Digests.sha256().digest(caller.getEncoded())));
+        } catch (java.security.cert.CertificateException invalid) {
+            return false;
+        }
+    }
+
+    private static ByteString snapshot(DataSplit split) {
+        return ByteString.copyFrom(ByteBuffer.allocate(DIGEST + Long.BYTES)
+                .put(IcebergReadTaskContract.revision(split))
+                .putLong(split.getFileDetail().getIceberg().getSnapshotId()).array());
+    }
+
+    /** Independent Worker validation precedes the live MetaServer check of signature, membership and source. */
+    public static TaskAdmissionSealRequest require(TaskRequest task, ByteString approval) {
+        var prefix = prefix(task);
+        int offset = prefix.size() + DIGEST + Short.BYTES;
+        if (approval.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES
+                || approval.size() <= offset + 2 * DIGEST + Long.BYTES || !approval.startsWith(prefix)) throw denied();
+        var source = approval.substring(offset);
+        var plan = task.getSubstraitPlanChecksum().getDigest();
+        if (!source.startsWith(plan)
+                || task.getSplitsCount() == 1 && !source.startsWith(plan.concat(snapshot(task.getSplits(0))))) {
+            throw denied();
+        }
+        return CanonicalTaskAdmissionSeals.create(task);
+    }
+
+    private static ByteString prefix(TaskRequest task) {
+        var attempt = task.getAttempt();
+        var options = task.getExecutionOptions();
+        if (!remote(task) || task.getTaskKind() != TaskKind.TASK_KIND_READ
+                || !attempt.hasExecutionOwner() || !attempt.hasWorkerExecutionIdentity()
+                || task.getOperatorBindingsCount() != 0 || task.getSplitsCount() > 1
+                || task.getSplitsCount() != 0 && task.getExchangeInputsCount() != 0
+                || options.hasWrite() || options.hasShuffle() == options.getDirectResultOutput()
+                || !task.getResourceGrant().getGrantId().equals(attempt.getTaskId() + ":grant")
+                || !task.getSecurity().getPolicyContextHash().matches("[a-f0-9]{64}")
+                || !task.getSecurity().getPolicyContextHash().equals(
+                        options.getSessionPropertiesMap().get("pangrova.policy_context_hash"))) throw denied();
+        var plan = ManagedReadPlan.parse(task.getSubstraitPlan());
+        if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) throw denied();
+        var root = plan.getRelations(0).getRoot().getInput();
+        if (options.hasShuffle() != root.hasExchange()) throw denied();
+        if (root.hasExchange()) producer(task, root);
+        sources(task, root);
+        return MARKER.concat(coordinates(task));
+    }
+
+    private static void producer(TaskRequest task, Rel root) {
+        var shuffle = task.getExecutionOptions().getShuffle();
+        var binding = shuffle.getExecutionBinding();
+        var exchange = root.getExchange();
+        if (shuffle.getPartitionCount() <= 0 || exchange.getPartitionCount() != shuffle.getPartitionCount()
+                || !shuffle.hasExecutionBinding() || !binding.hasCommitAddress()
+                || binding.getWriteCapability().getToken().isEmpty()
+                || binding.getWriteCapability().getExpiresAtEpochMs() <= System.currentTimeMillis()
+                || !binding.getExecutionOwner().equals(task.getAttempt().getExecutionOwner())
+                || binding.getPlanEpoch() != task.getAttempt().getPlanEpoch()) throw denied();
+        if (exchange.hasScatterByFields()) {
+            var fields = exchange.getScatterByFields().getFieldsList();
+            if (fields.isEmpty() || fields.size() != shuffle.getPartitionKeyIndicesCount()) throw denied();
+            for (int index = 0; index < fields.size(); index++) {
+                var field = fields.get(index);
+                var reference = field.getDirectReference();
+                if (!field.hasRootReference() || !reference.hasStructField() || reference.getStructField().hasChild()
+                        || reference.getStructField().getField() != shuffle.getPartitionKeyIndices(index)) {
+                    throw denied();
+                }
+            }
+        } else if (!exchange.hasRoundRobin() || shuffle.getPartitionKeyIndicesCount() != 0
+                || exchange.getRoundRobin().getExact() && shuffle.getPartitionCount() != 1) throw denied();
+        routes(binding.getCommitAddress(), binding.getEndpointsList(), shuffle.getPartitionCount());
+    }
+
+    private static void routes(ShuffleServiceAddress control, List<ShuffleServiceEndpoint> endpoints, int count) {
+        if (control.getHost().isBlank() || control.getTlsIdentity().isBlank()
+                || control.getPort() <= 0 || control.getPort() > 65535) throw denied();
+        int cursor = 0;
+        for (var endpoint : endpoints) {
+            if (endpoint.getHost().isBlank() || endpoint.getTlsIdentity().isBlank()
+                    || endpoint.getPort() <= 0 || endpoint.getPort() > 65535
+                    || endpoint.getPartitionStart() != cursor || endpoint.getPartitionEnd() <= cursor
+                    || endpoint.getPartitionEnd() > count) throw denied();
+            cursor = endpoint.getPartitionEnd();
+        }
+        if (cursor != count) throw denied();
+    }
+
+    private static void sources(TaskRequest task, Rel root) {
+        var inputs = new HashMap<String, ExchangeInputBinding>();
+        for (var input : task.getExchangeInputsList()) {
+            var source = input.getExternal();
+            if (!input.hasExternal() || !CanonicalTaskRequests.validExternalInput(source)
+                    || inputs.putIfAbsent(input.getExchangeId(), input) != null
+                    || !source.getExecutionOwner().equals(task.getAttempt().getExecutionOwner())
+                    || source.getDeadlineEpochMs() != task.getDeadlineEpochMs()) throw denied();
+            routes(source.getCommitAddress(), source.getEndpointsList(), source.getPartitionCount());
+        }
+        // StageSplitPartitions places the single selected file on physical partition zero.
+        // Every other original producer still seals the same scan plan and publishes an empty output.
+        boolean leaf = inputs.isEmpty();
+        if (leaf && (task.getAttempt().getPartitionId() == 0) != (task.getSplitsCount() == 1)) throw denied();
+        int scans = 0;
+        for (var rel : SubstraitRelationLayout.relations(root)) {
+            if (rel.hasRead()) {
+                if (!leaf || ++scans != 1) throw denied();
+                var names = rel.getRead().getNamedTable().getNamesList();
+                String source = task.getSplitsCount() == 1 ? task.getSplits(0).getSourceId() : String.join(".", names);
+                ManagedReadPlan.requireNamedTable(rel.getRead(), source);
+            } else if (rel.hasExtensionLeaf()) {
+                var detail = detail(rel);
+                var input = inputs.remove(detail.getExchangeId());
+                if (input == null || !detail.getPlanNodeId().equals(input.getPlanNodeId())
+                        || detail.getPartitionCount() != input.getExternal().getPartitionCount()
+                        || detail.getDownstreamStageId() != task.getAttempt().getStageId()
+                        || detail.getUpstreamStageId() < 0 || detail.getUpstreamStageId() == detail.getDownstreamStageId()
+                        || detail.getBatchSerde() != BatchSerde.BATCH_SERDE_ARROW_BATCH
+                        || !detail.getRequireComplete()) throw denied();
+            } else if (!(rel.hasAggregate() || rel.hasProject() || rel.hasFilter() || rel.hasSort()
+                    || rel.hasFetch() || rel.hasJoin() || rel == root && rel.hasExchange())) {
+                throw denied();
+            }
+        }
+        if (!inputs.isEmpty() || scans != (leaf ? 1 : 0)) throw denied();
+    }
+
+    private static org.pangrova.protocol.v2.ExchangeInputDetail detail(Rel relation) {
+        try {
+            var envelope = relation.getExtensionLeaf().getDetail().unpack(RelationDetailEnvelope.class);
+            if (envelope.getSchemaVersion() != 1 || !envelope.hasExchangeInput()) throw denied();
+            return envelope.getExchangeInput();
+        } catch (InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Invalid exchange input", failure);
+        }
+    }
+
+    private static IllegalArgumentException denied() {
+        return new IllegalArgumentException("Expected one original, fully bound remote Shuffle partition");
+    }
+}

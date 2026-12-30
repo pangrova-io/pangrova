@@ -850,6 +850,7 @@ public final class RootRecoveryAuthorityClient {
             case WORKER -> RootSnapshotSlotChecks.WORKER_SCOPE;
             case EXECUTION_OWNER -> RootSnapshotSlotChecks.EXECUTION_SCOPE;
             case SECURITY_SOURCE_PUBLICATION -> SourceBootstrapCodec.SOURCE_SCOPE;
+            case SHUFFLE_CUSTODY -> RootSnapshotSlotChecks.SHUFFLE_SCOPE;
             default -> throw invalid("Absent scope provisioning policy");
         };
         ReadRoute provisioned = receipt.getProvisionedRoute();

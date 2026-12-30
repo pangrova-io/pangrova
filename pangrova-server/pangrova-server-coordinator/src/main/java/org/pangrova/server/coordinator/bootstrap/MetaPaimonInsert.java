@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval;
@@ -29,7 +30,7 @@ import org.pangrova.protocol.catalog.PaimonAppendSelection;
 import org.pangrova.protocol.catalog.PaimonAppendWinner;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
-import org.pangrova.protocol.catalog.PaimonInitialInsert;
+import org.pangrova.protocol.catalog.PaimonInsertContext;
 import org.pangrova.protocol.catalog.PaimonServingCatalog.Initial;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.session.SqlSessionAdmission;
@@ -38,21 +39,23 @@ import org.pangrova.server.coordinator.bootstrap.CoordinatorMetaCatalogAuthority
 import java.util.List;
 import java.util.Optional;
 
-/** One statement's verified empty parent. Publication still requires an independently issued SDK write. */
+/** One statement's immutable parent. Publication still requires an independently issued SDK write. */
 final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
     private final Target target;
-    private final PaimonInitialInsert context;
+    private final PaimonInsertContext context;
     private final PluginConnectorHandleFactory factory;
     private final ConnectorCatalogHandle handle;
     private final ConnectorMetadata metadata;
     private final Schema parent;
+    private final Optional<MetaPaimonParent> accepted;
     private final java.util.concurrent.atomic.AtomicReference<PaimonAppendWinner> winner =
             new java.util.concurrent.atomic.AtomicReference<>();
     private boolean handleReleased;
     private boolean closed;
 
-    private MetaPaimonInsert(Target target, PaimonInitialInsert context, PluginConnectorHandleFactory factory,
-            ConnectorCatalogHandle handle, ConnectorMetadata metadata, Schema parent) {
+    private MetaPaimonInsert(Target target, PaimonInsertContext context, PluginConnectorHandleFactory factory,
+            ConnectorCatalogHandle handle, ConnectorMetadata metadata, Schema parent, Optional<MetaPaimonParent> accepted) {
+        this.accepted = accepted;
         this.parent = parent;
         this.target = target;
         this.context = context;
@@ -76,9 +79,16 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             var declaration = new SourceCatalogDeclaration(schema.root().deployment(), descriptor.provider(),
                     descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract());
             var initial = new Initial(schema.root(), row.reference(), schema.seed(), declaration);
-            var context = new PaimonInitialInsert(initial, session, () -> target.verify(row));
-            handle = factory.openInitialInsert(descriptor, context);
-            return new MetaPaimonInsert(target, context, factory, handle, handle.getMetadata(session), row);
+            var accepted = row.published().map(head -> {
+                target.requireRole(row.tenant());
+                var deadline = selected.limit(CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission));
+                var original = access.runtime().paimonCatalog().retained(row, deadline, access.workflow());
+                return new MetaPaimonParent(original.bind(head.bind(schema.root())), original.members());
+            });
+            var context = new PaimonInsertContext(initial, accepted.map(MetaPaimonParent::publication),
+                    session, () -> target.verify(row));
+            handle = factory.openPaimonInsert(descriptor, context);
+            return new MetaPaimonInsert(target, context, factory, handle, handle.getMetadata(session), row, accepted);
         } catch (RuntimeException | Error failure) {
             try {
                 if (handle != null) handle.shutdown();
@@ -107,7 +117,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
     }
 
     static PaimonOriginalReadExchange readExchange(CoordinatorTaskTracker tasks, NativeWriteCommitTracker writes) {
-        return PaimonOriginalReadExchange.initial(tasks::getTaskRequest, tasks::getWorkerForTask, request -> {
+        return new PaimonOriginalReadExchange(tasks::getTaskRequest, tasks::getWorkerForTask, request -> {
             var id = request.getAttempt().getQueryOrJobId();
             var pending = writes.peekWriteState(id);
             var selected = accepted(writes, id, pending);
@@ -116,7 +126,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                 throw new SecurityException("Paimon Worker output changed after allocation");
             }
             return selected.allocation(request);
-        });
+        }, new MetaPaimonTaskRead(writes));
     }
 
     private record Target(MetaManagedInsert authority, SqlSessionAdmission admission, ConnectorSession session,
@@ -151,6 +161,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             if (row.authorizationRevision() != original.authorizationRevision()
                     || row.schemaRevision() != original.schemaRevision()
                     || !row.reference().equals(original.reference())
+                    || !row.published().equals(original.published())
                     || !row.uuid().equals(original.uuid()) || !row.root().equals(original.root())
                     || !row.storageNamespaceSha256().equals(original.storageNamespaceSha256())
                     || !row.nativeNamespace().equals(original.nativeNamespace())
@@ -207,6 +218,31 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
 
     /** Reopen only the elected versions after the original redo has been durably acknowledged. */
     record Readback(Selected selected, java.util.function.Supplier<Access> current) {
+        CommittedWrite commit(WriteCommitEntry entry, MetaWriteJournal.Selected journal) {
+            selected.requireCurrent().requireJournal(entry);
+            var lease = selected.lease();
+            var target = lease.target;
+            var authority = target.authority();
+            var deployment = authority.paimonRole().orElseThrow();
+            var access = current.get();
+            var table = target.select(access);
+            var deadline = table.limit(CoordinatorMetaSqlSessionAdmission.initialQueryEvent(selected.admission()));
+            var resolved = new MetaPaimonTables(authority.catalogs(), authority.projection(), authority.secrets(),
+                    authority.pluginDirectory()).resolved(table);
+            var original = lease.context.original();
+            var plan = new PaimonStagedObject.Plan(original.root(), lease.parent.currentReference(),
+                    lease.parent.parentSnapshot(), entry.commitFingerprint());
+            var client = access.runtime().paimonCatalog().publication(lease.parent, journal.permit(),
+                    deadline, access.workflow());
+            var publication = new MetaPaimonPublication(plan, lease.accepted, entry.fragments().get(0), client,
+                    table::requireCurrent,
+                    command -> journal.candidate(command, deadline, access.workflow()), journal::confirm);
+            try (var service = lease.factory.acquireService(target.descriptor().provider(), PaimonCatalogFormat.class)
+                    .orElseThrow()) {
+                return service.call(format -> publication.commit(format, original.seed(), resolved, deployment.drafts()));
+            }
+        }
+
         void verify(WriteCommitEntry entry) {
             var issued = selected.requireCurrent().requireJournal(entry);
             var lease = selected.lease();
@@ -236,7 +272,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         @Override public ConnectorMetadata metadata() { return lease.metadata; }
         SqlSessionAdmission admission() { return lease.target.admission(); }
         Schema parent() { return lease.parent; }
-        @Override public long snapshotId() { return -1; }
+        @Override public long snapshotId() { return parent().parentSnapshot() == 0 ? -1 : parent().parentSnapshot(); }
         @Override public String tableUuid() { return lease.context.original().root().tableUuid().toString(); }
 
         @Override public Selected requireCurrent() {
@@ -265,7 +301,8 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                     entry.baseSnapshotId(), entry.writeOutputBinding(), entry.commitFingerprint(), true);
             var winner = lease.winner.get();
             if (winner == null) throw new SecurityException("Paimon INSERT lacks an elected Worker output");
-            var plan = new PaimonStagedObject.Plan(initial.root(), initial.revision(), 0, entry.commitFingerprint());
+            var plan = new PaimonStagedObject.Plan(initial.root(), parent().currentReference(),
+                    parent().parentSnapshot(), entry.commitFingerprint());
             var issued = winner.requireJournal(plan, entry.writeOutputBinding(), initial.seed().sha256(),
                     entry.fragments().get(0));
             if (!entry.queryId().equals(issued.executionId()) || !issued.matchesOriginalOwner(
@@ -275,12 +312,25 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             var provider = initial.declaration().provider();
             try (var service = lease.factory.acquireService(provider, PaimonCatalogFormat.class).orElseThrow()) {
                 service.call(format -> {
-                    format.verifyPlannedAppend(intent, initial.declaration(), initial.root(), initial.revision(), 0);
+                    format.verifyPlannedAppend(intent, initial.declaration(), initial.root(),
+                            parent().currentReference(), parent().parentSnapshot());
                     format.requireSeedOutput(intent, initial.seed());
                     return null;
                 });
             }
             return issued;
+        }
+
+        Optional<MetaPaimonParent> verifiedParent(OriginalSdkWriteAdmission.PaimonAppend admission) {
+            var selection = admission.selection();
+            var original = lease.context.original();
+            if (!original.root().equals(selection.root()) || !original.seed().sha256().equals(selection.seed().sha256())
+                    || !parent().currentReference().equals(selection.revision())
+                    || parent().parentSnapshot() != selection.snapshot()
+                    || !lease.accepted.map(MetaPaimonParent::publication).equals(selection.parent())) {
+                throw new SecurityException("Paimon Worker requested a different parent");
+            }
+            return lease.accepted;
         }
 
         OriginalSdkWriteAdmission.PaimonAppend allocation(TaskRequest task) {
@@ -294,8 +344,8 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                     || !CatalogExecutionBindingFactory.from(descriptor).equals(output.getCatalog())) {
                 throw new SecurityException("Paimon task differs from its original INSERT");
             }
-            var selection = new PaimonAppendSelection(original.root(), original.revision(), 0,
-                    original.seed(), Optional.empty());
+            var selection = new PaimonAppendSelection(original.root(), parent().currentReference(),
+                    parent().parentSnapshot(), original.seed(), lease.accepted.map(MetaPaimonParent::publication));
             try (var service = lease.factory.acquireService(descriptor.provider(), PaimonCatalogFormat.class)
                     .orElseThrow()) {
                 var allocation = service.call(format -> format.allocateWorker(task, original.declaration(), selection));

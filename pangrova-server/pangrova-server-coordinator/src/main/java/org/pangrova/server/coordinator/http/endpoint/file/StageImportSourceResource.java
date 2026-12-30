@@ -19,6 +19,7 @@ import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.blob.enums.ManagedMultipartDisposition;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.importing.StageImportPublication;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
@@ -31,19 +32,65 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
+import static org.pangrova.persistence.file.api.importing.ExactStagePreparation.preparationOwner;
+
 /** Worker-only nonce-bound Stage preparation; media never transits this resource. */
 @Path("/v1/internal/stage-import-source")
 @Consumes(MediaType.APPLICATION_JSON)
 @Produces(MediaType.APPLICATION_JSON)
 public final class StageImportSourceResource {
-    private final StageImportStore store;
+    private final StageImportPublication store;
     private final StageImportCurrentAuthority authority;
     private final Function<String, ExecutionAnchor> currentAnchor;
     private final FileSpaceAuthority metaAuthority;
+    private final Tickets tickets;
+
+    /** Handles the single-use grant separately from publication evidence. */
+    public interface Tickets {
+        void redeem(StageImportAccess.Request request, UserIdentity actor, ExecutionAnchor anchor);
+
+        StageImportStore.State current(StageImportAccess.Request request, UserIdentity actor, ExecutionAnchor anchor);
+
+        StageImportManifest.CopyReceipt prepare(StageImportAccess.Request request,
+                StageImportManifest.CopyReceipt receipt, UserIdentity actor, ExecutionAnchor anchor);
+
+        StageImportManifest.VerifiedCopy verify(StageImportAccess.Request request,
+                StageImportManifest.VerifiedCopy proof, UserIdentity actor, ExecutionAnchor anchor);
+    }
 
     /** Binds the private control surface to the shared durable Stage authority. */
     public StageImportSourceResource(StageImportStore store, StageImportCurrentAuthority authority,
             Function<String, ExecutionAnchor> currentAnchor) {
+        this(store, authority, currentAnchor, new Tickets() {
+            @Override
+            public void redeem(StageImportAccess.Request request, UserIdentity actor, ExecutionAnchor anchor) {
+                store.redeem(request, actor, anchor);
+            }
+
+            @Override
+            public StageImportStore.State current(StageImportAccess.Request request, UserIdentity actor,
+                    ExecutionAnchor anchor) {
+                return store.current(request, actor, anchor);
+            }
+
+            @Override
+            public StageImportManifest.CopyReceipt prepare(StageImportAccess.Request request,
+                    StageImportManifest.CopyReceipt receipt, UserIdentity actor, ExecutionAnchor anchor) {
+                return store.prepare(request, receipt, actor, anchor);
+            }
+
+            @Override
+            public StageImportManifest.VerifiedCopy verify(StageImportAccess.Request request,
+                    StageImportManifest.VerifiedCopy proof, UserIdentity actor, ExecutionAnchor anchor) {
+                return store.verify(request, proof, actor, anchor);
+            }
+        });
+    }
+
+    /** Uses the same durable ticket authority as the selected preparation dispatcher. */
+    public StageImportSourceResource(StageImportPublication store, StageImportCurrentAuthority authority,
+            Function<String, ExecutionAnchor> currentAnchor, Tickets tickets) {
+        this.tickets = Objects.requireNonNull(tickets);
         CopySourceWireLoggingPolicy.requireSafeJettyLogging();
         this.store = Objects.requireNonNull(store);
         this.authority = Objects.requireNonNull(authority);
@@ -66,7 +113,7 @@ public final class StageImportSourceResource {
     /** The companion endpoint shares this exact store and live execution anchor, never a public route. */
     public Optional<StageExactPublicationResource> exactPublication() {
         return authority.publicationMode() == org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED
-                ? Optional.of(new StageExactPublicationResource(store, currentAnchor))
+                ? Optional.of(new StageExactPublicationResource(preparationOwner(store), currentAnchor))
                 : Optional.empty();
     }
 
@@ -80,8 +127,8 @@ public final class StageImportSourceResource {
         var identity = identity(source);
         var anchor = currentAnchor.apply(request.attempt().executionId());
         return metaAuthority.read(() -> {
-            store.redeem(request, identity, anchor);
-            return redemption(store.current(request, identity, anchor),
+            tickets.redeem(request, identity, anchor);
+            return redemption(tickets.current(request, identity, anchor),
                     source.scope().sourceSha256(), identity, anchor);
         });
     }
@@ -95,7 +142,7 @@ public final class StageImportSourceResource {
         var request = request(source);
         var identity = identity(source);
         var anchor = currentAnchor.apply(request.attempt().executionId());
-        return metaAuthority.read(() -> redemption(store.current(request, identity, anchor),
+        return metaAuthority.read(() -> redemption(tickets.current(request, identity, anchor),
                 source.scope().sourceSha256(), identity, anchor));
     }
 
@@ -106,7 +153,7 @@ public final class StageImportSourceResource {
             @Context ContainerRequestContext context) {
         AuthenticationFilter.requireInternalServiceIdentity(context);
         var request = request(command.request());
-        var receipt = store.prepare(request, receipt(command.receipt()), identity(command.request()),
+        var receipt = tickets.prepare(request, receipt(command.receipt()), identity(command.request()),
                 currentAnchor.apply(request.attempt().executionId()));
         return wire(receipt, null);
     }
@@ -118,7 +165,7 @@ public final class StageImportSourceResource {
             @Context ContainerRequestContext context) {
         AuthenticationFilter.requireInternalServiceIdentity(context);
         var request = request(command.request());
-        var verified = store.verify(request, new StageImportManifest.VerifiedCopy(
+        var verified = tickets.verify(request, new StageImportManifest.VerifiedCopy(
                 receipt(command.receipt()), command.receipt().governedFileUri()), identity(command.request()),
                 currentAnchor.apply(request.attempt().executionId()));
         return wire(verified.receipt(), verified.governedFileUri());

@@ -56,7 +56,7 @@ public record CoordinatorHttpServerContext(
         ProfilerEndpoint profilerEndpoint,
         CdcLifecycleManager cdcHandler,
         QueryProfileService queryProfileService,
-        CatalogDeploymentLookup catalogDeployments,
+        CatalogRoutes catalogs,
         String internalAuthSecret,
         LongSupplier coordinatorEpochSupplier,
         CopySourceReadResource copySourceReadResource,
@@ -70,6 +70,10 @@ public record CoordinatorHttpServerContext(
         org.pangrova.security.api.authorization.AccessControl accessControl,
         GovernanceRoutes governance,
         org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource lanceSnapshotResource) {
+
+    /** Worker revision lookup and tenant-scoped REST operations have different authority. */
+    public record CatalogRoutes(CatalogDeploymentLookup workers,
+            org.pangrova.metadata.api.resolution.MetadataService rest) {}
 
     /** Authenticated reads do not start a scheduler or require an HTTP delivery backend. */
     public record GovernanceRoutes(

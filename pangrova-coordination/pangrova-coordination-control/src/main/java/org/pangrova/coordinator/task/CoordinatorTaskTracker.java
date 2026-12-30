@@ -621,12 +621,7 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
 
     static TaskIssuance.DrainIdentity canonicalDrainIdentity(org.pangrova.protocol.v2.TaskRequest request,
             org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
-        var shuffle = request.getExecutionOptions().getShuffle();
-        boolean remote = shuffle.hasExecutionBinding()
-                || shuffle.getPersistenceMode()
-                    == org.pangrova.protocol.v2.ShufflePersistenceMode.SHUFFLE_PERSISTENCE_MODE_MEMORY_AND_REMOTE
-                || request.getExchangeInputsList().stream()
-                        .anyMatch(org.pangrova.protocol.v2.ExchangeInputBinding::hasExternal);
+        boolean remote = org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(request);
         return new TaskIssuance.DrainIdentity(
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), remote);
     }

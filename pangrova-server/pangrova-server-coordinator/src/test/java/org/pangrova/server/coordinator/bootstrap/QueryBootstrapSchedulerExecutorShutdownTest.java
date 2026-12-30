@@ -46,7 +46,7 @@ class QueryBootstrapSchedulerExecutorShutdownTest {
         CoordinatorBootstrapConfig config = CoordinatorBootstrapConfig.withDefaults("exec-shutdown-2", 0);
         QueryBootstrap bootstrap = new QueryBootstrap(
                 config, new NoOpTracingProvider(), null, null, null,
-                new ModuleIntegrationBootstrap(), null);
+                new ModuleIntegrationBootstrap());
 
         // Do NOT call start() — schedulerExecutor remains null
         // shutdown() should not throw

@@ -99,6 +99,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final SelectedMetaScope executionRoute;
     private volatile RegistryDiscovery discovery;
     private final MetaWorkerRegistry workerRegistry;
+    private final MetaCdcIssuance cdcIssuance = new MetaCdcIssuance();
     private final Object workerRefreshMonitor = new Object();
     private final Object renewalMonitor = new Object();
     private final ScheduledExecutorService scheduler;
@@ -107,6 +108,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private volatile CoordinatorMembershipSession session;
     private QueryOwnerEndpoint registeredQueryOwner;
     private volatile WorkerManager workerManager;
+    private volatile MetaLancePublication lancePublication;
     private ScheduledFuture<?> renewalTask;
     private ScheduledFuture<?> workerTask;
     private ScheduledFuture<?> catalogTask;
@@ -304,6 +306,10 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         catalogBaselineInstaller = Objects.requireNonNull(installer, "installer");
     }
 
+    MetaCdcIssuance cdcIssuance() {
+        return cdcIssuance;
+    }
+
     /** The selected read-only Worker discovery projection. */
     MetaWorkerRegistry workerRegistry() {
         return workerRegistry;
@@ -398,6 +404,24 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                         () -> new IllegalStateException("Read execution no longer has a live owner"));
         requireConfirmedReady(workflow);
         return live;
+    }
+
+    org.pangrova.metastore.client.ShuffleProofClient shuffleProof(ExecutionAnchor owner) {
+        var budget = Duration.ofSeconds(10);
+        var deadline = MetaCallDeadline.absoluteAfter(budget);
+        var workflow = MetaCallDeadline.start(deadline, budget);
+        requireConfirmedReady(workflow);
+        var enrollment = readCoordinatorEnrollment(deadline);
+        var identity = enrollment.getMemberFence().getIdentity();
+        if (!owner.ownerId().equals(identity.getCoordinatorId())
+                || !owner.ownerIncarnation().equals(identity.getIncarnation())) {
+            throw new SecurityException("Shuffle checkpoints require the current Coordinator process");
+        }
+        var selected = client;
+        var scope = rootRoute.on(selected).resolve(ByteString.copyFromUtf8("system/shuffle-custody/v1"), deadline);
+        requireConfirmedReady(workflow);
+        return scope.shuffleProof(executionRoute.on(selected), owner, enrollment.getEnrollmentRevision(),
+                deadline, workflow);
     }
 
     /** Original selected execution-owner client bound to the current own process fence. */
@@ -498,6 +522,10 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return sourceRoute.on(selectedClient()).cdcAuthority();
     }
 
+    synchronized org.pangrova.metastore.client.GeneratedPublicationClient generatedPublication() {
+        return sourceRoute.on(selectedClient()).generatedPublication();
+    }
+
     synchronized org.pangrova.metastore.client.IndexAuthorityClient indexAuthority() {
         return sourceRoute.on(selectedClient()).indexAuthority();
     }
@@ -517,6 +545,26 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     synchronized org.pangrova.metastore.client.SecurityAuditClient securityAudit() {
         requireLive();
         return sourceRoute.on(client).securityAudit();
+    }
+
+    synchronized org.pangrova.metastore.client.IndexBuildClient indexBuilds() {
+        requireLive();
+        return sourceRoute.on(client).indexBuilds();
+    }
+
+    synchronized org.pangrova.metastore.client.GenerationClient generationJobs() {
+        requireLive();
+        return sourceRoute.on(client).generationJobs();
+    }
+
+    synchronized org.pangrova.metastore.client.CompactionPageClient compactionPage() {
+        requireLive();
+        return sourceRoute.on(client).compactionPage();
+    }
+
+    synchronized org.pangrova.metastore.client.TableMaintenanceClient tableMaintenance() {
+        requireLive();
+        return sourceRoute.on(client).tableMaintenance();
     }
 
     synchronized org.pangrova.metastore.client.PaimonCatalogClient paimonCatalog() {
@@ -651,6 +699,22 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     /** Selected Meta transport settings used only to derive role-specific selected credentials. */
     synchronized MetaDeploymentSettings settings() {
         return deploymentSettings;
+    }
+
+    synchronized void attachLancePublication(MetaLancePublication publication) {
+        if (lancePublication != null || closed) {
+            throw new IllegalStateException("Lance publication owner cannot be replaced");
+        }
+        lancePublication = Objects.requireNonNull(publication);
+    }
+
+    boolean ordinaryLanceEnrolled() {
+        var selected = lancePublication;
+        return selected != null && selected.enrolled();
+    }
+
+    MetaLancePublication lancePublication() {
+        return Objects.requireNonNull(lancePublication, "Missing Lance publication owner");
     }
 
     synchronized void attachWorkerManager(WorkerManager manager) {

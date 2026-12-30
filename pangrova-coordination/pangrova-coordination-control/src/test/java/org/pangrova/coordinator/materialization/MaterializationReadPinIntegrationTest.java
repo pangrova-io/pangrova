@@ -16,17 +16,15 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.testinfra.DynamicTablePublicationFixtures;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.materialization.api.port.PublishedMaterialization;
-import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.usecase.ReaderPinLeases;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.testing.testkit.ContainerTestBase;
 
-/** Actual query issuance and PostgreSQL failures; successful physical reads are covered by SQL E2E. */
-class MaterializationReadPinIntegrationTest extends ContainerTestBase {
+/** Actual query issuance and a missing publication; successful physical reads are covered by SQL E2E. */
+class MaterializationReadPinIntegrationTest {
 
     @Test
     void absentLeaseServiceOrTextualQueryIdCannotAuthorizeGenerationRead() throws Exception {
@@ -97,9 +95,15 @@ class MaterializationReadPinIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private static JdbcMaterializationRepository repository() throws java.sql.SQLException {
-        return new JdbcMaterializationRepository(
-                SharedPostgresContainer.migratedDataSource("read_pin_admission"));
+    private static MaterializationRepository repository() {
+        return (MaterializationRepository) java.lang.reflect.Proxy.newProxyInstance(
+                MaterializationRepository.class.getClassLoader(), new Class<?>[]{MaterializationRepository.class},
+                (proxy, operation, args) -> {
+                    if ("pinReader".equals(operation.getName())) {
+                        throw new IllegalStateException("The generation no longer exists and cannot be pinned");
+                    }
+                    throw new AssertionError("Unexpected repository operation " + operation);
+                });
     }
 
     private static PublishedMaterialization unpublishedCandidate() {

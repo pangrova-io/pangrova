@@ -8,9 +8,6 @@ final class CoordinatorLeaseBootstrap {
         if (System.getProperty("pangrova.coordination.lease.backend") != null) {
             throw new IllegalStateException("A Meta Coordinator cannot select a control lease backend");
         }
-        if (config.metadataEnabled() || config.metadataJdbcConfig() != null) {
-            throw new IllegalStateException("A Meta query host cannot select JDBC metadata");
-        }
         if (!selected) {
             throw new IllegalStateException("Coordinator membership requires MetaServer");
         }

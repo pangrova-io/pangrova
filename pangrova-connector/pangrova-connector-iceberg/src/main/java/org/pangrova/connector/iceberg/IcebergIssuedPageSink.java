@@ -66,7 +66,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
     private final IcebergReservedFileIO io;
     private final ColumnarPageSink delegate;
     private final IcebergPublicationOperation operation;
-    private final boolean originalPublication;
+    private final boolean requireEmptyReceipt;
     private long rows;
     private byte[] finished;
     private boolean stopped;
@@ -135,6 +135,12 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
     public static IcebergIssuedPageSink open(Permit permit, IcebergOutputTableHandle handle, TableMetadata base,
             ObjectLocation location, ObjectStoreAccessorProvider owner, Path spool,
             IcebergReservedFileIO.Limits limits) {
+        return open(permit, handle, base, location, owner, spool, limits, false);
+    }
+
+    static IcebergIssuedPageSink open(Permit permit, IcebergOutputTableHandle handle, TableMetadata base,
+            ObjectLocation location, ObjectStoreAccessorProvider owner, Path spool,
+            IcebergReservedFileIO.Limits limits, boolean managedCdc) {
         Objects.requireNonNull(owner);
         IcebergIssuedWrite allocation;
         IcebergPublicationOperation operation;
@@ -161,7 +167,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
                         allocation.uri());
             };
             return new IcebergIssuedPageSink(allocation, location, io, sink, operation,
-                    handle.requiresOriginalSdkPublication());
+                    managedCdc || handle.requiresOriginalSdkPublication());
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, io::discardAbandonedDrafts, io::close);
             throw failure;
@@ -190,13 +196,13 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
 
     private IcebergIssuedPageSink(IcebergIssuedWrite allocation, ObjectLocation location,
             IcebergReservedFileIO io, ColumnarPageSink delegate, IcebergPublicationOperation operation,
-            boolean originalPublication) {
+            boolean requireEmptyReceipt) {
         this.allocation = allocation;
         this.location = location;
         this.io = io;
         this.delegate = delegate;
         this.operation = operation;
-        this.originalPublication = originalPublication;
+        this.requireEmptyReceipt = requireEmptyReceipt;
     }
 
     private void requireOpen() {
@@ -234,7 +240,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
             if (!io.freeze().isEmpty()) {
                 throw new IllegalStateException("Empty issued Iceberg writer unexpectedly submitted an object");
             }
-            finished = originalPublication && operation == IcebergPublicationOperation.APPEND
+            finished = requireEmptyReceipt && operation == IcebergPublicationOperation.APPEND
                     ? IcebergEmptyAppendReceipt.issued(allocation).encode() : new byte[0];
         } else {
             byte[] fragment = delegate.finishWithMetadata();

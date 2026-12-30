@@ -1,9 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
@@ -112,18 +110,17 @@ class IndexingBootstrapStartOrderingTest {
     @Test
     @org.junit.jupiter.api.parallel.ResourceLock("SYSTEM_PROPERTIES")
     void sqlHostsOnlyRecoverAfterAcquiringTheProcessLease() throws Exception {
-        var source = SharedPostgresContainer.migratedDataSource("index_host_election");
         var first = new NoOpIndexMetadataStore();
         var second = new NoOpIndexMetadataStore();
         String key = "maintenance-control";
-        var lease = new JdbcDistributedLease(source);
+        var lease = new InMemoryDistributedLease();
         try (var successor = new CoordinatorIndexingFixture(
-                source, indexDir.resolve("successor").toString(), null, null)) {
+                lease, indexDir.resolve("successor").toString(), null, null)) {
             successor.indexing().start(second, new UnusedBuildClaims(),
                     new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);
             LeaseEntry original;
             try (var owner = new CoordinatorIndexingFixture(
-                    source, indexDir.resolve("owner").toString(), null, null)) {
+                    lease, indexDir.resolve("owner").toString(), null, null)) {
                 owner.indexing().start(first, new UnusedBuildClaims(),
                         new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);
                 owner.startLeadership();

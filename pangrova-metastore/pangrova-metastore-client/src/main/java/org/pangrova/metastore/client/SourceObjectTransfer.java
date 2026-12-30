@@ -27,9 +27,9 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes
 
 /** Separate Coordinator and provider channels share only the exact original operation. */
 @Internal
-public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer.Original,
+public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer.TransferIdentity,
         A extends SourceObjectTransfer.Action> permits SemanticDefinitionAuthorityClient, QualityResultAuthorityClient,
-        MaterializationDefinitionClient, MaterializationSeedClient, StreamDefinitionClient {
+        MaterializationDefinitionClient, MaterializationSeedClient, StreamDefinitionClient, GeneratedPublicationClient {
     private static final int MAX_FRAME = 512 * 1024;
     private final RootEnrollmentRole role;
     private final SourceAuthorityEntered.Kind kind;
@@ -69,14 +69,23 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
         return new ProviderActor(proof.certificate(), proof.enrollmentRevision());
     }
 
-    public sealed interface Original permits SemanticDefinitionAuthorityClient.Intent,
-            QualityResultAuthorityClient.Intent, MaterializationDefinitionClient.Intent, StreamDefinitionClient.Intent {
-        SourceCatalogIntentCodec.DdlOwner owner();
+    public sealed interface TransferIdentity permits Original, GeneratedPublicationClient.Intent {
+        String coordinatorCertificate();
         ProviderActor provider();
     }
 
+    public sealed interface Original extends TransferIdentity permits SemanticDefinitionAuthorityClient.Intent,
+            QualityResultAuthorityClient.Intent, MaterializationDefinitionClient.Intent, StreamDefinitionClient.Intent {
+        SourceCatalogIntentCodec.DdlOwner owner();
+
+        @Override
+        default String coordinatorCertificate() {
+            return owner().coordinatorCertificate();
+        }
+    }
+
     public sealed interface Action permits Phase, SemanticDefinitionAuthorityClient.PublishVersion,
-            MaterializationDefinitionClient.Control, StreamDefinitionClient.Control {
+            MaterializationDefinitionClient.Change, StreamDefinitionClient.Control {
         int tag();
     }
 
@@ -129,13 +138,13 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
 
     /** Only the new committed START grants a single submission under the same workflow. */
     public static final class Entered implements MutationResult {
-        private final Original intent;
+        private final TransferIdentity intent;
         private final Instant deadline;
         private final MetaCallDeadline workflow;
         private final String start;
         private final AtomicBoolean claimed = new AtomicBoolean();
 
-        private Entered(Original intent, Instant deadline, MetaCallDeadline workflow,
+        private Entered(TransferIdentity intent, Instant deadline, MetaCallDeadline workflow,
                 SourceAuthorityMutationReceipt receipt) {
             this.intent = intent;
             this.deadline = deadline;
@@ -144,7 +153,7 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
         }
 
         /** Consume the grant for the same statement, deadline and provider call exactly once. */
-        public String claimStart(Original original, Instant originalDeadline, MetaCallDeadline originalWorkflow) {
+        public String claimStart(TransferIdentity original, Instant originalDeadline, MetaCallDeadline originalWorkflow) {
             if (!intent.equals(original) || !deadline.equals(originalDeadline) || workflow != originalWorkflow) {
                 throw new IllegalArgumentException("Changed source object START");
             }
@@ -161,11 +170,10 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
             SourceAuthorityMutationReceipt receipt);
 
     private void requireChannel(I intent, A action) {
-        // The private Iceberg seed is written by its admitted Coordinator in every phase.
+        // Coordinator-only transfers never borrow an external provider identity.
         boolean provider = role != RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR
                 && (action instanceof Start || action instanceof Ack || action instanceof Verify);
-        String expected = provider ? intent.provider().certificate()
-                : intent.owner().coordinatorCertificate();
+        String expected = provider ? intent.provider().certificate() : intent.coordinatorCertificate();
         if (action instanceof Reserve && intent instanceof QualityResultAuthorityClient.Intent result
                 && result.resultIssuer().isPresent()) {
             expected = result.resultIssuer().orElseThrow().certificateSha256();

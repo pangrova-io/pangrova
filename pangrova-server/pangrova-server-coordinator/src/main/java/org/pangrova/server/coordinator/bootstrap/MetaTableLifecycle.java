@@ -93,7 +93,7 @@ record MetaTableLifecycle(CoordinatorMetaCatalogAuthority authority, MetaCatalog
             if (MetaCatalogDeploymentProjection.managedIceberg(descriptor)) {
                 createIcebergSchema(context, access, catalog, schema, statement.ifNotExists());
             } else {
-                throw new AuthorizationDeniedException("Expected the selected managed Iceberg catalog");
+                new MetaLanceNamespace(projection).create(context, access, catalog, schema, statement.ifNotExists());
             }
             return StatementResult.fromRows(List.of(), null, StatementCategory.DDL);
         }
@@ -148,6 +148,11 @@ record MetaTableLifecycle(CoordinatorMetaCatalogAuthority authority, MetaCatalog
         var catalog = access.catalog(name).orElseThrow();
         projection.requireCurrent(access.tenant(), List.of(catalog));
         var descriptor = projection.getCatalogDescriptor(name).orElseThrow();
+        if (destination == null && "lance".equals(descriptor.provider()) && catalog.matches(descriptor)
+                && MetaCatalogDeploymentProjection.supportsNameListing(descriptor)) {
+            new MetaLanceNamespace(projection).dropEmpty(context, access, source, ifExists);
+            return;
+        }
         if (!catalog.matches(descriptor) || !MetaCatalogDeploymentProjection.managedIceberg(descriptor)) {
             throw new AuthorizationDeniedException("Expected the selected managed Iceberg catalog");
         }

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Persist a request, not a discovery result or a grant to publish files.
 use super::*;
+mod copy;
+mod directory;
+mod exact;
+mod intake;
+mod publication;
+pub(super) use publication::require_parent;
 pub mod work;
 use meta_protocol::{
     command::InstantValue,
@@ -9,6 +15,116 @@ use meta_protocol::{
         FileRegistryObservation, FileSpaceType, FileStorageType,
     },
 };
+
+/// A recognized Stage child cannot fall through to SQL or CDC when its original authority is lost.
+pub(in crate::source) enum Writer {
+    Other,
+    Child(Option<InstantValue>),
+}
+
+pub(in crate::source) fn writer(
+    selected: &mut Selected<'_, '_>,
+    route: &MetaScopeRoute,
+    query: &meta_protocol::source::quality::WriteQualityQuery,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Writer> {
+    let Some(key) =
+        import::possible_child(selected.generation, &query.owner.execution_id).map_err(err)?
+    else {
+        return Ok(Writer::Other);
+    };
+    match selected.source(key)? {
+        None if !selected.exhausted => Ok(Writer::Other),
+        None => Ok(Writer::Child(None)),
+        Some(SourceCell::StageChild(edge)) => {
+            writer_deadline(selected, route, query, now, provider, &edge).map(Writer::Child)
+        }
+        Some(_) => Err(err("wrong Stage child record")),
+    }
+}
+
+/// Resolve admission, current destination and live parent from the same view as the rules.
+fn writer_deadline(
+    selected: &mut Selected<'_, '_>,
+    route: &MetaScopeRoute,
+    query: &meta_protocol::source::quality::WriteQualityQuery,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+    edge: &import::ChildOwner,
+) -> io::Result<Option<InstantValue>> {
+    let owner = &query.owner;
+    let scope = &query.scope;
+    let t = &scope.target;
+    let Some((_, job)) = current(selected, &edge.import_id)? else {
+        return Ok(None);
+    };
+    let o = &job.original;
+    if o.table_id != t.table_uuid
+        || o.catalog_incarnation != t.catalog_incarnation
+        || o.catalog_revision != scope.catalog_revision
+        || o.table.tenant != t.tenant
+        || o.table.catalog != t.catalog
+        || o.table.schema != t.schema
+        || o.table.table != t.table
+        || o.principal != scope.principal
+        || selected.acl(AclIdentity::AuthorizationRevision)?
+            != Some(AclCell::AuthorizationRevision(scope.authorization_revision))
+    {
+        return Ok(None);
+    }
+    let Some(SourceCell::Head(head)) = selected.source(
+        published::source_head_identity_key(selected.generation, &o.table, &o.catalog_incarnation)
+            .map_err(err)?,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(admission) = selected.admission(owner.execution_id.as_bytes())? else {
+        return Ok(None);
+    };
+    let Some(child) = selected.ddl_owner(owner, route, now)? else {
+        return Ok(None);
+    };
+    let Some(parent) = selected.ddl_owner(&edge.parent, route, now)? else {
+        return Ok(None);
+    };
+    if head.head_revision != query.expected_head_revision
+        || child.anchor.query_tenant.as_deref() != Some(t.tenant.as_str())
+        || child.anchor.coordinator_work.as_ref().is_none_or(|w| {
+            w.exited || w.token != owner.fence || w.incarnation_id != owner.owner_incarnation
+        })
+        || !journal::permits_active_statement(
+            selected,
+            owner,
+            query.acceptance_sha256,
+            &admission,
+            now,
+            provider,
+        )?
+    {
+        return Ok(None);
+    }
+    match require_parent(
+        selected,
+        route,
+        now,
+        &owner.execution_id,
+        &head.source,
+        &scope.principal,
+        head.version,
+    ) {
+        Ok(()) if !selected.exhausted => Ok(Some(
+            child
+                .member_expires_at
+                .min(parent.member_expires_at)
+                .min(child.anchor.anchor.expires_at)
+                .min(parent.anchor.anchor.expires_at),
+        )),
+        Err(PlanError::Storage(e)) => Err(e),
+        _ => Ok(None),
+    }
+}
 
 fn current_scope(
     selected: &mut Selected<'_, '_>,
@@ -112,7 +228,13 @@ fn lance(
 
 fn preparation(intent: &Intent) -> Option<&import::Preparation> {
     match &intent.change.as_ref()?.action {
-        import::Action::Reserve(task) => Some(task),
+        import::Action::Exact(_, _, proof) if proof.receipt_only() => None,
+        import::Action::Reserve(task, _)
+        | import::Action::Exact(task, ..)
+        | import::Action::Transfer(task, ..)
+        | import::Action::Record(task, ..)
+        | import::Action::Redeem(task, _)
+        | import::Action::Finish(task, import::Completion::Joined(_)) => Some(task),
         _ => None,
     }
 }
@@ -154,17 +276,39 @@ fn qualified(
 
 pub(in crate::source) fn authorize(
     selected: &mut Selected<'_, '_>,
-    intent: &Intent,
+    request: &import::Request,
     target: &MetaScopeRoute,
     now: InstantValue,
 ) -> io::Result<Option<InstantValue>> {
-    Ok(qualified(selected, intent, target, now)?.map(|(expiry, _, _)| expiry))
+    match request {
+        import::Request::Directory(q) => directory::authorize(selected, q, target, now),
+        import::Request::Copy(q) => Ok(copy::select(selected, q, target, now)?.map(|v| v.expiry)),
+        import::Request::Mutation(intent) => {
+            Ok(qualified(selected, intent, target, now)?.map(|(expiry, _, _)| expiry))
+        }
+        import::Request::Expire {
+            certificate,
+            enrollment,
+            coordinator,
+            incarnation,
+            ..
+        } => selected.coordinator_owner_purpose(
+            *certificate,
+            *enrollment,
+            coordinator,
+            incarnation,
+            target,
+            now,
+            CoordinatorPurpose::NewQuery,
+        ),
+    }
 }
 
 fn current(selected: &mut Selected<'_, '_>, id: &[u8; 16]) -> io::Result<Observation> {
     let key = import::key(selected.generation, id).map_err(err)?;
     match selected.table_cell(key)? {
         Some((revision, SourceCell::StageImport(job))) => Ok(Some((revision, job))),
+        Some((_, SourceCell::StageExpiration(v))) if v.closed => Ok(None),
         None => Ok(None),
         _ => Err(err("unexpected Stage request row")),
     }
@@ -188,7 +332,22 @@ pub(in crate::source) fn read(
             return Ok(None);
         }
     }
-    Ok((!selected.exhausted).then_some(FileRegistryObservation::StageImport(row)))
+    if let Some((revision, job)) = row {
+        let entries = if job.original.exact {
+            exact::progress(selected, &job)?
+        } else {
+            publication::roster(selected, &job)?
+                .into_iter()
+                .map(|v| (v.ordinal, v.evidence.capability.map(|_| v.evidence.content)))
+                .collect()
+        };
+        return Ok(
+            (!selected.exhausted).then_some(FileRegistryObservation::StageProgress(
+                revision, job, entries,
+            )),
+        );
+    }
+    Ok((!selected.exhausted).then_some(FileRegistryObservation::StageImport(None)))
 }
 
 fn transition(
@@ -198,6 +357,9 @@ fn transition(
     version: u64,
     now: InstantValue,
 ) -> Result<Box<Job>, PlanError> {
+    if i.change.as_ref().is_some_and(|step| step.fence == 0) {
+        return intake::append(row, i, scope, version, now);
+    }
     match row {
         None if i.change.is_none() && i.expected == 0 && i.original.base_version == version => {
             Ok(Box::new(Job {
@@ -211,7 +373,12 @@ fn transition(
             if i.expected == revision
                 && existing.original == i.original
                 && existing.stable_scope == scope
-                && !existing.progress.aborted =>
+                && existing.progress.intake.is_none()
+                && !existing.progress.aborted
+                && (!existing.progress.lifecycle.terminal()
+                    || i.change
+                        .as_ref()
+                        .is_some_and(|c| matches!(c.action, import::Action::Retire(..)))) =>
         {
             if let Some(step) = &i.change {
                 work::advance(&mut existing, &step.action, now)?;
@@ -230,11 +397,25 @@ impl Transition<'_> {
     pub(super) fn stage_import(
         &mut self,
         selected: &mut Selected<'_, '_>,
-        i: &Intent,
+        request: &import::Request,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
-        let Some((_, scope, version)) = qualified(selected, i, &cmd.route, cmd.observed_at)? else {
-            return Err(PlanError::Denied);
+        let change = match request {
+            import::Request::Directory(q) => return self.directory(selected, q, request),
+            import::Request::Copy(q) => return self.copy_source(selected, q, request),
+            import::Request::Mutation(i) => {
+                let Some((_, scope, version)) =
+                    qualified(selected, i, &cmd.route, cmd.observed_at)?
+                else {
+                    return Err(PlanError::Denied);
+                };
+                Some((i, scope, version))
+            }
+            import::Request::Expire { .. } => {
+                authorize(selected, request, &cmd.route, cmd.observed_at)?
+                    .ok_or(PlanError::Denied)?;
+                None
+            }
         };
         if let Some(receipt) = self.admit(selected)? {
             if receipt.operation_id != cmd.operation_id
@@ -250,6 +431,9 @@ impl Transition<'_> {
                 entered_now: false,
             });
         }
+        let Some((i, scope, version)) = change else {
+            return intake::expire(selected, cmd, request, self.applied.index);
+        };
         let id = &i.original.import_id;
         let row = current(selected, id)?;
         if selected.exhausted {
@@ -275,15 +459,143 @@ impl Transition<'_> {
                 SourceAuthorityRejection::Conflict
             }));
         };
-        if let Some(task) = preparation(i) {
-            changes.push(reserve(
-                selected,
-                task,
-                &after.1,
-                &cmd.route,
-                cmd.observed_at,
-                applied_revision,
-            )?);
+        if let Some(step) = &i.change {
+            if step.fence != 0 {
+                publication::require_action(
+                    selected,
+                    &before.as_ref().ok_or(PlanError::Denied)?.1,
+                    &step.action,
+                    version,
+                    cmd.observed_at,
+                )?;
+                Self::transfer_receipt_budget(selected)?;
+            }
+            match &step.action {
+                import::Action::Retire(id, digest) => {
+                    if let Some(marker) =
+                        exact::retire(selected, &after.1, *id, *digest, applied_revision)?
+                    {
+                        changes.push(marker);
+                    }
+                }
+                import::Action::Freeze(f) => {
+                    changes.push(exact::freeze(selected, &after.1, f, applied_revision)?)
+                }
+                import::Action::Start => {
+                    let edge =
+                        import::ChildOwner::selected(&after.1, i.owner().ok_or(PlanError::Denied)?)
+                            .map_err(err)?;
+                    let key = edge.key(selected.generation).map_err(err)?;
+                    if selected.source(key.clone())?.is_some()
+                        || selected.admission(edge.child.as_bytes())?.is_some()
+                    {
+                        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+                    }
+                    if selected.exhausted {
+                        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+                    }
+                    changes.push(Change::Put(
+                        key,
+                        SourceCell::StageChild(Box::new(edge))
+                            .encode(applied_revision)
+                            .map_err(err)?,
+                    ));
+                }
+                import::Action::Reserve(task, _) => {
+                    require_live(selected, task, &after.1, &cmd.route, cmd.observed_at)?;
+                    let key = task.key(selected.generation).map_err(err)?;
+                    if selected.source(key.clone())?.is_some() {
+                        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+                    }
+                    changes.push(Change::Put(
+                        key,
+                        SourceCell::StagePreparation(task.clone())
+                            .encode(applied_revision)
+                            .map_err(err)?,
+                    ));
+                }
+                import::Action::Exact(task, ..)
+                | import::Action::Transfer(task, ..)
+                | import::Action::Record(task, ..)
+                | import::Action::Redeem(task, _)
+                | import::Action::Finish(task, _) => {
+                    let key = task.key(selected.generation).map_err(err)?;
+                    let Some(SourceCell::StagePreparation(mut active)) =
+                        selected.source(key.clone())?
+                    else {
+                        return Err(PlanError::Denied);
+                    };
+                    if task != &active {
+                        return Err(PlanError::Denied);
+                    }
+                    let old = &before.as_ref().ok_or(PlanError::Denied)?.1;
+                    if let import::Action::Exact(_, nonce, proof) = &step.action {
+                        changes.extend(exact::mutate(
+                            selected,
+                            old,
+                            task,
+                            proof,
+                            *nonce,
+                            applied_revision,
+                        )?);
+                    }
+                    if let import::Action::Transfer(_, _, upload) = &step.action {
+                        let page = copy_page(selected, old, task.ordinal)?;
+                        if !page.entries.iter().any(|v| {
+                            v.ordinal == upload.ordinal && v.evidence.content == upload.content
+                        }) {
+                            return Err(PlanError::Denied);
+                        }
+                    }
+                    if let import::Action::Record(_, _, proof) = &step.action {
+                        let mut page = copy_page(selected, old, task.ordinal)?;
+                        let conflict = |_| PlanError::Rejected(SourceAuthorityRejection::Conflict);
+                        page.record(task, proof).map_err(conflict)?;
+                        page.require_job(&after.1).map_err(conflict)?;
+                        let page_key = page.key(selected.generation).map_err(err)?;
+                        let value = SourceCell::StageCopyPage(Box::new(page))
+                            .encode(applied_revision)
+                            .map_err(err)?;
+                        changes.push(Change::Put(page_key, value));
+                    }
+                    if let import::Action::Finish(_, done) = &step.action {
+                        if old.original.exact && after.1.progress.joined(task.ordinal) {
+                            exact::require_join(selected, old, task, done)?;
+                        }
+                        if !old.original.exact && after.1.progress.joined(task.ordinal) {
+                            copy_page(selected, old, task.ordinal)?
+                                .require_join(task, done)
+                                .map_err(|_| {
+                                    PlanError::Rejected(SourceAuthorityRejection::Conflict)
+                                })?;
+                        }
+                        active.completed = Some(done.clone());
+                        changes.push(Change::Put(
+                            key,
+                            SourceCell::StagePreparation(active)
+                                .encode(applied_revision)
+                                .map_err(err)?,
+                        ));
+                    } else if matches!(&step.action,import::Action::Exact(_,_,proof) if proof.receipt_only())
+                    {
+                        // No new IO. Require a qualified current parent and an expired task or retired fence.
+                        let now = cmd.observed_at;
+                        if step.fence as u64 == task.fence
+                            && i128::from(task.deadline)
+                                > i128::from(now.epoch_second) * 1000
+                                    + i128::from(now.nano / 1_000_000)
+                        {
+                            return Err(PlanError::Denied);
+                        }
+                    } else {
+                        require_live(selected, task, &after.1, &cmd.route, cmd.observed_at)?;
+                    }
+                }
+                _ => {}
+            }
+            if selected.exhausted {
+                return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+            }
         }
         Ok(Mutation {
             changes,
@@ -299,16 +611,37 @@ impl Transition<'_> {
     }
 }
 
+fn copy_page(
+    selected: &mut Selected<'_, '_>,
+    job: &Job,
+    ordinal: usize,
+) -> Result<import::CopyPage, PlanError> {
+    let index = (ordinal / import::PAGE_WIDTH) as u8;
+    let blank = import::CopyPage::empty(job.original.import_id, index);
+    let key = blank.key(selected.generation).map_err(err)?;
+    let row = selected.source(key)?;
+    if selected.exhausted {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+    }
+    match row {
+        None if !job.progress.pages().any(|p| p == index) => Ok(blank),
+        Some(SourceCell::StageCopyPage(page)) if page.index == index => {
+            page.require_job(job).map_err(err)?;
+            Ok(*page)
+        }
+        _ => Err(err("missing or invalid Stage copy page").into()),
+    }
+}
+
 // The lease, endpoint, parent and immutable source are selected before the
 // same group commit. A prior journal event never authorizes a new HTTP send.
-fn reserve(
+fn require_live(
     selected: &mut Selected<'_, '_>,
     task: &import::Preparation,
     job: &Job,
     route: &MetaScopeRoute,
     now: InstantValue,
-    revision: u64,
-) -> Result<Change, PlanError> {
+) -> Result<(), PlanError> {
     let size = task.require_manifest(job).map_err(|_| PlanError::Denied)?;
     let Some((registry, _)) = selected.active_route(WORKER_REGISTRY_SCOPE)? else {
         return Err(PlanError::Denied);
@@ -329,19 +662,7 @@ fn reserve(
     {
         return Err(PlanError::Denied);
     }
-    let key = task.key(selected.generation).map_err(err)?;
-    if selected.source(key.clone())?.is_some() {
-        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
-    }
-    if selected.exhausted {
-        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
-    }
-    Ok(Change::Put(
-        key,
-        SourceCell::StagePreparation(Box::new(task.clone()))
-            .encode(revision)
-            .map_err(err)?,
-    ))
+    Ok(())
 }
 
 #[cfg(test)]

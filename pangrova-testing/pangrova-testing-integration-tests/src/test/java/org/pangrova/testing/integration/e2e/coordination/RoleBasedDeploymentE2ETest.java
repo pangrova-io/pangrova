@@ -77,8 +77,7 @@ class RoleBasedDeploymentE2ETest extends SqlE2ETestBase {
                     CoordinatorBootstrapConfig.FeatureFlags.allDisabled(),
                     CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                    null, null, null);
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
 
             assertThat(config.role()).isEqualTo(CoordinatorDeploymentRole.QUERY);
             assertThat(config.role().isQuery()).isTrue();
@@ -125,8 +124,7 @@ class RoleBasedDeploymentE2ETest extends SqlE2ETestBase {
                     CoordinatorBootstrapConfig.FeatureFlags.allDisabled(),
                     CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                    null, null, null);
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
 
             // The bootstrap code uses config.role().isMaintenance() to gate:
             //   - startStreamingBootstrap()
@@ -177,8 +175,7 @@ class RoleBasedDeploymentE2ETest extends SqlE2ETestBase {
                     CoordinatorBootstrapConfig.FeatureFlags.allDisabled(),
                     CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                    null, null, null);
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
 
             assertThat(config.role()).isEqualTo(CoordinatorDeploymentRole.MAINTENANCE);
             assertThat(config.role().isMaintenance()).isTrue();
@@ -195,8 +192,7 @@ class RoleBasedDeploymentE2ETest extends SqlE2ETestBase {
                     CoordinatorBootstrapConfig.FeatureFlags.allDisabled(),
                     CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                    null, null, null);
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
 
             // The bootstrap code uses config.role().isMaintenance() to gate:
             //   - startStreamingBootstrap()
@@ -223,14 +219,13 @@ class RoleBasedDeploymentE2ETest extends SqlE2ETestBase {
             CoreConfig core = new CoreConfig("maint-idx-1", 0,
                     CoreConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.MAINTENANCE, "0.0.0.0");
             var features = new CoordinatorBootstrapConfig.FeatureFlags(
-                    false, false, true, true, false, false, false, false,
+                    false, false, true, false, false, false, false,
                     false, false, true);
             CoordinatorBootstrapConfig config = new CoordinatorBootstrapConfig(
                     core, features,
                     CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                    null, null, null);
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
 
             // Verify the combined condition for indexing startup:
             // config.role().isMaintenance() && config.indexingEnabled()
@@ -300,14 +295,13 @@ class RoleBasedDeploymentE2ETest extends SqlE2ETestBase {
             CoreConfig core = new CoreConfig("combined-1", 0,
                     CoreConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.COMBINED, "0.0.0.0");
             var features = new CoordinatorBootstrapConfig.FeatureFlags(
-                    false, false, true, true, false, false, false, false,
+                    false, false, true, false, false, false, false,
                     false, false, true);
             CoordinatorBootstrapConfig config = new CoordinatorBootstrapConfig(
                     core, features,
                     CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                    null, null, null);
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
 
             // COMBINED passes query gates
             assertThat(config.role().isQuery())

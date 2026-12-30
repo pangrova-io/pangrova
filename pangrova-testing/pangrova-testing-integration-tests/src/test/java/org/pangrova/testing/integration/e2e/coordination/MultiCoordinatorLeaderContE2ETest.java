@@ -5,8 +5,7 @@ import org.pangrova.types.value.TypedRow;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
-import org.pangrova.testing.integration.e2e.fixture.TestLeaseNamespace;
-import org.pangrova.testing.integration.e2e.fixture.schema.MetadataSchemaInitializer;
+import org.pangrova.server.coordinator.bootstrap.MetaElectionFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -14,7 +13,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
-import javax.sql.DataSource;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,12 +24,12 @@ import org.pangrova.coordination.api.lease.LeaseEntry;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * E2E test for multi-coordinator leader election under real PostgreSQL contention.
+ * E2E test for multi-coordinator leader election under real MetaServer contention.
  *
  * <p>Proves that {@link DistributedLease} correctly arbitrates between
  * multiple coordinators competing for the maintenance lease, including
  * contention with 3 nodes, rapid failover cycles, lease expiry under
- * real DB timing, and query-path independence from leader transitions.</p>
+ * committed term expiry, and query-path independence from leader transitions.</p>
  *
  * <p>Four scenarios:
  * <ol>
@@ -53,8 +51,6 @@ class MultiCoordinatorLeaderContE2ETest extends SqlE2ETestBase {
     private static final String FQN_PREFIX = CATALOG + "." + SCHEMA + ".";
     private static final String LEASE_KEY = "maintenance-control";
 
-    private DataSource leaseDs;
-    private TestLeaseNamespace leaseNamespace;
     private MaintenanceLeaderElection coordinator1;
     private MaintenanceLeaderElection coordinator2;
     private MaintenanceLeaderElection coordinator3;
@@ -71,29 +67,22 @@ class MultiCoordinatorLeaderContE2ETest extends SqlE2ETestBase {
                 ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString())));
     }
 
+    private MetaElectionFixture election;
+
     @BeforeEach
     void initLeaseInfra() throws Exception {
-        leaseDs = MetadataSchemaInitializer.createDataSource(
-                mysqlJdbcUrl(), mysqlUsername(), mysqlPassword());
-        MetadataSchemaInitializer.createSchema(leaseDs);
-        leaseNamespace = new TestLeaseNamespace();
-
-        DistributedLease lease1 = leaseNamespace.jdbc(leaseDs);
-        DistributedLease lease2 = leaseNamespace.jdbc(leaseDs);
-        DistributedLease lease3 = leaseNamespace.jdbc(leaseDs);
-        coordinator1 = new MaintenanceLeaderElection(lease1, "coordinator-1");
-        coordinator2 = new MaintenanceLeaderElection(lease2, "coordinator-2");
-        coordinator3 = new MaintenanceLeaderElection(lease3, "coordinator-3");
+        election = new MetaElectionFixture(tempDir);
+        coordinator1 = new MaintenanceLeaderElection(election, "coordinator-1");
+        coordinator2 = new MaintenanceLeaderElection(election, "coordinator-2");
+        coordinator3 = new MaintenanceLeaderElection(election, "coordinator-3");
     }
 
     @AfterEach
-    void cleanupLeases() {
-        try {
+    void cleanupLeases() throws Exception {
+        try (var authority = election) {
             coordinator1.release();
             coordinator2.release();
             coordinator3.release();
-        } catch (Exception ignored) {
-            // Best-effort cleanup
         }
     }
 
@@ -246,7 +235,7 @@ class MultiCoordinatorLeaderContE2ETest extends SqlE2ETestBase {
             assertThat(coordinator2.tryAcquireOrRenew()).isFalse();
 
             // Verify final state: only coordinator-3 holds the lease
-            DistributedLease verifyLease = leaseNamespace.jdbc(leaseDs);
+            DistributedLease verifyLease = election;
             assertThat(verifyLease.currentHolder(LEASE_KEY))
                     .isPresent()
                     .hasValueSatisfying(entry ->
@@ -284,7 +273,7 @@ class MultiCoordinatorLeaderContE2ETest extends SqlE2ETestBase {
         @DisplayName("Lease expires after TTL without renewal, allowing another coordinator to acquire")
         void leaseExpiresWithoutRenewalAllowingAcquisition() throws Exception {
             // Acquire with a short 2-second lease using raw DistributedLease
-            DistributedLease shortLease = leaseNamespace.jdbc(leaseDs);
+            DistributedLease shortLease = election;
             boolean acquired = shortLease.tryAcquire(
                     LEASE_KEY, "coordinator-1", Duration.ofSeconds(2)).isPresent();
             assertThat(acquired)
@@ -306,7 +295,7 @@ class MultiCoordinatorLeaderContE2ETest extends SqlE2ETestBase {
                     .until(coordinator2::tryAcquireOrRenew);
 
             // Verify coordinator-2 is now the holder
-            DistributedLease verifyLease = leaseNamespace.jdbc(leaseDs);
+            DistributedLease verifyLease = election;
             assertThat(verifyLease.currentHolder(LEASE_KEY))
                     .isPresent()
                     .hasValueSatisfying(entry ->
@@ -317,7 +306,7 @@ class MultiCoordinatorLeaderContE2ETest extends SqlE2ETestBase {
         @DisplayName("Expired lease holder cannot renew after expiry")
         void expiredHolderCannotRenewAfterExpiry() throws Exception {
             // Acquire with a short 2-second lease
-            DistributedLease shortLease = leaseNamespace.jdbc(leaseDs);
+            DistributedLease shortLease = election;
             LeaseEntry acquiredLease = shortLease.tryAcquire(
                     LEASE_KEY, "coordinator-1", Duration.ofSeconds(2)).orElseThrow();
             boolean acquired = true;

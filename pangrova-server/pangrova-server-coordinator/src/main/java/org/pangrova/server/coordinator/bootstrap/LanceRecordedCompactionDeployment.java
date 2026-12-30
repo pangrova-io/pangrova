@@ -66,10 +66,26 @@ public final class LanceRecordedCompactionDeployment {
         public Catalog(CatalogExecutionBinding catalog, String tenant, SourceCatalogDeclaration declaration,
                 ManagedSourceCatalog authority, Map<String, String> originalOptions,
                 LanceOrdinaryRewriteGroup.Profile profile) {
-            Objects.requireNonNull(catalog);
-            Objects.requireNonNull(declaration);
+            this(catalog, tenant, declaration, originalOptions,
+                    artifact -> artifact.recordedPlanner(declaration, authority, profile));
             Objects.requireNonNull(authority);
             Objects.requireNonNull(profile);
+        }
+
+        Catalog(CatalogExecutionBinding catalog, String tenant, SourceCatalogDeclaration declaration,
+                MetaLanceMaintenanceSource authority, Map<String, String> originalOptions,
+                LanceOrdinaryRewriteGroup.Profile profile) {
+            this(catalog, tenant, declaration, originalOptions,
+                    artifact -> artifact.recordedPlanner(declaration, authority, profile));
+            Objects.requireNonNull(authority);
+            Objects.requireNonNull(profile);
+        }
+
+        private Catalog(CatalogExecutionBinding catalog, String tenant, SourceCatalogDeclaration declaration,
+                Map<String, String> originalOptions,
+                Function<LanceCompactionPlanningArtifact, WorkerCompactionRunHost.RecordedPlanner> factory) {
+            Objects.requireNonNull(catalog);
+            Objects.requireNonNull(declaration);
             this.originalOptions = Map.copyOf(originalOptions);
             var id = declaration.deployment();
             if (tenant == null || tenant.isBlank() || !ConnectorFormat.LANCE.connectorId()
@@ -83,7 +99,7 @@ public final class LanceRecordedCompactionDeployment {
                 throw new IllegalArgumentException("Lance planner requires one exact qualified deployment and tenant");
             }
             scope = new CatalogTenant(catalog, tenant);
-            planner = artifact -> artifact.recordedPlanner(declaration, authority, profile);
+            planner = factory;
         }
 
         /** The resolved immutable options used by the planner constructor. */
@@ -117,6 +133,7 @@ public final class LanceRecordedCompactionDeployment {
          * Composes the planner and publisher from the existing Coordinator owners.
          * @param inventory installed connector service inventory
          * @param journal live execution journal borrowed by the planner and publisher
+         * @param planning original planning window authority
          * @param tasks existing task dispatcher
          * @param placement scheduler for the admitted worker set
          * @param liveWorkers current registered workers
@@ -124,7 +141,8 @@ public final class LanceRecordedCompactionDeployment {
          * @param originalOwner durable owner of each original planning run
          * @param originalGrants physical grants of the original publication
          */
-        public Runtime(ConnectorServiceAccess inventory, QueryStateJournal journal, TaskDispatcher tasks,
+        public Runtime(ConnectorServiceAccess inventory, QueryStateJournal journal,
+                LanceRecordedPlanningDispatch.Journal planning, TaskDispatcher tasks,
                 WorkerSelector placement, Supplier<List<WorkerInfo>> liveWorkers, LongSupplier controlEpoch,
                 Function<CompactionPlanningRequest, ExecutionAnchor> originalOwner,
                 LanceCompactionPlanningArtifact.GrantSource originalGrants) {
@@ -139,7 +157,7 @@ public final class LanceRecordedCompactionDeployment {
             // Provide the two operations that borrow the journal; never hand its lifecycle to a caller.
             this.recordedCompactionDispatchFactory = (remote, peers, transport, authorization, maxActiveRuns) ->
                     new JournalControls(
-                            new LanceRecordedPlanningDispatch(journal, tasks, remote, transport.exitWait()),
+                            new LanceRecordedPlanningDispatch(planning, tasks, remote, transport.exitWait()),
                             new LanceQualifiedFinalization(peers, transport.mutualTlsClient(), authorization,
                                     transport.clock(), journal, tasks, transport.exitWait(), maxActiveRuns));
         }
@@ -162,7 +180,7 @@ public final class LanceRecordedCompactionDeployment {
     record HostedCatalogs(org.pangrova.metadata.catalog.registry.CatalogRegistry catalog,
             org.pangrova.coordinator.metadata.PluginConnectorHandleFactory plugins,
             org.pangrova.security.api.secret.SecretResolver secrets,
-            Function<org.pangrova.metadata.api.catalog.CatalogDescriptor, Optional<ManagedSourceCatalog>> owner) {}
+            Function<org.pangrova.metadata.api.catalog.CatalogDescriptor, MetaLanceMaintenanceSource> owner) {}
 
     private record ResolvedCatalogs(List<Catalog> scopes, ConnectorServiceAccess inventory) {
         private ResolvedCatalogs {

@@ -266,7 +266,16 @@ impl ManagedIcebergCatalogIntent {
 /// A schema observation cannot stand in for a publication admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PaimonSchemaPurpose {
+    Publication {
+        table_uuid: [u8; 16],
+        authorization_revision: u64,
+        ordinal: u32,
+        reference: [u8; 16],
+        retained: Option<u64>,
+    },
     Describe,
+    Read,
+    Dataset(u64),
     Alter,
     Append,
 }
@@ -349,10 +358,12 @@ impl VisibleNames {
     }
 }
 
-/// An unpublished Paimon declaration and its latest schema in a single
-/// authority cut. No snapshot, file reference, or data read permit is issued.
+/// Original declaration, latest schema and optional summary. Only a publication read
+/// may include an immutable SDK request page. It does not grant external I/O.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedPaimonSchemaRead {
+    pub raw_read: bool,
+    pub publication: Option<crate::source::paimon::publication::Page>,
     pub schema_revision: u64,
     pub reference_revision: crate::managed::format::PaimonReferenceRevision,
     pub declaration: Box<crate::source::paimon::PaimonDeclaration>,
@@ -365,6 +376,19 @@ pub struct ManagedPaimonSchemaRead {
 }
 
 impl ManagedPaimonSchemaRead {
+    pub fn head_revision(&self) -> u64 {
+        self.publication
+            .as_ref()
+            .map_or(self.schema_revision, |p| p.applied)
+    }
+    pub fn current_reference(&self) -> crate::managed::format::PaimonReferenceRevision {
+        self.publication
+            .as_ref()
+            .map_or(self.reference_revision, |p| p.reference)
+    }
+    pub fn parent_snapshot(&self) -> u64 {
+        self.publication.as_ref().map_or(0, |p| p.snapshot)
+    }
     fn validate(&self, read: &ManagedIcebergCatalogRead) -> Result<(), CodecError> {
         use sha2::{Digest, Sha256};
         revision(self.authorization_revision)?;
@@ -372,7 +396,8 @@ impl ManagedPaimonSchemaRead {
         let original = &self.declaration;
         require_name(&original.table.schema)?;
         require_name(&original.table.table)?;
-        if self.reference_revision.sequence()?.is_none()
+        if self.raw_read && self.publication.is_none()
+            || self.reference_revision.sequence()?.is_none()
             || original.table.catalog != read.catalog
             || original.incarnation != read.catalog_incarnation
             || original.catalog_revision != read.catalog_revision

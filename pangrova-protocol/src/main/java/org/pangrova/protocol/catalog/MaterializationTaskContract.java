@@ -59,12 +59,12 @@ public final class MaterializationTaskContract {
         var split = task.getSplits(0);
         var envelope = LiteralInsertTask.envelope(task, "iceberg").toBuilder().addSplits(split).build();
         if (!envelope.equals(task)) throw denied();
-        var plan = IcebergReadTaskContract.parse(task.getSubstraitPlan());
+        var plan = ManagedReadPlan.parse(task.getSubstraitPlan());
         if (plan.getRelationsCount() != 1 || plan.getExtensionsCount() != 0 || plan.getExtensionUrnsCount() != 0
                 || plan.hasAdvancedExtensions() || !plan.getUnknownFields().asMap().isEmpty()) throw denied();
         var root = plan.getRelations(0).getRoot();
         var read = root.getInput().getRead();
-        IcebergReadTaskContract.requireNamedTable(read, split.getSourceId());
+        ManagedReadPlan.requireNamedTable(read, split.getSourceId());
         var write = task.getExecutionOptions().getWrite();
         var deployment = write.getOutputBinding().getConnector();
         var names = deployment.getOutputHandle().getWriteColumnNamesList();

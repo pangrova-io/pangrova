@@ -161,7 +161,7 @@ public final class IcebergRetainedCompactionCandidate {
                 IcebergReadBinder.currentVersion(next).token());
         active.run();
         return new IcebergCompactionAdmission.FinalCandidate(request, evidence, terminal,
-                settled.settlementSha256());
+                settled.settlementSha256(), next.currentSnapshot().manifestListLocation());
     }
 
     /** The SDK writes its final metadata after all manifests. Only that original durable ACK can resume. */

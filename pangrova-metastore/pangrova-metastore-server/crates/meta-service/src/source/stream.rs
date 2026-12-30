@@ -191,6 +191,16 @@ pub(super) async fn running(
 
 fn history(page: meta_protocol::source::stream::history::Page) -> wire::StreamCommitPage {
     use meta_protocol::source::stream::history::Publication;
+    let mut terminals = page.terminals.into_iter().map(|row| wire::StreamEventTerminal {
+        template_sha256: row.template.to_vec(),
+        stage_sha256: row.stage.to_vec(),
+        native_request_sha256: row.request.to_vec(),
+        shard_id: row.shard.to_vec(),
+        version: row.version,
+        writer_epoch: row.epoch,
+        inserted: row.inserted,
+        rows: row.rows,
+    }).collect();
     wire::StreamCommitPage {
         total: page.total,
         base: page
@@ -224,6 +234,7 @@ fn history(page: meta_protocol::source::stream::history::Page) -> wire::StreamCo
                         committed_bytes,
                         source_digest: source_digest.to_vec(),
                         previous_event: receipt.previous_event.map(|v| v.to_vec()),
+                        terminals: std::mem::take(&mut terminals),
                     }),
                 },
             })

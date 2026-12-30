@@ -3,8 +3,7 @@ package org.pangrova.testing.integration.e2e.write;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
+import org.pangrova.persistence.table.memory.control.InMemoryTableControlStore;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.config.TableControlSettings;
 import org.pangrova.metadata.security.TableControlColumnMaskStore;
@@ -18,11 +17,9 @@ import org.pangrova.security.api.mask.ColumnMask;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.rowfilter.RowPolicy;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
-import org.pangrova.security.api.enums.TenantStatus;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.metadata.testinfra.CatalogPolicyRecords;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.PangrovaE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
@@ -47,7 +44,7 @@ class DmlCopyOnWritePolicyE2ETest extends PangrovaE2ETestBase {
 
     private String table;
     private String role;
-    private JdbcRoleStore roles;
+    private InMemoryRoleStore roles;
     private TableControlRowPolicyStore policies;
     private TableControlColumnMaskStore masks;
     private TableControlService previousControl;
@@ -61,7 +58,7 @@ class DmlCopyOnWritePolicyE2ETest extends PangrovaE2ETestBase {
     void createRealNativeWrittenTarget() {
         var registry = testCatalogRegistry();
         previousControl = registry.tableControl();
-        registry.setTableControlService(new TableControlService(new JdbcTableControlStore(stateStoreDataSource()),
+        registry.setTableControlService(new TableControlService(new InMemoryTableControlStore(),
                 registry::requireCurrentCatalogIdentity, new TableControlSettings(true, true, Set.of())));
         table = "target_" + UUID.randomUUID().toString().replace("-", "");
         executeDdl("CREATE TABLE " + target()
@@ -153,23 +150,21 @@ class DmlCopyOnWritePolicyE2ETest extends PangrovaE2ETestBase {
     private void installPolicies() {
         var session = authenticatedCatalogSession(CATALOG);
         String tenant = session.getProperties().get("tenant_id");
-        var tenants = new JdbcTenantStore(stateStoreDataSource());
-
-        assertThat(tenants.getTenant(tenant)).hasValueSatisfying(current ->
-                assertThat(current.status()).isEqualTo(TenantStatus.ACTIVE));
-        assertThat(tenants.getTenantForUser(session.getUser())).hasValueSatisfying(membership ->
-                assertThat(membership.tenant().tenantId()).isEqualTo(tenant));
-        roles = new JdbcRoleStore(stateStoreDataSource());
+        var selected = fileAuthorityFixture().tenantAdmission().resolveTenant(e2eUserIdentity(),
+                ignored -> new org.pangrova.query.lifecycle.TenantAdmissionPort.LocalUsage(0, 0));
+        assertThat(selected.tenantId()).isEqualTo(tenant);
+        selected.requireQuota();
+        roles = new InMemoryRoleStore();
         role = "cow_policy_" + UUID.randomUUID();
         roles.createRole(Role.of(role));
         roles.grantRoleToUser(UserRoleAssignment.of(session.getUser(), role));
-        var grants = new JdbcGrantStore(stateStoreDataSource());
+        var grants = new MutableGrantStore();
         grants.addGrant(PrivilegeGrant.of(role, Privilege.ALL, "SCHEMA", CATALOG, SCHEMA, null, null));
         var registry = testCatalogRegistry();
         policies = new TableControlRowPolicyStore(registry.tableGovernance(),
-                new JdbcRowPolicyStore(stateStoreDataSource()));
+                new CatalogPolicyRecords());
         masks = new TableControlColumnMaskStore(registry.tableGovernance(),
-                new JdbcColumnMaskStore(stateStoreDataSource()));
+                new CatalogPolicyRecords());
         policies.savePolicy(new RowPolicy(0, "cow_tenant_rows", CATALOG, SCHEMA, table,
                 "tenant=1", List.of(role), true, 1, null));
         masks.saveColumnMask(new ColumnMask(0, "cow_score_zero", CATALOG, SCHEMA, table, "score",

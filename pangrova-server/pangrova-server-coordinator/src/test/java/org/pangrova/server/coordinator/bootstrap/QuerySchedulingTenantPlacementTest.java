@@ -2,10 +2,8 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.persistence.security.api.tenant.TenantStore;
 import org.pangrova.scheduler.api.placement.TenantPlacementResolver;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.api.enums.TenantStatus;
@@ -15,10 +13,7 @@ import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.strategies.placement.LoadBalancedStrategy;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.postgresql.ds.PGSimpleDataSource;
 
-import java.sql.Connection;
-import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -58,25 +53,15 @@ class QuerySchedulingTenantPlacementTest {
 
     @Test
     @Tag("integration")
-    void stageCohortReadsTheJdbcTenantOnceAndNextStageObservesPoolChanges() throws Exception {
-        var source = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("stage_placement");
-        var writer = new JdbcTenantStore(source);
+    void stageCohortReadsTheSelectedTenantOnceAndNextStageObservesPoolChanges() throws Exception {
+        var writer = new InMemoryTenantStore();
         writer.createTenant(tenant(TenantStatus.ACTIVE, "pool-a"));
         var reads = new AtomicInteger();
-        var counted = new PGSimpleDataSource() {
-            @Override public Connection getConnection() throws SQLException {
-                reads.incrementAndGet();
-                return super.getConnection();
-            }
-        };
-        counted.setURL(source.getURL());
-        counted.setUser(source.getUser());
-        counted.setPassword(source.getPassword());
-        try (var connection = source.getConnection()) {
-            counted.setCurrentSchema(connection.getSchema());
-        }
-        var scheduler = new TaskScheduler(new LoadBalancedStrategy(),
-                tenantPlacement(new JdbcTenantStore(counted)));
+        var authority = tenantPlacement(writer);
+        var scheduler = new TaskScheduler(new LoadBalancedStrategy(), tenantId -> {
+            reads.incrementAndGet();
+            return authority.resourcePool(tenantId);
+        });
         var original = worker("pool-a");
         var next = worker("pool-b");
         var candidates = List.of(original, next);

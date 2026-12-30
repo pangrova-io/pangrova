@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.query.statement.CompactionIssuance;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
@@ -18,6 +19,9 @@ import java.time.Duration;
 record TaskWindowObjects(ObjectLocation location, ObjectStoreAccessorProvider provider) {
     enum Purpose {
         ROSTER("roster", 64 * 1024),
+        PAGE("page", 16 * 1024 * 1024),
+        COMPACTION("compaction", CompactionIssuance.MAX_BYTES),
+        STAGE("stage", CompactionIssuance.MAX_BYTES - Long.BYTES),
         REPORT("report", CanonicalExecutionDrainReports.MAX_CANONICAL_BYTES);
 
         private final String tag;

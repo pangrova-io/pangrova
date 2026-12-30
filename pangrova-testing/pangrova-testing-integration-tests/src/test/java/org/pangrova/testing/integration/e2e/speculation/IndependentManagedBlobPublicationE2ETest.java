@@ -78,7 +78,6 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
                     var request = new ManagedBlobQualificationMain.Input(processes.authenticatedFixtureActor(),
                             ProcessSecurityAuthority.TENANT);
-                    OriginalBlobAdmissionEvidence.install(processes.metadataDataSource());
                     var staging = directory.resolve("input.staging");
                     JsonMapperFactory.shared().writeValue(staging.toFile(), request);
                     Files.move(staging, directory.resolve("input.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
@@ -101,7 +100,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                                 return first;
                             }));
                     assertThat(registered).hasSize(2);
-                    verifyGenerations(processes.metadataDataSource(), generations, s3, registered);
+                    verifyGenerations(processes, processes.metadataDataSource(), generations, s3, registered);
                     assertThat(processes.reports().forwardingFailures()).isEmpty();
                     verifyPublicDatasetWindowOfOriginalVersion(processes, generations.initial(), reports, gate);
                 } catch (Exception | Error failure) {
@@ -415,7 +414,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyGenerations(DataSource db, ManagedBlobQualificationMain.Generations generations,
+    private static void verifyGenerations(IndependentLocalProcesses processes, DataSource db, ManagedBlobQualificationMain.Generations generations,
             S3Client s3, Map<String, WorkerExecutionIdentity> workers) throws Exception {
         var initial = generations.initial();
         var appended = generations.appended();
@@ -439,7 +438,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         assertThat(copiedData).isGreaterThan(currentData);
         verifyInheritedMembers(db, initial.fingerprint(), appended.fingerprint(), originalData);
         verifyInheritedMembers(db, appended.fingerprint(), referenced.fingerprint(), currentData);
-        PublishedLanceSchemaOracle.verifyOriginalMediaHold(db, appended.fingerprint(), referenced.executionId());
+        PublishedLanceSchemaOracle.verifyOriginalMediaHold(processes, appended.fingerprint(), referenced.executionId());
     }
 
     private static long verifyPublication(DataSource db, ManagedBlobQualificationMain.Receipt receipt, S3Client s3,

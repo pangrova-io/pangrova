@@ -11,48 +11,42 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
-import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
-import javax.sql.DataSource;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.sql.Connection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Actual SDK schema oracle and real catalog CAS; no Native publication is simulated. */
-class LanceEmptyDefinitionAuthorityTest extends ContainerTestBase {
+/** Independent SDK declaration and stale-binding contracts. Publication is outside this test. */
+class LanceEmptyDefinitionAuthorityTest {
     @TempDir Path warehouse;
 
     @Test
     void emptyReadAndWriteMustUseExactCurrentDefinition() throws Exception {
-        verify(MigratedPostgres.create(), warehouse);
+        verify(warehouse);
     }
 
     @Test
     void explicitEventDefinitionIsMetadataButNotAnOrdinaryDataSnapshot() throws Exception {
-        verifyEventDeclaration(MigratedPostgres.create(), warehouse);
+        verifyEventDeclaration(warehouse);
     }
 
-    static void verifyEventDeclaration(DataSource source, Path warehouse) throws Exception {
+    static void verifyEventDeclaration(Path warehouse) throws Exception {
         String catalog = "event_definition";
-        var store = new LanceCatalogStore(authority(source, warehouse, catalog));
+        var store = new LanceCatalogStore(declarations(catalog));
         var session = LanceSplitManagerTest.session("tenant-a");
         var metadata = new LanceMetadata(catalog, warehouse.toString(), () -> store, Optional.empty());
         var splits = new LanceSplitManager(Optional.empty(), () -> store, catalog, warehouse.toString());
@@ -85,9 +79,9 @@ class LanceEmptyDefinitionAuthorityTest extends ContainerTestBase {
                 .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("retained shard selection");
     }
 
-    static void verify(DataSource source, Path warehouse) throws Exception {
+    static void verify(Path warehouse) throws Exception {
         String catalog = "empty_definition";
-        var store = new LanceCatalogStore(authority(source, warehouse, catalog));
+        var store = new LanceCatalogStore(declarations(catalog));
         var session = LanceSplitManagerTest.session("tenant-a");
         var metadata = new LanceMetadata(catalog, warehouse.toString(), () -> store, Optional.empty());
         var splits = new LanceSplitManager(Optional.empty(), () -> store, catalog, warehouse.toString());
@@ -202,25 +196,54 @@ class LanceEmptyDefinitionAuthorityTest extends ContainerTestBase {
                 0, revision, 0);
     }
 
-    private static JdbcManagedSourceCatalog authority(DataSource source, Path warehouse, String catalog) throws Exception {
+    /** Single-test input for connector codecs. Only empty definitions may change, with exact predecessor bytes. */
+    static ManagedSourceCatalog declarations(String catalog) {
         var deployment = new SourceCatalogDeployment(catalog, UUID.randomUUID().toString(), 1);
-        try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
-                VALUES (?,'CONNECTOR','lance','ACTIVE',?::jsonb,?,1)
-                """)) {
-            statement.setString(1, catalog);
-            statement.setString(2, LanceOutputHandleCodec.MAPPER.writeValueAsString(Map.of("warehouse", warehouse.toString())));
-            statement.setString(3, deployment.incarnation());
-            assertThat(statement.executeUpdate()).isEqualTo(1);
-        }
-        return new JdbcManagedSourceCatalog(source, deployment, ignored -> { throw new AssertionError(); },
-                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
-                    @Override public List<ModelSnapshot> observe(Connection connection, String principal, Set<String> names) {
-                        throw new AssertionError();
+        var schemas = new java.util.HashSet<List<String>>();
+        var definitions = new java.util.HashMap<SourceTableKey, SourceTableState>();
+        return (ManagedSourceCatalog) java.lang.reflect.Proxy.newProxyInstance(
+                ManagedSourceCatalog.class.getClassLoader(), new Class<?>[]{ManagedSourceCatalog.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "deployment" -> deployment;
+                    case "createSchema" -> {
+                        if (!schemas.add(List.of((String) args[0], (String) args[1]))) {
+                            throw new AssertionError("Duplicate schema declaration");
+                        }
+                        yield null;
                     }
-                    @Override public void requireCurrent(Connection connection, String principal, List<ModelSnapshot> expected) {
-                        throw new AssertionError();
+                    case "createSchemaIfAbsent" -> schemas.add(List.of((String) args[0], (String) args[1]));
+                    case "schemaExists" -> schemas.contains(List.of((String) args[0], (String) args[1]));
+                    case "load" -> Optional.ofNullable(definitions.get((SourceTableKey) args[0]));
+                    case "create" -> {
+                        var row = (SourceTableState) args[0];
+                        if (!schemas.contains(List.of(row.key().tenant(), row.key().table().schema()))
+                                || row.revision() != 1 || row.version() != 0 || row.rows() != 0
+                                || definitions.putIfAbsent(row.key(), row) != null) {
+                            throw new AssertionError("Invalid initial definition");
+                        }
+                        yield null;
                     }
-                }, (connection, principal, scope) -> { throw new AssertionError(); });
+                    case "replaceUnpublishedDefinition" -> {
+                        var previous = (SourceTableState) args[0];
+                        var current = definitions.get(previous.key());
+                        var next = (SourceTableState) args[1];
+                        if (current == null || !current.key().equals(next.key())
+                                || !current.tableId().equals(next.tableId())
+                                || !current.datasetUri().equals(next.datasetUri())
+                                || current.generation() != next.generation() || current.revision() != previous.revision()
+                                || !current.tableId().equals(previous.tableId())
+                                || !current.datasetUri().equals(previous.datasetUri())
+                                || current.generation() != previous.generation()
+                                || previous.version() != 0 || previous.rows() != 0
+                                || !java.util.Arrays.equals(current.schemaSha256(), previous.schemaSha256())
+                                || !java.util.Arrays.equals(current.payload(), previous.payload())
+                                || current.revision() + 1 != next.revision() || next.version() != 0 || next.rows() != 0) {
+                            throw new IllegalStateException("Changed definition");
+                        }
+                        definitions.put(next.key(), next);
+                        yield null;
+                    }
+                    default -> throw new AssertionError("Unexpected connector authority operation " + method);
+                });
     }
 }

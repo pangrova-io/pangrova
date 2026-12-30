@@ -275,6 +275,7 @@ pub struct SourceHead {
     pub rows: u64,
     pub schema_sha256: Hash,
     pub accepted: Option<NativeAcceptedRoot>,
+    pub ordinary: Option<Box<crate::source::ordinary::OrdinaryRoot>>,
 }
 impl SourceHead {
     /// Check the canonical representation of each selected publication record.
@@ -305,6 +306,13 @@ impl SourceHead {
         p.extend(self.version.to_be_bytes());
         p.extend(self.rows.to_be_bytes());
         p.extend(self.schema_sha256);
+        if let Some(root) = &self.ordinary {
+            if self.accepted.is_some() || self.version == 0 {
+                return Err(CodecError::Inconsistent);
+            }
+            p.push(2);
+            return root.append(p);
+        }
         match &self.accepted {
             None if self.version == 0 && self.rows == 0 => p.push(0),
             Some(a)
@@ -325,9 +333,10 @@ impl SourceHead {
         let version = r.u64()?;
         let rows = r.u64()?;
         let schema_sha256 = hash(r)?;
-        let accepted = match r.u8()? {
-            0 => None,
-            1 => Some(NativeAcceptedRoot::read(r, &source)?),
+        let (accepted, ordinary) = match r.u8()? {
+            0 => (None, None),
+            1 => (Some(NativeAcceptedRoot::read(r, &source)?), None),
+            2 => (None, Some(Box::new(crate::source::ordinary::OrdinaryRoot::read(r)?))),
             _ => return Err(CodecError::NonCanonical),
         };
         let v = Self {
@@ -337,6 +346,7 @@ impl SourceHead {
             rows,
             schema_sha256,
             accepted,
+            ordinary,
         };
         v.append(&mut Vec::new())?;
         Ok(v)
@@ -617,12 +627,29 @@ pub enum SourceCell {
     Index(Box<crate::source::indexing::Directory>),
     Embedding(Box<crate::source::embedding::Model>),
     ModelReference(Box<crate::managed::iceberg::ModelReference>),
+    GeneratedPublication(Box<crate::source::generated::Publication>),
     GeneratedWork(Box<crate::managed::iceberg::GeneratedWork>),
     EventHead(Box<crate::source::event::Head>),
+    EventDispatch(Box<crate::source::event::dispatch::Dispatch>),
+    EventPublication(crate::source::event::publication::Row),
     EventSlot(Box<crate::source::event::slot::Slot>),
+    LanceOrdinarySlot(Box<crate::source::ordinary::Slot>),
+    LancePublication(Box<crate::source::ordinary::PublicationState>),
+    LanceVersion(crate::source::ordinary::Version),
+    LanceDeclaration(Box<crate::source::lance::Slot>),
+    LanceNamespace(Box<crate::source::lance::namespace::Namespace>),
+    TrainingDataset(Box<crate::source::training::Cell>),
+    FeatureCatalog(Box<crate::source::feature::Row>),
     StreamCheckpoint(Box<crate::source::stream::checkpoint::Enrollment>),
     Stream(Box<crate::source::stream::Cell>),
     StageImport(Box<crate::source::file::import::Job>),
+    StageCopyPage(Box<crate::source::file::import::CopyPage>),
+    StageExpiration(crate::source::file::import::Expiration),
+    StageExact(Box<crate::source::file::import::exact::Cell>),
+    FileDirectory(Box<crate::source::file::import::directory::Cell>),
+    FileIdentity(Box<crate::source::file::identity::Identity>),
+    CopySource(Box<crate::source::file::import::CopyRow>),
+    StageChild(Box<crate::source::file::import::ChildOwner>),
     StagePreparation(Box<crate::source::file::import::Preparation>),
     StagePending(crate::source::file::import::Pending),
     Cdc(Box<crate::source::cdc::Lease>),
@@ -634,6 +661,14 @@ pub enum SourceCell {
     PaimonEvolution(Box<crate::source::paimon::Evolution>),
     Paimon(Box<crate::source::paimon::PaimonCell>),
     SecurityAudit(Box<crate::source::security_audit::AuditCell>),
+    IndexBuild(Box<crate::source::indexing::build::Build>),
+    IndexHistory(Box<crate::source::indexing::publication::Published>),
+    IndexHead(crate::source::indexing::publication::Head),
+    Generation(Box<crate::source::generation::Cell>),
+    CompactionPage(Box<crate::source::compaction::Cell>),
+    PaimonPointer(crate::source::paimon::publication::Pointer),
+    PaimonPublication(Box<crate::source::paimon::publication::Cell>),
+    TableMaintenance(Box<crate::source::maintenance::Cell>),
     StorageProfileCurrent(Box<crate::source::file::StorageProfileCurrentIndex>),
 }
 #[cfg(test)]
@@ -781,6 +816,10 @@ impl SourceCell {
                 p.push(38);
                 v.append(&mut p)?;
             }
+            Self::GeneratedPublication(v) => {
+                p.push(49);
+                v.append(&mut p, revision)?;
+            }
             Self::GeneratedWork(v) => {
                 p.push(42);
                 v.append(&mut p)?;
@@ -793,8 +832,40 @@ impl SourceCell {
                 p.push(41);
                 v.append(&mut p)?;
             }
+            Self::EventDispatch(v) => {
+                p.push(46);
+                v.append(&mut p)?;
+            }
+            Self::EventPublication(v) => {
+                p.push(47);
+                v.append(&mut p)?;
+            }
             Self::EventSlot(v) => {
                 p.push(43);
+                v.append(&mut p)?;
+            }
+            Self::LancePublication(v) => {
+                p.push(65);
+                v.append(&mut p)?;
+            }
+            Self::LanceOrdinarySlot(v) => {
+                p.push(48);
+                v.append(&mut p)?;
+            }
+            Self::TrainingDataset(v) => {
+                p.push(66);
+                v.append(&mut p)?;
+            }
+            Self::FeatureCatalog(v) => {
+                p.push(67);
+                v.append(&mut p)?;
+            }
+            Self::LanceDeclaration(v) => {
+                p.push(61);
+                v.append(&mut p)?;
+            }
+            Self::LanceNamespace(v) => {
+                p.push(76);
                 v.append(&mut p)?;
             }
             Self::StreamCheckpoint(v) => {
@@ -805,9 +876,37 @@ impl SourceCell {
                 p.push(33);
                 v.append(&mut p)?;
             }
+            Self::StageExact(v) => {
+                p.push(77);
+                v.append(&mut p)?;
+            }
+            Self::FileDirectory(v) => {
+                p.push(75);
+                v.append(&mut p)?;
+            }
+            Self::FileIdentity(v) => {
+                p.push(73);
+                v.append(&mut p)?;
+            }
+            Self::CopySource(v) => {
+                p.push(68);
+                v.append(&mut p)?;
+            }
+            Self::StageChild(v) => {
+                p.push(63);
+                v.append(&mut p)?;
+            }
+            Self::StageExpiration(v) => {
+                p.push(62);
+                v.append(&mut p)?;
+            }
+            Self::StageCopyPage(v) => {
+                p.push(56);
+                v.append(&mut p)?;
+            }
             Self::StagePreparation(v) => {
                 p.push(45);
-                v.append(&mut p)?;
+                v.store(&mut p)?;
             }
             Self::StagePending(v) => {
                 p.push(44);
@@ -851,6 +950,36 @@ impl SourceCell {
             }
             Self::SecurityAudit(v) => {
                 p.push(29);
+                v.append(&mut p)?;
+            }
+            Self::LanceVersion(v) => {
+                p.push(71);
+                v.append(&mut p)?;
+            }
+            Self::PaimonPointer(v) => {
+                p.push(70);
+                v.append(&mut p)?;
+            }
+            Self::PaimonPublication(v) => {
+                p.push(64);
+                v.append(&mut p)?;
+            }
+            Self::TableMaintenance(v) => {
+                p.push(57);
+                v.append(&mut p)?;
+            }
+            Self::IndexBuild(v) => {
+                p.push(74);
+                v.append(&mut p)?;
+            }
+            Self::IndexHistory(v) => {p.push(90);v.append(&mut p, revision)?;}
+            Self::IndexHead(v) => {p.push(91);v.append(&mut p, revision)?;}
+            Self::Generation(v) => {
+                p.push(69);
+                v.append(&mut p)?;
+            }
+            Self::CompactionPage(v) => {
+                p.push(55);
                 v.append(&mut p)?;
             }
             Self::StorageProfileCurrent(v) => {
@@ -931,19 +1060,41 @@ impl SourceCell {
             38 => Self::ModelReference(Box::new(crate::managed::iceberg::ModelReference::read(
                 &mut r,
             )?)),
+            49 => Self::GeneratedPublication(Box::new(
+                crate::source::generated::Publication::read(&mut r)?,
+            )),
             42 => Self::GeneratedWork(Box::new(crate::managed::iceberg::GeneratedWork::read(
                 &mut r,
             )?)),
             35 => Self::Embedding(Box::new(crate::source::embedding::Model::read(&mut r)?)),
             41 => Self::EventHead(Box::new(crate::source::event::Head::read(&mut r)?)),
+            46 => Self::EventDispatch(Box::new(crate::source::event::dispatch::Dispatch::read(
+                &mut r,
+            )?)),
+            47 => Self::EventPublication(crate::source::event::publication::Row::read(&mut r)?),
             43 => Self::EventSlot(Box::new(crate::source::event::slot::Slot::read(&mut r)?)),
+            65 => Self::LancePublication(Box::new(
+                crate::source::ordinary::PublicationState::read(&mut r)?,
+            )),
+            48 => Self::LanceOrdinarySlot(Box::new(crate::source::ordinary::Slot::read(&mut r)?)),
+            61 => Self::LanceDeclaration(Box::new(crate::source::lance::Slot::read(&mut r)?)),
+            76 => Self::LanceNamespace(Box::new(crate::source::lance::namespace::Namespace::read(&mut r)?)),
+            66 => Self::TrainingDataset(Box::new(crate::source::training::Cell::read(&mut r)?)),
+            67 => Self::FeatureCatalog(Box::new(crate::source::feature::Row::read(&mut r)?)),
             37 => Self::StreamCheckpoint(Box::new(
                 crate::source::stream::checkpoint::Enrollment::read(&mut r)?,
             )),
             33 => Self::Stream(Box::new(crate::source::stream::Cell::read(&mut r)?)),
-            45 => Self::StagePreparation(Box::new(crate::source::file::import::Preparation::read(
-                &mut r,
-            )?)),
+            77 => Self::StageExact(Box::new(crate::source::file::import::exact::Cell::read(&mut r)?)),
+            75 => Self::FileDirectory(Box::new(crate::source::file::import::directory::Cell::read(&mut r)?)),
+            73 => Self::FileIdentity(Box::new(crate::source::file::identity::Identity::read(&mut r)?)),
+            68 => Self::CopySource(Box::new(crate::source::file::import::CopyRow::read(&mut r)?)),
+            63 => Self::StageChild(Box::new(crate::source::file::import::ChildOwner::read(&mut r)?)),
+            62 => Self::StageExpiration(crate::source::file::import::Expiration::read(&mut r)?),
+            56 => Self::StageCopyPage(Box::new(crate::source::file::import::CopyPage::read(&mut r)?)),
+            45 => Self::StagePreparation(Box::new(
+                crate::source::file::import::Preparation::restore(&mut r)?,
+            )),
             44 => Self::StagePending(crate::source::file::import::Pending::read(&mut r)?),
             40 => Self::StageImport(Box::new(crate::source::file::import::Job::read(&mut r)?)),
             28 => Self::Cdc(Box::new(crate::source::cdc::Lease::read(&mut r)?)),
@@ -961,6 +1112,15 @@ impl SourceCell {
             29 => Self::SecurityAudit(Box::new(crate::source::security_audit::AuditCell::read(
                 &mut r,
             )?)),
+            74 => Self::IndexBuild(Box::new(crate::source::indexing::build::Build::read(&mut r)?)),
+            90 => Self::IndexHistory(Box::new(crate::source::indexing::publication::Published::read(&mut r)?)),
+            91 => Self::IndexHead(crate::source::indexing::publication::Head::read(&mut r)?),
+            69 => Self::Generation(Box::new(crate::source::generation::Cell::read(&mut r)?)),
+            55 => Self::CompactionPage(Box::new(crate::source::compaction::Cell::read(&mut r)?)),
+            71 => Self::LanceVersion(crate::source::ordinary::Version::read(&mut r)?),
+            70 => Self::PaimonPointer(crate::source::paimon::publication::Pointer::read(&mut r)?),
+            64 => Self::PaimonPublication(Box::new(crate::source::paimon::publication::Cell::read(&mut r)?)),
+            57 => Self::TableMaintenance(Box::new(crate::source::maintenance::Cell::read(&mut r)?)),
             36 => Self::PaimonEvolution(Box::new(crate::source::paimon::Evolution::read(&mut r)?)),
             32 => Self::Paimon(Box::new(crate::source::paimon::PaimonCell::read(&mut r)?)),
             25 => Self::StorageProfileCurrent(Box::new(
@@ -1216,12 +1376,29 @@ impl SourceCell {
             Self::Index(v) => crate::source::indexing::key(generation, &v.target),
             Self::Embedding(v) => v.key(generation),
             Self::ModelReference(v) => v.key(generation),
+            Self::GeneratedPublication(v) => crate::source::generated::key(generation, &v.work),
             Self::GeneratedWork(v) => v.key(generation),
+            Self::EventDispatch(v) => v.key(generation),
+            Self::EventPublication(v) => v.key(generation),
             Self::EventSlot(v) => v.key(generation),
+            Self::LancePublication(v) => v.key(generation),
+            Self::LanceVersion(v) => v.key(generation),
+            Self::LanceOrdinarySlot(v) => v.key(generation),
+            Self::LanceDeclaration(v) => v.key(generation),
+            Self::LanceNamespace(v) => v.name.key(generation),
+            Self::TrainingDataset(v) => v.key(generation),
+            Self::FeatureCatalog(v) => v.key(generation),
             Self::StreamCheckpoint(v) => v.key(generation),
             Self::Stream(v) => v.key(generation),
             Self::StagePending(v) => v.key(generation),
             Self::StagePreparation(v) => v.key(generation),
+            Self::StageCopyPage(v) => v.key(generation),
+            Self::StageExpiration(v) => v.key(generation),
+            Self::StageExact(v) => v.key(generation),
+            Self::FileDirectory(v) => v.key(generation),
+            Self::FileIdentity(v) => v.key(generation),
+            Self::CopySource(v) => v.key(generation),
+            Self::StageChild(v) => v.key(generation),
             Self::StageImport(v) => {
                 crate::source::file::import::key(generation, &v.original.import_id)
             }
@@ -1237,6 +1414,14 @@ impl SourceCell {
             Self::External(v) => v.key(generation),
             Self::SnapshotRegistration(v) => v.key(generation),
             Self::SecurityAudit(v) => v.key(generation),
+            Self::IndexBuild(v) => v.id.key(generation),
+            Self::IndexHistory(v) => v.key(generation),
+            Self::IndexHead(v) => v.key(generation),
+            Self::Generation(v) => v.key(generation),
+            Self::CompactionPage(v) => v.key(generation),
+            Self::PaimonPointer(v) => v.key(generation),
+            Self::PaimonPublication(v) => v.key(generation),
+            Self::TableMaintenance(v) => v.key(generation),
             Self::PaimonEvolution(v) => crate::source::paimon::evolution_key(generation, v.uuid),
             Self::Paimon(v) => v.key(generation),
             Self::StorageProfile(v) => crate::source::file::storage_profile_key(
@@ -1483,15 +1668,28 @@ pub enum SourceIntent {
     QualityAudit(Box<crate::source::quality::QualityAuditIntent>),
     TenantMembership(Box<crate::source::tenant::MembershipIntent>),
     SecurityAudit(Box<crate::source::security_audit::AuditIntent>),
+    IndexBuild(Box<crate::source::indexing::build::Intent>),
+    IndexPublication(Box<crate::source::indexing::publication::Intent>),
+    Generation(Box<crate::source::generation::Intent>),
+    CompactionPage(Box<crate::source::compaction::Intent>),
+    PaimonPublication(Box<crate::source::paimon::publication::Intent>),
+    TableMaintenance(Box<crate::source::maintenance::Intent>),
     Index(Box<crate::source::indexing::Intent>),
     Embedding(Box<crate::source::embedding::Intent>),
+    EventPublication(Box<crate::source::event::publication::Intent>),
     EventSlot(Box<crate::source::event::slot::Command>),
+    LanceOrdinarySlot(Box<crate::source::ordinary::Command>),
+    GeneratedPublication(Box<crate::source::generated::Intent>),
+    LanceDeclaration(Box<crate::source::lance::Command>),
+    LanceNamespace(Box<crate::source::lance::namespace::Intent>),
+    TrainingDataset(Box<crate::source::training::Command>),
+    FeatureCatalog(Box<crate::source::feature::Command>),
     StreamCheckpoint(Box<crate::source::stream::checkpoint::Freeze>),
     MaterializationSeed(Box<crate::source::materialization::SeedIntent>),
     MaterializationRefresh(Box<crate::source::materialization::Refresh>),
     Materialization(Box<crate::source::materialization::Intent>),
     Stream(Box<crate::source::stream::Intent>),
-    StageImport(Box<crate::source::file::import::Intent>),
+    StageImport(Box<crate::source::file::import::Request>),
     Cdc(Box<crate::source::cdc::Intent>),
     PaimonAddColumn(Box<crate::source::paimon::AddColumnIntent>),
     PaimonCreate(Box<crate::source::paimon::CreateIntent>),
@@ -1544,9 +1742,22 @@ impl SourceIntent {
             | Self::QualityAudit(_)
             | Self::TenantMembership(_)
             | Self::SecurityAudit(_)
+            | Self::IndexBuild(_)
+            | Self::IndexPublication(_)
+            | Self::Generation(_)
+            | Self::CompactionPage(_)
+            | Self::PaimonPublication(_)
+            | Self::TableMaintenance(_)
             | Self::Index(_)
             | Self::Embedding(_)
+            | Self::EventPublication(_)
             | Self::EventSlot(_)
+            | Self::LanceOrdinarySlot(_)
+            | Self::GeneratedPublication(_)
+            | Self::LanceDeclaration(_)
+            | Self::LanceNamespace(_)
+            | Self::TrainingDataset(_)
+            | Self::FeatureCatalog(_)
             | Self::StreamCheckpoint(_)
             | Self::MaterializationSeed(_)
             | Self::MaterializationRefresh(_)
@@ -1585,9 +1796,22 @@ impl SourceIntent {
             SourceIntent::QualityAudit(_) => 46,
             SourceIntent::TenantMembership(_) => 49,
             SourceIntent::SecurityAudit(_) => 52,
+            SourceIntent::IndexBuild(_) => 79,
+            SourceIntent::IndexPublication(_) => 95,
+            SourceIntent::Generation(_) => 78,
+            SourceIntent::CompactionPage(_) => 70,
+            SourceIntent::PaimonPublication(_) => 74,
+            SourceIntent::TableMaintenance(_) => 71,
             SourceIntent::Index(_) => 54,
             SourceIntent::Embedding(_) => 58,
+            SourceIntent::EventPublication(_) => 68,
             SourceIntent::EventSlot(_) => 65,
+            SourceIntent::LanceOrdinarySlot(_) => 67,
+            SourceIntent::GeneratedPublication(_) => 69,
+            SourceIntent::LanceDeclaration(_) => 72,
+            SourceIntent::LanceNamespace(_) => 80,
+            SourceIntent::TrainingDataset(_) => 75,
+            SourceIntent::FeatureCatalog(_) => 76,
             SourceIntent::StreamCheckpoint(_) => 60,
             SourceIntent::MaterializationSeed(_) => 66,
             SourceIntent::MaterializationRefresh(_) => 63,
@@ -1661,9 +1885,22 @@ impl SourceIntent {
             SourceIntent::QualityAudit(i) => i.append(p)?,
             SourceIntent::TenantMembership(i) => i.append(p)?,
             SourceIntent::SecurityAudit(i) => i.append(p)?,
+            SourceIntent::IndexBuild(i) => i.append(p)?,
+            SourceIntent::IndexPublication(i) => i.append(p)?,
+            SourceIntent::Generation(i) => i.append(p)?,
+            SourceIntent::CompactionPage(i) => i.append(p)?,
+            SourceIntent::PaimonPublication(i) => i.append(p)?,
+            SourceIntent::TableMaintenance(i) => i.append(p)?,
             SourceIntent::Index(i) => i.append(p)?,
             SourceIntent::Embedding(i) => i.append(p)?,
+            SourceIntent::EventPublication(i) => i.append(p)?,
             SourceIntent::EventSlot(i) => i.append(p)?,
+            SourceIntent::LanceOrdinarySlot(i) => i.append(p)?,
+            SourceIntent::GeneratedPublication(i) => i.append(p)?,
+            SourceIntent::LanceDeclaration(i) => i.append(p)?,
+            SourceIntent::LanceNamespace(i) => i.append(p)?,
+            SourceIntent::TrainingDataset(i) => i.append(p)?,
+            SourceIntent::FeatureCatalog(i) => i.append(p)?,
             SourceIntent::StreamCheckpoint(i) => i.append(p)?,
             SourceIntent::MaterializationSeed(i) => i.append(p)?,
             SourceIntent::MaterializationRefresh(i) => i.append(p)?,
@@ -1714,9 +1951,30 @@ impl SourceIntent {
             52 => SourceIntent::SecurityAudit(Box::new(
                 crate::source::security_audit::AuditIntent::read(r)?,
             )),
+            74 => SourceIntent::PaimonPublication(Box::new(crate::source::paimon::publication::Intent::read(r)?)),
+            71 => SourceIntent::TableMaintenance(Box::new(crate::source::maintenance::Intent::read(r)?)),
+            79 => SourceIntent::IndexBuild(Box::new(crate::source::indexing::build::Intent::read(r)?)),
+            95 => SourceIntent::IndexPublication(Box::new(crate::source::indexing::publication::Intent::read(r)?)),
+            78 => SourceIntent::Generation(Box::new(crate::source::generation::Intent::read(r)?)),
+            70 => {
+                SourceIntent::CompactionPage(Box::new(crate::source::compaction::Intent::read(r)?))
+            }
             54 => SourceIntent::Index(Box::new(crate::source::indexing::Intent::read(r)?)),
             58 => SourceIntent::Embedding(Box::new(crate::source::embedding::Intent::read(r)?)),
+            68 => SourceIntent::EventPublication(Box::new(
+                crate::source::event::publication::Intent::read(r)?,
+            )),
             65 => SourceIntent::EventSlot(Box::new(crate::source::event::slot::Command::read(r)?)),
+            67 => SourceIntent::LanceOrdinarySlot(Box::new(
+                crate::source::ordinary::Command::read(r)?,
+            )),
+            69 => SourceIntent::GeneratedPublication(Box::new(
+                crate::source::generated::Intent::read(r)?,
+            )),
+            72 => SourceIntent::LanceDeclaration(Box::new(crate::source::lance::Command::read(r)?)),
+            80 => SourceIntent::LanceNamespace(Box::new(crate::source::lance::namespace::Intent::read(r)?)),
+            75 => SourceIntent::TrainingDataset(Box::new(crate::source::training::Command::read(r)?)),
+            76 => SourceIntent::FeatureCatalog(Box::new(crate::source::feature::Command::read(r)?)),
             60 => SourceIntent::StreamCheckpoint(Box::new(
                 crate::source::stream::checkpoint::Freeze::read(r)?,
             )),
@@ -1731,7 +1989,7 @@ impl SourceIntent {
             )),
             56 => SourceIntent::Stream(Box::new(crate::source::stream::Intent::read(r)?)),
             64 => {
-                SourceIntent::StageImport(Box::new(crate::source::file::import::Intent::read(r)?))
+                SourceIntent::StageImport(Box::new(crate::source::file::import::Request::read(r)?))
             }
             51 => SourceIntent::Cdc(Box::new(crate::source::cdc::Intent::read(r)?)),
             59 => SourceIntent::PaimonAddColumn(Box::new(
@@ -1936,9 +2194,35 @@ impl SourceIntent {
             (Self::QualityAudit(i), SourceOutcome::QualityAudit(o)) => i.matches_outcome(o),
             (Self::TenantMembership(i), SourceOutcome::TenantMembership(o)) => i.matches_outcome(o),
             (Self::SecurityAudit(i), SourceOutcome::SecurityAudit(d)) => i.event.digest()? == *d,
+            (Self::IndexBuild(i), SourceOutcome::IndexBuild(o)) => {
+                i.digest()? == o.operation && o.heartbeat.is_some() ==
+                    (o.accepted && i.action != crate::source::indexing::build::Action::Release)
+            }
+            (Self::IndexPublication(i), SourceOutcome::IndexPublication(d)) => i.digest()? == *d,
+            (Self::Generation(i), SourceOutcome::Generation(d)) => i.digest()? == *d,
+            (Self::CompactionPage(i), SourceOutcome::CompactionPage(d)) => i.digest()? == *d,
+            (Self::PaimonPublication(i), SourceOutcome::PaimonPublication(d)) => i.digest()? == *d,
+            (Self::TableMaintenance(i), SourceOutcome::TableMaintenance(d)) => i.digest()? == *d,
             (Self::Index(i), SourceOutcome::Index(o)) => &i.outcome() == o,
             (Self::Embedding(i), SourceOutcome::Embedding(d)) => i.model.digest()? == *d,
+            (Self::EventPublication(i), SourceOutcome::EventPublication(o)) => {
+                i.operation_id()? == *o
+            }
             (Self::EventSlot(i), SourceOutcome::EventSlot(o)) => i.operation_id()? == *o,
+            (Self::LanceOrdinarySlot(i), SourceOutcome::LanceOrdinarySlot(o)) => {
+                i.operation_id()? == *o
+            }
+            (Self::GeneratedPublication(i), SourceOutcome::GeneratedPublication(o)) => {
+                i.operation_id()? == *o
+            }
+            (Self::TrainingDataset(i), SourceOutcome::TrainingDataset(o)) => i.operation_id()? == *o,
+            (Self::FeatureCatalog(i), SourceOutcome::FeatureCatalog(o)) => i.operation_id()? == *o,
+            (Self::LanceDeclaration(i), SourceOutcome::LanceDeclaration(o)) => {
+                i.operation_id()? == *o
+            }
+            (Self::LanceNamespace(i), SourceOutcome::LanceNamespace(o)) => {
+                i.operation_id()? == *o
+            }
             (Self::StreamCheckpoint(i), SourceOutcome::StreamCheckpoint(o)) => {
                 i.operation_id()? == *o
             }
@@ -2107,13 +2391,30 @@ impl SourceIntent {
             Self::QualityAudit(i) => i.transport_subject(),
             Self::TenantMembership(i) => i.transport_subject(),
             Self::SecurityAudit(i) => i.transport_subject(),
+            Self::IndexBuild(i) => i.transport_subject(),
+            Self::IndexPublication(i) => i.transport_subject(),
+            Self::Generation(i) => i.transport_subject(),
+            Self::CompactionPage(i) => i.transport_subject(),
+            Self::PaimonPublication(i) => i.transport_subject(),
+            Self::TableMaintenance(i) => i.transport_subject(),
             Self::Index(i) => (
                 Role::Coordinator,
                 i.owner.coordinator_certificate_sha256,
                 Some(i.owner.coordinator_enrollment_revision),
             ),
             Self::Embedding(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::EventPublication(i) => (
+                Role::Coordinator,
+                i.owner.coordinator_certificate_sha256,
+                Some(i.owner.coordinator_enrollment_revision),
+            ),
             Self::EventSlot(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::LanceOrdinarySlot(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::GeneratedPublication(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::LanceDeclaration(i) => i.transport_subject(),
+            Self::LanceNamespace(i) => i.transport_subject(),
+            Self::TrainingDataset(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::FeatureCatalog(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::StreamCheckpoint(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::MaterializationSeed(i) => (
                 Role::Coordinator,
@@ -2127,7 +2428,10 @@ impl SourceIntent {
             ),
             Self::Materialization(i) => i.transport_subject(),
             Self::Stream(i) => i.transport_subject(),
-            Self::StageImport(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::StageImport(i) => {
+                let (certificate, enrollment) = i.issuer();
+                (Role::Coordinator, certificate, Some(enrollment))
+            }
             Self::Cdc(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::PaimonAddColumn(i) => i.transport_subject(),
             Self::PaimonCreate(i) => i.transport_subject(),
@@ -2237,7 +2541,19 @@ impl SourceAuthorityCommand {
     ) -> Result<Hash, CodecError> {
         opaque(operation_id)?;
         let required_operation = match intent {
+            SourceIntent::EventPublication(i) => Some(i.operation_id()?),
             SourceIntent::EventSlot(i) => Some(i.operation_id()?),
+            SourceIntent::LanceOrdinarySlot(i) => Some(i.operation_id()?),
+            SourceIntent::GeneratedPublication(i) => Some(i.operation_id()?),
+            SourceIntent::PaimonPublication(i) => Some(i.digest()?.to_vec()),
+            SourceIntent::TableMaintenance(i) => Some(i.digest()?.to_vec()),
+            SourceIntent::LanceDeclaration(i) => Some(i.operation_id()?),
+            SourceIntent::LanceNamespace(i) => Some(i.operation_id()?),
+            SourceIntent::TrainingDataset(i) => Some(i.operation_id()?),
+            SourceIntent::IndexBuild(i) => Some(i.digest()?.to_vec()),
+            SourceIntent::IndexPublication(i) => Some(i.digest()?.to_vec()),
+            SourceIntent::Generation(i) => Some(i.digest()?.to_vec()),
+            SourceIntent::FeatureCatalog(i) => Some(i.operation_id()?),
             SourceIntent::StreamCheckpoint(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationSeed(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationRefresh(i) => Some(i.operation_id()?),
@@ -2468,10 +2784,23 @@ pub enum SourceOutcome {
     QualityAudit(crate::source::quality::QualityAuditOutcome),
     TenantMembership(crate::source::tenant::MembershipOutcome),
     SecurityAudit(Hash),
+    IndexBuild(crate::source::indexing::build::Outcome),
+    IndexPublication(Hash),
+    Generation(Hash),
+    CompactionPage(Hash),
+    PaimonPublication(Hash),
+    TableMaintenance(Hash),
     Index(crate::source::indexing::Outcome),
     Embedding(Hash),
     MaterializationRefresh([u8; 32]),
+    EventPublication([u8; 32]),
     EventSlot([u8; 32]),
+    LanceOrdinarySlot([u8; 32]),
+    GeneratedPublication([u8; 32]),
+    LanceDeclaration([u8; 32]),
+    LanceNamespace([u8; 32]),
+    TrainingDataset([u8; 32]),
+    FeatureCatalog([u8; 32]),
     StreamCheckpoint([u8; 32]),
     Materialization(crate::source::materialization::Outcome),
     Stream(crate::source::stream::Outcome),
@@ -2745,6 +3074,35 @@ impl SourceAuthorityReceipt {
                 crate::source::session::require_hash(&d)?;
                 p.extend(d);
             }
+            SourceOutcome::PaimonPublication(d) => {
+                p.push(64);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::TableMaintenance(d) => {
+                p.push(57);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::IndexBuild(ref o) => {
+                p.push(72);
+                o.append(&mut p)?;
+            }
+            SourceOutcome::IndexPublication(d) => {
+                p.push(87);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::Generation(d) => {
+                p.push(69);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::CompactionPage(d) => {
+                p.push(55);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
             SourceOutcome::Index(ref o) => {
                 p.push(31);
                 o.append(&mut p)?;
@@ -2754,8 +3112,43 @@ impl SourceAuthorityReceipt {
                 crate::source::session::require_hash(&d)?;
                 p.extend(d);
             }
+            SourceOutcome::EventPublication(d) => {
+                p.push(44);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
             SourceOutcome::EventSlot(d) => {
                 p.push(42);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::LanceOrdinarySlot(d) => {
+                p.push(43);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::GeneratedPublication(d) => {
+                p.push(52);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::TrainingDataset(d) => {
+                p.push(66);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::FeatureCatalog(d) => {
+                p.push(67);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::LanceDeclaration(d) => {
+                p.push(61);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::LanceNamespace(d) => {
+                p.push(73);
                 crate::source::session::require_hash(&d)?;
                 p.extend(d);
             }
@@ -2774,6 +3167,9 @@ impl SourceAuthorityReceipt {
                 o.append(&mut p)?;
             }
             SourceOutcome::Stream(ref o) => {
+                if o.action > 8 {
+                    return Err(CodecError::Kind);
+                }
                 p.push(33);
                 o.append(&mut p)?;
             }
@@ -3068,9 +3464,22 @@ impl SourceAuthorityReceipt {
                 &mut r,
             )?),
             29 => SourceOutcome::SecurityAudit(hash(&mut r)?),
+            72 => SourceOutcome::IndexBuild(crate::source::indexing::build::Outcome::read(&mut r)?),
+            87 => SourceOutcome::IndexPublication(hash(&mut r)?),
+            69 => SourceOutcome::Generation(hash(&mut r)?),
+            55 => SourceOutcome::CompactionPage(hash(&mut r)?),
+            64 => SourceOutcome::PaimonPublication(hash(&mut r)?),
+            57 => SourceOutcome::TableMaintenance(hash(&mut r)?),
             31 => SourceOutcome::Index(crate::source::indexing::Outcome::read(&mut r)?),
             35 => SourceOutcome::Embedding(hash(&mut r)?),
+            44 => SourceOutcome::EventPublication(hash(&mut r)?),
             42 => SourceOutcome::EventSlot(hash(&mut r)?),
+            43 => SourceOutcome::LanceOrdinarySlot(hash(&mut r)?),
+            52 => SourceOutcome::GeneratedPublication(hash(&mut r)?),
+            61 => SourceOutcome::LanceDeclaration(hash(&mut r)?),
+            73 => SourceOutcome::LanceNamespace(hash(&mut r)?),
+            66 => SourceOutcome::TrainingDataset(hash(&mut r)?),
+            67 => SourceOutcome::FeatureCatalog(hash(&mut r)?),
             37 => SourceOutcome::StreamCheckpoint(hash(&mut r)?),
             40 => SourceOutcome::MaterializationRefresh(hash(&mut r)?),
             38 => SourceOutcome::Materialization(crate::source::materialization::Outcome::read(
@@ -3218,6 +3627,10 @@ pub const SOURCE_TAGS: &[u8] = &[
     65,
     68,
     69,
+    crate::source::file::import::exact::TAG,
+    crate::source::file::import::directory::DIRECTORY_TAG,
+    crate::source::file::identity::TAG,
+    crate::source::file::import::COPY_TAG,
     crate::source::file::import::TAG,
     crate::source::file::import::QUEUE_TAG,
     crate::source::file::import::PREPARATION_TAG,
@@ -3227,12 +3640,28 @@ pub const SOURCE_TAGS: &[u8] = &[
     crate::source::paimon::EVOLUTION_TAG,
     crate::source::paimon::SCHEMA_TAG,
     crate::source::security_audit::AUDIT_TAG,
+    crate::source::training::TAG,
+    crate::source::feature::TAG,
+    crate::source::indexing::build::TAG,
+    crate::source::indexing::publication::HISTORY,
+    crate::source::indexing::publication::HEAD,
+    crate::source::generation::TAG,
+    crate::source::compaction::TAG,
+    98, 99, 100, 101,
+    crate::source::paimon::publication::TAG,
     crate::source::file::declaration::DECLARATION_TAG,
     crate::source::external::TAG,
     crate::source::embedding::TAG,
     crate::managed::iceberg::MODEL_REFERENCE_TAG,
     crate::managed::iceberg::GENERATED_WORK_TAG,
+    crate::source::event::dispatch::TAG,
+    crate::source::event::publication::TAG,
+    crate::source::generated::TAG,
     crate::source::event::slot::TAG,
+    crate::source::ordinary::TAG,
+    crate::source::lance::TAG,
+    crate::source::lance::namespace::TAG,
+    crate::source::ordinary::VERSION_TAG,
     crate::source::stream::checkpoint::KEY_TAG,
     crate::source::stream::TAG,
 ];
@@ -3259,13 +3688,22 @@ pub fn validate_source_relative_record(
         }
         Some(
             31..=33
+            | crate::source::file::import::exact::TAG
+            | crate::source::file::import::directory::DIRECTORY_TAG
+            | crate::source::file::identity::TAG
+            | crate::source::file::import::COPY_TAG
             | crate::source::file::import::TAG
             | crate::source::file::import::QUEUE_TAG
             | crate::source::file::import::PREPARATION_TAG
             | crate::source::file::FILE_REGISTRY_TAG
             | crate::source::file::declaration::DECLARATION_TAG
             | crate::source::external::TAG
+            | crate::source::event::publication::TAG
             | crate::source::event::slot::TAG
+            | crate::source::ordinary::TAG
+            | crate::source::lance::TAG
+            | crate::source::lance::namespace::TAG
+            | crate::source::ordinary::VERSION_TAG
             | crate::source::stream::checkpoint::KEY_TAG
             | crate::source::stream::TAG
             | 71
@@ -3275,7 +3713,17 @@ pub fn validate_source_relative_record(
             | crate::source::embedding::TAG
             | crate::managed::iceberg::MODEL_REFERENCE_TAG
             | crate::managed::iceberg::GENERATED_WORK_TAG
-            | crate::source::security_audit::AUDIT_TAG,
+            | crate::source::generated::TAG
+            | crate::source::security_audit::AUDIT_TAG
+            | crate::source::training::TAG
+            | crate::source::feature::TAG
+            | 98..=101
+            | crate::source::paimon::publication::TAG
+            | crate::source::indexing::build::TAG
+            | crate::source::indexing::publication::HISTORY
+            | crate::source::indexing::publication::HEAD
+            | crate::source::generation::TAG
+            | crate::source::compaction::TAG,
         ) => {
             let (r, v) = SourceCell::decode(raw)?;
             (r, v.key(1)?, SourceRelativeValue::Source(v))
