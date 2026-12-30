@@ -254,7 +254,9 @@ final class PaimonRetainedScalarIndex implements ConnectorIndexCapabilities {
         var before = new HashMap<String, SnapshotDataFile>();
         var after = new HashMap<String, SnapshotDataFile>();
         for (var item : prior) {
-            originals.put(item.file().path(), item);
+            if (originals.putIfAbsent(item.file().path(), item) != null) {
+                throw new IllegalStateException("Duplicate Paimon scalar path in the original inventory");
+            }
             before.put(item.file().path(), item.file());
         }
         for (var item : target) {
@@ -263,7 +265,12 @@ final class PaimonRetainedScalarIndex implements ConnectorIndexCapabilities {
             if (old != null && !old.original().equals(item.original())) {
                 throw new IllegalStateException("Paimon path was rebound to another immutable data revision");
             }
-            after.put(file.path(), file);
+            if (old != null && !old.file().equals(file)) {
+                throw new IllegalStateException("Physical statistics changed for the same immutable Paimon file");
+            }
+            if (after.putIfAbsent(file.path(), file) != null) {
+                throw new IllegalStateException("Duplicate Paimon scalar path in the target inventory");
+            }
         }
         return SnapshotFileDelta.between(before, after);
     }

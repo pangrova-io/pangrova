@@ -436,6 +436,16 @@ class PaimonRetainedCompactionPagesTest {
             var scalar = scan.scalarFiles(() -> {});
             assertThat(PaimonRetainedScalarIndex.delta(scalar, scalar).added()).isEmpty();
             var item = scalar.get(0);
+            assertThatThrownBy(() -> PaimonRetainedScalarIndex.delta(List.of(item, item), scalar))
+                    .hasMessageContaining("Duplicate Paimon scalar path in the original inventory");
+            assertThatThrownBy(() -> PaimonRetainedScalarIndex.delta(scalar, List.of(item, item)))
+                    .hasMessageContaining("Duplicate Paimon scalar path in the target inventory");
+            var file = item.file();
+            var inflated = new org.pangrova.connector.api.index.SnapshotDataFile(
+                    file.path(), file.rowCount() + 1, file.sizeBytes(), file.format());
+            var inconsistent = new PaimonRetainedFileScan.ScalarFile(inflated, item.split(), item.original());
+            assertThatThrownBy(() -> PaimonRetainedScalarIndex.delta(scalar, List.of(inconsistent)))
+                    .hasMessageContaining("Physical statistics changed");
             var original = item.original();
             var rev = original.revision();
             var changed = new org.pangrova.common.file.ExactObjectRevision(rev.provider(), rev.scopeSha256(),
