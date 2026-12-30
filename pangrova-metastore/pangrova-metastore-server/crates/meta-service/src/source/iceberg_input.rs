@@ -17,6 +17,15 @@ fn decode(request: wire::ReadIcebergInputRequest) -> Result<IcebergInputRequest,
     let purpose = match required(request.purpose, "Iceberg input purpose")? {
         Purpose::Select(_) => IcebergReadPurpose::Select,
         Purpose::Write(_) => IcebergReadPurpose::Write,
+        Purpose::EmptyDeclaration(e) => IcebergReadPurpose::EmptyDeclaration {
+            owner:DdlExecutionOwner {
+                execution_id:e.execution_id, owner_id:e.owner_id, owner_incarnation:e.owner_incarnation,
+                fence:e.fence, coordinator_certificate_sha256:e.coordinator_certificate_sha256.try_into()
+                    .map_err(|_|invalid("empty declaration Coordinator identity"))?,
+                coordinator_enrollment_revision:e.coordinator_enrollment_revision,
+            },
+            acceptance_sha256:e.acceptance_sha256.try_into().map_err(|_|invalid("original accepted query"))?,
+        },
         Purpose::MaterializationReader(reader) => {
             let intent = meta_protocol::source::materialization::ReaderIntent::decode(&reader.canonical_reader_intent)
                 .map_err(|_| invalid("exact materialization reader intent"))?;
@@ -65,7 +74,8 @@ fn decode(request: wire::ReadIcebergInputRequest) -> Result<IcebergInputRequest,
         .map(|s| {
             Ok::<_, Status>(IcebergSnapshot {
                 head_revision: required(s.head_revision, "table head")?,
-                snapshot_id: if purpose == IcebergReadPurpose::Write && s.snapshot_id.is_none() {
+                snapshot_id: if matches!(purpose, IcebergReadPurpose::Write | IcebergReadPurpose::EmptyDeclaration { .. })
+                    && s.snapshot_id.is_none() {
                     0
                 } else {
                     required(s.snapshot_id, "snapshot")?
@@ -173,6 +183,7 @@ pub(super) async fn read(
                 members,
                 provenance: Some(match value.provenance {
                     IcebergInputProvenance::OrdinaryFirstWrite(digest)=>Provenance::OrdinaryWriteSha256(digest.to_vec()),
+                    IcebergInputProvenance::EmptyDeclaration(digest)=>Provenance::EmptyDeclarationSha256(digest.to_vec()),
                     IcebergInputProvenance::GeneratedWrite(digest) => {
                         Provenance::GeneratedWriteSha256(digest.to_vec())
                     }
@@ -256,7 +267,7 @@ mod tests {
                 3 => request.catalog_revision = None,
                 4 => request.authorization_revision = Some(0),
                 5 => request.schema = "__pangrova_materializations".into(),
-                6 => request.table = "__PG_MAT_private".into(),
+                6 => request.table = "__PANGROVA_MAT_private".into(),
                 _ => request.snapshot = Some(Default::default()),
             }
             assert_eq!(

@@ -15,7 +15,6 @@ import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandType;
@@ -36,20 +35,24 @@ import static org.awaitility.Awaitility.await;
 class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
 
     @Test
-    void wideInsertSelectFitsTheJvmArrowDecodeBudgetAndPublishesAllRows() throws Exception {
-        try (var processes = new IndependentLocalProcesses()) {
+    void wideInsertSelectFitsTheJvmArrowDecodeBudgetAndPublishesAllRows(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path reports) throws Exception {
+        try (var objects = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+                var processes = IndependentLocalProcesses.indexed(org.pangrova.worker.function.NativeFunctionConfig.DEFAULT)) {
             try {
-                configureTarget(processes, Target.ICEBERG);
-                String table = Target.ICEBERG.catalog() + ".default.wide_stream_write";
+                String table = "lake.db.wide_stream_write";
+                String create = "CREATE TABLE " + table + " (id BIGINT, payload VARCHAR)";
+                configureManagedRecoveryTarget(processes, Target.ICEBERG,
+                        IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects), reports, create);
                 var protocol = ResultProtocol.GRPC_TLS;
-                processes.command("CREATE TABLE " + table + " (id BIGINT, payload VARCHAR)", protocol);
+                processes.command(create, protocol);
                 String payload = "x".repeat(9216);
                 var write = processes.command("INSERT INTO " + table + " SELECT n, '" + payload
                         + "' FROM GENERATE_SERIES(1, 2048) AS s(n)", protocol);
-                assertThat(new JdbcWriteCommitJournal(processes.metadataDataSource()).getReceipt(write.queryId()))
+                assertThat(processes.stageAuthority().originalWriteReceipt(write.queryId()))
                         .hasValueSatisfying(receipt -> {
                             assertThat(receipt.state()).isEqualTo(WriteCommitState.COMMITTED);
-                            assertThat(receipt.commitFingerprint()).isNotBlank();
+                            assertThat(receipt.fingerprint()).isNotBlank();
                         });
                 String sql = "SELECT id FROM " + table + " WHERE payload = '" + payload + "' ORDER BY id";
                 try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
@@ -71,11 +74,16 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
     @ParameterizedTest
     @EnumSource(Target.class)
     void survivingAttemptPublishesAfterOriginalWorkerExits(Target target) throws Exception {
-        try (var processes = new IndependentSpeculationProcesses()) {
+        try (var objects = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+                var processes = new IndependentSpeculationProcesses()) {
             try {
+                var endpoint = target == Target.LANCE
+                        ? IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects) : null;
                 processes.allowCatalog(target.catalog());
+                if (target == Target.LANCE) processes.enableOriginalLanceWriters();
                 processes.start();
-                verifyWriteRecovery(processes, target);
+                if (target == Target.LANCE) processes.enrollOriginalLanceWriters();
+                verifyWriteRecovery(processes, target, endpoint);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Write recovery process diagnostics retained at " + processes.retainDiagnostics()));
@@ -86,10 +94,13 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
 
     @ParameterizedTest
     @EnumSource(Target.class)
-    void restartedCoordinatorResolvesTheExactWriteIntent(Target target) throws Exception {
-        try (var processes = new IndependentLocalProcesses(false)) {
+    void restartedCoordinatorResolvesTheExactWriteIntent(Target target,
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path reports) throws Exception {
+        try (var objects = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+                var processes = IndependentLocalProcesses.indexed(org.pangrova.worker.function.NativeFunctionConfig.DEFAULT)) {
             try {
-                verifyPublishedWriteRecovery(processes, target);
+                var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects);
+                verifyPublishedWriteRecovery(processes, target, endpoint, reports);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Catalog publication diagnostics retained at " + processes.retainDiagnostics()));
@@ -100,10 +111,13 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
 
     @ParameterizedTest
     @EnumSource(Target.class)
-    void concurrentWritesPublishOnlyTheirFencedReceipts(Target target) throws Exception {
-        try (var processes = new IndependentLocalProcesses()) {
+    void concurrentWritesPublishOnlyTheirFencedReceipts(Target target,
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path reports) throws Exception {
+        try (var objects = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+                var processes = IndependentLocalProcesses.indexed(org.pangrova.worker.function.NativeFunctionConfig.DEFAULT)) {
             try {
-                verifyConcurrentWrites(processes, target);
+                verifyConcurrentWrites(processes, target,
+                        IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects), reports);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Concurrent write diagnostics retained at " + processes.retainDiagnostics()));
@@ -112,13 +126,14 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyConcurrentWrites(IndependentLocalProcesses processes, Target target) throws Exception {
-        configureTarget(processes, target);
-        String first = target.catalog() + ".default.concurrent_first";
-        String second = target.catalog() + ".default.concurrent_second";
-        for (String table : List.of(first, second)) {
-            processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
-        }
+    private static void verifyConcurrentWrites(IndependentLocalProcesses processes, Target target,
+            java.net.URI endpoint, java.nio.file.Path reports) throws Exception {
+        String first = "lake.db.concurrent_first";
+        String second = "lake.db.concurrent_second";
+        var declarations = List.of("CREATE TABLE " + first + " (id BIGINT)",
+                "CREATE TABLE " + second + " (id BIGINT)");
+        configureManagedRecoveryTarget(processes, target, endpoint, reports, declarations);
+        for (String create : declarations) processes.command(create, ResultProtocol.GRPC_TLS);
         processes.startSecondWorker();
 
         var shared = runWritePair(processes, new Write(first, 11), new Write(first, 12));
@@ -157,7 +172,7 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
         }
     }
 
-    private static Long writeAndDrain(IndependentLocalProcesses processes, Write write) {
+    private static Long writeAndDrain(IndependentLocalProcesses processes, Write write) throws java.io.IOException {
         try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
             var query = client.beginQuery("INSERT INTO " + write.table() + " VALUES (" + write.id() + ")", Map.of());
             long deadline = System.currentTimeMillis() + Duration.ofSeconds(75).toMillis();
@@ -165,18 +180,25 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
             while (!Boolean.TRUE.equals(status.drained())) {
                 status = query.awaitStatus(QueryWaitTarget.DRAINED, deadline);
             }
-            var receipt = new JdbcWriteCommitJournal(processes.metadataDataSource()).getReceipt(status.queryId());
+            var progress = processes.originalWriteProgress(status.queryId());
             if ("FINISHED".equals(status.state())) {
+                assertThat(progress.phase()).isEqualTo(
+                        org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED);
+                var receipt = processes.stageAuthority().originalWriteReceipt(status.queryId());
                 assertThat(status.resultDisposition()).isEqualTo(ResultDisposition.NONE);
                 assertThat(receipt).hasValueSatisfying(value -> {
                     assertThat(value.state()).isEqualTo(WriteCommitState.COMMITTED);
-                    assertThat(value.commitFingerprint()).isNotBlank();
+                    assertThat(value.fingerprint()).isEqualTo(progress.fingerprint());
                 });
                 return write.id();
             }
             assertThat(status.state()).isEqualTo("FAILED");
             assertThat(status.error()).isNotNull();
-            receipt.ifPresent(value -> assertThat(value.state()).isEqualTo(WriteCommitState.ABORTED));
+            // In managed V17, the original source pointer and journal receipt share one atomic
+            // commit. A failed competing writer must not have that confirmed source commit.
+            assertThat(progress.phase()).isNotEqualTo(
+                    org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED);
+            assertThat(progress.retired()).contains(true);
             return null;
         }
     }
@@ -192,62 +214,105 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
 
     private record Write(String table, long id) {}
 
-    private static void verifyPublishedWriteRecovery(IndependentLocalProcesses processes, Target target)
-            throws Exception {
-        configureTarget(processes, target);
-        String table = target.catalog() + ".default.recovery_after_publication";
-        processes.command("CREATE TABLE " + table + " (id BIGINT, payload VARCHAR)", ResultProtocol.GRPC_TLS);
-        rejectCompletion(processes);
-        var attempt = processes.executeSql("INSERT INTO " + table + " VALUES (42, 'exact-publication')",
-                ResultProtocol.GRPC_TLS, Duration.ofSeconds(45));
-        assertThat(attempt.exitCode()).isNotZero();
-        var pending = storedIntent(processes);
-        assertThat(pending.state()).isEqualTo("PENDING");
-        var failed = processes.status(pending.queryId());
-        assertThat(failed.state()).isEqualTo("FAILED");
-        assertThat(failed.error()).isNotNull();
-        assertThat(failed.resultDisposition()).isEqualTo(ResultDisposition.NONE);
-        assertThat(failed.resultEndpoint()).isNull();
-        assertThat(processes.reports().deliveries().stream()
-                .map(ProcessStatusReportRelay.Delivery::report)
-                .filter(report -> pending.queryId().equals(report.queryId()) && "FINISHED".equals(report.state())))
-                .anySatisfy(report -> {
-                    assertThat(report.canonicalTaskReport()).isNotNull();
-                    assertThat(report.writeResult()).isNotNull();
-                    assertThat(report.writeResult().commitMetadata()).isNotEmpty();
-                });
-        // For Lance the pointer and journal share one PostgreSQL transaction.
-        // The same fault leaves the staged data unpublished until recovery.
-        requireRows(processes, table, target != Target.LANCE);
-        if (target == Target.LANCE) {
-            await("the running Coordinator encounters the same rollback during recovery")
-                    .atMost(Duration.ofSeconds(45)).until(() -> rejectedCompletions(processes) >= 2);
-        }
+    private static void verifyPublishedWriteRecovery(IndependentLocalProcesses processes, Target target,
+            java.net.URI endpoint, java.nio.file.Path reports) throws Exception {
+        var gate = processes.enableCoordinatorQualification(OriginalWriteTerminalFixtureMain.class,
+                OriginalWriteTerminalFixtureMain.DIRECTORY_PROPERTY, "original-write-terminal",
+                OriginalWriteTerminalHold.class, ProcessMutationFaults.class);
+        String table = "lake.db.recovery_after_publication";
+        String create = "CREATE TABLE " + table + " (id BIGINT, payload VARCHAR)";
+        configureManagedRecoveryTarget(processes, target, endpoint, reports, create);
+        processes.command(create, ResultProtocol.GRPC_TLS);
 
-        processes.restartQueryCoordinator();
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("DROP TRIGGER reject_relational_completion ON write_commit_journal");
+        java.nio.file.Files.writeString(gate.resolve("hold-write-terminal"), "armed",
+                java.nio.file.StandardOpenOption.CREATE_NEW);
+        var client = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var write = client.submit(() -> processes.executeSql(
+                    "INSERT INTO " + table + " VALUES (42, 'exact-publication')",
+                    ResultProtocol.GRPC_TLS, Duration.ofSeconds(60)));
+            var halted = gate.resolve("held-terminal");
+            await("the original write's terminal request is held before delivery")
+                    .atMost(Duration.ofSeconds(45)).until(() -> java.nio.file.Files.isRegularFile(halted));
+            String original = java.nio.file.Files.readString(gate.resolve("original-write-id"));
+            assertThat(java.nio.file.Files.readAllLines(halted)).hasSize(2).contains(original);
+            var published = processes.originalWriteProgress(original);
+            assertThat(published.phase()).isEqualTo(
+                    org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED);
+            assertThat(published.fingerprint()).isNotBlank();
+            // V17 has no split catalog-pointer/PG-journal commit: the source CAS and original
+            // write receipt have already committed together; only query terminal delivery is held.
+            requireRows(processes, table, true);
+
+            processes.restartStageCoordinatorKeepingWorkers(
+                    () -> java.nio.file.Files.deleteIfExists(gate.resolve("hold-write-terminal")));
+            try {
+                assertThat(write.get(30, TimeUnit.SECONDS).exitCode()).isNotZero();
+            } catch (java.util.concurrent.ExecutionException disconnected) {
+                // The original client can lose its transport when the original process dies.
+                assertThat(disconnected.getCause()).isNotNull();
+            }
+            await("the successor resolves the exact accepted write")
+                    .atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+                        var recovered = processes.originalWriteProgress(original);
+                        assertThat(recovered.phase()).isEqualTo(
+                                org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED);
+                        assertThat(recovered.fingerprint()).isEqualTo(published.fingerprint());
+                        assertThat(recovered.terminalState()).isIn("FINISHED", "FAILED");
+                        assertThat(recovered.retired()).contains(true);
+                        assertThat(processes.stageAuthority().originalWriteReceipt(original))
+                                .hasValueSatisfying(receipt -> assertThat(receipt.fingerprint())
+                                        .isEqualTo(published.fingerprint()));
+                    });
+            requireRows(processes, table, true);
+        } finally {
+            java.nio.file.Files.deleteIfExists(gate.resolve("hold-write-terminal"));
+            client.shutdownNow();
         }
-        var journal = new JdbcWriteCommitJournal(processes.metadataDataSource());
-        await("restarted Coordinator confirms the exact " + target + " write").atMost(Duration.ofSeconds(60))
-                .untilAsserted(() -> assertThat(journal.getReceipt(pending.queryId())).hasValueSatisfying(receipt -> {
-                    assertThat(receipt.state()).isEqualTo(WriteCommitState.COMMITTED);
-                    assertThat(receipt.queryId()).isEqualTo(pending.queryId());
-                    assertThat(receipt.commitFingerprint()).isEqualTo(pending.fingerprint());
-                }));
-        requireRows(processes, table, true);
     }
 
-    private static void configureTarget(IndependentLocalProcesses processes, Target target) throws Exception {
-        processes.allowCatalog(target.catalog());
-        processes.startCoordinatorAndFirstWorker();
-        if (target == Target.ICEBERG) {
-            processes.createSourceCatalog();
-        } else {
-            processes.command(target.createCatalog(processes.warehouse()), ResultProtocol.GRPC_TLS);
+    private static void configureManagedRecoveryTarget(IndependentLocalProcesses processes, Target target,
+            java.net.URI endpoint, java.nio.file.Path reports, String create) throws Exception {
+        configureManagedRecoveryTarget(processes, target, endpoint, reports, List.of(create));
+    }
+
+    private static void configureManagedRecoveryTarget(IndependentLocalProcesses processes, Target target,
+            java.net.URI endpoint, java.nio.file.Path reports, List<String> declarations) throws Exception {
+        processes.allowCatalog("lake", "db");
+        if (target == Target.PAIMON) {
+            processes.provisionPaimonFirstReads(PaimonQualificationCatalog.minio("lake", "warehouse", endpoint), declarations);
         }
-        processes.command("CREATE SCHEMA IF NOT EXISTS " + target.catalog() + ".default", ResultProtocol.GRPC_TLS);
+        processes.enableOrdinaryWriteReceipts();
+        processes.startCoordinatorAndFirstWorker();
+        switch (target) {
+            case ICEBERG -> {
+                IndependentIcebergWriteE2ETest.declareCatalog(processes, endpoint, "lake", "warehouse");
+                processes.command("CREATE SCHEMA IF NOT EXISTS lake.db", ResultProtocol.GRPC_TLS);
+                java.nio.file.Path evidence;
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    sql.execute("CREATE TABLE lake.db.recovery_probe (id BIGINT) WITH ('format-version'='2')");
+                    var refusal = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
+                            () -> sql.execute("INSERT INTO lake.db.recovery_probe VALUES (1)"));
+                    evidence = java.nio.file.Files.writeString(reports.resolve("iceberg-refusal.txt"), refusal.getMessage());
+                }
+                processes.enrollIcebergWrites("lake", evidence);
+            }
+            case PAIMON -> {
+                processes.verifyProvisionedPaimon();
+                processes.enrollPaimonCompaction("lake",
+                        IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, reports, "lake"));
+            }
+            case LANCE -> {
+                processes.enrollOrdinaryWorkers();
+                processes.command("CREATE CATALOG lake WITH ('connector'='lance',"
+                        + "'warehouse'='s3://fixture-bucket/warehouse',"
+                        + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
+                        + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
+                        + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
+                        ResultProtocol.GRPC_TLS);
+                processes.command("CREATE SCHEMA IF NOT EXISTS lake.db", ResultProtocol.GRPC_TLS);
+            }
+        }
     }
 
     private static void requireRows(IndependentLocalProcesses processes, String table, boolean published)
@@ -263,58 +328,18 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void rejectCompletion(IndependentLocalProcesses processes) throws java.sql.SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("CREATE SEQUENCE reject_relational_completion_attempts");
-            statement.execute("""
-                    CREATE FUNCTION reject_relational_completion() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                        IF NEW.table_name = 'default.recovery_after_publication' AND NEW.state = 'COMMITTED' THEN
-                            PERFORM nextval('reject_relational_completion_attempts');
-                            RAISE EXCEPTION 'injected write-journal confirmation failure' USING ERRCODE = '40001';
-                        END IF;
-                        RETURN NEW;
-                    END;
-                    $$
-                    """);
-            statement.execute("""
-                    CREATE TRIGGER reject_relational_completion BEFORE UPDATE ON write_commit_journal
-                    FOR EACH ROW EXECUTE FUNCTION reject_relational_completion()
-                    """);
-        }
-    }
-
-    private static long rejectedCompletions(IndependentLocalProcesses processes) throws java.sql.SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement();
-                var rows = statement.executeQuery("SELECT last_value FROM reject_relational_completion_attempts")) {
-            assertThat(rows.next()).isTrue();
-            return rows.getLong(1);
-        }
-    }
-
-    private static Intent storedIntent(IndependentLocalProcesses processes) throws java.sql.SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement();
-                var rows = statement.executeQuery("""
-                        SELECT query_id, commit_fingerprint, state FROM write_commit_journal
-                        WHERE table_name='default.recovery_after_publication'
-                        """)) {
-            assertThat(rows.next()).isTrue();
-            var intent = new Intent(rows.getString(1), rows.getString(2), rows.getString(3));
-            assertThat(rows.next()).isFalse();
-            return intent;
-        }
-    }
-
-    private record Intent(String queryId, String fingerprint, String state) {}
-
-    private static void verifyWriteRecovery(IndependentSpeculationProcesses processes, Target target) throws Exception {
+    private static void verifyWriteRecovery(IndependentSpeculationProcesses processes, Target target,
+            java.net.URI endpoint) throws Exception {
         String table = "recovered_output";
         String catalog = target.catalog();
         if (target != Target.ICEBERG) {
-            execute(processes, target.createCatalog(processes.warehouse()));
+            if (target == Target.LANCE) {
+                execute(processes, "CREATE CATALOG " + catalog + " WITH ('connector'='lance',"
+                        + "'warehouse'='s3://fixture-bucket/warehouse',"
+                        + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
+                        + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
+                        + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')");
+            } else execute(processes, target.createCatalog(processes.warehouse()));
             execute(processes, "CREATE SCHEMA IF NOT EXISTS " + catalog + ".default");
         }
         String destination = catalog + ".default." + table;
@@ -391,23 +416,10 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
     }
 
     private static long lanceRows(IndependentSpeculationProcesses processes, String table)
-            throws java.sql.SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT visible_version, row_count FROM managed_source_heads
-                        WHERE catalog_name=? AND tenant_id=? AND schema_name='default' AND table_name=?
-                        """)) {
-            statement.setString(1, Target.LANCE.catalog());
-            statement.setString(2, ProcessSecurityAuthority.TENANT);
-            statement.setString(3, table);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                long count = rows.getLong("row_count");
-                assertThat(rows.getLong("visible_version")).isEqualTo(count == 0 ? 0 : 1);
-                assertThat(rows.next()).isFalse();
-                return count;
-            }
-        }
+            throws java.io.IOException {
+        var head = processes.originalLanceHead(Target.LANCE.catalog(), "default", table);
+        assertThat(head.version()).isEqualTo(head.rows() == 0 ? 0 : 1);
+        return head.rows();
     }
 
     enum Target {

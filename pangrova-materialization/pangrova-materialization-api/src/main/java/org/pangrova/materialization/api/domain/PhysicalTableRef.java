@@ -23,7 +23,7 @@ public record PhysicalTableRef(String catalog, String schema, String table) {
             throw new IllegalArgumentException("physical table must use the internal schema: " + schema);
         }
         if (!InternalNamespace.isCandidateTable(table)) {
-            throw new IllegalArgumentException("physical table must match __pg_mat_<32 hex>: " + table);
+            throw new IllegalArgumentException("physical table must match __pangrova_mat_<32 hex>: " + table);
         }
     }
 

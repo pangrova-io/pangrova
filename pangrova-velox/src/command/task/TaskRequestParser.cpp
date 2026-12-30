@@ -1188,7 +1188,7 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
   }
   const auto& attempt = request.attempt();
   const auto& grant = request.resource_grant();
-  if (bindings.size() != 1 || request.splits_size() != 1 || admission.size() != 32 ||
+  if (bindings.size() != 1 || admission.size() != 32 ||
       request.task_kind() != proto::TASK_KIND_WRITE || !request.execution_options().has_write() ||
       attempt.query_or_job_id().empty() || attempt.stage_id() != 0 || attempt.partition_id() != 0 ||
       request.has_worker_local_copy_input() || request.has_copy_source_staging_command_sha256() ||
@@ -1201,9 +1201,17 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
 
   const auto& local = bindings.Get(0);
   const auto& marker = local.qualified_materialization_read();
-  const auto& split = request.splits(0);
-  const auto& file = split.file_detail();
-  const auto& revision = split.exact_source_revision();
+  const auto& write = request.execution_options().write();
+  const auto& output = write.output_binding().connector();
+  const auto validDigest = [](const auto& bytes) {
+    return bytes.size() == 32 && bytes.find_first_not_of('\0') != std::string::npos;
+  };
+  const bool empty = !marker.empty_source_declaration_sha256().empty();
+  if (empty ? (request.splits_size() != 0 || marker.source_snapshot_id() != 0 ||
+                   !marker.source_scope_sha256().empty() || !validDigest(marker.empty_source_declaration_sha256()))
+            : request.splits_size() != 1) {
+    throw std::invalid_argument("No-snapshot materialization evidence cannot confer a scan");
+  }
   std::vector<const google::protobuf::FieldDescriptor*> fields;
   local.GetReflection()->ListFields(local, &fields);
   if (!local.GetReflection()->GetUnknownFields(local).empty() ||
@@ -1213,7 +1221,14 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
             field->number() != proto::ObjectStoreExecutionBinding::kQualifiedMaterializationReadFieldNumber;
       }) ||
       !local.has_s3() || local.tenant_id() != request.security().tenant_id() ||
-      local.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
+      local.catalog().SerializeAsString() != output.catalog().SerializeAsString()) {
+    throw std::invalid_argument("Materialization differs from its original local catalog");
+  }
+  if (!empty) {
+    const auto& split = request.splits(0);
+    const auto& file = split.file_detail();
+    const auto& revision = split.exact_source_revision();
+    if (local.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
       !split.has_iceberg_exact_table_root() || split.has_external_iceberg_read() ||
       revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 ||
       file.file_format() != proto::FILE_FORMAT_PARQUET || !file.index_eval_hints().empty() ||
@@ -1222,22 +1237,17 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
       file.iceberg().read_mode() != proto::ICEBERG_READ_MODE_SNAPSHOT || !file.iceberg().delete_files().empty() ||
       marker.source_snapshot_id() <= 0 || marker.source_snapshot_id() != file.iceberg().snapshot_id() ||
       marker.source_scope_sha256().size() != 32 || marker.source_scope_sha256() != revision.scope_sha256()) {
-    throw std::invalid_argument("Materialization source differs from its original S3 member");
+      throw std::invalid_argument("Materialization source differs from its original S3 member");
+    }
   }
 
-  const auto& write = request.execution_options().write();
-  const auto& output = write.output_binding().connector();
   const auto& query = attempt.query_or_job_id();
-  const auto target = split.catalog().catalog_name() + ".__pangrova_materializations.__pg_mat_" +
+  const auto target = output.catalog().catalog_name() + ".__pangrova_materializations.__pangrova_mat_" +
       hex(sha256(query.data(), query.size())).substr(0, 32);
   const auto binding = write.output_binding().SerializeAsString();
-  const auto validDigest = [](const auto& bytes) {
-    return bytes.size() == 32 && bytes.find_first_not_of('\0') != std::string::npos;
-  };
   if (write.write_mode() != "INSERT" || write.target_table() != target ||
       write.file_format() != proto::FILE_FORMAT_PARQUET || !write.partition_spec().empty() ||
       output.catalog().connector_provider() != "iceberg" ||
-      output.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
       output.output_handle().type_url() != "pangrova.io/connector/iceberg/output-handle" ||
       output.output_handle().write_column_names().empty() ||
       !validDigest(marker.approval_sha256()) || !validDigest(marker.target_metadata_sha256()) ||

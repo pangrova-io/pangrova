@@ -252,7 +252,7 @@ pub struct NativeNameClaim {
 }
 impl NativeNameClaim {
     pub fn from_slot(write: &ManagedFormatWrite, slot: &NativeSlot) -> Result<Self, CodecError> {
-        if slot.plan.kind.is_private_page() {
+        if slot.plan.kind.is_private_proof() {
             return Err(CodecError::Kind);
         }
         let plan = slot.plan.commitment(write)?;

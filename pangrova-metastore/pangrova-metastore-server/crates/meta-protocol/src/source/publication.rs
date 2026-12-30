@@ -622,6 +622,7 @@ pub enum SourceCell {
     ManagedIcebergNamespace(Box<crate::managed::iceberg::ManagedIcebergNamespace>),
     IcebergCreateSeedSlot(Box<crate::managed::iceberg::OrdinarySeedSlot>),
     IcebergCreateSeedClaim(Box<crate::managed::iceberg::OrdinarySeedClaim>),
+    IcebergMembershipArchive(Box<crate::managed::format::IcebergMembershipArchive>),
     NativeOriginInspection(Box<crate::managed::origin::observation::NativeOriginInspection>),
     OrdinaryIcebergAppendSlot(Box<crate::managed::iceberg::OrdinaryAppendSlot>),
     OrdinaryIcebergAppendClaim(Box<crate::managed::iceberg::OrdinaryAppendObject>),
@@ -717,6 +718,7 @@ impl SourceCell {
             | Self::Paimon(_)
             | Self::IcebergCreateSeedSlot(_)
             | Self::IcebergCreateSeedClaim(_)
+            | Self::IcebergMembershipArchive(_)
             | Self::NativeOriginInspection(_)
             | Self::OrdinaryIcebergAppendSlot(_)
             | Self::OrdinaryIcebergAppendClaim(_)
@@ -819,6 +821,7 @@ impl SourceCell {
             Self::IcebergCreateSeedSlot(v) => { p.push(101); v.append(&mut p, revision)?; }
             Self::IcebergCreateSeedClaim(v) => { p.push(102); v.append(&mut p)?; }
             Self::NativeOriginInspection(v) => { p.push(121); v.append(&mut p, revision)?; }
+            Self::IcebergMembershipArchive(v) => { p.push(123); v.append(&mut p, revision)?; }
             Self::OrdinaryIcebergAppendSlot(v) => { p.push(103); v.append(&mut p, revision)?; }
             Self::OrdinaryIcebergAppendClaim(v) => { p.push(104); v.append(&mut p)?; }
             Self::OrdinaryIcebergFirstHistory(v) => { p.push(105); v.append(&mut p,revision)?; }
@@ -1089,6 +1092,7 @@ impl SourceCell {
             )?)),
             101 => Self::IcebergCreateSeedSlot(Box::new(crate::managed::iceberg::OrdinarySeedSlot::read(&mut r)?)),
             102 => Self::IcebergCreateSeedClaim(Box::new(crate::managed::iceberg::OrdinarySeedClaim::read(&mut r)?)),
+            123 => Self::IcebergMembershipArchive(read_large_native_owner(&mut r,crate::managed::format::IcebergMembershipArchive::read)?),
             121 => Self::NativeOriginInspection(Box::new(crate::managed::origin::observation::NativeOriginInspection::read(&mut r)?)),
             103 => Self::OrdinaryIcebergAppendSlot(Box::new(crate::managed::iceberg::OrdinaryAppendSlot::read(&mut r)?)),
             104 => Self::OrdinaryIcebergAppendClaim(Box::new(crate::managed::iceberg::OrdinaryAppendObject::read(&mut r)?)),
@@ -1242,6 +1246,11 @@ pub fn native_name_index_key(
     let mut identity = vec![7];
     identity.extend(index.identity_digest()?);
     source_key(generation, 32, &identity)
+}
+pub fn iceberg_membership_archive_key(generation: u64, write: &crate::managed::format::ManagedFormatWrite) -> Result<Vec<u8>, CodecError> {
+    let mut id=b"iceberg-membership-archive/v1:".to_vec();
+    id.extend(write.commitment()?);
+    source_key(generation,32,&id)
 }
 pub fn native_origin_inspection_key(generation: u64) -> Result<Vec<u8>, CodecError> { source_key(generation, 32, b"native-origin-inspection/v1") }
 pub fn native_global_name_custody_key(generation: u64) -> Result<Vec<u8>, CodecError> {
@@ -1401,6 +1410,7 @@ impl SourceCell {
             ),
             Self::IcebergCreateSeedSlot(v) => Ok(v.seed.slots(generation)?.execution),
             Self::IcebergCreateSeedClaim(v) => v.key(generation),
+            Self::IcebergMembershipArchive(v) => v.key(generation),
             Self::NativeOriginInspection(_) => native_origin_inspection_key(generation),
             Self::OrdinaryIcebergAppendSlot(v) => v.slot.key(generation),
             Self::OrdinaryIcebergAppendClaim(v) => v.claim_key(generation),
@@ -1526,8 +1536,34 @@ pub struct SourceAcceptIntent {
     pub candidate_sha256: Hash,
     pub expected_base_head_revision: u64,
     pub expected_base_version: u64,
+    pub genesis_sql: Option<Box<GenesisSqlPermit>>,
+}
+/// Compact foreground receipt. All other quality subject coordinates are derived from the exact source/owner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenesisSqlPermit {
+    pub table_uuid: [u8; 16],
+    pub acceptance: Hash,
+    pub authorization_revision: u64,
+    pub rule_revision: u64,
+    pub quality: Option<crate::source::quality::WriteQualityProof>,
 }
 impl SourceAcceptIntent {
+    pub fn genesis_query(&self) -> Result<crate::source::quality::WriteQualityQuery, CodecError> {
+        use crate::source::quality::{QualityScope,QualityTarget,WriteQualityQuery};
+        let sql=self.genesis_sql.as_ref().ok_or(CodecError::Kind)?;
+        if self.expected_base_version != 0 || self.expected_base_head_revision != 1 { return Err(CodecError::Inconsistent); }
+        if self.source.table_uuid()? != sql.table_uuid {return Err(CodecError::Inconsistent)}
+        let t=&self.source.table;
+        let q=WriteQualityQuery {
+            scope:QualityScope { target:QualityTarget {tenant:t.tenant.clone(),catalog:t.catalog.clone(),schema:t.schema.clone(),
+                table:t.table.clone(),catalog_incarnation:self.source.deployment_incarnation.clone(),table_uuid:self.source.table_uuid()?},
+                principal:self.principal.clone(),authorization_revision:sql.authorization_revision,catalog_revision:self.source.deployment_revision },
+            owner:DdlExecutionOwner { execution_id:self.execution_id.clone(),owner_id:self.owner_id.clone(),owner_incarnation:self.owner_incarnation.clone(),
+                fence:self.fence,coordinator_certificate_sha256:self.coordinator_certificate_sha256,coordinator_enrollment_revision:self.coordinator_enrollment_revision },
+            acceptance_sha256:sql.acceptance,commit_fingerprint:self.fingerprint,expected_head_revision:self.expected_base_head_revision
+        };
+        q.statement_sha256()?; Ok(q)
+    }
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         self.source.append(p)?;
         opaque(&self.execution_scope_id)?;
@@ -1566,12 +1602,33 @@ impl SourceAcceptIntent {
             nonzero(h)?;
             p.extend(h);
         }
-        p.extend(self.expected_base_head_revision.to_be_bytes());
-        p.extend(self.expected_base_version.to_be_bytes());
+        if let Some(sql) = &self.genesis_sql {
+            self.genesis_query()?;
+            // A legacy candidate always has a *positive* head revision. Reserve 0 for this explicit revision-1 SQL origin.
+            p.extend(0u64.to_be_bytes());
+            p.extend(0u64.to_be_bytes()); // actual base version
+            p.push(1);
+            p.extend(sql.table_uuid);
+            p.extend(sql.acceptance);
+            p.extend(sql.authorization_revision.to_be_bytes());
+            p.extend(sql.rule_revision.to_be_bytes());
+            match &sql.quality {
+                None => p.push(0),
+                Some(q) => {
+                    if sql.rule_revision == 0 || q.applied_revision == 0 {return Err(CodecError::Bounds)}
+                    p.push(1); nonzero(&q.event_sha256)?; p.extend(q.event_sha256);
+                    p.extend(q.applied_revision.to_be_bytes()); nonzero(&q.content_sha256)?;
+                    p.extend(q.content_sha256); nonzero(&q.source_sha256)?; p.extend(q.source_sha256);
+                }
+            }
+        } else {
+            p.extend(self.expected_base_head_revision.to_be_bytes());
+            p.extend(self.expected_base_version.to_be_bytes());
+        }
         Ok(())
     }
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        let v = Self {
+        let mut v = Self {
             source: SourceIdentity::read(r)?,
             execution_scope_id: read_frame(r, 128)?,
             execution_id: read_string(r)?,
@@ -1588,7 +1645,19 @@ impl SourceAcceptIntent {
             candidate_sha256: hash(r)?,
             expected_base_head_revision: r.u64()?,
             expected_base_version: r.u64()?,
+            genesis_sql: None,
         };
+        if v.expected_base_head_revision == 0 {
+            if v.expected_base_version != 0 || r.u8()? != 1 {return Err(CodecError::Kind)}
+            v.expected_base_head_revision = 1;
+            v.genesis_sql=Some(Box::new(GenesisSqlPermit {
+                table_uuid:r.take(16)?.try_into().map_err(|_|CodecError::Truncated)?,
+                acceptance:hash(r)?,authorization_revision:r.u64()?,rule_revision:r.u64()?,
+                quality:match r.u8()? {0=>None,1=>Some(crate::source::quality::WriteQualityProof {
+                    event_sha256:hash(r)?,applied_revision:r.u64()?,content_sha256:hash(r)?,source_sha256:hash(r)?
+                }),_=>return Err(CodecError::NonCanonical)}
+            }));
+        }
         v.append(&mut Vec::new())?;
         Ok(v)
     }
@@ -2207,7 +2276,7 @@ impl SourceIntent {
                 matches!(i.action, SourcePrepareAction::Allocate)
             }
             (Self::Prepare(i), SourceOutcome::SourcePrepared { .. }) => {
-                matches!(i.action, SourcePrepareAction::Seal { .. })
+                matches!(i.action, SourcePrepareAction::Seal { .. } | SourcePrepareAction::SealGenesisObservation {..})
             }
             (
                 Self::Stage(i),

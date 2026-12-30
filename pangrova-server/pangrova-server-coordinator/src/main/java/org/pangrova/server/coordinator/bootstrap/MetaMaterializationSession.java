@@ -42,6 +42,7 @@ import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.ast.TableRef;
 import org.pangrova.parser.api.ast.SetQuery;
 import org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory.RefreshTarget;
+import org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory.CreateBootstrap;
 import org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
@@ -299,6 +300,12 @@ final class MetaMaterializationSession {
                 catalog.name(), catalog.incarnationId(), catalog.revision(), table.schema(), table.table());
         var response = access.runtime().managedIcebergCatalogAuthority().inputs().read(target,
                 Optional.empty(), Optional.empty(), Optional.empty(), deadline, access.workflow());
+        if (response instanceof IcebergInputReader.Unavailable && scheduled.isEmpty()) {
+            // This is an explicit positive no-snapshot selection from the same
+            // original DDL owner. A failed latest read is never itself evidence.
+            response=access.runtime().managedIcebergCatalogAuthority().inputs().readEmptyDeclaration(target,
+                    Optional.empty(),Optional.empty(),binding.owner(),binding.acceptanceSha256(),deadline,access.workflow());
+        }
         if (response instanceof IcebergInputReader.Unavailable rejection) {
             throw MetaMaterializationRejection.classify(rejection.reason());
         }
@@ -333,11 +340,21 @@ final class MetaMaterializationSession {
                 && definition.mode() != RefreshMode.SNAPSHOT) throw unavailable();
         if (!definition.groups().equals(context.session().userIdentity().groups().stream().sorted().toList())
                 || !(new AntlrSqlParser().parse(definition.sql()) instanceof Query query)) throw denied();
+        return prepareGeneration(identity(row), row.digest(), Math.incrementExact(row.epoch()), query,
+                Optional.empty());
+    }
+
+    /** The already-confirmed CREATE receipt, not the original pre-CREATE query
+     * directory read, owns the first private generation. Raft independently
+     * rechecks its exact durable claim before every reservation/freeze. */
+    private InsertSelectStatement prepareGeneration(Identity id, String digest, long epoch, Query query,
+            Optional<String> bootstrap) {
+        var logical = id.name();
         var source = source(query);
         var catalog = access.catalog(logical.catalog()).orElseThrow(MetaMaterializationSession::denied);
-        if (!source.source().equals(row.sources().get(0)) || !logical.catalog().equals(source.source().name().catalog())
-                || !catalog.incarnationId().equals(row.catalogIncarnation())
-                || catalog.revision() != row.catalogRevision()
+        if (!source.source().equals(id.sources().get(0)) || !logical.catalog().equals(source.source().name().catalog())
+                || !catalog.incarnationId().equals(id.catalog())
+                || catalog.revision() != id.revision()
                 || !catalog.incarnationId().equals(source.source().catalogIncarnation())) throw denied();
         config.projection().requireCurrent(scope.tenant(), List.of(catalog));
         var descriptor = config.projection().getCatalogDescriptor(catalog.name()).filter(catalog::matches)
@@ -352,12 +369,11 @@ final class MetaMaterializationSession {
                 Optional.empty());
         var prepared = new CreateTable(InternalNamespace.SCHEMA_NAME, table, draft.tableUuid(), root,
                 draft.metadataUri(), 2, Optional.of(permit));
-        var id = identity(row);
         try {
             var storage = new MetaRefreshStorage(access, config.secrets(), deadline, this::requireCurrent);
-            var intent = storage.write(descriptor.properties(), draft, object -> attest(id,
-                    Math.incrementExact(row.epoch()), new Seed(row.digest(), List.of(source.head()), prepared,
-                            object.target(), object.digest())));
+            var intent = storage.write(descriptor.properties(), draft, object -> attest(id, epoch,
+                    new Seed(digest, List.of(source.head()), prepared, object.target(), object.digest()),
+                    java.util.OptionalLong.empty(), bootstrap));
             attestOriginal(intent);
         } catch (IOException failed) {
             throw failure(failed);
@@ -368,12 +384,17 @@ final class MetaMaterializationSession {
                 Optional.empty(), false, new SetQuery(List.of(query)));
     }
 
-    StatementResult create(MaterializationId id, boolean dynamic, Query query, Duration lag,
+    CreateBootstrap create(
+            MaterializationId id, boolean dynamic, Query query, Duration lag,
             Optional<RefreshMode> mode, Optional<IncrementalStrategy> strategy, boolean ifNotExists) {
         var name = name(id);
         if (ifNotExists && directory().declarations().stream()
                 .anyMatch(row -> row.name().equals(name) && row.dynamicTable() == dynamic)) {
-            return result(id, "already declared");
+            return new CreateBootstrap(
+                    result(id, "already declared"), Optional.empty());
+        }
+        if (scheduled.isPresent() || !access.canManage(ManagedDdl.CREATE_TABLE, name.catalog(), name.schema())) {
+            throw denied();
         }
         var target = access.catalog(name.catalog()).orElseThrow(MetaMaterializationSession::denied);
         config.projection().requireCurrent(scope.tenant(), List.of(target));
@@ -387,11 +408,15 @@ final class MetaMaterializationSession {
                 mode.orElse(null), strategy.orElse(null));
         if (!Duration.ofMillis(original.lagMillis()).equals(lag)) throw unavailable();
         original.status(0, false, Instant.EPOCH, Instant.EPOCH, Optional.empty(), Optional.empty());
-        define(original);
-        return result(id, "declared, pending initial refresh");
+        var declared = define(original);
+        var draft = (Draft) declared.operation();
+        var insert = prepareGeneration(identity, draft.digest(), 1L, bound,
+                Optional.of(declared.statementSha256()));
+        return new CreateBootstrap(
+                result(id, "published"), Optional.of(insert));
     }
 
-    private void define(Original original) {
+    private Intent define(Original original) {
         var storage = config.storage().orElseThrow(MetaMaterializations::unavailable);
         var runtime = access.runtime();
         var provider = runtime.materializationDefinitionProvider().orElseThrow(MetaMaterializations::unavailable);
@@ -409,6 +434,7 @@ final class MetaMaterializationSession {
             MetaSourceObjects.committed(authority.mutateOrResolve(
                     intent, new SourceObjectTransfer.Reserve(), deadline, workflow));
             storage.transfer(prepared, intent, provider, authority, deadline, workflow, this::requireCurrent);
+            return intent;
         } catch (IOException failed) {
             throw failure(failed);
         }
@@ -419,9 +445,14 @@ final class MetaMaterializationSession {
     }
 
     private Intent attest(Identity id, long epoch, Operation operation, java.util.OptionalLong initialLag) {
+        return attest(id, epoch, operation, initialLag, Optional.empty());
+    }
+
+    private Intent attest(Identity id, long epoch, Operation operation, java.util.OptionalLong initialLag,
+            Optional<String> bootstrap) {
         requireCurrent();
         var intent = new Intent(binding.owner(), binding.acceptanceSha256(), scope, id.name(), id.catalog(),
-                id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation, initialLag);
+                id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation, initialLag, bootstrap);
         attestOriginal(intent);
         requireCurrent();
         return intent;

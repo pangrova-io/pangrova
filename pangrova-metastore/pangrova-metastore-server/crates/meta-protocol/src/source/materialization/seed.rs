@@ -5,8 +5,8 @@ use crate::{
     index::Hash,
     managed::iceberg::ManagedIcebergTable,
     object::{
-        transfer::{OriginalAction, OriginalProof, OriginalTransferCuts},
         ImmutableObjectTarget,
+        transfer::{OriginalAction, OriginalProof, OriginalTransferCuts},
     },
     source::{definition::Decode, input::FrameTransferPhase, session::hash},
     storage::PersistedLogId,
@@ -20,6 +20,7 @@ pub struct Seed {
     pub source_heads: Vec<u64>,
     pub prepared: Box<ManagedIcebergTable>,
     pub target: ImmutableObjectTarget,
+    pub bootstrap_create_sha256: Option<Hash>,
 }
 
 impl Seed {
@@ -35,21 +36,30 @@ impl Seed {
         )?;
         require_hash(&self.target.scope_sha256)?;
         require_hash(&self.target.content_sha256)?;
-        self.target.append(p, MAX_BODY)
+        self.target.append(p, MAX_BODY)?;
+        append_bootstrap(p, &self.request, self.bootstrap_create_sha256)
     }
 
-    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    fn read(r: &mut Cursor<'_>, suffix: bool) -> Result<Self, CodecError> {
         let request = Request::read(r)?;
         let definition_sha256 = hash(r)?;
         let source_heads = (0..request.identity.sources.len())
             .map(|_| r.u64())
             .collect::<Result<_, _>>()?;
+        let prepared = Box::new(ManagedIcebergTable::read(r)?);
+        let target = ImmutableObjectTarget::read(r, MAX_BODY)?;
+        let bootstrap_create_sha256 = if suffix {
+            read_bootstrap(r, &request)?
+        } else {
+            None
+        };
         Ok(Self {
             request,
             definition_sha256,
             source_heads,
-            prepared: Box::new(ManagedIcebergTable::read(r)?),
-            target: ImmutableObjectTarget::read(r, MAX_BODY)?,
+            prepared,
+            target,
+            bootstrap_create_sha256,
         })
     }
 
@@ -61,6 +71,11 @@ impl Seed {
         let mut p = b"PANGROVA-META-MATERIALIZATION-SEED-V17\0".to_vec();
         self.append(&mut p)?;
         Ok(Sha256::digest(p).into())
+    }
+
+    pub fn subject_statement_sha256(&self) -> Result<Hash, CodecError> {
+        self.bootstrap_create_sha256
+            .map_or_else(|| self.statement_sha256(), Ok)
     }
 
     pub fn operation_id(&self, tag: u8) -> Result<Vec<u8>, CodecError> {
@@ -115,7 +130,7 @@ impl SeedIntent {
         Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        let seed = Seed::read(r)?;
+        let seed = Seed::read(r, true)?;
         let action = match r.u8()? {
             1 => OriginalAction::Reserve,
             2 => OriginalAction::Start,
@@ -211,8 +226,11 @@ impl SeedSlot {
         }
         self.cuts.require_reservation(self.reserved, latest)
     }
-    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        let seed = Seed::read(r)?;
+    pub(super) fn read(r: &mut Cursor<'_>, bootstrap: bool) -> Result<Self, CodecError> {
+        let seed = Seed::read(r, bootstrap)?;
+        if seed.bootstrap_create_sha256.is_some() != bootstrap {
+            return Err(CodecError::Inconsistent);
+        }
         let reserved = PersistedLogId::read_payload(r)?;
         let phase = FrameTransferPhase::read(r, MAX_BODY)?;
         let cuts = OriginalTransferCuts::read(phase.chronology(), r)?;

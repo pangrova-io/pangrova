@@ -5,6 +5,9 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.CreateContinuousQueryStatement;
+import org.pangrova.parser.api.ast.CreateDynamicTableStatement;
+import org.pangrova.parser.api.ast.CreateMaterializedViewStatement;
 import org.pangrova.parser.api.ast.statement.AlterDynamicTableAction;
 import org.pangrova.parser.api.ast.statement.AlterDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.AlterMaterializedViewAction;
@@ -32,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.parser.format.AstPrinter;
@@ -232,6 +236,54 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         // executeDml borrows the exact confirmed seed from the original admitted statement via managed.metadata.
         return executeDml(insert, ctx).thenApply(ignored -> new StatementResult(List.of(), List.of(),
                 logical.toString(), StatementCategory.DYNAMIC_TABLE));
+    }
+
+    /** Confirmed declaration plus its optional native bootstrap. IF NOT EXISTS
+     * explicitly returns no write; success for new CREATE waits for actual DML. */
+    public record CreateBootstrap(StatementResult result, Optional<InsertSelectStatement> insert) {
+        public CreateBootstrap {
+            java.util.Objects.requireNonNull(result);
+            java.util.Objects.requireNonNull(insert);
+        }
+    }
+
+    public StatementResult executeCreateMaterialization(Statement statement, StatementExecutionContext ctx,
+            Supplier<CreateBootstrap> prepare) {
+        return DAGCompletionEvaluator.awaitResult(startCreateMaterialization(statement, ctx, prepare),
+                ctx.queryId(), () -> { });
+    }
+
+    public CompletionStage<StatementResult> startCreateMaterialization(Statement statement,
+            StatementExecutionContext ctx, Supplier<CreateBootstrap> prepare) {
+        if (prepareRefresh == null || ctx.session() == null || ctx.stateMachine() == null) throw deniedRefresh();
+        var session = ctx.session();
+        var admission = session.sqlSessionAdmission().orElseThrow(PlanExecutionFactory::deniedRefresh);
+        var original = admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh);
+        var state = ctx.stateMachine();
+        var owner = state.journalGrant();
+        Identifier name;
+        if (statement instanceof CreateDynamicTableStatement dynamic) name = dynamic.name();
+        else if (statement instanceof CreateContinuousQueryStatement continuous) name = continuous.asDynamicTable().name();
+        else if (statement instanceof CreateMaterializedViewStatement view) name = view.name();
+        else throw deniedRefresh();
+        if (!ctx.queryId().equals(session.queryId()) || !ctx.queryId().equals(admission.queryId())
+                || owner == null || !owner.executionId().equals(ctx.queryId()) || state.isTerminal()
+                || !state.hasJournalOwnership() || !state.hasJournalPublisher()
+                || !session.tenantId().equals(admission.tenantId()) || session.userIdentity() == null
+                || !session.userIdentity().principal().equals(admission.principal())
+                || !admission.foregroundProof().orElseThrow(PlanExecutionFactory::deniedRefresh)
+                        .identity().equals(session.userIdentity())
+                || session.maintenanceStatementAuthority().isPresent() || session.stageImportWrite().isPresent()
+                || session.internalMaterializationExecution() || state.getSql() == null
+                || !statement.equals(new AntlrSqlParser().parse(state.getSql()))) throw deniedRefresh();
+        var logical = SessionTableNames.resolveTableRef(name.parts(), session);
+        var prepared = prepare.get();
+        if (admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh) != original
+                || !owner.equals(state.journalGrant()) || state.isTerminal()) throw deniedRefresh();
+        if (prepared.insert().isEmpty()) return CompletableFuture.completedFuture(prepared.result());
+        var insert = prepared.insert().orElseThrow();
+        requireRefreshTarget(ctx.queryId(), logical.catalog(), insert);
+        return executeDml(insert, ctx).thenApply(ignored -> prepared.result());
     }
 
     static void requireRefreshTarget(String execution, String catalog, InsertSelectStatement insert) {

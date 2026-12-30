@@ -14,6 +14,10 @@ use crate::{
     storage::{self, CodecError, Cursor, Kind},
 };
 
+mod empty_task;
+pub use empty_task::*;
+mod bootstrap;
+pub use bootstrap::*;
 mod schedule;
 pub use schedule::*;
 mod schedule_page;
@@ -34,6 +38,7 @@ pub use history::index::{Attempt, Deferral, HistoryKind, HistoryQuery};
 const REFRESH: u8 = 7;
 const CAPTURE: u8 = 8;
 const SEED: u8 = 9;
+const BOOTSTRAP_SEED_PAYLOAD: u8 = 20;
 const SEED_ROOT: u8 = 10;
 const SEED_UUID: u8 = 11;
 // Persistent payload versions carrying the actual accepted timestamp.
@@ -247,6 +252,7 @@ impl MaterializationHead {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MaterializationCell {
     Clock(String),
+    Bootstrap(Box<BootstrapClaim>),
     Schedule(Box<ScheduleRecord>),
     Reader(Box<ReaderRow>),
     ReaderHold(Box<ReaderHold>),
@@ -258,6 +264,7 @@ pub enum MaterializationCell {
     Refresh {
         original: Box<Refresh>,
         accepted_at: InstantValue,
+        history_origin:Option<history::AttemptOrigin>,
     },
     Capture(Box<Capture>),
     Declared(Box<Declaration>),
@@ -269,6 +276,7 @@ pub enum MaterializationCell {
 impl MaterializationCell {
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
+            Self::Bootstrap(v) => v.key(generation),
             Self::Schedule(v) => v.key(generation),
             Self::Reader(v) => v.key(generation),
             Self::ReaderHold(v) => v.key(generation),
@@ -294,6 +302,11 @@ impl MaterializationCell {
         }
         let mut p = Vec::new();
         match self {
+            Self::Bootstrap(v) => {
+                if v.definition_revision != revision { return Err(CodecError::Inconsistent); }
+                p.push(bootstrap::BOOTSTRAP);
+                v.append(&mut p)?;
+            }
             Self::Schedule(v) => {
                 if v.definition_revision > revision {
                     return Err(CodecError::Inconsistent);
@@ -334,17 +347,20 @@ impl MaterializationCell {
             }
             Self::SeedClaim(claim) => claim.append(&mut p)?,
             Self::Seed(row) => {
-                p.push(SEED);
+                p.push(if row.seed.bootstrap_create_sha256.is_some() { BOOTSTRAP_SEED_PAYLOAD } else { SEED });
                 row.append(&mut p, revision)?;
             }
             Self::Refresh {
                 original,
                 accepted_at,
+                history_origin,
             } => {
+                if let Some(origin)=history_origin {origin.require_refresh(original,revision)?;}
                 p.push(ACCEPTED_REFRESH_PAYLOAD);
                 original.append(&mut p)?;
                 accepted_at.validate()?;
                 accepted_at.append(&mut p);
+                history::AttemptOrigin::append_optional(*history_origin,&mut p)?;
             }
             Self::Capture(row) => {
                 p.push(ACCEPTED_CAPTURE_PAYLOAD);
@@ -384,6 +400,7 @@ impl MaterializationCell {
         )?;
         let mut r = Cursor::new(payload);
         let value = match r.u8()? {
+            bootstrap::BOOTSTRAP => Self::Bootstrap(Box::new(BootstrapClaim::read(&mut r)?)),
             schedule::SCHEDULE => Self::Schedule(Box::new(ScheduleRecord::read(&mut r)?)),
             reader::READER => Self::Reader(Box::new(ReaderRow::read(&mut r)?)),
             reader::READER_HOLD => Self::ReaderHold(Box::new(ReaderHold::read(&mut r)?)),
@@ -392,11 +409,13 @@ impl MaterializationCell {
             CLOCK => Self::Clock(string(&mut r)?),
             HEAD => Self::Head(Box::new(MaterializationHead::read(&mut r)?)),
             tag @ (SEED_ROOT | SEED_UUID) => Self::SeedClaim(SeedClaim::read(tag, &mut r)?),
-            SEED => Self::Seed(Box::new(SeedSlot::read(&mut r)?)),
+            SEED => Self::Seed(Box::new(SeedSlot::read(&mut r, false)?)),
+            BOOTSTRAP_SEED_PAYLOAD => Self::Seed(Box::new(SeedSlot::read(&mut r, true)?)),
             REFRESH | CAPTURE => return Err(CodecError::Schema),
             ACCEPTED_REFRESH_PAYLOAD => Self::Refresh {
                 original: Box::new(Refresh::read(&mut r)?),
                 accepted_at: InstantValue::read(&mut r)?,
+                history_origin:history::AttemptOrigin::read_optional(&mut r)?,
             },
             ACCEPTED_CAPTURE_PAYLOAD => Self::Capture(Box::new(Capture::read(&mut r)?)),
             DECLARED => Self::Declared(Box::new(Declaration::read(&mut r)?)),

@@ -500,11 +500,11 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         try (var f = new Fixture()) {
             var client = f.client.managedIcebergCatalogAuthority(ROUTE);
             var deadline = Instant.now().plusSeconds(20);
-            for (String name : List.of("__pg_mat_", "__PG_MAT_uuid", "__pg_dt_old", "__Pg_Dt_")) {
+            for (String name : List.of("__pangrova_mat_", "__PANGROVA_MAT_uuid", "__pg_dt_old", "__Pg_Dt_")) {
                 f.service.projectedTables = tableNames(List.of(name));
                 assertInvalidTableProjection(client, deadline);
             }
-            var names = List.of("__pg_dt", "__pg_mat", "user__pg_mat_x");
+            var names = List.of("__pg_dt", "__pangrova_mat", "user__pangrova_mat_x");
             f.service.projectedTables = tableNames(names);
             var result = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.VisibleTables.class,
                     client.visibleTables("tenant-a", "alice", "lake", "raw", "inc", 3, 7, deadline,

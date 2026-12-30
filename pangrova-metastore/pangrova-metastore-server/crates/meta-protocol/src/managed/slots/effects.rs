@@ -14,6 +14,10 @@ pub enum NativeSlotAddress {
     WriteCheckpoint {
         reservation: NativeSlotId,
     },
+    IcebergMembershipArchive {
+        reservation: NativeSlotId,
+        expected_checkpoint_sha256: Hash,
+    },
     GlobalNamePage {
         reservation: NativeSlotId,
         expected_global_custody_sha256: Hash,
@@ -37,6 +41,12 @@ impl NativeSlotAddress {
                 p.push(2);
                 reservation.append(p)?
             }
+            Self::IcebergMembershipArchive { reservation, expected_checkpoint_sha256 } => {
+                nonzero(expected_checkpoint_sha256)?;
+                p.push(4);
+                reservation.append(p)?;
+                p.extend(expected_checkpoint_sha256);
+            }
             Self::GlobalNamePage {
                 reservation,
                 expected_global_custody_sha256,
@@ -58,6 +68,10 @@ impl NativeSlotAddress {
             },
             2 => Self::WriteCheckpoint {
                 reservation: NativeSlotId::read(r)?,
+            },
+            4 => Self::IcebergMembershipArchive {
+                reservation: NativeSlotId::read(r)?,
+                expected_checkpoint_sha256:hash(r)?,
             },
             3 => Self::GlobalNamePage {
                 reservation: NativeSlotId::read(r)?,
@@ -83,7 +97,7 @@ impl NativeSlotAddress {
                 },
                 SelectedSlotCustody::OriginalName(custody),
             ) => {
-                if reservation != &slot.plan.reservation || slot.plan.kind.is_private_page() {
+                if reservation != &slot.plan.reservation || slot.plan.kind.is_private_proof() {
                     return Err(CodecError::Inconsistent);
                 }
                 let claim = NativeNameClaim::from_slot(write, slot)?;
@@ -92,6 +106,13 @@ impl NativeSlotAddress {
                 }
                 proof.require(custody, &claim)
             }
+            (Self::IcebergMembershipArchive { reservation, expected_checkpoint_sha256 },
+                    SelectedSlotCustody::IcebergMembershipArchive(checkpoint))
+                if reservation==&slot.plan.reservation && slot.plan.kind==NativeSlotKind::IcebergMembershipArchive
+                    && expected_checkpoint_sha256==checkpoint => {
+                    slot.append(&mut Vec::new(),write)?;
+                    Ok(())
+                }
             (Self::WriteCheckpoint { reservation }, SelectedSlotCustody::WriteCheckpoint)
                 if reservation == &slot.plan.reservation
                     && slot.plan.kind == NativeSlotKind::CheckpointPage =>
@@ -120,6 +141,7 @@ impl NativeSlotAddress {
 pub enum SelectedSlotCustody {
     OriginalName(NativeNameCustody),
     WriteCheckpoint,
+    IcebergMembershipArchive(Hash),
     GlobalNameFold(Hash),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]

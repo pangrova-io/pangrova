@@ -86,7 +86,24 @@ fn original_java_source_preparation_acceptance_and_stage_vectors() {
         candidate_sha256: [0x0a; 32],
         expected_base_head_revision: 8,
         expected_base_version: 9,
+            genesis_sql: None,
     };
+    // The previously invalid zero head marker is confined to the explicit foreground SQL genesis.
+    let mut genesis=accept.clone();
+    genesis.expected_base_head_revision=1;
+    genesis.expected_base_version=0;
+    genesis.genesis_sql=Some(Box::new(crate::source::publication::GenesisSqlPermit{
+        table_uuid:genesis.source.table_uuid().unwrap(),acceptance:[0x21;32],authorization_revision:7,rule_revision:0,quality:None,
+    }));
+    let bound=SourceIntent::Accept(genesis.clone());
+    let bytes=bound.encode_body().unwrap();
+    assert_eq!(SourceIntent::decode_body(22,&bytes).unwrap(),bound);
+    assert!(SourceIntent::decode_body(22,&bytes[..bytes.len()-1]).is_err());
+    genesis.genesis_sql.as_mut().unwrap().table_uuid[0]^=1;
+    assert!(SourceIntent::Accept(genesis.clone()).encode_body().is_err());
+    genesis.genesis_sql.as_mut().unwrap().table_uuid=genesis.source.table_uuid().unwrap();
+    genesis.expected_base_version=1;
+    assert!(SourceIntent::Accept(genesis).encode_body().is_err());
     let stage = |action| {
         SourceIntent::Stage(SourceStageIntent {
             write: write.clone(),
@@ -153,6 +170,7 @@ fn original_java_source_preparation_acceptance_and_stage_vectors() {
         ),
         (
             stage(SourceStageAction::Start {
+                verifier:None,
                 ordinal: 2,
                 original_start_sha256: start.finalize().into(),
             }),
@@ -345,7 +363,7 @@ fn original_java_source_task_and_frame_vectors() {
             "32dab915064e92f6881897b23dedfc9469cc032300ed8cd1606ff968ff779bb2",
         ),
         (
-            command(SourceTaskAction::Issue { task }, 4),
+            command(SourceTaskAction::Issue { task: Box::new(task) }, 4),
             "issue",
             933,
             "e061296ee76af1ec628daca87802a3b5ae2aaeedaefb849b548d43281fbf2be5",

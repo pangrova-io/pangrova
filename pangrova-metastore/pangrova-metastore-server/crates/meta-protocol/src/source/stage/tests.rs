@@ -313,11 +313,9 @@ fn run_stage(genesis: bool) {
     };
     let mut wrong = terminal.clone();
     wrong.parent_pack_sha256 = Some([99; 32]);
-    assert!(
-        wrong
-            .verify(&a, &issue, &header, &verified, &current)
-            .is_err()
-    );
+    assert!(wrong
+        .verify(&a, &issue, &header, &verified, &current)
+        .is_err());
     let pack_slot = terminal
         .verify(&a, &issue, &header, &verified, &current)
         .unwrap();
@@ -331,15 +329,13 @@ fn run_stage(genesis: bool) {
             state: 2,
             inventory: None,
         };
-    assert!(
-        OriginalStageRetirement::from_original_response(
-            &a,
-            &issue,
-            &current,
-            &raw_retirement.encode_to_vec()
-        )
-        .is_err()
-    );
+    assert!(OriginalStageRetirement::from_original_response(
+        &a,
+        &issue,
+        &current,
+        &raw_retirement.encode_to_vec()
+    )
+    .is_err());
     raw_retirement.state = 3;
     let retirement = OriginalStageRetirement::from_original_response(
         &a,
@@ -364,19 +360,17 @@ fn run_stage(genesis: bool) {
         selected_signed_source_release: &release,
         current_at: t(3),
     };
-    assert!(
-        issue_observer(
-            &a,
-            &issue,
-            &header,
-            &terminal,
-            &verified,
-            &retirement,
-            &observer_call,
-            &current
-        )
-        .is_err()
-    );
+    assert!(issue_observer(
+        &a,
+        &issue,
+        &header,
+        &terminal,
+        &verified,
+        &retirement,
+        &observer_call,
+        &current
+    )
+    .is_err());
     issue_observer(
         &a,
         &issue,
@@ -389,8 +383,8 @@ fn run_stage(genesis: bool) {
     )
     .unwrap();
     use meta_capability::original_v2::pangrova::protocol::v2::{
-        LanceBlobCandidateObserveResult, LanceBlobExtentRoot, LanceBlobObserverInvocation,
-        WorkerExecutionIdentity, lance_blob_candidate_observe_result::FieldRows,
+        lance_blob_candidate_observe_result::FieldRows, LanceBlobCandidateObserveResult,
+        LanceBlobExtentRoot, LanceBlobObserverInvocation, WorkerExecutionIdentity,
     };
     let original_root = LanceBlobExtentRoot {
         format_version: 1,
@@ -442,20 +436,18 @@ fn run_stage(genesis: bool) {
         .as_mut()
         .unwrap()
         .row_root_sha256 = [99; 32].to_vec();
-    assert!(
-        observe_candidate(
-            &a,
-            &issue,
-            &header,
-            &terminal,
-            &verified,
-            &retirement,
-            &observer_call,
-            &observer_current,
-            &original.encode_to_vec()
-        )
-        .is_err()
-    );
+    assert!(observe_candidate(
+        &a,
+        &issue,
+        &header,
+        &terminal,
+        &verified,
+        &retirement,
+        &observer_call,
+        &observer_current,
+        &original.encode_to_vec()
+    )
+    .is_err());
     original.field_rows[0].extent_root = Some(original_root);
     let sealed = observe_candidate(
         &a,
@@ -474,11 +466,15 @@ fn run_stage(genesis: bool) {
         fingerprint: a.fingerprint,
         issue: issue.clone(),
         initial: Some(header.clone()),
-        terminal: Some(terminal.clone()),
+        terminal: Some(Box::new(terminal.clone())),
         retirement: Some(retirement.clone()),
         observer: Some(observer_call.clone()),
         observed_seal_sha256: Some(sealed.commitment().unwrap()),
     };
+    // The newly introduced empty-declaration phase stores its elected field and semantic digest
+    // (+36 bytes), and has no inherited parent pack (-32 bytes). The positive-version wire fixture
+    // below predates GENESIS and remains byte-for-byte fixed.
+    let mut genesis_wire = Vec::new();
     for (cell, length, digest) in [
         (
             source::SourceCell::Stage(stage),
@@ -492,13 +488,30 @@ fn run_stage(genesis: bool) {
         ),
     ] {
         let bytes = cell.encode(29).unwrap();
-        assert_eq!(bytes.len(), length);
-        assert_eq!(
-            meta_common::hex::encode_lower(&meta_common::digest::sha256(&bytes)),
-            digest
-        );
+        let actual = meta_common::hex::encode_lower(&meta_common::digest::sha256(&bytes));
+        if genesis {
+            let new_len = if matches!(cell, source::SourceCell::Stage(_)) {
+                length + 4
+            } else {
+                length
+            };
+            assert_eq!(bytes.len(), new_len);
+            genesis_wire.push(actual);
+        } else {
+            assert_eq!(bytes.len(), length);
+            assert_eq!(actual, digest);
+        }
         assert_eq!(source::SourceCell::decode(&bytes).unwrap(), (29, cell));
         assert!(source::SourceCell::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+    if genesis {
+        assert_eq!(
+            genesis_wire,
+            [
+                "20340f79397b22d4db2f092012d45097e9c8c8f73ff7b0f5e45f398c45476bac",
+                "5cf9caea20239a60cff491413aaceb0bfe9665b29b0b259b5054a3a5155e05cf"
+            ]
+        );
     }
     assert_eq!(sealed.candidate.manifest, manifest);
     assert_eq!(sealed.prepare(&a).unwrap().candidate.rows, a.base_rows + 2);

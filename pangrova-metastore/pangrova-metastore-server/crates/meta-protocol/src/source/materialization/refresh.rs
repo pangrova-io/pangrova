@@ -12,7 +12,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 
 pub const CANDIDATE_SCHEMA: &str = "__pangrova_materializations";
-pub const CANDIDATE_PREFIX: &str = "__pg_mat_";
+pub const CANDIDATE_PREFIX: &str = "__pangrova_mat_";
 
 /// Inputs signed for a private CTAS distinct from a literal INSERT.
 #[derive(Clone, Debug)]
@@ -30,6 +30,7 @@ pub struct Refresh {
     pub request: Request,
     pub definition_sha256: Hash,
     pub source_heads: Vec<u64>,
+    pub bootstrap_create_sha256: Option<Hash>,
 }
 
 pub fn refresh_key(g: u64, execution: &str) -> Result<Vec<u8>, CodecError> {
@@ -134,6 +135,7 @@ impl Refresh {
         Seed {
             request: self.request.clone(),
             definition_sha256: self.definition_sha256,
+            bootstrap_create_sha256: self.bootstrap_create_sha256,
             source_heads: self.source_heads.clone(),
             prepared: self.prepared.clone(),
             target: crate::object::ImmutableObjectTarget {
@@ -182,7 +184,8 @@ impl Refresh {
             self.metadata.provider,
             &self.metadata.object_key,
         )?;
-        self.metadata.append(p, MAX_BODY)
+        self.metadata.append(p, MAX_BODY)?;
+        append_bootstrap(p, &self.request, self.bootstrap_create_sha256)
     }
 
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -191,12 +194,16 @@ impl Refresh {
         let source_heads = (0..request.identity.sources.len())
             .map(|_| r.u64())
             .collect::<Result<_, _>>()?;
+        let prepared = Box::new(ManagedIcebergTable::read(r)?);
+        let metadata = ImmutableObjectRef::read(r, MAX_BODY)?;
+        let bootstrap_create_sha256 = read_bootstrap(r, &request)?;
         Ok(Self {
             request,
             definition_sha256,
             source_heads,
-            prepared: Box::new(ManagedIcebergTable::read(r)?),
-            metadata: ImmutableObjectRef::read(r, MAX_BODY)?,
+            prepared,
+            metadata,
+            bootstrap_create_sha256,
         })
     }
 
@@ -273,6 +280,7 @@ pub struct Capture {
     pub applied: PersistedLogId,
     /// The original Meta freeze acceptance, not SQL submission or declaration creation.
     pub accepted_at: InstantValue,
+    pub history_origin:Option<history::AttemptOrigin>,
     pub published_at: InstantValue,
     pub redo: ImmutableObjectRef,
     pub proposal: ImmutableObjectRef,
@@ -330,6 +338,7 @@ impl Capture {
         {
             return Err(CodecError::Inconsistent);
         }
+        if let Some(origin)=self.history_origin {origin.require_refresh(&self.refresh,self.applied.index)?;}
         self.refresh.append(p)?;
         self.declaration.append(p)?;
         p.extend(self.table_uuid);
@@ -344,7 +353,8 @@ impl Capture {
         self.published_at.validate()?;
         self.published_at.append(p);
         self.redo.append(p, MAX_BODY)?;
-        self.proposal.append(p, MAX_BODY)
+        self.proposal.append(p, MAX_BODY)?;
+        history::AttemptOrigin::append_optional(self.history_origin,p)
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         Ok(Self {
@@ -359,6 +369,7 @@ impl Capture {
             published_at: InstantValue::read(r)?,
             redo: ImmutableObjectRef::read(r, MAX_BODY)?,
             proposal: ImmutableObjectRef::read(r, MAX_BODY)?,
+            history_origin:history::AttemptOrigin::read_optional(r)?,
         })
     }
 }
@@ -379,6 +390,7 @@ mod tests {
 
     fn refresh() -> Refresh {
         Refresh {
+            bootstrap_create_sha256: None,
             request: Request {
                 owner: DdlExecutionOwner {
                     execution_id: "refresh".into(),
@@ -434,7 +446,7 @@ mod tests {
                 catalog_incarnation: "lake-1".into(),
                 catalog_revision: 2,
                 namespace: CANDIDATE_SCHEMA.into(),
-                table: "__pg_mat_d6cc0a088c07683c65cd266860cab8d9".into(),
+                table: "__pangrova_mat_d6cc0a088c07683c65cd266860cab8d9".into(),
                 table_uuid: uuid(5, 9),
                 location: "s3://bucket/root/gen".into(),
                 metadata_location: "s3://bucket/root/gen/metadata/v1.json".into(),
@@ -446,6 +458,73 @@ mod tests {
             source_heads: vec![7],
         }
     }
+    #[test]
+    fn first_generation_keeps_the_original_create_subject_without_reusing_seed_hash() {
+        let mut generation = refresh();
+        generation.request.identity.incarnation =
+            execution_generation(&generation.request.owner.execution_id);
+        let mut create = generation.request.clone();
+        create.epoch = 0;
+        create.initial_lag_ms = Some(1_000);
+        let claim = BootstrapClaim {
+            original_create: create,
+            create_statement_sha256: [0x72; 32],
+            definition_sha256: generation.definition_sha256,
+            definition_revision: 10,
+        };
+        generation.bootstrap_create_sha256 = Some(claim.create_statement_sha256);
+        let seed = generation.seed();
+        assert_eq!(
+            seed.subject_statement_sha256().unwrap(),
+            claim.create_statement_sha256
+        );
+        assert_ne!(
+            seed.statement_sha256().unwrap(),
+            claim.create_statement_sha256
+        );
+        let cell = MaterializationCell::Bootstrap(Box::new(claim.clone()));
+        let encoded = cell.encode(10).unwrap();
+        assert_eq!(MaterializationCell::decode(&encoded).unwrap(), (10, cell));
+        assert!(
+            MaterializationCell::Bootstrap(Box::new(claim))
+                .encode(11)
+                .is_err()
+        );
+        let at = InstantValue {
+            epoch_second: 101,
+            nano: 123_456_000,
+        };
+        let frozen = MaterializationCell::Refresh {
+            original: Box::new(generation.clone()),
+            accepted_at: at,
+            history_origin: None,
+        };
+        assert_eq!(
+            MaterializationCell::decode(&frozen.encode(11).unwrap()).unwrap(),
+            (11, frozen)
+        );
+        generation.request.epoch = 2;
+        assert!(
+            generation.operation_id().is_err(),
+            "cannot reuse CREATE authority on a later generation"
+        );
+    }
+
+    #[test]
+    fn history_keeps_actual_scheduled_definition_cut() {
+        let refresh=refresh();
+        let selected=history::AttemptOrigin{definition_revision:7,trigger:history::Trigger::Scheduled};
+        let now=InstantValue{epoch_second:101,nano:0};
+        let cell=MaterializationCell::Refresh{original:Box::new(refresh.clone()),accepted_at:now,
+            history_origin:Some(selected)};
+        assert_eq!(MaterializationCell::decode(&cell.encode(9).unwrap()).unwrap(),(9,cell));
+        let attempt=Attempt::selected_origin(&refresh,now,None,Some(selected));
+        assert_eq!(attempt.fact.definition_revision,7);
+        assert_eq!(attempt.fact.trigger,history::Trigger::Scheduled);
+        let row=MaterializationCell::Attempt(Box::new(attempt));
+        assert_eq!(MaterializationCell::decode(&row.encode(9).unwrap()).unwrap(),(9,row));
+    }
+
     #[test]
     fn target_lag_is_part_of_the_signed_control() {
         let change = |millis| Intent {
@@ -528,7 +607,7 @@ mod tests {
         let id = original.operation_id().unwrap();
         assert_eq!(
             crate::source::publication::hex(&id.as_slice().try_into().unwrap()),
-            "e604ca768e3d51ba2df19aac583a96b5ac71984d1f3993f8e4c5cc16e6ec3756"
+            "36d7f04baf3656fdd7af6345190bf5f27e8779debf6389fe719775a7518ca9df"
         );
         let accepted_at = InstantValue {
             epoch_second: 101,
@@ -537,6 +616,7 @@ mod tests {
         let cell = MaterializationCell::Refresh {
             original: Box::new(original.clone()),
             accepted_at,
+            history_origin:None,
         };
         assert_eq!(
             cell.key(1).unwrap(),
@@ -609,13 +689,15 @@ mod tests {
         let reject = |mutate: fn(&mut Attempt)| {
             let mut changed = accepted.clone();
             mutate(&mut changed);
-            assert!(MaterializationCell::Attempt(Box::new(changed))
-                .encode(12)
-                .is_err());
+            assert!(
+                MaterializationCell::Attempt(Box::new(changed))
+                    .encode(12)
+                    .is_err()
+            );
         };
         reject(|v| v.execution.push('x'));
         reject(|v| v.fact.attempt_id[0] ^= 1);
-        reject(|v| v.fact.definition_revision = 2);
+        reject(|v| v.fact.definition_revision = 0);
         reject(|v| v.fact.definer.push('x'));
         reject(|v| v.fact.time.updated.epoch_second += 1);
         reject(|v| v.fact.error_code = Some("error".into()));
@@ -636,7 +718,7 @@ mod tests {
 
     #[test]
     fn capture_binds_declaration_and_commit_but_survives_suspend() {
-        use crate::object::{transfer::OriginalTransferCuts, ObjectProvider};
+        use crate::object::{ObjectProvider, transfer::OriginalTransferCuts};
         let at = |epoch_second| InstantValue {
             epoch_second,
             nano: 0,
@@ -676,6 +758,7 @@ mod tests {
         let accepted = MaterializationCell::Refresh {
             original: Box::new(request.clone()),
             accepted_at: at(103),
+            history_origin:None,
         };
         let accepted_key = accepted.key(1).unwrap();
         let accepted_bytes = accepted.encode(11).unwrap();
@@ -685,6 +768,7 @@ mod tests {
         let MaterializationCell::Refresh {
             original,
             accepted_at,
+            ..
         } = decoded
         else {
             panic!("stored record is not the accepted refresh");
@@ -698,6 +782,7 @@ mod tests {
             commit_fingerprint: [8; 32],
             applied: cut(12),
             accepted_at,
+            history_origin:None,
             published_at: at(109),
             redo: reference("redo", 7),
             proposal: reference("proposal", 6),
@@ -718,7 +803,11 @@ mod tests {
         for invalid in [0, 31_536_000_001, u64::MAX] {
             let mut wrong = row.clone();
             wrong.target_lag_override_ms = Some(invalid);
-            assert!(MaterializationCell::Declared(Box::new(wrong)).encode(13).is_err());
+            assert!(
+                MaterializationCell::Declared(Box::new(wrong))
+                    .encode(13)
+                    .is_err()
+            );
         }
         row.suspended = true;
         row.updated = at(110);
@@ -777,26 +866,34 @@ mod tests {
             );
             let mut tampered = pending.clone();
             tampered.fact.state = history::GcState::Applied;
-            assert!(MaterializationCell::Deferral(Box::new(tampered))
-                .encode(15)
-                .is_err());
+            assert!(
+                MaterializationCell::Deferral(Box::new(tampered))
+                    .encode(15)
+                    .is_err()
+            );
             let mut forged = pending;
             forged.successor = Some(request.generation());
-            assert!(MaterializationCell::Deferral(Box::new(forged))
-                .encode(15)
-                .is_err());
+            assert!(
+                MaterializationCell::Deferral(Box::new(forged))
+                    .encode(15)
+                    .is_err()
+            );
         }
         row.identity.incarnation = uuid(5, 6);
         assert!(!capture.matches(&row, 12));
         let mut torn = capture.clone();
         torn.proposal = torn.redo.clone();
-        assert!(MaterializationCell::Capture(Box::new(torn))
-            .encode(12)
-            .is_err());
+        assert!(
+            MaterializationCell::Capture(Box::new(torn))
+                .encode(12)
+                .is_err()
+        );
         let mut stale = capture;
         stale.declaration.suspended = true;
-        assert!(MaterializationCell::Capture(Box::new(stale))
-            .encode(12)
-            .is_err());
+        assert!(
+            MaterializationCell::Capture(Box::new(stale))
+                .encode(12)
+                .is_err()
+        );
     }
 }

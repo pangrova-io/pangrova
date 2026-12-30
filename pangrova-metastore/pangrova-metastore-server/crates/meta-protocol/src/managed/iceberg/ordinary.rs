@@ -4,7 +4,7 @@
 mod first;
 pub use first::{OrdinaryFirstCommit,OrdinaryFirstHistory};
 mod append;
-pub use append::{OrdinaryAppendPage, OrdinaryAppendObservation, OrdinaryAppendOwner, OrdinaryAppendObject, OrdinaryAppendTransfer, OrdinaryAppendSlot};
+pub use append::{OrdinaryAppendPreparation, OrdinaryAppendPage, OrdinaryAppendObservation, OrdinaryAppendOwner, OrdinaryAppendObject, OrdinaryAppendTransfer, OrdinaryAppendSlot};
 mod seed;
 use super::catalog::{append_name, read_name};
 use crate::{

@@ -47,6 +47,7 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
                 processes.enableOrdinaryWriteReceipts();
                 try {
                     processes.startCoordinatorAndFirstWorker();
+                    processes.enrollOrdinaryWorkers();
                     processes.command("CREATE CATALOG spec_catalog WITH ('connector'='lance',"
                             + "'warehouse'='s3://fixture-bucket/warehouse',"
                             + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"

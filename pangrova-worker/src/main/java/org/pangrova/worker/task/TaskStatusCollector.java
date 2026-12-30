@@ -29,6 +29,33 @@ final class TaskStatusCollector {
 
     private final TaskStatusReporter reporter;
     private final String workerId;
+    private volatile OriginalSourceTerminal sourceTerminal;
+
+    void installOriginalSourceTerminal(OriginalSourceTerminal terminal) {
+        if (sourceTerminal != null) throw new IllegalStateException("Original Worker terminal authority already installed");
+        sourceTerminal = java.util.Objects.requireNonNull(terminal);
+    }
+
+    private void persistOriginal(TaskInfo info, TaskStatusReport report) {
+        if (!"FINISHED".equals(report.state()) || info.request() == null) return;
+        var issued = info.request().taskRequest();
+        if (!issued.getExecutionOptions().getWrite()
+                .getOutputBinding().getLance().hasOriginalInputTask()) return;
+        var terminal = sourceTerminal;
+        if (terminal == null) throw new IllegalStateException("No selected original Worker source terminal owner");
+        info.originalTerminal(terminal, report).run();
+    }
+
+    private void send(TaskInfo info, TaskStatusReport report) {
+        persistOriginal(info, report);
+        reporter.report(report);
+    }
+
+    private java.util.concurrent.CompletionStage<Void> sendAsync(TaskInfo info, TaskStatusReport report) {
+        persistOriginal(info, report);
+        return reporter.reportTerminal(report);
+    }
+
 
     TaskStatusCollector(TaskStatusReporter reporter, String workerId) {
         this.reporter = reporter;
@@ -51,7 +78,7 @@ final class TaskStatusCollector {
                 () -> prepareTerminalReport(info, "FINISHED", null, info.terminalTaskEvidence(), released),
                 report -> {
                     watchResult.run();
-                    return reporter.reportTerminal(report);
+                    return sendAsync(info, report);
                 }, onAcknowledgement).whenComplete((ignored, failure) -> {
                     if (failure != null) {
                         LOG.error("event=result_finish_publication_pending taskId={}", info.taskId(), failure);
@@ -106,7 +133,7 @@ final class TaskStatusCollector {
                     info.request().taskRequest().getAttempt());
             info.publishTerminalStatus(true,
                     () -> buildReport(info, state, terminalError(drain), TaskReportEvidence.encode(drain)),
-                    reporter::report);
+                    report -> send(info, report));
             return;
         }
         info.publishTerminalStatus(released,
@@ -116,7 +143,7 @@ final class TaskStatusCollector {
                     }
                     var report = released ? attachActualDrain(info, initial) : initial;
                     return buildReport(info, state, error, TaskReportEvidence.encode(report));
-                }, reporter::report);
+                }, report -> send(info, report));
     }
 
     private static org.pangrova.protocol.v2.TaskReport releasedReportMessage(TaskInfo info) {
@@ -176,7 +203,7 @@ final class TaskStatusCollector {
         if ("FINISHED".equals(state) || "FAILED".equals(state) || "CANCELLED".equals(state)) {
             boolean released = info.resourcesReleased();
             info.publishTerminalStatus(released,
-                    () -> prepareTerminalReport(info, state, error, terminalReport, released), reporter::report);
+                    () -> prepareTerminalReport(info, state, error, terminalReport, released), report -> send(info, report));
         } else {
             reporter.reportProgress(buildReport(info, state, error, terminalReport));
         }
@@ -190,9 +217,9 @@ final class TaskStatusCollector {
             throw new IllegalStateException("Compaction retirement precedes actual resource release");
         }
         var drain = released ? requireCompactionDrain(info) : null;
-        info.publishTerminalStatus(false, () -> buildReport(info, "FINISHED", null, stage), reporter::report);
+        info.publishTerminalStatus(false, () -> buildReport(info, "FINISHED", null, stage), report -> send(info, report));
         if (released) {
-            info.publishTerminalStatus(true, () -> buildReport(info, "FINISHED", null, drain), reporter::report);
+            info.publishTerminalStatus(true, () -> buildReport(info, "FINISHED", null, drain), report -> send(info, report));
         }
     }
 
@@ -246,7 +273,7 @@ final class TaskStatusCollector {
             publishCompactionSuccess(info, true);
             return;
         }
-        info.publishTerminalStatus(true, () -> releasedReport(info), reporter::report);
+        info.publishTerminalStatus(true, () -> releasedReport(info), report -> send(info, report));
     }
 
     java.util.concurrent.CompletionStage<Void> reportReleasedTerminalAsync(TaskInfo info) {
@@ -255,15 +282,15 @@ final class TaskStatusCollector {
             var stage = requireCompactionStage(info);
             var drain = requireCompactionDrain(info);
             return info.publishResultStatus(false, () -> buildReport(info, "FINISHED", null, stage),
-                    reporter::reportTerminal, null).thenCompose(ignored ->
+                    report -> sendAsync(info, report), null).thenCompose(ignored ->
                             info.publishResultStatus(true, () -> buildReport(info, "FINISHED", null, drain),
-                                    reporter::reportTerminal, null));
+                                    report -> sendAsync(info, report), null));
         }
-        return info.publishResultStatus(true, () -> releasedReport(info), reporter::reportTerminal, null);
+        return info.publishResultStatus(true, () -> releasedReport(info), report -> sendAsync(info, report), null);
     }
 
     void retryInitialResultStatus(TaskInfo info) {
-        if (reporter != null) info.retryInitialResultStatus(reporter::reportTerminal);
+        if (reporter != null) info.retryInitialResultStatus(report -> sendAsync(info, report));
     }
 
     private TaskStatusReport releasedReport(TaskInfo info) {

@@ -12,7 +12,7 @@ mod input;
 pub use input::*;
 mod namespace;
 mod ordinary;
-pub use ordinary::{OrdinaryFirstHistory, OrdinaryFirstCommit, OrdinaryAppendPage, OrdinaryAppendObservation, OrdinaryAppendObject, OrdinaryAppendOwner, OrdinaryAppendSlot, OrdinaryAppendTransfer, OrdinaryCreateSeed, OrdinaryInitial, OrdinarySeedClaim, OrdinarySeedIntent, OrdinarySeedSlot};
+pub use ordinary::{OrdinaryFirstHistory, OrdinaryFirstCommit, OrdinaryAppendPreparation, OrdinaryAppendPage, OrdinaryAppendObservation, OrdinaryAppendObject, OrdinaryAppendOwner, OrdinaryAppendSlot, OrdinaryAppendTransfer, OrdinaryCreateSeed, OrdinaryInitial, OrdinarySeedClaim, OrdinarySeedIntent, OrdinarySeedSlot};
 mod permit;
 pub use permit::{GeneratedAppend, IcebergDdlPermit, IcebergWritePermit};
 mod table;
@@ -313,6 +313,13 @@ pub enum ManagedIcebergCatalogQuery {
     TableById {
         table_uuid: [u8; 16],
     },
+    PaimonPrivateWriter { namespace: String, table: String, query_id: String },
+    PaimonPrivateDataset {
+        namespace: String,
+        table: String,
+        owner: String,
+        purpose: PaimonSchemaPurpose,
+    },
     PaimonReader {
         request: Box<crate::source::paimon::reader::ReaderIntent>,
         revision: u64,
@@ -339,7 +346,7 @@ impl VisibleNames {
     pub const RESERVED: &'static str = "__pangrova_materializations";
 
     pub fn reserved_table(name: &str) -> bool {
-        ["__pg_mat_", "__pg_dt_"].iter().any(|prefix| {
+        ["__pangrova_mat_", "__pg_dt_"].iter().any(|prefix| {
             name.get(..prefix.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
         })

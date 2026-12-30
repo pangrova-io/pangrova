@@ -33,7 +33,7 @@ public final class MaterializationReaderTaskContract {
     /** Exact split and plan shape, independently checked by the accepting Worker. */
     public static ByteString prefix(TaskRequest task) {
         var split = ManagedReadPlan.requireEnvelope(task);
-        if (!split.getSourceId().matches("[A-Za-z_][A-Za-z_0-9]*\\.__pangrova_materializations\\.__pg_mat_[a-f0-9]{32}")) {
+        if (!split.getSourceId().matches("[A-Za-z_][A-Za-z_0-9]*\\.__pangrova_materializations\\.__pangrova_mat_[a-f0-9]{32}")) {
             throw denied();
         }
         requirePlan(task.getSubstraitPlan(), split.getSourceId());
@@ -98,7 +98,7 @@ public final class MaterializationReaderTaskContract {
         if (publication < 0 || !frame(original).equals(tenant)
                 || !frame(original).equals(task.getSplits(0).getCatalog().getCatalogName())
                 || frame(original).equalsIgnoreCase("__pangrova_materializations")
-                || frame(original).startsWith("__pg_mat_") || original.hasRemaining()) throw denied();
+                || frame(original).startsWith("__pangrova_mat_") || original.hasRemaining()) throw denied();
         body.position(body.position() + length);
         if (body.getLong() <= publication) throw denied();
         // The Worker receives a detached signed envelope after these exact

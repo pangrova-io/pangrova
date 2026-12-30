@@ -2481,6 +2481,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return security.meta().originalRegistration(coordinatorId(), catalog, schema, table);
     }
 
+    ProcessMetaAuthority.OriginalLanceHead originalLanceHead(String catalog, String schema, String table)
+            throws IOException {
+        return security.meta().originalLanceHead(coordinatorId(), catalog, schema, table);
+    }
+
     ProcessMetaAuthority.OriginalLance lance(String catalog, String schema, String table) throws IOException {
         return security.meta().lance(coordinatorId(), catalog, schema, table);
     }
@@ -2491,8 +2496,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void provisionPaimonFirstRead(PaimonQualificationCatalog input, String firstTableSql) {
+        provisionPaimonFirstReads(input, List.of(firstTableSql));
+    }
+
+    void provisionPaimonFirstReads(PaimonQualificationCatalog input, List<String> tableStatements) {
         enablePaimonMinio();
-        security.provisionPaimon(PaimonFirstReadProvisioning.forStatement(input, firstTableSql));
+        security.provisionPaimon(PaimonFirstReadProvisioning.forStatements(input, List.copyOf(tableStatements)));
     }
 
     /** Contains no CREATE of its own: the bootstrap operator must already have committed this exact revision. */
@@ -3658,6 +3667,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
     org.pangrova.ai.control.feature.DatasetPhysicalManifest.Header datasetPhysicalHeader(
             String dataset, long version, String source, String manifest) throws IOException {
         return security.meta().datasetPhysicalHeader(coordinatorId(), dataset, version, source, manifest);
+    }
+
+    void requireHeldLanceOriginal(String dataset, long version, String source,
+            ProcessMetaAuthority.OriginalLance expected) throws IOException {
+        var actual = security.meta().heldLance(coordinatorId(), dataset, version, source);
+        // Includes all original immutable data/manifest versions, sizes, scope and checksums, not just the row count.
+        org.assertj.core.api.Assertions.assertThat(actual).usingRecursiveComparison().isEqualTo(expected);
     }
 
     ProcessMetaAuthority.DatasetEvidence datasetEvidence(String dataset, long version,

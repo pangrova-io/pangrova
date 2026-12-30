@@ -11,7 +11,16 @@ import java.util.function.BiPredicate;
 /** Independently qualified private Iceberg original write role; ordinary startup does not install it. */
 @Internal
 public record IcebergOriginalSdkWriteDeployment(BiPredicate<CatalogExecutionBinding, String> qualification,
-        long spoolLimit) {
+        long spoolLimit, java.nio.file.Path drafts) {
+    /** Read/allocation-only deployments cannot start original publication without the qualified spool. */
+    public IcebergOriginalSdkWriteDeployment(BiPredicate<CatalogExecutionBinding, String> qualification, long spoolLimit) {
+        this(qualification, spoolLimit, null);
+    }
+    java.nio.file.Path requireDrafts() {
+        if (drafts == null || !drafts.isAbsolute() || !java.nio.file.Files.isDirectory(drafts)
+                || !java.nio.file.Files.isWritable(drafts)) throw new IllegalStateException("Qualified Iceberg SDK draft store unavailable");
+        return drafts;
+    }
     public IcebergOriginalSdkWriteDeployment {
         Objects.requireNonNull(qualification);
         if (spoolLimit <= 0) {

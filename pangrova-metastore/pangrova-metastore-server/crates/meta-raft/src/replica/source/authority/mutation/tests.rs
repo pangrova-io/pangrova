@@ -202,7 +202,7 @@ fn ordinary_task_actions_and_frame_reservation_keep_their_command_path() {
     let (_, plan, task) = task_inputs();
     for action in [
         SourceTaskAction::FreezePlan,
-        SourceTaskAction::Issue { task: task.clone() },
+        SourceTaskAction::Issue { task: Box::new(task.clone()) },
         SourceTaskAction::Finish {
             task_id: task.task_id.clone(),
             terminal: OriginalTaskTerminal {

@@ -27,7 +27,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Uses the real connector CREATE and beginInsert handles across independent SDK catalog instances. */
 class CreatedMaterializationTargetTest {
     private static final String SCHEMA = org.pangrova.materialization.api.domain.InternalNamespace.SCHEMA_NAME;
-    private static final String CANDIDATE = "__pg_mat_0123456789abcdef0123456789abcdef";
+    private static final String CANDIDATE = "__pangrova_mat_0123456789abcdef0123456789abcdef";
     private static final String FINGERPRINT = "01".repeat(32);
     private static final QualifiedTableName NAME = new QualifiedTableName("lake", SCHEMA, CANDIDATE);
     private static final CatalogDeploymentIdentity DEPLOYMENT = new CatalogDeploymentIdentity("lake", "deploy-a", 1);

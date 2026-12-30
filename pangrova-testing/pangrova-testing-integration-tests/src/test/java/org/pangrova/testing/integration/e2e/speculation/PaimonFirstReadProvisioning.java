@@ -33,8 +33,45 @@ import java.util.concurrent.TimeUnit;
 
 /** Explicit operator-side first-occupant grant; never supplied to ordinary runtime CREATE CATALOG. */
 record PaimonFirstReadProvisioning(PaimonQualificationCatalog input, CatalogDescriptor catalog,
-        String schema, String table, String nativeFingerprint) {
+        String schema, String table, String nativeFingerprint, PrivateRequest privateCreateRequest, List<Extra> extra) {
+    record PrivateRequest(String createDigest, UUID writer, String writeDigest) {}
+    record Extra(String namespace, String table, String fingerprint) {}
     static PaimonFirstReadProvisioning forStatement(PaimonQualificationCatalog input, String createTable) {
+        return statement(input, createTable, null);
+    }
+
+    static PaimonFirstReadProvisioning forStatements(PaimonQualificationCatalog input, List<String> statements) {
+        if (statements.size() == 1) return forStatement(input, statements.get(0));
+        if (statements.size() != 2) throw new IllegalArgumentException("Expected exactly two qualified Paimon originals");
+        var first = forStatement(input, statements.get(0));
+        var second = nativeTable(input, statements.get(1), null);
+        if (first.schema.equals(second.namespace()) && first.table.equals(second.table())) {
+            throw new IllegalArgumentException("Every first-occupant grant must have its own original address");
+        }
+        return new PaimonFirstReadProvisioning(input, first.catalog, first.schema, first.table, first.nativeFingerprint, null, List.of(second));
+    }
+
+    /** The operator declares a private OSS catalog; no public serving handle is opened. */
+    static PaimonFirstReadProvisioning privateOss(PaimonQualificationCatalog input, String createTable,
+            String insert, UUID writer, java.util.Map<String, String> properties) {
+        var createRequest = new org.pangrova.common.client.query.SubmitQueryRequest(createTable, properties);
+        var writeRequest = new org.pangrova.common.client.query.SubmitQueryRequest(insert, properties);
+        var request = new PrivateRequest(
+                org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.request(createRequest), writer,
+                org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.request(writeRequest));
+        return statement(input, createTable, request);
+    }
+
+    private static PaimonFirstReadProvisioning statement(PaimonQualificationCatalog input, String createTable,
+            PrivateRequest privateCreate) {
+        var nativeTable = nativeTable(input, createTable, privateCreate);
+        var catalog = new CatalogDescriptor(input.name(), CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                input.properties(), "", Set.of(ProcessSecurityAuthority.TENANT), UUID.randomUUID().toString(), 1,
+                privateCreate == null ? CatalogDeploymentUse.SERVING : CatalogDeploymentUse.PRIVATE_RETAINED_METADATA, new PaimonConnectorFactory().storageContract());
+        return new PaimonFirstReadProvisioning(input, catalog, nativeTable.namespace(), nativeTable.table(), nativeTable.fingerprint(), privateCreate, List.of());
+    }
+
+    private static Extra nativeTable(PaimonQualificationCatalog input, String createTable, PrivateRequest privateCreate) {
         var statement = new AntlrSqlParser().parse(createTable);
         if (!(statement instanceof CreateTableStatement create) || create.tableName().parts().size() != 3
                 || !create.tableName().parts().get(0).equals(input.name())) {
@@ -43,13 +80,12 @@ record PaimonFirstReadProvisioning(PaimonQualificationCatalog input, CatalogDesc
         var name = new SchemaTableName(create.tableName().parts().get(1), create.tableName().parts().get(2));
         var definition = TableDeclarationCompiler.compile(name, create);
         String root = input.properties().get("warehouse");
-        if (!root.startsWith("s3://")) throw new IllegalArgumentException("This provisioned source is S3 only");
+        if (privateCreate == null ? !root.startsWith("s3://") : !root.startsWith("oss://")) {
+            throw new IllegalArgumentException("The physical provider differs from the explicitly provisioned Paimon source");
+        }
         var fingerprint = new PaimonSdkCatalogFormat().initialSchema(definition, root + "/"
                 + name.schema() + "/" + name.table()).fingerprint();
-        var catalog = new CatalogDescriptor(input.name(), CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                input.properties(), "", Set.of(ProcessSecurityAuthority.TENANT), UUID.randomUUID().toString(), 1,
-                CatalogDeploymentUse.SERVING, new PaimonConnectorFactory().storageContract());
-        return new PaimonFirstReadProvisioning(input, catalog, name.schema(), name.table(), fingerprint);
+        return new Extra(name.schema(), name.table(), fingerprint);
     }
 
     /** Transfer callbacks execute after the independent Meta peer has actually entered its provider operation. */
@@ -67,6 +103,15 @@ record PaimonFirstReadProvisioning(PaimonQualificationCatalog input, CatalogDesc
                     input.sql(), HexFormat.of().formatHex(CatalogDeploymentFingerprint.checksum(catalog.sourceDeclaration())
                             .getDigest().toByteArray()))) out.writeUTF(text);
             var contract = catalog.storageContract();
+            out.writeByte(extra.size());
+            for (var member : extra) {
+                out.writeUTF(member.namespace()); out.writeUTF(member.table()); out.writeUTF(member.fingerprint());
+            }
+            out.writeBoolean(privateCreateRequest != null);
+            if (privateCreateRequest != null) {
+                out.writeUTF(privateCreateRequest.createDigest()); out.writeUTF(privateCreateRequest.writer().toString());
+                out.writeUTF(privateCreateRequest.writeDigest());
+            }
             out.writeInt(contract.revision());
             for (var route : List.of(WarehouseRoute.S3, WarehouseRoute.OSS, WarehouseRoute.OTHER)) {
                 out.writeUTF(contract.routes().get(route).name());

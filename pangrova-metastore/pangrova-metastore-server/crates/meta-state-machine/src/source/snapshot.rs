@@ -645,6 +645,56 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                         }
                     }
                 }
+                AclCell::PrivatePaimonCatalog(slot) => {
+                    let AclCell::AuthorizationRevision(rev) = self.acl(AclIdentity::AuthorizationRevision)? else { return Err(err("missing private catalog grant revision")); };
+                    if slot.auth_revision > rev { return Err(err("future private catalog grant")); }
+                    if slot.auth_revision == rev {
+                        self.acl(AclIdentity::Membership(slot.tenant.clone(),slot.operator.clone()))?;
+                        let AclCell::DirectRoles(actor) = self.acl(AclIdentity::DirectRoles(slot.operator.clone()))? else {
+                            return Err(err("missing private catalog subject"));
+                        };
+                        if slot.roles != actor.roles { return Err(err("private catalog operator roles changed")); }
+                    }
+                }
+                AclCell::PrivatePaimon(slot) => {
+                    use meta_protocol::{journal::{acceptance::{query_acceptance_key, QueryJournalRecord},provider::MAX_JOURNAL_EVENT_BYTES},
+                        source::{catalog::{catalog_revision_key, CatalogCell}, paimon::{schema_key, PaimonCell},
+                        query::{admission_key, OriginalQueryAdmission}}};
+                    let AclCell::AuthorizationRevision(current) = self.acl(AclIdentity::AuthorizationRevision)? else {
+                        return Err(err("missing private Paimon authorization revision"));
+                    };
+                    if slot.authorization_revision > current { return Err(err("future private Paimon enrollment")); }
+                    if slot.authorization_revision == current {
+                        self.acl(AclIdentity::Membership(slot.table.tenant.clone(), slot.principal.clone()))?;
+                        let AclCell::DirectRoles(roles) = self.acl(AclIdentity::DirectRoles(slot.principal.clone()))? else {
+                            return Err(err("missing private Paimon enrollment subject"));
+                        };
+                        if roles.roles != slot.roles { return Err(err("private Paimon enrollment subject changed")); }
+                    }
+                    if let Some((uuid, schema, accepted)) = slot.claimed {
+                        let SourceCell::Paimon(bound) = self.source(schema_key(self.generation, uuid).map_err(err)?)? else {
+                            return Err(err("missing privately registered Paimon schema"));
+                        };
+                        let PaimonCell::Schema(d, _, _) = *bound else { return Err(err("wrong private Paimon registration")); };
+                        let history = catalog_revision_key(self.generation, &slot.table.catalog, &slot.incarnation, slot.catalog_revision).map_err(err)?;
+                        let (_, CatalogCell::Revision(history)) = CatalogCell::decode(&self.raw(&history)?).map_err(err)? else {
+                            return Err(err("missing private Paimon descriptor history"));
+                        };
+                        let query = admission_key(self.generation, d.execution_id.as_bytes()).map_err(err)?;
+                        let (_, original) = OriginalQueryAdmission::decode(&self.raw(&query)?).map_err(err)?;
+                        let key = query_acceptance_key(self.generation, &d.execution_id).map_err(err)?;
+                        let (_, journal) = QueryJournalRecord::decode(&self.raw(&key)?, MAX_JOURNAL_EVENT_BYTES).map_err(err)?;
+                        journal.require_at(self.applied_log).map_err(err)?;
+                        journal.require_original_admission(&original).map_err(err)?;
+                        if d.uuid != uuid || d.schema_sha256 != schema || d.fingerprint != slot.schema_fingerprint || d.table != slot.table
+                            || d.incarnation != slot.incarnation || d.owner != slot.principal || d.catalog_revision != slot.catalog_revision
+                            || d.identity().require_private_paimon_projection(&history, &history).is_err()
+                            || original.owner.principal != slot.principal || original.owner.tenant != slot.table.tenant
+                            || original.raw_request_fingerprint != slot.raw_request
+                            || !journal.accepted().is_some_and(|v| v.accepted.acceptance_sha256 == accepted)
+                        { return Err(err("private Paimon enrollment differs from its original statement, schema or actor")); }
+                    }
+                }
                 AclCell::IcebergRead(_) | AclCell::PaimonRead(_) => {
                     if let AclCell::PaimonRead(p) = cell {
                         if let Some((uuid, digest)) = p.claimed {
@@ -1043,6 +1093,17 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     || w.base_head_revision > head.revision()
                 {
                     return Err(err("managed format journal revision/head mismatch"));
+                }
+                if w.format == ManagedFormat::Iceberg
+                    && matches!(&j.phase, ManagedFormatJournalPhase::Prepared(_)
+                        | ManagedFormatJournalPhase::Accepted { .. })
+                {
+                    let key = meta_protocol::source::publication::iceberg_membership_archive_key(
+                        self.generation, w).map_err(err)?;
+                    let SourceCell::IcebergMembershipArchive(custody) = self.source(key)? else {
+                        return Err(err("prepared Iceberg journal lacks original membership archive custody"));
+                    };
+                    custody.require_journal(j).map_err(err)?;
                 }
                 let SourceRelativeValue::Admission(a) = self.related(
                     meta_protocol::source::query::admission_key(
@@ -2323,6 +2384,18 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
                 model.digest().map_err(err)?;
             }
+            SourceRelativeValue::Source(SourceCell::IcebergMembershipArchive(custody)) => {
+                let key = meta_protocol::source::publication::original_journal_key(
+                    self.generation, &custody.write.owner.execution_id).map_err(err)?;
+                let SourceCell::ManagedFormatJournal(journal) = self.source(key)? else {
+                    return Err(err("Iceberg membership archive lacks its original SDK journal"));
+                };
+                if custody.current_applied().index != record.revision {
+                    return Err(err("Iceberg membership archive applied cut differs"));
+                }
+                custody.require_journal(&journal).map_err(err)?;
+                self.native_slot_actor_history(&custody.write, &custody.slot)?;
+            }
             SourceRelativeValue::Source(SourceCell::NativeOriginInspection(row)) => {
                 let origin=row.original.read_original_plan().ok_or_else(||err("not an original reservation"))?;
                 let plan=&row.original.qualification;
@@ -3036,6 +3109,14 @@ impl SourceSnapshotProof {
                         self.native_highwater = self.native_highwater.max(seq);
                     }
                 }
+            }
+            SourceRelativeValue::Source(SourceCell::IcebergMembershipArchive(custody)) => {
+                let sequence = custody.slot.plan.reservation.sequence().map_err(err)?
+                    .ok_or_else(|| err("membership archive lacks its issued sequence"))?;
+                if !self.native_active_sequences.insert(sequence) {
+                    return Err(err("duplicate private membership archive sequence"));
+                }
+                self.native_highwater = self.native_highwater.max(sequence);
             }
             SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j)) => {
                 self.native_highwater = self

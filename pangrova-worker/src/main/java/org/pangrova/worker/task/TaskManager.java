@@ -127,6 +127,12 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     volatile TaskStatusReporter autoFinishReporter;
 
     private volatile org.pangrova.worker.task.admission.MaterializationReadVerifier materializationReadVerifier;
+    private volatile org.pangrova.worker.task.admission.MaterializationEmptyVerifier materializationEmptyVerifier;
+    public synchronized void installMaterializationEmptyVerifier(
+            org.pangrova.worker.task.admission.MaterializationEmptyVerifier verifier) {
+        if (materializationEmptyVerifier!=null) throw new IllegalStateException("Materialization empty verifier installed twice");
+        materializationEmptyVerifier=java.util.Objects.requireNonNull(verifier);
+    }
 
     public synchronized void installMaterializationReadVerifier(
             org.pangrova.worker.task.admission.MaterializationReadVerifier verifier) {
@@ -405,7 +411,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                     "Private published generation requires its original reader pin");
         }
         if (org.pangrova.protocol.catalog.MaterializationTaskContract.isPrivateOutput(task)
-                != approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
+                != org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Private generation requires its original materialization approval");
         }
@@ -480,7 +486,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = writes.verifyPaimonWrite(seal, approval);
-        } else if (approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
+        } else if (org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval)) {
             if (!(authority instanceof TaskAdmissionAuthority.Materialization writes)
                     || request.copySourceRead() != null) {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
@@ -490,6 +496,9 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = writes.verifyMaterialization(seal, approval);
+            if (approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+                verifyMaterializationEmptyOriginal(task,approval,seal,writes,proof);
+            }
         } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.IcebergWrite writes)
                     || request.copySourceRead() != null) {
@@ -553,7 +562,9 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                         "Iceberg approvals require an independent Meta authority");
             }
-            var seal = IcebergReadTaskContract.require(task, approval);
+            var seal = approval.startsWith(SubmitTaskRequest.NATIVE_ANN_PREFIX)
+                    ? org.pangrova.protocol.catalog.NativeAnnTaskEvidence.require(task, approval)
+                    : IcebergReadTaskContract.require(task, approval);
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = reads.verifyIceberg(seal, approval);
@@ -573,10 +584,15 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Materialization original membership is private to its selected reader");
         }
+        if (proof!=null && proof.materializationEmptyDeclaration().isPresent()
+                != approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Unexpected original empty materialization evidence");
+        }
         if (proof != null && proof.writeHead().isPresent()
                 != (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
                     || approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)
-                    || approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX))) {
+                    || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval))) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Worker metadata evidence differs from the selected task purpose");
         }
@@ -696,6 +712,15 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         }
         metaTaskAdmissionAuthority = authority;
         admissionFences.requireHandshake();
+    }
+
+    /** Called only after this process's Native SDK returned a canonical GENESIS producer/observer result. */
+    public void recordNativeStageResult(org.pangrova.protocol.v2.LanceBlobStageControlRequest stage, String invocation,
+            int action, Integer ordinal, com.google.protobuf.ByteString bytes) {
+        var authority = metaTaskAdmissionAuthority;
+        if (authority == null) return; // Independent non-Meta qualification tool has no Meta mutation.
+        if (!(authority instanceof OriginalSourceTerminal original)) throw new IllegalStateException("Original stage result authority unavailable");
+        original.nativeStageResult(stage, invocation, action, ordinal, bytes);
     }
 
     /** Reports whether this Worker admits tasks through the Meta selection proof. */
@@ -933,6 +958,50 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
      * exercise the heartbeat path.
      */
     /** Re-select and independently verify the original MRD again at the actual Native dispatch boundary. */
+    /** Repeat the actual original source proof at the Native boundary as well as admission. */
+    public void requireOriginalMaterializationEmpty(SubmitTaskRequest request) {
+        var task=request.taskRequest();
+        var approval=request.taskApproval();
+        if (!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.Materialization writes)
+                || !approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original empty authority");
+        }
+        var seal=org.pangrova.protocol.catalog.MaterializationTaskContract.require(task,approval);
+        verifyWorkerExecutionIdentity(task.getAttempt());
+        verifyAdmissionDeadline(task.getDeadlineEpochMs());
+        var proof=writes.verifyMaterialization(seal,approval);
+        verifyMaterializationEmptyOriginal(task,approval,seal,writes,proof);
+    }
+
+    private void verifyMaterializationEmptyOriginal(TaskRequest task,com.google.protobuf.ByteString approval,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,
+            TaskAdmissionAuthority.Materialization writes,TaskAdmissionProof proof) {
+        var verifier=materializationEmptyVerifier;
+        if (verifier==null || proof==null || proof.materializationEmptyDeclaration().isEmpty()) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No original empty materialization verifier");
+        }
+        var evidence=proof.materializationEmptyDeclaration().orElseThrow();
+        Runnable guard=()-> {
+            proof.requireFresh();
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            var live=writes.verifyMaterialization(seal,approval);
+            live.requireFresh();
+            if (!live.materializationEmptyDeclaration().filter(evidence::equals).isPresent()
+                    || live.originalControlEpoch()!=proof.originalControlEpoch()
+                    || !live.writeHead().equals(proof.writeHead())) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Empty source or output authority changed");
+            }
+        };
+        try{
+            guard.run();
+            verifier.verify(task,approval,evidence,guard);
+            guard.run();
+        }catch(java.io.IOException failure){
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Cannot verify original empty Iceberg provider data",failure);
+        }
+    }
+
     public void requireOriginalMaterializationRead(SubmitTaskRequest request) {
         var task = request.taskRequest();
         var approval = request.taskApproval();

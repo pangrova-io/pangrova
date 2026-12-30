@@ -435,7 +435,7 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
         vec![SourceCell::TaskPlan(plan.clone())]
     );
     let issue = tc(
-        SourceTaskAction::Issue { task: task.clone() },
+        SourceTaskAction::Issue { task: Box::new(task.clone()) },
         [25; 32],
         b"issue",
     );
@@ -568,6 +568,7 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
         action: SourcePrepareAction::Allocate,
     };
     let prepare = CurrentSourcePrepare {
+        observed_genesis_stage:None,
         empty_declaration: None,
         route: &route,
         execution_route: &source.execution_route,

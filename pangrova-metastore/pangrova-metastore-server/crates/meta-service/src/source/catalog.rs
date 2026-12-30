@@ -161,6 +161,28 @@ pub(super) async fn read_managed_iceberg(
             }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
             return Ok(Response::new(response));
         }
+        Query::OrdinaryIcebergPreparation(raw) => {
+            let page=meta_protocol::managed::iceberg::OrdinaryAppendPreparation::decode(&raw).map_err(|_|invalid("ordinary Iceberg preparation"))?;
+            let scope=&page.owner.write.scope;
+            if scope.target.tenant!=w.tenant||scope.principal!=w.principal||scope.target.catalog!=w.catalog
+                ||page.owner.write.owner.coordinator_certificate_sha256!=certificate {
+                return Err(invalid("ordinary Iceberg append identity"));
+            }
+            let name=scope.target.catalog.clone();let inc=scope.target.catalog_incarnation.clone();let rev=scope.catalog_revision;
+            let response=async{
+                let deadline=ReadDeadline::for_request(service.clock.as_ref(),absolute)?;
+                let v=service.root.read_ordinary_iceberg_preparation(target,page,certificate,deadline,service.clock.clone()).await?;
+                let response=wire::ReadManagedIcebergCatalogResponse{result:Some(R::Observation(wire::ManagedIcebergCatalogObservation{
+                    route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),
+                    observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                    catalog:name,catalog_incarnation:inc,catalog_revision:rev,present:true,ordinary_iceberg_preparation:Some(v.value.exact),
+                    ..Default::default()
+                }))};
+                if prost::Message::encoded_len(&response)>MAX_MANAGED_ICEBERG_RESPONSE_BYTES{return Err(ReadFailure::Unavailable)}
+                v.publication.check(service.clock.as_ref())?;Ok(response)
+            }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
+            return Ok(Response::new(response));
+        }
         Query::ListNamespaces(_) => Q::ListNamespaces,
         Query::VisibleNamespaces(v) => Q::VisibleNamespaces {
             authorization_revision: revision(v.authorization_revision)?,
@@ -187,6 +209,7 @@ pub(super) async fn read_managed_iceberg(
             Q::TableById { table_uuid }
         }
         Query::PaimonSchema(v) if v.query_reader.is_some() => {
+            if !v.private_dataset_owner.is_empty() || !v.private_issuer_query_id.is_empty() { return Err(invalid("ambiguous Paimon owner")); }
             let raw = v.query_reader.ok_or_else(|| invalid("missing Paimon foreground reader"))?;
             if !v.for_read || v.for_append || v.for_alter || v.retained_snapshot != 0
                 || raw.pin_revision == 0 || raw.pin_revision > i64::MAX as u64 {
@@ -207,10 +230,9 @@ pub(super) async fn read_managed_iceberg(
             } else { Purpose::Dataset(request.snapshot) };
             Q::PaimonReader { request: Box::new(request), revision: raw.pin_revision, pin, purpose }
         }
-        Query::PaimonSchema(v) => Q::PaimonSchema {
-            namespace: namespace(v.namespace)?,
-            table: namespace(v.table)?,
-            purpose: if let Some(page) = v.publication {
+        Query::PaimonSchema(v) => {
+            let (namespace, table) = (namespace(v.namespace)?, namespace(v.table)?);
+            let purpose = if let Some(page) = v.publication {
                 if v.for_alter || v.for_append || v.for_read != (v.retained_snapshot != 0)
                     || v.retained_snapshot > i64::MAX as u64 || page.authorization_revision == 0 {
                     return Err(invalid("ambiguous Paimon publication request"));
@@ -241,8 +263,21 @@ pub(super) async fn read_managed_iceberg(
                     (false, false, true) => Purpose::Read,
                     _ => return Err(invalid("ambiguous Paimon schema purpose")),
                 }
-            },
-        },
+            };
+            if !v.private_issuer_query_id.is_empty() {
+                if !v.private_dataset_owner.is_empty() || v.private_issuer_query_id.len() != 36
+                    || purpose != Purpose::Append { return Err(invalid("invalid private Paimon issuer")); }
+                Q::PaimonPrivateWriter { namespace, table, query_id: v.private_issuer_query_id }
+            } else if v.private_dataset_owner.is_empty() {
+                Q::PaimonSchema { namespace, table, purpose }
+            } else {
+                if v.private_dataset_owner.len() > 128 || !matches!(purpose,
+                    Purpose::Dataset(_) | Purpose::Publication { retained: Some(_), .. }) {
+                    return Err(invalid("invalid private Paimon Dataset selection"));
+                }
+                Q::PaimonPrivateDataset { namespace, table, purpose, owner: v.private_dataset_owner }
+            }
+        }
         Query::Table(v) => {
             if v.namespace.is_empty()
                 || v.namespace.len() > identifier
@@ -332,6 +367,7 @@ pub(super) async fn read_managed_iceberg(
                 observed_at: Some(wire_time(v.observed)),
                 observation_expires_at: Some(wire_time(v.expires_at)),
                 ordinary_iceberg_append: None,
+                ordinary_iceberg_preparation: None,
                 catalog: value.catalog.clone(),
                 catalog_incarnation: value.catalog_incarnation.clone(),
                 catalog_revision: value.catalog_revision,

@@ -36,6 +36,20 @@ public final class TaskInfo {
     private final TaskCleanupRetry cleanupRetry = new TaskCleanupRetry();
     private final TaskNativeCreation nativeCreation = new TaskNativeCreation();
     private final TaskTerminalPublication terminalPublication = new TaskTerminalPublication();
+    private org.pangrova.protocol.rest.task.TaskStatusReport originalTerminalEvidence;
+    private Runnable retainedOriginalTerminal;
+
+    /** One immutable attempt/sequence; retries can never reconstruct another successful Worker report. */
+    synchronized Runnable originalTerminal(OriginalSourceTerminal owner,
+            org.pangrova.protocol.rest.task.TaskStatusReport report) {
+        if (retainedOriginalTerminal == null) {
+            retainedOriginalTerminal = java.util.Objects.requireNonNull(owner.retain(request.taskRequest(), report));
+            originalTerminalEvidence = report;
+        } else if (originalTerminalEvidence != report && !originalTerminalEvidence.equals(report)) {
+            throw new IllegalStateException("Original terminal evidence changed before delivery");
+        }
+        return retainedOriginalTerminal;
+    }
     @org.pangrova.common.concurrency.GuardedBy("this")
     private TaskResultRelease resultRelease;
 

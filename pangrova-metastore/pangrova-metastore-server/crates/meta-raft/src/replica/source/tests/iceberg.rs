@@ -2129,7 +2129,7 @@ fn install_internal_names(db: &GroupDb, fixture: &Fixture) {
             revision: 1,
         },
     ))];
-    for (name, uuid) in [("__PG_MAT_hidden", 5), ("__pg_dt_hidden", 6)] {
+    for (name, uuid) in [("__PANGROVA_MAT_hidden", 5), ("__pg_dt_hidden", 6)] {
         let location = format!("/warehouse/lake/raw/{name}");
         let table = ManagedIcebergTable {
             tenant: "tenant-a".into(),
@@ -2222,7 +2222,7 @@ async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reop
     }
     for (table, uuid) in [
         ("orders", 4),
-        ("__PG_MAT_hidden", 5),
+        ("__PANGROVA_MAT_hidden", 5),
         ("__pg_dt_hidden", 6),
         ("events", 7),
     ] {

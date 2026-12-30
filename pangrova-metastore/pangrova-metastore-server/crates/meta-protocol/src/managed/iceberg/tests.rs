@@ -715,7 +715,7 @@ fn table_names_require_a_public_parent_and_exclude_both_internal_prefixes() {
         names: vec!["orders".into()],
     };
     view.validate().unwrap();
-    for name in ["__PG_MAT_42", "__pg_dt_01", "__Pg_Dt_", ""] {
+    for name in ["__PANGROVA_MAT_42", "__pg_dt_01", "__Pg_Dt_", ""] {
         view.names[0] = name.into();
         assert!(view.validate().is_err());
     }

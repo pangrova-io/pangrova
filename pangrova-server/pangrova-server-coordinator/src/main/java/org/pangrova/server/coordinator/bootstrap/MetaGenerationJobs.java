@@ -39,8 +39,15 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
     private static final Duration BUDGET = Duration.ofSeconds(10);
     private final Supplier<CoordinatorMetaRuntime> runtime;
 
+    private final MetaDatasetExportDispatch datasetDispatch;
+
     MetaGenerationJobs(Supplier<CoordinatorMetaRuntime> runtime) {
+        this(runtime, null);
+    }
+
+    MetaGenerationJobs(Supplier<CoordinatorMetaRuntime> runtime, MetaDatasetExportDispatch datasetDispatch) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
+        this.datasetDispatch = datasetDispatch;
     }
 
     void requireSubmitted(GenerationClient.Submission expected) {
@@ -164,19 +171,23 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         var client = runtime.get().generationJobs();
         return client.work(tenant, job, deadline, workflow).map(work -> {
             var original = restore(work.original()).job();
-            if (work.publication().isEmpty() && work.cancelled().isEmpty()) return original;
+            var reported = work.reported();
+            if (work.publication().isEmpty() && work.cancelled().isEmpty() && reported.isEmpty()) return original;
             var receipt = work.publication().map(ignored -> replayPublished(client, work, deadline, workflow));
             var proof = work.publication();
+            var state = proof.isPresent() ? GenerationJobState.PUBLISHED : work.cancelled().isPresent()
+                    ? GenerationJobState.CANCELLED : reported.orElseThrow().completed() == original.expectedPages()
+                    ? GenerationJobState.READY_TO_PUBLISH : GenerationJobState.RUNNING;
             return new GenerationJob(original.tenantId(), original.jobId(), original.artifactId(), original.artifactType(),
                     original.stagingGeneration(), original.sourceId(), original.sourceSnapshot(), original.executionKind(),
                     original.dependencySet(), original.emptyPartitionPolicy(), original.stagingUri(), original.formatId(),
                     original.formatMajor(), original.formatMinor(), original.schemaSha256(), original.writerBuildId(),
                     original.encryptionKeyRef(), original.idempotencyKey(), original.expectedPages(),
-                    receipt.map(v -> v.reports().size()).orElse(0),
-                    proof.isPresent() ? GenerationJobState.PUBLISHED : GenerationJobState.CANCELLED,
+                    receipt.map(v -> v.reports().size()).orElseGet(() -> reported.map(GenerationClient.ReportedProgress::completed).orElse(0)),
+                    state,
                     proof.map(GenerationClient.Publication::revision).orElse(0L), original.publicationExpectedUpdatedAt(),
                     original.createdAt(), proof.map(GenerationClient.Publication::publishedAt)
-                            .orElseGet(() -> work.cancelled().orElseThrow()));
+                            .orElseGet(() -> work.cancelled().orElseGet(() -> reported.orElseThrow().lastCompletedAt())));
         });
     }
 
@@ -339,9 +350,15 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         if (!GenerationExecutionOwner.from(current).equals(GenerationExecutionOwner.from(lease.executionAnchor()))) {
             throw new IllegalStateException("Generation execution is fenced");
         }
+        var stage = dispatch.stageGraph().requireStage(lease.stageId());
+        var publications = stage.template().publicationReads().isEmpty()
+                ? java.util.Map.<org.pangrova.generation.api.graph.template.GenerationStageTemplate.PublicationRead,
+                        org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput>of()
+                : Objects.requireNonNull(datasetDispatch, "No original Dataset publication authority configured")
+                        .prepare(active, original, lease, deadline, workflow);
         var authority = new Current(dispatch, lease.executionAnchor(), grant.roles());
         return prepare.apply(new org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore
-                .PreparedPartition(authority, original.job(), lease, java.util.Map.of(), List.of(), List.of()));
+                .PreparedPartition(authority, original.job(), lease, publications, List.of(), List.of()));
     }
 
     private static Instant expiry(ExecutionAnchor anchor, Duration duration, Instant now) {
@@ -440,9 +457,16 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         if (dispatch.stageGraph().stages().stream().mapToLong(stage -> stage.parallelism()).sum() != pages.size()) {
             throw new IllegalArgumentException("Generation requires every partition of its frozen stage graph");
         }
+        // Validate the exact source allocated to each persisted page before its first Meta write.
+        // A gather input is not a local scan of the terminal partition.
+        boolean tabularExport = export && org.pangrova.generation.api.constants.GenerationOutputTypeIds.TABULAR_EXPORT
+                .equals(job.artifactType());
+        var allocation = tabularExport ? org.pangrova.generation.codec.execution.GenerationSourceAllocation.of(job) : null;
+        if (allocation != null) allocation.requireVectorCoverage(dispatch.stageGraph());
         var byId = pages.stream().collect(Collectors.toUnmodifiableMap(GenerationPage::pageId, Function.identity()));
         for (var page : pages) {
             var stage = dispatch.stageGraph().requireStage(page.stageId());
+            if (allocation != null) allocation.decode(page.splits(), stage.sourceKeys(), false);
             if (!job.jobId().equals(page.jobId()) || stage.pageKind() != page.kind()
                     || page.partitionId() >= stage.parallelism()
                     || !byId.keySet().containsAll(page.dependencyPageIds())

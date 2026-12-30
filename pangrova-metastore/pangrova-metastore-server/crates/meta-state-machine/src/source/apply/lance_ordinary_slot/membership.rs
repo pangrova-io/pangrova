@@ -60,7 +60,10 @@ pub(in crate::source::apply) fn accepted_members(
     }
     let mut seen = std::collections::BTreeSet::new();
     Ok((!selected.exhausted
-        && !members.is_empty()
+        // Only the exact writer's pinned original may attest a real empty publication.
+        // The loop above proved every elected zero-row sidecar, the SQL journal, and the positive manifest.
+        // Compaction (no original writer) must still have material to compact.
+        && (!members.is_empty() || (rows == 0 && writer.is_some()))
         && rows == head.rows
         && previous.as_ref() == head.ordinary.as_deref()
         && members.iter().all(|file| seen.insert(file.object_key.clone())))

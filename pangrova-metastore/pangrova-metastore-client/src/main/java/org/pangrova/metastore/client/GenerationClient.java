@@ -152,6 +152,14 @@ public final class GenerationClient {
     public NativeIndexReader.Held retainNativeIndex(NativeIndexReader.Request request,Instant end,MetaCallDeadline workflow) throws IOException {
         if (!certificate.equals(ByteString.copyFrom(digestBytes(request.owner().coordinatorCertificate())))) throw invalid("Foreign index reader certificate");
         long at=mutate(encode(out->{out.writeByte(12);out.write(request.body());}),end,workflow);
+        return heldNativeIndex(request,at,end,workflow);
+    }
+    /** A physical dispatch may only reopen already committed holds. It is never a new issuer. */
+    public NativeIndexReader.Held heldNativeIndex(NativeIndexReader.Request request,Instant end,MetaCallDeadline workflow) throws IOException {
+        return heldNativeIndex(request,0,end,workflow);
+    }
+    private NativeIndexReader.Held heldNativeIndex(NativeIndexReader.Request request,long at,Instant end,MetaCallDeadline workflow) throws IOException {
+        if (!certificate.equals(ByteString.copyFrom(digestBytes(request.owner().coordinatorCertificate())))) throw invalid("Foreign index reader certificate");
         var page=read(ReadGenerationRequest.newBuilder().setNativeIndexReader(request.selection(-1)),end,workflow);
         if (page.getNativeIndexReader().isEmpty()||!page.hasOriginal()||page.hasCompletion()||page.hasGrant()||page.hasNext()||page.hasNextPage()
                 || page.getCandidatesCount()!=0||page.getApplied().getIndex()<at) throw invalid("Original index retention is unavailable");
@@ -380,9 +388,31 @@ public final class GenerationClient {
         }
     }
 
+    /** A committed native report cohort. It is deliberately not a publication. */
+    public record ReportedProgress(int completed, int expected, long revision, Instant lastCompletedAt) {
+        public ReportedProgress {
+            if (completed < 1 || expected < completed || revision < 1 || lastCompletedAt == null) {
+                throw invalid("Invalid reported generation cohort");
+            }
+        }
+    }
+
     public record Work(Submission original, Optional<Integer> nextPage, Optional<Publication> publication,
-            Optional<Grant> grant, Optional<Instant> cancelled, Optional<GeneratedSourceHold> generatedHold) {
+            Optional<Grant> grant, Optional<Instant> cancelled, Optional<GeneratedSourceHold> generatedHold,
+            Optional<ReportedProgress> reported) {
+        public Work(Submission original, Optional<Integer> nextPage, Optional<Publication> publication,
+                Optional<Grant> grant, Optional<Instant> cancelled, Optional<GeneratedSourceHold> generatedHold) {
+            this(original, nextPage, publication, grant, cancelled, generatedHold, Optional.empty());
+        }
         public Work {
+            reported.ifPresent(r -> {
+                if (publication.isPresent() || cancelled.isPresent() || grant.isEmpty()
+                        || !original.executionKind().equals("EXPORT") || !original.artifactType().equals("TABULAR_EXPORT")
+                        || r.expected() != original.pages().size() || r.expected() != firstStage(original).size()
+                        || r.completed() == r.expected() && nextPage.isPresent()) {
+                    throw invalid("Report cohort does not match the exact export");
+                }
+            });
             if (original.idempotency().startsWith(GeneratedAppendAdmission.PREFIX) != generatedHold.isPresent()
                     || generatedHold.filter(p -> p.phase() != GeneratedSourceHold.Phase.PINNED).isPresent()
                     && (nextPage.isPresent() || grant.isPresent())) throw invalid("Unconfirmed generated source hold");
@@ -603,12 +633,21 @@ public final class GenerationClient {
                     HexFormat.of().formatHex(proof.getReportsSha256().toByteArray()),
                     MetaWireCodec.decodeInstant(proof.getPublishedAt()), proof.getRevision()));
         }
+        Optional<ReportedProgress> reported = Optional.empty();
+        if (page.hasReportedProgress()) {
+            var progress = page.getReportedProgress();
+            if (job.isEmpty() || !progress.hasLastCompletedAt() || progress.getRevision() > page.getApplied().getIndex()) {
+                throw invalid("Unbound reported progress");
+            }
+            reported = Optional.of(new ReportedProgress(progress.getCompletedPages(), progress.getExpectedPages(),
+                    progress.getRevision(), MetaWireCodec.decodeInstant(progress.getLastCompletedAt())));
+        }
         return Optional.of(new Work(original, page.hasNextPage() ? Optional.of(page.getNextPage()) : Optional.empty(),
                 published, page.hasGrant() ? Optional.of(new Grant(page.getGrant().getAuthoritySha256(),
                         java.util.Set.copyOf(page.getGrant().getCurrentDirectRolesList()))) : Optional.empty(),
                 page.hasCancelledAt() ? Optional.of(MetaWireCodec.decodeInstant(page.getCancelledAt())) : Optional.empty(),
                 page.hasGeneratedSourceHold() ? Optional.of(GeneratedSourceHold.decode(page.getGeneratedSourceHold(), original,
-                        page.getApplied().getIndex())) : Optional.empty()));
+                        page.getApplied().getIndex())) : Optional.empty(), reported));
     }
 
     private GenerationObservation read(ReadGenerationRequest.Builder builder, Instant deadline,
@@ -622,10 +661,14 @@ public final class GenerationClient {
         }
         var page = response.getObservation();
         if ((page.hasGeneratedSourceHold() || page.hasCancelledAt() || page.hasGrant()) && (!(request.hasIdentity() || request.hasAppendTarget()) || !page.hasOriginal())
+                || page.hasReportedProgress() && (!request.hasIdentity() || !page.hasOriginal() || !page.hasGrant()
+                        || page.hasPublication() || page.hasCancelledAt())
                 || page.hasMultipart() && !request.hasMultipart()
                 || page.hasGeneratedPublication() && !request.hasGeneratedReader()
                 || !page.getNativeIndexReader().isEmpty() && !request.hasNativeIndexReader()
-                || page.hasCompletion() && !request.hasCompletion() && !request.hasGeneratedReader() && !request.hasNativeIndexReader()
+                || page.hasDatasetPublication() && !request.hasDatasetReader()
+                || page.hasCompletion() && !request.hasCompletion() && !request.hasGeneratedReader()
+                        && !request.hasNativeIndexReader() && !request.hasDatasetReader()
                 || page.hasPublication() && (!(request.hasIdentity() || request.hasAppendTarget()) || !page.hasOriginal())
                 || !request.equals(page.getSelection()) || !page.hasApplied() || !page.hasObservedAt()
                 || !page.hasObservationExpiresAt()) {

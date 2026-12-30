@@ -268,13 +268,19 @@ fn sparse_multipart_ledger_and_report_index_roundtrip() {
         memory: 1,
         total: 2,
         positions: BTreeSet::from([1]),
+        last_position: None,
     };
     assert!(!reported.ready());
+    let invalid = Cell {binding: binding.clone(), record: Record::Reported(evidence::Reported {
+        last_position: Some(0), ..reported.clone()
+    })};
+    assert!(invalid.append(&mut Vec::new()).is_err());
     assert!(!reported.positions.insert(1));
     assert!(reported.positions.insert(0));
     assert!(reported.ready());
     for record in [
-        Record::Reported(reported),
+        Record::Reported(reported.clone()), // historical set-only codec
+        Record::Reported(evidence::Reported { last_position: Some(0), ..reported.clone() }),
         Record::Multipart(0, Entry::Page(ledger)),
     ] {
         let cell = Cell {

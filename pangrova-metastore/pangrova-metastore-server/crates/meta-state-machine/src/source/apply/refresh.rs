@@ -54,11 +54,26 @@ pub(super) fn authorize_seed(
     if subject.principal != actor.principal
         || subject.tenant != actor.tenant
         || subject.query_operation_id != query.as_bytes()
-        || subject.statement_sha256 != refresh.statement_sha256().map_err(err)?
+        || subject.statement_sha256 != refresh.subject_statement_sha256().map_err(err)?
     {
         return Ok(None);
     }
-    let Some(auth) = statement::authorize_refresh(selected, refresh, subject, route, now, provider)? else {
+    if refresh.bootstrap_create_sha256.is_some() {
+        let Some((at, Cell::Declared(row))) =
+            selected.table_cell(r.identity.key(selected.generation).map_err(err)?)?
+        else {
+            return Ok(None);
+        };
+        let Some(claim) = super::materialization::bootstrap(selected, &row)? else {
+            return Ok(None);
+        };
+        if at != claim.definition_revision || !claim.matches(refresh, &row) {
+            return Ok(None);
+        }
+    }
+    let Some(auth) =
+        statement::authorize_refresh(selected, refresh, subject, route, now, provider)?
+    else {
         return Ok(None);
     };
     let Some(owned) = load_acl(selected, &actor.tenant, &actor.principal)? else {
@@ -76,8 +91,16 @@ pub(super) fn authorize_seed(
         &r.identity.name.catalog,
         Some(&r.identity.name.schema),
         "CREATE_TABLE",
-    ) || !super::materialization::visible(selected, &r.identity, &acl, "ALTER")?
-    {
+    ) || !super::materialization::visible(
+        selected,
+        &r.identity,
+        &acl,
+        if refresh.bootstrap_create_sha256.is_some() {
+            "CREATE_TABLE"
+        } else {
+            "ALTER"
+        },
+    )? {
         return Ok(None);
     }
     Ok(Some(auth))
@@ -97,9 +120,9 @@ pub(super) fn active(
         return Err(conflict());
     }
     if let Some(schedule) = super::materialization::schedule(selected, &row)? {
-        if schedule.lease.as_ref().is_some_and(|lease|
-                lease.execution_id != refresh.request.owner.execution_id || lease.revoked)
-        {
+        if schedule.lease.as_ref().is_some_and(|lease| {
+            lease.execution_id != refresh.request.owner.execution_id || lease.revoked
+        }) {
             return Err(conflict());
         }
     }
@@ -256,6 +279,36 @@ pub(in crate::source) fn task_authority(
     Ok(Some((expires, Box::new(head))))
 }
 
+/// A no-input private task still needs the actual original ordinary empty
+/// declaration, exact immutable schema and the same confirmed output reservation.
+pub(in crate::source) fn empty_task_authority(
+    selected:&mut Selected<'_, '_>,owner:&meta_protocol::source::publication::DdlExecutionOwner,
+    tenant:&str,principal:&str,acceptance:[u8;32],empty:&meta_protocol::source::materialization::EmptyTaskSelection,
+    route:&MetaScopeRoute,now:InstantValue,provider:&rustls::crypto::CryptoProvider,
+)->io::Result<Option<(InstantValue,Box<crate::source::worker::IcebergWriteHead>,Vec<u8>)>>{
+    let key=refresh_key(selected.generation,&owner.execution_id).map_err(err)?;
+    let Some((revision,Cell::Refresh{original:refresh,..}))=selected.table_cell(key)? else {return Ok(None);};
+    let req=&refresh.request;
+    let [source]=req.identity.sources.as_slice() else {return Ok(None);};
+    if req.owner!=*owner || req.acceptance!=acceptance || req.revision!=empty.authorization_revision
+        || req.identity.catalog_revision!=empty.catalog_revision || refresh.operation_id().map_err(err)?!=empty.output.reservation
+        || refresh.prepared.table_uuid!=empty.output.table_uuid || source.table_uuid!=empty.source_uuid
+        || source.catalog!=empty.catalog || source.catalog_incarnation!=empty.catalog_incarnation
+        || source.schema!=empty.schema || source.table!=empty.table || refresh.source_heads.as_slice()!=[1] {
+        return Ok(None);
+    }
+    let Some(until)=current_seed(selected,&refresh,revision,route,now,provider)? else {return Ok(None);};
+    let request=empty.request(tenant,principal,owner.clone(),acceptance).map_err(err)?;
+    let Some(actual)=crate::source::read::select_empty_for_frozen_refresh(selected,&request,now,until)? else{return Ok(None);};
+    if !empty.admits(&actual) || selected.exhausted {return Ok(None);}
+    let evidence=empty.canonical_evidence(&actual).map_err(err)?;
+    let head=Box::new(crate::source::worker::IcebergWriteHead{
+        canonical_metadata_ref:refresh.metadata_reference().map_err(err)?,table_location:refresh.prepared.location.clone(),
+        metadata_location:refresh.prepared.metadata_location.clone(),format_version:refresh.prepared.format_version,
+    });
+    Ok(Some((actual.valid_through.min(until),head,evidence)))
+}
+
 /// Stage the SDK's first metadata version, never an ordinary DDL target. The enclosing
 /// transition owns the SQL admission, name, physical UUID, storage root and original receipt.
 pub(super) fn prepare(
@@ -334,9 +387,20 @@ impl Transition<'_> {
         if let Some(replay) = self.admit_ddl(selected)? {
             return Ok(replay);
         }
-        active(selected, &refresh.seed(), cmd.observed_at)?;
+        let declaration=active(selected, &refresh.seed(), cmd.observed_at)?;
+        let Some(schedule)=super::materialization::schedule(selected,&declaration)? else {return Err(conflict());};
+        let Some(admission)=selected.admission(refresh.request.owner.execution_id.as_bytes())? else{return Err(PlanError::Denied);};
+        use meta_protocol::source::materialization::history::{AttemptOrigin,Trigger};
+        let trigger=if refresh.bootstrap_create_sha256.is_some() {
+            Trigger::Creation
+        } else if matches!(admission.origin,meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(_)) {
+            Trigger::Scheduled
+        } else {
+            Trigger::Manual
+        };
+        let history_origin=Some(AttemptOrigin{definition_revision:schedule.definition_revision,trigger});
         let g = selected.generation;
-        let history = Attempt::selected(refresh, cmd.observed_at, None);
+        let history=Attempt::selected_origin(refresh,cmd.observed_at,None,history_origin);
         if selected
             .table_cell::<Cell>(history.key(g).map_err(err)?)?
             .is_some()
@@ -346,6 +410,7 @@ impl Transition<'_> {
         let entry = Cell::Refresh {
             original: Box::new(refresh.clone()),
             accepted_at: cmd.observed_at,
+            history_origin,
         };
         if selected
             .table_cell::<Cell>(entry.key(g).map_err(err)?)?
@@ -482,6 +547,7 @@ pub(super) fn publish(
         Cell::Refresh {
             original: refresh,
             accepted_at,
+            history_origin,
         },
     )) = selected.table_cell::<Cell>(key.clone())?
     else {
@@ -503,7 +569,8 @@ pub(super) fn publish(
     }
     let declaration = active(selected, &refresh.seed(), cmd.observed_at)?;
     let schedule = super::materialization::schedule(selected, &declaration)?;
-    let native_changes = native::plan_publication(selected, &refresh, permit, cmd, output, applied, provider)?;
+    let native_changes =
+        native::plan_publication(selected, &refresh, permit, cmd, output, applied, provider)?;
     let references = plan.references()?;
     let original = |raw: &[u8]| ImmutableObjectRef::decode(raw, 1024 * 1024).map_err(err);
     let mut next = declaration.clone();
@@ -514,13 +581,13 @@ pub(super) fn publish(
         revision: applied.index,
         published_at: cmd.observed_at,
     });
-    let before = Attempt::selected(&refresh, accepted_at, None);
+    let before = Attempt::selected_origin(&refresh, accepted_at, None,history_origin);
     let expected = before.key(g).map_err(err)?;
     if !matches!(selected.table_cell::<Cell>(expected)?,Some((at, Cell::Attempt(previous))) if at==frozen && *previous==before)
     {
         return Err(conflict());
     }
-    let completed = Attempt::selected(&refresh, accepted_at, Some(cmd.observed_at));
+    let completed = Attempt::selected_origin(&refresh, accepted_at, Some(cmd.observed_at),history_origin);
     let capture = Capture {
         refresh: *refresh,
         declaration: *declaration,
@@ -530,12 +597,14 @@ pub(super) fn publish(
         commit_fingerprint: permit.commit_fingerprint,
         applied,
         accepted_at,
+        history_origin,
         redo: original(&references.canonical_redo_ref)?,
         published_at: cmd.observed_at,
         proposal: original(&references.canonical_proposal_ref)?,
     };
     let revision = applied.index;
     let mut changes = native_changes;
+    super::materialization::revoke_bootstrap(selected, &capture.declaration, &mut changes)?;
     if let Some(schedule) = schedule {
         let request = &capture.refresh.request;
         let Some(admission) = selected.admission(request.owner.execution_id.as_bytes())? else {
@@ -607,7 +676,7 @@ mod tests {
         assert!(public_mutation(&rename("sales", "x", "sales", "y")));
         for (ns, name) in [
             (CANDIDATE_SCHEMA, "x"),
-            ("sales", "__pg_mat_f"),
+            ("sales", "__pangrova_mat_f"),
             ("sales", "__PG_DT_F"),
         ] {
             assert!(!public_mutation(&rename(ns, name, "sales", "y")));
@@ -641,7 +710,7 @@ mod tests {
             catalog_incarnation: "lake-1".into(),
             catalog_revision: 2,
             namespace: CANDIDATE_SCHEMA.into(),
-            table: format!("__pg_mat_{name}"),
+            table: format!("__pangrova_mat_{name}"),
             table_uuid: [uuid; 16],
             location: location.into(),
             metadata_location: format!("{location}/metadata/v1.json"),

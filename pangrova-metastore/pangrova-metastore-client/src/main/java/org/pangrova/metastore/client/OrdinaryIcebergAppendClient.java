@@ -97,7 +97,7 @@ public final class OrdinaryIcebergAppendClient extends SourceObjectTransfer<Ordi
         var result=MetaClient.unary(channel,READ,req,48*1024,workflow);
         var expires=ManagedCatalogObservation.require(route,result,s.catalog(),s.catalogIncarnation(),owner.write().catalogRevision(),deadline);
         var value=result.getObservation();
-        if (!value.getPresent()||!value.hasOrdinaryIcebergAppend()||value.hasPaimonSchema()||value.hasVisibleNamespaces()||value.hasVisibleTables()
+        if (!value.getPresent()||!value.hasOrdinaryIcebergAppend()||value.hasOrdinaryIcebergPreparation()||value.hasPaimonSchema()||value.hasVisibleNamespaces()||value.hasVisibleTables()
                 ||value.getNamespacesCount()!=0||value.getTablesCount()!=0||value.getOrdinaryIcebergAppend().size()>1024*1024) throw invalid("Foreign Iceberg slot projection");
         workflow.limit(expires);
         try(var in=new DataInputStream(value.getOrdinaryIcebergAppend().newInput())) {
@@ -118,6 +118,38 @@ public final class OrdinaryIcebergAppendClient extends SourceObjectTransfer<Ordi
             return List.copyOf(rows);
         }catch(IOException malformed){throw new IllegalArgumentException("Malformed private Iceberg slot observation",malformed);}
     }
+    /** Re-read only the private native preparation already verified under the same current SQL journal holder. */
+    public String prepared(Owner owner, String nextUri, TransferObject metadata, long sdkSnapshot, long sdkSequence,
+            String sdkMembershipSha256, Instant deadline, MetaCallDeadline workflow) {
+        if (sdkSnapshot < 1 || sdkSequence != 1 || owner.baseUri().equals(nextUri)
+                || metadata.revision().provider() != owner.base().revision().provider()
+                || !owner.base().revision().scopeSha256().equals(metadata.revision().scopeSha256())
+                || !metadata.revision().matchesLocation(nextUri,metadata.revision().sizeBytes())) {
+            throw invalid("Changed first native preparation");
+        }
+        byte[] query=SourceCatalogIntentCodec.encode(out -> {
+            out.writeByte(1);out.write(owner.body());text(out,nextUri,4096);metadata.encodeTo(out);
+            out.writeLong(sdkSnapshot);out.writeLong(sdkSequence);out.write(digestBytes(sdkMembershipSha256));
+        });
+        var s=owner.write().scope();workflow.limit(deadline);
+        var req=ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route).setTenant(s.tenant()).setPrincipal(s.principal())
+                .setCatalog(s.catalog()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
+                .setOrdinaryIcebergPreparation(ByteString.copyFrom(query)).build();
+        var result=MetaClient.unary(channel,READ,req,48*1024,workflow);
+        var expires=ManagedCatalogObservation.require(route,result,s.catalog(),s.catalogIncarnation(),owner.write().catalogRevision(),deadline);
+        var value=result.getObservation();
+        if (!value.getPresent() || !value.hasOrdinaryIcebergPreparation() || value.hasOrdinaryIcebergAppend()
+                || value.hasVisibleNamespaces() || value.hasVisibleTables() || value.hasPaimonSchema()
+                || value.getTablesCount()!=0 || value.getNamespacesCount()!=0) throw invalid("Foreign native preparation");
+        workflow.limit(expires);
+        var bytes=value.getOrdinaryIcebergPreparation();
+        if (bytes.size()!=64 || !java.security.MessageDigest.isEqual(bytes.substring(0,32).toByteArray(),
+                org.pangrova.common.crypto.Sha256Digests.sha256().digest(query))) throw invalid("Wrong native preparation request");
+        String resultSha=HexFormat.of().formatHex(bytes.substring(32).toByteArray());
+        if(resultSha.equals("00".repeat(32)))throw invalid("No actual native preparation");
+        return resultSha;
+    }
+
     private static byte[] take(DataInputStream in,int count)throws IOException{byte[] b=in.readNBytes(count);if(b.length!=count)throw new EOFException();return b;}
     @Override SourceAuthorityMutationRequest encode(ReadRoute route,Slot intent,Phase action,Instant deadline){
         if(action instanceof Commit)throw invalid("Ordinary data publication requires the original journal CAS");

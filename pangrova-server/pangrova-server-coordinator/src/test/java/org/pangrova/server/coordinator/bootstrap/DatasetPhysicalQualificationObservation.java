@@ -11,8 +11,16 @@ public final class DatasetPhysicalQualificationObservation {
 
     public static Optional<Header> header(TrainingDatasetClient.Observed current, TrainingDatasetClient.Key key,
             String principal, String source, String logicalManifestSha256) {
-        var row = current.row();
-        if (!current.physicalReadAuthorized() || !row.key().equals(key) || !row.principal().equals(principal)
+        if (!current.physicalReadAuthorized() || current.retired()) {
+            throw new SecurityException("Physical qualification requires a live retained read");
+        }
+        return sealedHeader(current.row(), key, principal, source, logicalManifestSha256);
+    }
+
+    /** Pure decoder for canonical bytes already obtained by a private, positively authorized physical read. */
+    public static Optional<Header> sealedHeader(TrainingDatasetClient.Row row, TrainingDatasetClient.Key key,
+            String principal, String source, String logicalManifestSha256) {
+        if (!row.key().equals(key) || !row.principal().equals(principal)
                 || row.holds().stream().noneMatch(hold ->
                         hold.source().equals(source) && hold.phase() == TrainingDatasetClient.Phase.PINNED)) {
             throw new SecurityException("Physical qualification is not owned by the original source and principal");

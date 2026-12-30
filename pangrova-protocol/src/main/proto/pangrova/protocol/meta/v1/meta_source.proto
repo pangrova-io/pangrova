@@ -136,6 +136,8 @@ service SourceAuthorityService {
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
   // Only the original admitted Worker may retain its actual terminal source result.
   rpc FinishOriginalSourceTask(FinishOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
+  // Actual enrolled producer or independent observer result for one existing issued Native stage.
+  rpc RecordOriginalStageResult(RecordOriginalStageResultRequest) returns (SourceAuthorityMutationResponse);
   rpc ReadEmbeddingModels(ReadEmbeddingModelsRequest) returns (ReadEmbeddingModelsResponse);
   rpc ReadRealtimeEventPublication(ReadRealtimeEventPublicationRequest) returns (ReadRealtimeEventPublicationResponse);
   rpc ReadRealtimeEventSlot(ReadRealtimeEventSlotRequest) returns (ReadRealtimeEventSlotResponse);
@@ -170,6 +172,17 @@ message OriginalTaskFrameReference {
 message OriginalTaskPartition {
   int32 stage = 1;
   int32 partition = 2;
+}
+
+message RecordOriginalStageResultRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string execution_id = 3;
+  bytes commit_fingerprint = 4;
+  string invocation_id = 5;
+  uint32 action = 6;
+  optional uint32 ordinal = 7;
+  bytes native_response = 8;
 }
 
 message FinishOriginalSourceTaskRequest {
@@ -1168,10 +1181,22 @@ message ReadIcebergInputRequest {
     // A literal INSERT may select an explicitly authorized empty CREATE parent.
     IcebergMetadataSelection write = 15;
     MaterializationReaderSelection materialization_reader = 16;
+    // A true original empty table declaration, not snapshot zero and not a scan grant.
+    IcebergEmptyDeclarationSelection empty_declaration = 17;
   }
 }
 
 // Exact private materialization reader identity and full output roster.
+message IcebergEmptyDeclarationSelection {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  int64 fence = 4;
+  bytes coordinator_certificate_sha256 = 5;
+  uint64 coordinator_enrollment_revision = 6;
+  bytes acceptance_sha256 = 7;
+}
+
 message MaterializationReaderSelection {
   bytes canonical_reader_intent = 1;
   uint64 pin_revision = 2;
@@ -1224,6 +1249,7 @@ message IcebergInputObservation {
     bytes generated_write_sha256 = 20;
     // Original signed ordinary first-append policy, not a scan grant.
     bytes ordinary_write_sha256 = 21;
+    bytes empty_declaration_sha256 = 23;
   }
   string table_location = 13;
   string metadata_location = 14;
@@ -1288,6 +1314,8 @@ message ManagedPaimonSchemaQuery {
   ManagedPaimonQueryReader query_reader = 8;
   // Exact retained Dataset owner; private source metadata only, never an ordinary SQL read.
   string private_dataset_owner = 9;
+  // Exact authorized private producer query; no ordinary read authority.
+  string private_issuer_query_id = 10;
 }
 
 // Each continuation pins its original table, authorization and published reference.
@@ -1757,6 +1785,31 @@ message ReadMaterializationPublicationsRequest {
   bytes reader_intent = 8;
   // Private current maintenance term, mutually exclusive with reader and history.
   MaterializationScheduleSelector schedule_selector = 9;
+  // Exact current authorized physical publication evidence; never a generic file grant.
+  MaterializationPhysicalSelector physical_selector = 10;
+}
+
+message MaterializationPhysicalSelector {
+  string catalog = 1;
+  string schema = 2;
+  string name = 3;
+  bytes expected_generation_id = 4;
+}
+message MaterializationPhysicalObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  MaterializationPhysicalSelector selection = 5;
+  string tenant = 6;
+  string principal = 7;
+  uint64 authorization_revision = 8;
+  uint64 publication_revision = 9;
+  bytes canonical_generation = 10;
+  bytes canonical_membership = 11;
+  string physical_root = 12;
+  string metadata_uri = 13;
+  MaterializationRefreshEvent attempt = 14;
 }
 
 message MaterializationScheduleSelector {
@@ -1924,6 +1977,7 @@ message ReadMaterializationPublicationsResponse {
     SourceAuthorityUnavailable unavailable = 2;
     MaterializationReaderObservation reader = 3;
     MaterializationSchedulePage schedule_page = 4;
+    MaterializationPhysicalObservation physical = 5;
   }
 }
 
@@ -2382,6 +2436,12 @@ message GenerationDispatchGrant {
   bytes authority_sha256 = 1;
   repeated string current_direct_roles = 2;
 }
+message GenerationReportedProgress {
+  uint32 completed_pages = 1;
+  uint32 expected_pages = 2;
+  uint64 revision = 3;
+  AnchorInstant last_completed_at = 4;
+}
 message GenerationObservation {
   ReadGenerationRequest selection = 1;
   RaftLogId applied = 2;
@@ -2401,6 +2461,7 @@ message GenerationObservation {
   optional bytes generated_publication = 15;
   optional bytes dataset_publication = 16;
   bytes native_index_reader = 17;
+  GenerationReportedProgress reported_progress = 18;
 }
 message ReadGenerationResponse {
   oneof result {
@@ -2419,6 +2480,7 @@ message ReadCompactionPageRequest {
   optional uint64 group_ordinal = 7;
   bool object_ledger = 8; // Format-bound output roster or run-level metadata slots.
   optional uint32 paimon_part = 9; // Sealed proposal (0) or a bounded original SDK request chunk (1..86).
+  uint32 preparation_kind = 10; // 0: issued page, 1: original preparation cursor, 2: unconsumed original page.
 }
 
 message CompactionPageObservation {
@@ -2856,6 +2918,19 @@ message ReadLanceDeclarationRequest {
   // authorized immutable DATA members only. Not accepted by namespace or maintenance calls.
   uint64 original_version = 16;
   bytes original_fingerprint = 17;
+  LanceDatasetOriginal dataset_original = 18;
+}
+message LanceDatasetOriginal {
+  string dataset_catalog = 1;
+  string dataset_schema = 2;
+  string dataset_name = 3;
+  uint64 dataset_version = 4;
+  string owner = 5;
+  bytes hold_sha256 = 6;
+  uint64 source_version = 7;
+  bytes membership_sha256 = 8;
+  bytes manifest_sha256 = 9;
+  bool include_members = 10;
 }
 message ReadLanceMaintenanceSourceRequest {
   ReadLanceDeclarationRequest selection = 1;
@@ -2890,6 +2965,21 @@ message LanceDeclarationObservation {
   // Present only for the dedicated maintenance method. No partial pages.
   ReadLanceMaintenanceSourceRequest maintenance = 19;
   repeated LanceClosedDataFile data_files = 20;
+  // Present only for a verified committed Blob head; never an ordinary SDK data-file projection.
+  LanceBlobDeclarationHead blob_head = 21;
+}
+message LanceBlobDeclarationHead {
+  string execution_id = 1;
+  bytes fingerprint = 2;
+  LanceClosedDataFile manifest = 3;
+  LanceBlobRetentionOrigin origin = 4;
+  bytes extent_root_sha256 = 5;
+  bytes extent_row_root_sha256 = 6;
+  uint64 member_count = 7;
+  uint64 data_bytes = 8;
+  optional uint32 blob_field_id = 9;
+  bytes semantic_schema_sha256 = 10;
+  bytes native_metadata_sha256 = 11;
 }
 // Exact owner lookup. Neither a guessed fingerprint nor a current table name is a grant.
 message ReadLanceBlobAcceptanceRequest {

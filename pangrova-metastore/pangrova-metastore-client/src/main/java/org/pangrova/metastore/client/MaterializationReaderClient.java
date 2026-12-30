@@ -61,7 +61,7 @@ public final class MaterializationReaderClient {
             Objects.requireNonNull(scope);
             Objects.requireNonNull(logical);
             if (logical.schema().equalsIgnoreCase("__pangrova_materializations")
-                    || logical.table().toLowerCase(java.util.Locale.ROOT).startsWith("__pg_mat_")
+                    || logical.table().toLowerCase(java.util.Locale.ROOT).startsWith("__pangrova_mat_")
                     || logical.table().toLowerCase(java.util.Locale.ROOT).startsWith("__pg_dt_")) {
                 throw invalid();
             }
@@ -250,7 +250,7 @@ public final class MaterializationReaderClient {
         String catalogIncarnation = identifier(in);
         String physical = identifier(in);
         if (generationRevision > publicationRevision
-                || !physical.matches("__pg_mat_[a-f0-9]{32}")) throw invalid();
+                || !physical.matches("__pangrova_mat_[a-f0-9]{32}")) throw invalid();
         String headDigest = digest(in);
         String commit = digest(in);
         String locationDigest = digest(in);

@@ -401,6 +401,26 @@ impl RunningGroup {
             .await
     }
 
+    pub async fn record_original_stage_result(
+        &self,
+        route: MetaScopeRoute,
+        request: meta_protocol::source::stage::result::OriginalStageResult,
+        archive_evidence: Option<ArchiveAdmissionEvidence>,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> SourceResult<TypedResponse> {
+        let mutation = SourceMutation::Register {
+            route,
+            request: meta_protocol::source::task::OriginalTaskEvidence::StageResult(request),
+            original_deadline: deadline.absolute_deadline(),
+            archive_evidence,
+            expected_digest: None,
+        };
+        self.submit_source_mutation(mutation, certificate, deadline, clock)
+            .await
+    }
+
     async fn submit_source_mutation(
         &self,
         mutation: SourceMutation,

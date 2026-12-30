@@ -147,6 +147,19 @@ impl SourceSnapshotContext<'_, '_> {
                     }
                 }
             }
+            Cell::Bootstrap(claim) => {
+                let key = claim.original_create.identity.key(self.generation).map_err(err)?;
+                let (at, Cell::Declared(row)) = self.publication_row(key)? else {
+                    return Err(err("original CREATE declaration missing"));
+                };
+                if at != revision || at != claim.definition_revision
+                    || row.epoch != 0 || row.suspended || row.active.is_some()
+                    || row.identity != claim.original_create.identity
+                    || row.original.content_sha256 != claim.definition_sha256
+                {
+                    return Err(err("original CREATE bootstrap claim differs from declaration"));
+                }
+            }
             Cell::Schedule(record) => {
                 use meta_protocol::source::materialization::{SchedulePhase, head_key};
                 let key = if record.phase == SchedulePhase::Retired {
@@ -255,9 +268,10 @@ impl SourceSnapshotContext<'_, '_> {
                     Cell::Refresh {
                         original,
                         accepted_at,
-                    } => Attempt::selected(&original, accepted_at, None),
+                        history_origin,
+                    } => Attempt::selected_origin(&original,accepted_at,None,history_origin),
                     Cell::Capture(c) => {
-                        Attempt::selected(&c.refresh, c.accepted_at, Some(c.published_at))
+                        Attempt::selected_origin(&c.refresh,c.accepted_at,Some(c.published_at),c.history_origin)
                     }
                     _ => return Err(err("refresh evidence changed type")),
                 };
@@ -270,10 +284,11 @@ impl SourceSnapshotContext<'_, '_> {
                 }
             }
             Cell::Refresh {
-                original: refresh,
+                original:refresh,
                 accepted_at,
+                history_origin,
             } => {
-                self.check_attempt(revision, Attempt::selected(refresh, *accepted_at, None))?;
+                self.check_attempt(revision,Attempt::selected_origin(refresh,*accepted_at,None,*history_origin))?;
                 let target = refresh.prepared_key(self.generation).map_err(err)?;
                 if !matches!(self.source(target)?,super::SourceCell::ManagedIcebergTable(row) if row==refresh.prepared)
                 {
@@ -287,10 +302,11 @@ impl SourceSnapshotContext<'_, '_> {
             Cell::Capture(capture) => {
                 self.check_attempt(
                     revision,
-                    Attempt::selected(
+                    Attempt::selected_origin(
                         &capture.refresh,
                         capture.accepted_at,
                         Some(capture.published_at),
+                        capture.history_origin,
                     ),
                 )?;
                 let key = refresh_key(self.generation, &capture.refresh.request.owner.execution_id)

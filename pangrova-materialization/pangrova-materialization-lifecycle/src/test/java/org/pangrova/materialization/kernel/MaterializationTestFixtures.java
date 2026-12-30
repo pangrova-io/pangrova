@@ -191,7 +191,7 @@ public final class MaterializationTestFixtures {
         return new PhysicalTableRef(
                 "lake",
                 InternalNamespace.SCHEMA_NAME,
-                String.format("__pg_mat_%032x", discriminator + 1));
+                String.format("__pangrova_mat_%032x", discriminator + 1));
     }
 
     public static ExecutionFence fence() {

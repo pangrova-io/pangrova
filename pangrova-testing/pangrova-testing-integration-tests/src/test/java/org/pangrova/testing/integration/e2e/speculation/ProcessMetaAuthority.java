@@ -467,6 +467,26 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return java.util.Optional.of(MetaExternalReadFixture.receive(replies, bytes));
     }
 
+    record OriginalLanceHead(UUID table, long version, long rows, long revision) {}
+
+    synchronized OriginalLanceHead originalLanceHead(String coordinator, String catalog, String schema, String table)
+            throws IOException {
+        commands.write(71);
+        commands.writeUTF(coordinator);
+        commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);
+        commands.writeUTF(catalog);
+        commands.writeUTF(schema);
+        commands.writeUTF(table);
+        commands.flush();
+        response();
+        var head = new OriginalLanceHead(UUID.fromString(replies.readUTF()),
+                replies.readLong(), replies.readLong(), replies.readLong());
+        if (head.version() < 0 || head.rows() < 0 || head.revision() <= 0
+                || head.version() == 0 && head.rows() != 0) throw new IOException("Invalid original Lance head");
+        return head;
+    }
+
     synchronized OriginalLance lance(String coordinator, String catalog, String schema, String table) throws IOException {
         commands.write(23);
         commands.writeUTF(coordinator);
@@ -477,6 +497,25 @@ final class ProcessMetaAuthority implements AutoCloseable {
         commands.writeUTF(table);
         commands.flush();
         response();
+        return originalLanceReply(catalog);
+    }
+
+    synchronized OriginalLance heldLance(String coordinator, String dataset, long version, String source)
+            throws IOException {
+        var names = dataset.split("[.]", -1);
+        var target = source.split("[.]", -1);
+        if (names.length != 3 || target.length != 3 || version < 1) throw new IOException("Expected a Dataset key");
+        commands.write(73);
+        commands.writeUTF(coordinator); commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);
+        for (var component : names) commands.writeUTF(component);
+        commands.writeLong(version);
+        for (var component : target) commands.writeUTF(component);
+        commands.flush(); response();
+        return originalLanceReply(target[0]);
+    }
+
+    private OriginalLance originalLanceReply(String catalog) throws IOException {
         var stable = java.util.UUID.fromString(replies.readUTF());
         var physical = replies.readUTF();
         var deployment = new SourceCatalogDeployment(catalog, replies.readUTF(), replies.readLong());
@@ -496,7 +535,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
                 generation, uri, version, relative, hex.parseHex(manifest.sha256()), fingerprint,
                 manifest.revision().sizeBytes(), "V2", membership, deployment.revision(), scope);
         int count = replies.readInt();
-        if (count <= 0 || count > 256) throw new IOException("Invalid Lance roster size");
+        if (count < 0 || count > 256 || count == 0 && rows != 0) throw new IOException("Invalid Lance roster size");
         var files = new java.util.ArrayList<ExactReceipt>(count);
         for (int i = 0; i < count; i++) {
             var file = exact(provider, scope);
@@ -933,6 +972,38 @@ final class ProcessMetaAuthority implements AutoCloseable {
             java.util.Optional<DatasetPin> paimon) {
         boolean retired() { return stage == 6; }
         boolean held() { return !retired() && phase.equals("PINNED"); }
+    }
+
+    synchronized org.pangrova.ai.control.feature.DatasetPhysicalManifest.Header datasetPhysicalHeader(
+            String coordinator, String dataset, long version, String source, String logicalManifest) throws IOException {
+        var name = dataset.split("[.]", -1);
+        var target = source.split("[.]", -1);
+        if (name.length != 3 || target.length != 3 || version < 1 || !logicalManifest.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Expected an exact Dataset publication");
+        }
+        var key = new org.pangrova.metastore.client.TrainingDatasetClient.Key(
+                ProcessSecurityAuthority.TENANT, name[0], name[1], name[2], version);
+        commands.write(70);
+        commands.writeUTF(coordinator);
+        commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(key.tenant());
+        for (var component : name) commands.writeUTF(component);
+        commands.writeLong(version);
+        for (var component : target) commands.writeUTF(component);
+        commands.flush();
+        response();
+        long revision = replies.readLong(), acl = replies.readLong();
+        int length = replies.readInt();
+        if (revision < 1 || acl < 1 || length < 1 || length > 56 * 1024) {
+            throw new IOException("Invalid retained physical Dataset observation");
+        }
+        byte[] bytes = new byte[length];
+        replies.readFully(bytes);
+        var row = org.pangrova.metastore.client.TrainingDatasetClient.decodeExactRow(
+                com.google.protobuf.ByteString.copyFrom(bytes));
+        return org.pangrova.server.coordinator.bootstrap.DatasetPhysicalQualificationObservation.sealedHeader(
+                row, key, ProcessSecurityAuthority.USER, source, logicalManifest)
+                .orElseThrow(() -> new IOException("Original physical Dataset has no sealed roster"));
     }
 
     synchronized DatasetEvidence dataset(String coordinator, String dataset, long version, String source,

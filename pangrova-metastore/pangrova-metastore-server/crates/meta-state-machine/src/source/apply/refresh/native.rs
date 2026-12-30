@@ -110,7 +110,7 @@ fn select(
         || subject.tenant != r.identity.subject.tenant
         || subject.principal != r.identity.subject.principal
         || write.identity.storage_namespace_sha256 != refresh.metadata.scope_sha256
-        || subject.statement_sha256 != refresh.seed().statement_sha256().map_err(err)?
+        || subject.statement_sha256 != refresh.seed().subject_statement_sha256().map_err(err)?
         || write.identity.table != base.table_identity()
         || write.identity.deployment_incarnation != base.catalog_incarnation
         || write.identity.deployment_revision != base.catalog_revision

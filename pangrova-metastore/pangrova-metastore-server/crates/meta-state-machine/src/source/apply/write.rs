@@ -112,8 +112,17 @@ impl Transition<'_> {
                 return Err(PlanError::Denied);
             }
             let replay = self.admit(selected)?;
-            if replay.is_none() && !selected.lance_rules_absent(&i.source)? {
-                return Err(PlanError::Denied);
+            if replay.is_none() {
+                if let Some(sql) = &i.genesis_sql {
+                    let q=i.genesis_query().map_err(err)?;
+                    if !selected.permits_quality_commit(route,&q,sql.rule_revision,sql.quality.as_ref(),clock,self.provider)?
+                        || selected.elected_lance_genesis(&head,&journal)?.is_none() {
+                        return Err(PlanError::Denied);
+                    }
+                } else if i.expected_base_version == 0 || !selected.lance_rules_absent(&i.source)? {
+                    // Never turn an unbound new version zero into an accepted foreground write.
+                    return Err(PlanError::Denied);
+                }
             }
             // Replaying an old commit cannot create a missing index or refresh its acceptance time.
             let version_key = meta_protocol::source::lance::retention::Origin::key_for(
@@ -131,6 +140,10 @@ impl Transition<'_> {
             };
             if old.is_none() {
                 track_blob_candidate(selected, &head, true, &mut plan.source_changes)?;
+                if i.genesis_sql.is_some() {
+                    self.write_commit=Some(journal::write::plan_commit(selected,&i.execution_id,cmd,&plan.receipt,self.applied)?
+                        .ok_or(PlanError::Denied)?);
+                }
             }
             Mutation {
                 changes: source_rows(g, revision, plan.source_changes)?,
@@ -219,8 +232,12 @@ impl Transition<'_> {
             };
             // Only the actual elected-input stage lifecycle can create ObservedStage.
             // SourcePrepare contains no provider or worker receipt body to manufacture it.
+            let genesis_stage=if matches!(&i.action,meta_protocol::source::prepare::SourcePrepareAction::SealGenesisObservation{..}){
+                let Some(SourceCell::Stage(stage))=selected.source(published::original_stage_key(g,&i.fingerprint).map_err(err)?)? else{return Err(PlanError::Denied);};Some(stage)
+            }else{None};
             let current = CurrentSourcePrepare {
-                empty_declaration: if head.version == 0 { selected.original_lance_genesis(&head)? } else { None },
+                observed_genesis_stage: genesis_stage.as_ref(),
+                empty_declaration: if head.version == 0 { selected.elected_lance_genesis(&head,&journal)? } else { None },
                 route: route,
                 execution_route: &execution_route,
                 effective_at: clock,
@@ -356,7 +373,9 @@ impl Transition<'_> {
                 Some(SourceCell::ObservedStage(s)) => Some(s),
                 _ => return Err(err("source stage observation key wrong kind").into()),
             };
+            let nominated=selected.original_stage_verifier(&w.fingerprint,&i.action)?;
             let expected = match &i.action {
+                SourceStageAction::Start{..}|SourceStageAction::Verify{..} if nominated.is_some()=>nominated.as_deref().ok_or(PlanError::Denied)?,
                 SourceStageAction::Issue(issue) => &issue.producer,
                 SourceStageAction::FrameReserve { stage_issue, .. } => &stage_issue.producer,
                 SourceStageAction::FrameStart
@@ -389,8 +408,14 @@ impl Transition<'_> {
             else {
                 return Err(PlanError::Denied);
             };
+            if matches!(&i.action,SourceStageAction::Start{verifier:Some(_),..}){
+                let Some(st)=stage.as_ref() else{return Err(PlanError::Denied);};
+                let Some(producer)=selected.stage_worker(&st.issue.producer,stable,route,clock,provider)? else{return Err(PlanError::Denied);};
+                if producer.current(route,clock).require(&st.issue.producer,&allocation,true).is_err(){return Err(PlanError::Denied);}
+            }
             let original = CurrentSourcePrepare {
-                empty_declaration: if head.version == 0 { selected.original_lance_genesis(&head)? } else { None },
+                observed_genesis_stage:None,
+                empty_declaration: if head.version == 0 { selected.elected_lance_genesis(&head,&journal)? } else { None },
                 route: route,
                 execution_route: &execution_route,
                 effective_at: clock,
@@ -446,6 +471,7 @@ impl Transition<'_> {
                 }
                 let mut slots = Vec::new();
                 let current = CurrentSourceStage {
+                    nominated_verifier:nominated.as_deref(),
                     original: &original,
                     current_worker: worker.current(route, clock),
                     stage: stage.as_ref(),
@@ -498,6 +524,7 @@ impl Transition<'_> {
                     }
                 }
                 let current = CurrentSourceStage {
+                    nominated_verifier:nominated.as_deref(),
                     original: &original,
                     current_worker: worker.current(route, clock),
                     stage: stage.as_ref(),

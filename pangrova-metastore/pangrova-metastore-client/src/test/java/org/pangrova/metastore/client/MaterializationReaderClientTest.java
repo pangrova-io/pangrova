@@ -40,7 +40,7 @@ class MaterializationReaderClientTest {
 
     @Test
     void canonicalReaderProofContainsThePhysicalGenerationAndExactImmutableMetadataVersion() throws IOException {
-        byte[] bytes = proof(8, "__pg_mat_" + "1".repeat(32));
+        byte[] bytes = proof(8, "__pangrova_mat_" + "1".repeat(32));
         var observed = MaterializationReaderClient.decode(REQUEST, 10, bytes,
                 Instant.ofEpochSecond(5), Instant.ofEpochSecond(10), LOCATION);
         assertEquals(10, observed.pinRevision());
@@ -51,16 +51,16 @@ class MaterializationReaderClientTest {
         assertEquals(77, generation.nativeSnapshot());
         assertEquals("version-1", generation.metadata().revision().versionId());
         assertEquals("06".repeat(32), generation.metadata().contentSha256());
-        assertTrue(generation.physicalTable().startsWith("__pg_mat_"));
+        assertTrue(generation.physicalTable().startsWith("__pangrova_mat_"));
     }
 
     @Test
     void otherOriginalRequestFutureGenerationTrailingBytesAndNonCanonicalCandidateAreDenied() throws IOException {
-        byte[] bytes = proof(8, "__pg_mat_" + "1".repeat(32));
+        byte[] bytes = proof(8, "__pangrova_mat_" + "1".repeat(32));
         assertThrows(io.grpc.StatusRuntimeException.class, () -> MaterializationReaderClient.decode(
                 request(10), 11, bytes, Instant.ofEpochSecond(5), Instant.ofEpochSecond(10), LOCATION));
         assertThrows(io.grpc.StatusRuntimeException.class, () -> MaterializationReaderClient.decode(
-                REQUEST, 10, proof(11, "__pg_mat_" + "1".repeat(32)),
+                REQUEST, 10, proof(11, "__pangrova_mat_" + "1".repeat(32)),
                 Instant.ofEpochSecond(5), Instant.ofEpochSecond(10), LOCATION));
         assertThrows(io.grpc.StatusRuntimeException.class, () -> MaterializationReaderClient.decode(
                 REQUEST, 10, proof(8, "__pg_dt_" + "1".repeat(32)),

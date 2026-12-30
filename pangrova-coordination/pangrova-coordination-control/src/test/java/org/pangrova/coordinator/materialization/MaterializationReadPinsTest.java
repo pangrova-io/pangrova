@@ -48,7 +48,7 @@ class MaterializationReadPinsTest {
             "warehouse/candidate/metadata/v1.json", "version-1", 10);
     private static final QualifiedTableName LOGICAL = new QualifiedTableName("lake", "sales", "rollup");
     private static final QualifiedTableName PHYSICAL = new QualifiedTableName(
-            "lake", "__pangrova_materializations", "__pg_mat_" + "11".repeat(16));
+            "lake", "__pangrova_materializations", "__pangrova_mat_" + "11".repeat(16));
     private static final Query OWNER = owner("tenant");
     private static final Pin PIN = pin(OWNER, LOGICAL, NOW.plusSeconds(10));
 

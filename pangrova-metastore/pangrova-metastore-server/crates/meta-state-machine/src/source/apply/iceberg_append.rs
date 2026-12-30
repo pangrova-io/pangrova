@@ -12,6 +12,28 @@ use meta_protocol::{
     source::{input::FrameTransferPhase, publication::SourceCell},
 };
 
+/// Private PIM1 custody must be selected at the same application cut as the native journal.
+/// Neither a content digest nor an independently supplied immutable URI proves that upload happened.
+pub(in crate::source) fn verified_archive(
+    selected: &mut Selected<'_, '_>,
+    journal: &meta_protocol::managed::format::ManagedFormatJournal,
+    policy: &meta_protocol::managed::policy::SignedNativeProofPolicy,
+) -> io::Result<bool> {
+    use meta_protocol::managed::format::ManagedFormatJournalPhase;
+    let ManagedFormatJournalPhase::Prepared(preparation) = &journal.phase else { return Ok(false); };
+    let key = meta_protocol::source::publication::iceberg_membership_archive_key(
+        selected.generation, &journal.write).map_err(err)?;
+    let Some((revision, SourceCell::IcebergMembershipArchive(custody))) =
+        selected.table_cell::<SourceCell>(key)? else { return Ok(false); };
+    let Ok(verified) = custody.slot.require_verified(&journal.write) else { return Ok(false); };
+    Ok(custody.current_applied().index == revision && custody.current_applied().at_or_before(selected.applied)
+        && custody.require_journal(journal).is_ok()
+        && journal.write.proof_namespace == policy.body.namespace(policy.original.clone()).map_err(err)?
+        && verified.ack.admission.start.actor == policy.body.writer && verified.observer == policy.body.observer
+        && preparation.producer == policy.body.writer && preparation.observer == policy.body.observer
+        && !selected.exhausted)
+}
+
 pub(in crate::source) fn authorize(
     selected: &mut Selected<'_, '_>,
     owner: &OrdinaryAppendOwner,
@@ -20,6 +42,18 @@ pub(in crate::source) fn authorize(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
     owner.validate().map_err(err)?;
+    // SDK originals are durable effects: do not start a slot when this node is not
+    // the producer of an actually installed and currently admitted independent proof namespace.
+    let Some(native) = super::native_origin::current_installed(selected, target, now, provider)?
+    else {
+        return Ok(None);
+    };
+    if native.body.writer.certificate_sha256 != owner.write.owner.coordinator_certificate_sha256
+        || native.body.writer.enrollment_revision
+            != owner.write.owner.coordinator_enrollment_revision
+    {
+        return Ok(None);
+    }
     let q = &owner.write;
     let s = &q.scope;
     let t = &s.target;
@@ -276,6 +310,147 @@ pub fn read_ordinary_iceberg_append(
         return Ok(None);
     }
     let exact = page.response(&rows).map_err(err)?;
+    Ok(Some(
+        meta_protocol::managed::iceberg::OrdinaryAppendObservation {
+            exact,
+            valid_through: ready.min(until),
+        },
+    ))
+}
+
+pub fn read_ordinary_iceberg_preparation(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: PersistedLogId,
+    target: &MetaScopeRoute,
+    page: &meta_protocol::managed::iceberg::OrdinaryAppendPreparation,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<meta_protocol::managed::iceberg::OrdinaryAppendObservation>> {
+    let q = &page.owner.write.owner;
+    if page.encode().is_err()
+        || transport.certificate_sha256 != q.coordinator_certificate_sha256
+        || transport.enrollment_revision != q.coordinator_enrollment_revision
+    {
+        return Ok(None);
+    }
+    let mut selected = Selected::at_prior(view, g, applied, membership, limits);
+    let Some(ready) =
+        crate::source::read::selected_reader_deadline(&mut selected, target, transport, now)?
+    else {
+        return Ok(None);
+    };
+    let Some(until) =
+        authorize(&mut selected, &page.owner, target, now, provider)?.and_then(|a| a.expires_at)
+    else {
+        return Ok(None);
+    };
+    use meta_protocol::managed::format::{
+        ManagedFormat, ManagedFormatJournalPhase, NativePreparedCandidate,
+    };
+    use meta_protocol::source::publication as published;
+    use sha2::{Digest, Sha256};
+    let Some(policy) =
+        super::native_origin::current_installed(&mut selected, target, now, provider)?
+    else {
+        return Ok(None);
+    };
+    let key = published::original_journal_key(g, &q.execution_id).map_err(err)?;
+    let Some((rev, SourceCell::ManagedFormatJournal(journal))) =
+        selected.table_cell::<SourceCell>(key)?
+    else {
+        return Ok(None);
+    };
+    let w = &journal.write;
+    let Some(admission) = selected.admission(q.execution_id.as_bytes())? else {
+        return Ok(None);
+    };
+    let Some(subject) = selected.subject(q.execution_id.as_bytes())? else {
+        return Ok(None);
+    };
+    if admission.commitment().map_err(err)? != w.query_admission_sha256
+        || subject.commitment().map_err(err)? != w.subject_attestation_sha256
+        || subject.original_query_admission_sha256 != w.query_admission_sha256
+        || !matches!(admission.origin,meta_protocol::source::query::QueryOrigin::Session{id,revision} if id==subject.session_id && revision==subject.session_revision)
+        || admission.query_operation_id != subject.query_operation_id
+        || admission.query_operation_id != q.execution_id.as_bytes()
+        || subject.principal != w.principal
+        || subject.tenant != w.identity.table.tenant
+    {
+        return Ok(None);
+    }
+    let ManagedFormatJournalPhase::Prepared(prep) = &journal.phase else {
+        return Ok(None);
+    };
+    let NativePreparedCandidate::Iceberg {
+        base,
+        next,
+        accepted,
+    } = &prep.candidate
+    else {
+        return Ok(None);
+    };
+    let write = &page.owner.write;
+    if !verified_archive(&mut selected, &journal, &policy)?
+        || prep.prepared_at.index != rev
+        || !prep.prepared_at.at_or_before(applied)
+        || w.format != ManagedFormat::Iceberg
+        || w.owner != *q
+        || w.principal != write.scope.principal
+        || w.identity.table.tenant != write.scope.target.tenant
+        || w.identity.table.catalog != write.scope.target.catalog
+        || w.identity.table.schema != write.scope.target.schema
+        || w.identity.table.table != write.scope.target.table
+        || w.identity.table_uuid != write.scope.target.table_uuid
+        || w.identity.deployment_incarnation != write.scope.target.catalog_incarnation
+        || w.identity.storage_namespace_sha256 != page.owner.base.scope_sha256
+        || w.identity.table_root != page.owner.table_root
+        || w.identity.deployment_revision != write.scope.catalog_revision
+        || w.proof_namespace
+            != policy
+                .body
+                .namespace(policy.original.clone())
+                .map_err(err)?
+        || prep.producer != policy.body.writer
+        || prep.observer != policy.body.observer
+        || w.fingerprint != write.commit_fingerprint
+        || accepted.fingerprint != w.fingerprint
+        || accepted.snapshot_id != page.snapshot
+        || accepted.sequence_number != page.sequence
+        || accepted.parent_fingerprint.is_some()
+        || accepted.membership.root.semantic_root_sha256 != page.membership
+        || base != &page.owner.base
+        || next != &page.metadata
+        || w.base_head_revision != 1
+    {
+        return Ok(None);
+    }
+    let mut key = page.owner.slot_prefix(g).map_err(err)?;
+    key.extend(&Sha256::digest(page.next_uri.as_bytes())[..16]);
+    let Some((sr, SourceCell::OrdinaryIcebergAppendSlot(slot))) =
+        selected.table_cell::<SourceCell>(key)?
+    else {
+        return Ok(None);
+    };
+    if sr != slot.last().index
+        || sr >= rev
+        || slot.slot.owner != page.owner
+        || slot.slot.uri != page.next_uri
+        || !matches!(&slot.phase,FrameTransferPhase::Verified{revision,..} if revision==next)
+        || selected.table_cell::<SourceCell>(slot.slot.claim_key(g).map_err(err)?)?
+            != Some((
+                slot.reserved.index,
+                SourceCell::OrdinaryIcebergAppendClaim(Box::new(slot.slot.clone())),
+            ))
+        || selected.exhausted
+    {
+        return Ok(None);
+    }
+    let mut exact = Sha256::digest(page.encode().map_err(err)?).to_vec();
+    exact.extend(prep.commitment(w).map_err(err)?);
     Ok(Some(
         meta_protocol::managed::iceberg::OrdinaryAppendObservation {
             exact,

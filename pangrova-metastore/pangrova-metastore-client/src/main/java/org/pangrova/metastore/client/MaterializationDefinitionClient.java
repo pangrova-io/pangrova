@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
 
@@ -144,7 +145,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
     public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
                          Name name, String catalogIncarnation, long catalogRevision, UUID incarnation,
                          boolean dynamicTable, List<Source> sources, long epoch, Operation operation,
-                         OptionalLong initialLagMillis)
+                         OptionalLong initialLagMillis, Optional<String> bootstrapCreateSha256)
             implements Original {
         public Intent {
             digestBytes(acceptanceSha256);
@@ -152,11 +153,16 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             sources = List.copyOf(sources);
             Objects.requireNonNull(operation);
             Objects.requireNonNull(initialLagMillis);
+            Objects.requireNonNull(bootstrapCreateSha256);
+            bootstrapCreateSha256.ifPresent(SourceCatalogIntentCodec::digestBytes);
             if (sources.isEmpty() || sources.size() > MAX_SOURCES
                     || catalogRevision <= 0 || incarnation.equals(new UUID(0, 0)) || epoch < 0
                     || (initialLagMillis.isPresent() && (!(operation instanceof Draft) || epoch != 0
                             || initialLagMillis.getAsLong() <= 0
                             || initialLagMillis.getAsLong() > Duration.ofDays(365).toMillis()))
+                    || (bootstrapCreateSha256.isPresent() && (epoch != 1
+                            || !(operation instanceof Seed || operation instanceof Refresh)
+                            || !candidate(owner.anchor().executionId()).endsWith(HexFormat.of().formatHex(uuid(incarnation)))))
                     || (operation instanceof Change && epoch == 0)
                     || (operation instanceof Seed seed && (epoch == 0 || seed.sourceHeads().size() != sources.size()))
                     || (operation instanceof Refresh r && (epoch == 0 || r.sourceHeads().size() != sources.size()))
@@ -171,6 +177,14 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                       boolean dynamicTable, List<Source> sources, long epoch, Operation operation) {
             this(owner, acceptanceSha256, scope, name, catalogIncarnation, catalogRevision, incarnation,
                     dynamicTable, sources, epoch, operation, OptionalLong.empty());
+        }
+
+        public Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
+                      Name name, String catalogIncarnation, long catalogRevision, UUID incarnation,
+                      boolean dynamicTable, List<Source> sources, long epoch, Operation operation,
+                      OptionalLong initialLagMillis) {
+            this(owner, acceptanceSha256, scope, name, catalogIncarnation, catalogRevision, incarnation,
+                    dynamicTable, sources, epoch, operation, initialLagMillis, Optional.empty());
         }
 
         /** Match the write gate to this SQL admission's sole private target. */
@@ -219,7 +233,8 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             seed.requireOriginal(metadata);
             return new Intent(owner, acceptanceSha256, scope, name, catalogIncarnation, catalogRevision,
                     incarnation, dynamicTable, sources, epoch, new Refresh(
-                            seed.definitionSha256(), seed.sourceHeads(), seed.prepared(), metadata));
+                            seed.definitionSha256(), seed.sourceHeads(), seed.prepared(), metadata),
+                    OptionalLong.empty(), bootstrapCreateSha256);
         }
 
         private void writeBase(java.io.DataOutputStream out, Seed seed) throws java.io.IOException {
@@ -241,6 +256,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             return SourceCatalogIntentCodec.encode(out -> {
                 writeBase(out, seed);
                 out.write(ImmutableRootRefCodec.encodeTarget(seed.destination(), MAX_BYTES));
+                writeBootstrap(out);
             });
         }
 
@@ -249,11 +265,28 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             return SourceCatalogIntentCodec.encode(out -> {
                 writeBase(out, refresh.seed());
                 refresh.metadata().encodeTo(out);
+                writeBootstrap(out);
             });
+        }
+
+        private void writeBootstrap(java.io.DataOutputStream out) throws java.io.IOException {
+            if (bootstrapCreateSha256.isPresent()) {
+                out.writeByte(0x7e);
+                out.write(digestBytes(bootstrapCreateSha256.orElseThrow()));
+            }
+        }
+
+        /** The subject remains the original CREATE, while each seed has its own immutable operation hash. */
+        public String subjectStatementSha256() {
+            return bootstrapCreateSha256.orElseGet(this::statementSha256);
         }
 
         private ByteString refreshId() {
             return ByteString.copyFrom(hash(ascii("PANGROVA-META-MATERIALIZATION-REFRESH-V17\0"), refreshBody()));
+        }
+
+        public String refreshOperationSha256() {
+            return HexFormat.of().formatHex(refreshId().toByteArray());
         }
 
         SourceAuthorityMutationRequest requestRefresh(ReadRoute route, Instant deadline) {

@@ -64,9 +64,13 @@ public final class IcebergInputReader {
         }
     }
 
-    /** Only the verified empty INSERT parent uses the SDK's -1 sentinel. It is absent on the wire. */
+    /** A verified no-snapshot declaration or write parent has no positive snapshot on the wire. */
     public record Snapshot(long headRevision, long snapshotId, String headSha256, Optional<String> writePolicy,
-            boolean ordinaryFirstWrite) {
+            boolean ordinaryFirstWrite, Optional<String> emptyDeclarationProof) {
+        public Snapshot(long headRevision, long snapshotId, String headSha256, Optional<String> writePolicy,
+                boolean ordinaryFirstWrite) {
+            this(headRevision,snapshotId,headSha256,writePolicy,ordinaryFirstWrite,Optional.empty());
+        }
         public Snapshot(long headRevision, long snapshotId, String headSha256, Optional<String> writePolicy) {
             this(headRevision, snapshotId, headSha256, writePolicy, false);
         }
@@ -76,7 +80,11 @@ public final class IcebergInputReader {
         public Snapshot {
             digestBytes(headSha256);
             writePolicy.ifPresent(SourceCatalogIntentCodec::digestBytes);
-            if (headRevision <= 0 || snapshotId <= 0 && (snapshotId != -1 || writePolicy.isEmpty())
+            emptyDeclarationProof.ifPresent(SourceCatalogIntentCodec::digestBytes);
+            if (headRevision <= 0 || snapshotId <= 0 && (snapshotId != -1
+                            || writePolicy.isEmpty() && emptyDeclarationProof.isEmpty())
+                    || emptyDeclarationProof.isPresent() && (snapshotId != -1 || headRevision != 1
+                            || writePolicy.isPresent() || ordinaryFirstWrite)
                     || ordinaryFirstWrite && (headRevision != 1 || snapshotId != -1 || writePolicy.isEmpty())) {
                 throw new IllegalArgumentException("Invalid snapshot");
             }
@@ -150,7 +158,8 @@ public final class IcebergInputReader {
                     || columns.stream().anyMatch(c -> !c.readable() || c.requiresMask()))) {
                 throw new IllegalArgumentException("Native evidence requires a complete unfiltered, unmasked input");
             }
-            if (snapshot.writePolicy().isPresent() && (signedRosterSha256.isPresent()
+            if ((snapshot.writePolicy().isPresent() || snapshot.emptyDeclarationProof().isPresent())
+                    && (signedRosterSha256.isPresent()
                     || membershipSha256.isPresent() || !members.isEmpty())) {
                 throw new IllegalArgumentException("A write-only parent cannot also claim a scan roster");
             }
@@ -181,7 +190,7 @@ public final class IcebergInputReader {
                 || scope.authorizationRevision() != target.authorizationRevision()
                 || !owner.logical().catalog().equals(target.catalog())
                 || !"__pangrova_materializations".equals(target.schema())
-                || !target.table().matches("__pg_mat_[a-f0-9]{32}")
+                || !target.table().matches("__pangrova_mat_[a-f0-9]{32}")
                 || tableUuid.equals(new UUID(0, 0)) || snapshot.snapshotId() <= 0
                 || snapshot.writePolicy().isPresent() || pinRevision <= scope.minimumPublicationRevision()
                 || fields.isEmpty() || fields.size() > MAX_COLUMNS
@@ -224,10 +233,50 @@ public final class IcebergInputReader {
         return result;
     }
 
+    /** Exact no-snapshot metadata from the original accepted foreground DDL.
+     * The result has no members and cannot be consumed by a positive scan. */
+    public Result readEmptyDeclaration(Target target, Optional<UUID> uuid, Optional<Snapshot> expected,
+            SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (!certificate.equals(owner.coordinatorCertificate())
+                || expected.isPresent() && (uuid.isEmpty() || expected.orElseThrow().emptyDeclarationProof().isEmpty())) {
+            throw new SecurityException("Empty declaration requires the original Coordinator and exact empty cut");
+        }
+        var grant=owner.anchor();
+        var purpose=org.pangrova.protocol.meta.v1.IcebergEmptyDeclarationSelection.newBuilder()
+                .setExecutionId(grant.executionId()).setOwnerId(grant.ownerId())
+                .setOwnerIncarnation(grant.ownerIncarnation()).setFence(grant.fencingToken())
+                .setCoordinatorCertificateSha256(ByteString.copyFrom(digestBytes(owner.coordinatorCertificate())))
+                .setCoordinatorEnrollmentRevision(owner.enrollmentRevision())
+                .setAcceptanceSha256(ByteString.copyFrom(digestBytes(acceptanceSha256))).build();
+        var builder=ReadIcebergInputRequest.newBuilder().setRoute(route).setTenant(target.tenant())
+                .setPrincipal(target.principal()).setAuthorizationRevision(target.authorizationRevision())
+                .setCatalog(target.catalog()).setCatalogIncarnation(target.incarnation())
+                .setCatalogRevision(target.catalogRevision()).setSchema(target.schema()).setTable(target.table())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setEmptyDeclaration(purpose);
+        uuid.ifPresent(value -> builder.setTableUuid(ByteString.copyFrom(ByteBuffer.allocate(16)
+                .putLong(value.getMostSignificantBits()).putLong(value.getLeastSignificantBits()).array())));
+        expected.ifPresent(value -> builder.setSnapshot(value.wire()));
+        var request=builder.build();
+        workflow.limit(deadline);
+        var method=MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadIcebergInputMethod(),
+                ReadIcebergInputResponse.parser(),RESPONSE_LIMIT);
+        var reply=MetaClient.unary(channel,method,request,REQUEST_LIMIT,workflow);
+        if (reply.hasUnavailable()) return new Unavailable(SourceAuthorityChecks.requireReason(reply.getUnavailable()));
+        var result=decode(request,reply.getObservation(),deadline);
+        if (result.snapshot().emptyDeclarationProof().isEmpty()
+                || expected.isPresent() && !expected.orElseThrow().equals(result.snapshot())) {
+            throw invalid("Changed original empty declaration");
+        }
+        workflow.limit(result.expiresAt());
+        return result;
+    }
+
     private Result read(Target target, Optional<UUID> uuid, Optional<Snapshot> snapshot, Optional<Child> child,
             Instant deadline, MetaCallDeadline workflow, boolean write) {
         workflow.limit(deadline);
-        if (!write && snapshot.flatMap(Snapshot::writePolicy).isPresent()) {
+        if (snapshot.flatMap(Snapshot::emptyDeclarationProof).isPresent()
+                || !write && snapshot.flatMap(Snapshot::writePolicy).isPresent()) {
             throw new IllegalArgumentException("A write-only parent cannot select data");
         }
         var request = ReadIcebergInputRequest.newBuilder().setRoute(route).setTenant(target.tenant())
@@ -279,12 +328,14 @@ public final class IcebergInputReader {
                     Long.MAX_VALUE);
             digestBytes(metadata.contentSha256());
             var fields = columns(value);
-            if (snapshot.writePolicy().isPresent()) requireWriteOnlyFields(value, metadata.revision(), fields);
+            if (snapshot.writePolicy().isPresent() || snapshot.emptyDeclarationProof().isPresent()) {
+                requireWriteOnlyFields(value, metadata.revision(), fields);
+            }
             var table = new Table(request.getSchema(), request.getTable(), uuid.toString(), value.getTableLocation(),
                     value.getMetadataLocation(), value.hasPreviousMetadataLocation()
                             ? value.getPreviousMetadataLocation() : null,
                     value.getFormatVersion(), snapshot.headRevision());
-            var membership = snapshot.writePolicy().isPresent()
+            var membership = snapshot.writePolicy().isPresent() || snapshot.emptyDeclarationProof().isPresent()
                     ? Optional.<String>empty() : membership(value, metadata.contentSha256());
             var members = IcebergReadRoster.decode(value, uuid,
                     new TransferObject(metadata.revision(), metadata.contentSha256()));
@@ -320,8 +371,16 @@ public final class IcebergInputReader {
                         || header.getHeadRevision() != 1))) {
             throw invalid("Mixed or incomplete write-only evidence");
         }
+        var empty=value.hasEmptyDeclarationSha256() ? Optional.of(hex(value.getEmptyDeclarationSha256()))
+                : Optional.<String>empty();
+        if (request.hasEmptyDeclaration()!=empty.isPresent() || empty.isPresent()
+                && (header.hasSnapshotId() || value.hasPreviousMetadataLocation() || header.getHeadRevision()!=1
+                    || policy.isPresent() || value.hasRowFilter() || value.hasSignedRosterSha256()
+                    || value.getMembersCount()!=0 || value.hasNativeMembershipEvidence())) {
+            throw invalid("Incomplete no-snapshot declaration evidence");
+        }
         return new Snapshot(header.getHeadRevision(), header.hasSnapshotId() ? header.getSnapshotId() : -1,
-                hex(header.getHeadSha256()), policy, ordinary);
+                hex(header.getHeadSha256()), policy, ordinary,empty);
     }
 
     private static void requireWriteOnlyFields(IcebergInputObservation value, ExactObjectRevision revision,

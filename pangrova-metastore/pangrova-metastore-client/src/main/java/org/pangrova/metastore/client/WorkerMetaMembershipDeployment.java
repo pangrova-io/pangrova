@@ -36,6 +36,7 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
     private final MetaClient client;
     private final ProcessIncarnationStore process;
     private final MetaRoute workers;
+    private final MetaRoute root;
     private final Duration lease;
     private final Duration cap;
     private final Duration renewal;
@@ -55,7 +56,28 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
             throw new IllegalArgumentException("Invalid Worker control cap");
         }
         Instant deadline = Instant.now().plus(cap).truncatedTo(ChronoUnit.MICROS);
+        this.root = root;
         workers = client.resolveScopeRoute(root, WORKERS, deadline);
+    }
+
+    /** Fresh route discovery on this original enrolled Worker channel; server selects the exact producer/observer. */
+    public void recordOriginalStageResult(String execution, ByteString fingerprint, String invocation, int action,
+            Integer ordinal, ByteString bytes, Instant deadline) {
+        var lease = currentReadyLease();
+        var workflow = MetaCallDeadline.start(deadline, cap);
+        var route = client.resolveScopeRoute(root, ByteString.copyFromUtf8("system/security-source-publication/v1"),
+                Instant.now().plusNanos(workflow.remainingNanos()).truncatedTo(ChronoUnit.MICROS));
+        requireSameMembership(lease);
+        client.sourcePublicationAuthority(route).recordOriginalStageResult(execution, fingerprint, invocation, action,
+                ordinal, bytes, deadline, workflow);
+        requireSameMembership(lease);
+    }
+
+    /** The route comes from this original Worker selection, never an external endpoint. */
+    public SourcePublicationAuthorityClient terminalClient(WorkerExecutionAuthorityClient.SelectedTask selected) {
+        selected.requireFresh();
+        if (selected.originalFramePolicy().size() != 32) throw new IllegalStateException("No original source task authority");
+        return client.sourcePublicationAuthority(selected.sourceRoute());
     }
 
     /** The only selected current registry route owned by this Worker. */

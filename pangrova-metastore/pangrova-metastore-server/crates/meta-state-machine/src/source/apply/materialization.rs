@@ -9,9 +9,9 @@ use meta_protocol::{
     source::{
         input::FrameTransferPhase,
         materialization::{
-            Action, Declaration, Deferral, Identity, Intent, MAX_HEADS,
+            Action, BootstrapClaim, Declaration, Deferral, Identity, Intent, MAX_HEADS,
             MaterializationCell as Cell, Outcome, Pending, SchedulePhase, ScheduleRecord,
-            capture_key, clock_key, heads_prefix, pending_key, schedule_key,
+            bootstrap_key, capture_key, clock_key, heads_prefix, pending_key, schedule_key,
         },
     },
 };
@@ -78,6 +78,47 @@ pub(super) fn schedule(
         }
         _ => Err(err("materialization schedule differs from declaration").into()),
     }
+}
+
+/// Original CREATE owns only the unchanged epoch-zero declaration. An absent
+/// claim cannot authorize bootstrap, and any explicit lifecycle change revokes it.
+pub(super) fn bootstrap(
+    selected: &mut Selected<'_, '_>,
+    row: &Declaration,
+) -> io::Result<Option<Box<BootstrapClaim>>> {
+    let key = bootstrap_key(
+        selected.generation,
+        &row.identity.name.tenant,
+        &row.identity.incarnation,
+    )
+    .map_err(err)?;
+    match selected.table_cell::<Cell>(key)? {
+        None => Ok(None),
+        Some((at, Cell::Bootstrap(claim)))
+            if at == claim.definition_revision
+                && claim.original_create.identity == row.identity
+                && row.epoch == 0
+                && row.active.is_none()
+                && !row.suspended
+                && claim.definition_sha256 == row.original.content_sha256 =>
+        {
+            Ok(Some(claim))
+        }
+        _ => Err(err(
+            "original CREATE claim differs from current declaration",
+        )),
+    }
+}
+
+pub(super) fn revoke_bootstrap(
+    selected: &mut Selected<'_, '_>,
+    row: &Declaration,
+    changes: &mut Vec<Change>,
+) -> Result<(), PlanError> {
+    if let Some(claim) = bootstrap(selected, row)? {
+        changes.push(Change::Delete(claim.key(selected.generation).map_err(err)?));
+    }
+    Ok(())
 }
 
 fn pending(selected: &mut Selected<'_, '_>, query: &str) -> io::Result<Option<Box<Pending>>> {
@@ -391,6 +432,19 @@ impl Transition<'_> {
                         {
                             return Err(conflict());
                         }
+                        let create = Box::new(BootstrapClaim {
+                            original_create: r.clone(),
+                            create_statement_sha256: intent.statement_sha256().map_err(err)?,
+                            definition_sha256: row.original.content_sha256,
+                            definition_revision: revision,
+                        });
+                        if selected
+                            .table_cell::<Cell>(create.key(g).map_err(err)?)?
+                            .is_some()
+                        {
+                            return Err(conflict());
+                        }
+                        changes.push(write(Cell::Bootstrap(create))?);
                         changes.push(write(Cell::Schedule(schedule))?);
                         changes.push(write(Cell::Declared(row))?);
                         changes.push(Change::Delete(pending_key(g, query).map_err(err)?));
@@ -408,6 +462,7 @@ impl Transition<'_> {
             }
             Action::Drop => {
                 let mut old = current.ok_or_else(conflict)?;
+                revoke_bootstrap(selected, &old, &mut changes)?;
                 defer_generation(selected, &old, None, now, revision, &mut changes)?;
                 if let Some(schedule) = schedule(selected, &old)? {
                     changes.push(write(Cell::Schedule(Box::new(
@@ -420,6 +475,7 @@ impl Transition<'_> {
             }
             Action::Suspend | Action::Resume | Action::SetTargetLag(_) => {
                 let mut row = current.ok_or_else(conflict)?;
+                revoke_bootstrap(selected, &row, &mut changes)?;
                 let mut current_schedule = schedule(selected, &row)?;
                 // An explicit SET TARGET_LAG may enroll an earlier unscheduled
                 // declaration using only its actual selected generation and time.

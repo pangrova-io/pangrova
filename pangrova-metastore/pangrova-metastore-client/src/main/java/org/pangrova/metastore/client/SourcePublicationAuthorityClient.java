@@ -16,6 +16,8 @@ import org.pangrova.metastore.client.SourcePublicationIntentCodec.StageAction;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.Write;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
+import org.pangrova.protocol.meta.v1.FinishOriginalSourceTaskRequest;
+import org.pangrova.protocol.meta.v1.RecordOriginalStageResultRequest;
 import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
 import org.pangrova.protocol.meta.v1.OriginalTaskPartition;
 import org.pangrova.protocol.meta.v1.ReadRoute;
@@ -70,6 +72,17 @@ public final class SourcePublicationAuthorityClient {
                             SourceAuthorityServiceGrpc.getRegisterOriginalSourceTaskMethod(),
                             SourceAuthorityMutationResponse.parser(),
                             MAX_RESPONSE);
+
+    private static final MethodDescriptor<FinishOriginalSourceTaskRequest, SourceAuthorityMutationResponse> FINISH_ORIGINAL_TASK =
+            MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getFinishOriginalSourceTaskMethod(),
+                    SourceAuthorityMutationResponse.parser(), MAX_RESPONSE);
+    private static final MethodDescriptor<RecordOriginalStageResultRequest, SourceAuthorityMutationResponse> ORIGINAL_STAGE_RESULT =
+            MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getRecordOriginalStageResultMethod(),
+                    SourceAuthorityMutationResponse.parser(), MAX_RESPONSE);
+    private static final byte[] STAGE_RESULT_DOMAIN = "PANGROVA-META-ORIGINAL-NATIVE-STAGE-RESULT-V17\0"
+            .getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] TASK_FINISH_DOMAIN = "PANGROVA-META-ORIGINAL-SOURCE-TASK-FINISH-OP-V17\0"
+            .getBytes(StandardCharsets.US_ASCII);
 
     private final Channel channel;
     private final ReadRoute route;
@@ -188,9 +201,13 @@ public final class SourcePublicationAuthorityClient {
             String exactManifestSha256,
             ByteString operation,
             Instant absoluteDeadline) {
+        return originalAcceptance(original, action, exactManifestSha256, null, operation, absoluteDeadline);
+    }
+
+    public OriginalCall originalAcceptance(Write original, Acceptance action, String exactManifestSha256,
+            WriteQualityRules.Permit genesis, ByteString operation, Instant absoluteDeadline) {
         SourceCatalogIntentCodec.digestBytes(exactManifestSha256);
-        var encoded =
-                SourcePublicationIntentCodec.accept(original, action, operation, absoluteDeadline);
+        var encoded = SourcePublicationIntentCodec.accept(original, action, genesis, operation, absoluteDeadline);
         var request = request(encoded).setAccept(encoded.envelope()).build();
         return new OriginalCall(
                 this,
@@ -464,6 +481,69 @@ public final class SourcePublicationAuthorityClient {
         };
     }
 
+    /** Submit actual released Native evidence on the original dispatched Worker's mTLS channel. */
+    public TaskRegistration finishOriginalTask(
+            String execution, String task, long sequence, byte[] issued, byte[] report, byte[] winner,
+            TransferObject winnerFrame, Instant deadline, MetaCallDeadline workflow) {
+        AnchorIdentity.requireOrdinaryExecution(execution);
+        AnchorIdentity.requireId(task);
+        if (sequence <= 0 || deadline.getNano() % NANOS_PER_MILLISECOND != 0 || issued.length == 0
+                || report.length == 0 || report.length > 64 * 1024 || winner.length == 0
+                || winner.length > 4 * 1024 * 1024 || (long) issued.length + report.length + winner.length >= MAX_REGISTER_REQUEST) {
+            throw new IllegalArgumentException("Original Worker terminal exceeds its evidence bounds");
+        }
+        requireFrame(winnerFrame, winner);
+        var request = FinishOriginalSourceTaskRequest.newBuilder().setRoute(route)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setExecutionId(execution).setTaskId(task)
+                .setReportSequence(sequence).setTaskRequest(ByteString.copyFrom(issued)).setTaskReport(ByteString.copyFrom(report))
+                .setOriginalWinner(ByteString.copyFrom(winner)).setWinnerFrame(frame(winnerFrame)).build();
+        if (request.getSerializedSize() > MAX_REGISTER_REQUEST) throw new IllegalArgumentException("Terminal request bound");
+        workflow.limit(deadline);
+        var operation = originalTaskOperationId(request, TASK_FINISH_DOMAIN);
+        var result = MetaClient.unary(channel, FINISH_ORIGINAL_TASK, request, MAX_REGISTER_REQUEST, workflow);
+        return switch (result.getResultCase()) {
+            case RECEIPT -> new TaskRegistered(requireTaskReceipt(result.getReceipt(), operation, deadline, route, 9));
+            case UNAVAILABLE -> unavailable(result.getUnavailable());
+            default -> throw invalid("Absent original Worker terminal receipt");
+        };
+    }
+
+    /** The server derives the mutation from its own allocated stage and the actual TLS caller. */
+    public void recordOriginalStageResult(String execution, ByteString fingerprint, String invocation, int action,
+            Integer ordinal, ByteString nativeResponse, Instant deadline, MetaCallDeadline workflow) {
+        AnchorIdentity.requireOrdinaryExecution(execution);
+        SourceAuthorityChecks.digest(fingerprint);
+        if (invocation.isBlank() || invocation.length() > 128) throw invalid("Original stage invocation");
+        int maximum = switch (action) {
+            case 2, 6 -> 300 * 1024;
+            case 4, 5 -> 4096;
+            case 7, 9 -> 1024;
+            default -> throw invalid("Not a Worker result");
+        };
+        if (((action == 4 || action == 5) != (ordinal != null)) || (ordinal != null && (ordinal < 0 || ordinal > 258))
+                || nativeResponse.isEmpty() || nativeResponse.size() > maximum) throw invalid("Native evidence bound");
+        var builder = RecordOriginalStageResultRequest.newBuilder().setRoute(route)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setExecutionId(execution)
+                .setCommitFingerprint(fingerprint).setInvocationId(invocation).setAction(action).setNativeResponse(nativeResponse);
+        if (ordinal != null) builder.setOrdinal(ordinal);
+        var request = builder.build();
+        var operation = originalTaskOperationId(request, STAGE_RESULT_DOMAIN);
+        workflow.limit(deadline);
+        var result = MetaClient.unary(channel, ORIGINAL_STAGE_RESULT, request, 300 * 1024 + 4096, workflow);
+        if (!result.hasReceipt()) throw invalid("Original native result not durably recorded");
+        var receipt = result.getReceipt();
+        var stage = receipt.getStageProgress();
+        if (!operation.equals(receipt.getOperationId()) || !receipt.hasOriginalDeadline()
+                || !receipt.getOriginalDeadline().equals(request.getAbsoluteDeadline()) || !receipt.hasAppliedRevision()
+                || Long.compareUnsigned(receipt.getAppliedRevision(), route.getDirectoryRevision()) <= 0
+                || !receipt.hasStageProgress() || !stage.hasAction() || stage.getAction() != action || !stage.hasPhase()
+                || stage.hasOrdinal() != (ordinal != null) || (ordinal != null && stage.getOrdinal() != ordinal)) {
+            throw invalid("Mismatched Worker result receipt");
+        }
+        SourceAuthorityChecks.digest(stage.getStateSha256());
+        SourceAuthorityChecks.digest(receipt.getIntentSha256());
+    }
+
     private RegisterOriginalSourceTaskRequest registrationRequest(OriginalTaskRegistration original) {
         var builder = RegisterOriginalSourceTaskRequest.newBuilder()
                 .setRoute(route)
@@ -504,8 +584,12 @@ public final class SourcePublicationAuthorityClient {
     }
 
     private static ByteString registrationOperationId(RegisterOriginalSourceTaskRequest request) {
+        return originalTaskOperationId(request, TASK_REGISTRATION_OP_DOMAIN);
+    }
+
+    private static ByteString originalTaskOperationId(com.google.protobuf.MessageLite request, byte[] domain) {
         var digest = Sha256Digests.sha256();
-        digest.update(TASK_REGISTRATION_OP_DOMAIN);
+        digest.update(domain);
         try (var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
             var coded = CodedOutputStream.newInstance(sink);
             coded.useDeterministicSerialization();
@@ -519,6 +603,11 @@ public final class SourcePublicationAuthorityClient {
 
     private static SourceAuthorityMutationReceipt requireRegistrationReceipt(
             SourceAuthorityMutationReceipt receipt, ByteString operationId, Instant deadline, ReadRoute route) {
+        return requireTaskReceipt(receipt, operationId, deadline, route, 5);
+    }
+
+    private static SourceAuthorityMutationReceipt requireTaskReceipt(SourceAuthorityMutationReceipt receipt,
+            ByteString operationId, Instant deadline, ReadRoute route, int expectedAction) {
         if (!receipt.getOperationId().equals(operationId)
                 || receipt.getIntentSha256().size() != 32
                 || !receipt.hasOriginalDeadline()
@@ -527,7 +616,7 @@ public final class SourcePublicationAuthorityClient {
                 || Long.compareUnsigned(receipt.getAppliedRevision(), route.getDirectoryRevision()) <= 0
                 || !receipt.hasTaskProgress()
                 || !receipt.getTaskProgress().hasAction()
-                || receipt.getTaskProgress().getAction() != 5) {
+                || receipt.getTaskProgress().getAction() != expectedAction) {
             throw invalid("Original source task receipt does not bind its exact registration");
         }
         SourceAuthorityChecks.digest(receipt.getIntentSha256());
@@ -678,6 +767,11 @@ public final class SourcePublicationAuthorityClient {
                             seal.selectedStageSha256(), receipt.getPrepared().getStageSha256())) {
                 throw invalid("Wrong original preparation seal");
             }
+            SourceAuthorityChecks.digest(receipt.getPrepared().getAllocationSha256());
+            SourceAuthorityChecks.digest(receipt.getPrepared().getCandidateSha256());
+        } else if (original.preparation instanceof SourcePublicationIntentCodec.SealGenesisObservation) {
+            if (!receipt.hasPrepared()) throw invalid("Missing GENESIS independent observer seal");
+            SourceAuthorityChecks.digest(receipt.getPrepared().getStageSha256());
             SourceAuthorityChecks.digest(receipt.getPrepared().getAllocationSha256());
             SourceAuthorityChecks.digest(receipt.getPrepared().getCandidateSha256());
         } else if (original.acceptance != null) {

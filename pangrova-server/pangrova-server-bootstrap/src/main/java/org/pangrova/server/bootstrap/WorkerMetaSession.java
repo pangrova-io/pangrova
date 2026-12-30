@@ -108,6 +108,24 @@ public final class WorkerMetaSession implements AutoCloseable {
         return new TaskSelection(selected.originalControlEpoch(), selected.expiresAt(), selected.writeHead());
     }
 
+    public WorkerExecutionAuthorityClient.SelectedTask selectOriginalTerminal(TaskAdmissionSealRequest seal) {
+        var selected = membership.readSelection(executionAuthority, seal, ByteString.EMPTY);
+        if (selected.originalFramePolicy().size() != 32) throw new IllegalStateException("Not an issued original source task");
+        return selected;
+    }
+
+    public org.pangrova.metastore.client.SourcePublicationAuthorityClient terminalClient(
+            WorkerExecutionAuthorityClient.SelectedTask selected) {
+        return membership.terminalClient(selected);
+    }
+
+    public void recordOriginalStageResult(String execution, ByteString fingerprint, String invocation, int action,
+            Integer ordinal, ByteString bytes, Instant deadline) {
+        membership.recordOriginalStageResult(execution, fingerprint, invocation, action, ordinal, bytes, deadline);
+    }
+
+    public void requireSameMembership(WorkerLease selected) { membership.requireSameMembership(selected); }
+
     /** Require the original hard membership to remain live. */
     public void requireLive() {
         membership.requireLive();

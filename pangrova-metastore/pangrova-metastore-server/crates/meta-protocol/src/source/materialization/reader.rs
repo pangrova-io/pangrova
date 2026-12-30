@@ -435,7 +435,7 @@ mod tests {
         changed.subject.tenant = "different".into();
         assert!(changed.digest().is_err());
         changed = original.clone();
-        changed.logical.table = "__pg_mat_unsafe".into();
+        changed.logical.table = "__pangrova_mat_unsafe".into();
         assert!(changed.digest().is_err());
     }
 
@@ -452,7 +452,7 @@ mod tests {
                 catalog_incarnation: "lake-inc".into(),
                 catalog_revision: 3,
                 table_uuid: [3; 16],
-                physical: format!("__pg_mat_{}", "1".repeat(32)),
+                physical: format!("__pangrova_mat_{}", "1".repeat(32)),
                 native_head_revision: 8,
                 native_snapshot: 77,
                 native_head_sha256: [3; 32],

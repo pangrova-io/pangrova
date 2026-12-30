@@ -176,9 +176,9 @@ class RefreshStrategyTest {
     @Test
     void refreshContextAcceptsARepublishedGeneratedUpstream() {
         SourceRef upstreamBefore = new SourceRef(
-                "iceberg", "lake", "__pangrova_materializations", "__pg_mat_before");
+                "iceberg", "lake", "__pangrova_materializations", "__pangrova_mat_before");
         SourceRef upstreamAfter = new SourceRef(
-                "iceberg", "lake", "__pangrova_materializations", "__pg_mat_after");
+                "iceberg", "lake", "__pangrova_materializations", "__pangrova_mat_after");
         DefinitionRevision definition = definition(OBJECT, 1, DEFINITION_SQL,
                 Set.of(ORDERS, upstreamBefore));
         SourceVector vector = new SourceVector(Map.of(

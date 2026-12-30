@@ -49,7 +49,7 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 class CoordinatorPhysicalGenerationStoreTest {
 
     private static final String CATALOG = "lake";
-    private static final String TABLE_NAME = "__pg_mat_" + "a".repeat(32);
+    private static final String TABLE_NAME = "__pangrova_mat_" + "a".repeat(32);
     private static final PhysicalTableRef TABLE = new PhysicalTableRef(
             CATALOG, InternalNamespace.SCHEMA_NAME, TABLE_NAME);
     private static final MaterializationId OBJECT = new MaterializationId(

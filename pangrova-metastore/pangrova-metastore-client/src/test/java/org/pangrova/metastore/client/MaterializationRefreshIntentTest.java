@@ -30,7 +30,7 @@ class MaterializationRefreshIntentTest {
         var request = intent.requestRefresh(ReadRoute.getDefaultInstance(), Instant.ofEpochSecond(100));
         assertThat(request.hasMaterializationRefresh()).isTrue();
         assertThat(HexFormat.of().formatHex(request.getOperationId().toByteArray())).isEqualTo(
-                "e604ca768e3d51ba2df19aac583a96b5ac71984d1f3993f8e4c5cc16e6ec3756");
+                "36d7f04baf3656fdd7af6345190bf5f27e8779debf6389fe719775a7518ca9df");
         assertThat(refresh(2, List.of(7L)).statementSha256()).isNotEqualTo(intent.statementSha256());
         assertThat(refresh(1, List.of(8L)).statementSha256()).isNotEqualTo(intent.statementSha256());
     }

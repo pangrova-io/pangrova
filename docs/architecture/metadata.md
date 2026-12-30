@@ -1872,7 +1872,7 @@ clock and the generation capture. The capture retains the exact redo and
 proposal references and the physical table UUID independently of query
 history. The generation UUID is the first 16 bytes of SHA-256 over the
 execution ID in UTF-8. A name such as
-`__pangrova_materializations.__pg_mat_<32 lowercase hexadecimal digits>`
+`__pangrova_materializations.__pangrova_mat_<32 lowercase hexadecimal digits>`
 is reserved for that generation. Ordinary DDL cannot replace it. Directory
 reads and snapshot validation reject a generation with missing or mismatched
 physical metadata or an inconsistent capture. The directory reports only

@@ -327,7 +327,8 @@ public final class LanceDeclarationClient {
     public record Source(Observed head, List<ExactReceipt> data) {
         public Source {
             data = List.copyOf(data);
-            if (head.parent().isEmpty() || data.isEmpty() || data.size() > MAX_MEMBERS) throw invalid(ERROR);
+            if (head.parent().isEmpty() || head.version() <= 0 || head.rows() < 0
+                    || data.isEmpty() && head.rows() != 0 || data.size() > MAX_MEMBERS) throw invalid(ERROR);
         }
     }
 
@@ -372,11 +373,76 @@ public final class LanceDeclarationClient {
         var response = MetaClient.unary(channel, method, selected, MAX_MAINTENANCE_FRAME, workflow);
         var head = decode(response, selected, deadline, workflow);
         var row = response.getObservation();
-        if (!head.equals(expected) || row.hasMaintenance() || row.getDataFilesCount() == 0
+        // Empty is meaningful only in response to this exact (version,fingerprint) selector,
+        // after the server checked the elected zero-row sidecars, original publication and SQL journal.
+        if (!head.equals(expected) || row.hasMaintenance()
+                || row.getDataFilesCount() == 0 && head.rows() != 0
                 || row.getDataFilesCount() > MAX_MEMBERS) throw invalid(ERROR);
         var result = new Source(head, members(head, row));
         workflow.requireLive();
         return result;
+    }
+
+    /** Resolves only the admitted Dataset's historical metadata; an empty data list here is not a physical observation. */
+    public Observed datasetDeclaration(SourceCoordinatorActor actor, Name name, Observed current,
+            TrainingDatasetClient.Observed dataset, Instant deadline, MetaCallDeadline workflow) {
+        var request = held(actor, name, current, dataset, false, deadline);
+        var original = read(request, deadline, workflow);
+        requireDatasetOrigin(original, current, request);
+        return original;
+    }
+
+    /** Only a live held publication may expose the true original object roster, including a proved zero-row roster. */
+    public Source datasetMembers(SourceCoordinatorActor actor, Name name, Observed current,
+            TrainingDatasetClient.Observed dataset, Instant deadline, MetaCallDeadline workflow) {
+        var request = held(actor, name, current, dataset, true, deadline);
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),
+                ReadLanceDeclarationResponse.parser(), MAX_MAINTENANCE_FRAME);
+        workflow.limit(deadline);
+        var response = MetaClient.unary(channel, method, request, MAX_MAINTENANCE_FRAME, workflow);
+        var original = decode(response, request, deadline, workflow);
+        requireDatasetOrigin(original, current, request);
+        var row = response.getObservation();
+        if (row.hasMaintenance() || row.getDataFilesCount() > MAX_MEMBERS
+                || row.getDataFilesCount() == 0 && original.rows() != 0) throw invalid(ERROR);
+        var source = new Source(original, members(original, row));
+        workflow.requireLive();
+        return source;
+    }
+
+    private ReadLanceDeclarationRequest held(SourceCoordinatorActor actor, Name name, Observed current,
+            TrainingDatasetClient.Observed dataset, boolean members, Instant deadline) {
+        var row = dataset.row();
+        var key = row.key();
+        if (dataset.revision() <= 0 || dataset.retired() || !name.tenant().equals(key.tenant())
+                || !name.principal().equals(row.principal()) || name.authorizationRevision() != dataset.authorizationRevision()
+                || members && !dataset.physicalReadAuthorized()) throw invalid(ERROR);
+        String fqn = name.catalog() + "." + name.schema() + "." + name.table();
+        var original = row.holds().stream().filter(h -> h.source().equals(fqn)).findFirst().orElseThrow();
+        var selected = original.lance().orElseThrow();
+        if (original.phase() == TrainingDatasetClient.Phase.ABSENT
+                || members && original.phase() != TrainingDatasetClient.Phase.PINNED
+                || !selected.physicalId().equals(current.physicalId()) || selected.snapshot() > current.version()
+                || !current.schema().equals(selected.schema())) throw invalid(ERROR);
+        var claim = org.pangrova.protocol.meta.v1.LanceDatasetOriginal.newBuilder()
+                .setDatasetCatalog(key.catalog()).setDatasetSchema(key.schema()).setDatasetName(key.dataset())
+                .setDatasetVersion(key.version()).setOwner(selected.owner()).setHoldSha256(original.identity())
+                .setSourceVersion(selected.snapshot()).setMembershipSha256(selected.membership())
+                .setManifestSha256(selected.manifest()).setIncludeMembers(members);
+        return request(actor, name, deadline).setTableUuid(id(current.uuid())).setPhysicalId(current.physicalId())
+                .setDatasetUri(current.uri()).setDatasetOriginal(claim).build();
+    }
+
+    private static void requireDatasetOrigin(Observed historical, Observed current, ReadLanceDeclarationRequest request) {
+        var held = request.getDatasetOriginal();
+        var parent = historical.parent().orElseThrow();
+        if (!historical.uuid().equals(current.uuid()) || historical.generation() != current.generation()
+                || !historical.schema().equals(current.schema()) || !historical.document().equals(current.document())
+                || !historical.storageScope().equals(current.storageScope())
+                || historical.version() != held.getSourceVersion()
+                || !parent.fingerprint().equals(HexFormat.of().formatHex(held.getMembershipSha256().toByteArray()))
+                || !parent.manifest().sha256().equals(HexFormat.of().formatHex(held.getManifestSha256().toByteArray())))
+            throw invalid(ERROR);
     }
 
     private static List<ExactReceipt> members(Observed head, LanceDeclarationObservation row) {

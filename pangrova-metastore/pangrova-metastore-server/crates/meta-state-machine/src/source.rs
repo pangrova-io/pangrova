@@ -28,6 +28,8 @@ mod semantic;
 mod statement;
 mod stream;
 mod table;
+mod original_stage_result;
+pub use original_stage_result::prepare_original_stage_result;
 mod task_terminal;
 pub use task_terminal::prepare_original_task_terminal;
 pub(crate) mod worker;

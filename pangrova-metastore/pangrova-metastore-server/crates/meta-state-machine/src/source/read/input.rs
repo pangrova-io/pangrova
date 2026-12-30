@@ -60,6 +60,26 @@ pub fn read_iceberg_input(
         )?;
         return retained_native_route(&mut selected,context,result);
     }
+    if let IcebergReadPurpose::EmptyDeclaration { owner, acceptance_sha256 } = &request.purpose {
+        if owner.coordinator_certificate_sha256 != context.transport.certificate_sha256
+            || owner.coordinator_enrollment_revision != context.transport.enrollment_revision {
+            return Ok(None);
+        }
+        let Some(held)=selected.ddl_owner(owner,context.source_route,context.now)? else {return Ok(None)};
+        let Some((_,admission,receipt))=super::live_freeze(
+            &mut selected,context.source_route,owner.execution_id.as_bytes(),context.now)? else {return Ok(None)};
+        if admission.owner.tenant!=request.tenant || admission.owner.principal!=request.principal
+            || held.anchor.query_tenant.as_deref()!=Some(request.tenant.as_str())
+            || crate::source::publication::require_freeze_outcome(&admission,&receipt).is_err()
+            || !journal::permits_ddl_statement(&mut selected,owner,*acceptance_sha256,&admission,
+                context.now,context.provider)? {
+            return Ok(None);
+        }
+        let horizon=through.min(held.member_expires_at).min(held.anchor.anchor.expires_at)
+            .min(admission.expires_at);
+        if horizon<=context.now || selected.exhausted {return Ok(None);}
+        return select_impl(&mut selected,request,context.now,horizon,false,true);
+    }
     if matches!(request.purpose, IcebergReadPurpose::Quality { .. }) {
         let Some(expiry) = journal::quality_expiry(&mut selected, context, request)? else {
             return Ok(None);
@@ -99,7 +119,23 @@ pub(in crate::source) fn select(
     valid_through: InstantValue,
     insert: bool,
 ) -> io::Result<Option<IcebergInput>> {
-    if matches!(request.purpose, IcebergReadPurpose::MaterializationReader { .. }) {
+    select_impl(selected,request,now,valid_through,insert,false)
+}
+
+/// The frozen private writer has already verified original subject, owner and
+/// selected epoch before invoking this scope. Not a generic scan selection.
+pub(in crate::source) fn select_empty_for_frozen_refresh(
+    selected:&mut Selected<'_, '_>, request:&IcebergInputRequest, now:InstantValue, through:InstantValue,
+)->io::Result<Option<IcebergInput>>{
+    select_impl(selected,request,now,through,false,true)
+}
+
+fn select_impl(
+    selected:&mut Selected<'_, '_>, request:&IcebergInputRequest, now:InstantValue,
+    valid_through:InstantValue, insert:bool, empty_owner:bool,
+) -> io::Result<Option<IcebergInput>> {
+    if matches!(request.purpose, IcebergReadPurpose::MaterializationReader { .. })
+        || empty_owner != matches!(request.purpose,IcebergReadPurpose::EmptyDeclaration { .. }) {
         // A private reader can only enter the dedicated owner/pin proof path.
         return Ok(None);
     }
@@ -153,6 +189,16 @@ pub(in crate::source) fn select(
         || !rule_matches(selected, request, &table, now)?
     {
         return Ok(None);
+    }
+    if empty_owner {
+        let Some((policy,proof))=selected.ordinary_empty_read(&table,&owned,&request.principal,
+            request.authorization_revision)? else {return Ok(None);};
+        let snapshot=IcebergSnapshot::empty_declaration(&table,proof).map_err(err)?;
+        if selected.exhausted || request.snapshot.as_ref().is_some_and(|wanted|wanted!=&snapshot) {
+            return Ok(None);
+        }
+        return Ok(Some(IcebergInput {table,snapshot,provenance:IcebergInputProvenance::EmptyDeclaration(proof),
+            policy,valid_through}));
     }
     if insert && table.ordinary.is_some() {
         let Some((policy,proof))=selected.ordinary_first_write(&table,&owned,&request.principal,request.authorization_revision)? else{return Ok(None);};

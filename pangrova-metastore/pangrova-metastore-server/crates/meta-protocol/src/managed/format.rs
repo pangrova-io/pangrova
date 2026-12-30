@@ -3,6 +3,8 @@
 //! current typed pointer and the original accepted immutable membership root,
 //! never one authoritative row per file/snapshot or external writable catalog.
 mod iceberg;
+mod membership_archive;
+pub use membership_archive::IcebergMembershipArchive;
 mod paimon;
 
 pub use iceberg::{IcebergAccepted, IcebergHead};

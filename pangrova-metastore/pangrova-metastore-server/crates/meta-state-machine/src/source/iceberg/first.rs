@@ -97,7 +97,8 @@ pub(super) fn plan(
     let ManagedFormatJournalPhase::Prepared(prep) = &journal.phase else {
         return Ok(PlanDecision::Conflict);
     };
-    if permit.native_preparation_sha256 != Some(prep.commitment(&journal.write).map_err(err)?)
+    if !crate::source::apply::iceberg_append::verified_archive(s, &journal, &policy)?
+        || permit.native_preparation_sha256 != Some(prep.commitment(&journal.write).map_err(err)?)
         || prep.prepared_at.index != jr
         || !prep.prepared_at.at_or_before(s.applied)
     {

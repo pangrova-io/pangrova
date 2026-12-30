@@ -110,10 +110,14 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
             DatasetSourceHold hold) {}
 
     Selection declare(String name, TrainingDatasetReadStrategy strategy, Instant retention) {
+        return declare(name, strategy, retention, false);
+    }
+
+    private Selection declare(String name, TrainingDatasetReadStrategy strategy, Instant retention, boolean typed) {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", name), 1);
         var source = new Source("lake.raw.source", sourceTable.snapshot(), "ICEBERG", sourceTable.uuid(),
                 sourceTable.location(), "schema-fingerprint");
-        var schema = trainingSchema().toByteArray();
+        var schema = (typed ? typedTrainingSchema() : trainingSchema()).toByteArray();
         var definition = new Definition(key, source, List.of("label"), Base64.getEncoder().encodeToString(schema),
                 Sha256Digests.sha256Hex(schema), retention, mediaDefinition(key, source).pinOwner(), strategy, SHA);
         var hold = new DatasetSourceHold(source, SHA, "exact-source-binding", definition.pinOwner());
@@ -122,10 +126,15 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                 initial.definitionJson(), com.fasterxml.jackson.databind.node.ObjectNode.class);
         document.put("retention_until_epoch_ms", retention.toEpochMilli()).put("read_strategy", strategy.name());
         document.withObject("/source_snapshots").put(source.id(), source.snapshot());
+        if (typed) {
+            document.put("private_typed_materialized_inventory_sha256", SHA);
+            document.withObject("/schema").put("label", "VECTOR(3)");
+        }
         var logical = mediaLogical(new TrainingDatasetVersion(initial.id(), initial.version(), initial.ownerPrincipal(),
                 Map.of(source.id(), source.snapshot()), initial.featureVersions(), initial.labelColumn(),
                 initial.normalizedPlan(), initial.normalizedPlanSha256(), initial.splitKind(), initial.splitSeed(),
-                initial.splitSpecJson(), initial.schemaJson(), initial.lineageJson(), initial.definitionJson(),
+                initial.splitSpecJson(), typed ? "{\"label\":\"VECTOR(3)\"}" : initial.schemaJson(),
+                initial.lineageJson(), initial.definitionJson(),
                 initial.definitionSha256(), initial.createdAt()), document);
         var intent = new Intent("owner", protectedScope("label", name));
         var lifecycle = store();
@@ -167,7 +176,9 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
 
     Exported export(Selection selected, boolean exact, int count, boolean empty) throws Exception {
         var id = selected.key().id();
-        var job = job(id, now, 1, selected.logical().sourceSnapshots());
+        var job = org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.inventory(selected.logical()).isPresent()
+                ? typedTrainingJob(id, now, 1, selected.logical().sourceSnapshots())
+                : job(id, now, 1, selected.logical().sourceSnapshots());
         var binding = binding(job, exact);
         bind(selected, job, binding, 4096);
         var jobs = new MetaGenerationJobs(meta::runtime);
@@ -213,6 +224,192 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                     assertThat(receipt.reportBytes()).isEqualTo(original));
             assertThat(accepted.outputs()).containsExactlyElementsOf(outputs);
             return new Exported(selected, job, accepted.manifest(), outputs, winner);
+        } finally {
+            assertThat(anchors.release(anchor)).isTrue();
+        }
+    }
+
+    static void verifyCancelledOriginals(java.nio.file.Path directory) throws Exception {
+        MetaDatasetExportFixture fixture = new MetaDatasetExportFixture() {};
+        try {
+            fixture.start(directory);
+            fixture.cancelledOriginals();
+        } finally {
+            fixture.close();
+        }
+    }
+
+    private void cancelledOriginals() throws Exception {
+        var retention = now.plusSeconds(120);
+        var version = declare("cancelled_training", TrainingDatasetReadStrategy.MATERIALIZED, retention);
+        var key = version.key();
+        var job = job(key.id(),now,1,version.logical().sourceSnapshots());
+        bind(version, job, binding(job, true), 4096);
+        var runtime = meta.runtime();
+        var jobs = new MetaGenerationJobs(meta::runtime);
+        var id = new GenerationJobKey(job.tenantId(),job.jobId());
+        var anchors = meta.anchors();
+        var anchor = anchors.tryAcquire(id.executionId(), MetaFileFixture.OWNER, MetaFileFixture.INCARNATION,
+                Duration.ofSeconds(60)).orElseThrow();
+        var outputs = new java.util.ArrayList<GenerationOutput>();
+        try {
+            var lease = jobs.claimNextPage(id.tenantId(),id.jobId(),anchor,meta.epoch(),Duration.ofSeconds(30), Instant.now()).orElseThrow();
+            for (int i = 0; i < 2; i++) {
+                var object = "part-" + i;
+                var output = new GenerationOutput(object,job.stagingUri()+"/"+object,"TABULAR_DATA",lease.pageId(),i,
+                        GenerationOutputScope.WORK_UNIT,7+2*i,3+i,SHA,"","version-"+i);
+                outputs.add(output.withExactRevision(new ExactObjectRevision(StorageType.S3,SHA,
+                        "training-generation/"+object,output.s3VersionId(),output.sizeBytes())));
+            }
+            var report = report(job,lease,GenerationExecutionOwner.from(anchor),outputs);
+            jobs.recordDispatch(lease, WORKER, WORKER+".worker.example",8090,TaskReport.parseFrom(report).getAttempt().toByteArray());
+            var budget = Duration.ofSeconds(10);
+            var deadline = org.pangrova.metastore.client.MetaCallDeadline.absoluteAfter(budget);
+            var wf = org.pangrova.metastore.client.MetaCallDeadline.start(deadline,budget);
+            var client = runtime.generationJobs();
+            var work = client.work(id.tenantId(),id.jobId(),deadline,wf).orElseThrow();
+            client.complete(work,MetaQueryOwner.from(runtime).requireOwner(anchor,id.executionId(),deadline),
+                    lease.ownerEpoch(),0,lease.fencingToken(),report,deadline,wf);
+            assertThat(jobs.findJob(id.tenantId(),id.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.READY_TO_PUBLISH);
+            assertThat(jobs.cancelJob(id.tenantId(),id.jobId(),"cancel pending publish",Instant.now())).isTrue();
+            assertThat(jobs.findJob(id.tenantId(),id.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.CANCELLED);
+            assertThat(jobs.published(id.tenantId(),id.jobId())).isEmpty();
+            assertThat(jobs.cancelledReceipts(id.tenantId(),id.jobId(),1)).singleElement().satisfies(r -> {
+                assertThat(r.reportBytes()).isEqualTo(report);
+                assertThat(r.outputs()).containsExactlyElementsOf(outputs);
+            });
+        } finally {
+            assertThat(anchors.release(anchor)).isTrue();
+        }
+        var expired=retention.plusSeconds(1);
+        var lifecycle=store();
+        lifecycle.retire(key,now);
+        var holds=lifecycle.claimSourceReleases(key,expired);
+        assertThat(holds).singleElement().satisfies(h->lifecycle.acknowledgeSourceRelease(h,expired));
+        for (var original:outputs) {
+            var receipts=store().artifactReclaimCandidates(key,1,expired,Optional.empty());
+            assertThat(receipts).hasSize(1);
+            var receipt=receipts.get(0);
+            assertThat(receipt.exactRevision()).isEqualTo(original.exactRevision());
+            assertThat(receipt.objectId()).isEqualTo(original.objectId());
+            assertThat(lifecycle.reserveArtifactReclaim(key,receipt,original.exactRevision().orElseThrow(),expired)).isTrue();
+            assertThat(store().recordArtifactReclaimed(key,DatasetRetentionPollOracle.observed(receipt),expired)).isTrue();
+        }
+        assertThat(store().finishRetirement(key,expired).state()).isEqualTo(TrainingDatasetState.RETIRED);
+        assertThat(jobs.published(id.tenantId(),id.jobId())).isEmpty();
+    }
+
+    static void verifyPrivateTypedLease(java.nio.file.Path directory) throws Exception {
+        MetaDatasetExportFixture fixture = new MetaDatasetExportFixture() {};
+        try {
+            fixture.start(directory);
+            fixture.privateTypedLease();
+        } finally {
+            fixture.close();
+        }
+    }
+
+    private void privateTypedLease() throws Exception {
+        var selected = declare("private_typed_training", TrainingDatasetReadStrategy.MATERIALIZED, now.plusSeconds(120), true);
+        var saved = export(selected, true, 2, false);
+        var lifecycle = store();
+        lifecycle.markPublished(selected.key(), saved.manifest(), selected.intent(),
+                output -> assertThat(saved.outputs()).contains(output), Instant.now());
+        var anchors = meta.anchors();
+        var owner = anchors.tryAcquire("typed-private-read", MetaFileFixture.OWNER, MetaFileFixture.INCARNATION,
+                Duration.ofMinutes(1)).orElseThrow();
+        try {
+            var read = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest(selected.key(),
+                    saved.manifest().manifestSha256(), "owner", owner.executionId(), 0, 2, List.of("label"), WORKER,
+                    IDENTITY.getIncarnationId(), owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), Instant.now().plusSeconds(30));
+            assertThatThrownBy(() -> lifecycle.prepareRead(read, selected.intent(), Instant.now()))
+                    .isInstanceOf(IllegalStateException.class);
+            var original = lifecycle.prepareMaterializedQualificationRead(read, selected.intent(), Instant.now());
+            assertThat(original.state()).isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.PREPARING);
+            // A CAS attempting to erase the qualification restriction changes the immutable admission identity.
+            var op = store().operation();
+            var observation = op.require(selected.key());
+            var altered = DatasetLedger.decode(observation.row());
+            var allowed = altered.reads.get(read.readId());
+            assertThat(allowed.purpose()).isEqualTo(DatasetLedger.Admission.PRIVATE);
+            altered.reads.put(read.readId(), DatasetLedger.Admission.from(original));
+            assertThatThrownBy(() -> op.apply(Optional.of(observation),
+                    observation.row().withControl(altered.encode(observation.row())))).isInstanceOf(RuntimeException.class);
+            assertThat(lifecycle.activateRead(read, Instant.now())).isTrue();
+            assertThat(store().findReadByExecution(read.readId()).orElseThrow().state())
+                    .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadState.ACTIVE);
+            var reopened = store().operation().require(selected.key());
+            assertThat(DatasetLedger.decode(reopened.row()).reads.get(read.readId()).purpose()).isEqualTo(DatasetLedger.Admission.PRIVATE);
+        } finally {
+            anchors.release(owner);
+        }
+    }
+
+    /** Reopen after the real report commit but before the separate publication transaction. */
+    static void verifyOssReportedCandidate(java.nio.file.Path directory) throws Exception {
+        MetaDatasetExportFixture fixture = new MetaDatasetExportFixture() {};
+        try {
+            fixture.start(directory);
+            fixture.ossReportedCandidate();
+        } finally {
+            fixture.close();
+        }
+    }
+
+    private void ossReportedCandidate() throws Exception {
+        var selected = declare("training_dataset", TrainingDatasetReadStrategy.MATERIALIZED, now.plusSeconds(180));
+        var key = selected.key().id();
+        var job = job(key, now, 1, selected.logical().sourceSnapshots(), "oss://warehouse/training-generation",
+                "oss-training-export", "generation");
+        var outputBinding = binding(job, true).toBuilder();
+        outputBinding.getStorageAuthorityBuilder().setRequireS3Version(false)
+                .setExactRevisionProvider(ExactObjectRevisionRef.Provider.PROVIDER_OSS);
+        bind(selected, job, outputBinding.build(), 4096);
+        var runtime = meta.runtime();
+        var jobs = new MetaGenerationJobs(meta::runtime);
+        var execution = new GenerationJobKey(key.tenantId(), job.jobId()).executionId();
+        var anchors = meta.anchors();
+        var anchor = anchors.tryAcquire(execution, MetaFileFixture.OWNER, MetaFileFixture.INCARNATION,
+                Duration.ofSeconds(60)).orElseThrow();
+        try {
+            var lease = jobs.claimNextPage(key.tenantId(), job.jobId(), anchor, meta.epoch(),
+                    Duration.ofSeconds(30), Instant.now()).orElseThrow();
+            var exact = new ExactObjectRevision(StorageType.OSS, SHA, "training-generation/terminal-0", "oss-v1", 7);
+            var output = new GenerationOutput("oss-object", job.stagingUri() + "/terminal-0", "TABULAR_DATA",
+                    lease.pageId(), 0, GenerationOutputScope.WORK_UNIT, 7, 3, SHA, "", "", Optional.of(exact));
+            byte[] report = report(job, lease, GenerationExecutionOwner.from(anchor), List.of(output));
+            byte[] attempt = TaskReport.parseFrom(report).getAttempt().toByteArray();
+            jobs.recordDispatch(lease, WORKER, WORKER + ".worker.example", 8090, attempt);
+            var budget = Duration.ofSeconds(10);
+            var deadline = org.pangrova.metastore.client.MetaCallDeadline.absoluteAfter(budget);
+            var wf = org.pangrova.metastore.client.MetaCallDeadline.start(deadline, budget);
+            var client = runtime.generationJobs();
+            var original = client.work(key.tenantId(), job.jobId(), deadline, wf).orElseThrow();
+            assertThat(original.reported()).isEmpty();
+            client.complete(original, MetaQueryOwner.from(runtime).requireOwner(anchor, execution, deadline),
+                    lease.ownerEpoch(), 0, lease.fencingToken(), report, deadline, wf);
+            var reopened = new MetaGenerationJobs(meta::runtime);
+            var candidate = client.work(key.tenantId(), job.jobId(), deadline, wf).orElseThrow();
+            var saved = client.completion(candidate, 0, deadline, wf).orElseThrow();
+            assertThat(saved.report().toByteArray()).isEqualTo(report);
+            assertThat(saved.attempt().toByteArray()).isEqualTo(attempt);
+            var progress = candidate.reported().orElseThrow();
+            assertThat(progress.completed()).isOne();
+            assertThat(progress.expected()).isOne();
+            assertThat(progress.lastCompletedAt()).isEqualTo(saved.at());
+            assertThat(candidate.publication()).isEmpty();
+            var restored = reopened.findJob(key.tenantId(), job.jobId()).orElseThrow();
+            assertThat(restored.state()).isEqualTo(GenerationJobState.READY_TO_PUBLISH);
+            assertThat(restored.completedPages()).isOne();
+            assertThat(restored.publicationFencingToken()).isZero();
+            assertThat(restored.updatedAt()).isEqualTo(saved.at());
+            assertThat(reopened.published(key.tenantId(), job.jobId())).isEmpty();
+            var recovered = MetaGenerationReceipts.read(client, candidate, Instant.EPOCH, deadline, wf).orElseThrow();
+            assertThat(recovered.selected().outputs()).containsExactly(output);
+            assertThat(reopened.completePage(completion(lease, report, List.of(output)))).isTrue();
+            var published = reopened.published(key.tenantId(), job.jobId()).orElseThrow();
+            assertThat(published.outputs()).containsExactly(output);
+            assertThat(published.manifest().manifestSha256()).isEqualTo(recovered.selected().manifest().manifestSha256());
         } finally {
             assertThat(anchors.release(anchor)).isTrue();
         }

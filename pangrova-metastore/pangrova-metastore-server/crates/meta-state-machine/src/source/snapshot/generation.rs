@@ -331,6 +331,9 @@ impl SourceSnapshotContext<'_, '_> {
                 {
                     return Err(err("foreign generation completion index"));
                 }
+                if r.last_position == Some(*n) && stored.revision != revision {
+                    return Err(err("latest report rank does not match the committed receipt"));
+                }
                 latest = latest.max(stored.revision);
             }
             if latest != revision {

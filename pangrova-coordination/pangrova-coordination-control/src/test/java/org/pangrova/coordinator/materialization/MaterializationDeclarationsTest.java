@@ -75,7 +75,7 @@ class MaterializationDeclarationsTest {
                 assertThat(value.getString("published_at")).isEqualTo(PUBLISHED.toString());
                 assertThat(value.getString("published_refresh_kind")).isEqualTo("FULL");
                 assertThat(value.getString("published_table")).isEqualTo(
-                        "lake.__pangrova_materializations.__pg_mat_342f1c0724d84d9c8484fce3dc7acd2e");
+                        "lake.__pangrova_materializations.__pangrova_mat_342f1c0724d84d9c8484fce3dc7acd2e");
                 assertThat(value.getBoolean("published_readable")).isTrue();
                 assertThat(value.getString("source_freshness")).isEqualTo("NOT_OBSERVED");
                 assertThat(value.getString("last_success_at")).isNull();

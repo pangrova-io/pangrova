@@ -2,17 +2,17 @@
 //! Foreground APPEND identities: an SDK metadata slot is never a data-file
 //! winner, an Iceberg snapshot, a grant to read, or the catalog head.
 use super::super::{
+    IcebergSnapshot, ManagedIcebergTable, ManagedTableTarget,
     catalog::{append_name, read_name, source_prefix},
     table::{append_location, read_location, uuid_bytes},
-    IcebergSnapshot, ManagedIcebergTable, ManagedTableTarget,
 };
 use crate::{
     command::framed,
     index::Hash,
     managed::format::canonical_root,
     object::{
-        transfer::{OriginalAction, OriginalProof, OriginalTransferCuts},
         ImmutableObjectRef, ImmutableObjectTarget,
+        transfer::{OriginalAction, OriginalProof, OriginalTransferCuts},
     },
     source::{
         input::FrameTransferPhase,
@@ -425,4 +425,147 @@ impl OrdinaryAppendPage {
 pub struct OrdinaryAppendObservation {
     pub exact: Vec<u8>,
     pub valid_through: crate::command::InstantValue,
+}
+
+/// The native journal's original prepared positive snapshot for the exact same foreground writer.
+/// This projection cannot advance the journal or authorize a metadata write.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrdinaryAppendPreparation {
+    pub owner: OrdinaryAppendOwner,
+    pub next_uri: String,
+    pub metadata: ImmutableObjectRef,
+    pub snapshot: u64,
+    pub sequence: u64,
+    pub membership: Hash,
+}
+impl OrdinaryAppendPreparation {
+    pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        let mut out = vec![1];
+        self.owner.append(&mut out)?;
+        let (provider, bucket, prefix) = canonical_root(&self.owner.table_root)?;
+        let (kind, host, key) = canonical_root(&self.next_uri)?;
+        if self.snapshot == 0
+            || self.snapshot > i64::MAX as u64
+            || self.sequence != 1
+            || self.membership == [0; 32]
+            || self.next_uri == self.owner.base_uri
+            || kind != provider
+            || host != bucket
+            || self.metadata.provider != provider
+            || self.metadata.scope_sha256 != self.owner.base.scope_sha256
+            || self.metadata.object_key != key
+            || !key
+                .strip_prefix(prefix)
+                .is_some_and(|p| p.starts_with("/metadata/"))
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        append_location(&mut out, &self.next_uri)?;
+        self.metadata.append(&mut out, MAX_SDK_BYTES)?;
+        out.extend(self.snapshot.to_be_bytes());
+        out.extend(self.sequence.to_be_bytes());
+        out.extend(self.membership);
+        Ok(out)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        if bytes.len() > 32 * 1024 {
+            return Err(CodecError::Bounds);
+        }
+        let mut r = Cursor::new(bytes);
+        if r.u8()? != 1 {
+            return Err(CodecError::Kind);
+        }
+        let v = Self {
+            owner: OrdinaryAppendOwner::read(&mut r)?,
+            next_uri: read_location(&mut r)?,
+            metadata: ImmutableObjectRef::read(&mut r, MAX_SDK_BYTES)?,
+            snapshot: r.u64()?,
+            sequence: r.u64()?,
+            membership: hash(&mut r)?,
+        };
+        r.finish()?;
+        if v.encode()?.as_slice() != bytes {
+            return Err(CodecError::NonCanonical);
+        }
+        Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use super::*;
+    use crate::object::ObjectProvider;
+
+    #[test]
+    fn preparation_rejects_changed_positive_metadata_uri_scope_and_sdk_sequence() {
+        let base = ImmutableObjectRef {
+            provider: ObjectProvider::Oss,
+            scope_sha256: [11; 32],
+            object_key: "table/metadata/v1".into(),
+            version_id: "oss-original-v1".into(),
+            size_bytes: 48,
+            content_sha256: [13; 32],
+        };
+        let owner = OrdinaryAppendOwner {
+            write: WriteQualityQuery {
+                scope: QualityScope {
+                    principal: "writer".into(),
+                    authorization_revision: 2,
+                    catalog_revision: 3,
+                    target: ManagedTableTarget {
+                        tenant: "tenant".into(),
+                        catalog: "lake".into(),
+                        catalog_incarnation: "inc".into(),
+                        schema: "db".into(),
+                        table: "docs".into(),
+                        table_uuid: [14; 16],
+                    },
+                },
+                owner: DdlExecutionOwner {
+                    execution_id: "run".into(),
+                    owner_id: "coord".into(),
+                    owner_incarnation: "leader".into(),
+                    fence: 3,
+                    coordinator_enrollment_revision: 1,
+                    coordinator_certificate_sha256: [3; 32],
+                },
+                acceptance_sha256: [4; 32],
+                expected_head_revision: 1,
+                commit_fingerprint: [5; 32],
+            },
+            policy: [6; 32],
+            parent: [7; 32],
+            table_root: "oss://bucket/table".into(),
+            base_uri: "oss://bucket/table/metadata/v1".into(),
+            base: base.clone(),
+        };
+        let new = OrdinaryAppendPreparation {
+            owner,
+            next_uri: "oss://bucket/table/metadata/v2".into(),
+            metadata: ImmutableObjectRef {
+                object_key: "table/metadata/v2".into(),
+                version_id: "oss-original-v2".into(),
+                content_sha256: [14; 32],
+                ..base
+            },
+            snapshot: 73,
+            sequence: 1,
+            membership: [9; 32],
+        };
+        let bytes = new.encode().unwrap();
+        assert_eq!(OrdinaryAppendPreparation::decode(&bytes).unwrap(), new);
+        let mut other = new.clone();
+        other.sequence = 2;
+        assert!(other.encode().is_err());
+        let mut other = new.clone();
+        other.next_uri = "oss://other/table/metadata/v2".into();
+        assert!(other.encode().is_err());
+        let mut other = new.clone();
+        other.metadata.scope_sha256 = [10; 32];
+        assert!(other.encode().is_err());
+        let mut changed = bytes.clone();
+        changed.push(0);
+        assert!(OrdinaryAppendPreparation::decode(&changed).is_err());
+        assert!(OrdinaryAppendPreparation::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
 }

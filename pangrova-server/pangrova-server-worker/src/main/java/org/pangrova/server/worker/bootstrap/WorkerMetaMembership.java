@@ -58,6 +58,13 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     }
 
     @Override
+    public void nativeStageResult(org.pangrova.protocol.v2.LanceBlobStageControlRequest stage, String invocation,
+            int action, Integer ordinal, com.google.protobuf.ByteString bytes) {
+        membership.recordOriginalStageResult(stage.getExecutionId(), stage.getPublicationIntentSha256(), invocation,
+                action, ordinal, bytes, java.time.Instant.ofEpochMilli(stage.getDeadlineEpochMs()));
+    }
+
+    @Override
     public Runnable retain(org.pangrova.protocol.v2.TaskRequest issued, org.pangrova.protocol.rest.task.TaskStatusReport report) {
         if (originalFrameLocation == null) throw new IllegalStateException("Original Worker source frame provider is not configured");
         return new WorkerOriginalSourceTerminal(membership, originalFrameLocation, issued, report);
@@ -136,7 +143,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
 
     @Override
     public TaskAdmissionProof verifyMaterialization(TaskAdmissionSealRequest seal, ByteString approval) {
-        if (approval == null || !approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
+        if (approval == null || !org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Expected a materialization approval");
         }
@@ -225,7 +232,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
                 || approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)
-                || approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)
+                || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval)
                 || approval.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
@@ -240,7 +247,8 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
             var selected = membership.readSelection(seal, approval);
             return new TaskAdmissionProof(selected.originalControlEpoch(), selected.expiresAt(), selected.writeHead(),
                     selected.materializationReader().map(original -> new TaskAdmissionProof.MaterializationReaderEvidence(
-                            original.canonicalMembership(), original.canonicalGeneration())));
+                            original.canonicalMembership(), original.canonicalGeneration())),
+                    selected.materializationEmptyDeclaration());
         } catch (io.grpc.StatusRuntimeException failure) {
             throw authorityFailure(failure);
         } catch (IllegalStateException unavailable) {

@@ -48,9 +48,9 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
     }
 
     void register(MetadataExecutionFactory factory, Optional<PlanExecutionFactory> plans) {
-        factory.registerTask(CreateDynamicTableStatement.class, this::dynamic);
-        factory.registerTask(CreateContinuousQueryStatement.class, (s, c) -> dynamic(s.asDynamicTable(), c));
-        factory.registerTask(CreateMaterializedViewStatement.class, this::view);
+        factory.registerTask(CreateDynamicTableStatement.class, new CreateTask<>(this, plans));
+        factory.registerTask(CreateContinuousQueryStatement.class, new CreateTask<>(this, plans));
+        factory.registerTask(CreateMaterializedViewStatement.class, new CreateTask<>(this, plans));
         factory.registerTask(ShowMaterializationsStatement.class,
                 (s, c) -> select(c).show(Optional.empty(), null, null));
         factory.registerTask(ShowDynamicTablesStatement.class,
@@ -71,6 +71,31 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                 (s, c) -> select(c).refreshHistory(s.object()));
         factory.registerTask(ShowMaterializationDependenciesStatement.class, (s, c) -> { throw unavailable(); });
         factory.registerTask(ShowMaterializationGcHistoryStatement.class, (s, c) -> select(c).gcHistory(s.object()));
+    }
+
+    private record CreateTask<T extends Statement>(MetaMaterializations owner, Optional<PlanExecutionFactory> plans)
+            implements MetadataTask<T> {
+        private PlanExecutionFactory.CreateBootstrap prepare(T statement, StatementExecutionContext context) {
+            if (statement instanceof CreateDynamicTableStatement dynamic) return owner.dynamic(dynamic, context);
+            if (statement instanceof CreateContinuousQueryStatement continuous) {
+                return owner.dynamic(continuous.asDynamicTable(), context);
+            }
+            if (statement instanceof CreateMaterializedViewStatement view) return owner.view(view, context);
+            throw unavailable();
+        }
+
+        @Override
+        public StatementResult execute(T statement, StatementExecutionContext context) {
+            return plans.orElseThrow(MetaMaterializations::unavailable)
+                    .executeCreateMaterialization(statement, context, () -> prepare(statement, context));
+        }
+
+        @Override
+        public java.util.concurrent.CompletionStage<StatementResult> start(
+                T statement, StatementExecutionContext context) {
+            return plans.orElseThrow(MetaMaterializations::unavailable)
+                    .startCreateMaterialization(statement, context, () -> prepare(statement, context));
+        }
     }
 
     /** The original Coordinator reservation covers preparation and remains live until Native completion. */
@@ -107,14 +132,14 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         return new MetaMaterializationSession(context, this);
     }
 
-    private StatementResult dynamic(CreateDynamicTableStatement statement, StatementExecutionContext context) {
+    private PlanExecutionFactory.CreateBootstrap dynamic(CreateDynamicTableStatement statement, StatementExecutionContext context) {
         if (statement.warehouse().isPresent() || !statement.properties().isEmpty()) throw unavailable();
         var id = MaterializationDeclarations.object(statement.name(), context);
         return select(context).create(id, true, statement.query(), statement.targetLag(),
                 statement.refreshMode(), statement.incrementalStrategy(), false);
     }
 
-    private StatementResult view(CreateMaterializedViewStatement statement, StatementExecutionContext context) {
+    private PlanExecutionFactory.CreateBootstrap view(CreateMaterializedViewStatement statement, StatementExecutionContext context) {
         if (statement.orReplace()) throw unavailable();
         var id = MaterializationDeclarations.object(statement.name(), context);
         return select(context).create(id, false, statement.query(), statement.targetLag(),

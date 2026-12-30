@@ -91,7 +91,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         if (provisionPaimon) {
             var seed = LivePaimonFirstOccupant.read(requests, tenant, user);
             if (!catalogs.contains(seed.catalog())) throw new IOException("Paimon first source outside tenant");
-            rows.add(seed.policy());
+            rows.addAll(seed.policies());
             paimonFirst = Optional.of(seed);
         }
         return List.copyOf(rows);
@@ -163,6 +163,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 64 -> new LiveGeneratedAppend(registry, source, execution, coordinators, coordinatorIds)
                         .observe(requests, replies);
                 case 44 -> datasetEvidence();
+                case 70, 73 -> datasetPhysicalOriginal(command == 73);
                 case 66 -> {
                     var enrolled = coordinators.get(requests.readUTF());
                     if (enrolled == null) throw new IOException("Missing derived Dataset observer");
@@ -174,7 +175,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 68 -> history(false, true);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
-                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 67 -> files(command);
+                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67 -> files(command);
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
@@ -433,6 +434,15 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     return;
                 }
                 var head = declarations.read(actor, target, end, workflow);
+                if (command == 71) {
+                    current.requireLive();
+                    workflow.requireLive();
+                    replies.writeUTF(head.uuid().toString());
+                    replies.writeLong(head.version());
+                    replies.writeLong(head.rows());
+                    replies.writeLong(head.revision());
+                    return;
+                }
                 var snapshot = command == 23 ? declarations.originalMembers(actor, target, head, end, workflow) : null;
                 current.requireLive();
                 replies.writeUTF(head.uuid().toString());
@@ -984,6 +994,80 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             replies.writeUTF(entry.getValue());
         }
         replies.flush();
+    }
+
+    /** Sends only the original retained Dataset row after a positive physical selection on its ACL cut. */
+    private void datasetPhysicalOriginal(boolean lance) throws IOException {
+        var coordinatorId = requests.readUTF();
+        var coordinator = coordinators.get(coordinatorId);
+        if (coordinator == null) throw new IOException("Missing enrolled Dataset observer");
+        String principal = requests.readUTF(), tenant = requests.readUTF();
+        var key = new TrainingDatasetClient.Key(tenant, requests.readUTF(), requests.readUTF(), requests.readUTF(),
+                requests.readLong());
+        String catalog = requests.readUTF(), schema = requests.readUTF(), table = requests.readUTF();
+        String sourceId = catalog + "." + schema + "." + table;
+        try (var client = new MetaClient(coordinator)) {
+            var limit = Duration.ofSeconds(5);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var budget = MetaCallDeadline.start(end, limit);
+            var auth = client.sourceCatalogAuthority(source);
+            var membership = auth.readTenantMembership(principal, OptionalLong.empty(), end, budget);
+            if (!(membership instanceof SourceCatalogAuthorityClient.ActiveTenantMembership member)
+                    || !tenant.equals(member.tenant())) throw new IOException("Wrong physical Dataset tenant");
+            var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, catalog, schema, table);
+            var acl = auth.readCatalogAcl(tenant, principal, Optional.of(check),
+                    OptionalLong.of(member.authorizationRevision()), end, budget);
+            if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
+                    || !current.observation().authorized() || current.observation().findCatalog(catalog).isEmpty()) {
+                throw new IOException("Physical Dataset source access denied");
+            }
+            var observed = client.sourcePublicationAuthority(source).trainingDatasets().findPhysical(key, end, budget)
+                    .orElseThrow(() -> new IOException("Original physical Dataset not selected"));
+            var row = observed.row();
+            if (!observed.physicalReadAuthorized() || observed.retired() || observed.revision() <= 0
+                    || observed.authorizationRevision() != member.authorizationRevision()
+                    || !row.key().equals(key) || !row.principal().equals(principal)
+                    || row.holds().stream().noneMatch(hold -> hold.phase() == TrainingDatasetClient.Phase.PINNED
+                            && sourceId.equals(hold.source()))) {
+                throw new IOException("Physical Dataset owner, hold or authorization changed");
+            }
+            if (lance) {
+                var identity = coordinatorIds.get(coordinatorId);
+                if (identity == null) throw new IOException("Missing original Dataset Coordinator");
+                var enrollment = client.coordinatorMembershipClient(registry, identity).readEnrollment(end, budget);
+                if (!enrollment.hasEnrollment() || !enrollment.getEnrollment().hasMemberFence()
+                        || !enrollment.getEnrollment().getMemberFence().getIdentity().equals(identity))
+                    throw new IOException("Dataset Coordinator has no live original fence");
+                var enrolled = enrollment.getEnrollment();
+                var actor = new SourceCoordinatorActor(enrolled.getCertificateSha256().toByteArray(),
+                        enrolled.getEnrollmentRevision(), identity.getCoordinatorId(), identity.getIncarnation());
+                var deployment = current.observation().findCatalog(catalog).orElseThrow();
+                var name = new LanceDeclarationClient.Name(tenant, principal, member.authorizationRevision(), catalog,
+                        deployment.incarnation(), deployment.revision(), schema, table);
+                var sources = client.sourcePublicationAuthority(source).lanceDeclarations();
+                var live = sources.read(actor, name, end, budget);
+                var historical = sources.datasetMembers(actor, name, live, observed, end, budget);
+                var head = historical.head();
+                var parent = head.parent().orElseThrow();
+                member.requireLive(); current.requireLive(); budget.requireLive();
+                replies.writeUTF(head.uuid().toString()); replies.writeUTF(head.physicalId());
+                replies.writeUTF(deployment.incarnation()); replies.writeLong(deployment.revision());
+                replies.writeLong(head.version()); replies.writeUTF(head.uri()); replies.writeUTF(head.storageScope());
+                replies.writeLong(head.generation()); replies.writeLong(head.rows());
+                replies.writeUTF(java.util.HexFormat.of().formatHex(head.schema().toByteArray()));
+                replies.writeUTF(parent.fingerprint()); exact(parent.manifest());
+                replies.writeInt(historical.data().size());
+                for (var value : historical.data()) exact(value);
+                return;
+            }
+            byte[] bytes = row.canonical();
+            member.requireLive();
+            current.requireLive();
+            replies.writeLong(observed.revision());
+            replies.writeLong(observed.authorizationRevision());
+            replies.writeInt(bytes.length);
+            replies.write(bytes);
+        }
     }
 
     // Return the selected publication's own source hold, never a count across other tenants.

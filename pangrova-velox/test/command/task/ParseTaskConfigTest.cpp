@@ -1215,7 +1215,7 @@ TEST(ParseTaskConfigTest, MaterializationRequiresOriginalSourceAndBoundPrivateSi
   request.mutable_resource_grant()->set_object_store_read_bytes(resource::test::fixture::kSize);
   request.mutable_resource_grant()->set_object_store_write_bytes(4096);
   auto* write = request.mutable_execution_options()->mutable_write();
-  write->set_target_table("lake.__pangrova_materializations.__pg_mat_" +
+  write->set_target_table("lake.__pangrova_materializations.__pangrova_mat_" +
       toHex(sha256(request.attempt().query_or_job_id())).substr(0, 32));
   write->set_write_mode("INSERT");
   write->set_file_format(proto::FILE_FORMAT_PARQUET);

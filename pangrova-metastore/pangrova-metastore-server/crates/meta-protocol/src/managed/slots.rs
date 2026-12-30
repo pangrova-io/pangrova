@@ -90,6 +90,7 @@ pub enum NativeSlotKind {
     PaimonOrdinary,
     CheckpointPage,
     GlobalNamePage,
+    IcebergMembershipArchive,
 }
 impl NativeSlotKind {
     fn tag(self) -> u8 {
@@ -98,6 +99,7 @@ impl NativeSlotKind {
             Self::PaimonOrdinary => 2,
             Self::CheckpointPage => 3,
             Self::GlobalNamePage => 4,
+            Self::IcebergMembershipArchive => 5,
         }
     }
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -106,11 +108,15 @@ impl NativeSlotKind {
             2 => Ok(Self::PaimonOrdinary),
             3 => Ok(Self::CheckpointPage),
             4 => Ok(Self::GlobalNamePage),
+            5 => Ok(Self::IcebergMembershipArchive),
             _ => Err(CodecError::Kind),
         }
     }
     pub fn is_private_page(self) -> bool {
         matches!(self, Self::CheckpointPage | Self::GlobalNamePage)
+    }
+    pub fn is_private_proof(self) -> bool {
+        self.is_private_page() || self == Self::IcebergMembershipArchive
     }
     fn original_kind_for_key(write: &ManagedFormatWrite, key: &str) -> Result<Self, CodecError> {
         object::require_object_key(key)?;
@@ -161,6 +167,17 @@ impl NativeSlotKind {
                     || target.scope_sha256 != write.identity.storage_namespace_sha256
                     || Self::original_kind_for_key(write, &target.object_key)? != self
                 {
+                    return Err(CodecError::Inconsistent);
+                }
+                Ok(())
+            }
+            Self::IcebergMembershipArchive => {
+                let ns=&write.proof_namespace;
+                let (provider,_,_)=format::canonical_root(&ns.root_uri)?;
+                if write.format!=ManagedFormat::Iceberg || target.provider!=provider
+                        || target.scope_sha256!=ns.provider_scope_sha256 || target.size_bytes<=0
+                        || target.size_bytes as u64>format::MAX_NATIVE_MEMBERSHIP_BYTES
+                        || target.object_key!=ns.membership_key(&write.identity,write.format,write.fingerprint)? {
                     return Err(CodecError::Inconsistent);
                 }
                 Ok(())
@@ -253,7 +270,7 @@ pub struct NativeSlotPlan {
 impl NativeSlotPlan {
     fn require_write(&self, write: &ManagedFormatWrite) -> Result<(), CodecError> {
         if self.write_sha256 != write.commitment()?
-            || !self.kind.is_private_page() && self.ordinal > write.format.max_members()
+            || !self.kind.is_private_proof() && self.ordinal > write.format.max_members()
         {
             return Err(CodecError::Inconsistent);
         }
@@ -285,6 +302,11 @@ impl NativeSlotPlan {
             {
                 return Err(CodecError::Inconsistent);
             }
+        }
+        if self.kind==NativeSlotKind::IcebergMembershipArchive
+                && (self.reservation.sequence()?.is_none() || self.target.size_bytes<=0
+                    || self.target.size_bytes as u64>format::MAX_NATIVE_MEMBERSHIP_BYTES) {
+            return Err(CodecError::Inconsistent);
         }
         self.reservation.append(p)?;
         p.extend(self.ordinal.to_be_bytes());
@@ -835,7 +857,7 @@ impl NativeSlotDomain<'_> {
     }
     fn verified_body(&self, slot: &NativeSlot) -> Result<Vec<u8>, CodecError> {
         slot.require_verified(self.write)?;
-        if slot.plan.kind.is_private_page() {
+        if slot.plan.kind.is_private_proof() {
             return Err(CodecError::Kind);
         }
         let mut p = Vec::new();
@@ -1179,7 +1201,7 @@ impl NativeSlotWindow {
             prior_reserved = Some(v.reserved_at);
             let reserved = Self::slot_reserved_bytes(&v.plan)?;
             if raw.len() as u64 > reserved
-                || v.plan.kind.is_private_page()
+                || v.plan.kind.is_private_proof()
                 || v.plan.ordinal != self.checkpoint.original_verified_count + i as u64 + 1
                 || !ids.insert(v.plan.reservation)
                 || !targets.insert(v.plan.target.object_key.as_str())
@@ -2195,7 +2217,8 @@ pub(crate) mod tests {
     pub(crate) fn verified_checkpoint_fixture(w: &ManagedFormatWrite) -> NativeSlotCheckpoint {
         let mut provider = Provider::default();
         let window = NativeSlotWindow::new(1, 4096).unwrap();
-        let initial = plan(w, 1, 1, "data-1", b"original");
+        let mut initial = plan(w, 1, 1, "data-1", b"original");
+        initial.kind = NativeSlotKind::original_kind_for_key(w, &initial.target.object_key).unwrap();
         let window = complete_slot(w, &window, initial, &mut provider, 2);
         fold_window(w, &window, &mut provider, 100).checkpoint
     }

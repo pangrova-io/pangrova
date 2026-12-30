@@ -72,6 +72,14 @@ final class IndependentSpeculationProcesses implements AutoCloseable {
 
     void allowCatalog(String catalog) { local.allowCatalog(catalog); }
 
+    void enableOriginalLanceWriters() throws IOException { local.enableOrdinaryWriteReceipts(); }
+    void enrollOriginalLanceWriters() throws Exception { local.enrollOrdinaryWorkers(); }
+
+    ProcessMetaAuthority.OriginalLanceHead originalLanceHead(String catalog, String schema, String table)
+            throws IOException {
+        return local.originalLanceHead(catalog, schema, table);
+    }
+
     private void awaitSchedulableWorkers() {
         var client = HttpClient.newHttpClient();
         String credentials = ProcessSecurityAuthority.USER + ":" + ProcessSecurityAuthority.PASSWORD;

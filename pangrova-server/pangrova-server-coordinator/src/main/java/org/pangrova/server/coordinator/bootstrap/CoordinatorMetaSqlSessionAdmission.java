@@ -71,6 +71,16 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         return original(selected).binding;
     }
 
+    static String sourceAdmission(SqlSessionAdmission selected, SourceCatalogIntentCodec.DdlOwner expected) {
+        var original = original(selected);
+        if (original.foreground == null || !original.binding.owner().equals(expected)
+                || !original.request.query().equals(selected.queryId())) {
+            throw new SecurityException("Changed foreground admission for original source task");
+        }
+        original.foreground.requireCurrent().run();
+        return original.commitment;
+    }
+
     static void requireOriginal(org.pangrova.parser.api.ast.Statement statement, StatementExecutionContext context) {
         String sql = context.stateMachine().getSql();
         if (sql == null || !statement.equals(new org.pangrova.parser.syntax.AntlrSqlParser().parse(sql))) {
@@ -222,10 +232,23 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 || !admitted.binding.owner().equals(intent.owner())) {
             throw new SecurityException("Materialization admission changed");
         }
-        Runnable attest = () -> attestDdl(selection, runtime.sourceIssuerAuthority(), intent.owner(),
-                intent.scope().tenant(), intent.scope().principal(), intent.owner().anchor().executionId(),
-                intent.statementSha256(), expires, workflow);
+        Runnable attest = () -> {
+            if (intent.bootstrapCreateSha256().isPresent()) {
+                // CREATE has already attested the sole immutable query subject.
+                // Check its exact saved DDL and revalidate the original admission;
+                // the server separately requires the applied original claim.
+                requireOriginalMaterializationCreate(admitted, intent);
+                verifiedAdmission(selection, runtime.sourceIssuerAuthority(), intent.owner(),
+                        intent.scope().tenant(), intent.scope().principal(), selection.queryId(),
+                        expires, workflow, admitted.foreground);
+            } else {
+                attestDdl(selection, runtime.sourceIssuerAuthority(), intent.owner(), intent.scope().tenant(),
+                        intent.scope().principal(), intent.owner().anchor().executionId(),
+                        intent.statementSha256(), expires, workflow);
+            }
+        };
         if (intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh) {
+            if (intent.bootstrapCreateSha256().isPresent()) attest.run();
             workflow.limit(expires);
             admitted.materialization.freeze(intent, () -> {
                 if (!intent.statementSha256().equals(admitted.seed.get())) {
@@ -241,7 +264,40 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 throw new SecurityException("Private metadata reservation was already attempted");
             }
             attest.run();
+            if (intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Draft
+                    && !admitted.materializationCreate.compareAndSet(null, intent)) {
+                throw new SecurityException("CREATE definition was already attested");
+            }
         }
+    }
+
+    private static void requireOriginalMaterializationCreate(Original admitted,
+            org.pangrova.metastore.client.MaterializationDefinitionClient.Intent intent) {
+        var create = admitted.materializationCreate.get();
+        if (create == null
+                || !(create.operation() instanceof
+                        org.pangrova.metastore.client.MaterializationDefinitionClient.Draft draft)
+                || create.epoch() != 0 || intent.epoch() != 1
+                || !create.owner().equals(intent.owner())
+                || !create.acceptanceSha256().equals(intent.acceptanceSha256())
+                || !create.scope().equals(intent.scope()) || !create.name().equals(intent.name())
+                || !create.catalogIncarnation().equals(intent.catalogIncarnation())
+                || create.catalogRevision() != intent.catalogRevision()
+                || !create.incarnation().equals(intent.incarnation())
+                || create.dynamicTable() != intent.dynamicTable() || !create.sources().equals(intent.sources())
+                || !create.statementSha256().equals(intent.bootstrapCreateSha256().orElseThrow())) {
+            throw new SecurityException("First generation differs from the original CREATE");
+        }
+        String definition;
+        if (intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Seed seed) {
+            definition = seed.definitionSha256();
+        } else if (intent.operation() instanceof
+                org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh refresh) {
+            definition = refresh.definitionSha256();
+        } else {
+            throw new SecurityException("Unexpected CREATE bootstrap operation");
+        }
+        if (!draft.digest().equals(definition)) throw new SecurityException("CREATE definition digest changed");
     }
 
     static void attestStream(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
@@ -404,6 +460,9 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         private final java.util.concurrent.atomic.AtomicReference<String> seed =
                 new java.util.concurrent.atomic.AtomicReference<>();
         private final MetaRefreshAdmission materialization = new MetaRefreshAdmission();
+        private final java.util.concurrent.atomic.AtomicReference<
+                org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> materializationCreate =
+                new java.util.concurrent.atomic.AtomicReference<>();
         private final InitialQueryEvent binding;
         private final Foreground foreground;
 

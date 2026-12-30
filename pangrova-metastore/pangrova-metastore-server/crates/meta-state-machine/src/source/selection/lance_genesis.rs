@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! No accepted base is not proof of an empty source. Reopen its actual DDL, physical claim and namespace.
 use super::*;
-use meta_protocol::source::lance::{self, Slot, namespace::Name, retention::Coverage};
+use meta_protocol::source::lance::{self, namespace::Name, retention::Coverage, Slot};
 impl Selected<'_, '_> {
     pub(in crate::source) fn original_lance_genesis(
         &mut self,
@@ -51,5 +51,68 @@ impl Selected<'_, '_> {
         }
         let live = matches!(self.source(name.key(g).map_err(err)?)?, Some(SourceCell::LanceNamespace(row)) if row.live && row.name == name);
         Ok((live && !self.exhausted).then_some(d.declaration_sha256))
+    }
+
+    /// An imported pending write is not evidence that any original GENESIS task ran. Join the
+    /// complete issued/terminal partition roster from this same pinned view before each new stage.
+    pub(in crate::source) fn elected_lance_genesis(
+        &mut self,
+        head: &published::SourceHead,
+        journal: &published::OriginalWriteJournal,
+    ) -> io::Result<Option<meta_protocol::index::Hash>> {
+        use meta_protocol::source::task::{elect_original_cohort, OriginalTaskSource};
+        let Some(declaration) = self.original_lance_genesis(head)? else {
+            return Ok(None);
+        };
+        let g = self.generation;
+        let exec = &journal.execution_id;
+        let Some(SourceCell::TaskPlan(plan)) =
+            self.source(published::original_task_plan_key(g, exec).map_err(err)?)?
+        else {
+            return Ok(None);
+        };
+        if !matches!(&plan.source,OriginalTaskSource::LanceGenesis(source) if source==&head.source)
+            || journal.source != head.source
+            || plan.execution != *exec
+            || plan.principal != journal.principal
+            || plan.owner != journal.owner_id
+            || plan.owner_incarnation != journal.owner_incarnation
+            || plan.fence != journal.fence
+            || plan.authorization_receipt_sha256 != journal.authorization_receipt_sha256
+            || plan.base_version != 0
+            || plan.base_head_revision != 1
+            || plan.base_schema_sha256 != head.schema_sha256
+        {
+            return Ok(None);
+        }
+        let mut roster = Vec::with_capacity(plan.partitions.len());
+        for &(stage, part) in &plan.partitions {
+            let Some(SourceCell::TaskPartition(slot)) = self.source(
+                published::original_task_partition_key(g, exec, stage, part).map_err(err)?,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some(SourceCell::Task(task)) =
+                self.source(published::original_task_key(g, exec, &slot.task_id).map_err(err)?)?
+            else {
+                return Ok(None);
+            };
+            if slot.require_task(&task).is_err() || task.terminal.is_none() {
+                return Ok(None);
+            }
+            roster.push(task);
+        }
+        let Ok(cohort) = elect_original_cohort(&plan, &roster) else {
+            return Ok(None);
+        };
+        if self.exhausted
+            || cohort.commitment().map_err(err)? != journal.elected_cohort_sha256
+            || cohort.fragments_sha256().map_err(err)? != journal.elected_fragments_sha256
+            || cohort.rows().map_err(err)? != journal.elected_rows
+        {
+            return Ok(None);
+        }
+        Ok(Some(declaration))
     }
 }

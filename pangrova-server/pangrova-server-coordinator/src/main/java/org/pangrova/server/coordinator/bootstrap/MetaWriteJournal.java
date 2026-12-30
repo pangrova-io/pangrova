@@ -103,6 +103,14 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             this.authorization = authorization;
         }
 
+        private String ordinaryPreparation;
+        synchronized void bindOrdinaryPreparation(MetaOrdinaryIcebergCommit selected, String preparation) {
+            if (!originalStarted.get() || authorization.ordinary().orElseThrow()!=selected || ordinaryPreparation!=null
+                    || entered.get()) throw new SecurityException("Changed original ordinary Iceberg preparation");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(preparation,"first APPEND prepared commitment");
+            ordinaryPreparation=preparation;
+        }
+
         private ManagedIcebergCatalogIntentCodec.GeneratedAppend append;
 
         synchronized Optional<ManagedIcebergCatalogIntentCodec.GeneratedAppend> generated(String uri) {
@@ -130,6 +138,11 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             if (!originalStarted.compareAndSet(false, true) || entry.cdcSource() != null || entry.copyFile() != null
                     || !approval.receipt().equals(entry.authorizationReceipt())) {
                 throw new SecurityException("Original managed publication changed or already started");
+            }
+            if (approval.ordinaryFirstIceberg()) {
+                var ordinary = authorization.ordinary().orElseThrow();
+                if (ordinary.approval() != approval) throw new SecurityException("Ordinary first-append allocation changed");
+                return ordinary.commit(entry, this);
             }
             if (approval instanceof MetaPaimonInsert.Selected selected) {
                 var readback = authorization.paimon().orElseThrow();
@@ -169,6 +182,27 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             recordCandidate(proposal, deadline, workflow);
         }
 
+        void genesisCandidate(ManagedInsertAuthority.BlobGenesisApproval approved, EncodedIntent proposal,
+                Instant deadline, MetaCallDeadline workflow) {
+            if (!originalStarted.get() || authorization.lance().orElseThrow().selected() != approved
+                    || proposal.discriminator() != org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_ACCEPT_VALUE
+                    || !proposal.originalDeadline().equals(deadline)) throw new SecurityException("Changed original GENESIS SQL proposal");
+            recordCandidate(proposal,deadline,workflow);
+        }
+
+        void confirmGenesis(EncodedIntent proposal, String fingerprint, Instant deadline, MetaCallDeadline workflow) throws java.io.IOException {
+            if (!entered.get() || committed) throw new IllegalStateException("No pending original SQL GENESIS proposal");
+            var record=journal.resolveWrite(permit().original(),deadline,workflow).orElseThrow(
+                    () -> new IllegalStateException("Original SQL GENESIS finalization remains unknown"));
+            record.requireProposal(proposal.discriminator(),proposal.operationId().toByteArray(),deadline,
+                    proposal.canonicalOriginalBody().toByteArray());
+            var head=record.committedSourceHead();
+            if (head.sourceKind()!=org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_ACCEPT
+                    || !record.commitFingerprint().equals(fingerprint) || head.expectedRevision()!=1 || head.committedRevision()!=2)
+                throw new SecurityException("SQL journal did not commit original GENESIS");
+            workflow.requireLive();confirm();
+        }
+
         void candidate(EncodedIntent proposal, Instant deadline, MetaCallDeadline workflow) {
             int expected = authorization.lance().isPresent()
                     ? org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT_VALUE
@@ -184,7 +218,9 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                 MetaCallDeadline workflow) {
             if (!(intent.action() instanceof ManagedIcebergCatalogIntentCodec.CommitTable write)
                     || !stream.equals(write.stream()) || !Optional.ofNullable(append).equals(write.generated())
-                    || write.generated().isPresent() != authorization.generated().isPresent()) {
+                    || write.generated().isPresent() != authorization.generated().isPresent()
+                    || authorization.ordinary().isPresent() && (ordinaryPreparation == null
+                        || !write.nativePreparationSha256().equals(Optional.of(ordinaryPreparation)))) {
                 throw new SecurityException("Original stream projection changed during publication");
             }
             if (authorization.paimon().isPresent() || authorization.lance().isPresent()) {

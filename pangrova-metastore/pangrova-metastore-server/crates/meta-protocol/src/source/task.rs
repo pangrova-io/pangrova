@@ -80,6 +80,7 @@ impl OriginalTaskFinishRequest {
 pub enum OriginalTaskEvidence {
     Issued(OriginalTaskSelectionRequest),
     Finished(OriginalTaskFinishRequest),
+    StageResult(crate::source::stage::result::OriginalStageResult),
 }
 
 /// Format discriminator on the SAME original task owner and partition journal.
@@ -1207,7 +1208,7 @@ impl OriginalTaskPartition {
 pub enum SourceTaskAction {
     FreezePlan,
     Issue {
-        task: OriginalSourceTask,
+        task: Box<OriginalSourceTask>,
     },
     Finish {
         task_id: String,
@@ -1291,7 +1292,7 @@ impl SourceTaskIntent {
         let action = match r.u8()? {
             1 => SourceTaskAction::FreezePlan,
             2 => SourceTaskAction::Issue {
-                task: OriginalSourceTask::read(r)?,
+                task: Box::new(OriginalSourceTask::read(r)?),
             },
             3 => SourceTaskAction::Finish {
                 task_id: rs(r)?,
@@ -1645,7 +1646,7 @@ impl SourceTaskIntent {
                     ..old.clone()
                 };
                 vec![
-                    SourceCell::Task(task.clone()),
+                    SourceCell::Task(task.as_ref().clone()),
                     SourceCell::TaskPartition(index),
                 ]
             }

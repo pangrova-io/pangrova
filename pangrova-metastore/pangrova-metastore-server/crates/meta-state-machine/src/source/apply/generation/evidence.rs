@@ -167,6 +167,7 @@ pub(super) fn plan(
             memory: input.memory,
             total: input.pages.len() as u16,
             positions: Default::default(),
+            last_position: Some(position),
         };
         let mut old = None;
         if let Some(stored) = selected.source(key)? {

@@ -91,6 +91,52 @@ fn progress(
     }
 }
 
+/// Reported progress is an observation of an accepted cohort, not published output.
+fn reported_progress(
+    selected: &mut Selected<'_, '_>, binding: &Binding,
+    input: &meta_protocol::source::generation::Submission, claimed: u16,
+) -> io::Result<Option<(u32, u32, u64, meta_protocol::command::InstantValue)>> {
+    use meta_protocol::source::generation::{evidence::{evidence_key, Reported}, lease::lease_key};
+    let g = selected.generation;
+    let key = Reported::key(g, binding, input.created).map_err(err)?;
+    let Some((revision, cell)) = selected.table_cell::<SourceCell>(key)? else {return Ok(None)};
+    let SourceCell::Generation(index) = cell else {return Err(err("wrong cohort cell"))};
+    let Record::Reported(indexed) = index.record else {return Err(err("wrong cohort index"))};
+    if index.binding != *binding || indexed.created != input.created || indexed.memory != input.memory
+        || usize::from(indexed.total) != input.pages.len() || indexed.positions.is_empty()
+        || indexed.positions.len() > usize::from(claimed)
+        || indexed.positions.iter().any(|rank| *rank >= claimed) {
+        return Err(err("cohort differs from the authorized original"));
+    }
+    // Post-upgrade O(1). On legacy snapshots find the actual final commit, under the
+    // same charged read budget; a higher page rank does not mean a later receipt.
+    let ranks: Box<dyn Iterator<Item=u16> + '_> = match indexed.last_position {
+        Some(n) => Box::new(std::iter::once(n)), None => Box::new(indexed.positions.iter().rev().copied()),
+    };
+    for rank in ranks {
+        let k = evidence_key(g, &binding.tenant, &binding.job, rank).map_err(err)?;
+        let Some((at, cell)) = selected.table_cell::<SourceCell>(k)? else {
+            if selected.exhausted {return Ok(None)} return Err(err("missing original report"));
+        };
+        let SourceCell::Generation(proof) = cell else {return Err(err("wrong original report"))};
+        let Record::Evidence(proof_value) = proof.record else {return Err(err("wrong original evidence"))};
+        if proof.binding != *binding || proof_value.position != rank || proof_value.completed.is_none() || at > revision {
+            return Err(err("foreign original report"));
+        }
+        if at != revision {continue}
+        let k = lease_key(g, &binding.tenant, &binding.job, rank).map_err(err)?;
+        let Some(SourceCell::Generation(lease)) = selected.source(k)? else {
+            if selected.exhausted {return Ok(None)} return Err(err("missing original report lease"));
+        };
+        let Record::Leased(l) = lease.record else {return Err(err("wrong report lease"))};
+        if lease.binding != *binding || l.position != rank {return Err(err("foreign report lease"))}
+        proof_value.verify(&l, input).map_err(err)?;
+        let Some((at, _)) = &proof_value.completed else {return Err(err("uncompleted report"))};
+        return Ok(Some((indexed.positions.len() as u32, indexed.total.into(), revision, *at)));
+    }
+    Err(err("no receipt at cohort revision"))
+}
+
 pub(in crate::source) fn control(
     selected: &mut Selected<'_, '_>,
     tenant: &str,
@@ -133,6 +179,7 @@ pub fn read_generation(
     }
     let mut result = Observation::default();
     // Resolve the special slot only after the original committed source is authorized. Missing is not denial.
+    let exact = matches!(query, Query::Exact { .. });
     let alias;
     let query = if let Query::AppendTarget { tenant, origin } = query {
         use meta_protocol::source::acl::{AclCell, AclIdentity};
@@ -316,6 +363,11 @@ pub fn read_generation(
                         return Err(err("foreign generation publication"));
                     }
                     result.publication = Some((revision, proof));
+                } else if exact && result.grant.is_some() && result.cancelled.is_none()
+                    && input.execution_kind == "EXPORT" && input.artifact_type == "TABULAR_EXPORT"
+                    && input.initial_pages().len() == input.pages.len() {
+                    let binding = Binding { tenant: tenant.clone(), job: job.clone(), digest, total: bytes.len() as u32 };
+                    result.reported = reported_progress(&mut selected, &binding, &input, claimed)?;
                 }
             }
         }

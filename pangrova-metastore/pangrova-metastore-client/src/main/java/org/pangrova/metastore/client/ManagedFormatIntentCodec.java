@@ -126,7 +126,7 @@ public final class ManagedFormatIntentCodec {
         @Override public int tag() { return ABORT_NEVER_DISPATCHED; }
     }
 
-    public sealed interface Address permits OriginalName, WriteCheckpoint, GlobalNamePage {
+    public sealed interface Address permits OriginalName, WriteCheckpoint, GlobalNamePage, IcebergMembershipArchive {
         UUID reservation();
     }
 
@@ -147,6 +147,15 @@ public final class ManagedFormatIntentCodec {
     }
 
     public record WriteCheckpoint(UUID reservation) implements Address {}
+
+    /** Private proof object, never a table data name, checkpoint page, or generic object route. */
+    public record IcebergMembershipArchive(UUID reservation, String expectedCheckpointSha256) implements Address {
+        public IcebergMembershipArchive {
+            Objects.requireNonNull(reservation);
+            digestBytes(expectedCheckpointSha256);
+            if (expectedCheckpointSha256.equals("00".repeat(32))) throw invalid();
+        }
+    }
 
     public record GlobalNamePage(UUID reservation, String expectedGlobalCustodySha256) implements Address {
         public GlobalNamePage { digestBytes(expectedGlobalCustodySha256); }
@@ -371,11 +380,13 @@ public final class ManagedFormatIntentCodec {
 
     private static void writeEffect(DataOutputStream out, SlotEffect slot) throws IOException {
         var address = slot.address();
-        out.writeByte(address instanceof OriginalName ? 1 : address instanceof WriteCheckpoint ? 2 : GLOBAL_NAME_PAGE);
+        out.writeByte(address instanceof OriginalName ? 1 : address instanceof WriteCheckpoint ? 2 : address instanceof IcebergMembershipArchive ? 4 : GLOBAL_NAME_PAGE);
         uuid(out, address.reservation());
         if (address instanceof OriginalName name) {
             out.write(digestBytes(name.nameClaimSha256()));
             name.originalCompactProof.writeTo(out);
+        } else if (address instanceof IcebergMembershipArchive archive) {
+            out.write(digestBytes(archive.expectedCheckpointSha256()));
         } else if (address instanceof GlobalNamePage page) {
             out.write(digestBytes(page.expectedGlobalCustodySha256()));
         }

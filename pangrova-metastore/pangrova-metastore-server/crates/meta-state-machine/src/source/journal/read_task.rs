@@ -15,6 +15,7 @@ use meta_protocol::{
 mod iceberg;
 mod paimon;
 mod scalar;
+mod native_ann;
 mod quality;
 mod window;
 pub(in crate::source) use quality::quality_expiry;
@@ -27,6 +28,7 @@ pub struct ReadTaskApproval {
     pub remote_shuffle: Option<([u8; 8], u16)>,
     pub realtime_event: Option<i64>,
     pub iceberg_cdc: bool,
+    pub native_ann: Option<meta_protocol::source::generation::ann_task::Task>,
     pub indexed: Option<scalar::ScalarSelection>,
     pub lance_ordinary: Option<Box<meta_protocol::source::ordinary::Allocation>>,
     /// Name plus digest of the exact deployment, incarnation and configuration version.
@@ -44,6 +46,7 @@ pub struct ReadTaskApproval {
     pub paimon: Option<Box<meta_protocol::source::paimon::PaimonAppendTarget>>,
     /// Digest of the exact output binding and of the original INSERT authorization.
     pub materialization: Option<meta_protocol::source::materialization::TaskSelection>,
+    pub materialization_empty:Option<Box<meta_protocol::source::materialization::EmptyTaskSelection>>,
     pub materialization_reader: Option<meta_protocol::source::materialization::ReaderTaskSelection>,
     pub insert: Option<[[u8; 32]; 2]>,
     pub quality: Option<meta_protocol::managed::iceberg::QualityTaskApproval>,
@@ -62,6 +65,25 @@ impl ReadTaskApproval {
         intent: &WorkerExecutionProofIntent,
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
+        if let Some(empty)=&self.materialization_empty {
+            if self.iceberg.is_some() || self.indexed.is_some() || self.remote_shuffle.is_some()
+                || self.quality.is_some() || self.paimon.is_some() || self.paimon_read.is_some()
+                || self.external_lance.is_some() || self.embedding.is_some() || self.realtime_event.is_some()
+                || self.lance_ordinary.is_some() || self.iceberg_cdc || self.insert.is_some()
+                || self.materialization.is_some() || self.materialization_reader.is_some() || self.native_ann.is_some()
+                || empty.request(&self.tenant,&self.principal,accepted.original_owner.clone(),self.acceptance_sha256).is_err() {
+                return false;
+            }
+        }
+        if let Some(a) = &self.native_ann {
+            if !a.valid() || self.iceberg.is_some() || self.indexed.is_some() || self.remote_shuffle.is_some()
+                || self.quality.is_some() || self.paimon.is_some() || self.paimon_read.is_some()
+                || self.external_lance.is_some() || self.embedding.is_some() || self.realtime_event.is_some()
+                || self.lance_ordinary.is_some() || self.iceberg_cdc || self.insert.is_some()
+                || self.materialization.is_some() || self.materialization_reader.is_some() {
+                return false;
+            }
+        }
         if let Some(reader) = &self.materialization_reader {
             if self.iceberg.is_some() || self.indexed.is_some() || self.remote_shuffle.is_some()
                 || self.quality.is_some() || self.paimon.is_some() || self.paimon_read.is_some()
@@ -269,7 +291,7 @@ fn no_other_work(
 ) -> io::Result<bool> {
     let g = selected.generation;
     let query = &intent.execution;
-    let refresh = matches!(issued, window::Issued::Materialization(_));
+    let refresh = matches!(issued,window::Issued::Materialization(_)|window::Issued::MaterializationEmpty(_));
     let needs_work = refresh
         || matches!(
             issued,
@@ -489,6 +511,7 @@ pub fn read_accepted_task_authority(
             original_frame_policy: None,
             write_head: None,
             materialization_reader: None,
+            materialization_empty_declaration:None,
             expires_at,
             task_revision: dispatch.revision,
             worker_enrollment_revision: transport.enrollment_revision,
@@ -683,7 +706,7 @@ pub fn read_accepted_task_authority(
         expires_at = expires_at.min(selection.until);
     } else if !foreground_origin(
         admission.origin,
-        approval.iceberg.is_some()
+        approval.iceberg.is_some() || approval.native_ann.is_some() || approval.materialization_empty.is_some()
             || approval.materialization_reader.is_some()
             || approval.paimon_read.is_some()
             || approval.external_lance.is_some()
@@ -697,6 +720,10 @@ pub fn read_accepted_task_authority(
         || record.require_original_admission(&admission).is_err()
     {
         return Ok(None);
+    }
+    if let Some(a) = &approval.native_ann {
+        let Some(until) = native_ann::current(&mut selected, a, approval, accepted, source_route, now, provider)? else {return Ok(None)};
+        expires_at=expires_at.min(until);
     }
     let mut materialization_reader = None;
     if let Some(reader) = &approval.materialization_reader {
@@ -766,7 +793,7 @@ pub fn read_accepted_task_authority(
         }
     }
     if let Some(target) = &approval.paimon {
-        if !paimon::authorized(&mut selected, approval, target)? {
+        if !paimon::authorized(&mut selected, approval, target, &accepted.original_owner, source_route, now)? {
             return Ok(None);
         }
     }
@@ -800,8 +827,17 @@ pub fn read_accepted_task_authority(
         expires_at = expires_at.min(until);
         write_head = head;
     }
+    let mut materialization_empty_declaration=None;
+    if let Some(empty)=&approval.materialization_empty {
+        let Some((until,head,evidence))=crate::source::apply::refresh::empty_task_authority(
+            &mut selected,&accepted.original_owner,&approval.tenant,&approval.principal,
+            approval.acceptance_sha256,empty,source_route,now,provider)? else {return Ok(None);};
+        expires_at=expires_at.min(until);
+        write_head=Some(head);
+        materialization_empty_declaration=Some(evidence);
+    }
     if write_head.is_some()
-        != (approval.insert.is_some() || approval.materialization.is_some() || approval.iceberg_cdc)
+        != (approval.insert.is_some() || approval.materialization.is_some() || approval.materialization_empty.is_some() || approval.iceberg_cdc)
         || expires_at <= now || selected.exhausted
     {
         return Ok(None);
@@ -810,6 +846,7 @@ pub fn read_accepted_task_authority(
             original_frame_policy: None,
         write_head,
         materialization_reader,
+        materialization_empty_declaration,
         expires_at,
         task_revision: dispatch.revision,
         worker_enrollment_revision: transport.enrollment_revision,

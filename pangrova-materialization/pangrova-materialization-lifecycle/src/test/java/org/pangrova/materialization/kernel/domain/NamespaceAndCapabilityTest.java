@@ -32,8 +32,8 @@ class NamespaceAndCapabilityTest {
 
     @Test
     void everyInternalTablePrefixIsReservedCaseInsensitively() {
-        assertThat(InternalNamespace.isReservedTable("__pg_mat_0123456789abcdef0123456789abcdef")).isTrue();
-        assertThat(InternalNamespace.isReservedTable("__PG_MAT_0123456789abcdef0123456789abcdef")).isTrue();
+        assertThat(InternalNamespace.isReservedTable("__pangrova_mat_0123456789abcdef0123456789abcdef")).isTrue();
+        assertThat(InternalNamespace.isReservedTable("__PANGROVA_MAT_0123456789abcdef0123456789abcdef")).isTrue();
         assertThat(InternalNamespace.isReservedTable("__pg_dt_legacy_table")).isTrue();
         assertThat(InternalNamespace.isReservedTable("orders")).isFalse();
         assertThat(InternalNamespace.isReservedTable(null)).isFalse();
@@ -41,12 +41,12 @@ class NamespaceAndCapabilityTest {
 
     @Test
     void candidateNamesMatchTheFixedShapeOnly() {
-        assertThat(InternalNamespace.isCandidateTable("__pg_mat_0123456789abcdef0123456789abcdef")).isTrue();
-        assertThat(InternalNamespace.isCandidateTable("__pg_mat_0123456789ABCDEF0123456789ABCDEF")).isFalse();
-        assertThat(InternalNamespace.isCandidateTable("__pg_mat_short")).isFalse();
+        assertThat(InternalNamespace.isCandidateTable("__pangrova_mat_0123456789abcdef0123456789abcdef")).isTrue();
+        assertThat(InternalNamespace.isCandidateTable("__pangrova_mat_0123456789ABCDEF0123456789ABCDEF")).isFalse();
+        assertThat(InternalNamespace.isCandidateTable("__pangrova_mat_short")).isFalse();
         assertThat(InternalNamespace.isCandidateTable("__pg_dt_0123456789abcdef0123456789abcdef")).isFalse();
         assertThat(InternalNamespace.candidateTableName("0123456789abcdef0123456789abcdef"))
-                .isEqualTo("__pg_mat_0123456789abcdef0123456789abcdef");
+                .isEqualTo("__pangrova_mat_0123456789abcdef0123456789abcdef");
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> InternalNamespace.candidateTableName("not-hex"))
                 .withMessageContaining("32 lowercase hex");
@@ -55,17 +55,17 @@ class NamespaceAndCapabilityTest {
     @Test
     void physicalTableMustLiveInTheInternalNamespace() {
         assertThat(candidate(0).qualifiedName())
-                .startsWith("lake.__pangrova_materializations.__pg_mat_");
+                .startsWith("lake.__pangrova_materializations.__pangrova_mat_");
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> new PhysicalTableRef(
-                        "lake", "public", "__pg_mat_0123456789abcdef0123456789abcdef"))
+                        "lake", "public", "__pangrova_mat_0123456789abcdef0123456789abcdef"))
                 .withMessageContaining("internal schema");
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> new PhysicalTableRef("lake", InternalNamespace.SCHEMA_NAME, "user_table"))
-                .withMessageContaining("__pg_mat_");
+                .withMessageContaining("__pangrova_mat_");
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> new PhysicalTableRef(" ", InternalNamespace.SCHEMA_NAME,
-                        "__pg_mat_0123456789abcdef0123456789abcdef"))
+                        "__pangrova_mat_0123456789abcdef0123456789abcdef"))
                 .withMessageContaining("catalog");
     }
 

@@ -27,7 +27,7 @@ public final class MaterializationTaskContract {
     public static boolean isPrivateOutput(TaskRequest task) {
         var write = task.getExecutionOptions().getWrite();
         for (String part : write.getTargetTable().toLowerCase(java.util.Locale.ROOT).split("[.]")) {
-            if (part.equals(PRIVATE_SCHEMA) || part.startsWith("__pg_mat_") || part.startsWith("__pg_dt_")) {
+            if (part.equals(PRIVATE_SCHEMA) || part.startsWith("__pangrova_mat_") || part.startsWith("__pg_dt_")) {
                 return true;
             }
         }
@@ -55,6 +55,7 @@ public final class MaterializationTaskContract {
 
     /** Only the identity projection is admissible without a separately qualified expression plan. */
     public static ByteString prefix(TaskRequest task) {
+        if (task.getSplitsCount()==0) return MaterializationEmptyTaskContract.prefix(task);
         requireInput(task);
         var split = task.getSplits(0);
         var envelope = LiteralInsertTask.envelope(task, "iceberg").toBuilder().addSplits(split).build();
@@ -83,7 +84,7 @@ public final class MaterializationTaskContract {
     }
 
     public static String candidate(String execution) {
-        return "__pg_mat_" + Sha256Digests.sha256Hex(execution).substring(0, 32);
+        return "__pangrova_mat_" + Sha256Digests.sha256Hex(execution).substring(0, 32);
     }
 
     public static TaskAdmissionSealRequest require(TaskRequest task, ByteString approval) {
@@ -92,7 +93,15 @@ public final class MaterializationTaskContract {
     }
 
     /** Parse only for local comparisons. Meta independently checks the signature and both tables. */
+    public static boolean isApproval(ByteString approval) {
+        return approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)
+                || approval.startsWith(MaterializationEmptyTaskContract.MARKER);
+    }
+
     public static IcebergWriteTaskContract.Target selected(TaskRequest task, ByteString approval) {
+        if (approval.startsWith(MaterializationEmptyTaskContract.MARKER)) {
+            return MaterializationEmptyTaskContract.selected(task,approval).output();
+        }
         if (!approval.startsWith(prefix(task)) || approval.size() > SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES
                 || approval.size() < PREFIX_BYTES + 5 * Long.BYTES + 64) throw denied();
         var bytes = approval.asReadOnlyByteBuffer();

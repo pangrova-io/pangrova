@@ -68,7 +68,7 @@ fn authorize_inner(
         let Some(refresh) = refresh else { return Ok(None); };
         let Some(current) = selected.scheduled_materialization(run, &admission.owner, Some(execution), now)?
         else { return Ok(None); };
-        if current.schedule.lease.is_none() || current.declaration.identity != refresh.request.identity
+        if refresh.bootstrap_create_sha256.is_some() || current.schedule.lease.is_none() || current.declaration.identity != refresh.request.identity
             || current.declaration.epoch.checked_add(1) != Some(refresh.request.epoch)
             || authorization_revision != run.authorization_revision
             || refresh.statement_sha256().ok() != Some(subject.statement_sha256)

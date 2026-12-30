@@ -214,6 +214,8 @@ pub struct Reported {
     pub memory: u64,
     pub total: u16,
     pub positions: BTreeSet<u16>,
+    // Older cohorts contain the set only. Never infer completion order from page rank.
+    pub last_position: Option<u16>,
 }
 impl Reported {
     pub fn key(g: u64, b: &Binding, created: u64) -> Result<Vec<u8>> {
@@ -232,6 +234,7 @@ impl Reported {
             || self.memory == 0
             || self.positions.is_empty()
             || usize::from(self.total) > MAX_PAGES
+            || self.last_position.is_some_and(|p| !self.positions.contains(&p))
             || self.positions.iter().any(|v| *v >= self.total)
         {
             return Err(CodecError::Bounds);
@@ -266,6 +269,7 @@ impl Reported {
             memory,
             total,
             positions,
+            last_position: None,
         })
     }
 }

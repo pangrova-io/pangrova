@@ -9,6 +9,7 @@ pub mod multipart;
 pub mod planning;
 pub mod reader;
 pub mod native_reader;
+pub mod ann_task;
 pub mod dataset;
 use crate::{
     command::{framed, read_frame},
@@ -394,8 +395,9 @@ impl Cell {
                 p.extend(pin.canonical()?);
             }
             Record::Reported(r) => {
-                p.push(13);
+                p.push(if r.last_position.is_some() { 24 } else { 13 });
                 r.append(p)?;
+                if let Some(position) = r.last_position { p.extend(position.to_be_bytes()); }
             }
             Record::Multipart(n, v) => {
                 p.push(12);
@@ -476,7 +478,11 @@ impl Cell {
             },
             15 => Record::Planning(Box::new(planning::Planned::read(r)?)),
             14 => Record::AppendPin(append::Pin::read(r)?),
-            13 => Record::Reported(evidence::Reported::read(r)?),
+            k @ (13 | 24) => {
+                let mut index = evidence::Reported::read(r)?;
+                if k == 24 { index.last_position = Some(r.u16()?); }
+                Record::Reported(index)
+            }
             12 => Record::Multipart(r.u16()?, multipart::Entry::read(r)?),
             11 => Record::Control(control::State::read(r)?),
             10 => Record::Published(evidence::Publication::read(r)?),
@@ -696,6 +702,7 @@ impl Query {
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Observation {
+    pub reported: Option<(u32, u32, u64, crate::command::InstantValue)>,
     pub generated_publication:Option<Vec<u8>>,
     pub dataset_publication:Option<Vec<u8>>,
     pub native_index_reader:Option<Vec<u8>>,
