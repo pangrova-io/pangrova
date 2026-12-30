@@ -5,8 +5,8 @@ head=$(git rev-parse HEAD)
 test "$EXPECTED_SHA" = "$head"
 echo "tested-sha=$head" >> "$GITHUB_OUTPUT"
 if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
-  case "$SUITE" in all|storage|platform|advisory) ;; *) exit 1 ;; esac
-  for job in storage platform advisory; do
+  case "$SUITE" in all|storage|authority|platform|advisory) ;; *) exit 1 ;; esac
+  for job in storage authority platform advisory; do
     if [[ "$SUITE" == all || "$SUITE" == "$job" ]]; then
       echo "$job=true"
     else
@@ -34,6 +34,13 @@ changed() {
   esac
 }
 shared=(pangrova-lance/rust-toolchain.toml .pangrova/scripts/proto-descriptor-diff.sh)
+server=("${shared[@]}" .pangrova/scripts/build-ci-metaserver.sh .pangrova/scripts/qualify-metastore-authority.py
+  .mvn "$probe/actual-store/verify-build-provenance.py" pangrova-common pangrova-protocol
+  pangrova-metastore/pangrova-metastore-server pangrova-metastore/pangrova-metastore-api
+  pangrova-metastore/pangrova-metastore-client pangrova-metastore/pom.xml
+  pangrova-testing/pangrova-testing-kit pangrova-coordination/pangrova-coordination-api
+  pangrova-execution/pangrova-execution-api pangrova-coordination/pom.xml pangrova-execution/pom.xml
+  pangrova-testing/pom.xml pom.xml)
 advisory=$(changed "$probe/advisory" "$probe/rust/Cargo.lock")
 platform=$(changed "$probe/rust" "${shared[@]}")
 parent=$(changed pom.xml)
@@ -44,10 +51,11 @@ if [[ "$platform" == false && "$parent" == true ]]; then
   [[ "$old" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
   if [[ "$old" != "$new" ]]; then platform=true; fi
 fi
-storage=$(changed "$probe/actual-store" "$probe/g6" "$probe/rust/Cargo.lock" "${shared[@]}" \
-  pangrova-metastore/pangrova-metastore-client pangrova-metastore/pangrova-metastore-server \
-  pangrova-metastore/pangrova-metastore-api pangrova-common pangrova-testing/pangrova-testing-kit \
-  pangrova-coordination/pangrova-coordination-api pangrova-execution/pangrova-execution-api \
-  pangrova-coordination/pom.xml pangrova-execution/pom.xml pangrova-testing/pom.xml \
-  pangrova-metastore/pom.xml pangrova-protocol .pangrova/scripts/proto-descriptors pom.xml)
-printf 'storage=%s\nplatform=%s\nadvisory=%s\n' "$storage" "$platform" "$advisory" >> "$GITHUB_OUTPUT"
+storage=$(changed "${server[@]}" "$probe/actual-store" "$probe/g6" "$probe/rust/Cargo.lock" \
+  .pangrova/scripts/proto-descriptors)
+# The Coordinator reactor pulls in multiple domains. Use Git's full change list, including
+# deleted paths, instead of truncating a large PR at the first 300 files.
+authority=$(changed "${server[@]}" .pangrova/scripts/tests/test_metastore_authority_qualification.py \
+  pangrova-metastore pangrova-generation pangrova-indexing pangrova-server pangrova-coordination \
+  pangrova-metadata pangrova-ai pangrova-security ':(glob)**/pom.xml' ':(glob)pangrova-*/**/src/main/java/**')
+printf 'storage=%s\nauthority=%s\nplatform=%s\nadvisory=%s\n' "$storage" "$authority" "$platform" "$advisory" >> "$GITHUB_OUTPUT"

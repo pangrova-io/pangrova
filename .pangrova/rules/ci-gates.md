@@ -24,11 +24,13 @@ validate a workload's data, result and transport contracts without timing it.
   run the full product chain. [Validation result](../../.github/workflows/ci.yml)
   requires every selected job to succeed. Draft feedback cannot qualify a merge.
 - [MetaServer checks](../../.github/workflows/metastore-qualification.yml)
-  select storage, platform and dependency checks together at readiness and
-  by changed inputs on updates. They report separately from product CI.
-  For a fresh run, dispatch the required suite with the exact expected SHA.
-- Record the actual checkout. PR product CI tests the merge revision and
-  MetaServer checks test the head. Keep evidence tied to its revision, inputs
-  and environment. A skipped job supplies no new evidence.
-- Build the current production image once. Verify the artifact and source
-  revision at consumption. Keep independently linked OSS coverage separate.
+  compare the head with the merge base at readiness and the prior head on
+  updates. Storage and authority share one verified server and Java reactor.
+  Platform and dependency checks follow their own inputs. Dispatch a fresh
+  suite with its exact SHA if evidence is incomplete.
+- Product CI tests the PR merge revision. Share its Linux MetaServer across
+  both JDKs and process tests. Verify revision and digest before execution.
+  Build the production image once. Keep linked OSS qualification separate.
+  A skipped job or a different checkout supplies no evidence for this run.
+- Prefer a test of behavior over matching command text. Give each failure
+  one owner. Keep separate cases for distinct environments or failure modes.

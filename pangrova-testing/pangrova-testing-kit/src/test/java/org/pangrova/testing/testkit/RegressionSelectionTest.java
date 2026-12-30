@@ -339,9 +339,6 @@ class RegressionSelectionTest {
                 "image-id=$image_id", "artifact=production-image-$GITHUB_RUN_ATTEMPT",
                 "name: ${{ steps.build.outputs.artifact }}");
         assertThat(production).contains(
-                "needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk]",
-                        "needs.iceberg-sdk.result == 'success'", "needs.linux-native.result == 'success'",
-                        "needs.production-image.result == 'success'", "needs.python-sdk.result == 'success'",
                         "name: ${{ needs.production-image.outputs.artifact }}", "digest-mismatch: error",
                         "EXPECTED_IMAGE_ID: ${{ needs.production-image.outputs.image-id }}",
                         "docker image load --input",

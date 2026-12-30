@@ -6,15 +6,12 @@ production cutover. The exact A01–A32 definitions and minimum conditions are
 copied from the approved V17 architecture design (SHA-256 recorded in the
 map). Native tests are deliberately mapped as supporting evidence only.
 
-The existing S08 workflow still runs the original locked, freshly built
-seven-crate workspace including meta-common, mandatory original cases, unmodified upstream Storage
-Suite, explicit 47 original methods and actual CLI. The collector is run
-inside that same job, before binary cleanup, and independently verifies
-the exact checkout commit/tree, original Cargo JSON build source paths,
-all seven actual executable hashes and roster, aggregate log, original
-mandatory gate and toolchain identity. Artifact hashes are included in
-g6-native-support.json. Original exit status is unchanged, including any
-abort; isolated diagnostic success cannot make the aggregate green.
+The storage job builds the locked nine-crate workspace and the actual CLI.
+Before executing library tests, it records each fresh executable and its
+source. After execution, `record-g6.py --require-native` checks the checkout,
+toolchain, executable hashes, mandatory cases and aggregate result. It saves
+`g6-native-support.json` even on a failed Cargo run. A nonzero Cargo result
+is preserved. Missing or invalid evidence fails an otherwise successful run.
 
 Every A row retains its original full-chain requirements. VERIFIED_PARTIAL
 only describes mapped Native support; MISSING_FULL_CHAIN_EVIDENCE is
@@ -25,7 +22,5 @@ or original old/new migration equivalence. No signed production or
 private credentials are recorded. Real later evidence must be added
 through actual original owner-specific runners, not hand-filled status.
 
-record-g6.py --require-g6 currently exits nonzero on the incomplete full
-gate. The ordinary Native workflow uses record-only mode in order to
-preserve the independently established original Native result; this
-does not make an incomplete G6 successful or authorize G7/S41/S42 switch.
+Use `--require-g6` for full qualification. It fails while full-chain evidence
+is incomplete. Without either flag the command only records evidence.

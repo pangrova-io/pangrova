@@ -9,6 +9,15 @@ g6 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g6)
 
 class EvidenceInputTests(unittest.TestCase):
+    def test_native_gate_preserves_process_failure_and_rejects_incomplete_evidence(self):
+        ok = dict(native_aggregate_exit=0, native_executable_provenance_verified=True,
+                  native_original_gate_pass=True, errors=[], g6="NOT_QUALIFIED")
+        self.assertEqual(g6.native_exit(ok), 0)
+        self.assertEqual(g6.native_exit(dict(ok, native_aggregate_exit=134)), 134)
+        for invalid in (dict(native_executable_provenance_verified=False),
+                        dict(native_original_gate_pass=False), dict(errors=["invalid receipt"])):
+            self.assertNotEqual(g6.native_exit(ok | invalid), 0)
+
     def test_preserve_all_original_a_ids_and_original_minimum(self):
         rows = g6.map_rows()
         self.assertEqual([row["id"] for row in rows], [f"A{i:02}" for i in range(1, 33)])

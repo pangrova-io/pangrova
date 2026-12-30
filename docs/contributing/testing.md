@@ -182,6 +182,16 @@ an unfinished run. Use **Validation result** on the current revision for review.
 Open **Select validation scope** to inspect the inputs. A failed, cancelled,
 missing or skipped required job blocks the result.
 
+Product CI builds a Linux MetaServer for the PR merge revision. Both JDKs and
+the process tests verify its revision and digest before use. The separate
+MetaServer workflow checks the PR head. When storage and authority are both
+selected they share one server build and Maven invocation. Inspect the exact
+JUnit reports for missing, skipped or duplicate cases.
+
+For a failed build, start with the numbered diagnostics in the job summary.
+The step log retains the full output. To inspect a saved log locally, run
+`python3 -B .pangrova/scripts/ci_failure_summary.py "$log"` from the repository root.
+
 | Change or failure | Where to look |
 |---|---|
 | Protocol compatibility or tooling | **Protocol and tooling tests** checks descriptors on runtime changes and runs tool tests when their inputs change. |

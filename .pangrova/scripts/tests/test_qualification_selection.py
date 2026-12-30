@@ -9,7 +9,8 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parents[1]
 SCOPE = SCRIPTS.parent / "metastore-v17/qualification/select-scope.sh"
 VERIFY = run_path(str(SCRIPTS / "verify-surefire-selection.py"))["verify"]
-ALL = {"storage", "platform", "advisory"}
+SERVER = {"storage", "authority"}
+ALL = SERVER | {"platform", "advisory"}
 
 
 class ScopeTest(unittest.TestCase):
@@ -51,20 +52,32 @@ class ScopeTest(unittest.TestCase):
     def test_inputs_only_select_consumers(self):
         before = self.base
         for path, jobs in (
-                ("notes", set()), ("pangrova-metastore/pangrova-metastore-client/Client.java", {"storage"}),
-                ("pangrova-metastore/pangrova-metastore-server/crates/meta-storage/src/group.rs", {"storage"}),
-                ("pangrova-metastore/pangrova-metastore-api/Api.java", {"storage"}),
-                ("pangrova-execution/pangrova-execution-api/Auth.java", {"storage"}),
-                ("pangrova-protocol/src/main/proto/meta.proto", {"storage"}),
+                ("notes", set()),
+                ("pangrova-server/pangrova-server-coordinator/C.java", {"authority"}),
+                ("pangrova-generation/pom.xml", {"authority"}),
+                (".pangrova/scripts/build-ci-metaserver.sh", SERVER),
+                ("pangrova-file/src/main/java/Example.java", {"authority"}),
+                ("pangrova-metastore/pangrova-metastore-client/Client.java", SERVER),
+                ("pangrova-metastore/pangrova-metastore-server/crates/meta-storage/src/group.rs", SERVER),
+                ("pangrova-metastore/pangrova-metastore-api/Api.java", SERVER),
+                ("pangrova-execution/pangrova-execution-api/Auth.java", SERVER),
+                ("pangrova-protocol/src/main/proto/meta.proto", SERVER),
                 (".pangrova/metastore-v17/qualification/g6/map.json", {"storage"}),
                 (".pangrova/metastore-v17/qualification/rust/src/lib.rs", {"platform"}),
                 (".pangrova/metastore-v17/qualification/advisory/run.sh", {"advisory"}),
-                ("pangrova-lance/rust-toolchain.toml", {"storage", "platform"}),
-                (".pangrova/metastore-v17/qualification/rust/Cargo.lock", ALL),
+                ("pangrova-lance/rust-toolchain.toml", SERVER | {"platform"}),
+                (".pangrova/metastore-v17/qualification/rust/Cargo.lock", ALL - {"authority"}),
                 (".github/workflows/metastore-qualification.yml", ALL)):
             head = self.commit(path)
             self.check(before, head, jobs)
             before = head
+
+    def test_large_revision_does_not_truncate_authority(self):
+        for index in range(302):
+            (self.root / f"note-{index}").touch()
+        self.git("add", ".")
+        head = self.commit("pangrova-ai/authority.java")
+        self.check(self.base, head, {"authority"}, action="ready_for_review")
 
     def test_move_and_removal_keep_the_old_consumer(self):
         old = ".pangrova/metastore-v17/qualification/rust/fixture"
@@ -77,15 +90,15 @@ class ScopeTest(unittest.TestCase):
         draft = self.commit("pangrova-protocol/message.proto")
         final = self.commit("notes")
         self.check(draft, final, set())
-        self.check(self.base, final, {"storage"}, action="ready_for_review")
+        self.check(self.base, final, SERVER, action="ready_for_review")
         self.check("f" * 40, final, None)
         self.check(self.base, draft, None)
 
     def test_protocol_version_changes_and_invalid_pom(self):
         same = self.commit("pom.xml", "<protobuf.version>4.36.2</protobuf.version>\n<!-- new -->")
-        self.check(self.base, same, {"storage"})
+        self.check(self.base, same, SERVER)
         changed = self.commit("pom.xml", "<protobuf.version>4.36.3</protobuf.version>")
-        self.check(same, changed, {"platform", "storage"})
+        self.check(same, changed, SERVER | {"platform"})
         self.check(changed, self.commit("pom.xml", "<bad/>"), None)
 
     def test_manual(self):
@@ -109,7 +122,8 @@ class IsolatedSelectionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 VERIFY(root, selection, "current")
             for invalid in ("", '<testcase classname="incorrect" name="two"/>', '<testcase name="two"><skipped/></testcase>',
-                            '<testcase name="two"><failure/></testcase>', '<testcase name="wrong"/>'):
+                            '<testcase name="two"><failure/></testcase>', '<testcase name="wrong"/>',
+                            '<testcase name="two"/><testcase name="two"/>'):
                 report("Second", '<testcase name="one"/>' + invalid)
                 with self.assertRaises(ValueError):
                     VERIFY(root, selection, "current")

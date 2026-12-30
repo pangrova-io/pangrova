@@ -23,14 +23,14 @@
 
 ## Work and verification
 
-Load only the relevant rules below. Revisit them when scope or guidance changes.
-During development, use focused checks to unblock implementation. Record expected
-success and refusal cases. Update affected public docs and tests. Reuse matching
-evidence across commits and handoffs. Run the combined regression at integration.
+Read the relevant rules once. Reload only on changes to scope or guidance.
+Share setup and matching evidence. Keep raw logs outside the repository and
+inspect the first failure before expanding context. During development use
+focused checks to unblock implementation. Record success and refusal cases,
+update affected public docs and tests, then run combined regression at integration.
 
-On the assembled candidate, verify correctness, actual test execution and
-supported environments. Report failures, skipped work and remaining risks
-accurately. Keep performance experiments and review conventions outside CI.
+Report what ran, failures, skips and remaining risks. Reserve CI for correctness,
+test integrity and supported environments. Keep performance and style local.
 
 | When needed | Source under `.pangrova/rules/` |
 |---|---|

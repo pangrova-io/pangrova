@@ -168,10 +168,43 @@ jobs:
     with:
       platform: ${{ toJSON(matrix.platform) }}
 
+  meta-runtime:
+    name: MetaServer for product tests (Linux x86_64)
+    runs-on: ubuntu-24.04
+    needs: change-scope
+    if: needs.change-scope.outputs.runtime == 'true'
+    timeout-minutes: 90
+    outputs:
+      artifact: ${{ steps.bundle.outputs.name }}
+      sha256: ${{ steps.server.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - id: server
+        env:
+          TESTED_SHA: ${{ github.sha }}
+          VERIFY_STORAGE_LOCK: 'true'
+          CARGO_BUILD_JOBS: '2'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: bash .pangrova/scripts/build-ci-metaserver.sh
+      - id: bundle
+        run: echo "name=meta-server-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.bundle.outputs.name }}
+          path: ${{ env.META_SERVER_BIN }}
+          if-no-files-found: error
+          retention-days: 3
+
   java-build:
     name: Java Build (JDK ${{ matrix.java }})
     runs-on: ubuntu-24.04
-    needs: [change-scope, linux-native, iceberg-sdk]
+    needs: [change-scope, linux-native, iceberg-sdk, meta-runtime]
     strategy:
       fail-fast: false
       matrix:
@@ -204,6 +237,10 @@ jobs:
           digest-mismatch: error
 
       - uses: ./.github/actions/restore-java-native-test-runtime
+      - uses: ./.github/actions/restore-meta-server
+        with:
+          artifact: ${{ needs.meta-runtime.outputs.artifact }}
+          sha256: ${{ needs.meta-runtime.outputs.sha256 }}
 
       - name: Set up JDK ${{ matrix.java }}
         uses: actions/setup-java@v6
@@ -320,11 +357,12 @@ jobs:
   production-regression:
     name: Production full regression (JDK 17)
     runs-on: ubuntu-24.04
-    needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk]
+    needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk, meta-runtime]
     if: >-
       always() && !cancelled() && needs.change-scope.outputs.runtime == 'true' &&
       needs.iceberg-sdk.result == 'success' && needs.linux-native.result == 'success' &&
-      needs.production-image.result == 'success' && needs.python-sdk.result == 'success'
+      needs.production-image.result == 'success' && needs.python-sdk.result == 'success' &&
+      needs.meta-runtime.result == 'success'
     env:
       PANGROVA_E2E_IMAGE: ${{ needs.production-image.outputs.image }}
     steps:
@@ -346,6 +384,10 @@ jobs:
           echo "::error::Cannot use the tested wheel from this workflow run. Check the download error above. If the artifact expired, rerun its producer on the same revision before retrying production regression."
 
       - uses: ./.github/actions/restore-java-native-test-runtime
+      - uses: ./.github/actions/restore-meta-server
+        with:
+          artifact: ${{ needs.meta-runtime.outputs.artifact }}
+          sha256: ${{ needs.meta-runtime.outputs.sha256 }}
 
       - name: Set up function-contract Python
         uses: actions/setup-python@v7
@@ -504,6 +546,11 @@ jobs:
             WorkerMembershipAdmissionE2ETest
             IndependentIcebergWriteE2ETest
             IndependentPaimonCompactionE2ETest
+            IndependentPaimonCurrentReadE2ETest
+            IndependentPaimonEmptyAppendE2ETest
+            IndependentPaimonFixedSequenceE2ETest
+            IndependentPaimonRegistrationE2ETest
+            PaimonOriginalVersionSqlE2ETest
             'CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes'
             IndependentDatasetSnapshotE2ETest
             IndependentPhysicalDatasetE2ETest
@@ -695,7 +742,7 @@ jobs:
         with:
           log: tooling-tests
           title: Repository tooling tests failed
-          command: python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py' -v
+          command: python3 -B -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
       - name: Check shell syntax
         if: needs.change-scope.outputs.tooling == 'true'
@@ -738,7 +785,7 @@ jobs:
     # Never publish a merge check for a draft. The ready event selects the full PR diff.
     name: ${{ github.event.pull_request.draft && 'Draft checks' || 'Validation result' }}
     runs-on: ubuntu-latest
-    needs: [change-scope, lint, website, lance-sdk, iceberg-sdk,
+    needs: [change-scope, lint, website, lance-sdk, iceberg-sdk, meta-runtime,
             linux-native, native-build, java-build, native-sanitizers, production-image,
             production-regression,
             tpc-contracts, python-sdk]
@@ -749,10 +796,11 @@ jobs:
         if: github.event.pull_request.draft
         with:
           persist-credentials: false
+          sparse-checkout: .pangrova/scripts
       - name: Check draft tooling
         if: github.event.pull_request.draft
         run: |
-          python3 -B .pangrova/scripts/ci_change_scope.py --full
+          python3 -B .pangrova/scripts/ci_change_scope.py --full > /dev/null
           for script in .pangrova/scripts/*.sh; do bash -n "$script"; done
       - name: Require selected checks to succeed
         if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -769,7 +817,7 @@ jobs:
               'website': {'website'},
               'lance_sdk': {'lance-sdk'},
               'python_sdk': {'python-sdk'},
-              'runtime': {'lint', 'iceberg-sdk', 'linux-native', 'java-build',
+              'runtime': {'lint', 'iceberg-sdk', 'linux-native', 'java-build', 'meta-runtime',
                           'production-image', 'production-regression'},
               'native': {'native-build', 'native-sanitizers'},
               'tpc': {'tpc-contracts'},

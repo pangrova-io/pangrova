@@ -144,6 +144,13 @@ def record(repo, expected_sha, evidence, output, cargo_status):
     output.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
     return report
 
+def native_exit(report):
+    if report["native_aggregate_exit"]:
+        return report["native_aggregate_exit"]
+    return 0 if (report["native_executable_provenance_verified"]
+                 and report["native_original_gate_pass"] and not report["errors"]) else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
@@ -151,14 +158,17 @@ def main():
     parser.add_argument("--native-evidence", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cargo-status", type=int, choices=range(256), required=True)
+    parser.add_argument("--require-native", action="store_true", help="enforce the original Native checks")
     parser.add_argument("--require-g6", action="store_true", help="fail closed until the original full A01–32 evidence is actually implemented and observed")
     args = parser.parse_args()
     report = record(args.repo, args.tested_sha, args.native_evidence, args.output, args.cargo_status)
     print(f"S40 native support {sum(row['native_support']=='VERIFIED_PARTIAL' for row in report['capabilities'])}/32; original G6 NOT QUALIFIED")
     if args.require_g6:
         return 2
-    # A missing/failed Native original gate remains governed by that
-    # original job status, which is never changed by this evidence collector.
+    if args.require_native:
+        for error in report["errors"]:
+            print(error, file=sys.stderr)
+        return native_exit(report)
     return 0
 
 if __name__ == "__main__":

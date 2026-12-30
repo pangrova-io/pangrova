@@ -25,9 +25,9 @@ def verify(reports, selection, attempt):
                             for case in cases):
             raise ValueError(f"Incomplete isolated test run for {owner}")
         if methods:
-            actual = {case.get("name").split("(")[0] for case in cases}
-            if set(methods.split("+")) != actual:
-                raise ValueError(f"Expected {selector}, observed {sorted(actual)}")
+            actual = sorted(case.get("name").split("(")[0] for case in cases)
+            if sorted(methods.split("+")) != actual:
+                raise ValueError(f"Expected {selector}, observed {actual}")
 
 
 if __name__ == "__main__":

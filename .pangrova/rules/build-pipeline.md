@@ -17,8 +17,10 @@ Set `module=pangrova-testing/pangrova-testing-kit` for these examples.
 | Style review (JDK 21) | `mvn -pl "$module" checkstyle:check` |
 | Static analysis (JDK 17) | `mvn -pl "$module" -am verify -Pspotbugs-analysis -DskipTests` |
 
-Maven test already compiles the selected reactor. For repository tools see
-[local diagnostics](development.md).
+Maven test already compiles the selected reactor. For live MetaServer tests,
+build the matching server once and pass its absolute executable path with
+`-Dpangrova.meta.server.bin="$META_SERVER_BIN"`. Export
+`PANGROVA_REQUIRE_META_INTEROP=1` to fail on missing interoperability inputs.
 
 ## Native
 

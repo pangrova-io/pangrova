@@ -12,7 +12,19 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 COORDINATOR = "pangrova-server/pangrova-server-coordinator"
 BOOTSTRAP = "org.pangrova.server.coordinator.bootstrap."
-SUITES = {
+CLIENT = "pangrova-metastore/pangrova-metastore-client"
+INTEROP = {
+    "org.pangrova.metastore.client.RustMetaServerInteropTest": (
+        "javaMetaClientInteroperatesWithLiveRustMetaServerOverPinnedMtlsAndRestart",
+    ),
+    "org.pangrova.metastore.client.RustMetaServerWorkerRegistryWatchInteropTest": (
+        "javaTypedClientQualifiesLiveWorkerRegistryListWatchProvisioningAndReconciliation",
+        "workerRequiresLiveTableFreeApprovalFromTheOriginalQuery",
+        "workerWatchRequiresLiveReaderAndRelistsCompactedHistory",
+        "lanceAppendRequiresOriginalAcceptedSourceAndMatchingLiveWorker",
+    ),
+}
+AUTHORITY = {
     BOOTSTRAP + "MetaDatasetSourceAuthorityTest": (
         "ordinaryMultiSourceMediaPublishesOnlyAfterBothOriginalHoldsAndExactRoot",
         "pagedMultiSourceMediaUsesOriginalMembershipBeforeProofAndPublication",
@@ -55,7 +67,21 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def selected_suites(storage, authority):
+    if storage not in ("true", "false") or authority not in ("true", "false"):
+        raise ValueError("Invalid MetaServer scope")
+    suites = {}
+    if storage == "true":
+        suites[CLIENT] = INTEROP
+    if authority == "true":
+        suites[COORDINATOR] = AUTHORITY
+    if not suites:
+        raise ValueError("Missing MetaServer selection")
+    return suites
+
+
 def main(revision):
+    suites = selected_suites(os.environ["STORAGE"], os.environ["AUTHORITY"])
     current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or current != revision:
         raise ValueError("Expected exact checked-out PR commit")
@@ -65,26 +91,35 @@ def main(revision):
     selection = {
         "pangrova.meta.server.bin": str(server),
         "pangrova.meta.qualification.sha": revision,
-        "pangrova.meta.qualification.binary": sha256(server),
+        "pangrova.meta.qualification.binary": os.environ["EXPECTED_SERVER_SHA256"],
     }
-    reports = ROOT / COORDINATOR / "target/surefire-reports"
-    for classname in SUITES:
-        (reports / f"TEST-{classname}.xml").unlink(missing_ok=True)
-    selector = ",".join(name + "#" + "+".join(methods) for name, methods in SUITES.items())
-    subprocess.run(["docker", "info"], cwd=ROOT, check=True)
-    # Permit upstream reactor modules without the selectors. Every target case
-    # must appear exactly once in a fresh passing report below.
+    if sha256(server) != selection["pangrova.meta.qualification.binary"]:
+        raise ValueError("Selected MetaServer differs from the verified build")
+    reports = {}
+    selectors = []
+    for module, cases in suites.items():
+        for name, methods in cases.items():
+            path = ROOT / module / "target/surefire-reports" / f"TEST-{name}.xml"
+            path.unlink(missing_ok=True)
+            reports[path] = (name, methods)
+            # Select the whole interop class so new tests cannot disappear behind a method filter.
+            selectors.append(name if module == CLIENT else name + "#" + "+".join(methods))
+    command = ["mvn", "-B", "-ntp", "-pl", ",".join(suites), "-am"]
+    if COORDINATOR in suites:
+        subprocess.run(["docker", "info"], cwd=ROOT, check=True)
+        command.append("-Pfull-regression")
+    # Upstream modules need not match. Each target must have fresh, exact evidence.
     subprocess.run([
-        "mvn", "-B", "-ntp", "-pl", COORDINATOR, "-am", "-Pfull-regression",
-        *(f"-D{key}={value}" for key, value in selection.items()),
+        *command, *(f"-D{key}={value}" for key, value in selection.items()),
         "-Dsurefire.failIfNoSpecifiedTests=false", "-DfailIfNoTests=false",
-        f"-Dtest={selector}", "package",
+        "-Dtest=" + ",".join(selectors), "package" if COORDINATOR in suites else "test",
     ], cwd=ROOT, check=True)
     if sha256(server) != selection["pangrova.meta.qualification.binary"]:
         raise ValueError("Selected MetaServer changed during qualification")
-    for classname, methods in SUITES.items():
-        require_report(reports / f"TEST-{classname}.xml", classname, methods, selection)
-    print(f"Qualified {sum(map(len, SUITES.values()))} exact MetaServer cases at {current}")
+    for path, (name, methods) in reports.items():
+        require_report(path, name, methods, selection)
+    count = sum(len(methods) for _, methods in reports.values())
+    print(f"Qualified {count} exact MetaServer cases at {current}")
 
 
 if __name__ == "__main__":

@@ -100,6 +100,16 @@ def is_qualification_input(name):
             or name.startswith((probe + "actual-store/", probe + "advisory/", probe + "g6/", probe + "rust/")))
 
 
+def is_server_build_input(name):
+    probe = ".pangrova/metastore-v17/qualification/"
+    return name in {
+        ".pangrova/scripts/build-ci-metaserver.sh",
+        probe + "actual-store/verify-build-provenance.py",
+        probe + "actual-store/verify-r0-lock-subset.py",
+        probe + "rust/Cargo.lock",
+    } or name.startswith(".github/actions/restore-meta-server/")
+
+
 def needs_tooling(paths):
     return any(is_qualification_input(name) or name.startswith((".pangrova/scripts/", ".github/workflows/", ".github/actions/",
                                 "pangrova-velox/test/PatchFlightTypes", "pangrova-velox/bin/"))
@@ -118,6 +128,8 @@ def is_manual_benchmark(name):
 
 def needs_runtime(paths):
     for name in paths:
+        if is_server_build_input(name):
+            return True
         if is_local_policy(name) or is_manual_benchmark(name) or is_qualification_input(name):
             continue
         # The SDK gate also owns documentation and fixtures inside its input trees.
@@ -153,10 +165,16 @@ def needs_runtime(paths):
     return False
 
 
+def is_metaserver_rust(name):
+    return name.startswith("pangrova-metastore/pangrova-metastore-server/crates/") and name.endswith(".rs")
+
+
 def needs_native_checks(paths):
     """Select portability and standalone native sanitizer tests by their inputs."""
     for name in paths:
-        if not needs_runtime([name]):
+        # Rust service source has no inputs to the standalone Velox matrix.
+        # Keep the Linux product runtime and Rust checks for these changes.
+        if is_metaserver_rust(name) or is_server_build_input(name) or not needs_runtime([name]):
             continue
         if name.endswith(('/ActualNativeCatalogue.java', '/ActualNativeCatalogueTest.java')):
             return True
@@ -176,7 +194,7 @@ def needs_native_checks(paths):
 
 def needs_tpc(paths):
     for name in paths:
-        if is_local_policy(name) or is_manual_benchmark(name) or is_qualification_input(name):
+        if is_local_policy(name) or is_manual_benchmark(name) or is_qualification_input(name) or is_server_build_input(name):
             continue
         path = PurePosixPath(name)
         # Runtime resources can be Markdown, and a source package may be named docs.

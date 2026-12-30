@@ -13,7 +13,7 @@ on:
       suite:
         description: Qualification to run on the requested revision
         type: choice
-        options: [all, storage, platform, advisory]
+        options: [all, storage, authority, platform, advisory]
         default: all
 
 permissions:
@@ -27,6 +27,7 @@ jobs:
     outputs:
       tested-sha: ${{ steps.scope.outputs.tested-sha }}
       storage: ${{ steps.scope.outputs.storage }}
+      authority: ${{ steps.scope.outputs.authority }}
       platform: ${{ steps.scope.outputs.platform }}
       advisory: ${{ steps.scope.outputs.advisory }}
     steps:
@@ -51,16 +52,17 @@ jobs:
 
   storage:
     needs: select
-    if: needs.select.outputs.storage == 'true'
+    if: needs.select.outputs.storage == 'true' || needs.select.outputs.authority == 'true'
     concurrency:
-      group: ${{ github.workflow }}-storage-${{ github.event.pull_request.number || github.run_id }}
+      group: ${{ github.workflow }}-storage-${{ needs.select.outputs.storage }}-${{ needs.select.outputs.authority }}-${{ github.event.pull_request.number || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    name: Actual typed RocksDB, OpenRaft log and state machine (Linux x86_64)
+    name: MetaServer storage and authority (Linux x86_64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 230
     env:
       TESTED_SHA: ${{ needs.select.outputs.tested-sha }}
       PANGROVA_REQUIRE_META_INTEROP: '1'
+      MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
       CARGO_BUILD_JOBS: '2'
       CARGO_TERM_COLOR: never
       STORE: pangrova-metastore/pangrova-metastore-server
@@ -74,109 +76,39 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Verify exact host and pinned compiler
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/s08-evidence"
-          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/s08-current-target" >> "$GITHUB_ENV"
-          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
-          channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' pangrova-lance/rust-toolchain.toml)"
-          test "$channel" = 1.98.1
-          rustup toolchain install "$channel" --profile minimal
-          export RUSTUP_TOOLCHAIN="$channel"
-          test "$(rustc -vV | sed -n 's/^host: //p')" = x86_64-unknown-linux-gnu
-          [[ "$(rustc --version)" == "rustc $channel "* ]]
-          [[ "$(cargo --version)" == "cargo $channel "* ]]
-          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang libclang-dev cmake pkg-config
-          resource_dir="$(clang -print-resource-dir)"
-          test -s "$resource_dir/include/stdbool.h"
-          libclang_dir="$(dirname "$(dirname "$resource_dir")")"
-          test -n "$(find "$libclang_dir" -maxdepth 1 -name 'libclang.so*' -print -quit)"
-          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
-          echo "BINDGEN_EXTRA_CLANG_ARGS=-resource-dir=$resource_dir" >> "$GITHUB_ENV"
-          export MAVEN_REPO_LOCAL="$RUNNER_TEMP/s08-maven"
-          bash .pangrova/scripts/proto-descriptor-diff.sh --prepare-only
-          protoc="$MAVEN_REPO_LOCAL/com/google/protobuf/protoc/4.36.2/protoc-4.36.2-linux-x86_64.exe"
-          test "$("$protoc" --version)" = 'libprotoc 36.2'
-          echo "PROTOC=$protoc" >> "$GITHUB_ENV"
-          {
-            printf 'source.commit=%s\n' "$TESTED_SHA"
-            rustc -vV
-            cargo --version
-            "$protoc" --version
-            clang --version
-            c++ --version
-            uname -a
-          } > "$RUNNER_TEMP/s08-evidence/toolchain.txt"
-          sha256sum "$STORE/Cargo.lock" .pangrova/metastore-v17/qualification/rust/Cargo.lock > "$RUNNER_TEMP/s08-evidence/lock-sha256.txt"
-      - name: Resolve actual workspace and verify approved locked registry bytes
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo metadata --manifest-path "$STORE/Cargo.toml" --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > "$RUNNER_TEMP/s08-metadata.json"
-          cargo tree --manifest-path "$STORE/Cargo.toml" --locked -e normal,build > "$RUNNER_TEMP/s08-evidence/dependency-tree.txt"
-          python3 "$PROBE/verify-r0-lock-subset.py" .pangrova/metastore-v17/qualification/rust/Cargo.lock "$STORE/Cargo.lock" "$RUNNER_TEMP/s08-metadata.json" "$RUNNER_TEMP/s08-evidence/selected-host-packages.json"
+      - name: Build and verify the selected MetaServer
+        id: server
+        env:
+          VERIFY_STORAGE_LOCK: ${{ needs.select.outputs.storage }}
+        run: bash .pangrova/scripts/build-ci-metaserver.sh
       - name: Execute actual linked storage and concrete typed log adapter tests
+        if: needs.select.outputs.storage == 'true'
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TESTED_SHA"
           test "$CARGO_TARGET_DIR" = "$RUNNER_TEMP/s08-current-target"
-          test ! -e "$CARGO_TARGET_DIR"
           # One product workspace and an isolated fresh target; no alternate local test crate.
-          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-run --message-format=json > "$RUNNER_TEMP/s08-evidence/current-build.jsonl"
+          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/s08-evidence/current-build.jsonl"
           python3 "$PROBE/verify-build-provenance.py" build "$RUNNER_TEMP/s08-evidence/current-build.jsonl" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json" meta-common meta-capability meta-protocol meta-storage meta-state-machine meta-raft meta-service meta-server meta-qualification
           # Run every library once and preserve the original status and evidence on failure.
-          set +e
-          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-fail-fast -- --test-threads=1 --show-output 2>&1 | tee "$RUNNER_TEMP/s08-evidence/actual-tests.log"
-          cargo_status=$?
-          python3 "$PROBE/test_qualification_inputs.py" "$RUNNER_TEMP/s08-evidence/actual-tests.log"
-          evidence_status=$?
-          python3 "$PROBE/verify-build-provenance.py" run "$RUNNER_TEMP/s08-evidence/actual-tests.log" "$RUNNER_TEMP/s08-evidence/current-build-provenance.json"
-          provenance_status=$?
-          # Same actual executable/aggregate only; full original A01–32 G6
-          # remains explicitly missing until real deployment/data-plane evidence.
-          python3 .pangrova/metastore-v17/qualification/g6/record-g6.py \
+          # The recorder validates the mandatory cases and actual executable roster once.
+          cargo_status=0
+          cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --lib --no-fail-fast -- --test-threads=1 --show-output 2>&1 | tee "$RUNNER_TEMP/s08-evidence/actual-tests.log" || cargo_status=$?
+          python3 .pangrova/metastore-v17/qualification/g6/record-g6.py --require-native \
             --repo "$(git rev-parse --show-toplevel)" --tested-sha "$TESTED_SHA" \
             --native-evidence "$RUNNER_TEMP/s08-evidence" --cargo-status "$cargo_status" \
             --output "$RUNNER_TEMP/s08-evidence/g6-native-support.json"
-          g6_evidence_status=$?
-          set -e
-          test "$cargo_status" = 0
-          test "$evidence_status" = 0
-          test "$provenance_status" = 0
-          test "$g6_evidence_status" = 0
 
-          # Build the product CLI once for the Java interoperability tests.
-          cargo build --manifest-path "$STORE/Cargo.toml" --locked -p meta-server --bin meta-server --message-format=json > "$RUNNER_TEMP/s08-evidence/product-cli-build.jsonl"
-          python3 "$PROBE/verify-build-provenance.py" cli "$RUNNER_TEMP/s08-evidence/product-cli-build.jsonl" "$(git rev-parse --show-toplevel)" "$CARGO_TARGET_DIR" "$RUNNER_TEMP/s08-evidence/product-cli-provenance.json"
-          "$CARGO_TARGET_DIR/debug/meta-server" --version > "$RUNNER_TEMP/s08-evidence/product-cli-version.txt"
-          git diff --exit-code -- "$STORE/Cargo.lock" .pangrova/metastore-v17/qualification/rust/Cargo.lock
-      - name: Run Java client interop against the verified product binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
-          python3 "$PROBE/verify-build-provenance.py" cli-run "$RUNNER_TEMP/s08-evidence/product-cli-provenance.json" "$RUNNER_TEMP/s08-evidence/product-cli-version.txt"
-          mvn -B -pl pangrova-metastore/pangrova-metastore-client -am test \
-            -Dtest=RustMetaServerInteropTest,RustMetaServerWorkerRegistryWatchInteropTest \
-            -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
-            -Dpangrova.meta.server.bin="$CARGO_TARGET_DIR/debug/meta-server"
-          # Upstream reactor modules legitimately have no matching tests.
-          python3 - <<'PY'
-          from pathlib import Path
-          from xml.etree import ElementTree as ET
-          reports = Path("pangrova-metastore/pangrova-metastore-client/target/surefire-reports")
-          for suite in ("RustMetaServerInteropTest", "RustMetaServerWorkerRegistryWatchInteropTest"):
-              report = reports / f"TEST-org.pangrova.metastore.client.{suite}.xml"
-              cases = ET.parse(report).findall("testcase")
-              if not cases or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
-                  raise SystemExit(f"Incomplete MetaServer interop evidence for {suite}")
-          PY
+      - name: Run selected Java cases against the verified product binary
+        if: "!cancelled() && steps.server.outcome == 'success'"
+        env:
+          EXPECTED_SERVER_SHA256: ${{ steps.server.outputs.sha256 }}
+          STORAGE: ${{ needs.select.outputs.storage }}
+          AUTHORITY: ${{ needs.select.outputs.authority }}
+        run: python3 .pangrova/scripts/qualify-metastore-authority.py "$TESTED_SHA"
       - name: Run binary, integration and process tests
+        if: "!cancelled() && steps.server.outcome == 'success' && needs.select.outputs.storage == 'true'"
         shell: bash
         run: |
           set -euo pipefail
@@ -184,11 +116,20 @@ jobs:
           # --tests would run the already qualified library targets again.
           cargo test --manifest-path "$STORE/Cargo.toml" --locked --workspace --bins --test '*' --no-fail-fast -- --test-threads=1
 
+      - name: Collect selected test reports
+        if: always() && steps.server.outcome == 'success'
+        run: |
+          shopt -s nullglob
+          reports=(
+            pangrova-metastore/pangrova-metastore-client/target/surefire-reports/TEST-org.pangrova.metastore.client.RustMetaServer*InteropTest.xml
+            pangrova-server/pangrova-server-coordinator/target/surefire-reports/TEST-org.pangrova.server.coordinator.bootstrap.Meta*AuthorityTest.xml
+          )
+          if (( ${#reports[@]} )); then cp "${reports[@]}" "$RUNNER_TEMP/s08-evidence/"; fi
       - name: Preserve actual source and result evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: v17-s08-actual-storage-${{ needs.select.outputs.tested-sha }}
+          name: v17-metaserver-${{ needs.select.outputs.tested-sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/s08-evidence
           if-no-files-found: error
           retention-days: 14

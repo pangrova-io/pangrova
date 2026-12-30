@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import sys
 import textwrap
 from pathlib import Path
@@ -19,6 +20,22 @@ SANITIZER_WORKFLOW = WORKFLOWS / 'native-sanitizer.yml'
 spec = importlib.util.spec_from_file_location('scope', SCRIPTS / 'ci_change_scope.py')
 scope = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scope)
+
+
+class ServerScopeTest(unittest.TestCase):
+    def test_runtime_keeps_its_inputs_without_unrelated_native_matrix(self):
+        rust = "pangrova-metastore/pangrova-metastore-server/crates/meta-raft/src/node.rs"
+        self.assertTrue(scope.needs_tpc([rust]))
+        for path in [rust, ".pangrova/scripts/build-ci-metaserver.sh",
+                     ".github/actions/restore-meta-server/action.yml",
+                     ".pangrova/metastore-v17/qualification/actual-store/verify-build-provenance.py",
+                     ".pangrova/metastore-v17/qualification/actual-store/verify-r0-lock-subset.py",
+                     ".pangrova/metastore-v17/qualification/rust/Cargo.lock"]:
+            with self.subTest(path=path):
+                self.assertTrue(scope.needs_runtime([path]))
+                self.assertFalse(scope.needs_native_checks([path]))
+                for shared in ("pangrova-velox/src/task.cpp", "pangrova-protocol/src/main/proto/task.proto"):
+                    self.assertTrue(scope.needs_native_checks([path, shared]))
 
 
 class TpcScopeTest(unittest.TestCase):
@@ -197,28 +214,6 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertNotIn('if:', java)
         self.assertLess(steps.index(java), steps.index(tests))
 
-    def test_metastore_interop_requires_both_suites_to_execute(self):
-        workflow = (WORKFLOWS / 'metastore-qualification.yml').read_text()
-        step = workflow.split('Run Java client interop', 1)[1]
-        program = textwrap.dedent(step.split("python3 - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
-        with tempfile.TemporaryDirectory() as directory:
-            reports = Path(directory) / 'pangrova-metastore/pangrova-metastore-client/target/surefire-reports'
-            reports.mkdir(parents=True)
-            def complete():
-                return subprocess.run([sys.executable, '-c', program], cwd=directory, capture_output=True).returncode == 0
-            def report(name):
-                return reports / f'TEST-org.pangrova.metastore.client.{name}.xml'
-            valid = '<testsuite><testcase/></testsuite>'
-            report('RustMetaServerInteropTest').write_text(valid)
-            self.assertFalse(complete())
-            watch = report('RustMetaServerWorkerRegistryWatchInteropTest')
-            for case in ('', '<testcase><skipped/></testcase>', '<testcase><failure/></testcase>',
-                         '<testcase><error/></testcase>'):
-                watch.write_text(f'<testsuite>{case}</testsuite>')
-                self.assertFalse(complete())
-            watch.write_text(valid)
-            self.assertTrue(complete())
-
     def test_layout_check_never_recreates_tool_adapters(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -302,19 +297,6 @@ class StructuralPolicyTest(unittest.TestCase):
             for job in bootstrapping:
                 self.assertIn('./.github/actions/setup-native-build', job, workflow_name)
                 self.assertNotRegex(job, r'apt-get install|brew install cmake', workflow_name)
-
-    def test_native_failures_publish_the_complete_log_tail(self):
-        workflow = ((ROOT / '.github/workflows/ci.yml').read_text() +
-                    (ROOT / '.github/workflows/native-platform.yml').read_text())
-        self.assertNotIn("awk 'length {print \"::error::\"", workflow)
-        action = (ROOT / '.github/actions/run-native-step/action.yml').read_text()
-        self.assertNotIn('report_failure() {', workflow)
-        self.assertIn('log: tooling-tests', workflow)
-        self.assertIn('tail -n 160 "$log"', action)
-        self.assertIn('tail -n 25 "$log"', action)
-        self.assertIn('printf "%s%%0A", $0', action)
-        self.assertIn("'--- error diagnostics ---'", action)
-        self.assertIn('setup-native-build-env.sh', workflow)
 
     def test_asan_prepares_dependencies_without_building_release_velox(self):
         native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
@@ -415,14 +397,7 @@ class StructuralPolicyTest(unittest.TestCase):
                     'native-lance', 'native-sanitizer-configure', 'native-sanitizer-build',
                     'native-sanitizer-tests'):
             self.assertRegex(sanitizer, rf'uses: ./\.github/actions/run-native-step\s+with:\s+log: {log}\b')
-        self.assertIn('bash -e -o pipefail -c "$STEP_COMMAND"', action)
-        self.assertIn("'--- error diagnostics ---'", action)
         self.assertIn('working-directory: ${{ inputs.working-directory }}', action)
-        self.assertIn('log="$RUNNER_TEMP/${LOG_NAME}.log"', action)
-        self.assertIn('tee "$log"', action)
-        self.assertIn('>> "$GITHUB_STEP_SUMMARY"', action)
-        self.assertIn("printf '::error::%s\\n'", action)
-        self.assertTrue(action.rstrip().endswith('exit 1'))
 
     def test_release_keeps_production_abi_and_reuses_tested_macos_artifacts(self):
         release = (ROOT / '.github/workflows/release.yml').read_text()
@@ -561,11 +536,18 @@ class StructuralPolicyTest(unittest.TestCase):
                                workflow.split('\njobs:\n', 1)[1], re.MULTILINE | re.DOTALL))
         self.assertIn("needs.change-scope.outputs.linux_native", jobs['linux-native'])
         self.assertIn("needs.change-scope.outputs.native == 'true'", jobs['native-build'])
-        self.assertIn('needs: [change-scope, linux-native, iceberg-sdk]', jobs['java-build'])
-        regression = jobs['production-regression']
-        self.assertIn('needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk]', regression)
-        self.assertIn("needs.linux-native.result == 'success'", regression)
-        self.assertNotIn('needs.native-sanitizers', regression)
+        shared = {'change-scope', 'linux-native', 'iceberg-sdk', 'meta-runtime'}
+        for job, required in [('java-build', shared),
+                              ('production-regression', shared | {'production-image', 'python-sdk'})]:
+            body = jobs[job]
+            dependencies = re.search(r'^    needs: \[(.+)\]$', body, re.MULTILINE).group(1)
+            self.assertEqual({name.strip() for name in dependencies.split(',')}, required)
+            self.assertIn('uses: ./.github/actions/restore-meta-server', body)
+            for field in ('artifact', 'sha256'):
+                self.assertIn(field + ': ${{ needs.meta-runtime.outputs.' + field + ' }}', body)
+            if job == 'production-regression':
+                for name in required - {'change-scope'}:
+                    self.assertIn(f"needs.{name}.result == 'success'", body)
         self.assertIn("'native-build', 'native-sanitizers'", jobs['validation'])
 
     def test_failed_daily_java_reports_are_retained_without_weakening_gate(self):
@@ -1204,35 +1186,17 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.workflow = (ROOT / '.github/workflows/ci.yml').read_text()
 
     def test_owner_mixed_dataset_methods_run_once_on_the_frozen_image(self):
-        # Surefire rewrites TEST-<suite>.xml for each Maven invocation. Keep
-        # independent mapped methods in a single class selector, not separate runs.
+        # Derive the required cases from the actual feature ledger. Java checks source ownership.
+        ledger = runpy.run_path(str(SCRIPTS / "record-feature-acceptance.py"))
+        suite = "IndependentMixedPhysicalDatasetE2ETest"
+        methods = {row[3] for row in ledger["FEATURES"] if row[2] == suite}
+        self.assertTrue(methods)
         section = self.workflow.split("      - name: Run isolated Native runtime owner E2E", 1)[1]
         section = section.split("      - name: Record owner image feature evidence", 1)[0]
-        suite = "IndependentMixedPhysicalDatasetE2ETest"
-        methods = (
-            "exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses",
-            "exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses",
-            "threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs",
-            "threeFormatMaterializationRetainsTheOriginalSelections",
-            "threeFormatGroupedMaterializationUsesRetainedShuffleProducers",
-        )
-        selectors = re.findall(r"'(IndependentMixedPhysicalDatasetE2ETest#[^']+)'", section)
+        selectors = re.findall(r"'" + suite + r"#([^']+)'", section)
         self.assertEqual(len(selectors), 1)
-        self.assertCountEqual(selectors[0].split("#", 1)[1].split("+"), methods)
-        self.assertEqual(section.count(suite), 1)
-        for flag in ('-Dtest="$suite"', '-DfailIfNoTests=true', '-Dsurefire.failIfNoSpecifiedTests=true',
-                     '-Dpangrova.e2e.local.source-commit="$GITHUB_SHA"',
-                     '-Dpangrova.e2e.local.image-provenance="$PANGROVA_LOCAL_STAGE/image-provenance.properties"',
-                     '-Dpangrova.e2e.dataset.python="$PANGROVA_TESTED_PYTHON"',
-                     '-Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image-owner"'):
-            self.assertIn(flag, section)
-        source = (ROOT / "pangrova-testing/pangrova-testing-integration-tests/src/test/java/"
-                  "org/pangrova/testing/integration/e2e/speculation" / (suite + ".java")).read_text()
-        for method in methods:
-            self.assertRegex(source, r"@Test\s+void " + re.escape(method) + r"\(")
-        ledger = (SCRIPTS / "record-feature-acceptance.py").read_text()
-        for method in methods:
-            self.assertIn('"' + method + '"', ledger)
+        self.assertCountEqual(selectors[0].split("+"), methods)
+        self.assertIn('-Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image-owner"', section)
 
     def test_golden_and_wiring_tests_stay_in_selected_maven_suites(self):
         pom = ET.parse(ROOT / 'pom.xml')
@@ -1296,7 +1260,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         program = textwrap.dedent(final_job.split("python3 - <<'PY'\n", 1)[1].rsplit('          PY', 1)[0])
         jobs = {name: {'result': 'success'} for name in
                 ['change-scope', 'lint', 'website', 'lance-sdk',
-                 'iceberg-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
+                 'iceberg-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers', 'meta-runtime',
                  'production-image', 'production-regression',
                  'tpc-contracts', 'python-sdk']}
         jobs['change-scope']['outputs'] = {'runtime': runtime, 'tpc': tpc, 'website': website,
@@ -1380,16 +1344,19 @@ class WorkflowPolicyTest(unittest.TestCase):
     def test_metastore_uses_one_fresh_target_for_qualification_and_interop(self):
         workflow = (WORKFLOWS / 'metastore-qualification.yml').read_text()
         workflow = workflow.split('  storage:\n', 1)[1].split('  platform:\n', 1)[0]
-        self.assertEqual(workflow.count('rustup toolchain install'), 1)
-        self.assertEqual(workflow.count('cargo build --manifest-path'), 1)
-        self.assertIn('test ! -e "$CARGO_TARGET_DIR"', workflow)
+        build = (SCRIPTS / 'build-ci-metaserver.sh').read_text()
+        self.assertEqual(build.count('rustup toolchain install'), 1)
+        self.assertEqual(build.count('cargo build --manifest-path'), 1)
+        self.assertIn('test ! -e "$CARGO_TARGET_DIR"', build)
+        self.assertIn('verify-build-provenance.py" cli-run', build)
         self.assertEqual(workflow.count('--lib --no-fail-fast'), 1)
+        self.assertIn('record-g6.py --require-native', workflow)
         self.assertIn("--bins --test '*' --no-fail-fast", workflow)
-        self.assertNotIn('cargo fmt --all -- --check', workflow)
-        self.assertNotIn('cargo clippy', workflow)
         self.assertIn("PANGROVA_REQUIRE_META_INTEROP: '1'", workflow)
-        self.assertIn('-Dpangrova.meta.server.bin="$CARGO_TARGET_DIR/debug/meta-server"', workflow)
-        self.assertLess(workflow.index('verify-build-provenance.py" cli-run'), workflow.index('mvn -B -pl'))
+        self.assertEqual(workflow.count('build-ci-metaserver.sh'), 1)
+        self.assertLess(workflow.index('build-ci-metaserver.sh'), workflow.index('qualify-metastore-authority.py'))
+        self.assertIn("STORAGE: ${{ needs.select.outputs.storage }}", workflow)
+        self.assertIn("AUTHORITY: ${{ needs.select.outputs.authority }}", workflow)
 
     def test_website_changes_require_the_shared_site_build_without_deployment(self):
         for name in ('website/src/pages/home.tsx', 'docs/index.md', '.github/actions/verify-website/action.yml',
@@ -1426,7 +1393,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertTrue(scope.needs_tooling(['.github/workflows/ci.yml']))
 
     def test_selected_checks_cannot_fail_cancel_or_disappear(self):
-        for name in ['iceberg-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
+        for name in ['iceberg-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers', 'meta-runtime',
                      'production-image', 'production-regression']:
             for outcome in ['failure', 'cancelled', 'skipped']:
                 with self.subTest(name=name, outcome=outcome):

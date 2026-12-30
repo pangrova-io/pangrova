@@ -24,12 +24,15 @@ in the Rust workspace for formatting and lint diagnostics. Run
 
 ## Integration
 
-Reuse evidence when source, dependencies, configuration, environment and
-selection match. On failure, keep the first relevant error and reproduce the
-smallest failing path. Rerun affected checks after the fix. Avoid polling CI
-or rebuilding an unchanged candidate. Keep the [final checks](ci-gates.md)
-bound to the revision being accepted. Report business cutover, removal of
-obsolete code and dependencies, and production acceptance separately. Verify
+Reuse setup through a private environment file. Record the revision, inputs,
+toolchain, selected cases, exit status and log location once. Reuse results
+when source, dependencies, configuration, environment and selection match.
+Avoid polling CI. For a failed command keep its exit status and full log.
+Start with `python3 -B .pangrova/scripts/ci_failure_summary.py "$log"`, then
+inspect the relevant lines and rerun only the affected path after a fix.
+
+Bind [final checks](ci-gates.md) to the accepted revision. Report business
+cutover, removal of obsolete code and dependencies, and production acceptance separately. Verify
 real callers and runtime dependencies before declaring a backend retired.
 
 Use the publication manifest and sidebar for new public pages. Keep temporary

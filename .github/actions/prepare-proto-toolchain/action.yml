@@ -50,7 +50,7 @@ runs:
         stamp="protoc/$PROTO_VERSION/pangrova-toolchain.sha256"
         if [[ "$CACHE_HIT" == true ]]; then
           # A restored artifact must still be the exact bytes from the earlier verified cache.
-          (cd "$PROTO_REPO" && test -s "$stamp" && sha256sum --check --strict "$stamp")
+          (cd "$PROTO_REPO" && test -s "$stamp" && shasum -a 256 --check --strict "$stamp")
         fi
         # Preserve the original pinned Maven resolver, its checksums and exact --version.
         bash "$GITHUB_WORKSPACE/.pangrova/scripts/proto-descriptor-diff.sh" --prepare-only
@@ -60,7 +60,7 @@ runs:
             shopt -s nullglob
             executables=(protoc/"$PROTO_VERSION"/protoc-"$PROTO_VERSION"-*.exe)
             [[ ${#executables[@]} -ge 1 ]]
-            sha256sum -- "${executables[@]}" "protobuf-java/$PROTO_VERSION/protobuf-java-$PROTO_VERSION.jar" > "$stamp"
+            shasum -a 256 -- "${executables[@]}" "protobuf-java/$PROTO_VERSION/protobuf-java-$PROTO_VERSION.jar" > "$stamp"
           )
         fi
         # Callers save only after the independent binary and semantic descriptor gates pass.
