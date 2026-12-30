@@ -172,6 +172,16 @@ pub(super) async fn read(
         request.absolute_deadline,
         "exact publication deadline",
     )?)?;
+    if let Some(selector) = request.schedule_selector {
+        if !request.tenant.is_empty() || !request.principal.is_empty()
+            || request.expected_authorization_revision != 0 || request.minimum_publication_revision != 0
+            || request.history.is_some() || !request.reader_intent.is_empty()
+            || target.scope_id != meta_protocol::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE
+        {
+            return Err(invalid("private materialization schedule selector"));
+        }
+        return read_schedule(service, certificate, target, absolute, selector).await;
+    }
     let reader = if request.reader_intent.is_empty() {
         None
     } else {
@@ -275,6 +285,67 @@ pub(super) async fn read(
     .await
     .unwrap_or_else(|error| wire::ReadMaterializationPublicationsResponse {
         result: Some(Reply::Unavailable(failure(error))),
+    });
+    Ok(Response::new(response))
+}
+
+async fn read_schedule(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    target: meta_protocol::command::MetaScopeRoute,
+    absolute: meta_protocol::command::InstantValue,
+    selector: wire::MaterializationScheduleSelector,
+) -> Result<Response<wire::ReadMaterializationPublicationsResponse>, Status> {
+    use meta_protocol::source::materialization::MaterializationScheduleQuery;
+    let query = MaterializationScheduleQuery {
+        holder: crate::registry::fence(required(selector.holder, "schedule holder")?)?,
+        epoch: required(selector.epoch, "maintenance epoch")?,
+        after: selector.after,
+        limit: required(selector.limit, "schedule limit")?,
+    };
+    query.validate().map_err(|_| invalid("materialization schedule interval"))?;
+    let response = async {
+        let deadline = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        let read = service.root.read_materialization_schedule_page(
+            target, query.clone(), certificate, deadline, service.clock.clone(),
+        ).await?;
+        let response = wire::ReadMaterializationPublicationsResponse {
+            result: Some(Reply::SchedulePage(wire::MaterializationSchedulePage {
+                route: Some(wire_route(read.route)),
+                applied: Some(wire_log(read.applied)),
+                observed_at: Some(wire_time(read.observed)),
+                observation_expires_at: Some(wire_time(read.expires_at)),
+                holder: Some(crate::registry::wire_coordinator_fence(query.holder)),
+                epoch: Some(query.epoch),
+                after: query.after,
+                last_visited: read.value.last_visited,
+                complete: read.value.complete,
+                authorization_revision: read.value.authorization_revision,
+                rows: read.value.rows.into_iter().map(|row| wire::MaterializationDueSchedule {
+                    tenant: row.owner.tenant, principal: row.owner.principal,
+                    catalog: row.name.catalog, schema: row.name.schema, name: row.name.table,
+                    catalog_incarnation: row.catalog_incarnation, catalog_revision: row.catalog_revision,
+                    dynamic_table: row.dynamic_table, target_lag_ms: row.target_lag_ms,
+                    original: Some(wire::ScheduledMaterializationSelection {
+                        incarnation: row.run.incarnation.to_vec(),
+                        occurrence: Some(wire_time(row.run.occurrence)),
+                        occurrence_sha256: row.run.occurrence_sha256.to_vec(),
+                        definition_revision: row.run.definition_revision,
+                        object_epoch: row.run.object_epoch,
+                        generation: row.run.generation.to_vec(),
+                        schedule_version: row.run.schedule_version,
+                        authorization_revision: row.run.authorization_revision,
+                    }),
+                }).collect(),
+            })),
+        };
+        if prost::Message::encoded_len(&response) > SEMANTIC_RESPONSE_BYTES {
+            return Err(ReadFailure::Unavailable);
+        }
+        read.publication.check(service.clock.as_ref())?;
+        Ok(response)
+    }.await.unwrap_or_else(|e| wire::ReadMaterializationPublicationsResponse {
+        result: Some(Reply::Unavailable(failure(e))),
     });
     Ok(Response::new(response))
 }

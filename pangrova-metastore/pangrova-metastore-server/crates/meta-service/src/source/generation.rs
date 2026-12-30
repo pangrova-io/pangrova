@@ -17,6 +17,8 @@ pub(super) async fn read(
     use meta_protocol::source::generation::Position;
     use wire::read_generation_request::Selector;
     let query = match required(request.selector.clone(), "generation selection")? {
+        Selector::GeneratedReader(bytes) => Query::Reader(Box::new(meta_protocol::source::generation::reader::Selection::decode(&bytes)
+            .map_err(|_| invalid("invalid foreground generated reader"))?)),
         Selector::AppendTarget(a) => Query::AppendTarget {
             tenant: a.tenant,
             origin: meta_protocol::source::generation::append::Origin {
@@ -112,6 +114,7 @@ pub(super) async fn read(
             observation_expires_at: Some(wire_time(v.expires_at)),
             original: v.value.original,
             generated_source_hold: v.value.generated_hold,
+            generated_publication: v.value.generated_publication,
             multipart: v.value.multipart.map(|(state, reserved_bytes, etags)| {
                 wire::GenerationMultipartReceipts {
                     state,

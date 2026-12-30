@@ -157,7 +157,7 @@ pub(super) fn plan(
     }
     let mut updates = vec![];
     if value.completed.is_some()
-        && input.execution_kind == "EXPORT"
+        && input.recoverable_publication()
         && input.initial_pages().len() == input.pages.len()
     {
         use meta_protocol::source::generation::evidence::Reported;

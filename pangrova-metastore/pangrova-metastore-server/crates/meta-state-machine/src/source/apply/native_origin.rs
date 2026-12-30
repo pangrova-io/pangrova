@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Only a current, signed independent observer can obtain this admin-frozen,
+//! finite origin inventory. Neither stage issues an external write or installs authority.
+use super::*;
+use meta_protocol::{
+    command::InstantValue,
+    managed::origin::{
+        observation::{NativeOriginInspection, ObservationQuery, OriginalObservation},
+        InstallNativeProofPolicy, NativeProofPolicyInstallAction as Action,
+    },
+    root::genesis::{RootGenesisCommitment, ROOT_GENESIS_KEY},
+    source::transport::SourceTransportActor,
+};
+
+fn raw_actor(
+    selected: &mut Selected<'_, '_>,
+    cert: [u8; 32],
+) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let g = selected.generation;
+    let Some(raw) = selected.get(directory::actor_enrollment_key(g, cert).map_err(err)?)? else {
+        return Ok(None);
+    };
+    let (revision, actor) = RootActorEnrollment::decode(&raw).map_err(err)?;
+    prior(revision, selected.previous)?;
+    if !actor.active || actor.certificate_sha256 != cert {
+        return Ok(None);
+    }
+    let process = RootActorProcess::for_actor(&actor).map_err(err)?;
+    let Some(other) = selected.get(process.key(g).map_err(err)?)? else {
+        return Ok(None);
+    };
+    let (pr, p) = RootActorProcess::decode(&other).map_err(err)?;
+    prior(pr, selected.previous)?;
+    if pr != revision || p != process {
+        return Ok(None);
+    }
+    Ok(Some((raw, other)))
+}
+
+fn verify_reserved(
+    selected: &mut Selected<'_, '_>,
+    original: &InstallNativeProofPolicy,
+    target: &MetaScopeRoute,
+    now: InstantValue,
+    crypto: &rustls::crypto::CryptoProvider,
+) -> io::Result<bool> {
+    let Some(origin) = original.read_original_plan() else {
+        return Ok(false);
+    };
+    let policy = &original.qualification;
+    let Some((root, _)) = selected.active_route(ROOT_DIRECTORY_SCOPE)? else {
+        return Ok(false);
+    };
+    let Some((registry, _)) = selected.active_route(coordinator::COORDINATOR_REGISTRY_SCOPE)?
+    else {
+        return Ok(false);
+    };
+    let Some((source, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
+        return Ok(false);
+    };
+    if source != *target || root != policy.body.root_route || source != policy.body.source_route {
+        return Ok(false);
+    }
+    let Some((scope, _)) = crate::source::selected_source_policy(selected, target, now, crypto)?
+    else {
+        return Ok(false);
+    };
+    let Some(marker) = selected.get_family(Family::HardState, ROOT_GENESIS_KEY.to_vec())? else {
+        return Ok(false);
+    };
+    let marker = RootGenesisCommitment::decode(&marker).map_err(err)?;
+    if marker
+        .retention_released
+        .as_ref()
+        .is_none_or(|r| !r.released_at.at_or_before(selected.applied))
+    {
+        return Ok(false);
+    }
+    let Some((admin, ap)) = raw_actor(selected, original.administrator_certificate_sha256)? else {
+        return Ok(false);
+    };
+    let Some((w, wp)) = raw_actor(selected, policy.body.writer.certificate_sha256)? else {
+        return Ok(false);
+    };
+    let Some((o, op)) = raw_actor(selected, policy.body.observer.certificate_sha256)? else {
+        return Ok(false);
+    };
+    if original.administrator_certificate_sha256 == policy.body.observer.certificate_sha256
+        || original.administrator_certificate_sha256 == policy.body.writer.certificate_sha256
+    {
+        return Ok(false);
+    }
+    let (ar, admin_row) = RootActorEnrollment::decode(&admin).map_err(err)?;
+    let (_, writer) = RootActorEnrollment::decode(&w).map_err(err)?;
+    let (_, observer) = RootActorEnrollment::decode(&o).map_err(err)?;
+    if ar != original.administrator_enrollment_revision
+        || admin_row.process_incarnation == observer.process_incarnation
+        || admin_row.process_incarnation == writer.process_incarnation
+        || admin_row.allowed_scopes.as_slice() != [ROOT_DIRECTORY_SCOPE.to_vec()]
+        || SourceTransportActor::from_selected(
+            &RootActorRole::Administrator,
+            root.clone(),
+            root.clone(),
+            target,
+            original.administrator_certificate_sha256,
+            &admin,
+            &ap,
+            selected.applied,
+        )
+        .is_err()
+        || policy
+            .verify(crypto, marker.operator_signer_sha256, &scope, &root, target)
+            .is_err()
+        || origin
+            .verify_signatures(
+                policy,
+                scope.maximum_records,
+                crypto,
+                marker.operator_signer_sha256,
+                scope.native_release_signer_sha256,
+            )
+            .is_err()
+        || policy
+            .body
+            .require_actors(&root, &registry, target, (&w, &wp), (&o, &op))
+            .is_err()
+    {
+        return Ok(false);
+    }
+    Ok(!selected.exhausted)
+}
+
+fn stored(s: &mut Selected<'_, '_>) -> io::Result<Option<NativeOriginInspection>> {
+    let key = published::native_origin_inspection_key(s.generation).map_err(err)?;
+    match s.table_cell::<SourceCell>(key)? {
+        Some((revision, SourceCell::NativeOriginInspection(v)))
+            if revision == v.current_revision() =>
+        {
+            Ok(Some(*v))
+        }
+        Some(_) => Err(err("invalid native origin inspection record")),
+        None => Ok(None),
+    }
+}
+
+pub(in crate::source) fn authorize(
+    s: &mut Selected<'_, '_>,
+    i: &InstallNativeProofPolicy,
+    target: &MetaScopeRoute,
+    now: InstantValue,
+    crypto: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SourceAuthorization>> {
+    let grant = match &i.action {
+        Action::ReserveOriginalObservation { .. } => {
+            if verify_reserved(s, i, target, now, crypto)? {
+                Some(SourceAuthorization { expires_at: None })
+            } else {
+                None
+            }
+        }
+        Action::WitnessOriginalBytes { .. } => {
+            let Some(row) = stored(s)? else {
+                return Ok(None);
+            };
+            // A previously witnessed, identical operation may resolve its original receipt while live.
+            let mut pending = row.clone();
+            pending.witnessed_at = None;
+            if now >= row.valid_through
+                || pending.require_witness(i).is_err()
+                || !verify_reserved(s, &row.original, target, now, crypto)?
+            {
+                return Ok(None);
+            }
+            Some(SourceAuthorization {
+                expires_at: Some(row.valid_through),
+            })
+        }
+        _ => None,
+    };
+    Ok(grant)
+}
+
+impl Transition<'_> {
+    pub(super) fn inspect_native_origin(
+        &mut self,
+        s: &mut Selected<'_, '_>,
+        i: &InstallNativeProofPolicy,
+    ) -> Result<Mutation, PlanError> {
+        let cmd = self.cmd;
+        if authorize(s, i, &cmd.route, cmd.observed_at, self.provider)?.is_none() {
+            return Err(PlanError::Denied);
+        }
+        if let Some(replay) = self.admit_ddl(s)? {
+            return Ok(replay);
+        }
+        let conflict = || PlanError::Rejected(SourceAuthorityRejection::Conflict);
+        let value = match &i.action {
+            Action::ReserveOriginalObservation { .. } => {
+                let now = cmd.observed_at;
+                if cmd.absolute_deadline <= now
+                    || cmd
+                        .absolute_deadline
+                        .epoch_second
+                        .saturating_sub(now.epoch_second)
+                        > 600
+                    || stored(s)?.is_some_and(|old| old.valid_through > now)
+                {
+                    return Err(conflict());
+                }
+                NativeOriginInspection {
+                    original: i.clone(),
+                    reserved_at: self.applied,
+                    valid_through: cmd.absolute_deadline,
+                    witnessed_at: None,
+                }
+            }
+            Action::WitnessOriginalBytes { .. } => {
+                let mut row = stored(s)?.ok_or_else(conflict)?;
+                row.require_witness(i).map_err(|_| conflict())?;
+                row.witnessed_at = Some(self.applied);
+                row
+            }
+            _ => return Err(PlanError::Denied),
+        };
+        if s.exhausted {
+            return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+        }
+        let cell = SourceCell::NativeOriginInspection(Box::new(value));
+        Ok(Mutation {
+            changes: vec![Change::Put(
+                cell.key(s.generation).map_err(err)?,
+                cell.encode(self.applied.index).map_err(err)?,
+            )],
+            entered_now: false,
+            receipt: SourceAuthorityReceipt {
+                operation_id: cmd.operation_id.clone(),
+                intent_sha256: cmd.intent_sha256,
+                absolute_deadline: cmd.absolute_deadline,
+                applied_revision: self.applied.index,
+                outcome: SourceOutcome::NativeOriginInspection(
+                    i.inspection_operation()
+                        .map_err(err)?
+                        .ok_or(PlanError::Denied)?,
+                ),
+            },
+        })
+    }
+}
+
+pub fn read_native_origin_observation(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: PersistedLogId,
+    target: &MetaScopeRoute,
+    query: &ObservationQuery,
+    transport: &SourceTransportActor,
+    now: InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+    crypto: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<OriginalObservation>> {
+    let mut s = Selected::at_prior(view, g, applied, membership, limits);
+    let Some(lease) =
+        crate::source::read::selected_reader_deadline(&mut s, target, transport, now)?
+    else {
+        return Ok(None);
+    };
+    let Some(row) = stored(&mut s)? else {
+        return Ok(None);
+    };
+    let actor = &row.original.qualification.body.observer;
+    if transport.certificate_sha256 != actor.certificate_sha256
+        || transport.enrollment_revision != actor.enrollment_revision
+        || transport.permanent_process_sha256 != actor.permanent_process_sha256
+        || now >= row.valid_through
+        || row.witnessed_at.is_some()
+        || row.reserved_at.index != query.revision
+        || row.original.inspection_operation().map_err(err)? != Some(query.reservation)
+        || !verify_reserved(&mut s, &row.original, target, now, crypto)?
+        || s.exhausted
+    {
+        return Ok(None);
+    }
+    Ok(Some(OriginalObservation {
+        exact: row.original.inspection_wire().map_err(err)?,
+        valid_through: lease.min(row.valid_through),
+    }))
+}

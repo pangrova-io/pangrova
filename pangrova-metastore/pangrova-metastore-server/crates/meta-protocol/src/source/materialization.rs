@@ -16,6 +16,8 @@ use crate::{
 
 mod schedule;
 pub use schedule::*;
+mod schedule_page;
+pub use schedule_page::*;
 mod reader;
 pub use reader::*;
 mod claim;

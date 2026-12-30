@@ -1,0 +1,197 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.client.query.SubmitQueryRequest;
+import org.pangrova.metastore.client.MaterializationDefinitionClient;
+import org.pangrova.metastore.client.MaterializationScheduleReader.Due;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec;
+import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.dispatch.StatementExecutionContext;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledMaterializationRefresh;
+import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+
+/** One original Meta-selected occurrence and one real, charged refresh execution. */
+final class MetaScheduledMaterializationRun implements ScheduledMaterializationRefresh {
+    private final Due due;
+    private final CoordinatorProcessFence holder;
+    private final Runnable currentHolder;
+    private final Instant observationExpiry;
+    private final Instant executionDeadline;
+    private final String statement;
+    private final QuerySession session;
+    private final MetaRefreshAdmission refresh = new MetaRefreshAdmission();
+    private final AtomicReference<String> seed = new AtomicReference<>();
+    private volatile MetaQueryJournalPublisher.ScheduledEvent accepted;
+
+    MetaScheduledMaterializationRun(Due due, CoordinatorProcessFence holder, Runnable currentHolder,
+            Instant observationExpiry, Instant executionDeadline, ExecutionTraceContextFactory traces) {
+        this.due = Objects.requireNonNull(due);
+        this.holder = Objects.requireNonNull(holder);
+        this.currentHolder = Objects.requireNonNull(currentHolder);
+        this.observationExpiry = Objects.requireNonNull(observationExpiry);
+        this.executionDeadline = Objects.requireNonNull(executionDeadline);
+        if (holder.getGeneration() != origin().term().holderGeneration()
+                || holder.getToken() != origin().term().holderToken() || !Instant.now().isBefore(executionDeadline)) {
+            throw denied();
+        }
+        String name = String.join(".", List.of(identifier(due.name().catalog()), identifier(due.name().schema()),
+                identifier(due.name().table())));
+        statement = due.dynamicTable() ? "ALTER DYNAMIC TABLE " + name + " REFRESH"
+                : "REFRESH MATERIALIZED VIEW " + name;
+        // Like the existing maintenance query issuer, the selected original
+        // creator is the principal. An external group claim is never invented;
+        // the existing refresh path independently checks the original groups.
+        var user = new UserIdentity(due.principal(), Set.of(), Map.of(), Instant.now());
+        session = new QuerySession(queryId(), Map.of(), user, due.tenant(), Optional.empty(), traces.capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false, OptionalLong.empty(),
+                Optional.empty(), Optional.empty(), Optional.empty());
+    }
+
+    private static String identifier(String value) {
+        if (value.isBlank() || value.indexOf(0) >= 0 || value.length() > 256) throw denied();
+        return "\"" + value.replace("\"", "\"\"") + "\"";
+    }
+
+    private static SecurityException denied() {
+        return new SecurityException("Scheduled materialization changed its original authority");
+    }
+
+    static Optional<MetaScheduledMaterializationRun> from(StatementExecutionContext context) {
+        return context.stateMachine().scheduledMaterializationRefresh().map(MetaScheduledMaterializationRun.class::cast);
+    }
+
+    @Override public String queryId() { return due.original().queryId(); }
+    @Override public String tenantId() { return due.tenant(); }
+    @Override public String principal() { return due.principal(); }
+    UserIdentity user() { return session.userIdentity(); }
+
+    SourceIssuerIntentCodec.ScheduledMaterialization origin() { return due.original(); }
+    SourceIssuerIntentCodec.Owner subject() { return new SourceIssuerIntentCodec.Owner(due.tenant(), due.principal()); }
+    CoordinatorProcessFence holder() { return holder; }
+    Instant observationExpiry() { return observationExpiry; }
+    Instant executionDeadline() { return executionDeadline; }
+    String rawRequest() { return QueryRequestFingerprint.request(new SubmitQueryRequest(statement, Map.of())); }
+    String scopedRequestFingerprint() {
+        return SourceIssuerIntentCodec.scopedRequestCommitment(subject(), origin(), rawRequest());
+    }
+
+    void requireHolder() {
+        if (!Instant.now().isBefore(executionDeadline)) throw denied();
+        currentHolder.run();
+    }
+
+    void requireOriginal(String queryId, String sql, QuerySession actual) {
+        if (!queryId().equals(queryId) || !statement.equals(sql)
+                || !session.withTraceContext(actual.traceContext()).equals(actual)) throw denied();
+        requireHolder();
+    }
+
+    synchronized void bind(MetaQueryJournalPublisher.ScheduledEvent event) {
+        if (accepted != null || !event.initial().owner().anchor().executionId().equals(queryId())
+                || !event.initial().subject().equals(subject()) || !event.issuer().owner().equals(subject())
+                || !event.admission().original().origin().equals(origin())
+                || !event.admission().original().query().equals(queryId())
+                || !event.request().idempotencyKeyDigest().equals(origin().key())
+                || !event.request().requestFingerprint().equals(scopedRequestFingerprint())) throw denied();
+        accepted = event;
+    }
+
+    MetaQueryJournalPublisher.InitialQueryEvent original(StatementExecutionContext context) {
+        var event = Objects.requireNonNull(accepted, "Missing original scheduled refresh acceptance");
+        var state = context.stateMachine();
+        var queued = state.journalEvent(QueryState.QUEUED, () -> { throw denied(); });
+        if (!queryId().equals(context.queryId()) || !state.getSql().equals(statement)
+                || !context.session().userIdentity().equals(session.userIdentity())
+                || !context.session().tenantId().equals(due.tenant())
+                || !state.journalGrant().equals(event.initial().owner().anchor())
+                || !state.journalAcceptanceSha256(queued).equals(event.initial().acceptanceSha256())) {
+            throw denied();
+        }
+        requireHolder();
+        return event.initial();
+    }
+
+    MetaQueryJournalPublisher.InitialQueryEvent binding() {
+        return Objects.requireNonNull(accepted, "Missing original scheduled refresh acceptance").initial();
+    }
+
+    MaterializationDefinitionClient.Intent refresh() {
+        var value = refresh.get();
+        if (value == null) throw denied();
+        return value;
+    }
+
+    void attest(CoordinatorMetaRuntime runtime, MaterializationDefinitionClient.Intent intent,
+            Instant expires, MetaCallDeadline workflow) {
+        requireHolder();
+        var event = Objects.requireNonNull(accepted, "Missing original scheduled refresh acceptance");
+        if (!intent.owner().equals(event.initial().owner())
+                || !intent.acceptanceSha256().equals(event.initial().acceptanceSha256())
+                || !intent.scope().tenant().equals(due.tenant()) || !intent.scope().principal().equals(due.principal())
+                || intent.scope().authorizationRevision() != origin().authorizationRevision()
+                || !intent.name().equals(due.name()) || !intent.catalogIncarnation().equals(due.catalogIncarnation())
+                || intent.catalogRevision() != due.catalogRevision() || !intent.incarnation().equals(origin().incarnation())
+                || intent.dynamicTable() != due.dynamicTable() || intent.epoch() != Math.incrementExact(origin().objectEpoch())) {
+            throw denied();
+        }
+        workflow.limit(expires);
+        if (intent.operation() instanceof MaterializationDefinitionClient.Seed) {
+            if (!seed.compareAndSet(null, intent.statementSha256())) throw denied();
+            var client = runtime.sourceIssuerAuthority();
+            var current = client.currentIssuerActor(expires, workflow);
+            if (!client.requireIssuerActor(subject(), current, workflow).equals(event.issuer())) throw denied();
+            var selected = client.readAdmission(event.admission().original(), event.originalDeadline(), expires, workflow);
+            if (!(selected instanceof SourceIssuerAuthorityClient.VerifiedAdmission verified)
+                    || !verified.admission().equals(event.admission())) throw denied();
+            verified.requireLive(workflow);
+            var result = client.issueSubject(event.issuer(), verified, event.admission().admittedAt(), expires,
+                    intent.statementSha256(), expires, workflow);
+            if (!(result instanceof SourceIssuerAuthorityClient.SubjectCommitted)) throw denied();
+        } else if (intent.operation() instanceof MaterializationDefinitionClient.Refresh) {
+            refresh.freeze(intent, () -> {
+                if (!intent.statementSha256().equals(seed.get())) throw denied();
+                requireHolder();
+                var result = runtime.materializationAuthority().freeze(intent, expires, workflow);
+                workflow.requireLive();
+                return result;
+            });
+        } else {
+            throw denied();
+        }
+    }
+
+    SourceIssuerIntentCodec.Issuer attestWriteQuality(CoordinatorMetaRuntime runtime,
+            org.pangrova.metastore.client.WriteQualityRules.Original gate, Instant expires, MetaCallDeadline workflow) {
+        requireHolder();
+        var event = Objects.requireNonNull(accepted, "Missing original scheduled materialization acceptance");
+        refresh().requireWriteTarget(gate);
+        var client = runtime.sourceIssuerAuthority();
+        var current = client.currentIssuerActor(expires, workflow);
+        if (!client.requireIssuerActor(subject(), current, workflow).equals(event.issuer())) throw denied();
+        var selected = client.readAdmission(event.admission().original(), event.originalDeadline(), expires, workflow);
+        if (!(selected instanceof SourceIssuerAuthorityClient.VerifiedAdmission verified)
+                || !verified.admission().equals(event.admission())) throw denied();
+        verified.requireLive(workflow);
+        return event.issuer();
+    }
+
+    void submit(QueryManager queries) {
+        requireHolder();
+        queries.submitScheduledMaterializationQuery(queryId(), statement, session, this);
+    }
+}

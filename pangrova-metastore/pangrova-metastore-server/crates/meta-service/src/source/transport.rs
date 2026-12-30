@@ -64,6 +64,9 @@ const SQL_SESSION_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceSqlSession";
 const CATALOG_ACL_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSourceCatalogAcl";
+const ORIGIN_OBSERVER_REQUEST_BYTES: usize = 4096;
+const ORIGIN_OBSERVER_REPLY_BYTES: usize = 64 * 1024;
+const NATIVE_ORIGIN_OBSERVATION_PATH: &str = "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadNativeOriginObservation";
 const MANAGED_ICEBERG_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadManagedIcebergCatalog";
 pub(super) const MAX_MANAGED_ICEBERG_RESPONSE_BYTES: usize =
@@ -105,6 +108,7 @@ pub struct SourceAuthorityTransport<T: SourceRpc> {
     catalog_acl: SourceAuthorityServiceServer<T>,
     quality: SourceAuthorityServiceServer<T>,
     semantic: SourceAuthorityServiceServer<T>,
+    origin_observer: SourceAuthorityServiceServer<T>,
     managed_iceberg: SourceAuthorityServiceServer<T>,
     register: SourceAuthorityServiceServer<T>,
 }
@@ -120,6 +124,7 @@ impl<T: SourceRpc> Clone for SourceAuthorityTransport<T> {
             catalog_acl: self.catalog_acl.clone(),
             quality: self.quality.clone(),
             semantic: self.semantic.clone(),
+            origin_observer: self.origin_observer.clone(),
             managed_iceberg: self.managed_iceberg.clone(),
             register: self.register.clone(),
         }
@@ -156,6 +161,9 @@ impl<T: SourceRpc> SourceAuthorityTransport<T> {
             semantic: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(ORDINARY_BYTES)
                 .max_encoding_message_size(SEMANTIC_RESPONSE_BYTES),
+            origin_observer: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(ORIGIN_OBSERVER_REQUEST_BYTES)
+                .max_encoding_message_size(ORIGIN_OBSERVER_REPLY_BYTES),
             managed_iceberg: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(ORDINARY_BYTES)
                 .max_encoding_message_size(MAX_MANAGED_ICEBERG_RESPONSE_BYTES),
@@ -203,6 +211,7 @@ where
             | WRITE_QUALITY_READ_PATH
             | SCHEDULED_QUALITY_READ_PATH => &mut self.quality,
             INDEX_READ_PATH | MATERIALIZATION_READ_PATH | SEMANTIC_READ_PATH => &mut self.semantic,
+            NATIVE_ORIGIN_OBSERVATION_PATH => &mut self.origin_observer,
             MANAGED_ICEBERG_READ_PATH => &mut self.managed_iceberg,
             REGISTER_TASK_PATH => &mut self.register,
             _ => &mut self.source,

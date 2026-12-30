@@ -148,6 +148,7 @@ impl SourceSnapshotContext<'_, '_> {
                     | Record::Control(_)
                     | Record::Reported(_)
                     | Record::AppendPin(_)
+                    | Record::Reader(..)
             )
         {
             let key = row_key(g, &b.tenant, &b.job, 0).map_err(err)?;
@@ -208,6 +209,23 @@ impl SourceSnapshotContext<'_, '_> {
                     "generated source hold differs from original submission",
                 ));
             }
+            if let Record::Reader(reverse,h)=&row.record {
+                use meta_protocol::source::{generated, generation::evidence::publication_key,input::FrameTransferPhase};
+                let h=&**h;
+                let other=Cell{binding:b.clone(),record:Record::Reader(!reverse,Box::new(h.clone()))};
+                let Some(pair)=self.optional_record(other.key(g).map_err(err)?)? else{return Err(err("missing generated reader peer"))};
+                let Some(native)=self.optional_record(publication_key(g,&b.tenant,&b.job).map_err(err)?)? else{return Err(err("missing generated native publication"))};
+                let Some(source)=self.optional_record(generated::key(g,&h.work).map_err(err)?)? else{return Err(err("missing generated source publication"))};
+                let Record::AppendPin(pin)=&c.record else{return Err(err("invalid generated original source owner"))};
+                if pair.revision!=revision || !matches!(&pair.value, SourceRelativeValue::Source(SourceCell::Generation(v)) if **v==other)
+                    || h.source_publication_revision>=revision || native.revision!=h.native_publication_revision || source.revision!=h.source_publication_revision
+                    || pin.phase!=2 || pin.table!=h.request.uuid || pin.snapshot!=h.request.snapshot || pin.owner!=h.generation_owner || pin.metadata!=h.source_metadata
+                    || pin.origin.target!=h.request.target || !pin.origin.matches(&h.work)
+                    || !matches!(&native.value,SourceRelativeValue::Source(SourceCell::Generation(v)) if v.binding==*b && matches!(&v.record,Record::Published(p) if p.manifest==h.native_manifest && p.reports==h.reports && p.at==h.native_published_at))
+                    || !matches!(&source.value,SourceRelativeValue::Source(SourceCell::GeneratedPublication(v)) if v.work==h.work && v.published.is_some_and(|p|p.index==source.revision) && matches!(&v.phase,FrameTransferPhase::Verified{revision,..} if revision==&h.manifest))
+                    {return Err(err("foreign generated reader/source/Native publication"))}
+                return Ok(())
+            }
             if matches!(&row.record, Record::AppendPin(_)) {
                 return Ok(());
             }
@@ -221,7 +239,7 @@ impl SourceSnapshotContext<'_, '_> {
             if r.created != input.created
                 || r.memory != input.memory
                 || usize::from(r.total) != input.pages.len()
-                || input.execution_kind != "EXPORT"
+                || !input.recoverable_publication()
                 || input.initial_pages().len() != input.pages.len()
             {
                 return Err(err("wrong generation publication candidate"));
@@ -296,7 +314,7 @@ impl SourceSnapshotContext<'_, '_> {
             }
             proof.verify(&l, &input).map_err(err)?;
             if proof.completed.is_some()
-                && input.execution_kind == "EXPORT"
+                && input.recoverable_publication()
                 && input.pages.len() == input.initial_pages().len()
             {
                 let SourceCell::Generation(index) =

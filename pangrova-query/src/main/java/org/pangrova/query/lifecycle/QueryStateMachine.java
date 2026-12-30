@@ -369,6 +369,11 @@ public class QueryStateMachine {
             return java.util.Optional.empty();
         }
 
+        default java.util.Optional<QueryJournalLifecyclePort.ScheduledMaterializationRefresh>
+                scheduledMaterializationRefresh() {
+            return java.util.Optional.empty();
+        }
+
         default String acceptanceSha256() {
             throw new IllegalStateException("Journal has no original admission commitment");
         }
@@ -378,6 +383,13 @@ public class QueryStateMachine {
     public java.util.Optional<QueryJournalLifecyclePort.ScheduledQualityRead> scheduledQualityRead() {
         var writer = journalPublisher;
         return writer == null ? java.util.Optional.empty() : writer.terminal().scheduledQualityRead();
+    }
+
+    /** A scheduled materialization binds its distinct original journal acceptance. */
+    public java.util.Optional<QueryJournalLifecyclePort.ScheduledMaterializationRefresh>
+            scheduledMaterializationRefresh() {
+        var writer = journalPublisher;
+        return writer == null ? java.util.Optional.empty() : writer.terminal().scheduledMaterializationRefresh();
     }
 
     private record JournalPublisher(ExecutionAnchor grant, java.util.function.Predicate<ExecutionAnchor> reserve,

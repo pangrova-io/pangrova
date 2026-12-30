@@ -17,7 +17,7 @@ import java.util.Optional;
 /** Frozen session defaults for one query. Later SET or close cannot alter an admitted query. */
 @Experimental
 @ThreadSafe
-public final class SqlSessionAdmission {
+public final class SqlSessionAdmission implements StatementAuthorityBinding {
     /** The original six immutable admission fields define equality, independent of execution progress. */
     private record Value(String queryId, SqlSessionState state, Map<String, String> effectiveProperties,
             Optional<ForegroundAuthenticationProof> foregroundProof, String rawRequestFingerprint,
@@ -58,6 +58,10 @@ public final class SqlSessionAdmission {
         value = new Value(queryId, state, Map.copyOf(SqlSessionProperties.copy(effectiveProperties)),
                 foregroundProof, rawRequestFingerprint, scopedRequestFingerprint);
     }
+
+    @Override public String tenantId() { return state().owner().tenantId(); }
+
+    @Override public String principal() { return state().owner().principal(); }
 
     public String queryId() { return value.queryId(); }
     public SqlSessionState state() { return value.state(); }

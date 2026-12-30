@@ -1765,6 +1765,40 @@ pub(crate) async fn read_quality_rules(
     Ok(result)
 }
 
+pub(crate) async fn read_native_origin_observation(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::managed::origin::observation::ObservationQuery,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::managed::origin::observation::OriginalObservation>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_native_origin_observation(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+                inner.crypto_provider()?,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
 pub(crate) async fn read_ordinary_iceberg_append(
     root: &ActualRaft,
     route: MetaScopeRoute,
@@ -1902,6 +1936,27 @@ pub(crate) async fn read_index_directory(
 }
 
 /// Select all data and grants from the same view and retain the shorter recovery floor.
+pub(crate) async fn read_materialization_schedule_page(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::source::materialization::MaterializationScheduleQuery,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::materialization::MaterializationSchedulePage>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root, route, certificate, deadline, clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_materialization_schedule_page(
+                view, selected.generation, applied, target, &query, actor, observed,
+                crate::codec::stored_from_library(&selected.applied.1), inner.apply_limits,
+            )
+        },
+    ).await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
 pub(crate) async fn read_materialization_publications(
     root: &ActualRaft,
     route: MetaScopeRoute,

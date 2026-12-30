@@ -39,6 +39,7 @@ pub(crate) async fn read_generation(
                 route,
                 crate::codec::stored_from_library(&selected.applied.1),
                 inner.apply_limits,
+                inner.crypto_provider()?,
             )
         },
     )

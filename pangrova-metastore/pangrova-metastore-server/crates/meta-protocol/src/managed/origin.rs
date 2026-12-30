@@ -4,6 +4,9 @@
 //! that prior historical names/UNKNOWN effects are absent. Actual selected
 //! root/source admin, provider original-version proof and complete original
 //! baseline verification MUST produce the first admitted source cell.
+#[cfg(feature = "bootstrap-signature")]
+pub mod physical;
+pub mod observation;
 use crate::{
     command::{framed, read_frame},
     index::pages::{DomainLeaf, MAX_PAGE_BYTES},
@@ -335,6 +338,9 @@ impl SignedNativeOriginalNamespaceProof {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NativeProofPolicyInstallAction {
+    /// Freeze actual signed inputs for read-only observation; no policy is installed.
+    ReserveOriginalObservation { origin: SignedNativeOriginalNamespaceProof },
+    WitnessOriginalBytes { reservation_sha256: Hash, reservation_revision: u64, physical_sha256: Hash },
     Initial {
         origin: SignedNativeOriginalNamespaceProof,
     },
@@ -360,6 +366,19 @@ impl InstallNativeProofPolicy {
         p.extend(self.administrator_enrollment_revision.to_be_bytes());
         self.qualification.append(p)?;
         match &self.action {
+            NativeProofPolicyInstallAction::ReserveOriginalObservation { origin } => {
+                p.push(3);
+                origin.append(p)?;
+            }
+            NativeProofPolicyInstallAction::WitnessOriginalBytes { reservation_sha256, reservation_revision, physical_sha256 } => {
+                nz(reservation_sha256)?;
+                nz(physical_sha256)?;
+                if *reservation_revision == 0 { return Err(CodecError::Bounds); }
+                p.push(4);
+                p.extend(reservation_sha256);
+                p.extend(reservation_revision.to_be_bytes());
+                p.extend(physical_sha256);
+            }
             NativeProofPolicyInstallAction::Initial { origin } => {
                 p.push(1);
                 origin.append(p)?;
@@ -382,6 +401,8 @@ impl InstallNativeProofPolicy {
         let administrator_enrollment_revision = r.u64()?;
         let qualification = SignedNativeProofPolicy::read(r)?;
         let action = match r.u8()? {
+            3 => NativeProofPolicyInstallAction::ReserveOriginalObservation { origin: SignedNativeOriginalNamespaceProof::read(r)? },
+            4 => NativeProofPolicyInstallAction::WitnessOriginalBytes { reservation_sha256: hash(r)?, reservation_revision: r.u64()?, physical_sha256: hash(r)? },
             1 => NativeProofPolicyInstallAction::Initial {
                 origin: SignedNativeOriginalNamespaceProof::read(r)?,
             },
@@ -613,6 +634,33 @@ mod tests {
             crate::source::publication::SourceAuthorityReceipt::decode(&raw, 64 * 1024).unwrap(),
             receipt
         );
+        // A real signed policy is not an installed proof when the operator
+        // merely authorizes an independent read of the frozen original set.
+        use crate::source::publication::{SourceCell, SourceIntent, SourceOutcome};
+        use observation::NativeOriginInspection;
+        let reserved=InstallNativeProofPolicy {
+            administrator_certificate_sha256:[20;32],administrator_enrollment_revision:1,
+            qualification:policy.clone(),action:NativeProofPolicyInstallAction::ReserveOriginalObservation {origin:origin.clone()},
+        };
+        let id=reserved.inspection_operation().unwrap().unwrap();
+        let expected=reserved.physical_commitment().unwrap();
+        let intent=SourceIntent::QualifyNativeProofPolicy(Box::new(reserved.clone()));
+        intent.require_ordinary_authority().unwrap();
+        assert_eq!(SourceIntent::decode_body(31,&intent.encode_body().unwrap()).unwrap(),intent);
+        assert!(intent.require_outcome(&receipt.outcome).is_err());
+        intent.require_outcome(&SourceOutcome::NativeOriginInspection(id)).unwrap();
+        let row=NativeOriginInspection {original:reserved.clone(),reserved_at:crate::storage::PersistedLogId{term:1,node_id:1,index:7},
+            valid_through:crate::command::InstantValue{epoch_second:600,nano:0},witnessed_at:None};
+        let stored=SourceCell::NativeOriginInspection(Box::new(row.clone()));
+        assert_eq!(SourceCell::decode(&stored.encode(7).unwrap()).unwrap(),(7,stored));
+        let mut witness=reserved.clone();
+        witness.action=NativeProofPolicyInstallAction::WitnessOriginalBytes {reservation_sha256:id,reservation_revision:7,physical_sha256:expected};
+        row.require_witness(&witness).unwrap();
+        assert_ne!(witness.inspection_operation().unwrap(),Some(id));
+        for (rev,physical) in [(8,expected),(7,[3;32])] {
+            witness.action=NativeProofPolicyInstallAction::WitnessOriginalBytes {reservation_sha256:id,reservation_revision:rev,physical_sha256:physical};
+            assert!(row.require_witness(&witness).is_err());
+        }
         // This is a cryptographic/codec test only; actual external roster and
         // original provider custody are not proved by these synthetic bytes.
     }

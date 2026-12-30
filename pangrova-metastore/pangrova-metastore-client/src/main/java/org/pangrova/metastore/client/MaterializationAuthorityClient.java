@@ -72,6 +72,13 @@ public final class MaterializationAuthorityClient {
         return readers;
     }
 
+    /** Bound to a current elected maintenance process; this does not grant a refresh. */
+    public MaterializationScheduleReader schedules(
+            org.pangrova.protocol.meta.v1.CoordinatorProcessFence holder, long epoch) {
+        return new MaterializationScheduleReader(channel, route, holder, epoch);
+    }
+
+
     public record Scope(String tenant, String principal, long authorizationRevision, long minimumPublicationRevision) {
         public Scope {
             identifier(tenant);

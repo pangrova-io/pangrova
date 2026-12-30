@@ -46,7 +46,13 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
     }
 
     /** The scheduler owns this evidence. The term alone is never proof of the submitted query. */
-    interface ScheduledQualityRead {
+    /** Only internal typed workflows may request a sessionless maintenance execution. */
+    interface InternalScheduledQuery { }
+
+    interface ScheduledMaterializationRefresh extends InternalScheduledQuery,
+            org.pangrova.query.api.session.StatementAuthorityBinding { }
+
+    interface ScheduledQualityRead extends InternalScheduledQuery {
         ScheduledQualityTerm term();
     }
 
@@ -54,6 +60,11 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
     default void queuedScheduledQuality(String queryId, String originalSql, QuerySession session,
             QueryStateMachine state, ExecutionAnchor anchor, ScheduledQualityRead read) {
         throw new UnsupportedOperationException("No durable scheduled quality admission");
+    }
+
+    default void queuedScheduledMaterialization(String queryId, String originalSql, QuerySession session,
+            QueryStateMachine state, ExecutionAnchor anchor, ScheduledMaterializationRefresh refresh) {
+        throw new UnsupportedOperationException("No durable scheduled materialization admission");
     }
 
     QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,

@@ -97,6 +97,7 @@ pub enum Intent {
     GeneratedAppend(Box<append::Build>),
     AppendHold(Box<append::Advance>),
     PrepareAppend(Box<super::planning::Prepare>),
+    GeneratedReader(Box<super::reader::Request>),
     Control(Box<control::Request>),
     Page(Box<Request>),
     Multipart(Box<Request>, Box<multipart::Mutation>),
@@ -108,6 +109,7 @@ pub enum Intent {
 impl Intent {
     pub fn transport_subject(&self) -> (crate::root::directory::RootActorRole, Hash, Option<u64>) {
         let owner = match self {
+            Self::GeneratedReader(v)=>&v.owner,
             Self::PrepareAppend(v) => {
                 return (
                     crate::root::directory::RootActorRole::Coordinator,
@@ -179,6 +181,7 @@ impl Intent {
                 v.append(p)?;
                 m.append(p)
             }
+            Self::GeneratedReader(v)=>{p.push(11);v.append(p)}
             Self::PrepareAppend(v) => {
                 p.push(10);
                 v.append(p)
@@ -203,6 +206,7 @@ impl Intent {
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
         let v = match r.u8()? {
+            11 => Self::GeneratedReader(Box::new(super::reader::Request::read(r)?)),
             10 => Self::PrepareAppend(Box::new(super::planning::Prepare::read(r)?)),
             9 => Self::AppendHold(Box::new(append::Advance::read(r)?)),
             8 => Self::GeneratedAppend(Box::new(append::Build::read(r)?)),

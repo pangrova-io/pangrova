@@ -80,6 +80,7 @@ final class MetaMaterializationSession {
     private static final int MAX_BYTES = 1024 * 1024;
     private final StatementExecutionContext context;
     private final MetaMaterializations config;
+    private final Optional<MetaScheduledMaterializationRun> scheduled;
     private final MetaQueryJournalPublisher.InitialQueryEvent binding;
     private final CoordinatorMetaCatalogAuthority.Access access;
     private final Scope scope;
@@ -88,7 +89,10 @@ final class MetaMaterializationSession {
     MetaMaterializationSession(StatementExecutionContext context, MetaMaterializations config) {
         this.context = context;
         this.config = config;
-        this.binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
+        this.scheduled = MetaScheduledMaterializationRun.from(context);
+        if (context.session().maintenanceStatementAuthority().orElse(null) != scheduled.orElse(null)) throw denied();
+        this.binding = scheduled.map(run -> run.original(context))
+                .orElseGet(() -> CoordinatorMetaSqlSessionAdmission.requireDdl(context));
         var session = context.session();
         var identity = session.userIdentity();
         var tenant = session.tenantId();
@@ -118,7 +122,8 @@ final class MetaMaterializationSession {
 
     private void requireCurrent() {
         access.requireLive();
-        if (!binding.equals(CoordinatorMetaSqlSessionAdmission.requireDdl(context))) throw denied();
+        if (!binding.equals(scheduled.map(run -> run.original(context))
+                .orElseGet(() -> CoordinatorMetaSqlSessionAdmission.requireDdl(context)))) throw denied();
     }
 
     private String root() {
@@ -353,9 +358,7 @@ final class MetaMaterializationSession {
             var intent = storage.write(descriptor.properties(), draft, object -> attest(id,
                     Math.incrementExact(row.epoch()), new Seed(row.digest(), List.of(source.head()), prepared,
                             object.target(), object.digest())));
-            CoordinatorMetaSqlSessionAdmission.attestMaterialization(
-                    context.session().sqlSessionAdmission().orElseThrow(), access.runtime(), intent, deadline,
-                    access.workflow());
+            attestOriginal(intent);
         } catch (IOException failed) {
             throw failure(failed);
         }
@@ -419,10 +422,19 @@ final class MetaMaterializationSession {
         requireCurrent();
         var intent = new Intent(binding.owner(), binding.acceptanceSha256(), scope, id.name(), id.catalog(),
                 id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation, initialLag);
-        CoordinatorMetaSqlSessionAdmission.attestMaterialization(context.session().sqlSessionAdmission().orElseThrow(),
-                access.runtime(), intent, deadline, access.workflow());
+        attestOriginal(intent);
         requireCurrent();
         return intent;
+    }
+
+    private void attestOriginal(Intent intent) {
+        if (scheduled.isPresent()) {
+            scheduled.orElseThrow().attest(access.runtime(), intent, deadline, access.workflow());
+        } else {
+            CoordinatorMetaSqlSessionAdmission.attestMaterialization(
+                    context.session().sqlSessionAdmission().orElseThrow(), access.runtime(), intent, deadline,
+                    access.workflow());
+        }
     }
 
     StatementResult control(Identifier identifier, boolean dynamic, Change action, boolean ifExists) {

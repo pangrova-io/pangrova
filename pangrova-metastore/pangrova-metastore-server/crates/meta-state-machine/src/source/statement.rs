@@ -14,6 +14,32 @@ pub(super) fn authorize(
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
+    authorize_inner(selected, execution, acceptance_sha256, subject, authorization_revision, route, now, provider, None)
+}
+
+pub(super) fn authorize_refresh(
+    selected: &mut Selected<'_, '_>,
+    refresh: &meta_protocol::source::materialization::Seed,
+    subject: SourceSubjectAttestation,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SourceAuthorization>> {
+    let r = &refresh.request;
+    authorize_inner(selected, &r.owner, r.acceptance, subject, r.revision, route, now, provider, Some(refresh))
+}
+
+fn authorize_inner(
+    selected: &mut Selected<'_, '_>,
+    execution: &published::DdlExecutionOwner,
+    acceptance_sha256: [u8; 32],
+    subject: SourceSubjectAttestation,
+    authorization_revision: u64,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+    refresh: Option<&meta_protocol::source::materialization::Seed>,
+) -> io::Result<Option<SourceAuthorization>> {
     let query = &execution.execution_id;
     let Some(owner) = selected.ddl_owner(execution, route, now)? else {
         return Ok(None);
@@ -34,15 +60,24 @@ pub(super) fn authorize(
     if admission.owner.tenant != subject.tenant
         || admission.owner.principal != subject.principal
         || publication::require_freeze_outcome(&admission, &receipt).is_err()
-        || !journal::permits_ddl_statement(
-            selected,
-            execution,
-            acceptance_sha256,
-            &admission,
-            now,
-            provider,
-        )?
     {
+        return Ok(None);
+    }
+    let mut horizon = owner.member_expires_at.min(owner.anchor.anchor.expires_at);
+    if let meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(run) = admission.origin {
+        let Some(refresh) = refresh else { return Ok(None); };
+        let Some(current) = selected.scheduled_materialization(run, &admission.owner, Some(execution), now)?
+        else { return Ok(None); };
+        if current.schedule.lease.is_none() || current.declaration.identity != refresh.request.identity
+            || current.declaration.epoch.checked_add(1) != Some(refresh.request.epoch)
+            || authorization_revision != run.authorization_revision
+            || refresh.statement_sha256().ok() != Some(subject.statement_sha256)
+            || !journal::permits_active_statement(selected, execution, acceptance_sha256, &admission, now, provider)?
+        {
+            return Ok(None);
+        }
+        horizon = horizon.min(current.until);
+    } else if !journal::permits_ddl_statement(selected, execution, acceptance_sha256, &admission, now, provider)? {
         return Ok(None);
     }
     let Some(original) = load_subject(selected, query.as_bytes())? else {
@@ -53,7 +88,7 @@ pub(super) fn authorize(
     }
     let issuer = original.current(route, now)?;
     let chain = SourceAuthorization {
-        expires_at: Some(owner.member_expires_at.min(owner.anchor.anchor.expires_at)),
+        expires_at: Some(horizon),
     };
     let Some(authorization) = chain.with_subject(&issuer, &subject) else {
         return Ok(None);

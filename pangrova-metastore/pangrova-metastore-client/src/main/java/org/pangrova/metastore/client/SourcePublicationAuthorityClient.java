@@ -315,10 +315,41 @@ public final class SourcePublicationAuthorityClient {
                 null,
                 null,
                 null,
-                new NativePolicyReceipt(policy.policySha256(), policy.exclusiveNamespaceSha256()));
+                ManagedFormatIntentCodec.inspection(policy) ? new NativeInspectionReceipt(operation)
+                        : new NativePolicyReceipt(policy.policySha256(), policy.exclusiveNamespaceSha256()));
     }
 
-    private sealed interface NativeReceipt permits NativeFormatReceipt, NativePolicyReceipt {}
+    /** The service only reveals this original plan to its current, independently enrolled observer. */
+    public NativeOriginReadPlan readNativeOrigin(ManagedFormatIntentCodec.PolicyInstall original, long revision,
+            Instant deadline, MetaCallDeadline workflow) throws IOException {
+        if (!(original.action() instanceof ManagedFormatIntentCodec.ReserveOriginalObservation) || revision <= 0) {
+            throw invalid("Expected the original administrator reservation");
+        }
+        var key = ManagedFormatIntentCodec.inspectionOperation(original);
+        var request = org.pangrova.protocol.meta.v1.ReadNativeOriginObservationRequest.newBuilder().setRoute(route)
+                .setReservedObservationSha256(key).setReservationRevision(revision)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        workflow.limit(deadline);
+        var response = MetaClient.unary(channel, MetaWireCodec.boundedResponse(
+                SourceAuthorityServiceGrpc.getReadNativeOriginObservationMethod(),
+                org.pangrova.protocol.meta.v1.ReadNativeOriginObservationResponse.parser(), 64 * 1024), request,
+                16 * 1024, workflow);
+        if (!response.hasObservation()) throw invalid("Original native observation unavailable");
+        var value = response.getObservation();
+        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt() || !value.hasValidThrough()
+                || !key.equals(value.getReservedObservationSha256()) || value.getReservationRevision() != revision
+                || Long.compareUnsigned(value.getApplied().getIndex(), revision) < 0
+                || !ByteString.copyFrom(ManagedFormatIntentCodec.policyBody(original)).equals(value.getCanonicalInitialQualification())) {
+            throw invalid("Wrong signed original inspection or source cut");
+        }
+        var time = ReadObservationChecks.requireReadCut(route, value.getRoute(), value.getApplied(), value.getObservedAt(), deadline);
+        workflow.limit(ReadObservationChecks.requireExpiry(time, value.getValidThrough(), deadline, "Invalid native inspection deadline"));
+        return NativeOriginReadPlan.fromObserved(original, revision);
+    }
+
+    private sealed interface NativeReceipt permits NativeFormatReceipt, NativePolicyReceipt, NativeInspectionReceipt {}
+
+    private record NativeInspectionReceipt(ByteString operation) implements NativeReceipt {}
 
     private record NativeFormatReceipt(
             ManagedFormatIntentCodec.Format format, int action, boolean effect)
@@ -706,6 +737,10 @@ public final class SourcePublicationAuthorityClient {
             SourceAuthorityChecks.digest(value.getHeadSha256());
             if (value.hasEffectStateSha256()) {
                 SourceAuthorityChecks.digest(value.getEffectStateSha256());
+            }
+        } else if (original.nativeFormat instanceof NativeInspectionReceipt inspection) {
+            if (!receipt.hasNativeOriginObservationSha256() || !inspection.operation().equals(receipt.getNativeOriginObservationSha256())) {
+                throw invalid("Wrong native observation receipt; a witness is not an installed policy");
             }
         } else if (original.nativeFormat instanceof NativePolicyReceipt policy) {
             var value = receipt.getNativeProofPolicyQualified();

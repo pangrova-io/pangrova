@@ -7,6 +7,7 @@ pub mod evidence;
 pub mod lease;
 pub mod multipart;
 pub mod planning;
+pub mod reader;
 use crate::{
     command::{framed, read_frame},
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -146,6 +147,11 @@ pub struct Submission {
     pub pages: Vec<Page>,
 }
 impl Submission {
+    /// Only original append-scoped BUILD and the ordinary tabular EXPORT can recover from final Native receipts.
+    pub fn recoverable_publication(&self)->bool {
+        self.execution_kind=="EXPORT" || self.execution_kind=="BUILD" && self.artifact_type=="GENERATED_COLUMN_VALUES"
+            && self.idempotency.starts_with(append::PREFIX)
+    }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
         let start = p.len();
         let export = self.execution_kind == "EXPORT";
@@ -305,6 +311,7 @@ pub enum Record {
     Reported(evidence::Reported),
     AppendPin(append::Pin),
     Planning(Box<planning::Planned>),
+    Reader(bool,Box<reader::Hold>),
     Execution,
     Part(u16, Vec<u8>),
     Idempotency(String),
@@ -325,6 +332,7 @@ impl Cell {
         let a = &self.binding;
         Ok(match &self.record {
             Record::Planning(v) => v.key(g)?,
+            Record::Reader(reverse,v) => v.key(g,a,*reverse)?,
             Record::AppendPin(_) => append::Pin::key(g, &a.tenant, &a.job)?,
             Record::Reported(r) => evidence::Reported::key(g, a, r.created)?,
             Record::Progress { .. } => lease::progress_key(g, &a.tenant, &a.job)?,
@@ -366,6 +374,12 @@ impl Cell {
                 p.extend(total.to_be_bytes());
             }
             Record::Planning(v) => {p.push(15);v.append(p)?;}
+            Record::Reader(reverse,v) => {
+                let tag = match (v.grant_shape.is_some(), *reverse) { (false,false)=>16, (false,true)=>17, (true,false)=>18, (true,true)=>19 };
+                p.push(tag);
+                v.append(p)?;
+                if let Some(shape) = v.grant_shape {p.extend(shape);}
+            }
             Record::AppendPin(pin) => {
                 p.push(14);
                 p.extend(pin.canonical()?);
@@ -443,6 +457,11 @@ impl Cell {
             7 => Record::Progress {
                 claimed: r.u16()?,
                 total: r.u16()?,
+            },
+            k @ (16|17|18|19) => {
+                let mut hold = reader::Hold::read(r)?;
+                if k >= 18 { hold.grant_shape = Some(digest(r)?); }
+                Record::Reader(k == 17 || k == 19, Box::new(hold))
             },
             15 => Record::Planning(Box::new(planning::Planned::read(r)?)),
             14 => Record::AppendPin(append::Pin::read(r)?),
@@ -564,6 +583,7 @@ impl Position {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Query {
+    Reader(Box<reader::Selection>),
     AppendTarget {
         tenant: String,
         origin: append::Origin,
@@ -599,6 +619,7 @@ pub enum Query {
 impl Query {
     pub fn validate(&self) -> Result<()> {
         match self {
+            Self::Reader(s) => {s.validate()?;}
             Self::AppendTarget { tenant, origin } => {
                 append::slot_key(1, tenant, &origin.slot()?)?;
             }
@@ -660,6 +681,7 @@ impl Query {
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Observation {
+    pub generated_publication:Option<Vec<u8>>,
     pub generated_hold: Option<Vec<u8>>,
     pub original: Option<Vec<u8>>,
     pub grant: Option<([u8; 32], Vec<String>)>,

@@ -673,6 +673,7 @@ pub enum SourceCell {
     IndexBuild(Box<crate::source::indexing::build::Build>),
     IndexArtifact(Box<crate::source::indexing::custody::Artifact>),
     IndexRebuildWork(Box<super::indexing::rebuild::Work>),
+    IndexNativeBinding(Box<super::indexing::native::Binding>),
     IndexPin(Box<crate::source::indexing::pin::Pin>),
     IndexHistory(Box<crate::source::indexing::publication::Published>),
     IndexHead(crate::source::indexing::publication::Head),
@@ -998,6 +999,7 @@ impl SourceCell {
                 v.append(&mut p)?;
             }
             Self::IndexRebuildWork(work) => { p.push(118); work.append(&mut p)?; }
+            Self::IndexNativeBinding(row) => {p.push(122);row.append(&mut p)?;}
             Self::IndexPin(v) => { p.push(97); v.append(&mut p)?; }
             Self::IndexArtifact(v) => { p.push(96); v.append(&mut p)?; }
             Self::IndexBuild(v) => {
@@ -1150,6 +1152,7 @@ impl SourceCell {
                 &mut r,
             )?)),
             118 => Self::IndexRebuildWork(Box::new(super::indexing::rebuild::Work::read(&mut r)?)),
+            122 => Self::IndexNativeBinding(Box::new(super::indexing::native::Binding::read(&mut r)?)),
             97 => Self::IndexPin(Box::new(crate::source::indexing::pin::Pin::read(&mut r)?)),
             96 => Self::IndexArtifact(Box::new(crate::source::indexing::custody::Artifact::read(&mut r)?)),
             74 => Self::IndexBuild(Box::new(crate::source::indexing::build::Build::read(&mut r)?)),
@@ -1470,6 +1473,7 @@ impl SourceCell {
             Self::IndexBuild(v) => v.id.key(generation),
             Self::IndexArtifact(v) => v.key(generation),
             Self::IndexRebuildWork(work) => work.key(generation),
+            Self::IndexNativeBinding(row) => row.key(generation),
             Self::IndexPin(v) => v.key(generation),
             Self::IndexHistory(v) => v.key(generation),
             Self::IndexHead(v) => v.key(generation),

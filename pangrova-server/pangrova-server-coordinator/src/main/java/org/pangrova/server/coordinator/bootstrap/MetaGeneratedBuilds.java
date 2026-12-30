@@ -179,6 +179,70 @@ final class MetaGeneratedBuilds implements org.pangrova.coordinator.ai.embedding
         return job.jobId();
     }
 
+    /** Worker dispatch and recovery use the original generation pin, never the Index service's owner. */
+    static void validateHeld(Supplier<CoordinatorMetaRuntime> runtime, CatalogRegistry catalogs, GenerationJob job) {
+        var end = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(end, BUDGET);
+        var active = runtime.get();
+        active.requireConfirmedReady(workflow);
+        var jobs = active.generationJobs();
+        var work = jobs.work(job.tenantId(), job.jobId(), end, workflow).orElseThrow();
+        var pin = work.generatedHold().orElseThrow();
+        var original = MetaGenerationJobs.restore(work.original());
+        var dispatch = original.dispatch();
+        var submitted = original.job();
+        if (pin.phase() != GeneratedSourceHold.Phase.PINNED || !submitted.tenantId().equals(job.tenantId())
+                || !submitted.jobId().equals(job.jobId()) || !submitted.artifactId().equals(job.artifactId())
+                || !submitted.stagingGeneration().equals(job.stagingGeneration())
+                || !submitted.sourceId().equals(job.sourceId()) || !submitted.sourceSnapshot().equals(job.sourceSnapshot())
+                || !submitted.dependencySet().equals(job.dependencySet())
+                || !submitted.idempotencyKey().equals(job.idempotencyKey())
+                || !submitted.idempotencyKey().equals(GeneratedAppendAdmission.slot(pin.query(),pin.proposal(),pin.target()))
+                || !job.sourceSnapshot().equals(Long.toString(pin.snapshot())) || work.cancelled().isPresent()) throw invalid();
+        validatePhysical(catalogs, original, dispatch.principal(), pin.table(), pin.owner(), java.util.Optional.empty(),0);
+        var after = jobs.work(job.tenantId(),job.jobId(),end,workflow).orElseThrow();
+        if (!after.generatedHold().orElseThrow().equals(pin) || after.cancelled().isPresent()
+                || !Arrays.equals(after.original().canonical(),work.original().canonical())) throw invalid();
+        active.requireConfirmedReady(workflow);
+    }
+
+    static void validatePhysical(CatalogRegistry catalogs,MetaGenerationJobs.Original original,String reader,
+            java.util.UUID uuid,String owner,java.util.Optional<String> incarnation,long revision) {
+        var table = original.dispatch().authorizationScope().definitionSnapshot().orElseThrow().declaration().table();
+        var job=original.job();
+        var proof = job.dependencySet().nativeSourceIdentity(job.sourceId(),job.sourceSnapshot()).orElseThrow();
+        if (!table.toString().equals(job.sourceId())) throw invalid();
+        var session = new LookupSession(table,reader,job.tenantId());
+        try (var compilation = new ConnectorMetadataCompilation()) {
+            compilation.execute(session, scoped -> {
+                var deployment = RetainedCatalogDeployment.open(catalogs,table.catalog(),job.tenantId());
+                if (incarnation.isPresent() && (!incarnation.orElseThrow().equals(deployment.descriptor().incarnationId())
+                        || revision!=deployment.descriptor().revision())) throw invalid();
+                var metadata = deployment.queryCatalog(scoped).metadata();
+                var selected = GeneratedValueSourceEvidence.select(table,job.sourceSnapshot(),scoped,metadata);
+                var identity = selected.evidence().schema().tableIdentity();
+                if (!uuid.toString().equals(identity.formatTableUuid()) || !"ICEBERG".equals(identity.format())
+                        || !proof.selectedIdentity().equals(selected.read().sourceIdentity())
+                        || !proof.ownerIdentity().equals(selected.evidence().owner().identity())) throw invalid();
+                var owned=metadata.getGeneratedValueSnapshotPinProvider(scoped).orElseThrow();
+                owned.validateRetainedSnapshot(table.catalog(),table.schema(),table.table(),job.sourceSnapshot(),
+                        org.pangrova.connector.api.index.SnapshotPinOwner.forGeneratedValueGeneration(owner),identity);
+                deployment.verifyCurrent();
+                return Boolean.TRUE;
+            });
+        }
+    }
+
+    private record LookupSession(QualifiedTableName table,String principal,String tenant) implements ConnectorSession {
+        @Override public java.util.Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
+            return java.util.Optional.empty();
+        }
+        @Override public String getUser() {return principal;}
+        @Override public java.util.Optional<String> getCatalog() {return java.util.Optional.of(table.catalog());}
+        @Override public java.util.Optional<String> getSchema() {return java.util.Optional.of(table.schema());}
+        @Override public java.util.Map<String,String> getProperties() {return java.util.Map.of("tenant_id",tenant);}
+    }
+
     /** Only the drained cancellation may own cleanup. An active publication always keeps its real source. */
     void releaseCancelled(GeneratedWorkReader.Scope scope, GeneratedWorkReader.Work work,
             GeneratedValueSnapshotPin.Source source, GeneratedColumnSet definitions, String target,

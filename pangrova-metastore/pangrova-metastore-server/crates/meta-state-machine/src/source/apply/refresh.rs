@@ -57,36 +57,9 @@ pub(super) fn authorize_seed(
     {
         return Ok(None);
     }
-    let Some(auth) = statement::authorize(
-        selected,
-        &r.owner,
-        r.acceptance,
-        subject,
-        r.revision,
-        route,
-        now,
-        provider,
-    )?
-    else {
+    let Some(auth) = statement::authorize_refresh(selected, refresh, subject, route, now, provider)? else {
         return Ok(None);
     };
-    let Some(admission) = selected.admission(query.as_bytes())? else {
-        return Ok(None);
-    };
-    if let meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(run) =
-        admission.origin
-    {
-        let Some(current) = selected.scheduled_materialization(run, actor, Some(&r.owner), now)?
-        else {
-            return Ok(None);
-        };
-        if current.schedule.lease.is_none()
-            || current.declaration.identity != r.identity
-            || current.declaration.epoch.checked_add(1) != Some(r.epoch)
-        {
-            return Ok(None);
-        }
-    }
     let Some(owned) = load_acl(selected, &actor.tenant, &actor.principal)? else {
         return Ok(None);
     };
@@ -121,6 +94,13 @@ pub(super) fn active(
     };
     if !refresh.current(&row) || row.updated > now {
         return Err(conflict());
+    }
+    if let Some(schedule) = super::materialization::schedule(selected, &row)? {
+        if schedule.lease.as_ref().is_some_and(|lease|
+                lease.execution_id != refresh.request.owner.execution_id || lease.revoked)
+        {
+            return Err(conflict());
+        }
     }
     let Some((clock, Cell::Clock(tenant))) =
         selected.table_cell(clock_key(g, &id.name.tenant).map_err(err)?)?

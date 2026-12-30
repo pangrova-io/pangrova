@@ -303,7 +303,8 @@ final class MetaQueryJournalPublisher {
     }
 
     record ScheduledEvent(InitialQueryEvent initial, QueryAcceptanceRequest request,
-            SourceIssuerIntentCodec.Issuer issuer) {}
+            SourceIssuerIntentCodec.Issuer issuer, SourceIssuerIntentCodec.FrozenAdmission admission,
+            Instant originalDeadline) {}
 
     ScheduledEvent publishScheduled(QuerySession session, String raw, ExecutionAnchor anchor,
             org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm term,
@@ -332,6 +333,23 @@ final class MetaQueryJournalPublisher {
         var deadline = observation.isBefore(freeze) ? observation : freeze;
         return publishSessionless(subject, origin, raw, request, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
                 selected.requireCurrent(), deadline, freeze, selected.workflow());
+    }
+
+    ScheduledEvent publishMaterialization(MetaScheduledMaterializationRun run, ExecutionAnchor anchor) {
+        var origin = run.origin();
+        var holder = run.holder();
+        if (!holder.equals(authorities.process().currentProcessFence()) || !origin.queryId().equals(anchor.executionId())) {
+            throw new SecurityException("Materialization maintenance process changed");
+        }
+        var subject = run.subject();
+        var raw = run.rawRequest();
+        var scoped = SourceIssuerIntentCodec.scopedRequestCommitment(subject, origin, raw);
+        var request = new QueryAcceptanceRequest(subject.principal(), origin.key(), scoped, null, false);
+        var freeze = boundedDeadline(run.executionDeadline(), anchor.expiresAt());
+        var deadline = boundedDeadline(run.observationExpiry(), freeze);
+        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        return publishSessionless(subject, origin, raw, request, anchor, QueryAcceptance.DEFAULT_RETENTION_MS,
+                run::requireHolder, deadline, freeze, workflow);
     }
 
     ScheduledEvent publishCdc(SourceIssuerIntentCodec.Owner subject, SourceIssuerIntentCodec.ScheduledCdc origin,
@@ -384,7 +402,7 @@ final class MetaQueryJournalPublisher {
         try {
             var initial = publishInitial(owner, frozen.admission(), request, retentionMs,
                     Optional.empty(), deadline, workflow, requireCurrent);
-            return new ScheduledEvent(initial, request, issuer);
+            return new ScheduledEvent(initial, request, issuer, frozen.admission(), freezeDeadline);
         } catch (StatusRuntimeException failure) {
             switch (failure.getStatus().getCode()) {
                 case RESOURCE_EXHAUSTED -> throw pendingAcceptance();
@@ -573,6 +591,22 @@ final class MetaQueryJournalPublisher {
     }
 
     /** Recover a specific generated INSERT from both immutable frames and its matching historical source CAS. */
+    String foregroundGeneratedReadOwner(SourceIssuerIntentCodec.Owner subject,DdlOwner owner,Instant end,MetaCallDeadline workflow)
+            throws IOException {
+        var provider=authorities.providerJournal();
+        var issuer=authorities.issuer();
+        authorities.requireExistingExecution().accept(workflow);
+        var principal=provider.currentProviderActor(end,workflow);
+        var observed=authorities.issuerJournal().readQueryHistory(issuer,subject,owner.anchor().executionId(),
+                issuer.currentIssuerActor(end,workflow),provider,principal,end,workflow);
+        if (!(observed instanceof VerifiedAcceptance accepted) || !accepted.record().owner().equals(historicalOwner(owner))
+                || accepted.record().terminal().isPresent() || accepted.committedWrite(workflow).isPresent()) {
+            throw new IOException("No live original generated query reader");
+        }
+        authorities.requireExistingExecution().accept(workflow);
+        return accepted.record().accepted().acceptanceSha256();
+    }
+
     org.pangrova.persistence.query.api.commit.WriteCommitEntry generatedWrite(
             org.pangrova.metastore.client.GeneratedWorkReader reader,
             org.pangrova.metastore.client.GeneratedWorkReader.Scope scope, String query,

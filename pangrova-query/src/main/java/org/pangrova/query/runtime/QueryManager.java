@@ -204,6 +204,17 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 java.util.Objects.requireNonNull(read, "read"), null, Optional.empty()));
     }
 
+    /** Internal refresh of one durable materialization occurrence, never an ordinary SQL session. */
+    @org.pangrova.common.api.annotation.Internal
+    public QuerySubmissionResult submitScheduledMaterializationQuery(String queryId, String sql, QuerySession session,
+            QueryJournalLifecyclePort.ScheduledMaterializationRefresh refresh) {
+        if (!queryId.equals(java.util.Objects.requireNonNull(refresh, "refresh").queryId())) {
+            throw new SecurityException("Scheduled materialization changed occurrence identity");
+        }
+        return awaitSubmission(startSubmission(queryId, sql, session, null, null, null, false,
+                refresh, null, Optional.empty()));
+    }
+
     /** Only the server's quality runner can submit its generated read under a suspended parent. */
     @org.pangrova.common.api.annotation.Internal
     public QuerySubmissionResult submitQualityRead(String queryId, String sql, QuerySession session,
@@ -360,12 +371,12 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
             SqlSessionState.Selection sqlSession, boolean authenticatedOrdinary,
-            QueryJournalLifecyclePort.ScheduledQualityRead scheduledQuality,
+            QueryJournalLifecyclePort.InternalScheduledQuery scheduled,
             BorrowedRead borrowed, Optional<ForegroundAuthenticationProof> foregroundProof) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(sql, "sql must not be null");
         checkNotNull(session, "session must not be null");
-        if (session.sqlSessionAdmission().isPresent()) {
+        if (session.sqlSessionAdmission().isPresent() || session.maintenanceStatementAuthority().isPresent()) {
             throw new IllegalArgumentException("Submitted query cannot supply an already admitted SQL session");
         }
         if (acceptance != null && (session.userIdentity() == null
@@ -392,7 +403,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                     auditBridge.prepareSubmittedLineage(queryId, stateMachine.getSql(), submittedSession, stateMachine);
                 }
                 started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance,
-                        admittedOperation, sqlSession, authenticatedOrdinary, scheduledQuality, borrowed,
+                        admittedOperation, sqlSession, authenticatedOrdinary, scheduled, borrowed,
                         foregroundProof);
             } finally {
                 LogContext.restore(previousLogContext);
@@ -498,7 +509,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     private StartedSubmission executeQuery(String queryId, String sql, QuerySession session,
             QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest,
             QueryExecutionPort.AdmittedOperation admittedOperation, SqlSessionState.Selection sqlSession,
-            boolean authenticatedOrdinary, QueryJournalLifecyclePort.ScheduledQualityRead scheduledQuality,
+            boolean authenticatedOrdinary, QueryJournalLifecyclePort.InternalScheduledQuery scheduled,
             BorrowedRead borrowed, Optional<ForegroundAuthenticationProof> foregroundProof) {
         var qualityParent = borrowed == null ? null : borrowed.grant();
         QuerySession enriched;
@@ -519,7 +530,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                     && !tenantId.equals(session.tenantId())) {
                 throw new QueryRejectedException("Accepted write requires the original authenticated tenant");
             }
-            if (scheduledQuality != null && (tenant == null || !tenantId.equals(session.tenantId()))) {
+            if (scheduled != null && (tenant == null || !tenantId.equals(session.tenantId()))) {
                 throw new QueryRejectedException("Scheduled quality requires its original active tenant");
             }
             if (qualityParent != null && (!durableTenantCapacity || tenant == null
@@ -612,9 +623,15 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             sm.resolveOwnership(true);
             applyPendingCancellation(queryId, sm);
 
-            if (scheduledQuality != null) {
+            if (scheduled instanceof QueryJournalLifecyclePort.ScheduledMaterializationRefresh refresh) {
+                journalLifecycle.queuedScheduledMaterialization(queryId, sql, enriched, sm,
+                        ownership.anchor(), refresh);
+                enriched = enriched.withMaintenanceStatementAuthority(refresh);
+            } else if (scheduled instanceof QueryJournalLifecyclePort.ScheduledQualityRead quality) {
                 journalLifecycle.queuedScheduledQuality(queryId, sql, enriched, sm,
-                        ownership.anchor(), scheduledQuality);
+                        ownership.anchor(), quality);
+            } else if (scheduled != null) {
+                throw new SecurityException("Unknown internal scheduled query workflow");
             } else if (acceptanceRequest == null) {
                 journalLifecycle.queued(queryId, sm.getSql(), enriched, sm, ownership.anchor());
                 if (borrowed != null) borrowed.manual().ifPresent(sm::bindManualQualityRead);

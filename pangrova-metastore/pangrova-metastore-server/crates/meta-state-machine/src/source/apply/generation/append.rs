@@ -204,6 +204,11 @@ pub(super) fn advance(
         let bytes = crate::source::generation::original(selected, &x.tenant, &x.job)?
             .ok_or(PlanError::Denied)?;
         let input = c.binding.decode(&bytes).map_err(err)?;
+        let mut held=false;
+        let prefix=meta_protocol::source::generation::reader::prefix_by_job(g,&c.binding).map_err(err)?;
+        if !selected.table_range::<SourceCell>(&prefix,1,|_,page|{held|=!page.rows.is_empty();Ok(())})? || held || selected.exhausted {
+            return Err(PlanError::Denied)
+        }
         let progress = selected.source(lease::progress_key(g, &x.tenant, &x.job).map_err(err)?)?;
         let claimed = match progress {
             None => 0,

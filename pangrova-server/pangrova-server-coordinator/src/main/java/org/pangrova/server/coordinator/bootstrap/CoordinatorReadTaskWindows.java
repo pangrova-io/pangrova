@@ -142,6 +142,10 @@ final class CoordinatorReadTaskWindows {
         private final String workerId;
         private final int stageId;
         private Permit permit;
+        private TaskWindowMutationRequest openOriginal;
+        private TaskWindowMutationRequest reserveOriginal;
+        private TaskWindowMutationRequest dispatchOriginal;
+        private boolean opened;
         private boolean reserved;
         private boolean dispatched;
         private TaskWindowMutationRequest terminal;
@@ -165,16 +169,35 @@ final class CoordinatorReadTaskWindows {
         }
 
         synchronized void reserve() throws IOException {
-            var deadline = permit.deadline();
-            var workflow = permit.workflow();
-            submit(window.open(operation(), deadline), deadline, workflow);
-            submit(window.reserve(operation(), deadline), deadline, workflow);
+            if (reserved) return;
+            var selectedPermit = java.util.Objects.requireNonNull(permit, "Missing original read permit");
+            selectedPermit.requireCurrent().run();
+            var deadline = selectedPermit.deadline();
+            var workflow = selectedPermit.workflow();
+            if (!opened) {
+                if (openOriginal == null) {
+                    var open = window.open(operation(), deadline);
+                    openOriginal = open.original();
+                    submit(open, deadline, workflow);
+                } else {
+                    resolve(openOriginal, deadline, workflow);
+                }
+                opened = true;
+            }
+            if (reserveOriginal == null) {
+                var reserve = window.reserve(operation(), deadline);
+                reserveOriginal = reserve.original();
+                submit(reserve, deadline, workflow);
+            } else {
+                resolve(reserveOriginal, deadline, workflow);
+            }
+            selectedPermit.requireCurrent().run();
             reserved = true;
         }
 
         synchronized ByteString dispatch(CoordinatorMetaRuntime selected, TaskAdmissionSealRequest original,
                 WorkerInfo worker) throws IOException {
-            if (!reserved || permit == null || runtime != selected || !seal.equals(original)
+            if (dispatched || permit == null || runtime != selected || !seal.equals(original)
                     || remote && !org.pangrova.protocol.catalog.RemoteShuffleAdmission.targets(
                             permit.approval(), worker.copyTaskTlsPort())
                     || !workerId.equals(worker.workerId())
@@ -183,14 +206,22 @@ final class CoordinatorReadTaskWindows {
                 throw new IllegalStateException("Missing or changed original SQL task reservation");
             }
             var selectedPermit = permit;
-            // Consume before entering the mutation. An unknown outcome may only be resolved from custody.
-            permit = null;
             selectedPermit.requireCurrent().run();
+            if (!reserved) reserve();
             var deadline = selectedPermit.deadline();
-            submit(window.dispatch(operation(), deadline, worker.workerId(), worker.host(), worker.httpPort()),
-                    deadline, selectedPermit.workflow());
-            dispatched = true;
+            // Once a dispatch operation is entered, the only recovery is an exact original receipt lookup.
+            // No second mutation and no Worker approval can be delivered while the original is unresolved.
+            if (dispatchOriginal == null) {
+                var proposed = window.dispatch(operation(), deadline, worker.workerId(), worker.host(), worker.httpPort());
+                dispatchOriginal = proposed.original();
+                submit(proposed, deadline, selectedPermit.workflow());
+            } else {
+                resolve(dispatchOriginal, deadline, selectedPermit.workflow());
+            }
             selectedPermit.requireCurrent().run();
+            // Deliver the approval at most once, after the current exact owner and Worker have been rechecked.
+            dispatched = true;
+            permit = null;
             return selectedPermit.approval();
         }
 

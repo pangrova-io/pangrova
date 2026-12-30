@@ -336,7 +336,7 @@ public final class GeneratedValueGenerationBindingResolver {
         }, executionId, declaration, coverage);
     }
 
-    record SourceProof(NativeSourceIdentity identity, String deploymentSha256) {}
+    public record SourceProof(NativeSourceIdentity identity, String deploymentSha256) {}
 
     /** A format's extra proof is observed only for an existing immutable generated publication. */
     Optional<ResolvedRead> resolveRetainedTemplate(String tenantId, String sourceId, String targetColumn,

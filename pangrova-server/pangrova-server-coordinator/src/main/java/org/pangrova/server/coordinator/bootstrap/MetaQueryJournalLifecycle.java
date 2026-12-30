@@ -319,12 +319,18 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
 
     private void bind(QueryStateMachine state, InitialQueryEvent binding, QueryAcceptanceRequest request,
             QueryAcceptance receipt, Optional<MetaScheduledQualityRun> run) {
+        bind(state, binding, request, receipt, run, Optional.empty());
+    }
+
+    private void bind(QueryStateMachine state, InitialQueryEvent binding, QueryAcceptanceRequest request,
+            QueryAcceptance receipt, Optional<MetaScheduledQualityRun> run,
+            Optional<MetaScheduledMaterializationRun> materialization) {
         var anchor = binding.owner().anchor();
         var event = new JournalEventContext(binding.eventId(), binding.timestampMillis(), anchor.ownerId());
         var admission = new QueryStateEvent(event, anchor.executionId(), state.getSql(), null,
                 QueryState.QUEUED.name(), state.lineageStart(), receipt);
         state.bindJournalPublisher(admission, grant -> reserveStatement.test(grant, binding.admissionExpiry()),
-                new JournalTerminal(binding, request, state, run), recordExit);
+                new JournalTerminal(binding, request, state, run, materialization), recordExit);
     }
 
     /** Per-query publication state lives exactly as long as its state machine.
@@ -338,15 +344,22 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         private final QueryStateMachine owner;
 
         private final Optional<MetaScheduledQualityRun> run;
+        private final Optional<MetaScheduledMaterializationRun> materialization;
 
         @Override
         public Optional<ScheduledQualityRead> scheduledQualityRead() {
             return run.map(value -> value);
         }
 
+        @Override public Optional<ScheduledMaterializationRefresh> scheduledMaterializationRefresh() {
+            return materialization.map(value -> value);
+        }
+
         private JournalTerminal(InitialQueryEvent binding, QueryAcceptanceRequest request,
-                QueryStateMachine owner, Optional<MetaScheduledQualityRun> run) {
+                QueryStateMachine owner, Optional<MetaScheduledQualityRun> run,
+                Optional<MetaScheduledMaterializationRun> materialization) {
             this.run = run;
+            this.materialization = materialization;
             this.owner = owner;
             this.binding = binding;
             this.request = request;
@@ -406,6 +419,22 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         run.ifPresent(r -> r.bind(event));
         bind(state, event.initial(), event.request(),
                 QueryAcceptance.pending(event.request(), queryId, QueryAcceptance.DEFAULT_RETENTION_MS), run);
+    }
+
+    @Override public void queuedScheduledMaterialization(String queryId, String originalSql, QuerySession session,
+            QueryStateMachine state, ExecutionAnchor anchor, ScheduledMaterializationRefresh refresh) {
+        requireGrant(queryId, state, anchor);
+        requireOrdinary(session);
+        if (!(refresh instanceof MetaScheduledMaterializationRun run)
+                || !session.tenantId().equals(state.getTenantId())) {
+            throw new SecurityException("Missing original materialization maintenance occurrence");
+        }
+        run.requireOriginal(queryId, originalSql, session);
+        var event = accepted.publishMaterialization(run, anchor);
+        run.bind(event);
+        bind(state, event.initial(), event.request(),
+                QueryAcceptance.pending(event.request(), queryId, QueryAcceptance.DEFAULT_RETENTION_MS),
+                Optional.empty(), Optional.of(run));
     }
 
     @Override public Optional<QueryAcceptance> findAcceptance(String principal, String idempotencyKeyDigest) {

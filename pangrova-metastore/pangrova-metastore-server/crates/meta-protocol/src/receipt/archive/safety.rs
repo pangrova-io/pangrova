@@ -588,7 +588,7 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
         &r.outcome,
         O::Accepted{..}|O::RevokedInsert{..}|O::SubjectAttested{..}|O::SqlSession{..}|O::QueryFrozen{..}
   |O::CatalogChanged{..}|O::SourceAllocated{..}|O::SourcePrepared{..}
-  |O::Qualified{..}|O::CatalogConfigQualified{..}|O::NativeProofPolicyQualified{..}
+  |O::Qualified{..}|O::CatalogConfigQualified{..}|O::NativeOriginInspection(_)|O::NativeProofPolicyQualified{..}
   // Task Finish/Elect and Task Register are completed deterministic Task
   // actions; task action 5 shares its tag with TaskFrame Reserve (a pure
   // pre-I/O reservation commitment). Task Issue/FreezePlan and TaskFrame

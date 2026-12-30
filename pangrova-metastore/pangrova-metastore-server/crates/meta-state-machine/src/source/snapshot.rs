@@ -1300,10 +1300,17 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 use meta_protocol::source::lance::{declaration_key, Slot};
                 let key = declaration_key(self.generation, c.table).map_err(err)?;
                 let d = self.optional_record(key)?.ok_or_else(|| err("missing original Blob coverage declaration"))?;
-                if d.revision != c.declared_revision || !matches!(d.value,
-                    SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot)) if matches!(slot.as_ref(),
-                        Slot::Document(v) if v.declaration_sha256 == c.declaration && v.source.table_uuid() == Ok(c.table))) {
-                    return Err(err("Blob coverage was not created with the original table"));
+                let SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot)) = d.value else {
+                    return Err(err("invalid original Blob coverage declaration"));
+                };
+                let Slot::Document(v) = slot.as_ref() else { return Err(err("foreign original Blob coverage declaration")); };
+                let SourceCell::Head(head) = self.source(source::source_head_key(self.generation, &v.source).map_err(err)?)?
+                    else { return Err(err("missing coverage source head")); };
+                if d.revision != c.declared_revision || v.declaration_sha256 != c.declaration
+                    || v.source.table_uuid() != Ok(c.table) || v.source != head.source
+                    || head.accepted.is_some() && c.accepted != head.version
+                    || head.version == 0 && c.accepted != 0 {
+                    return Err(err("Blob coverage differs from the original declaration or accepted head"));
                 }
             }
             SourceRelativeValue::Source(SourceCell::BlobMetadataCustody(custody)) => {

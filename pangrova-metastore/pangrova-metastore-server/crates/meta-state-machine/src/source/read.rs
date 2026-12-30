@@ -9,6 +9,8 @@ pub use generated::read_generated_work;
 mod indexing;
 mod materialization;
 pub(super) mod materialization_schedule;
+mod materialization_due;
+pub use materialization_due::read_materialization_schedule_page;
 pub use indexing::read_index_directory;
 pub use materialization::read_materialization_publications;
 pub(crate) use materialization::select_publication_revision;

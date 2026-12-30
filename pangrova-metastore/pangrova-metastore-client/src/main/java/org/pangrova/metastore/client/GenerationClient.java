@@ -124,6 +124,58 @@ public final class GenerationClient {
         mutate(body, deadline, workflow);
     }
 
+    /** Only a successful authorized source read can positively report a not-yet-published projection. */
+    public boolean overlayPublished(GeneratedOverlayReader.Request r,org.pangrova.protocol.v2.GeneratedColumnSet columns,
+            Instant end,MetaCallDeadline wf) {
+        var definitions=columns.toByteArray();
+        if (definitions.length==0 || definitions.length>448*1024
+                || !org.pangrova.common.crypto.Sha256Digests.sha256Hex(definitions).equals(r.definitionsSha256())) {
+            throw invalid("Foreign generated projection declaration");
+        }
+        var select=ByteString.copyFrom(encode(out->{out.writeByte(4);out.write(r.body());out.writeInt(definitions.length);out.write(definitions);}));
+        var page=read(ReadGenerationRequest.newBuilder().setGeneratedReader(select),end,wf);
+        if (page.hasOriginal() || page.hasCompletion() || page.hasNextPage() || page.hasNext() || page.getCandidatesCount()!=0
+                || page.getGeneratedPublication().size()!=1) throw invalid("Expected authoritative generated overlay availability");
+        return switch(page.getGeneratedPublication().byteAt(0)) {
+            case 0 -> false; case 1 -> true; default -> throw invalid("Invalid generated overlay availability");
+        };
+    }
+
+    /** Atomic source and output retention under this SELECT's actual accepted owner. */
+    public GeneratedOverlayReader.Held retainOverlay(GeneratedOverlayReader.Request r, Instant end,
+            MetaCallDeadline wf) throws IOException {
+        if (!certificate.equals(ByteString.copyFrom(digestBytes(r.owner().coordinatorCertificate())))) {
+            throw invalid("Foreign generated reader certificate");
+        }
+        long at = mutate(encode(out -> {out.writeByte(11);out.write(r.body());}), end, wf);
+        var page = read(ReadGenerationRequest.newBuilder().setGeneratedReader(r.selection(-1)),end,wf);
+        if (!page.hasGeneratedPublication() || !page.hasOriginal() || page.hasCompletion()
+                || page.hasNext() || page.hasNextPage() || page.getCandidatesCount()!=0 || page.getApplied().getIndex()<at) {
+            throw invalid("Generated reader did not acquire its original");
+        }
+        return GeneratedOverlayReader.decode(r,Submission.decode(page.getOriginal().toByteArray()),
+                page.getGeneratedPublication(),page.getApplied().getIndex());
+    }
+
+    public GeneratedOverlayReader.Held heldOverlay(GeneratedOverlayReader.Lookup lookup, Instant end, MetaCallDeadline wf) throws IOException {
+        var page=read(ReadGenerationRequest.newBuilder().setGeneratedReader(lookup.selection()),end,wf);
+        if (!page.hasOriginal() || !page.hasGeneratedPublication() || page.hasCompletion() || page.hasGrant()
+                || page.hasNext() || page.hasNextPage() || page.getCandidatesCount()!=0) throw invalid("Expected a held generated overlay");
+        var r=lookup.request(page.getGeneratedPublication());
+        var observed=GeneratedOverlayReader.decode(r,Submission.decode(page.getOriginal().toByteArray()),page.getGeneratedPublication(),page.getApplied().getIndex());
+        if (!observed.original().artifact().equals(lookup.artifact()) || !observed.original().generation().equals(lookup.generation())
+                || !observed.publication().manifest().equals(lookup.manifest())) throw invalid("Foreign held overlay");
+        return observed;
+    }
+
+    public Completion overlayReceipt(GeneratedOverlayReader.Held held, int rank, Instant end, MetaCallDeadline wf) {
+        if (rank<0 || rank>=Work.firstStage(held.original()).size()) throw invalid("Foreign generated reader rank");
+        var page=read(ReadGenerationRequest.newBuilder().setGeneratedReader(held.request().selection(rank)),end,wf);
+        if (page.hasOriginal() || page.hasGeneratedPublication() || !page.hasCompletion() || page.hasNextPage()
+                || page.hasNext() || page.getCandidatesCount()!=0) throw invalid("Expected one held Native receipt");
+        return completion(page).orElseThrow();
+    }
+
     public record Publication(String manifest, String reports, Instant publishedAt, long revision) {
         public Publication {
             digestBytes(manifest);
@@ -154,6 +206,10 @@ public final class GenerationClient {
         if (page.hasNext() || page.getCandidatesCount() != 0 || page.hasNextPage() || page.hasOriginal()) {
             throw invalid("Expected one generation receipt");
         }
+        return completion(page);
+    }
+
+    private static Optional<Completion> completion(GenerationObservation page) {
         if (!page.hasCompletion()) return Optional.empty();
         var receipt = page.getCompletion();
         if (!receipt.hasAcquiredAt() || !receipt.hasIssuedAt() || !receipt.hasExpiresAt() || !receipt.hasCompletedAt()) {
@@ -299,7 +355,7 @@ public final class GenerationClient {
             return firstStage(original);
         }
 
-        private static List<Page> firstStage(Submission original) {
+        public static List<Page> firstStage(Submission original) {
             int first = original.pages().stream().mapToInt(Page::stage).min().orElse(-1);
             return original.pages().stream().filter(page -> page.stage() == first)
                     .sorted(Comparator.comparingInt(Page::ordinal)).toList();
@@ -524,7 +580,8 @@ public final class GenerationClient {
         var page = response.getObservation();
         if ((page.hasGeneratedSourceHold() || page.hasCancelledAt() || page.hasGrant()) && (!(request.hasIdentity() || request.hasAppendTarget()) || !page.hasOriginal())
                 || page.hasMultipart() && !request.hasMultipart()
-                || page.hasCompletion() && !request.hasCompletion()
+                || page.hasGeneratedPublication() && !request.hasGeneratedReader()
+                || page.hasCompletion() && !request.hasCompletion() && !request.hasGeneratedReader()
                 || page.hasPublication() && (!(request.hasIdentity() || request.hasAppendTarget()) || !page.hasOriginal())
                 || !request.equals(page.getSelection()) || !page.hasApplied() || !page.hasObservedAt()
                 || !page.hasObservationExpiresAt()) {

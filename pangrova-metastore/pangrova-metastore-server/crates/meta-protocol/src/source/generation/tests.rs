@@ -518,3 +518,147 @@ fn preplanning_tag_binds_the_exact_original_and_is_not_a_runnable_job() {
     draft.pin.origin.proposal = [8; 32];
     assert!(draft.cell().is_err());
 }
+
+#[test]
+fn foreground_overlay_is_an_original_query_scoped_pair_not_an_artifact_lookup() {
+    use crate::{
+        command::InstantValue,
+        managed::iceberg::GeneratedWork,
+        object::{ImmutableObjectRef, ObjectProvider},
+        source::{acl::TableIdentity, session::SqlOwner},
+    };
+    let mut owner = DdlExecutionOwner {
+        execution_id: "query-read".into(),
+        owner_id: "coordinator".into(),
+        owner_incarnation: "first".into(),
+        fence: 4,
+        coordinator_certificate_sha256: [2; 32],
+        coordinator_enrollment_revision: 3,
+    };
+    let r = reader::Request {
+        owner: owner.clone(),
+        acceptance: [8; 32],
+        subject: SqlOwner {
+            tenant: "t".into(),
+            principal: "reader".into(),
+        },
+        authorization_revision: 19,
+        table: TableIdentity {
+            tenant: "t".into(),
+            catalog: "lake".into(),
+            schema: "public".into(),
+            table: "items".into(),
+        },
+        incarnation: "inc".into(),
+        catalog_revision: 2,
+        uuid: [3; 16],
+        snapshot: 902,
+        declaration: [5; 32],
+        target: "embedding".into(),
+    };
+    let canonical = r.canonical().unwrap();
+    assert_eq!(
+        hex(&sha256(&canonical)),
+        "b1324c23604836baea659fe9355e75965572269dde6034ff24f3ec542ceda10c"
+    );
+    assert_eq!(reader::Request::decode(&canonical).unwrap(), r);
+    let mut selection = vec![2];
+    selection.extend(&canonical);
+    selection.extend(3u16.to_be_bytes());
+    assert_eq!(
+        reader::Selection::decode(&selection).unwrap(),
+        reader::Selection::Exact {
+            request: r.clone(),
+            rank: Some(3)
+        }
+    );
+    selection.push(0);
+    assert!(reader::Selection::decode(&selection).is_err());
+    let mut denied = r.clone();
+    denied.table.tenant = "other".into();
+    assert!(denied.canonical().is_err());
+    owner.execution_id = "original-write".into();
+    let b = Binding {
+        tenant: "t".into(),
+        job: "real-build".into(),
+        digest: [1; 32],
+        total: 3,
+    };
+    let h = reader::Hold {
+        grant_shape: None,
+        request: r,
+        work: GeneratedWork {
+            tenant: "t".into(),
+            table_uuid: [3; 16],
+            head_revision: 2,
+            owner,
+            proposal_sha256: [9; 32],
+        },
+        source_metadata: [4; 32],
+        generation_owner: [6; 32],
+        native_manifest: [7; 32],
+        reports: [8; 32],
+        source_publication_revision: 30,
+        native_publication_revision: 29,
+        native_published_at: InstantValue {
+            epoch_second: 5,
+            nano: 20,
+        },
+        manifest: ImmutableObjectRef {
+            provider: ObjectProvider::S3,
+            scope_sha256: [3; 32],
+            object_key: "published/original".into(),
+            version_id: "version-1".into(),
+            size_bytes: 256,
+            content_sha256: [7; 32],
+        },
+    };
+    assert_eq!(
+        hex(&sha256(&h.canonical().unwrap())),
+        "0b9486635061405b45055cf2d75bd9e4c2bf45c081b37cd0c9d1275d124d2a3b"
+    );
+    let a = Cell {
+        binding: b.clone(),
+        record: Record::Reader(false, Box::new(h.clone())),
+    };
+    let z = Cell {
+        binding: b.clone(),
+        record: Record::Reader(true, Box::new(h.clone())),
+    };
+    assert_ne!(a.key(1).unwrap(), z.key(1).unwrap());
+    for c in [a, z] {
+        let mut p = vec![];
+        c.append(&mut p).unwrap();
+        assert_eq!(Cell::read(&mut Cursor::new(&p)).unwrap(), c)
+    }
+    let mut scoped = h.clone();
+    scoped.grant_shape = Some([47; 32]);
+    // Stored v2 retains the security projection; the observation does not disclose it.
+    assert_eq!(scoped.canonical().unwrap(), h.canonical().unwrap());
+    for reverse in [false, true] {
+        let c = Cell {
+            binding: b.clone(),
+            record: Record::Reader(reverse, Box::new(scoped.clone())),
+        };
+        let mut bytes = vec![];
+        c.append(&mut bytes).unwrap();
+        assert_eq!(Cell::read(&mut Cursor::new(&bytes)).unwrap(), c);
+    }
+    scoped.grant_shape = Some([0; 32]);
+    assert!(scoped.canonical().is_err());
+    let mut foreign = h;
+    foreign.native_publication_revision = foreign.source_publication_revision;
+    assert!(foreign.canonical().is_err());
+}
+
+#[test]
+fn publication_recovery_never_exposes_arbitrary_native_builds() {
+    let mut x = input();
+    x.execution_kind = "BUILD".into();
+    x.artifact_type = "GENERATED_COLUMN_VALUES".into();
+    assert!(!x.recoverable_publication());
+    x.idempotency = format!("{}original", append::PREFIX);
+    assert!(x.recoverable_publication());
+    x.artifact_type = "VECTOR_INDEX".into();
+    assert!(!x.recoverable_publication());
+}

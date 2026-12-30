@@ -807,6 +807,21 @@ impl RunningGroup {
             .await
     }
 
+    pub async fn read_native_origin_observation(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::managed::origin::observation::ObservationQuery,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::managed::origin::observation::OriginalObservation>,
+        ReadFailure,
+    > {
+        authority::read_native_origin_observation(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
     pub async fn read_ordinary_iceberg_append(
         &self,
         route: MetaScopeRoute,
@@ -864,6 +879,17 @@ impl RunningGroup {
     > {
         authority::read_index_directory(&self.raft, route, query, certificate, deadline, clock)
             .await
+    }
+
+    pub async fn read_materialization_schedule_page(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::materialization::MaterializationScheduleQuery,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<authority::CoordinatorMetadataRead<meta_protocol::source::materialization::MaterializationSchedulePage>, ReadFailure> {
+        authority::read_materialization_schedule_page(&self.raft, route, query, certificate, deadline, clock).await
     }
 
     pub async fn read_materialization_publications(

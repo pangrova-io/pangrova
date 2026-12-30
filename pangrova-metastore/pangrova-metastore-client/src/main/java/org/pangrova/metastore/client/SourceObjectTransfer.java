@@ -29,7 +29,7 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes
 @Internal
 public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer.TransferIdentity,
         A extends SourceObjectTransfer.Action> permits SemanticDefinitionAuthorityClient, QualityResultAuthorityClient,
-        MaterializationDefinitionClient, MaterializationSeedClient, OrdinaryIcebergSeedClient, StreamDefinitionClient, GeneratedPublicationClient {
+        MaterializationDefinitionClient, MaterializationSeedClient, OrdinaryIcebergSeedClient, OrdinaryIcebergAppendClient, StreamDefinitionClient, GeneratedPublicationClient {
     private static final int MAX_FRAME = 512 * 1024;
     private final RootEnrollmentRole role;
     private final SourceAuthorityEntered.Kind kind;

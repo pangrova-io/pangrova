@@ -274,6 +274,7 @@ pub(super) fn receipt(
             profile: profile.as_deref().map(wire_storage_profile),
             changed,
         }),
+        SourceOutcome::NativeOriginInspection(d) => O::NativeOriginObservationSha256(d.to_vec()),
         SourceOutcome::NativeProofPolicyQualified {
             policy_sha256,
             exclusive_namespace_sha256,

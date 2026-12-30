@@ -18,7 +18,7 @@ import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.generation.codec.execution.GenerationStageGraphCodec;
 import org.pangrova.metastore.client.GenerationClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
-import org.pangrova.persistence.generation.api.job.GenerationExportRecovery;
+import org.pangrova.persistence.generation.api.job.GenerationPublicationRecovery;
 import org.pangrova.persistence.generation.api.execution.GenerationPartitionPreparation;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
@@ -35,7 +35,7 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /** One durable original for direct submissions, catalog exports and scheduler recovery. */
-final class MetaGenerationJobs implements GenerationExportRecovery, GenerationPartitionPreparation {
+final class MetaGenerationJobs implements GenerationPublicationRecovery, GenerationPartitionPreparation {
     private static final Duration BUDGET = Duration.ofSeconds(10);
     private final Supplier<CoordinatorMetaRuntime> runtime;
 
@@ -253,7 +253,7 @@ final class MetaGenerationJobs implements GenerationExportRecovery, GenerationPa
     }
 
     @Override
-    public void publishAcceptedExport(GenerationJobKey key, ExecutionAnchor anchor) {
+    public void publishAccepted(GenerationJobKey key, ExecutionAnchor anchor) {
         var active = runtime.get();
         var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
         var workflow = MetaCallDeadline.start(deadline, BUDGET);
@@ -264,7 +264,10 @@ final class MetaGenerationJobs implements GenerationExportRecovery, GenerationPa
         if (selected.isEmpty()) return;
         var work = selected.orElseThrow();
         if (work.publication().isPresent() || work.cancelled().isPresent() || work.grant().isEmpty()
-                || work.nextPage().isPresent() || !"EXPORT".equals(work.original().executionKind())) return;
+                || work.nextPage().isPresent() || !("EXPORT".equals(work.original().executionKind()) || work.generatedHold()
+                        .filter(hold -> hold.phase()==org.pangrova.metastore.client.GeneratedSourceHold.Phase.PINNED).isPresent()
+                        && "BUILD".equals(work.original().executionKind())
+                        && org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(work.original().artifactType()))) return;
         var cohort = MetaGenerationReceipts.read(client, work, Instant.EPOCH, deadline, workflow).orElseThrow();
         var report = cohort.selected().reports().get(0);
         client.publish(work, owner, report.ownerEpoch(), 0, report.fencingToken(),

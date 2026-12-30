@@ -122,9 +122,13 @@ pub fn read_generation(
     route: &meta_protocol::command::MetaScopeRoute,
     membership: PersistedStoredMembership,
     limits: crate::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<Observation>> {
     query.validate().map_err(err)?;
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
+    if let Query::Reader(s)=query {
+        return apply::generation::reader::select(&mut selected,s,certificate,route,now,provider);
+    }
     let mut result = Observation::default();
     // Resolve the special slot only after the original committed source is authorized. Missing is not denial.
     let alias;
@@ -171,7 +175,7 @@ pub fn read_generation(
         query
     };
     match query {
-        Query::AppendTarget { .. } => return Err(err("unresolved generated target")),
+        Query::Reader(_) | Query::AppendTarget { .. } => return Err(err("unresolved generated target")),
         Query::Multipart { .. } => {
             return super::apply::generation::multipart::read(
                 &mut selected,

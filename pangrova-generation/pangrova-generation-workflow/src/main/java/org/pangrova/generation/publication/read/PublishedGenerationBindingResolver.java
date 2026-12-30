@@ -50,9 +50,56 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 public final class PublishedGenerationBindingResolver {
 
     private final GenerationJobStore store;
+    private final ForegroundGeneratedReads foreground;
+
+    /** A read of an existing SELECT's pair of durable holds; it conveys no build or Index capability. */
+    @FunctionalInterface
+    public interface ForegroundGeneratedReads {
+        Overlay held(String tenant,LiveRead owner,PublicationRead read);
+    }
+
+    public static PublishedGenerationBindingResolver foreground(ForegroundGeneratedReads reads) {
+        return new PublishedGenerationBindingResolver(reads);
+    }
+
+    private PublishedGenerationBindingResolver(ForegroundGeneratedReads reads) {
+        this.store=null;
+        this.foreground=Objects.requireNonNull(reads);
+    }
+
+    public record Overlay(GenerationManifest manifest,GenerationDispatchSpec dispatch,
+            Map<String,GenerationSplit> splits,List<GenerationOutput> outputs) {
+        public Overlay {
+            splits=Map.copyOf(splits);outputs=List.copyOf(outputs);
+            if (!GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(manifest.artifactType())
+                    || !manifest.jobId().equals(dispatch.jobId()) || !manifest.tenantId().equals(dispatch.tenantId())
+                    || outputs.size()!=manifest.objectCount()) throw new IllegalArgumentException("Invalid held Native overlay");
+        }
+
+        public ResolvedTemplate template(GenerationResolutionIntent intent,List<DataSplit> requested) {
+            PublishedGenerationBindingValidator.validateManifest(intent,manifest);
+            var expected=intent.expectedDependencies().orElseThrow();
+            if (!manifest.dependencySet().equals(expected) || requested.isEmpty()
+                    || requested.stream().anyMatch(split->!split.getSourceId().equals(intent.sourceId())
+                        || !split.getSourceSnapshot().equals(intent.sourceSnapshot()))) throw invalidOverlay();
+            requested.forEach(GenerationSourceSplitValidator::validateSplit);
+            var ids=splitIdentities(requested).orElseThrow();
+            var original=new HashMap<String,GenerationSplit>();
+            ids.keySet().forEach(id->{if(splits.containsKey(id)) original.put(id,splits.get(id));});
+            if (!matchesSourceRanges(original,ids)) throw invalidOverlay();
+            var template=loadWriteTemplate(dispatch);
+            PublishedGenerationBindingValidator.validateWriteTemplate(manifest,template);
+            return new ResolvedTemplate(bindingTemplate(manifest,template),manifest.rowCount(),manifest.totalBytes(),
+                    dispatch.authorizationScope().definitionSnapshot());
+        }
+
+        private static IllegalStateException invalidOverlay(){return new IllegalStateException("Generated read does not match held Native coverage");}
+    }
+
 
     public PublishedGenerationBindingResolver(GenerationJobStore store) {
         this.store = Objects.requireNonNull(store, "store must not be null");
+        this.foreground=null;
     }
 
     /** Binds model measurement and raw source authorization to the current reader of each retained window. */
@@ -99,6 +146,7 @@ public final class PublishedGenerationBindingResolver {
     private Optional<ResolvedTemplate> resolveTemplate(GenerationResolutionIntent intent, List<DataSplit> splits,
             Optional<LiveRead> reader,
             org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity source, String column) {
+        if (store==null) throw new IllegalStateException("Foreground publication reads need an accepted SELECT");
         Objects.requireNonNull(intent, "intent must not be null");
         splits.forEach(GenerationSourceSplitValidator::validateSplit);
         if (splits.isEmpty() || splits.stream().anyMatch(split ->
@@ -197,6 +245,10 @@ public final class PublishedGenerationBindingResolver {
             GenerationManifest manifest, Map<String, String> requested) {
         Map<String, GenerationSplit> stored = store.loadPublishedSourceSplits(
                 manifest.tenantId(), manifest.jobId(), requested.keySet());
+        return matchesSourceRanges(stored,requested);
+    }
+
+    private static boolean matchesSourceRanges(Map<String,GenerationSplit> stored,Map<String,String> requested) {
         if (!stored.keySet().equals(requested.keySet())) return false;
         for (var entry : stored.entrySet()) {
             final DataSplit split;
@@ -272,6 +324,9 @@ public final class PublishedGenerationBindingResolver {
             String tenantId, String executionId, List<OperatorBinding> bindings) {
         requireText(tenantId, "tenantId");
         requireText(executionId, "executionId");
+        if (foreground!=null && bindings.stream().flatMap(v->v.getArtifactsList().stream()).anyMatch(v->!isGenerated(v.getArtifactType()))) {
+            throw new IllegalStateException("Index reads require their independent qualification");
+        }
         bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
                 .filter(artifact -> isIndex(artifact.getArtifactType()))
                 .filter(artifact -> artifact.getDependenciesList().stream()
@@ -324,6 +379,23 @@ public final class PublishedGenerationBindingResolver {
         var taskSources = taskSplits.stream().map(splits -> matchingSourceObjects(template, splits)).toList();
         Set<String> windowSources = new HashSet<>();
         taskSources.forEach(windowSources::addAll);
+        if (foreground!=null) {
+            if (!isGenerated(template.getArtifactType())) throw new IllegalStateException("Only held generated overlays are installed");
+            var overlay=foreground.held(tenantId,liveAnchor.orElseThrow(),read);
+            var manifest=overlay.manifest();
+            var expected=bindingTemplate(manifest,loadWriteTemplate(overlay.dispatch()));
+            if (!read.equals(publicationRead(expected)) || !expected.equals(template)) throw Overlay.invalidOverlay();
+            for (int index=0;index<taskSources.size();index++) {
+                var ids=taskSources.get(index);
+                var selectedSplits=taskSplits.get(index).stream().filter(split->split.getSourceId().equals(manifest.sourceId())).toList();
+                if (!selectedSplits.isEmpty()) overlay.template(new GenerationResolutionIntent(tenantId,read.artifactId(),
+                        manifest.artifactType(),read.generation(),read.sourceId(),read.sourceSnapshot(),
+                        GenerationSourceCoverage.QUERY_SOURCE_SUBSET,Optional.of(manifest.dependencySet())),selectedSplits);
+                var outputs=overlay.outputs().stream().filter(output->ids.contains(output.sourceObjectId())).toList();
+                prepared.get(index).put(read,new PublishedInput(manifest,outputs,ids,Optional.of(overlay.dispatch())));
+            }
+            return;
+        }
         GenerationManifest manifest = store.findPublishedGeneration(
                 tenantId, read.artifactId(), read.generation(), read.sourceSnapshot())
                 .orElseThrow(() -> new IllegalStateException("pinned artifact generation is no longer published"));

@@ -231,9 +231,19 @@ public final class ManagedFormatIntentCodec {
         }
     }
 
-    public sealed interface PolicyAction permits InitialPolicy, RefreshPolicy {}
+    public sealed interface PolicyAction permits InitialPolicy, RefreshPolicy, ReserveOriginalObservation, WitnessOriginalBytes {}
 
     public record InitialPolicy(SignedArtifact originalOrigin) implements PolicyAction {}
+    /** An original read-only inspection request. Neither action is installation. */
+    public record ReserveOriginalObservation(SignedArtifact originalOrigin) implements PolicyAction {}
+    public record WitnessOriginalBytes(String reservationSha256, long reservationRevision, String physicalSha256)
+            implements PolicyAction {
+        public WitnessOriginalBytes {
+            digestBytes(reservationSha256);
+            digestBytes(physicalSha256);
+            if (reservationRevision <= 0) throw invalid();
+        }
+    }
 
     public record RefreshPolicy(String expectedPolicySha256, String expectedGlobalCustodySha256)
             implements PolicyAction {
@@ -259,25 +269,52 @@ public final class ManagedFormatIntentCodec {
 
     /** Wrap the exact original signed policy and selected action in the existing source command. */
     public static EncodedIntent originalPolicy(PolicyInstall policy, ByteString operation, Instant deadline) {
-        return SourcePublicationIntentCodec.command(
-                SourceIntentKind.SOURCE_INTENT_KIND_QUALIFY_VALUE, operation, encode(out -> {
-                    out.writeByte(QUALIFY_NATIVE_POLICY);
-                    out.write(digestBytes(policy.administratorCertificateSha256()));
-                    out.writeLong(policy.administratorEnrollmentRevision());
-                    out.write(policy.originalPolicy().signedBody(POLICY_PREFIX, MAX_NATIVE_POLICY));
-                    ImmutableRootRefCodec.writeObject(out, policy.originalPolicy().original());
-                    if (policy.action() instanceof InitialPolicy initial) {
-                        out.writeByte(1);
-                        out.write(initial.originalOrigin().signedBody(ORIGIN_PREFIX, MAX_NATIVE_ORIGIN));
-                        ImmutableRootRefCodec.writeObject(out, initial.originalOrigin().original());
-                    } else if (policy.action() instanceof RefreshPolicy refresh) {
-                        out.writeByte(2);
-                        out.write(digestBytes(refresh.expectedPolicySha256()));
-                        out.write(digestBytes(refresh.expectedGlobalCustodySha256()));
-                    } else {
-                        throw invalid();
-                    }
-                }), deadline);
+        byte[] bytes = policyBody(policy);
+        if (inspection(policy) && !inspectionOperation(policy).equals(operation)) throw invalid();
+        return SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_QUALIFY_VALUE,
+                operation, encode(out -> { out.writeByte(QUALIFY_NATIVE_POLICY); out.write(bytes); }), deadline);
+    }
+
+    static boolean inspection(PolicyInstall policy) {
+        return policy.action() instanceof ReserveOriginalObservation || policy.action() instanceof WitnessOriginalBytes;
+    }
+
+    /** The identical stable namespace operation consumed by Rust command 31/subtype 3. */
+    public static ByteString inspectionOperation(PolicyInstall policy) {
+        if (!inspection(policy)) throw invalid();
+        return ByteString.copyFrom(SourceCatalogIntentCodec.hash(
+                ascii("PANGROVA-META-NATIVE-ORIGIN-INSPECTION-V17\0"), policyBody(policy)));
+    }
+
+    static byte[] policyBody(PolicyInstall policy) {
+        byte[] raw = encode(out -> {
+            out.write(digestBytes(policy.administratorCertificateSha256()));
+            out.writeLong(policy.administratorEnrollmentRevision());
+            out.write(policy.originalPolicy().signedBody(POLICY_PREFIX, MAX_NATIVE_POLICY));
+            ImmutableRootRefCodec.writeObject(out, policy.originalPolicy().original());
+            if (policy.action() instanceof InitialPolicy initial) {
+                out.writeByte(1);
+                out.write(initial.originalOrigin().signedBody(ORIGIN_PREFIX, MAX_NATIVE_ORIGIN));
+                ImmutableRootRefCodec.writeObject(out, initial.originalOrigin().original());
+            } else if (policy.action() instanceof RefreshPolicy refresh) {
+                out.writeByte(2);
+                out.write(digestBytes(refresh.expectedPolicySha256()));
+                out.write(digestBytes(refresh.expectedGlobalCustodySha256()));
+            } else if (policy.action() instanceof ReserveOriginalObservation reserve) {
+                out.writeByte(3);
+                out.write(reserve.originalOrigin().signedBody(ORIGIN_PREFIX, MAX_NATIVE_ORIGIN));
+                ImmutableRootRefCodec.writeObject(out, reserve.originalOrigin().original());
+            } else if (policy.action() instanceof WitnessOriginalBytes witness) {
+                out.writeByte(4);
+                out.write(digestBytes(witness.reservationSha256()));
+                out.writeLong(witness.reservationRevision());
+                out.write(digestBytes(witness.physicalSha256()));
+            } else {
+                throw invalid();
+            }
+        });
+        if (inspection(policy) && raw.length > 60 * 1024) throw invalid();
+        return raw;
     }
 
     /** Encode one exact original managed native action, not an I/O grant. */

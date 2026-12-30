@@ -380,21 +380,25 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
     }
 
     private void recoverPublications(Instant now) {
-        if (!(store instanceof org.pangrova.persistence.generation.api.job.GenerationExportRecovery exports)) {
+        if (!(store instanceof org.pangrova.persistence.generation.api.job.GenerationPublicationRecovery exports)) {
             return;
         }
         for (var key : exports.listReadyForPublication(maxInFlight, now)) {
             if (active.values().stream().anyMatch(a -> a.lease.tenantId().equals(key.tenantId())
                     && a.lease.jobId().equals(key.jobId()))) continue;
             var observed = exports.findJob(key.tenantId(), key.jobId());
-            if (observed.isEmpty() || observed.orElseThrow().executionKind()
-                    != org.pangrova.generation.api.enums.GenerationExecutionKind.EXPORT) continue;
+            if (observed.isEmpty()) continue;
+            var admitted = observed.orElseThrow();
+            if (admitted.executionKind() != org.pangrova.generation.api.enums.GenerationExecutionKind.EXPORT
+                    && !(admitted.executionKind() == org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD
+                    && org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(admitted.artifactType())
+                    && admitted.idempotencyKey().startsWith("generated-append-v17:"))) continue;
             var acquired = executionOwnership.acquire(key);
             if (acquired.isEmpty()) continue;
             var anchor = acquired.orElseThrow();
             ownedJobs.put(key, anchor);
             snapshotValidator.accept(observed.orElseThrow());
-            exports.publishAcceptedExport(key, anchor);
+            exports.publishAccepted(key, anchor);
             settleOwnedJob(key, anchor);
         }
     }

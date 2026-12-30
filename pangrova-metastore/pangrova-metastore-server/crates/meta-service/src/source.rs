@@ -16,6 +16,7 @@ mod event_posting;
 mod file;
 mod generated;
 mod generated_cursors;
+mod native_origin;
 mod iceberg_input;
 mod indexing;
 mod lance_ordinary_slot;
@@ -276,6 +277,12 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     ) -> Result<Response<wire::ReadScheduledQualityRulesResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         quality::schedule::read(self, certificate, request.into_inner()).await
+    }
+
+    async fn read_native_origin_observation(&self, request: Request<wire::ReadNativeOriginObservationRequest>)
+        -> Result<Response<wire::ReadNativeOriginObservationResponse>,Status> {
+        let (certificate,_permit)=self.admit(&request)?;
+        native_origin::read(self,certificate,request.into_inner()).await
     }
 
     async fn read_iceberg_input(

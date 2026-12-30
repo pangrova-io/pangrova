@@ -40,12 +40,30 @@ import java.util.stream.Collectors;
 /** Binds protected query reads to generated values of their exact SDK declaration and source snapshot. */
 public final class GeneratedValueReadResolver {
     private final GeneratedValueGenerationBindingResolver artifacts;
+    private final Foreground foreground;
+
+    /** Original SDK identity accompanying a SELECT's source policy, not a catalog name as authority. */
+    public record FixedSource(GeneratedValueGenerationBindingResolver.SourceProof proof,
+            String incarnation,long catalogRevision,String catalogProvider,String tableUuid) {}
+
+    @FunctionalInterface public interface Foreground {
+        Optional<ResolvedRead> resolve(QuerySession actor,QualifiedTableName table,String column,String snapshot,
+                List<DataSplit> splits,FixedSource fixed,WriteDeclarationSnapshot declaration,GeneratedColumnSet columns);
+    }
+
+    public GeneratedValueReadResolver(Foreground foreground,CatalogRegistry catalogs) {
+        this.foreground=java.util.Objects.requireNonNull(foreground); this.artifacts=null;
+        var registry=java.util.Objects.requireNonNull(catalogs);
+        sourceDeployment=(catalog,tenant)->RetainedCatalogDeployment.open(registry,catalog,tenant);
+    }
+
     private final BiFunction<String, String, RetainedCatalogDeployment> sourceDeployment;
 
     /** Original query-bound format observations use the actor's existing lifecycle and deployment. */
     public GeneratedValueReadResolver(GenerationJobStore builds, GeneratedValueBuildMetadataStore metadata,
             java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator,
             CatalogRegistry catalogs) {
+        this.foreground=null;
         this.artifacts = new GeneratedValueGenerationBindingResolver(metadata, builds, sourceValidator);
         var registry = java.util.Objects.requireNonNull(catalogs);
         sourceDeployment = (catalog, tenant) -> RetainedCatalogDeployment.open(registry, catalog, tenant);
@@ -127,8 +145,10 @@ public final class GeneratedValueReadResolver {
             String node = actor.queryId() + ":generated-read:" + ordinal + ":" + definition.getTargetColumn();
             var publication = new PublicationRead(source.table, definition.getTargetColumn(), snapshot);
             var template = publications.computeIfAbsent(publication, key ->
-                    artifacts.resolveRetainedTemplate(actor.tenantId(), key.table().toString(),
-                            key.column(), key.snapshot(), source.splits, () -> sourceProof(actor, source),
+                    foreground!=null ? foreground.resolve(actor,key.table(),key.column(),key.snapshot(),source.splits,
+                            sourceProof(actor,source),declaration,source.definitions)
+                    : artifacts.resolveRetainedTemplate(actor.tenantId(), key.table().toString(),
+                            key.column(), key.snapshot(), source.splits, () -> sourceProof(actor, source).proof(),
                             actor.queryId(), declaration));
             template.ifPresent(resolved -> overlays.add(new GeneratedValuesOverlayPlanBinder.ReadOverlay(
                     ordinal, site.read().getNamedTable().getNamesList(),
@@ -136,7 +156,7 @@ public final class GeneratedValueReadResolver {
         }
     }
 
-    private GeneratedValueGenerationBindingResolver.SourceProof sourceProof(QuerySession actor, ReadSource source) {
+    private FixedSource sourceProof(QuerySession actor, ReadSource source) {
         var selected = source.selected;
         var authority = actor.queryAuthority().orElseThrow();
         try (var operation = authority.enterOperation()) {
@@ -158,12 +178,14 @@ public final class GeneratedValueReadResolver {
             }
             var metadata = owned.metadata();
             metadata.validateReadBinding(session, selected);
-            var owner = selected.physicalOwner().isPresent() && selected.schemaIdentity().isPresent()
-                    ? selected.physicalOwner().orElseThrow()
-                    : GeneratedValueSourceEvidence.observe(session, metadata, selected).evidence().owner();
+            var selection = selected.physicalOwner().isPresent() && selected.schemaIdentity().isPresent()
+                    ? new org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence(
+                            selected.schemaIdentity().orElseThrow(),selected.physicalOwner().orElseThrow()).requireSelection(selected)
+                    : GeneratedValueSourceEvidence.observe(session,metadata,selected).evidence();
             deployment.verifyCurrent();
-            return new GeneratedValueGenerationBindingResolver.SourceProof(
-                    new NativeSourceIdentity(selected.sourceIdentity(), owner.identity()), deployment.fingerprint());
+            return new FixedSource(new GeneratedValueGenerationBindingResolver.SourceProof(
+                    new NativeSourceIdentity(selected.sourceIdentity(),selection.owner().identity()),deployment.fingerprint()),
+                    descriptor.incarnationId(),descriptor.revision(),descriptor.provider(),selection.schema().tableIdentity().formatTableUuid());
         }
     }
 

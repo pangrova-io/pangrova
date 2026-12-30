@@ -2,6 +2,7 @@
 //! Immutable generation submissions share the parent catalog transaction or
 //! bind a separate authenticated SQL acceptance. No queue is written early.
 pub(in crate::source) mod append;
+pub(in crate::source) mod reader;
 mod control;
 mod evidence;
 pub(in crate::source) mod grant;
@@ -109,6 +110,7 @@ pub(in crate::source) fn authorize(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
     let intent = match intent {
+        Intent::GeneratedReader(x) => return reader::access(selected,x,route,now,provider),
         Intent::Control(request) => return control::authorize(selected, request, route, now),
         Intent::PrepareAppend(x) => {
             let Some((access, work, link)) = super::generated::authorize_original(
@@ -190,7 +192,8 @@ impl Transition<'_> {
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let page = match intent {
-            Intent::PrepareAppend(_)
+            Intent::GeneratedReader(_)
+            | Intent::PrepareAppend(_)
             | Intent::AppendHold(_)
             | Intent::GeneratedAppend(_)
             | Intent::Start(_)
@@ -213,6 +216,7 @@ impl Transition<'_> {
         }
         let revision = self.applied.index;
         let changes = match (intent, page) {
+            (Intent::GeneratedReader(x),None)=>reader::acquire(selected,x,revision)?,
             (Intent::Control(request), None) => {
                 control::plan(selected, request, cmd.observed_at, revision)?
             }

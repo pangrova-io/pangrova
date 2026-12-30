@@ -94,6 +94,11 @@ impl SourceRpc for Probe {
             ),
         }))
     }
+    async fn read_native_origin_observation(&self, _: Request<wire::ReadNativeOriginObservationRequest>)
+        ->Result<Response<wire::ReadNativeOriginObservationResponse>,Status>{
+        self.entered.fetch_add(1,Ordering::SeqCst);
+        Ok(Response::new(wire::ReadNativeOriginObservationResponse{result:None}))
+    }
     async fn read_iceberg_input(
         &self,
         request: Request<wire::ReadIcebergInputRequest>,
@@ -537,6 +542,24 @@ async fn source_self_actor_ordinary_limit_precedes_generated_handler() {
         .await
         .unwrap();
     assert_eq!(entered.load(Ordering::SeqCst), 4);
+    drop(client);
+    let _ = stop.send(());
+    task.await.unwrap().unwrap();
+}
+#[tokio::test]
+async fn native_origin_read_is_bounded_before_dispatch_and_is_not_an_installed_receipt() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let (mut client, stop, task) = serve_probe(&entered, Default::default(), ORIGIN_OBSERVER_REPLY_BYTES).await;
+    let oversized = wire::ReadNativeOriginObservationRequest {
+        reserved_observation_sha256: vec![1; ORIGIN_OBSERVER_REQUEST_BYTES + 1],
+        ..Default::default()
+    };
+    let status = client.read_native_origin_observation(oversized).await.unwrap_err();
+    assert!(matches!(status.code(), tonic::Code::OutOfRange | tonic::Code::ResourceExhausted));
+    assert_eq!(entered.load(Ordering::SeqCst), 0);
+    let reply = client.read_native_origin_observation(Default::default()).await.unwrap().into_inner();
+    assert!(reply.result.is_none()); // This probe is not capable of authorizing any observation.
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
     drop(client);
     let _ = stop.send(());
     task.await.unwrap().unwrap();

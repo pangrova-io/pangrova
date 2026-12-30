@@ -33,13 +33,29 @@ final class MetaGenerationReceipts {
     static Optional<Cohort> read(GenerationClient client, GenerationClient.Work work, Instant at,
             Instant deadline, MetaCallDeadline workflow) {
         var original = MetaGenerationJobs.restore(work.original());
-        var ordered = work.initial();
+        return summarize(original, work.initial(), replay(client,work,original,deadline,workflow),at);
+    }
+
+    static Cohort reader(GenerationClient client, org.pangrova.metastore.client.GeneratedOverlayReader.Held held,
+            Instant end, MetaCallDeadline wf) {
+        var original=MetaGenerationJobs.restore(held.original());
+        var ordered=GenerationClient.Work.firstStage(held.original());
+        var accepted=replay(ordered,original,false,rank->Optional.of(client.overlayReceipt(held,rank,end,wf)));
+        var cohort=summarize(original,ordered,accepted,held.publication().publishedAt()).orElseThrow();
+        if (!cohort.digest().equals(held.publication().reports())
+                || !cohort.selected().manifest().manifestSha256().equals(held.publication().manifest())) {
+            throw new IllegalStateException("Native reader receipt differs from the sealed generated source");
+        }
+        return cohort;
+    }
+
+    private static Optional<Cohort> summarize(MetaGenerationJobs.Original original,List<GenerationClient.Page> ordered,
+            List<MetaTabularManifest.Completed> receipts,Instant at) {
         if (ordered.isEmpty() || ordered.size() != original.pages().size()) {
             throw new IllegalStateException("Publication needs the final authorized output stage");
         }
         var digest = Sha256Digests.sha256();
         digest.update("PANGROVA-GENERATION-NATIVE-REPORTS-V1\0".getBytes(StandardCharsets.US_ASCII));
-        var receipts = replay(client, work, original, deadline, workflow);
         if (receipts.size() != ordered.size()) return Optional.empty();
         Instant latest = at;
         for (var committed : receipts) {
@@ -48,11 +64,12 @@ final class MetaGenerationReceipts {
             if (latest.isBefore(report.completedAt())) latest = report.completedAt();
         }
         boolean generated = GenerationArtifactReportEvidence.requiresOriginalGeneratedOutput(original.job().artifactType());
-        var manifest = generated ? MetaGeneratedManifest.prepare(original.job(), original.pages(), receipts, latest)
+        boolean nativeIndex = GenerationArtifactReportEvidence.requiresVersionedIndexOutput(original.job().artifactType());
+        var manifest = nativeIndex ? MetaNativeIndexReceipts.prepare(original,receipts,latest) : generated ? MetaGeneratedManifest.prepare(original.job(), original.pages(), receipts, latest)
                 : MetaTabularManifest.prepare(original, receipts, latest);
         var reports = receipts.stream().map(MetaTabularManifest.Completed::receipt).toList();
         var outputs = reports.stream().flatMap(r -> r.outputs().stream()).toList();
-        var orderedOutputs = generated ? MetaGeneratedManifest.ordered(outputs)
+        var orderedOutputs = nativeIndex ? MetaNativeIndexReceipts.ordered(outputs) : generated ? MetaGeneratedManifest.ordered(outputs)
                 : TabularExportManifestCodec.verifyAndOrder(manifest, outputs);
         return Optional.of(new Cohort(new MetaGenerationJobs.Published(manifest, orderedOutputs, reports),
                 HexFormat.of().formatHex(digest.digest())));
@@ -69,15 +86,19 @@ final class MetaGenerationReceipts {
 
     private static List<MetaTabularManifest.Completed> replay(GenerationClient client, GenerationClient.Work work,
             MetaGenerationJobs.Original original, Instant deadline, MetaCallDeadline workflow) {
-        var ordered = work.initial();
+        return replay(work.initial(),original,work.cancelled().isPresent(),rank->client.completion(work,rank,deadline,workflow));
+    }
+
+    private static List<MetaTabularManifest.Completed> replay(List<GenerationClient.Page> ordered, MetaGenerationJobs.Original original,
+            boolean cancelled,java.util.function.IntFunction<Optional<GenerationClient.Completion>> evidence) {
         var receipts = new ArrayList<MetaTabularManifest.Completed>();
         var pages = original.pages().stream().collect(java.util.stream.Collectors.toMap(
                 GenerationPage::pageId, java.util.function.Function.identity()));
         String wire = null;
         for (int rank = 0; rank < ordered.size(); rank++) {
-            var value = client.completion(work, rank, deadline, workflow);
+            var value = evidence.apply(rank);
             if (value.isEmpty()) {
-                if (work.cancelled().isEmpty()) return List.of();
+                if (!cancelled) return List.of();
                 continue;
             }
             var nativeReceipt = value.orElseThrow();

@@ -269,7 +269,7 @@ public final class MaterializationReaderClient {
         return value;
     }
 
-    private static io.grpc.StatusRuntimeException invalid() {
+    private static RuntimeException invalid() {
         return SourceAuthorityChecks.invalid("Invalid materialization reader observation or receipt");
     }
 }
