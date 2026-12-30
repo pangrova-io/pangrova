@@ -106,7 +106,7 @@ pub(in crate::source) fn authorize(
                             if !d.attach || build_revision!=d.claim_revision || pin_cut!=d.pin_revision
                                 || pin.coverage.is_none() || pin.source.catalog_revision!=d.catalog_revision
                                 || pin.source.authorization_revision!=d.authorization_revision || build.target.table_uuid!=d.table_uuid
-                                || build.definition.snapshot.snapshot_id!=d.snapshot || build.definition.snapshot.head_revision!=d.head_revision {
+                                || build.definition.snapshot.snapshot_id!=d.snapshot || build.definition.snapshot.head_revision>d.head_revision {
                                 return Ok(None);
                             }
                         }
@@ -164,7 +164,10 @@ pub(in crate::source) fn authorize(
                 return Ok(None);
             }
             if let Action::StartReference(d)=&i.action {
-                if current.table!=d.root || current.metadata!=d.previous || current.roster.is_none() {return Ok(None)}
+                if current.table!=d.root || current.roster.is_none() {return Ok(None)}
+                let Some((table,grant))=crate::source::iceberg::index_reference::physical_base(selected,&build.target,&build.principal,
+                    d.authorization_revision,d.catalog_revision)? else{return Ok(None)};
+                if table.location!=d.root ||table.head_revision!=d.head_revision||table.metadata_location!=d.previous_uri ||grant.metadata!=d.previous ||grant.snapshot_id!=d.snapshot{return Ok(None)}
             }
             let roster = current.roster;
             let expires = current.expires;

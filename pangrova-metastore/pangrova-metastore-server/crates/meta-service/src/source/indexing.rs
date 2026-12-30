@@ -65,8 +65,13 @@ pub(super) async fn read(
     if reference.as_ref().is_some_and(|r|detail.as_ref()!=Some(&r.id)||request.retained_generation.is_some()){
         return Err(invalid("conflicting exact index reference selector"));
     }
+    let reference_base=request.index_reference_base.as_deref().map(meta_protocol::source::indexing::reference::base::Lookup::decode)
+        .transpose().map_err(|_|invalid("exact index reference writer"))?;
+    if reference_base.as_ref().is_some_and(|r|detail.as_ref()!=Some(&r.id)||reference.is_some()||request.retained_generation.is_some()){
+        return Err(invalid("conflicting original index reference writer selector"));
+    }
     let query = Query {
-        reference,
+        reference_base,reference,
         retained: request.retained_generation==Some(true),
         detail,
         name: TableIdentity {
@@ -143,7 +148,8 @@ pub(super) async fn read(
                         project(row, current)
                     })
                     .collect(),
-                index_reference_candidate:read.value.reference,
+                retained_index_reference:read.value.retention.as_ref().and_then(|r|r.reference.clone()),
+                index_reference_base:read.value.reference_base,index_reference_candidate:read.value.reference,
                 native_generation: read.value.native.map(|p| wire::NativeIndexGenerationObservation{
                     index_id:p.id.index.to_vec(),generation:p.id.generation,job_id:p.job,original_sha256:p.original.to_vec(),
                     declaration_revision:p.issued,publication_revision:p.published,manifest_sha256:p.manifest.to_vec(),

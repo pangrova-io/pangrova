@@ -55,6 +55,10 @@ pub fn read_index_directory(
         table: q.name.table.clone(),
         table_uuid,
     };
+    if let Some(lookup)=&q.reference_base {
+        if q.reference.is_some()||q.retained||q.detail.as_ref()!=Some(&lookup.id){return Ok(None)}
+        return reference::base(&mut selected,q,&target,route,actor,lookup,now,valid_through,provider);
+    }
     if let Some(lookup)=&q.reference {
         if q.retained || q.detail.as_ref()!=Some(&lookup.id){return Ok(None)}
         return reference::read(&mut selected,q,&target,route,actor,lookup,now,valid_through,provider);
@@ -192,7 +196,7 @@ pub fn read_index_directory(
         publication = Some(*record);
     }
     Ok((!selected.exhausted).then_some(Observation {
-        reference:None,native:None,
+        reference_base:None,reference:None,native:None,
         retention: None,
         active,
         publication,

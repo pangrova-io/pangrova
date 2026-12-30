@@ -56,7 +56,7 @@ final class OrdinaryFileDeployment {
             java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource
                     .OriginalRead> externalProof) {
         if (exchange.isEmpty() && history.isEmpty() && paimonReads.isEmpty() && icebergReads.isEmpty()
-                && multipart.isEmpty() && externalProof.isEmpty()) {
+                && multipart.isEmpty() && externalProof.isEmpty() && !roster.indexReferenceObserver()) {
             throw new IllegalStateException("Worker enrollment has no selected private task service");
         }
         return new CoordinatorHttpServer.FileControl(roster.port(),
@@ -84,9 +84,13 @@ final class OrdinaryFileDeployment {
         }
     }
 
-    record Roster(int version, int port, Map<String, WorkerRegistrationIdentity> peers) {
+    record Roster(int version, int port, Map<String, WorkerRegistrationIdentity> peers,
+            boolean indexReferenceObserver, java.net.URI indexReferencePeer) {
+        Roster(int version,int port,Map<String,WorkerRegistrationIdentity> peers){this(version,port,peers,false,null);}
         Roster {
             peers = Map.copyOf(peers);
+            if(indexReferenceObserver && indexReferencePeer!=null)
+                throw new IllegalArgumentException("A reference writer cannot enroll as its own private observer");
         }
 
         WorkerRegistrationIdentity requirePeer(String workerId) {

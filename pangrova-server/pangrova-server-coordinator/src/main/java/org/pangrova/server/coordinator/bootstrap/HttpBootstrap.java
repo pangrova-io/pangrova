@@ -122,7 +122,7 @@ final class HttpBootstrap {
                         }
                         var roster = OrdinaryFileDeployment.readRoster(path);
                         coordinatorBootstrap.enrollDatasetWorkers(roster);
-                        return OrdinaryFileDeployment.services(roster, config.transport().shuffleTls(),
+                        var control = OrdinaryFileDeployment.services(roster, config.transport().shuffleTls(),
                                 workerRegistry, config.workerHealth(),
                                 coordinatorBootstrap.datasetFileExchange(),
                                 coordinatorBootstrap.historyProof(),
@@ -130,6 +130,10 @@ final class HttpBootstrap {
                                 coordinatorBootstrap.originalIcebergReadExchange(),
                                 coordinatorBootstrap.generationMultipart(),
                                 coordinatorBootstrap.externalIcebergProof());
+                        // Only an explicit separate observer role is exposed on the existing mTLS listener.
+                        return roster.indexReferenceObserver()
+                                ? control.withIndexReferenceObserver(coordinatorBootstrap.indexSnapshotReferenceObserver())
+                                : control;
                     }));
             httpServer.bind();
             return httpServer.getPort();

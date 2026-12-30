@@ -72,7 +72,7 @@ pub(super) fn read(
         return Ok(None);
     }
     Ok(Some(Observation {
-        reference:None,
+        reference_base:None,reference:None,
         native: Some(ResultPointer {
             id: indexing::build::Id {
                 index: i.index_id,

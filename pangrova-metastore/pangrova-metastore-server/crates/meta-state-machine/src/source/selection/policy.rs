@@ -155,10 +155,10 @@ impl Selected<'_, '_> {
             if policy.head_revision > table.head_revision || table.column_tags.requires_mask() {
                 return Ok(None);
             }
-            let Some(value) = self.compaction_projection(table, &policy)? else {
-                return Ok(None);
-            };
-            value
+            match crate::source::iceberg::index_reference::projection(self,table,&policy)?{
+                Some(Some(value))=>value, Some(None)=>return Ok(None),
+                None=>{let Some(value)=self.compaction_projection(table,&policy)? else{return Ok(None)};value}
+            }
         } else {
             policy
         };

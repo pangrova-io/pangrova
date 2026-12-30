@@ -254,6 +254,11 @@ fn select_impl(
     {
         return Ok(None);
     }
+    // Only a positive SELECT resolves the same baseline data snapshot after a proven official SDK reference-only pointer CAS.
+    // Mutation purposes always see the true current physical catalog pointer.
+    let (table,policy) = if matches!(request.purpose,IcebergReadPurpose::Select) {
+        crate::source::iceberg::index_reference::data_source(selected,&table,&policy)?.unwrap_or((table,policy))
+    } else {(table,policy)};
     // An exact fully readable table is narrower than a metadata-only lookup,
     // a policy-filtered/masked request, a parent write, or a quality child.
     let private_exact = matches!(request.purpose,IcebergReadPurpose::Select)

@@ -5,7 +5,6 @@ import org.pangrova.types.value.TypedRow;
 import org.pangrova.metastore.client.IndexAuthorityClient;
 import org.pangrova.metastore.client.IndexPublication;
 import org.pangrova.server.coordinator.bootstrap.MetaIndexHistoryFixture;
-import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.junit.jupiter.api.BeforeAll;
@@ -213,10 +212,7 @@ class IndexGenerationRollbackE2ETest extends SqlE2ETestBase {
             IndexReadiness.awaitReady(sqlRunner, fqn(), "idx_drop2");
             var initial = requireIndex("idx_drop2");
             long initialSnapshot = initial.definition().snapshot().snapshotId();
-            SnapshotPinProvider pins = snapshotPins();
-            assertThat(pins.getSnapshotPinsForIndex(CATALOG, SCHEMA, tableName, initial.id().toString()))
-                    .extracting(org.pangrova.connector.api.index.SnapshotPinReference::snapshotToken)
-                    .contains(Long.toString(initialSnapshot));
+            assertThat(knownTags(initial.id(),initial.generation())).containsExactly(initialSnapshot);
             var initialFiles = files(initial.id(),initial.generation());
             assertThat(initialFiles).isNotEmpty().allSatisfy(mapping -> {
                 assertThat(mapping.generation()).isEqualTo(initial.generation());
@@ -237,11 +233,8 @@ class IndexGenerationRollbackE2ETest extends SqlE2ETestBase {
                         assertThat(rebuilt.generation()).isEqualTo(initial.generation() + 1);
                         assertThat(rebuilt.definition().snapshot()).isNotEqualTo(initial.definition().snapshot());
                         long rebuiltSnapshot = rebuilt.definition().snapshot().snapshotId();
-                        assertThat(pins.getSnapshotPinsForIndex(
-                                CATALOG, SCHEMA, tableName, initial.id().toString()))
-                                .extracting(org.pangrova.connector.api.index.SnapshotPinReference::snapshotToken)
-                                .containsExactlyInAnyOrder(
-                                        Long.toString(initialSnapshot), Long.toString(rebuiltSnapshot));
+                        assertThat(knownTags(initial.id(),initial.generation(),rebuilt.generation()))
+                                .containsExactlyInAnyOrder(initialSnapshot,rebuiltSnapshot);
                         var files = java.util.stream.Stream.concat(files(initial.id(),initial.generation()).stream(),
                                 files(rebuilt.id(),rebuilt.generation()).stream()).toList();
                         assertThat(files).extracting(PhysicalMapping::generation)
@@ -264,8 +257,8 @@ class IndexGenerationRollbackE2ETest extends SqlE2ETestBase {
             assertThat(retired.original().active()).isFalse();assertThat(retiredSuccessor.original().active()).isFalse();
             // DROP retires query use immediately. The default grace period keeps
             // both physical generations and Iceberg refs until the GC cycle.
-            assertThat(pins.getSnapshotPinsForIndex(CATALOG, SCHEMA, tableName, initial.id().toString()))
-                    .hasSize(2);
+            assertThat(knownTags(initial.id(),initial.generation(),retiredSuccessor.declaration().generation()))
+                    .containsExactlyInAnyOrder(initialSnapshot,retiredSuccessor.original().content().snapshot().snapshotId());
             files(initial.id(),initial.generation()).forEach(mapping -> assertPhysicalIndexFile(mapping));
             files(initial.id(),retired.declaration().generation()).forEach(mapping -> assertPhysicalIndexFile(mapping));
 
@@ -348,26 +341,26 @@ class IndexGenerationRollbackE2ETest extends SqlE2ETestBase {
         }
         return observed.size();
     }
-    private record PhysicalMapping(int generation,IndexPublication.Mapping original) {}
+    private record PhysicalMapping(java.util.UUID index,int generation,IndexPublication.Mapping original) {}
     private List<PhysicalMapping> files(java.util.UUID id,int generation){
         var selected=history().retained(id,generation).original().content();assertThat(selected.id()).isEqualTo(id);
         assertThat(selected.generation()).isEqualTo(generation);return selected.files().stream()
-                .map(f->new PhysicalMapping(selected.generation(),f)).toList();
+                .map(f->new PhysicalMapping(id,selected.generation(),f)).toList();
     }
-    private SnapshotPinProvider snapshotPins() {
-        var current = authenticatedCatalogSession(CATALOG);
-        var scoped = org.pangrova.metadata.connector.DefaultConnectorSession.fromSessionContext(
-                new org.pangrova.metadata.api.session.MetadataSessionContext(current.getUser(), CATALOG, SCHEMA,
-                        "UTC", "en", current.getProperties(), current.getProperties().get("tenant_id"), "",
-                        "index-pin-test"));
-        return metadataBootstrap.catalogRegistry().getCatalog(CATALOG)
-                .getMetadata(scoped)
-                .getScopedIndexSupport(scoped).orElseThrow()
-                .getSnapshotPinProvider().orElseThrow();
+    private List<Long> knownTags(java.util.UUID index,Integer... generations) {
+        var descriptor=metadataBootstrap.catalogRegistry().getCatalogDescriptor(CATALOG).orElseThrow();
+        return history().exactTags(index,List.of(generations),descriptor);
     }
 
     private void assertPhysicalIndexFile(PhysicalMapping value) {
         var m=value.original();String location=m.artifact();
+        if(m.original().isPresent()){
+            var descriptor=metadataBootstrap.catalogRegistry().getCatalogDescriptor(CATALOG).orElseThrow();
+            try{history().requireArtifact(value.index(),value.generation(),m,descriptor);}
+            catch(java.io.IOException failure){throw new IllegalStateException("Original versioned artifact unavailable",failure);}
+            return;
+        }
+
         Path path=location.startsWith("file:")?Path.of(java.net.URI.create(location)):Path.of(location);
         assertThat(path.isAbsolute()).isTrue();
         assertThat(Files.isRegularFile(path)).as("persisted scalar index file: %s",path).isTrue();

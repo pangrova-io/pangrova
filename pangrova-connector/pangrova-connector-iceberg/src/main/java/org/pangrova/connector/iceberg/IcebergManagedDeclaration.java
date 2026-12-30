@@ -44,6 +44,9 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
     @Override public boolean hasIndexRef(Owner owner,MetadataObject committed){
         return IcebergIndexSnapshotRefs.present(owner,original(owner.tableUuid(),owner.root(),committed));
     }
+    @Override public boolean hasExactlyIndexRefs(List<Owner> expected,MetadataObject committed){
+        return IcebergIndexSnapshotRefs.exact(expected,committed);
+    }
     @Override public void verifyIndexRef(Owner owner,MetadataObject previous,MetadataObject next,boolean attach){
         IcebergIndexSnapshotRefs.verify(owner,previous,next,attach);
     }

@@ -22,4 +22,6 @@ public interface ManagedIndexSnapshotRefs {
     /** Independently read both exact immutable versions. All non-reference table state must be unchanged. */
     void verifyIndexRef(Owner owner, MetadataObject predecessor, MetadataObject successor, boolean attach);
     boolean hasIndexRef(Owner owner,MetadataObject committed);
+    /** Confirms the complete known set for one specific index only. Never returns another index's refs. */
+    boolean hasExactlyIndexRefs(java.util.List<Owner> expected, MetadataObject committed);
 }

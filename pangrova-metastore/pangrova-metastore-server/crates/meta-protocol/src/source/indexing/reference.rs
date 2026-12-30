@@ -2,6 +2,9 @@
 //! A create-only SDK metadata candidate belonging to one real index generation and attempt.
 //! The candidate is never the catalog pointer. The only successful publication is the managed table CAS.
 pub mod observation;
+pub mod audit;
+pub mod base;
+pub mod pointer;
 use super::{
     build::{Id, Owner, TAG},
     *,

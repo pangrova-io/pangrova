@@ -46,9 +46,18 @@ public final class ManagedIcebergCatalogIntentCodec {
     private ManagedIcebergCatalogIntentCodec() {}
 
     public sealed interface Action permits CreateNamespace, AlterNamespace, DropNamespace,
-            CreateTable, CommitTable, RenameTable, DropTable, ColumnTag {
+            CreateTable, CommitTable, RenameTable, DropTable, ColumnTag, IndexReference {
         int tag();
         String namespace();
+    }
+
+    /** Separate request discriminant; the immutable response is the ordinary successful pointer CAS (action 5). */
+    public record IndexReference(String namespace,String table,IndexReferenceObservation original,long verifiedAt) implements Action {
+        public IndexReference {
+            identifier(namespace,"namespace");identifier(table,"table");
+            if(verifiedAt<=original.acknowledgedAt())throw invalid("Incomplete independent reference verification");
+        }
+        @Override public int tag(){return 5;}
     }
 
     public record CreateNamespace(String namespace, Map<String, String> properties,
@@ -427,6 +436,10 @@ public final class ManagedIcebergCatalogIntentCodec {
 
         private static void requireCommitTarget(Action action, String coordinatorCertificate,
                 String tenant, String principal, String catalog, String catalogIncarnation, long catalogRevision) {
+            if (action instanceof IndexReference ref && (!coordinatorCertificate.equals(ref.original().writer().certificate())
+                    || catalogRevision != ref.original().draft().catalogRevision())) {
+                throw invalid("Native reference belongs to another physical writer or catalog revision");
+            }
             if (action instanceof CommitTable commit && commit.permit().isPresent()) {
                 var original = commit.permit().orElseThrow().original();
                 var scope = original.scope();
@@ -544,6 +557,7 @@ public final class ManagedIcebergCatalogIntentCodec {
             out.writeByte(14);
         } else if (action instanceof DropTable drop && drop.permit().isPresent()) {
             out.writeByte(15);
+        } else if (action instanceof IndexReference) {out.writeByte(19);
         } else if (action instanceof CommitTable commit && commit.nativePreparationSha256().isPresent()) {
             out.writeByte(18);
         } else if (action instanceof CommitTable commit && commit.stream().isPresent()) {
@@ -582,6 +596,12 @@ public final class ManagedIcebergCatalogIntentCodec {
             writeLocation(out, a.location());
             writeLocation(out, a.metadataLocation());
             out.writeByte(a.formatVersion());
+        } else if(action instanceof IndexReference a){
+            bounded(out,a.namespace(),MAX_IDENTIFIER_BYTES);bounded(out,a.table(),MAX_IDENTIFIER_BYTES);
+            var o=a.original();var d=o.draft();o.owner(out);out.writeBoolean(d.attach());
+            out.writeLong(d.tableUuid().getMostSignificantBits());out.writeLong(d.tableUuid().getLeastSignificantBits());
+            out.writeLong(d.headRevision());out.writeLong(a.verifiedAt());out.write(SourceCatalogIntentCodec.digestBytes(o.originalSha256()));
+            bounded(out,d.previousUri(),MAX_LOCATION_BYTES);bounded(out,d.targetUri(),MAX_LOCATION_BYTES);
         } else if (action instanceof CommitTable a) {
             writeCommit(out, a);
         } else if (action instanceof RenameTable a) {
@@ -741,6 +761,9 @@ public final class ManagedIcebergCatalogIntentCodec {
     }
 
     private static boolean matchesTable(Action action, String table, String uuid, long head, String location) {
+        if(action instanceof IndexReference ref){var d=ref.original().draft();
+            return table.equals(ref.table())&&uuid.equals(uuidHex(d.tableUuid()))&&SourceAuthorityChecks.nextRevision(d.headRevision(),head)&&location.equals(d.targetUri());}
+
         if (action instanceof CreateTable create) {
             return table.equals(create.table()) && uuid.equals(uuidHex(create.tableUuid()))
                     && head == 1 && location.equals(create.metadataLocation());

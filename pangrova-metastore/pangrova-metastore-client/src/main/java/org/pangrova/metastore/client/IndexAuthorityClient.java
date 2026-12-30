@@ -175,7 +175,7 @@ public final class IndexAuthorityClient {
     public sealed interface RetainedResult permits RetainedGeneration,RefusedRetained {}
     public record RefusedRetained(Reason reason) implements RetainedResult {}
     public record RetainedGeneration(UUID tableId, Row declaration, boolean dropped, IndexPublication original,
-            Optional<Instant> sourceProtectedThrough) implements RetainedResult {}
+            Optional<Instant> sourceProtectedThrough,Optional<IndexRetainedReference> reference) implements RetainedResult {}
     public record NativeGeneration(UUID tableId, Row row, String job,String originalSha256,long declarationRevision,
             GenerationClient.Publication publication) {}
     /** A bound native receipt is not a READY index until its original reports and output manifest have replayed. */
@@ -193,27 +193,46 @@ public final class IndexAuthorityClient {
     /** A known original START is visible solely to its distinct, currently enrolled native observer. */
     public Optional<IndexReferenceObservation> readReference(Scope scope,Generation id,UUID attempt,boolean attach,long start,
             Instant deadline,MetaCallDeadline workflow){
-        workflow.limit(deadline);var request=ReadIndexDirectoryRequest.newBuilder().setRoute(route)
+        return readReferenceStatus(scope,id,attempt,attach,start,deadline,workflow).map(ReferenceStatus::original);
+    }
+    public record ReferenceStatus(IndexReferenceObservation original,java.util.OptionalLong verifiedAt){}
+    public Optional<ReferenceStatus> readReferenceStatus(Scope scope,Generation id,UUID attempt,boolean attach,long start,
+            Instant deadline,MetaCallDeadline workflow){
+        var data=readReferenceSlot(scope,id,IndexReferenceObservation.lookup(id,attempt,attach,start),true,deadline,workflow);
+        if(data.isEmpty())return Optional.empty();var o=data.orElseThrow();
+        var v=IndexReferenceObservation.decode(o.getIndexReferenceCandidate(),id,attempt,attach,start);
+        if(!uuid(o.getTableUuid()).equals(v.draft().tableUuid())||v.acknowledgedAt()>o.getDirectoryRevision()
+                || o.getDirectoryRevision()>o.getApplied().getIndex() ||v.draft().authorizationRevision()!=scope.authorizationRevision()
+                ||v.draft().catalogRevision()!=scope.catalogRevision())throw invalid("Stale index reference ACK");
+        return Optional.of(new ReferenceStatus(v, v.acknowledgedAt()==o.getDirectoryRevision() ? java.util.OptionalLong.empty()
+                : java.util.OptionalLong.of(o.getDirectoryRevision())));
+    }
+
+    public Optional<IndexReferenceObservation.Base> readReferenceBase(Scope scope,Generation id,UUID attempt,long claim,long pin,Instant deadline,MetaCallDeadline workflow){
+        var lookup=IndexReferenceObservation.baseLookup(id,attempt,claim,pin);var data=readReferenceSlot(scope,id,lookup,false,deadline,workflow);
+        if(data.isEmpty())return Optional.empty();var o=data.orElseThrow();var base=IndexReferenceObservation.decodeBase(o.getIndexReferenceBase(),lookup);
+        if(!uuid(o.getTableUuid()).equals(base.table())||o.getDirectoryRevision()!=claim||Math.max(claim,pin)>o.getApplied().getIndex())
+            throw invalid("Foreign index reference predecessor");return Optional.of(base);
+    }
+    private Optional<org.pangrova.protocol.meta.v1.IndexDirectoryObservation> readReferenceSlot(Scope scope,Generation id,byte[] selector,
+            boolean observer,Instant deadline,MetaCallDeadline workflow){
+        workflow.limit(deadline);var builder=ReadIndexDirectoryRequest.newBuilder().setRoute(route)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setTenant(scope.tenant()).setPrincipal(scope.principal())
                 .setAuthorizationRevision(scope.authorizationRevision()).setCatalog(scope.catalog()).setCatalogIncarnation(scope.incarnation())
                 .setCatalogRevision(scope.catalogRevision()).setSchema(scope.schema()).setTable(scope.table())
                 .setPublicationIndex(ByteString.copyFrom(encode(out->{out.writeLong(id.index().getMostSignificantBits());out.writeLong(id.index().getLeastSignificantBits());})))
-                .setPublicationGeneration(id.generation()).setIndexReferenceCandidate(ByteString.copyFrom(IndexReferenceObservation.lookup(id,attempt,attach,start))).build();
+                .setPublicationGeneration(id.generation());
+        if(observer)builder.setIndexReferenceCandidate(ByteString.copyFrom(selector));else builder.setIndexReferenceBase(ByteString.copyFrom(selector));var request=builder.build();
         var response=MetaClient.unary(channel,READ,request,64*1024,workflow);
         if(response.hasUnavailable()){SourceAuthorityChecks.requireReason(response.getUnavailable());return Optional.empty();}
         var o=response.getObservation();var actual=new Scope(o.getTenant(),o.getPrincipal(),o.getAuthorizationRevision(),o.getCatalog(),
                 o.getCatalogIncarnation(),o.getCatalogRevision(),o.getSchema(),o.getTable());
-        if(!scope.equals(actual)||!o.hasIndexReferenceCandidate()||o.hasPublication()||o.hasNativeGeneration()||o.getRowsCount()!=0
+        if(!scope.equals(actual)||o.hasRetainedIndexReference()||o.hasIndexReferenceCandidate()!=observer||o.hasIndexReferenceBase()==observer||o.hasPublication()||o.hasNativeGeneration()||o.getRowsCount()!=0
                 ||!o.hasDirectoryRevision())throw invalid("Foreign index reference response");
         var at=ReadObservationChecks.requireReadCut(route,o.getRoute(),o.getApplied(),o.getObservedAt(),deadline);
         ReadObservationChecks.requireExpiry(at,o.getObservationExpiresAt(),deadline,"Stale index reference observation");
-        var v=IndexReferenceObservation.decode(o.getIndexReferenceCandidate(),id,attempt,attach,start);
-        if(!uuid(o.getTableUuid()).equals(v.draft().tableUuid())||v.acknowledgedAt()!=o.getDirectoryRevision()
-                || v.acknowledgedAt()>o.getApplied().getIndex() ||v.draft().authorizationRevision()!=scope.authorizationRevision()
-                ||v.draft().catalogRevision()!=scope.catalogRevision())throw invalid("Stale index reference ACK");
-        return Optional.of(v);
+        return Optional.of(o);
     }
-
     private Projected observe(Scope scope, Optional<Generation> detail,boolean retained,boolean nativeDetail,Instant deadline, MetaCallDeadline workflow) {
         workflow.limit(deadline);
         var request = ReadIndexDirectoryRequest.newBuilder().setRoute(route)
@@ -231,7 +250,7 @@ public final class IndexAuthorityClient {
             return new Projected(new Refused(SourceAuthorityChecks.requireReason(response.getUnavailable())),Optional.empty(),Optional.empty());
         }
         var observed = response.getObservation();
-        if (observed.hasIndexReferenceCandidate() || !observed.hasDirectoryRevision() || observed.getDirectoryRevision() > observed.getApplied().getIndex()
+        if (observed.hasRetainedIndexReference() && !retained || observed.hasIndexReferenceBase() || observed.hasIndexReferenceCandidate() || !observed.hasDirectoryRevision() || observed.getDirectoryRevision() > observed.getApplied().getIndex()
                 || !scope.equals(new Scope(observed.getTenant(), observed.getPrincipal(),
                 observed.getAuthorizationRevision(), observed.getCatalog(), observed.getCatalogIncarnation(),
                 observed.getCatalogRevision(), observed.getSchema(), observed.getTable()))) {
@@ -267,8 +286,13 @@ public final class IndexAuthorityClient {
                 Optional<Instant> through=proof.hasSourceProtectedThrough()?
                     Optional.of(MetaWireCodec.decodeInstant(proof.getSourceProtectedThrough())):Optional.empty();
                 // May be expired; never invent an Iceberg tag or extend provider protection beyond this horizon.
-                audit=Optional.of(new RetainedGeneration(uuid(observed.getTableUuid()),rows.get(0),
-                    proof.getDeclarationDropped(),selected.orElseThrow(),through));
+                var tableId=uuid(observed.getTableUuid());
+                var ref=observed.hasRetainedIndexReference()?Optional.of(IndexRetainedReference.decode(observed.getRetainedIndexReference(),
+                        expected,tableId,proof.getRevision(),scope)):Optional.<IndexRetainedReference>empty();
+                if(ref.isPresent()&&(through.isEmpty()||ref.orElseThrow().snapshot()!=selected.orElseThrow().content().snapshot().snapshotId()))
+                    throw invalid("Changed retained source generation");
+                audit=Optional.of(new RetainedGeneration(tableId,rows.get(0),
+                    proof.getDeclarationDropped(),selected.orElseThrow(),through,ref));
             } else if(proof.hasDeclarationDropped()||proof.hasCurrentGeneration()||proof.hasSourceProtectedThrough()){
                 throw invalid("Unexpected retained generation data");
             }

@@ -108,6 +108,8 @@ public final class CoordinatorHttpServer {
         ResourceConfig config = buildResourceConfig(deps, statusWaits,
                 () -> getQueryOwnerEndpoint(ownerEndpointFactory), queryPeers, fileControl.map(FileControl::custody));
         fileControl.flatMap(FileControl::externalProofResource).ifPresent(config::register);
+        fileControl.flatMap(c -> c.indexReferenceObserver().map(v -> new org.pangrova.server.coordinator.http.endpoint.IndexSnapshotReferenceResource(c.port(),v)))
+                .ifPresent(config::register);
         fileControl.flatMap(control -> control.telemetry().map(receiver ->
                 new WorkerTelemetryResource(control.port(), receiver))).ifPresent(config::register);
         handler.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
@@ -173,7 +175,17 @@ public final class CoordinatorHttpServer {
     /** Uses the existing server, resource, token check and PKI. The public connector keeps its prior behavior. */
     public record FileControl(int port, javax.net.ssl.SSLContext tls, CoordinatorTaskResource.FileCustody custody,
             java.util.Optional<ExternalIcebergIssuedReadProofResource.OriginalRead> externalIcebergProof,
-            java.util.Optional<WorkerTelemetryResource.Receiver> telemetry) {
+            java.util.Optional<WorkerTelemetryResource.Receiver> telemetry,
+            java.util.Optional<org.pangrova.server.coordinator.http.endpoint.IndexSnapshotReferenceResource.Original> indexReferenceObserver) {
+        public FileControl(int port,javax.net.ssl.SSLContext tls,CoordinatorTaskResource.FileCustody custody,
+                java.util.Optional<ExternalIcebergIssuedReadProofResource.OriginalRead> externalIcebergProof,
+                java.util.Optional<WorkerTelemetryResource.Receiver> telemetry) {
+            this(port,tls,custody,externalIcebergProof,telemetry,java.util.Optional.empty());
+        }
+        public FileControl withIndexReferenceObserver(org.pangrova.server.coordinator.http.endpoint.IndexSnapshotReferenceResource.Original observer) {
+            if(indexReferenceObserver.isPresent())throw new IllegalStateException("Index observer already installed");
+            return new FileControl(port,tls,custody,externalIcebergProof,telemetry,java.util.Optional.of(observer));
+        }
         /** Existing production callers leave the optional private proof absent. */
         public FileControl(int port, javax.net.ssl.SSLContext tls, CoordinatorTaskResource.FileCustody custody) {
             this(port, tls, custody, java.util.Optional.empty(), java.util.Optional.empty());
@@ -185,6 +197,7 @@ public final class CoordinatorHttpServer {
             java.util.Objects.requireNonNull(custody);
             java.util.Objects.requireNonNull(externalIcebergProof);
             java.util.Objects.requireNonNull(telemetry);
+            java.util.Objects.requireNonNull(indexReferenceObserver);
         }
 
         private java.util.Optional<ExternalIcebergIssuedReadProofResource> externalProofResource() {
@@ -217,6 +230,7 @@ public final class CoordinatorHttpServer {
                             || "/v1/task/realtime-event/proof".equals(http.getRequestURI())
                             || "/v1/task/paimon-original-read".equals(http.getRequestURI())
                             || "/v1/task/iceberg-original-read".equals(http.getRequestURI())
+                            || (indexReferenceObserver.isPresent() && org.pangrova.server.coordinator.http.endpoint.IndexSnapshotReferenceExchange.PATH.equals(http.getRequestURI()))
                             || (telemetry.isPresent() && WorkerTelemetryWire.PATH.equals(http.getRequestURI()))
                             || (externalIcebergProof.isPresent()
                                     && ExternalIcebergIssuedReadProofResource.PATH.equals(http.getRequestURI()))

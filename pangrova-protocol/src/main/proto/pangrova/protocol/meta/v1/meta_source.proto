@@ -604,6 +604,7 @@ message ReadIndexDirectoryRequest {
   optional uint32 publication_generation = 12;
   optional bool retained_generation = 13;
   optional bytes index_reference_candidate = 14; // Exact known original, for selected independent observer only.
+  optional bytes index_reference_base = 15; // Exact predecessor for the selected current writer only.
 }
 
 message IndexDefinitionObservation {
@@ -666,6 +667,8 @@ message IndexDirectoryObservation {
   IndexPublicationObservation publication = 16;
   NativeIndexGenerationObservation native_generation = 17;
   optional bytes index_reference_candidate = 18; // Selected immutable previous and acknowledged candidate evidence.
+  optional bytes index_reference_base = 19; // Exact current immutable metadata predecessor.
+  optional bytes retained_index_reference = 20; // Exact retained generation protection under current authorization.
 }
 
 message ReadIndexDirectoryResponse {

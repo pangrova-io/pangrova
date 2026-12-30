@@ -3,6 +3,7 @@
 //! SDK/object store; Meta owns bounded catalog bindings, current pointers
 //! and the exclusive identity indexes.
 mod first;
+pub(super) mod index_reference;
 pub(super) mod identity;
 mod tags;
 pub(super) mod target;
@@ -206,6 +207,28 @@ pub(super) fn authorize_statement(
     let Some(descriptor) = catalog_descriptor(selected, intent)? else {
         return Ok(None);
     };
+    // Replay also passes this gate. A catalog-wide grant, or even another live writer,
+    // cannot request a prior native reference receipt under a foreign tenant/owner.
+    if let ManagedIcebergCatalogAction::IndexReference { namespace, table, proof } = &intent.action {
+        use meta_protocol::source::indexing::reference;
+        if intent.coordinator_certificate_sha256 != proof.owner.certificate
+            || selected.coordinator_owner_purpose(proof.owner.certificate, proof.owner.enrollment,
+                &proof.owner.coordinator, &proof.owner.incarnation, target, now,
+                meta_protocol::coordinator::CoordinatorPurpose::NewQuery)?.is_none() {
+            return Ok(None);
+        }
+        let Some(policy) = crate::source::apply::native_origin::current_installed(selected,target,now,provider)? else {return Ok(None)};
+        let g=selected.generation;
+        let Some(SourceCell::IndexReference(original)) = selected.source(reference::key(g,&proof.id,&proof.owner,proof.attach).map_err(err)?)? else {return Ok(None)};
+        let Some(SourceCell::IndexBuild(build))=selected.source(proof.id.key(g).map_err(err)?)? else {return Ok(None)};
+        if build.id!=proof.id || build.principal!=intent.principal || build.target.tenant!=intent.tenant
+            || build.target.catalog!=intent.catalog || build.target.catalog_incarnation!=intent.catalog_incarnation
+            || &build.target.schema!=namespace || &build.target.table!=table || build.target.table_uuid!=proof.table
+            || original.draft.catalog_revision!=intent.catalog_revision || !proof.matches(&original).map_err(err)?
+            || original.verification.as_ref().is_none_or(|(_,w)|!w.selected(&policy)) {
+            return Ok(None);
+        }
+    }
     if let Some(origin) = intent.ddl_permit().and_then(|p| p.ordinary.as_ref()) {
         use meta_protocol::{object::ObjectProvider, source::catalog::RoutePolicy};
         let Some(storage) = descriptor.storage.as_ref() else {
@@ -244,7 +267,7 @@ pub(super) fn authorize_statement(
         ManagedIcebergCatalogAction::CreateTable { namespace, .. } => {
             check(Some(namespace), "CREATE_TABLE")
         }
-        ManagedIcebergCatalogAction::ColumnTag { namespace, .. } => {
+        ManagedIcebergCatalogAction::IndexReference{namespace,..} | ManagedIcebergCatalogAction::ColumnTag { namespace, .. } => {
             check(Some(namespace), "ALTER") && check(Some(namespace), "SELECT")
         }
         ManagedIcebergCatalogAction::CommitTable { namespace, .. } => {
@@ -338,6 +361,10 @@ pub(super) fn plan_original(selected:&mut Selected<'_,'_>,intent:&ManagedIceberg
 fn plan_inner(selected:&mut Selected<'_,'_>,intent:&ManagedIcebergCatalogIntent,revision:u64,first:Option<first::Context<'_>>)->io::Result<PlanDecision>{
     let g = selected.generation;
     match &intent.action {
+        ManagedIcebergCatalogAction::IndexReference{namespace,table,proof}=>{
+            let Some(ctx)=first.as_ref() else{return Ok(PlanDecision::Conflict)};
+            index_reference::plan(selected,ctx,intent,namespace,table,proof)
+        }
         ManagedIcebergCatalogAction::ColumnTag { change, .. } => {
             tags::plan(selected, intent, revision, change)
         }

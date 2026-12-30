@@ -293,6 +293,7 @@ impl Directory {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
+    pub reference_base:Option<reference::base::Lookup>,
     pub reference: Option<reference::observation::Lookup>,
     pub retained: bool,
     pub detail: Option<build::Id>,
@@ -304,12 +305,14 @@ pub struct Query {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Retention {
+    pub reference: Option<Vec<u8>>,
     pub dropped: bool,
     pub current_generation: u32,
     pub source_through: Option<InstantValue>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Observation {
+    pub reference_base:Option<Vec<u8>>,
     pub reference: Option<Vec<u8>>,
     pub native:Option<native::ResultPointer>,
     pub retention: Option<Retention>,

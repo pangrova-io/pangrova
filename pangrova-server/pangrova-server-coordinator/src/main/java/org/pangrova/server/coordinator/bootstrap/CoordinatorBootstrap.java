@@ -1231,6 +1231,16 @@ public final class CoordinatorBootstrap {
         return nativeDatasetControl.forCatalog(catalog).orElseThrow();
     }
 
+    org.pangrova.server.coordinator.http.endpoint.IndexSnapshotReferenceResource.Original indexSnapshotReferenceObserver() {
+        if (security == null || metaCatalogProjection == null || secretResolver == null
+                || config.transport().fileCustodyPeerRoster().isEmpty()
+                || !OrdinaryFileDeployment.readRoster(config.transport().fileCustodyPeerRoster().orElseThrow())
+                        .indexReferenceObserver()) {
+            throw new IllegalStateException("Independent original index reference observer is not enrolled");
+        }
+        return new MetaIndexSnapshotObserver(security.metaCatalogAuthority(), metaCatalogProjection, secretResolver);
+    }
+
     void enrollDatasetWorkers(OrdinaryFileDeployment.Roster roster) {
         metaRuntime.lancePublication().enroll(roster);
         if (releasePolicies.paimonSnapshotHistory().isPresent()) {

@@ -21,7 +21,8 @@ import java.util.Optional;
 import java.util.UUID;
 
 /** Build against the statement's exact input and publish before releasing the same physical writer's claim. */
-record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator builder) {
+record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator builder,Optional<MetaIndexSnapshotPeer> referencePeer,
+        org.pangrova.metadata.api.catalog.CatalogDescriptor catalog,org.pangrova.security.api.secret.SecretResolver secrets) {
     private static final Logger LOG = LoggerFactory.getLogger(MetaScalarBuild.class);
     private static final Duration CLEANUP_BUDGET = Duration.ofSeconds(5);
 
@@ -97,6 +98,19 @@ record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator bui
                                                                     through,
                                                                     deadline,
                                                                     budget));
+                                            if(referencePeer.isPresent()){
+                                                var generation=new IndexAuthorityClient.Generation(id,index.generation());
+                                                long claimAndPin=owned.revision();
+                                                try{
+                                                    var start=MetaIndexSnapshotRefTransfer.attach(original,directory,generation,attempt,claimAndPin,
+                                                            claimAndPin,session,catalog,secrets,deadline,budget).orElseThrow(() ->
+                                                            new IllegalStateException("No new qualified Iceberg tag could be reserved"));
+                                                    var receipt=referencePeer.orElseThrow().verify(directory.scope(),start,budget);
+                                                    MetaIndexSnapshotRefTransfer.publish(original.objects().access(),directory.scope(),start,receipt,deadline,budget);
+                                                }catch(java.io.IOException failure){
+                                                    throw new IllegalStateException("Original index snapshot tag was not committed",failure);
+                                                }
+                                            }
                                         }
 
                                         @Override

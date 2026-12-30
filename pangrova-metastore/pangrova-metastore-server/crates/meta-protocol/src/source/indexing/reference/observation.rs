@@ -54,14 +54,13 @@ pub fn original(row: &Transfer, policy: &SignedNativeProofPolicy) -> Result<Vec<
         &policy.body.observer,
     )
 }
-fn original_with(
+pub(super) fn original_with(
     row: &Transfer,
     original: &ImmutableObjectRef,
     writer: &NativeSlotActor,
     observer: &NativeSlotActor,
 ) -> Result<Vec<u8>> {
     if row.acknowledged.is_none()
-        || row.published.is_some()
         || row.owner.certificate != writer.certificate_sha256
         || row.owner.enrollment != writer.enrollment_revision
     {

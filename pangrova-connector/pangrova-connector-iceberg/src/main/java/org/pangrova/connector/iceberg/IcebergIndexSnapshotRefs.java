@@ -54,15 +54,27 @@ final class IcebergIndexSnapshotRefs {
         if(attach)refs.put(tag(o),SnapshotRef.tagBuilder(o.snapshot()).maxRefAgeMs(Long.MAX_VALUE).build());else refs.remove(tag(o));
         if(!refs.equals(next.refs())||next.previousFiles().isEmpty()
                 ||!next.previousFiles().get(next.previousFiles().size()-1).file().equals(oldUri))throw denied();
-        // Metadata history may only undergo the SDK's configured window truncation with this original as its last entry.
-        var before=base.previousFiles();var after=next.previousFiles();int oldCount=after.size()-1;
-        if(oldCount>before.size() || !before.subList(before.size()-oldCount,before.size()).equals(after.subList(0,oldCount)))throw denied();
+        // Independently use the same official SDK to calculate the precise history window and previous timestamp.
+        // A proper suffix is not enough: a substituted file could otherwise discard still-retained metadata.
+        var expected=TableMetadata.buildFrom(base);
+        if(attach)expected.setRef(tag(o),refs.get(tag(o)));else expected.removeRef(tag(o));
+        var expectedLog=expected.setPreviousFileLocation(oldUri).build().previousFiles();
+        if(!next.previousFiles().equals(expectedLog)||next.lastUpdatedMillis()<base.lastUpdatedMillis())throw denied();
         try{
             var a=(ObjectNode)JsonUtil.mapper().readTree(TableMetadataParser.toJson(base));
             var b=(ObjectNode)JsonUtil.mapper().readTree(TableMetadataParser.toJson(next));
             var excluded=List.of("refs","metadata-log","last-updated-ms");a.remove(excluded);b.remove(excluded);
             if(!a.equals(b))throw denied();
         }catch(IOException e){throw new IllegalArgumentException("Cannot recheck durable Iceberg metadata",e);}
+    }
+    static boolean exact(List<ManagedIndexSnapshotRefs.Owner> expected,MetadataObject committed) {
+        if(expected.isEmpty()||expected.size()>64)throw denied();
+        var first=expected.get(0);var actual=IcebergOriginalMetadata.read(first.tableUuid(),first.root(),committed);
+        if(expected.stream().anyMatch(o->!o.index().equals(first.index())||!o.tableUuid().equals(first.tableUuid())||!o.root().equals(first.root())))throw denied();
+        var names=expected.stream().map(IcebergIndexSnapshotRefs::tag).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        if(names.size()!=expected.size()||!expected.stream().allMatch(o->present(o,actual)))return false;
+        String scope=SnapshotPinTags.indexPrefix(first.index().toString());
+        return actual.refs().keySet().stream().filter(n->n.regionMatches(true,0,scope,0,scope.length())).collect(java.util.stream.Collectors.toSet()).equals(names);
     }
     private static String tag(ManagedIndexSnapshotRefs.Owner o){
         return SnapshotPinTags.forSnapshot(o.index().toString(),o.generation(),o.attempt(),Long.toString(o.snapshot()));

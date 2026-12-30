@@ -11,6 +11,7 @@ use crate::storage::{CodecError, Cursor};
 /// authorization; this value alone is never an authority grant.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagedIcebergCatalogAction {
+    IndexReference{namespace:String,table:String,proof:Box<crate::source::indexing::reference::pointer::Commit>},
     CreateNamespace {
         permit: Option<Box<IcebergDdlPermit>>,
         namespace: String,
@@ -80,7 +81,7 @@ impl ManagedIcebergCatalogAction {
             Self::AlterNamespace { .. } => 2,
             Self::DropNamespace { .. } => 3,
             Self::CreateTable { .. } => 4,
-            Self::CommitTable { .. } => 5,
+            Self::CommitTable { .. } | Self::IndexReference{..} => 5,
             Self::RenameTable { .. } => 6,
             Self::DropTable { .. } => 7,
             Self::ColumnTag { .. } => 9,
@@ -90,6 +91,7 @@ impl ManagedIcebergCatalogAction {
     pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         // Keep the original receipt kind and use a distinct request tag for guarded writes.
         out.push(match self {
+            Self::IndexReference{..}=>19,
             Self::CommitTable {
                 permit: Some(permit),
                 ..
@@ -125,6 +127,9 @@ impl ManagedIcebergCatalogAction {
             _ => self.tag(),
         });
         match self {
+            Self::IndexReference{namespace,table,proof}=>{
+                append_name(out,namespace)?;append_name(out,table)?;proof.append(out)?;
+            }
             Self::CreateNamespace {
                 permit,
                 namespace,
@@ -276,6 +281,8 @@ impl ManagedIcebergCatalogAction {
 
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let action = match r.u8()? {
+            19=>Self::IndexReference{namespace:read_name(r)?,table:read_name(r)?,
+                proof:Box::new(crate::source::indexing::reference::pointer::Commit::read(r)?)},
             tag @ (1 | 16) => Self::CreateNamespace {
                 namespace: read_name(r)?,
                 properties: read_properties(r)?,

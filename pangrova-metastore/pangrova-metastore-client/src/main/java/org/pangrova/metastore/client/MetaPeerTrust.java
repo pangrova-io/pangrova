@@ -23,9 +23,13 @@ final class MetaPeerTrust extends X509ExtendedTrustManager {
     }
 
     static MetaPeerTrust create(MetaClientConfig config) throws Exception {
+        return create(config.rootCa(),config.peerCertificateSha256());
+    }
+
+    static MetaPeerTrust create(java.nio.file.Path rootsFile,String expectedLeafSha256) throws Exception {
         var store = KeyStore.getInstance("PKCS12");
         store.load(null, new char[0]);
-        try (var input = Files.newInputStream(config.rootCa())) {
+        try (var input = Files.newInputStream(rootsFile)) {
             var roots = CertificateFactory.getInstance("X.509").generateCertificates(input);
             if (roots.isEmpty()) {
                 throw new CertificateException("No Meta trust roots");
@@ -39,7 +43,7 @@ final class MetaPeerTrust extends X509ExtendedTrustManager {
         factory.init(store);
         for (var trust : factory.getTrustManagers()) {
             if (trust instanceof X509ExtendedTrustManager standard) {
-                return new MetaPeerTrust(standard, config.peerCertificateSha256());
+                return new MetaPeerTrust(standard, expectedLeafSha256);
             }
         }
         throw new CertificateException("No standard extended PKIX trust manager");

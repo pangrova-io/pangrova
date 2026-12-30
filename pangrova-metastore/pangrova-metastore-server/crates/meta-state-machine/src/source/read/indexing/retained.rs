@@ -3,7 +3,7 @@
 //! The object protection horizon, when present, is historical provider evidence rather than
 //! a claim that the corresponding Iceberg tag or a future GC action still exists.
 use super::*;
-use indexing::{Retention, custody, pin};
+use indexing::{custody, pin, Retention};
 use meta_protocol::managed::iceberg::{
     IcebergInputProvenance, IcebergInputRequest, IcebergReadPurpose,
 };
@@ -74,44 +74,6 @@ pub(super) fn read(
     {
         return Ok(None);
     }
-    let input_request = IcebergInputRequest {
-        tenant: t.tenant.clone(),
-        principal: q.principal.clone(),
-        authorization_revision: q.authorization_revision,
-        catalog: t.catalog.clone(),
-        catalog_incarnation: t.catalog_incarnation.clone(),
-        catalog_revision: q.catalog_revision,
-        schema: t.schema.clone(),
-        table: t.table.clone(),
-        table_uuid: Some(t.table_uuid),
-        snapshot: Some(i.snapshot.clone()),
-        purpose: IcebergReadPurpose::Select,
-    };
-    if input_request.validate().is_err() {
-        return Ok(None);
-    }
-    let Some(input) =
-        crate::source::read::select_iceberg_input(selected, &input_request, now, until, false)?
-    else {
-        return Ok(None);
-    };
-    if input.snapshot != i.snapshot
-        || !i.matches_table(&input.table)
-        || input.table.column_tags.requires_mask()
-        || input.policy.row_filter.is_some()
-        || input.policy.columns.is_empty()
-        || input
-            .policy
-            .columns
-            .iter()
-            .any(|c| !c.readable || c.mask.is_some())
-        || b.definition
-            .columns
-            .iter()
-            .any(|f| !input.policy.columns.iter().any(|c| c.name == *f))
-    {
-        return Ok(None);
-    }
     let Some(SourceCell::IndexPin(p)) = selected.source(pin::key(g, id, &i.owner).map_err(err)?)?
     else {
         return Ok(None);
@@ -147,22 +109,131 @@ pub(super) fn read(
             return Ok(None);
         }
     }
-    let source_through = match p.coverage {
-        Some(c)
-            if input.provenance == IcebergInputProvenance::SignedMetadata
-                && !input.policy.members.is_empty()
-                && input.policy.roster_sha256().map_err(err)? == c.roster =>
+    let reference = selected
+        .table_cell::<SourceCell>(indexing::reference::key(g, id, &i.owner, true).map_err(err)?)?;
+    let (source_through, reference, valid) = if let Some((tag_cut, cell)) = reference {
+        // Do not disclose historic files on the basis of a path, a past success, an expired hold or another principal.
+        let SourceCell::IndexReference(v) = cell else {
+            return Err(err("wrong retained index reference"));
+        };
+        let Some(tagged) = v.published else {
+            return Ok(None);
+        };
+        let Some(c) = &p.coverage else {
+            return Ok(None);
+        };
+        if c.through <= now
+            || v.id != *id
+            || v.owner != i.owner
+            || i.authorization_revision != q.authorization_revision
+            || v.draft.authorization_revision != q.authorization_revision
+            || v.draft.catalog_revision != q.catalog_revision
+            || v.draft.snapshot != i.snapshot.snapshot_id
+            || h.revision <= tag_cut
+            || i.files.iter().any(|m| m.original.is_none())
         {
-            Some(c.through)
+            return Ok(None);
         }
-        Some(_) => return Ok(None),
-        None => None,
+        let key =
+            indexing::reference::pointer::key(g, &t.tenant, &t.table_uuid, tagged).map_err(err)?;
+        let Some((anchor_cut, SourceCell::IndexReferenceAnchor(a))) =
+            selected.table_cell::<SourceCell>(key)?
+        else {
+            return Ok(None);
+        };
+        if a.committed_at != tag_cut
+            || anchor_cut != tag_cut
+            || a.snapshot != i.snapshot.snapshot_id
+            || a.baseline.head_revision != i.snapshot.head_revision
+            || a.data_head != i.snapshot.head_sha256
+            || a.signed_roster != c.roster
+            || !i.matches_table(&a.baseline)
+            || !a.commit.matches(&v).map_err(err)?
+        {
+            return Ok(None);
+        }
+        let Some((current, policy)) = crate::source::iceberg::index_reference::physical_base(
+            selected,
+            t,
+            &q.principal,
+            q.authorization_revision,
+            q.catalog_revision,
+        )?
+        else {
+            return Ok(None);
+        };
+        if b.definition
+            .columns
+            .iter()
+            .any(|name| !policy.columns.iter().any(|c| c.name == *name))
+            || selected
+                .get(indexing::reference::key(g, id, &i.owner, false).map_err(err)?)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let bytes =
+            indexing::reference::audit::locator(&a, &v, &current, &policy.metadata).map_err(err)?;
+        (Some(c.through), Some(bytes), until.min(c.through))
+    } else {
+        let input_request = IcebergInputRequest {
+            tenant: t.tenant.clone(),
+            principal: q.principal.clone(),
+            authorization_revision: q.authorization_revision,
+            catalog: t.catalog.clone(),
+            catalog_incarnation: t.catalog_incarnation.clone(),
+            catalog_revision: q.catalog_revision,
+            schema: t.schema.clone(),
+            table: t.table.clone(),
+            table_uuid: Some(t.table_uuid),
+            snapshot: Some(i.snapshot.clone()),
+            purpose: IcebergReadPurpose::Select,
+        };
+        if input_request.validate().is_err() {
+            return Ok(None);
+        }
+        let Some(input) =
+            crate::source::read::select_iceberg_input(selected, &input_request, now, until, false)?
+        else {
+            return Ok(None);
+        };
+        if input.snapshot != i.snapshot
+            || !i.matches_table(&input.table)
+            || input.table.column_tags.requires_mask()
+            || input.policy.row_filter.is_some()
+            || input.policy.columns.is_empty()
+            || input
+                .policy
+                .columns
+                .iter()
+                .any(|c| !c.readable || c.mask.is_some())
+            || b.definition
+                .columns
+                .iter()
+                .any(|f| !input.policy.columns.iter().any(|c| c.name == *f))
+        {
+            return Ok(None);
+        }
+        let source_through = match p.coverage.as_ref() {
+            Some(c)
+                if input.provenance == IcebergInputProvenance::SignedMetadata
+                    && !input.policy.members.is_empty()
+                    && input.policy.roster_sha256().map_err(err)? == c.roster =>
+            {
+                Some(c.through)
+            }
+            Some(_) => return Ok(None),
+            None => None,
+        };
+        (source_through, None, until.min(input.valid_through))
     };
     // Retention is never active evidence. The exact known row is included solely for verification.
     Ok((!selected.exhausted).then_some(Observation {
-        reference:None,
-        native:None,
+        reference_base: None,
+        reference: None,
+        native: None,
         retention: Some(Retention {
+            reference,
             dropped: row.identity.dropped,
             current_generation: row.identity.generation,
             source_through,
@@ -172,6 +243,6 @@ pub(super) fn read(
         table_uuid: t.table_uuid,
         revision: d.revision,
         rows: vec![row.clone()],
-        valid_through: until.min(input.valid_through),
+        valid_through: valid,
     }))
 }

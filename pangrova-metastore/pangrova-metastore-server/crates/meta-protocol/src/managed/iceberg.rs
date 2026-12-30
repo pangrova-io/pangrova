@@ -175,6 +175,9 @@ impl ManagedIcebergCatalogIntent {
             return false;
         }
         match &self.action {
+            IndexReference{namespace,table,proof} => outcome.namespace==*namespace && outcome.table==*table
+                && outcome.table_uuid==proof.table && next_revision(proof.before)==Ok(Some(outcome.head_revision))
+                && outcome.metadata_location==proof.next_uri,
             CreateNamespace { namespace, .. } => {
                 outcome.namespace == *namespace && outcome.namespace_revision == 1
             }

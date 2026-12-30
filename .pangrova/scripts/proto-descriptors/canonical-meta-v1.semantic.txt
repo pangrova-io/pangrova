@@ -3345,10 +3345,12 @@ file {
     field { name: "publication_generation" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "publicationGeneration" proto3_optional: true }
     field { name: "retained_generation" number: 13 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "retainedGeneration" proto3_optional: true }
     field { name: "index_reference_candidate" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 3 json_name: "indexReferenceCandidate" proto3_optional: true }
+    field { name: "index_reference_base" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 4 json_name: "indexReferenceBase" proto3_optional: true }
     oneof_decl { name: "_publication_index" }
     oneof_decl { name: "_publication_generation" }
     oneof_decl { name: "_retained_generation" }
     oneof_decl { name: "_index_reference_candidate" }
+    oneof_decl { name: "_index_reference_base" }
   }
   message_type {
     name: "IndexDefinitionObservation"
@@ -3414,8 +3416,12 @@ file {
     field { name: "publication" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IndexPublicationObservation" json_name: "publication" }
     field { name: "native_generation" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.NativeIndexGenerationObservation" json_name: "nativeGeneration" }
     field { name: "index_reference_candidate" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "indexReferenceCandidate" proto3_optional: true }
+    field { name: "index_reference_base" number: 19 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 2 json_name: "indexReferenceBase" proto3_optional: true }
+    field { name: "retained_index_reference" number: 20 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 3 json_name: "retainedIndexReference" proto3_optional: true }
     oneof_decl { name: "_directory_revision" }
     oneof_decl { name: "_index_reference_candidate" }
+    oneof_decl { name: "_index_reference_base" }
+    oneof_decl { name: "_retained_index_reference" }
   }
   message_type {
     name: "ReadIndexDirectoryResponse"

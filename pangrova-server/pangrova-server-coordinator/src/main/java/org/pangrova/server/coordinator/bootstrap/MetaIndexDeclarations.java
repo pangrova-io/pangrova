@@ -117,7 +117,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
     private record PreparedScalar(
             MetaScalarBuildService service,
             MetaScalarOriginal original,
-            MetaScalarObjectWrite.Output output) {}
+            MetaScalarObjectWrite.Output output,org.pangrova.metadata.api.catalog.CatalogDescriptor catalog) {}
 
     /** Open no writer until all immutable metadata preflight has succeeded and CREATE actually committed. */
     private Optional<PreparedScalar> prepareScalar(Selection selected, Definition definition, Source source) {
@@ -153,7 +153,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                                                                             new PreparedScalar(
                                                                                     installed,
                                                                                     original,
-                                                                                    output)));
+                                                                                    output,catalog)));
                         });
     }
 
@@ -169,7 +169,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                         new CatalogBackendException("Index generation superseded before build"));
         if (row.activeRevision().isPresent()) return java.util.concurrent.CompletableFuture.completedFuture(null);
         var snapshot = new Selection(access, selected.catalog(), selected.table(), selected.client(), current);
-        return new MetaScalarBuild(access.runtime(), prepared.service().builder()).submit(snapshot.descriptor(row), current,
+        return new MetaScalarBuild(access.runtime(), prepared.service().builder(), prepared.service().referencePeer(),prepared.catalog(),secrets).submit(snapshot.descriptor(row), current,
                 prepared.original(), prepared.output(), access.deadline(), access.workflow());
     }
 

@@ -26,6 +26,49 @@ public record IndexReferenceObservation(IndexAuthorityClient.Generation index, U
         if(start<=0||attempt.equals(new UUID(0,0)))throw invalid();
         return encode(out->{out.writeByte(1);uuid(out,id.index());out.writeInt(id.generation());uuid(out,attempt);out.writeBoolean(attach);out.writeLong(start);});
     }
+    public record Base(UUID table,String root,long head,long snapshot,String uri,ObjectRef previous,ObjectRef policy,Actor writer,Actor observer) {
+        public Base {
+            if(writer.certificate().equals(observer.certificate()) || writer.process().equals(observer.process()))throw invalid();
+            policy.requireLimit(IndexSnapshotReference.MAX_BYTES);
+        }
+        /** PKIX and the currently selected independent role's exact leaf are both required, before sending any request. */
+        public javax.net.ssl.X509ExtendedTrustManager observerTrust(java.nio.file.Path roots) {
+            try { return MetaPeerTrust.create(roots,observer.certificate()); }
+            catch(Exception failure){throw new IllegalArgumentException("Invalid private observer trust",failure);}
+        }
+    }
+    public static IndexReferenceObservation acknowledged(IndexAuthorityClient.Generation id,UUID attempt,
+            org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment enrollment,IndexSnapshotReference draft,
+            long started,long ack,ObjectRef actual,Base base) {
+        var principal=enrollment.getIdentity();
+        if(!enrollment.hasIdentity()||!base.table().equals(draft.tableUuid())||base.head()!=draft.headRevision()
+                ||!base.uri().equals(draft.previousUri())||!base.previous().equals(draft.previous())
+                ||base.writer().enrollment()!=enrollment.getEnrollmentRevision()
+                ||!base.writer().certificate().equals(HexFormat.of().formatHex(enrollment.getCertificateSha256().toByteArray())))throw invalid();
+        byte[] bytes=encode(out->{out.writeByte(1);uuid(out,id.index());out.writeInt(id.generation());
+            SourceCatalogIntentCodec.text(out,principal.getCoordinatorId(),512);SourceCatalogIntentCodec.text(out,principal.getIncarnation(),256);
+            out.write(digestBytes(base.writer().certificate()));out.writeLong(base.writer().enrollment());
+            SourceCatalogIntentCodec.text(out,attempt.toString(),512);draft.append(out);out.writeLong(started);out.writeLong(ack);
+            ImmutableRootRefCodec.writeObject(out,actual);ImmutableRootRefCodec.writeObject(out,base.policy());base.writer().append(out);base.observer().append(out);});
+        return decode(ByteString.copyFrom(bytes),id,attempt,draft.attach(),started);
+    }
+    static byte[] baseLookup(IndexAuthorityClient.Generation id,UUID attempt,long claim,long pin){
+        if(claim<=0||pin<=0||attempt.equals(new UUID(0,0)))throw invalid();
+        return encode(out->{out.writeByte(2);uuid(out,id.index());out.writeInt(id.generation());uuid(out,attempt);out.writeLong(claim);out.writeLong(pin);});
+    }
+    static Base decodeBase(ByteString wire,byte[] original){
+        if(wire.size()>16*1024)throw invalid();
+        try(var in=new DataInputStream(wire.newInput())){
+            if(!Arrays.equals(original,in.readNBytes(original.length)))throw invalid();
+            var b=new Base(uuid(in),text(in,4096),in.readLong(),in.readLong(),text(in,8192),ImmutableRootRefCodec.readObject(in),ImmutableRootRefCodec.readObject(in),actor(in),actor(in));
+            b.previous().requireLimit(IndexSnapshotReference.MAX_BYTES);
+            if(in.read()!=-1||b.table().equals(new UUID(0,0))||b.snapshot()<=0||b.head()<=0||!b.uri().startsWith(b.root()+"/metadata/")
+                    ||!b.previous().revision().matchesLocation(b.uri(),b.previous().revision().sizeBytes()))throw invalid();
+            byte[] canonical=encode(out->{out.write(original);uuid(out,b.table());SourceCatalogIntentCodec.text(out,b.root(),4096);
+                out.writeLong(b.head());out.writeLong(b.snapshot());SourceCatalogIntentCodec.text(out,b.uri(),8192);ImmutableRootRefCodec.writeObject(out,b.previous());ImmutableRootRefCodec.writeObject(out,b.policy());b.writer().append(out);b.observer().append(out);});
+            if(!Arrays.equals(wire.toByteArray(),canonical))throw invalid();return b;
+        }catch(IOException e){throw new IllegalArgumentException("Invalid original index reference base",e);}
+    }
     private static void uuid(DataOutputStream out,UUID value)throws IOException{out.writeLong(value.getMostSignificantBits());out.writeLong(value.getLeastSignificantBits());}
     private static UUID uuid(DataInputStream in)throws IOException{return new UUID(in.readLong(),in.readLong());}
     private static String digest(DataInputStream in)throws IOException{

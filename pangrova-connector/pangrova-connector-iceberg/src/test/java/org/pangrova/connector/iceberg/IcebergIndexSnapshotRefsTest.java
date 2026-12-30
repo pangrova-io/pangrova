@@ -35,6 +35,17 @@ class IcebergIndexSnapshotRefsTest {
             var attached=version(added.uri(),added.bytes(),"retained-2");
             IcebergIndexSnapshotRefs.verify(owner,original,attached,true);
             assertTrue(IcebergIndexSnapshotRefs.prepare(owner,attached,true,UUID.randomUUID()).isEmpty());
+            assertTrue(IcebergIndexSnapshotRefs.exact(java.util.List.of(owner),attached));
+            var second=new ManagedIndexSnapshotRefs.Owner(owner.tableUuid(),owner.root(),owner.index(),owner.generation()+1,"second",owner.snapshot());
+            var next=IcebergIndexSnapshotRefs.prepare(second,attached,true,UUID.randomUUID()).orElseThrow();
+            var two=version(next.uri(),next.bytes(),"two-real-tags");
+            assertFalse(IcebergIndexSnapshotRefs.exact(java.util.List.of(owner),two));
+            assertTrue(IcebergIndexSnapshotRefs.exact(java.util.List.of(owner,second),two));
+            var object=(com.fasterxml.jackson.databind.node.ObjectNode)org.apache.iceberg.util.JsonUtil.mapper().readTree(added.bytes());
+            var history=(com.fasterxml.jackson.databind.node.ArrayNode)object.get("metadata-log");
+            assertTrue(history.size()>=2);history.remove(0);
+            var wrongHistory=version(added.uri(),org.apache.iceberg.util.JsonUtil.mapper().writeValueAsBytes(object),"wrong-history");
+            assertThrows(IllegalArgumentException.class,()->IcebergIndexSnapshotRefs.verify(owner,original,wrongHistory,true));
             var foreign=new ManagedIndexSnapshotRefs.Owner(owner.tableUuid(),owner.root(),owner.index(),owner.generation(),"foreign",owner.snapshot());
             assertFalse(IcebergIndexSnapshotRefs.present(foreign,IcebergOriginalMetadata.read(owner.tableUuid(),owner.root(),attached)));
             assertThrows(IllegalArgumentException.class,()->IcebergIndexSnapshotRefs.verify(foreign,original,attached,true));

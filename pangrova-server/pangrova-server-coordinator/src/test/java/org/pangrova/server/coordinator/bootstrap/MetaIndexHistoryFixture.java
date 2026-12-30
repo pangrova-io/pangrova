@@ -34,7 +34,7 @@ public final class MetaIndexHistoryFixture {
             IndexAuthorityClient authority,
             IndexAuthorityClient.Scope scope,
             java.time.Instant through,
-            MetaCallDeadline budget) {}
+            MetaCallDeadline budget,CoordinatorMetaCatalogAuthority.Access access) {}
 
     private Cut select() {
         var r = host.runtime();
@@ -71,9 +71,26 @@ public final class MetaIndexHistoryFixture {
                         deployment.revision(),
                         schema,
                         table);
-        return new Cut(r.indexAuthority(), scope, deadline, limit);
+        return new Cut(r.indexAuthority(), scope, deadline, limit,new CoordinatorMetaCatalogAuthority.Access(r,current,limit));
     }
 
+    /** Resolves only the generations already captured from the live original declaration, under current SELECT+ALTER. */
+    public java.util.List<Long> exactTags(UUID id,java.util.List<Integer> generations,org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor) {
+        var cut=select();var held=generations.stream().map(n->{
+            var value=cut.authority().readRetained(cut.scope(),new IndexAuthorityClient.Generation(id,n),cut.through(),cut.budget());
+            if(!(value instanceof IndexAuthorityClient.RetainedGeneration actual))throw new IllegalStateException("Historical publication unavailable");
+            return actual;
+        }).toList();
+        return MetaIndexTagAudit.requireExactly(cut.access(),cut.scope(),held,descriptor,
+                org.pangrova.security.secret.resolution.SecretResolverRegistry.discover(getClass().getClassLoader()));
+    }
+    public void requireArtifact(UUID id,int generation,org.pangrova.metastore.client.IndexPublication.Mapping original,
+            org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor)throws java.io.IOException {
+        var cut=select();var value=cut.authority().readRetained(cut.scope(),new IndexAuthorityClient.Generation(id,generation),cut.through(),cut.budget());
+        if(!(value instanceof IndexAuthorityClient.RetainedGeneration held))throw new IllegalStateException("Historical publication unavailable");
+        MetaIndexTagAudit.requireArtifact(cut.access(),cut.scope(),held,original,descriptor,
+                org.pangrova.security.secret.resolution.SecretResolverRegistry.discover(getClass().getClassLoader()));
+    }
     public IndexAuthorityClient.Directory directory() {
         var cut = select();
         if (cut.authority().read(cut.scope(), cut.through(), cut.budget())

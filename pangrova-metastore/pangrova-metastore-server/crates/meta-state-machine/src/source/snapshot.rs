@@ -2245,6 +2245,13 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
             }
+            SourceRelativeValue::Source(SourceCell::IndexReferenceAnchor(a))=>{
+                use meta_protocol::source::indexing::reference;
+                let k=reference::key(self.generation,&a.commit.id,&a.commit.owner,a.commit.attach).map_err(err)?;
+                let SourceCell::IndexReference(v)=self.source(k)? else{return Err(err("missing ref-only native commit"))};
+                if a.committed_at!=record.revision || v.published!=Some(a.commit.before+1) || !a.commit.matches(&v).map_err(err)?
+                    || a.snapshot!=v.draft.snapshot || a.baseline.location!=v.draft.root {return Err(err("mismatched index reference receipt"))}
+            }
             SourceRelativeValue::Source(SourceCell::IndexReference(row)) => {
                 use meta_protocol::source::indexing::pin;
                 let SourceCell::IndexBuild(build)=self.source(row.id.key(self.generation).map_err(err)?)?
@@ -2253,12 +2260,24 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     else{return Err(err("missing original index reference pin"))};
                 let draft=&row.draft;
                 if build.id!=row.id || build.target.table_uuid!=draft.table_uuid
-                    || build.definition.snapshot.snapshot_id!=draft.snapshot || build.definition.snapshot.head_revision!=draft.head_revision
+                    || build.definition.snapshot.snapshot_id!=draft.snapshot || build.definition.snapshot.head_revision>draft.head_revision
                     || pin.id!=row.id || pin.owner!=row.owner || pin.phase==pin::Phase::Reserved || pin.coverage.is_none()
                     || pin.source.authorization_revision!=draft.authorization_revision || pin.source.catalog_revision!=draft.catalog_revision
                     || row.started_at>record.revision || row.acknowledged.as_ref().is_some_and(|(cut,_)|*cut>record.revision)
-                    || row.verification.as_ref().is_some_and(|(cut,w)|*cut>record.revision || !w.matches(&row).unwrap_or(false)) || row.published.is_some() {
+                    || row.verification.as_ref().is_some_and(|(cut,w)|*cut>record.revision || !w.matches(&row).unwrap_or(false)) {
                     return Err(err("index reference candidate differs from original custody"));
+                }
+                if build.definition.snapshot.head_revision<draft.head_revision{
+                    let k=meta_protocol::source::indexing::reference::pointer::key(self.generation,&build.target.tenant,&build.target.table_uuid,draft.head_revision).map_err(err)?;
+                    let SourceCell::IndexReferenceAnchor(a)=self.source(k)? else{return Err(err("missing prior index-owned physical metadata"))};
+                    if a.data_head!=build.definition.snapshot.head_sha256||a.snapshot!=draft.snapshot||a.commit.next_uri!=draft.previous_uri{
+                        return Err(err("index-on-index reference lost the original data snapshot"))
+                    }
+                }
+                if let Some(head)=row.published{
+                    let k=meta_protocol::source::indexing::reference::pointer::key(self.generation,&build.target.tenant,&build.target.table_uuid,head).map_err(err)?;
+                    let SourceCell::IndexReferenceAnchor(a)=self.source(k)? else{return Err(err("missing published reference anchor"))};
+                    if a.committed_at!=record.revision || !a.commit.matches(&row).map_err(err)?{return Err(err("invalid reverse reference anchor"))}
                 }
             }
             SourceRelativeValue::Source(SourceCell::IndexPin(row)) => {
