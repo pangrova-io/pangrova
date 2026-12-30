@@ -14,6 +14,8 @@ use crate::{
     storage::PersistedLogId,
 };
 
+pub mod empty;
+
 type Result<T> = std::result::Result<T, CodecError>;
 const LIMIT: u64 = i64::MAX as u64;
 pub const TAG: u8 = 105;

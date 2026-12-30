@@ -137,6 +137,11 @@ pub(super) async fn read(
                         project(row, current)
                     })
                     .collect(),
+                native_generation: read.value.native.map(|p| wire::NativeIndexGenerationObservation{
+                    index_id:p.id.index.to_vec(),generation:p.id.generation,job_id:p.job,original_sha256:p.original.to_vec(),
+                    declaration_revision:p.issued,publication_revision:p.published,manifest_sha256:p.manifest.to_vec(),
+                    reports_sha256:p.reports.to_vec(),published_at:Some(wire_time(p.at)),
+                }),
                 publication: match read.value.publication {
                     None => None,
                     Some(p) => Some(wire::IndexPublicationObservation {

@@ -28,7 +28,6 @@ import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
-import org.pangrova.protocol.catalog.PaimonAppendWinner;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.catalog.PaimonInsertContext;
@@ -49,8 +48,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
     private final ConnectorMetadata metadata;
     private final Schema parent;
     private final Optional<MetaPaimonParent> accepted;
-    private final java.util.concurrent.atomic.AtomicReference<PaimonAppendWinner> winner =
-            new java.util.concurrent.atomic.AtomicReference<>();
+    private final MetaPaimonWinners winners = new MetaPaimonWinners();
     private boolean handleReleased;
     private boolean closed;
 
@@ -235,7 +233,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                     lease.parent.parentSnapshot(), entry.commitFingerprint());
             var client = access.runtime().paimonCatalog().publication(lease.parent, journal.permit(),
                     deadline, access.workflow());
-            var publication = new MetaPaimonPublication(plan, lease.accepted, entry.fragments().get(0), client,
+            var publication = new MetaPaimonPublication(plan, lease.accepted, entry.fragments(), client,
                     table::requireCurrent,
                     command -> journal.candidate(command, deadline, access.workflow()), journal::confirm);
             try (var service = lease.factory.acquireService(target.descriptor().provider(), PaimonCatalogFormat.class)
@@ -257,7 +255,11 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             try (var service = lease.factory.acquireService(provider, PaimonCatalogFormat.class).orElseThrow()) {
                 service.call(format -> {
                     try {
-                        format.verifyIssuedAppend(issued, entry.fragments().get(0), resolved, checkpoint);
+                        var fragments = entry.fragments();
+                        for (int i = 0; i < issued.size(); i++) {
+                            checkpoint.run();
+                            format.verifyIssuedAppend(issued.get(i), fragments.get(i), resolved, checkpoint);
+                        }
                     } catch (java.io.IOException failure) {
                         throw new java.io.UncheckedIOException("Paimon elected original readback failed", failure);
                     }
@@ -286,30 +288,30 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             var initial = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission()).owner().anchor();
             CoordinatorReadTaskApproval.approvalExpiry(initial, owner, owner.expiresAt());
             if (!parent().tenant().equals(tenant)) throw new SecurityException("Paimon INSERT tenant changed");
-            return new OriginalSdkWritePlan(owner, tenant, com.google.protobuf.ByteString.copyFrom(output),
-                    task -> requireCurrent().allocation(task), true);
+            var seed = lease.context.original().seed();
+            try (var sdk = lease.factory.acquireService(catalog().getDescriptor().provider(), PaimonCatalogFormat.class)
+                    .orElseThrow()) {
+                // The native declaration, not a coordinator heuristic, selects exclusive PK/sequence writers.
+                boolean exclusive = sdk.call(format -> format.requiresSingleIssuedWriter(seed));
+                return new OriginalSdkWritePlan(owner, tenant, com.google.protobuf.ByteString.copyFrom(output),
+                        task -> lease.winners.issue(task, requireCurrent().allocation(task)), exclusive, 0,
+                        org.pangrova.protocol.catalog.PaimonAppendWinner.MAX_ELECTED);
+            }
         }
 
         /** Reopen the exact bound output persisted by the tracker before reserving any external effects. */
-        OriginalSdkWriteIssuance requireJournal(WriteCommitEntry entry) {
+        List<OriginalSdkWriteIssuance> requireJournal(WriteCommitEntry entry) {
             if (!entry.queryId().equals(admission().queryId()) || !receipt.equals(entry.authorizationReceipt())
-                    || entry.fragments().size() != 1 || entry.cdcSource() != null || entry.copyFile() != null
+                    || entry.fragments().isEmpty() || entry.cdcSource() != null || entry.copyFile() != null
                     || !"INSERT".equals(entry.writeMode()) || entry.baseSnapshotId() != snapshotId()) {
                 throw new SecurityException("Paimon journal differs from its original INSERT");
             }
             var initial = lease.context.original();
             var intent = new PaimonCatalogFormat.JournalIntent(entry.tableName(), entry.writeMode(),
                     entry.baseSnapshotId(), entry.writeOutputBinding(), entry.commitFingerprint(), true);
-            var winner = lease.winner.get();
-            if (winner == null) throw new SecurityException("Paimon INSERT lacks an elected Worker output");
             var plan = new PaimonStagedObject.Plan(initial.root(), parent().currentReference(),
                     parent().parentSnapshot(), entry.commitFingerprint());
-            var issued = winner.requireJournal(plan, entry.writeOutputBinding(), initial.seed().sha256(),
-                    entry.fragments().get(0));
-            if (!entry.queryId().equals(issued.executionId()) || !issued.matchesOriginalOwner(
-                    entry.ownerId(), entry.ownerIncarnation(), entry.executionFencingToken())) {
-                throw new SecurityException("Paimon journal differs from the original Worker execution");
-            }
+            var issued = lease.winners.requireJournal(entry, plan, initial.seed().sha256());
             var provider = initial.declaration().provider();
             try (var service = lease.factory.acquireService(provider, PaimonCatalogFormat.class).orElseThrow()) {
                 service.call(format -> {
@@ -360,9 +362,8 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         }
 
         @Override public void requireIssuedReceipt(TaskRequest task, byte[] bytes) {
-            var elected = PaimonAppendWinner.elected(allocation(task), bytes);
-            var previous = lease.winner.compareAndExchange(null, elected);
-            if (previous != null) previous.requireSame(elected);
+            var selected = allocation(task);
+            lease.winners.elect(task, selected, bytes);
         }
     }
 }

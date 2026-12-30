@@ -106,9 +106,9 @@ public final class PaimonPublicationClient {
     }
 
     /** Keep the elected zero-output receipt; no SDK object or snapshot is authored. */
-    public void completeEmpty(byte[] original, Consumer<EncodedIntent> beforeCommit) {
-        byte[] bytes = original.clone();
-        var parent = PaimonEmptyAppendReceipt.decode(bytes).parentRevision();
+    public void completeEmpty(List<byte[]> originals, Consumer<EncodedIntent> beforeCommit) {
+        var parent = this.parent.currentReference();
+        byte[] bytes = PaimonEmptyAppendReceipt.cohort(originals, parent);
         retain(bytes);
         var command = original(EMPTY, out -> {
             out.writeLong(parent.getMostSignificantBits());

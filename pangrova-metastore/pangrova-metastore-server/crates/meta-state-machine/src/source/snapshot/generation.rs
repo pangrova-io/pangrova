@@ -184,6 +184,12 @@ impl SourceSnapshotContext<'_, '_> {
         })?
         .ok_or_else(|| err("incomplete generation submission"))?;
         let input = b.decode(&bytes).map_err(err)?;
+        if meta_protocol::source::indexing::native::is_index(&input) {
+            let row=self.optional_record(meta_protocol::source::indexing::native::Binding::key_for(g,&b.tenant,&input.artifact,&input.generation).map_err(err)?)?
+                .ok_or_else(||err("orphan Native index Generation"))?;
+            let SourceRelativeValue::Source(SourceCell::IndexNativeBinding(original))=&row.value else{return Err(err("wrong Native index binding"));};
+            if row.revision!=origin || !original.matches(&input).map_err(err)? {return Err(err("Native index original Generation differs from its signed DDL"));}
+        }
         if input
             .idempotency
             .starts_with(meta_protocol::source::generation::append::PREFIX)

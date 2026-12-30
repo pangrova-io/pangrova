@@ -1,0 +1,93 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
+import org.pangrova.protocol.catalog.PaimonAppendWinner;
+import org.pangrova.protocol.catalog.PaimonStagedObject;
+import org.pangrova.protocol.v2.TaskRequest;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+
+/** Only elected original completions enter. A retry cannot replace a partition or fill an omitted journal slot. */
+final class MetaPaimonWinners {
+    private record Partition(int stage, int partition) {}
+    private record Elected(Partition partition, PaimonAppendWinner evidence, boolean exclusive) {}
+    private record Issuance(Partition partition, String task) {}
+    private final Map<String, Issuance> issued = new HashMap<>();
+    private final java.util.Set<Partition> planned = new HashSet<>();
+    private final Map<String, Elected> byTask = new HashMap<>();
+    private final Map<Partition, String> byPartition = new HashMap<>();
+    private boolean frozen;
+
+    /** Called only by the live pre-transport plan. Later receipt validation never creates an issued slot. */
+    synchronized OriginalSdkWriteAdmission.PaimonAppend issue(TaskRequest task, OriginalSdkWriteAdmission.PaimonAppend selected) {
+        var attempt = task.getAttempt();
+        var key = new Partition(attempt.getStageId(), attempt.getPartitionId());
+        var slot = new Issuance(key, attempt.getTaskId());
+        var hash = selected.allocation().allocationSha256();
+        var previous = issued.get(hash);
+        if (previous != null) {
+            if (!previous.equals(slot)) throw denied();
+            return selected;
+        }
+        if (frozen || issued.size() >= 128 || !planned.contains(key) && planned.size() >= PaimonAppendWinner.MAX_ELECTED) {
+            throw denied();
+        }
+        issued.put(hash, slot);
+        planned.add(key);
+        return selected;
+    }
+
+    synchronized void elect(TaskRequest task, OriginalSdkWriteAdmission.PaimonAppend admitted, byte[] bytes) {
+        var issued = admitted.allocation();
+        var attempt = task.getAttempt();
+        var key = new Partition(attempt.getStageId(), attempt.getPartitionId());
+        var evidence = PaimonAppendWinner.elected(admitted, bytes);
+        if (!new Issuance(key, attempt.getTaskId()).equals(this.issued.get(issued.allocationSha256()))
+                || !issued.taskId().equals(attempt.getTaskId()) || !issued.executionId().equals(attempt.getQueryOrJobId())) {
+            throw denied();
+        }
+        var prior = byTask.get(issued.taskId());
+        if (prior != null) {
+            if (!prior.partition().equals(key)) throw denied();
+            prior.evidence().requireSame(evidence);
+            return;
+        }
+        if (frozen || byTask.size() >= PaimonAppendWinner.MAX_ELECTED || byPartition.containsKey(key)
+                || !byTask.isEmpty() && (issued.requiresExclusiveWriter() || byTask.values().stream().anyMatch(Elected::exclusive))) {
+            throw denied();
+        }
+        byTask.put(issued.taskId(), new Elected(key, evidence, issued.requiresExclusiveWriter()));
+        byPartition.put(key, issued.taskId());
+    }
+
+    synchronized List<OriginalSdkWriteIssuance> requireJournal(WriteCommitEntry entry,
+            PaimonStagedObject.Plan plan, String seed) {
+        var fragments = entry.fragments();
+        if (fragments.isEmpty() || fragments.size() != byTask.size() || !planned.equals(byPartition.keySet())) throw denied();
+        var handle = OriginalSdkWriteIssuance.originalOutputHandleSha256(entry.writeOutputBinding());
+        var tasks = new HashSet<String>();
+        var result = new ArrayList<OriginalSdkWriteIssuance>(fragments.size());
+        for (var fragment : fragments) {
+            var issued = PaimonAppendWinner.restore(plan, handle, seed, fragment);
+            var selected = byTask.get(issued.taskId());
+            if (selected == null || !tasks.add(issued.taskId()) || !entry.queryId().equals(issued.executionId())
+                    || !issued.matchesOriginalOwner(entry.ownerId(), entry.ownerIncarnation(), entry.executionFencingToken())) {
+                throw denied();
+            }
+            selected.evidence().requireRestored(issued, seed, fragment);
+            result.add(issued);
+        }
+        frozen = true;
+        return List.copyOf(result);
+    }
+
+    private static SecurityException denied() {
+        return new SecurityException("Paimon INSERT differs from its complete original elected Worker cohort");
+    }
+}

@@ -42,6 +42,9 @@ public interface ManagedScalarInput {
     interface Selected {
         SnapshotDataFile file();
 
+        /** The exact version-bound connector split produced by this same complete SDK traversal. */
+        ConnectorSplit split();
+
         ColumnValueReader.RowCursor open(byte[] exactData, List<String> columns) throws IOException;
     }
 }

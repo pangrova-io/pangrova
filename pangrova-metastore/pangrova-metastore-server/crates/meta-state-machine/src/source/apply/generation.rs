@@ -30,6 +30,7 @@ pub(in crate::source) fn authorized(
     selected: &mut Selected<'_, '_>,
     input: &Submission,
 ) -> io::Result<bool> {
+    if !super::indexing::native::current(selected,input,None)? {return Ok(false);}
     if input
         .idempotency
         .starts_with(meta_protocol::source::generation::append::PREFIX)
@@ -80,6 +81,7 @@ pub(super) fn create(
     {
         return Err(PlanError::Denied);
     }
+    if meta_protocol::source::indexing::native::is_index(input){return Err(PlanError::Denied);}
     create_original(selected, input, revision)
 }
 
@@ -91,6 +93,16 @@ fn create_original(
     if !authorized(selected, input)? {
         return Err(PlanError::Denied);
     }
+    insert_original(selected,input,revision)
+}
+
+// Exclusive caller: same original Index DDL apply also creates the binding at this revision.
+// Its own binding cannot be read in the pre-transaction view.
+pub(super) fn create_index(selected:&mut Selected<'_,'_>, input:&Submission,revision:u64)->Result<Vec<Change>,PlanError>{
+    if !meta_protocol::source::indexing::native::is_index(input) || !permits(selected,input)? {return Err(PlanError::Denied);}
+    insert_original(selected,input,revision)
+}
+fn insert_original(selected:&mut Selected<'_,'_>, input:&Submission,revision:u64)->Result<Vec<Change>,PlanError>{
     let row = Original(input.records().map_err(err)?);
     let conflict = || PlanError::Rejected(SourceAuthorityRejection::Conflict);
     // Source receipt replay precedes this planner. A distinct operation must

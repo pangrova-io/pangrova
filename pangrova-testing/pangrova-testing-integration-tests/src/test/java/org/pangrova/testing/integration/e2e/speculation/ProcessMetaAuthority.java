@@ -342,6 +342,18 @@ final class ProcessMetaAuthority implements AutoCloseable {
             ExactReceipt metadata, List<ExactReceipt> members) {}
 
     /** Actual enrolled read, on the same deployment, table UUID, snapshot, original head and publication. */
+    synchronized org.pangrova.metastore.client.NativeIndexAcceptance.Cut nativeIndex(String coordinator,String fqn,String name)throws IOException {
+        var parts=fqn.split("\\.",-1);if(parts.length!=3 || java.util.Arrays.stream(parts).anyMatch(String::isBlank))
+            throw new IOException("A three-part Native source is required");
+        var head=iceberg(coordinator,parts[0],parts[1],parts[2]);
+        commands.write(69);
+        for(var part:List.of(coordinator,ProcessSecurityAuthority.USER,ProcessSecurityAuthority.TENANT,parts[0],parts[1],parts[2],name,
+                head.deployment().incarnation()))commands.writeUTF(part);
+        commands.writeLong(head.deployment().revision());commands.writeUTF(head.table().toString());
+        commands.writeLong(head.revision());commands.writeLong(head.snapshot());commands.writeUTF(head.digest());commands.flush();response();
+        return org.pangrova.metastore.client.NativeIndexAcceptance.read(replies);
+    }
+
     synchronized java.util.Optional<RemoteRTreeEvidence> remoteRTree(String coordinator, String index, IcebergHead head)
             throws IOException {
         commands.write(65);

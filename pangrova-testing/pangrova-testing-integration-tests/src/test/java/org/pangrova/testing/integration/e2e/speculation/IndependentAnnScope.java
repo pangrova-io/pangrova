@@ -47,7 +47,7 @@ public final class IndependentAnnScope {
         this.processes = processes;
         this.proxy = proxy;
         cache = processes.warehouse().resolveSibling("local-worker-1-artifact-cache");
-        checks = new VectorIndexChecks(processes.metadataDataSource(), ProcessSecurityAuthority.TENANT, cache, true);
+        checks = new VectorIndexChecks((fqn,index)->{var reader=processes.stageAuthority();return reader.meta().nativeIndex(reader.coordinator(),fqn,index);}, ProcessSecurityAuthority.TENANT, cache, true);
     }
 
     public static void run(Scenario scenario) throws Exception {

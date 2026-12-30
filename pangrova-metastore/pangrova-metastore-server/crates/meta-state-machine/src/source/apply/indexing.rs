@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Index names are unique among live declarations for a stable physical table.
+pub(in crate::source) mod native;
 use super::*;
 use crate::source::table::identity;
 use meta_protocol::{
@@ -68,6 +69,14 @@ pub(in crate::source) fn authorize(
         else {
             return Ok(None);
         };
+        if matches!(def.kind, 2|11) {
+            // A Native declaration is executable only when the original SQL includes its complete job.
+            let Some(l)=&i.native else{return Ok(None);};
+            if l.protected_until<=now || input.policy.members.is_empty()
+                || input.policy.roster_sha256().map_err(err)?!=l.roster
+                || input.policy.columns.is_empty() || input.policy.columns.iter().any(|c| !c.readable || c.mask.is_some())
+                || !matches!(input.provenance,meta_protocol::managed::iceberg::IcebergInputProvenance::SignedMetadata) {return Ok(None);}
+        }
         if input.table.column_tags.requires_mask()
             || input.policy.row_filter.is_some()
             || def.columns.iter().any(|name| {
@@ -191,6 +200,7 @@ impl Transition<'_> {
             .encode(revision)
             .map_err(|_| PlanError::Rejected(SourceAuthorityRejection::Capacity))?;
         let mut changes = vec![Change::Put(key, value)];
+        if i.native.is_some(){changes.extend(native::create(selected,i,root,revision)?);}
         if let Some(build) = indexing::build::Build::issued(i, root) {
             let key = build.id.key(selected.generation).map_err(err)?;
             if selected.source(key.clone())?.is_some() {

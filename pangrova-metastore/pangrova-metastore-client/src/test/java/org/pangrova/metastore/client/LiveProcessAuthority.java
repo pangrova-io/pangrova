@@ -126,6 +126,19 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 1, 2 -> enrollment.issue(requests.readUTF(), ++sequence, command == 2);
                 case 3 -> usage();
                 case 4 -> worker();
+                case 69 -> {
+                    var enrolled=coordinators.get(requests.readUTF());
+                    if(enrolled==null)throw new IOException("Missing enrolled Native index observer");
+                    String user=requests.readUTF(),tenant=requests.readUTF(),catalog=requests.readUTF(),schema=requests.readUTF(),table=requests.readUTF(),name=requests.readUTF();
+                    String incarnation=requests.readUTF();long catalogRevision=requests.readLong();
+                    var uuid=java.util.UUID.fromString(requests.readUTF());
+                    var snapshot=new IcebergInputReader.Snapshot(requests.readLong(),requests.readLong(),requests.readUTF());
+                    try(var client=new MetaClient(enrolled)){
+                        var cut=NativeIndexAcceptance.observe(client.sourceCatalogAuthority(source), client.indexAuthority(source), client.generationJobs(source),
+                                tenant,user,catalog,schema,table,name,Optional.of(new NativeIndexAcceptance.Expected(incarnation,catalogRevision,uuid,snapshot)));
+                        NativeIndexAcceptance.write(replies,cut);
+                    }
+                }
                 case 65 -> {
                     var enrolled = coordinators.get(requests.readUTF());
                     if (enrolled == null) throw new IOException("Missing original index observer");

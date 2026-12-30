@@ -7,6 +7,7 @@ import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 /** The elected APPEND receipt includes the original SDK message as well as its exact output allocation. */
 @Internal
 public final class PaimonAppendWinner {
+    public static final int MAX_ELECTED = 16;
     private final String allocation;
     private final String receipt;
     private final String seed;
@@ -59,7 +60,12 @@ public final class PaimonAppendWinner {
             String seedSha256, byte[] metadata) {
         var handle = OriginalSdkWriteIssuance.originalOutputHandleSha256(outputBinding);
         var restored = restore(plan, handle, seedSha256, metadata);
-        requireSame(new PaimonAppendWinner(restored, seedSha256, metadata));
+        requireRestored(restored, seedSha256, metadata);
         return restored;
+    }
+
+    /** Accept only the exact allocation and opaque SDK bytes originally elected for the same immutable seed. */
+    public void requireRestored(OriginalSdkWriteIssuance restored, String seedSha256, byte[] metadata) {
+        requireSame(new PaimonAppendWinner(restored, seedSha256, metadata));
     }
 }

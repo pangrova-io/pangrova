@@ -43,7 +43,8 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
     private final Plan plan;
     private final Optional<MetaPaimonParent> parent;
     private final Map<String, ExactObjectRevision> inherited = new HashMap<>();
-    private final byte[] worker;
+    private final List<byte[]> workers;
+    private final List<byte[]> dataWorkers;
     private final PaimonPublicationClient client;
     private final Runnable current;
     private final Consumer<EncodedIntent> candidate;
@@ -57,7 +58,7 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
     private boolean entered;
     private volatile CommittedWrite committed;
 
-    MetaPaimonPublication(Plan plan, Optional<MetaPaimonParent> parent, byte[] worker,
+    MetaPaimonPublication(Plan plan, Optional<MetaPaimonParent> parent, List<byte[]> elected,
             PaimonPublicationClient client, Runnable current,
             Consumer<EncodedIntent> candidate, Runnable confirm) {
         this.plan = plan;
@@ -66,7 +67,17 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
             throw new SecurityException("Paimon append lacks its exact parent");
         }
         parent.ifPresent(this::inherit);
-        this.worker = worker.clone();
+        if (elected.isEmpty() || elected.size() > org.pangrova.protocol.catalog.PaimonAppendWinner.MAX_ELECTED) {
+            throw new SecurityException("Invalid original Paimon Worker cohort");
+        }
+        workers = elected.stream().map(byte[]::clone).toList();
+        dataWorkers = workers.stream().filter(value -> !PaimonEmptyAppendReceipt.isEnvelope(value)).toList();
+        for (byte[] item : workers) {
+            if (PaimonEmptyAppendReceipt.isEnvelope(item)
+                    && !PaimonEmptyAppendReceipt.decode(item).parentRevision().equals(plan.parentRevision())) {
+                throw new SecurityException("Paimon zero-output parent changed");
+            }
+        }
         this.client = client;
         this.current = host.callback(current);
         this.candidate = candidate;
@@ -95,13 +106,10 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
 
     CommittedWrite commit(PaimonCatalogFormat format, PaimonInitialSchema schema, Map<String, String> resolved,
             Path drafts) {
-        if (PaimonEmptyAppendReceipt.isEnvelope(worker)) {
+        if (dataWorkers.isEmpty()) {
             require(plan);
-            if (!PaimonEmptyAppendReceipt.decode(worker).parentRevision().equals(plan.parentRevision())) {
-                throw new SecurityException("Paimon zero-output parent changed");
-            }
             entered = true;
-            host.run(() -> client.completeEmpty(worker, candidate));
+            host.run(() -> client.completeEmpty(workers, candidate));
             confirm.run();
             return CommittedWrite.append(0);
         }
@@ -149,16 +157,18 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
 
     @Override public synchronized List<IssuedObject> adoptOriginalWorkers(Plan requested) {
         require(requested);
-        var elected = PaimonWorkerWriteReceipt.decode(worker);
-        return List.of(new IssuedObject(adopt(elected.object()), elected));
+        var elected = dataWorkers.stream().map(PaimonWorkerWriteReceipt::decode).toList();
+        return elected.stream().map(receipt -> new IssuedObject(adopt(receipt.object()), receipt)).toList();
     }
 
     @Override public synchronized List<IssuedFixedBatch> adoptOriginalFixedWorkers(Plan requested) {
         require(requested);
-        var elected = PaimonFixedWorkerWriteReceipt.decode(worker);
-        var objects = elected.results().stream().flatMap(bucket -> bucket.outputs().stream())
-                .map(output -> adopt(output.object())).toList();
-        return List.of(new IssuedFixedBatch(elected, objects));
+        var elected = dataWorkers.stream().map(PaimonFixedWorkerWriteReceipt::decode).toList();
+        return elected.stream().map(receipt -> {
+            var objects = receipt.results().stream().flatMap(bucket -> bucket.outputs().stream())
+                    .map(output -> adopt(output.object())).toList();
+            return new IssuedFixedBatch(receipt, objects);
+        }).toList();
     }
 
     private PaimonStagedObject adopt(ExactReceipt receipt) {
@@ -245,8 +255,8 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
 
     @Override public synchronized boolean publish(PaimonCatalogCommit request) {
         require(plan);
-        boolean append = !PaimonFixedWorkerWriteReceipt.isEnvelope(worker)
-                || PaimonFixedWorkerWriteReceipt.decode(worker).mode() == PaimonFixedWriteMode.APPEND;
+        boolean append = dataWorkers.stream().allMatch(worker -> !PaimonFixedWorkerWriteReceipt.isEnvelope(worker)
+                || PaimonFixedWorkerWriteReceipt.decode(worker).mode() == PaimonFixedWriteMode.APPEND);
         if (prepared == null || !plan.root().schema().equals(request.database())
                 || !plan.root().table().equals(request.table()) || !prepared.branch().equals(request.branch())
                 || !prepared.tableUuid().equals(request.tableUuid()) || !prepared.fingerprint().equals(request.fingerprint())

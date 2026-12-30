@@ -50,6 +50,19 @@ class PaimonEmptyAppendReceiptTest {
         assertThat(decoded.parentRevision()).isEqualTo(parent);
         assertThat(decoded.restoreSingle(plan, original.outputHandleSha256())).isEqualTo(original);
         assertThat(decoded.encode()).containsExactly(single);
+        assertThat(PaimonEmptyAppendReceipt.cohort(List.of(single), parent)).containsExactly(single);
+        var nextSeal = seal.toBuilder().setAttempt(attempt.clone().setTaskId("second").setPartitionId(
+                attempt.getPartitionId() + 1)).setCanonicalRequestChecksum(ProtocolChecksums.sha256(new byte[]{4})).build();
+        var second = new PaimonIssuedWrite(nextSeal, root, parent, snapshot, original.outputHandleSha256(),
+                "data-pg-00000000-0000-0000-0000-000000000007-");
+        var other = PaimonEmptyAppendReceipt.issued(second).encode();
+        var ordered = PaimonEmptyAppendReceipt.cohort(List.of(single, other), parent);
+        assertThat(ordered).startsWith((byte) 'P', (byte) 'P', (byte) 'C', (byte) '2', (byte) 2);
+        assertThat(PaimonEmptyAppendReceipt.cohort(List.of(other, single), parent)).containsExactly(ordered);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> PaimonEmptyAppendReceipt.cohort(List.of(single, single),
+                parent)).isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> PaimonEmptyAppendReceipt.cohort(List.of(single, other),
+                UUID.randomUUID())).isInstanceOf(IllegalArgumentException.class);
         for (var mode : List.of(PaimonFixedWriteMode.APPEND,
                 PaimonFixedWriteMode.PRIMARY_KEY_INSERT)) {
             var issued = new PaimonFixedIssuedOutputs(original, "e".repeat(64), 2, 2, mode);
@@ -59,6 +72,18 @@ class PaimonEmptyAppendReceiptTest {
             assertThat(restored.seal()).isEqualTo(seal);
             assertThat(restored.restoreFixed(plan, original.outputHandleSha256())).isEqualTo(issued);
             assertThat(restored.encode()).containsExactly(fixed);
+            var secondFixed = PaimonEmptyAppendReceipt.issued(new PaimonFixedIssuedOutputs(
+                    second, "e".repeat(64), 2, 2, mode)).encode();
+            if (mode == PaimonFixedWriteMode.APPEND) {
+                assertThat(PaimonEmptyAppendReceipt.cohort(List.of(fixed, secondFixed), parent))
+                        .startsWith((byte) 'P', (byte) 'P', (byte) 'C', (byte) '2');
+            } else {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        PaimonEmptyAppendReceipt.cohort(List.of(fixed, secondFixed), parent))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> PaimonEmptyAppendReceipt.cohort(
+                    List.of(fixed, other), parent)).isInstanceOf(IllegalArgumentException.class);
         }
     }
 }

@@ -80,6 +80,21 @@ public final class ManagedIndexDeclarations {
         return status.appendTo(IndexDdlExecutor.descriptorRow(descriptor));
     }
 
+    /** Native outputs were replayed from every final Worker receipt; never infer source/file coverage. */
+    public static TypedRow showNative(IndexDescriptor descriptor, org.pangrova.generation.api.publication.GenerationManifest manifest,
+            long sourceObjects, boolean status) {
+        String snapshot=descriptor.buildSnapshotId();
+        if (!descriptor.indexType().requiresNativeArtifact() || !descriptor.indexId().equals(manifest.artifactId())
+                || !Integer.toString(descriptor.generation()).equals(manifest.generation()) || !snapshot.equals(manifest.sourceSnapshot())
+                || sourceObjects<=0 || !descriptor.tenantId().equals(manifest.tenantId())) throw new IllegalArgumentException("Wrong Native publication");
+        var ready=new IndexDescriptor(descriptor.indexId(),descriptor.indexName(),descriptor.catalogName(),descriptor.schemaName(),descriptor.tableName(),
+                descriptor.columnNames(),descriptor.indexType(),descriptor.properties(),IndexState.READY,null,descriptor.generation(),snapshot,snapshot,
+                descriptor.createdAt(),descriptor.updatedAt(),descriptor.tenantId());
+        if(!status)return show(ready,false);
+        return new IndexStatusReader.Status(snapshot,ready.generation(),snapshot,manifest.publishedAt().toString(),IndexSourceFreshness.UNKNOWN,
+                IndexFileCoverage.UNKNOWN,sourceObjects,null,null,null).appendTo(IndexDdlExecutor.descriptorRow(ready));
+    }
+
     public static TypedRow show(IndexDescriptor descriptor, boolean status) {
         if (!status) return IndexDdlExecutor.descriptorToRow(descriptor);
         return IndexStatusReader.Status.restricted().appendTo(IndexDdlExecutor.descriptorRow(descriptor));

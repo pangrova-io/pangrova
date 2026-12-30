@@ -42,7 +42,12 @@ import java.util.stream.Stream;
 
 /** SQL access to the directory of declarations for one managed table incarnation. */
 record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
-        SecretResolver secrets, java.util.function.Supplier<Optional<MetaScalarBuildService>> builders) {
+        SecretResolver secrets, java.util.function.Supplier<Optional<MetaScalarBuildService>> builders,
+        Optional<CoordinatorNativeIndexOutputDeployment> nativeOutput) {
+    MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection, SecretResolver secrets,
+            java.util.function.Supplier<Optional<MetaScalarBuildService>> builders) {
+        this(catalogs,projection,secrets,builders,Optional.empty());
+    }
     void register(MetadataExecutionFactory factory) {
         factory.registerTask(CreateIndexStatement.class, this::create);
         factory.registerTask(ShowIndexesStatement.class, this::show);
@@ -67,7 +72,8 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                 shape.properties(), source.input().snapshot());
         UUID id = UUID.randomUUID();
         var build = prepareScalar(selected, definition, source);
-        commit(context, selected, id, 0, Optional.of(definition), source.input().expiresAt());
+        var nativeLaunch=prepareNative(context,selected,id,0,definition,source);
+        commit(context, selected, id, 0, Optional.of(definition), nativeLaunch, source.input().expiresAt());
         build.ifPresent(value -> submitScalar(selected, id, 0, definition, value));
         return selected.createResult(id, IndexState.BUILDING);
     }
@@ -87,9 +93,25 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                 previous.properties(), source.input().snapshot());
         int generation = Math.incrementExact(row.generation());
         var build = prepareScalar(selected, next, source);
-        commit(context, selected, row.id(), generation, Optional.of(next), source.input().expiresAt());
+        var nativeLaunch=prepareNative(context,selected,row.id(),generation,next,source);
+        commit(context, selected, row.id(), generation, Optional.of(next), nativeLaunch, source.input().expiresAt());
         build.ifPresent(value -> submitScalar(selected, row.id(), generation, next, value));
         return selected.createResult(row.id(), IndexState.BUILDING);
+    }
+
+    /** Native jobs are never admitted as free-standing work or handed to the JVM scalar builder. */
+    private Optional<IndexAuthorityClient.NativeLaunch> prepareNative(StatementExecutionContext context,Selection selected,
+            UUID id,int generation,Definition definition,Source source) {
+        if(!IndexType.fromStableId(definition.type()).requiresNativeArtifact())return Optional.empty();
+        var installed=nativeOutput.orElseThrow(()->new CatalogBackendException("Missing qualified Native index Writer deployment"));
+        if(!source.wholeReadable())throw denied();
+        var catalog=projection.getCatalogDescriptor(selected.table().catalog()).filter(selected.catalog()::matches)
+                .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaIndexDeclarations::denied);
+        var original=MetaScalarOriginal.select(selected.access(),selected.directory(),catalog,selected.table(),secrets,source.selection(),source.input())
+                .orElseThrow(MetaIndexDeclarations::denied);
+        var at=Instant.now();var descriptor=selected.descriptor(new Row(id,generation,definition,at,at,Optional.empty()));
+        var owner=CoordinatorMetaSqlSessionAdmission.requireDdl(context).owner();
+        return Optional.of(MetaNativeIndexDdl.plan(installed,owner,selected.table(),selected.directory().scope().principal(),descriptor,original,at));
     }
 
     private record PreparedScalar(
@@ -181,7 +203,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         var current = selected.find(statement.indexName());
         if (current.isPresent()) {
             var row = current.orElseThrow();
-            commit(context, selected, row.id(), row.generation(), Optional.empty(), selected.directory().expires());
+            commit(context, selected, row.id(), row.generation(), Optional.empty(), Optional.empty(), selected.directory().expires());
         } else if (!statement.ifExists()) {
             throw missing();
         }
@@ -220,6 +242,12 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
 
     private TypedRow showRow(Selection selected, Row row, boolean status, Optional<Source> input) {
         var descriptor = selected.descriptor(row);
+        if(descriptor.indexType().requiresNativeArtifact()){
+            var access=selected.access();
+            var original=MetaNativeIndexEvidence.read(access.runtime(),selected.directory().scope(),selected.directory(),row,
+                    access.deadline(),access.workflow());
+            if(original.isPresent())return ManagedIndexDeclarations.showNative(descriptor,original.orElseThrow().manifest(),original.orElseThrow().splits().size(),status);
+        }
         if (!status || input.isEmpty() || !activeScalar(row)) return ManagedIndexDeclarations.show(descriptor, status);
         var access = selected.access();
         var publication = new MetaScalarIndex(access.runtime()).readActive(selected.directory(), row,
@@ -262,7 +290,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
     }
 
     private void commit(StatementExecutionContext context, Selection selected, UUID id, int generation,
-            Optional<Definition> definition, Instant expiry) {
+            Optional<Definition> definition, Optional<IndexAuthorityClient.NativeLaunch> nativeLaunch, Instant expiry) {
         var access = selected.access();
         var binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
         var until = Stream.of(access.deadline(), binding.admissionExpiry(), binding.owner().anchor().expiresAt(),
@@ -270,7 +298,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         var workflow = access.workflow();
         workflow.limit(until);
         var intent = new IndexAuthorityClient.Intent(binding.owner(), binding.acceptanceSha256(),
-                selected.directory(), id, generation, definition);
+                selected.directory(), id, generation, definition, nativeLaunch);
         CoordinatorMetaSqlSessionAdmission.attestIndex(context.session().sqlSessionAdmission().orElseThrow(),
                 access.runtime().sourceIssuerAuthority(), intent, until, workflow);
         projection.requireCurrent(access.tenant(), List.of(selected.catalog()));

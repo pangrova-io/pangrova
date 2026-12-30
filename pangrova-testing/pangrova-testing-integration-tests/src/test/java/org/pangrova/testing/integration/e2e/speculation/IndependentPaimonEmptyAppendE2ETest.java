@@ -68,14 +68,15 @@ class IndependentPaimonEmptyAppendE2ETest extends ContainerTestBase {
         for (var delivery : processes.reports().deliveries()) {
             var report = delivery.report();
             if (!write.queryId().equals(report.queryId()) || report.writeResult() == null) continue;
-            for (var wire : report.writeResult().commitFragments()) {
-                assertThat(PaimonEmptyAppendReceipt.isEnvelope(wire)).isTrue();
-                var receipt = PaimonEmptyAppendReceipt.decode(wire);
-                assertThat(receipt.parentRevision()).isEqualTo(original);
-                assertThat(report.terminalEvidence()).isNotNull();
-                assertThat(receipt.seal().getAttempt()).isEqualTo(report.terminalEvidence().report().getAttempt());
-                fragments.add(ByteString.copyFrom(wire));
-            }
+            // Managed INSERT sends exactly one original SDK receipt per winning task, not generic connector fragments.
+            assertThat(report.writeResult().commitFragments()).isEmpty();
+            var wire = report.writeResult().commitMetadata();
+            assertThat(PaimonEmptyAppendReceipt.isEnvelope(wire)).isTrue();
+            var receipt = PaimonEmptyAppendReceipt.decode(wire);
+            assertThat(receipt.parentRevision()).isEqualTo(original);
+            assertThat(report.terminalEvidence()).isNotNull();
+            assertThat(receipt.seal().getAttempt()).isEqualTo(report.terminalEvidence().report().getAttempt());
+            fragments.add(ByteString.copyFrom(wire));
         }
         assertThat(fragments).as("the elected original empty Worker receipt").hasSize(1);
         return fragments.iterator().next();

@@ -2272,10 +2272,25 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     Cell::Version(row)=>{
                         row.canonical().map_err(err)?;
                         self.training_sources(row)?;
+                        for hold in row.holds.iter().filter(|h|h.iceberg.is_some()) {
+                            let key=meta_protocol::source::training::IcebergOriginal::key_for(self.generation,&row.id,&hold.source).map_err(err)?;
+                            if !matches!(self.source(key)?,SourceCell::TrainingDataset(c) if matches!(*c,Cell::IcebergOriginal(ref o) if o.dataset==row.id && o.source==hold.source && o.hold==hold.identity)){
+                                return Err(err("missing Dataset generated source capture"));
+                            }
+                        }
                         for index in row.indexes(){
                             let SourceCell::TrainingDataset(actual)=self.source(index.key(self.generation).map_err(err)?)?
                                 else{return Err(err("missing Training Dataset index"))};
                             if *actual!=index {return Err(err("Training Dataset index mismatch"))}
+                        }
+                    }
+                    Cell::IcebergOriginal(o)=>{
+                        let SourceCell::TrainingDataset(primary)=self.source(o.dataset.key(self.generation).map_err(err)?)? else{return Err(err("orphan Dataset generated capture"))};
+                        let Cell::Version(row)=*primary else{return Err(err("invalid Dataset source primary"))};
+                        let Some(hold)=row.holds.iter().find(|h|h.source==o.source && h.identity==o.hold).and_then(|h|h.iceberg.as_ref()) else{return Err(err("unselected Dataset generated source"))};
+                        let Some(original)=self.optional_record(o.work.key(self.generation).map_err(err)?)? else{return Err(err("missing Dataset source append"))};
+                        if original.revision>=record.revision || hold.table!=o.work.table_uuid || !matches!(original.value,SourceRelativeValue::Source(SourceCell::GeneratedWork(w)) if *w==o.work){
+                            return Err(err("foreign Dataset generated append"));
                         }
                     }
                     Cell::Job(k,_)|Cell::Read(k,_)|Cell::Pin(k,_)|Cell::Reservation(k,_)|Cell::PaimonOwner(k,_)=>{

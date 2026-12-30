@@ -125,6 +125,9 @@ message WorkerExecutionAuthorityObservation {
   bytes iceberg_cdc_approval_sha256 = 28;
   bytes paimon_read_approval_sha256 = 29;
   bytes materialization_reader_approval_sha256 = 30;
+  // Exact accepted originals, exclusively in the materialization reader branch.
+  bytes materialization_reader_original_membership = 31;
+  bytes materialization_reader_generation = 32;
 }
 
 message ReadWorkerExecutionAuthorityResponse {

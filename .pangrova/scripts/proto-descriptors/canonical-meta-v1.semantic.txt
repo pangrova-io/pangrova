@@ -1823,6 +1823,8 @@ file {
     field { name: "iceberg_cdc_approval_sha256" number: 28 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergCdcApprovalSha256" }
     field { name: "paimon_read_approval_sha256" number: 29 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "paimonReadApprovalSha256" }
     field { name: "materialization_reader_approval_sha256" number: 30 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationReaderApprovalSha256" }
+    field { name: "materialization_reader_original_membership" number: 31 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationReaderOriginalMembership" }
+    field { name: "materialization_reader_generation" number: 32 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationReaderGeneration" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }
@@ -5102,6 +5104,7 @@ file {
     field { name: "multipart" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationMultipartSelector" oneof_index: 0 json_name: "multipart" }
     field { name: "append_target" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationAppendTarget" oneof_index: 0 json_name: "appendTarget" }
     field { name: "generated_reader" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "generatedReader" }
+    field { name: "dataset_reader" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "datasetReader" }
     oneof_decl { name: "selector" }
   }
   message_type {
@@ -5132,10 +5135,12 @@ file {
     field { name: "multipart" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationMultipartReceipts" json_name: "multipart" }
     field { name: "generated_source_hold" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 2 json_name: "generatedSourceHold" proto3_optional: true }
     field { name: "generated_publication" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 3 json_name: "generatedPublication" proto3_optional: true }
+    field { name: "dataset_publication" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 4 json_name: "datasetPublication" proto3_optional: true }
     oneof_decl { name: "_original" }
     oneof_decl { name: "_next_page" }
     oneof_decl { name: "_generated_source_hold" }
     oneof_decl { name: "_generated_publication" }
+    oneof_decl { name: "_dataset_publication" }
   }
   message_type {
     name: "ReadGenerationResponse"

@@ -17,6 +17,7 @@ public final class OriginalSdkWritePlan {
     private final ByteString output;
     private final Function<TaskRequest, OriginalSdkWriteAdmission> allocation;
     private final boolean singleWriter;
+    private final int maximumWriters;
     private String singleOriginalAllocation;
 
     private final long workerHeapBytes;
@@ -30,6 +31,15 @@ public final class OriginalSdkWritePlan {
     /** Bind a connector's JVM working set to every writer in this query. */
     public OriginalSdkWritePlan(ExecutionAnchor owner, String tenant, ByteString output,
             Function<TaskRequest, OriginalSdkWriteAdmission> allocation, boolean singleWriter, long workerHeapBytes) {
+        this(owner, tenant, output, allocation, singleWriter, workerHeapBytes, Integer.MAX_VALUE);
+    }
+
+    /** Optional format-owned upper bound checked before entering the first physical transport. */
+    public OriginalSdkWritePlan(ExecutionAnchor owner, String tenant, ByteString output,
+            Function<TaskRequest, OriginalSdkWriteAdmission> allocation, boolean singleWriter,
+            long workerHeapBytes, int maximumWriters) {
+        if (maximumWriters < 1) throw new IllegalArgumentException("Invalid maximum SDK writer count");
+        this.maximumWriters = maximumWriters;
         if (workerHeapBytes < 0) throw new IllegalArgumentException("Negative SDK worker heap");
         this.workerHeapBytes = workerHeapBytes;
         this.singleWriter = singleWriter;
@@ -60,6 +70,7 @@ public final class OriginalSdkWritePlan {
 
     /** The existing complete issuance cohort is checked before any original Worker is dispatched. */
     public void requireWriterCohort(int taskCount) {
+        if (taskCount > maximumWriters) throw new IllegalStateException("Original SDK writer cohort exceeds its bound");
         if (singleWriter && taskCount != 1) {
             throw new IllegalStateException("The original SDK declaration requires one issued writer");
         }

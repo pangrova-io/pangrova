@@ -2351,6 +2351,7 @@ message ReadGenerationRequest {
     GenerationMultipartSelector multipart = 7;
     GenerationAppendTarget append_target = 8;
     bytes generated_reader = 9;
+    bytes dataset_reader = 10;
   }
 }
 message GenerationCandidate {
@@ -2379,6 +2380,7 @@ message GenerationObservation {
   // Canonical bounded hold for an exact original generated source identity; no object contents.
   optional bytes generated_source_hold = 14;
   optional bytes generated_publication = 15;
+  optional bytes dataset_publication = 16;
 }
 message ReadGenerationResponse {
   oneof result {

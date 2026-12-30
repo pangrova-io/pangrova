@@ -88,6 +88,55 @@ public final class PaimonEmptyAppendReceipt {
     public UUID parentRevision() { return parentRevision; }
     public boolean fixed() { return fixed.isPresent(); }
 
+    /** An all-empty election retains every original seal. PPE1 remains byte-identical for a singleton. */
+    public static byte[] cohort(java.util.List<byte[]> elected, UUID parent) {
+        if (elected.isEmpty() || elected.size() > PaimonAppendWinner.MAX_ELECTED) {
+            throw new IllegalArgumentException("Invalid Paimon empty election count");
+        }
+        var byAllocation = new java.util.TreeMap<String, byte[]>();
+        var tasks = new java.util.HashSet<String>();
+        var partitions = new java.util.HashSet<OriginalSdkWriteIssuance.Partition>();
+        PaimonEmptyAppendReceipt first = null;
+        int size = 5;
+        for (byte[] original : elected) {
+            byte[] bytes = original.clone();
+            var empty = decode(bytes);
+            var attempt = empty.seal().getAttempt();
+            if (!empty.parentRevision.equals(parent) || byAllocation.putIfAbsent(empty.allocationSha256, bytes) != null
+                    || !tasks.add(attempt.getTaskId())
+                    || !partitions.add(OriginalSdkWriteIssuance.Partition.from(empty.seal()))) {
+                throw new IllegalArgumentException("Duplicate or foreign Paimon empty election");
+            }
+            if (first != null) {
+                var prior = first.seal().getAttempt();
+                if (!empty.fixed.equals(first.fixed) || !prior.getQueryOrJobId().equals(attempt.getQueryOrJobId())
+                        || !prior.getExecutionOwner().equals(attempt.getExecutionOwner())
+                        || empty.fixed.filter(value -> value.mode() != PaimonFixedWriteMode.APPEND).isPresent()) {
+                    throw new IllegalArgumentException("Paimon empty cohort differs from the original plan");
+                }
+            }
+            first = empty;
+            size = Math.addExact(size, 4 + bytes.length);
+        }
+        if (byAllocation.size() == 1) return byAllocation.firstEntry().getValue();
+        // Same bounded byte budget as a single Meta empty receipt; no unbounded seal vector enters Raft.
+        if (size > 65_536 + 256) throw new IllegalArgumentException("Paimon empty cohort exceeds its proof budget");
+        try {
+            var buffer = new ByteArrayOutputStream(size);
+            try (var out = new DataOutputStream(buffer)) {
+                out.writeInt(0x50504332); // PPC2: ordered complete set of positive original empty acknowledgements.
+                out.writeByte(byAllocation.size());
+                for (byte[] bytes : byAllocation.values()) {
+                    out.writeInt(bytes.length);
+                    out.write(bytes);
+                }
+            }
+            return buffer.toByteArray();
+        } catch (IOException impossible) {
+            throw new java.io.UncheckedIOException(impossible);
+        }
+    }
+
     /** Reconstruct only the exact original single-file task against the locked plan. */
     public PaimonIssuedWrite restoreSingle(PaimonStagedObject.Plan plan, String handleSha256) {
         if (fixed.isPresent()) throw new IllegalArgumentException("Expected a single-file original APPEND");

@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+//! All physical Native work is subordinate to the same current table and original Index DDL.
+use super::*;
+use meta_protocol::{
+    managed::iceberg::IcebergSnapshot,
+    source::{
+        generation::Submission,
+        indexing::native::{self, Binding},
+    },
+};
+
+pub(in crate::source) fn current(
+    selected: &mut Selected<'_, '_>,
+    s: &Submission,
+    until: Option<InstantValue>,
+) -> io::Result<bool> {
+    if !native::is_index(s) {
+        return Ok(true);
+    }
+    let Some((issued, SourceCell::IndexNativeBinding(b))) = selected.table_cell::<SourceCell>(
+        Binding::key_for(selected.generation, &s.tenant, &s.artifact, &s.generation)
+            .map_err(err)?,
+    )?
+    else {
+        return Ok(false);
+    };
+    let i = &b.declaration;
+    let Some(def) = &i.definition else {
+        return Ok(false);
+    };
+    if !b.matches(s).map_err(err)? || until.is_some_and(|end| end > b.protected_until) {
+        return Ok(false);
+    }
+    let Some(SourceCell::Index(d)) =
+        selected.source(indexing::key(selected.generation, &i.target).map_err(err)?)?
+    else {
+        return Ok(false);
+    };
+    if d.root_sha256 != b.root
+        || d.target != i.target
+        || d.revision < issued
+        || !d.rows.iter().any(|r| {
+            !r.identity.dropped
+                && r.identity.index_id == i.index_id
+                && r.identity.generation == i.generation
+                && r.definition == *def
+                && r.principal == s.principal
+        })
+    {
+        return Ok(false);
+    }
+    let Some(c) = crate::source::table::identity::binding(selected, &i.target, &s.principal, true)?
+    else {
+        return Ok(false);
+    };
+    if c.root_sha256 != b.root || c.catalog_revision != i.catalog_revision {
+        return Ok(false);
+    }
+    let Some(table) = crate::source::iceberg::identity::resolve(
+        selected,
+        &s.tenant,
+        &i.target.catalog,
+        &i.target.catalog_incarnation,
+        i.catalog_revision,
+        &i.target.schema,
+        &i.target.table,
+        Some(i.target.table_uuid),
+    )?
+    else {
+        return Ok(false);
+    };
+    let Some(AclCell::AuthorizationRevision(acl)) =
+        selected.acl(AclIdentity::AuthorizationRevision)?
+    else {
+        return Ok(false);
+    };
+    let Some(owned) = load_acl(selected, &s.tenant, &s.principal)? else {
+        return Ok(false);
+    };
+    let Some(policy) = selected.table_read_policy(&table, &owned, &s.principal, acl)? else {
+        return Ok(false);
+    };
+    Ok(!selected.exhausted
+        && !table.column_tags.requires_mask()
+        && policy.row_filter.is_none()
+        && !policy.members.is_empty()
+        && !policy.columns.is_empty()
+        && policy
+            .columns
+            .iter()
+            .all(|c| c.readable && c.mask.is_none())
+        && policy.roster_sha256().map_err(err)? == b.roster
+        && IcebergSnapshot::signed_metadata(&table, &policy).map_err(err)? == def.snapshot)
+}
+
+pub(super) fn create(
+    selected: &mut Selected<'_, '_>,
+    i: &Intent,
+    root: [u8; 32],
+    revision: u64,
+) -> Result<Vec<Change>, PlanError> {
+    let l = i.native.as_ref().ok_or(PlanError::Denied)?;
+    let binding = Binding::issued(i, root).map_err(|_| PlanError::Denied)?;
+    let key = binding.key(selected.generation).map_err(err)?;
+    if selected.source(key.clone())?.is_some() {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+    }
+    if selected.exhausted {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+    }
+    let b = SourceCell::IndexNativeBinding(Box::new(binding))
+        .encode(revision)
+        .map_err(err)?;
+    let mut changes = super::super::generation::create_index(selected, &l.submission, revision)?;
+    if changes.is_empty() {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+    }
+    changes.push(Change::Put(key, b));
+    Ok(changes)
+}

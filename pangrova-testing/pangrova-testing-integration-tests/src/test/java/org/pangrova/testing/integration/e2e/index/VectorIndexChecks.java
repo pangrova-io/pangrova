@@ -16,12 +16,11 @@ package org.pangrova.testing.integration.e2e.index;
 import org.pangrova.testing.integration.e2e.index.NativeIndexE2ETestBase.IssuedTask;
 import org.pangrova.testing.integration.e2e.index.NativeIndexE2ETestBase.QueryEvidence;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
-import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
-import org.pangrova.testing.integration.control.ai.ModelAuthorityFixtures;
 import org.pangrova.generation.api.publication.GenerationManifest;
-import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.page.GenerationSplit;
+import org.pangrova.metastore.client.NativeIndexAcceptance;
+import org.pangrova.server.coordinator.bootstrap.MetaNativeIndexFixture;
 import org.pangrova.generation.api.output.GenerationOutput;
-import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
 import org.pangrova.protocol.generation.PublishedGenerationBindingChecksum;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.v2.ArtifactObject;
@@ -45,31 +44,35 @@ import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Real JDBC publication, issued task and Native filesystem evidence for vector SQL E2E. */
+/** Original Meta publication, issued task and Native filesystem evidence for vector SQL E2E. */
 public final class VectorIndexChecks {
-    private final javax.sql.DataSource metadata;
+    @FunctionalInterface
+    public interface Original { NativeIndexAcceptance.Cut read(String fqn,String index) throws java.io.IOException; }
+    private final Original authority;
     private final String tenant;
     private final Path cache;
     private final boolean versioned;
     private final Map<String, Path> observed = new java.util.HashMap<>();
 
-    public VectorIndexChecks(javax.sql.DataSource metadata, String tenant, Path cache, boolean versioned) {
-        this.metadata = metadata;
+    public VectorIndexChecks(Original authority, String tenant, Path cache, boolean versioned) {
+        this.authority = authority;
         this.tenant = tenant;
         this.cache = cache;
         this.versioned = versioned;
     }
 
     public IndexDescriptor findIndex(String indexName, String fqn) {
-        String[] parts = fqn.split("\\.");
-        if (parts.length != 3) {
-            throw new IllegalArgumentException("A three-part table name is required");
-        }
-        var matches = new JdbcIndexMetadataStore(metadata, TableWriteAuthorityFixture.create()::requireCurrent)
-                .findIndexesByTable(tenant, parts[0], parts[1], parts[2]).stream()
-                .filter(index -> index.indexName().equals(indexName)).toList();
-        assertThat(matches).as("exact tenant/table/index metadata identity").hasSize(1);
-        return matches.get(0);
+        return observed(indexName,fqn).descriptor();
+    }
+
+    private MetaNativeIndexFixture.Evidence observed(String index,String fqn) {
+        try {
+            var cut=authority.read(fqn,index);
+            var d=cut.header();
+            if(!d.scope().tenant().equals(tenant) || !String.join(".",d.scope().catalog(),d.scope().schema(),d.scope().table()).equals(fqn)
+                    || !d.row().definition().name().equals(index) || d.row().definition().type()!=11)throw new IllegalStateException("Foreign Native index");
+            return MetaNativeIndexFixture.verify(cut);
+        }catch(java.io.IOException e){throw new java.io.UncheckedIOException(e);}
     }
 
     public PublishedIndex awaitPublishedVectorIndex(String indexName, String fqn) {
@@ -83,29 +86,17 @@ public final class VectorIndexChecks {
                     }
                     return index.state() == IndexState.READY;
                 });
-        var descriptor = findIndex(indexName, fqn);
-        assertThat(descriptor.tenantId()).isEqualTo(tenant);
-        var active = new JdbcIndexMetadataStore(metadata, TableWriteAuthorityFixture.create()::requireCurrent)
-                .findActiveIndexGeneration(descriptor.indexId()).orElseThrow(() ->
-                        new IllegalStateException("READY index has no active immutable generation"));
-        assertThat(active.indexId()).isEqualTo(descriptor.indexId());
-        assertThat(active.generation()).isEqualTo(descriptor.generation());
-        assertThat(active.sourceId()).isEqualTo(fqn);
-        assertThat(active.sourceSnapshot()).isNotBlank().isEqualTo(descriptor.buildSnapshotId());
-        assertThat(active.artifactType()).isEqualTo("VECTOR_INDEX");
-        var store = ModelAuthorityFixtures.artifacts().builds(metadata);
-        var manifest = store.findPublishedGeneration(descriptor.tenantId(), descriptor.indexId(),
-                Integer.toString(descriptor.generation()), active.sourceSnapshot()).orElseThrow(() ->
-                        new IllegalStateException("READY index has no durable published artifact"));
-        assertThat(manifest.manifestSha256()).isEqualTo(active.manifestSha256());
-        assertThat(manifest.sourceId()).isEqualTo(active.sourceId());
-        var job = store.findJob(manifest.tenantId(), manifest.jobId()).orElseThrow();
-        assertThat(job.state()).isEqualTo(GenerationJobState.PUBLISHED);
-        assertThat(job.stagingGeneration()).isEqualTo(manifest.generation());
-        assertThat(job.sourceSnapshot()).isEqualTo(manifest.sourceSnapshot());
-        var outputs = store.loadCompleteOutputs(manifest.tenantId(), manifest.jobId());
-        assertThat(outputs).as("actual Native output metadata").isNotEmpty();
-        return new PublishedIndex(descriptor, manifest, List.copyOf(outputs));
+        var proof=observed(indexName,fqn);
+        var descriptor=proof.descriptor();var manifest=proof.manifest().orElseThrow();
+        assertThat(descriptor.state()).isEqualTo(IndexState.READY);
+        assertThat(manifest.tenantId()).isEqualTo(tenant);
+        assertThat(manifest.artifactId()).isEqualTo(descriptor.indexId());
+        assertThat(manifest.generation()).isEqualTo(Integer.toString(descriptor.generation()));
+        assertThat(manifest.sourceId()).isEqualTo(fqn);
+        assertThat(manifest.sourceSnapshot()).isNotBlank().isEqualTo(descriptor.buildSnapshotId());
+        assertThat(manifest.artifactType()).isEqualTo("VECTOR_INDEX");
+        assertThat(proof.outputs()).as("actual Native output receipts").isNotEmpty();
+        return new PublishedIndex(descriptor,manifest,proof.outputs(),proof.splits());
     }
 
     public double assertAnn(PublishedIndex index, QueryEvidence evidence) {
@@ -259,9 +250,9 @@ public final class VectorIndexChecks {
         assertPublishedSourceSplits(index, evidence);
         assertThat(findIndex(index.descriptor().indexName(), manifest.sourceId()).state())
                 .isEqualTo(IndexState.READY);
-        assertThat(new JdbcIndexMetadataStore(metadata, TableWriteAuthorityFixture.create()::requireCurrent)
-                .findActiveIndexGeneration(index.descriptor().indexId()).orElseThrow().generation())
-                .isEqualTo(index.descriptor().generation());
+        var current=observed(index.descriptor().indexName(),manifest.sourceId());
+        assertThat(current.descriptor().generation()).isEqualTo(index.descriptor().generation());
+        assertThat(current.manifest().orElseThrow().manifestSha256()).isEqualTo(manifest.manifestSha256());
         return requiredRecall;
     }
 
@@ -292,8 +283,7 @@ public final class VectorIndexChecks {
             }
         }
         assertThat(actual).isNotEmpty();
-        var stored = ModelAuthorityFixtures.artifacts().builds(metadata).loadPublishedSourceSplits(
-                manifest.tenantId(), manifest.jobId(), actual.keySet());
+        var stored = index.splits();
         assertThat(stored.keySet()).isEqualTo(actual.keySet());
         stored.forEach((objectId, canonical) -> {
             try {
@@ -385,5 +375,5 @@ public final class VectorIndexChecks {
     }
 
     public record PublishedIndex(IndexDescriptor descriptor, GenerationManifest manifest,
-                                    List<GenerationOutput> outputs) {}
+                                    List<GenerationOutput> outputs, Map<String,GenerationSplit> splits) {}
 }

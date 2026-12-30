@@ -2,6 +2,7 @@
 //! Resolve the tenant, ACL, table UUID and declarations from the same Meta cut.
 use super::*;
 mod retained;
+mod native;
 use meta_protocol::{
     command::InstantValue,
     managed::iceberg::ManagedTableTarget,
@@ -68,6 +69,11 @@ pub fn read_index_directory(
         None => (0, vec![]),
         _ => return Err(err("index directory key mismatch")),
     };
+    if let Some(id)=&q.detail {
+        if let Some(row)=rows.iter().find(|r| r.identity.index_id==id.index && r.identity.generation==id.generation && matches!(r.definition.kind,2|11)) {
+            return native::read(&mut selected,q,&target,binding.root_sha256,revision,row,now,valid_through);
+        }
+    }
     let mut active = Vec::new();
     let mut publication = None;
     let mut until = valid_through;
@@ -180,6 +186,7 @@ pub fn read_index_directory(
         publication = Some(*record);
     }
     Ok((!selected.exhausted).then_some(Observation {
+        native:None,
         retention: None,
         active,
         publication,

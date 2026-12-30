@@ -553,15 +553,16 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         for (var delivery : processes.reports().deliveries()) {
             var report = delivery.report();
             if (!queryId.equals(report.queryId()) || report.writeResult() == null) continue;
-            for (var wire : report.writeResult().commitFragments()) {
-                if (!PaimonWorkerWriteReceipt.isEnvelope(wire)) continue;
-                var receipt = PaimonWorkerWriteReceipt.decode(wire);
-                if (!expected.uri().equals(receipt.object().uri())) continue;
-                assertThat(report.terminalEvidence()).isNotNull();
-                assertThat(receipt.seal().getAttempt()).isEqualTo(report.terminalEvidence().report().getAttempt());
-                assertThat(receipt.object().toMembershipReceipt(publication.root().scope())).isEqualTo(expected);
-                originals.add(com.google.protobuf.ByteString.copyFrom(wire));
-            }
+            // Managed INSERT sends exactly one original SDK receipt per winning task, not generic connector fragments.
+            assertThat(report.writeResult().commitFragments()).isEmpty();
+            var wire = report.writeResult().commitMetadata();
+            if (!PaimonWorkerWriteReceipt.isEnvelope(wire)) continue;
+            var receipt = PaimonWorkerWriteReceipt.decode(wire);
+            if (!expected.uri().equals(receipt.object().uri())) continue;
+            assertThat(report.terminalEvidence()).isNotNull();
+            assertThat(receipt.seal().getAttempt()).isEqualTo(report.terminalEvidence().report().getAttempt());
+            assertThat(receipt.object().toMembershipReceipt(publication.root().scope())).isEqualTo(expected);
+            originals.add(com.google.protobuf.ByteString.copyFrom(wire));
         }
         // The transport may redeliver an identical terminal report, but never a second original.
         assertThat(originals).as("acknowledged Worker receipt for %s", expected.uri()).hasSize(1);

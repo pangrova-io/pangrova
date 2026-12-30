@@ -37,6 +37,7 @@ fn create() -> Intent {
         expected_revision: 0,
         index_id: [0x24; 16],
         generation: 0,
+        native: None,
         definition: Some(Definition {
             name: "idx".into(),
             kind: 1,

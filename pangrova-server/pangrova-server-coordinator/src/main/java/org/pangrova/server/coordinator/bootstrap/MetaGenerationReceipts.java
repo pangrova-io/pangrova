@@ -36,6 +36,17 @@ final class MetaGenerationReceipts {
         return summarize(original, work.initial(), replay(client,work,original,deadline,workflow),at);
     }
 
+    static Cohort nativeIndex(GenerationClient.Submission submission,GenerationClient.Publication proof,
+            java.util.function.IntFunction<Optional<GenerationClient.Completion>> receipts) {
+        var original=MetaGenerationJobs.restore(submission);
+        if(!GenerationArtifactReportEvidence.requiresVersionedIndexOutput(original.job().artifactType())) throw new IllegalArgumentException("Wrong native index purpose");
+        var pages=GenerationClient.Work.firstStage(submission);
+        var cohort=summarize(original,pages,replay(pages,original,false,receipts),proof.publishedAt()).orElseThrow();
+        if(!proof.manifest().equals(cohort.selected().manifest().manifestSha256()) || !proof.reports().equals(cohort.digest()) ||
+                !proof.publishedAt().equals(cohort.selected().manifest().publishedAt())) throw new IllegalStateException("Native index original reports do not reproduce its head");
+        return cohort;
+    }
+
     static Cohort reader(GenerationClient client, org.pangrova.metastore.client.GeneratedOverlayReader.Held held,
             Instant end, MetaCallDeadline wf) {
         var original=MetaGenerationJobs.restore(held.original());

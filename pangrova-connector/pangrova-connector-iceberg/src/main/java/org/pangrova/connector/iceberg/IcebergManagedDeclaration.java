@@ -285,14 +285,14 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
                 dataFiles.stream()
                         .collect(java.util.stream.Collectors.toMap(MetadataReceipt::uri, d -> d));
         return planned.stream()
-                .map(p -> scalarFile(original, p.file(), byUri.get(p.file().path())))
+                .map(p -> scalarFile(original, p, byUri.get(p.file().path())))
                 .toList();
     }
 
     private static org.pangrova.connector.api.metadata.ManagedScalarInput.Selected scalarFile(
             TableMetadata original,
-            org.pangrova.connector.api.index.SnapshotDataFile inventory,
-            MetadataReceipt data) {
+            IcebergManagedSplit.Planned planned, MetadataReceipt data) {
+        var inventory=planned.file();
         if (!inventory.path().equals(data.uri())
                 || !"parquet".equals(inventory.format())
                 || inventory.sizeBytes() != data.revision().sizeBytes()) {
@@ -300,6 +300,8 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
                     "Managed scalar source must be one original complete Parquet file");
         }
         return new org.pangrova.connector.api.metadata.ManagedScalarInput.Selected() {
+            @Override
+            public ConnectorSplit split() { return planned.split(); }
             @Override
             public org.pangrova.connector.api.index.SnapshotDataFile file() {
                 return inventory;

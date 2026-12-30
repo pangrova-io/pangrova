@@ -16,6 +16,7 @@ pub mod custody;
 pub mod pin;
 pub mod publication;
 pub mod remote;
+pub mod native;
 pub mod rebuild;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -115,6 +116,7 @@ pub struct Intent {
     pub index_id: Id,
     pub generation: u32,
     pub definition: Option<Definition>,
+    pub native: Option<Box<native::Launch>>,
 }
 impl Intent {
     pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {
@@ -145,14 +147,17 @@ impl Intent {
         p.extend(self.expected_revision.to_be_bytes());
         p.extend(self.index_id);
         p.extend(self.generation.to_be_bytes());
-        p.push(u8::from(self.definition.is_some()));
+        if self.native.is_some() && self.definition.is_none() {return Err(CodecError::Inconsistent);}
+        p.push(if self.native.is_some(){2}else{u8::from(self.definition.is_some())});
         if let Some(def) = &self.definition {
             def.append(p)?;
         }
+        if let Some(launch)=&self.native {launch.append(self,p)?;}
         Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        Ok(Self {
+        let mut code=0;
+        let mut value=Self {
             owner: DdlExecutionOwner::read(r)?,
             acceptance_sha256: hash(r)?,
             principal: text(r, 1024)?,
@@ -163,11 +168,14 @@ impl Intent {
             index_id: bytes(r)?,
             generation: u32::from_be_bytes(bytes(r)?),
             definition: match r.u8()? {
-                1 => Some(Definition::read(r)?),
+                slot @ (1|2) => {code=slot;Some(Definition::read(r)?)},
                 0 => None,
                 _ => return Err(CodecError::Kind),
             },
-        })
+            native:None,
+        };
+        if code==2 {value.native=Some(Box::new(native::Launch::read(r)?));value.append(&mut Vec::new())?;}
+        Ok(value)
     }
     pub fn outcome(&self) -> Outcome {
         Outcome {
@@ -300,6 +308,7 @@ pub struct Retention {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Observation {
+    pub native:Option<native::ResultPointer>,
     pub retention: Option<Retention>,
     pub active: Vec<publication::Head>,
     pub publication: Option<publication::Published>,

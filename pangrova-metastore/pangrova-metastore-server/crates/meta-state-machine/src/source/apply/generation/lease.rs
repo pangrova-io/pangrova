@@ -47,7 +47,9 @@ pub(super) fn authorize(
         .initial_pages()
         .get(usize::from(lease.position))
         .is_none_or(|page| page.id != lease.id)
-        || !authorized(selected, &input)?
+        || !(if meta_protocol::source::indexing::native::is_index(&input){
+              super::super::indexing::native::current(selected,&input,Some(lease.until))? && permits(selected,&input)?
+           }else{authorized(selected,&input)?})
     {
         return Ok(None);
     }

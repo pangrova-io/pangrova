@@ -109,10 +109,35 @@ public final class IndexAuthorityClient {
         }
     }
 
+    public record NativeLaunch(String signedRosterSha256, Instant protectedThrough, GenerationClient.Submission original) {
+        public NativeLaunch {
+            digestBytes(signedRosterSha256);
+            Objects.requireNonNull(protectedThrough);
+            Objects.requireNonNull(original);
+        }
+    }
+    /** The original DDL operation, also the unique non-legacy Native Writer attempt component. */
+    public static String nativeAttempt(DdlOwner owner) {
+        return HexFormat.of().formatHex(hash(ascii("PANGROVA-INDEX-DDL-OP-V1\0"),
+                encode(out -> text(out, owner.anchor().executionId(), 128))));
+    }
+
     public record Intent(DdlOwner owner, String acceptanceSha256, Directory directory, UUID id,
-            int generation, Optional<Definition> definition) {
+            int generation, Optional<Definition> definition, Optional<NativeLaunch> nativeLaunch) {
+        public Intent(DdlOwner owner,String acceptanceSha256,Directory directory,UUID id,int generation,Optional<Definition> definition) {
+            this(owner,acceptanceSha256,directory,id,generation,definition,Optional.empty());
+        }
         public Intent {
             Objects.requireNonNull(definition);
+            Objects.requireNonNull(nativeLaunch);
+            if(nativeLaunch.isPresent()) {
+                var s=nativeLaunch.orElseThrow().original();
+                var def=definition.orElseThrow();
+                if (!(def.type()==11 && s.artifactType().equals("VECTOR_INDEX") || def.type()==2 && s.artifactType().equals("TEXT_INDEX"))
+                        || !s.executionKind().equals("BUILD") || !s.tenant().equals(directory.scope().tenant()) ||
+                        !s.principal().equals(directory.scope().principal()) || !s.artifact().equals(id.toString()) ||
+                        !s.generation().equals(Integer.toString(generation)) || s.pages().isEmpty()) throw invalid("Wrong Native index generation");
+            }
             if (generation < 0 || id.equals(new UUID(0, 0))) {
                 throw new IllegalArgumentException("Missing index identity");
             }
@@ -143,7 +168,7 @@ public final class IndexAuthorityClient {
     }
 
     public Selection read(Scope scope, Optional<Generation> detail, Instant deadline, MetaCallDeadline workflow) {
-        return observe(scope,detail,false,deadline,workflow).selection();
+        return observe(scope,detail,false,false,deadline,workflow).selection();
     }
 
     /** Not an active-generation hint: only the exact known historical original, for retention inspection. */
@@ -151,15 +176,21 @@ public final class IndexAuthorityClient {
     public record RefusedRetained(Reason reason) implements RetainedResult {}
     public record RetainedGeneration(UUID tableId, Row declaration, boolean dropped, IndexPublication original,
             Optional<Instant> sourceProtectedThrough) implements RetainedResult {}
-    private record Projected(Selection selection,Optional<RetainedGeneration> retained) {}
+    public record NativeGeneration(UUID tableId, Row row, String job,String originalSha256,long declarationRevision,
+            GenerationClient.Publication publication) {}
+    /** A bound native receipt is not a READY index until its original reports and output manifest have replayed. */
+    public Optional<NativeGeneration> readNative(Scope scope,Generation id,Instant deadline,MetaCallDeadline workflow){
+        return observe(scope,Optional.of(id),false,true,deadline,workflow).nativeGeneration();
+    }
+    private record Projected(Selection selection,Optional<RetainedGeneration> retained,Optional<NativeGeneration> nativeGeneration) {}
 
     public RetainedResult readRetained(Scope scope,Generation id,Instant deadline,MetaCallDeadline workflow) {
-        var result=observe(scope,Optional.of(id),true,deadline,workflow);
+        var result=observe(scope,Optional.of(id),true,false,deadline,workflow);
         if(result.selection() instanceof Refused refused) return new RefusedRetained(refused.reason());
         return result.retained().orElseThrow(()->invalid("Missing original retained index receipt"));
     }
 
-    private Projected observe(Scope scope, Optional<Generation> detail,boolean retained,Instant deadline, MetaCallDeadline workflow) {
+    private Projected observe(Scope scope, Optional<Generation> detail,boolean retained,boolean nativeDetail,Instant deadline, MetaCallDeadline workflow) {
         workflow.limit(deadline);
         var request = ReadIndexDirectoryRequest.newBuilder().setRoute(route)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setTenant(scope.tenant())
@@ -173,7 +204,7 @@ public final class IndexAuthorityClient {
         }))).setPublicationGeneration(id.generation()));
         var response = MetaClient.unary(channel, READ, request.build(), 64 * 1024, workflow);
         if (response.hasUnavailable()) {
-            return new Projected(new Refused(SourceAuthorityChecks.requireReason(response.getUnavailable())),Optional.empty());
+            return new Projected(new Refused(SourceAuthorityChecks.requireReason(response.getUnavailable())),Optional.empty(),Optional.empty());
         }
         var observed = response.getObservation();
         if (!observed.hasDirectoryRevision() || observed.getDirectoryRevision() > observed.getApplied().getIndex()
@@ -218,10 +249,29 @@ public final class IndexAuthorityClient {
                 throw invalid("Unexpected retained generation data");
             }
         }
-        return new Projected(new Directory(scope, uuid(observed.getTableUuid()), observed.getDirectoryRevision(), rows, expiry, selected),audit);
+        Optional<NativeGeneration> nativeRow=Optional.empty();
+        if(observed.hasNativeGeneration()) {
+            var n=observed.getNativeGeneration();var id=detail.orElseThrow();
+            if(!nativeDetail || retained || selected.isPresent() || rows.size()!=1 || !uuid(n.getIndexId()).equals(id.index())
+                    || n.getGeneration()!=id.generation() || !rows.get(0).id().equals(id.index()) || rows.get(0).generation()!=id.generation()
+                    || !List.of(2,11).contains(rows.get(0).definition().type()) || rows.get(0).activeRevision().isPresent()
+                    || n.getDeclarationRevision()<=0 || n.getDeclarationRevision()>observed.getDirectoryRevision()
+                    || n.getPublicationRevision()<=n.getDeclarationRevision() || n.getPublicationRevision()>observed.getApplied().getIndex()
+                    || !n.hasPublishedAt())throw invalid("Native index pointer does not match the exact current declaration");
+            var pub=new GenerationClient.Publication(nativeHash(n.getManifestSha256()),nativeHash(n.getReportsSha256()),
+                    MetaWireCodec.decodeInstant(n.getPublishedAt()),n.getPublicationRevision());
+            validate(n.getJobId(),1024);
+            if(pub.publishedAt().isAfter(at) || pub.publishedAt().isBefore(rows.get(0).updated()))throw invalid("Wrong Native index clock");
+            nativeRow=Optional.of(new NativeGeneration(uuid(observed.getTableUuid()),rows.get(0),n.getJobId(),nativeHash(n.getOriginalSha256()),n.getDeclarationRevision(),pub));
+        }else if(nativeDetail && (observed.hasPublication() || !rows.isEmpty())){throw invalid("Wrong Native index purpose");}
+        return new Projected(new Directory(scope, uuid(observed.getTableUuid()), observed.getDirectoryRevision(), rows, expiry, selected),audit,nativeRow);
     }
 
     /** An authorized historical generation is readable for rollback but cannot be the current READY generation. */
+    private static String nativeHash(ByteString value){
+        if(value.size()!=32 || value.equals(ByteString.copyFrom(new byte[32]))) throw invalid("Missing Native index original fingerprint");
+        return HexFormat.of().formatHex(value.toByteArray());
+    }
     static IndexPublication publication(List<Row> rows, Generation expected, IndexPublicationObservation proof,
             long applied, Instant at) {
         var content = IndexPublication.decode(proof.getPublicationBody());
@@ -283,7 +333,7 @@ public final class IndexAuthorityClient {
             out.writeLong(intent.id().getMostSignificantBits());
             out.writeLong(intent.id().getLeastSignificantBits());
             out.writeInt(intent.generation());
-            out.writeBoolean(intent.definition().isPresent());
+            out.writeByte(intent.nativeLaunch().isPresent() ? 2 : intent.definition().isPresent() ? 1 : 0);
             if (intent.definition().isEmpty()) return;
             var def = intent.definition().orElseThrow();
             text(out, def.name(), 256);
@@ -298,6 +348,13 @@ public final class IndexAuthorityClient {
             out.writeLong(def.snapshot().headRevision());
             out.writeLong(def.snapshot().snapshotId());
             out.write(digestBytes(def.snapshot().headSha256()));
+            if (intent.nativeLaunch().isPresent()) {
+                var launch=intent.nativeLaunch().orElseThrow();
+                out.write(digestBytes(launch.signedRosterSha256()));
+                out.writeLong(launch.protectedThrough().getEpochSecond());
+                out.writeInt(launch.protectedThrough().getNano());
+                out.write(launch.original().canonical());
+            }
         });
     }
 

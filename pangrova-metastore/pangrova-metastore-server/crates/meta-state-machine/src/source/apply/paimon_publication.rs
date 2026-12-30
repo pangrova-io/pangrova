@@ -185,7 +185,11 @@ pub(in crate::source) fn closure(
     let Some(expected) = commit.membership else {
         // The SDK validated the elected seal and allocation before dispatch.
         // Recheck the stored envelope framing and exact parent in the authority.
-        return Ok(empty_receipt(&empty, &commit.parent.0));
+        return Ok(if empty.starts_with(b"PPC2") {
+            model::empty::cohort(&empty, &commit.parent.0, &intent.query.owner)
+        } else {
+            empty_receipt(&empty, &commit.parent.0)
+        });
     };
     let inherited = if commit.parent_snapshot > 0 {
         let key =
