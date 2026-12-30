@@ -53,7 +53,7 @@ pub(in crate::source) fn authorize(s:&mut Selected<'_,'_>,i:&Intent,route:&MetaS
                 membership:h.membership,manifest:h.manifest,include_members:false,blob_read:None};
             let req=lance::dataset_blob::Read{lease:r.owner.execution_id.clone(),identity:*lease,name:name.clone(),field:Some(r.field),
                 preparing_plan:*preparing,exact:None};
-            let q=lance::Query{coordinator:r.owner.owner_id.clone(),incarnation:r.owner.owner_incarnation.clone(),table:r.table.clone(),
+            let q=lance::Query{official_btree:None,coordinator:r.owner.owner_id.clone(),incarnation:r.owner.owner_incarnation.clone(),table:r.table.clone(),
                 table_uuid:r.uuid,catalog_incarnation:r.incarnation.clone(),catalog_revision:r.catalog_revision,
                 physical_id:d.source.table_id.clone(),dataset_uri:d.source.dataset_uri.clone(),principal:r.actor.principal.clone(),
                 authorization_revision:r.authorization_revision,blob_audit:None,custody_counts:false,append:None,reader:None,original:None,dataset:None,scalar:None, protected:None,maintenance:None};

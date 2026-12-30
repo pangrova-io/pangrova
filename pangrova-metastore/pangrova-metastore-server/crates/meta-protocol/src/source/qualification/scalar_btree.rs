@@ -112,3 +112,78 @@ pub fn selected_reader(reader: &Qualified, build: &Qualified, observe: &Qualifie
 
 #[cfg(all(test, feature = "bootstrap-signature"))]
 mod tests;
+
+// These are B-tree-only proof frames. The generic source qualification codec continues
+// rejecting them. A valid frame is still not a verified release or a live Worker.
+impl Role {
+    pub(crate) fn append_proof(
+        self,
+        worker: &str,
+        proof: &SignedOriginalReleaseRole,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        let c = OriginalRoleAcceptance::decode_role(&proof.body, |n| n == self.name())?;
+        if c.cohort != self.cohort(worker)
+            || proof.signer_key == [0; 32]
+            || proof.signature == [0; 64]
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        out.extend(proof.signer_key);
+        crate::command::framed(out, &proof.body)?;
+        out.extend(proof.signature);
+        Ok(())
+    }
+    pub(crate) fn read_proof(
+        self,
+        worker: &str,
+        r: &mut crate::storage::Cursor<'_>,
+    ) -> Result<SignedOriginalReleaseRole, CodecError> {
+        let proof = SignedOriginalReleaseRole {
+            signer_key: super::hash(r)?,
+            body: crate::command::read_frame(r, super::MAX_ROLE_BODY)?,
+            signature: r.take(64)?.try_into().map_err(|_| CodecError::Truncated)?,
+        };
+        self.append_proof(worker, &proof, &mut Vec::new())?;
+        Ok(proof)
+    }
+}
+/// Verify the original release pair for recovery without pretending a historical
+/// worker registration still has a lease. Callers must separately recover the exact
+/// original certificate/identity at the accepted revision.
+#[cfg(feature = "bootstrap-signature")]
+pub fn historical_pair(
+    build: (&str, &SignedOriginalReleaseRole),
+    observer: (&str, &SignedOriginalReleaseRole),
+    manifest: Hash,
+    signer_pin: Hash,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<(), CodecError> {
+    if build.0 == observer.0 || build.1.signer_key != observer.1.signer_key || manifest == [0; 32] {
+        return Err(CodecError::Inconsistent);
+    }
+    let read = |role: Role,
+                id: &str,
+                p: &SignedOriginalReleaseRole|
+     -> Result<OriginalRoleAcceptance, CodecError> {
+        role.append_proof(id, p, &mut Vec::new())?;
+        let v = OriginalRoleAcceptance::decode_role(&p.body, |n| n == role.name())?;
+        if v.acceptance != manifest {
+            return Err(CodecError::Inconsistent);
+        }
+        crate::root::bootstrap::verify_operator_signature(
+            provider,
+            &p.signer_key,
+            signer_pin,
+            &p.body,
+            &p.signature,
+        )?;
+        Ok(v)
+    };
+    let a = read(Role::Build, build.0, build.1)?;
+    let b = read(Role::IndependentObserve, observer.0, observer.1)?;
+    if !a.same_release(&b) {
+        return Err(CodecError::Inconsistent);
+    }
+    Ok(())
+}

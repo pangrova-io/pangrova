@@ -796,6 +796,10 @@ pub fn qualify_source_transport(
         SourceIntent::LanceBlobReadControl(i) => {
             let Some(auth)=apply::lance_read_control::authorize(&mut selected,i,target,now,provider)? else {no!()};auth
         }
+        SourceIntent::LanceOfficialBtree(i) => {
+            let Some(auth) = apply::lance_official_btree::authorize(&mut selected, i, target, transport, now, provider)? else { no!() };
+            auth
+        }
         SourceIntent::LanceBlobReader(i) => {
             let Some(auth)=apply::lance_blob_reader::authorize(&mut selected,i,target,now,provider)? else {no!()};auth
         }

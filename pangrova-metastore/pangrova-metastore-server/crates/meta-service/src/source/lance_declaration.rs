@@ -244,7 +244,19 @@ fn selection(
             return Err(invalid("Scalar SQL selection must be one exclusive admitted original")); }
         Ok(owner)
     }).transpose()?;
+    let official_btree=request.original_oss_btree_ddl.as_deref().map(|raw|{
+        use meta_protocol::source::lance::official_btree::logical::Selection;
+        let v=Selection::decode(raw).map_err(|_|invalid("Invalid original OSS B-tree selector"))?;
+        if schema_only || maintenance.is_some() || v.by_name()!=(selection_id(request)?==[0;16])
+            || request.original_append.is_some() || request.dataset_original.is_some() || request.original_blob_reader.is_some()
+            || request.protected_selection.is_some() || request.ordinary_scalar_selection.is_some()
+            || request.original_blob_custody_counts || request.original_blob_version_audit.is_some() || original_members(request)?.is_some() {
+            return Err(invalid("Original OSS B-tree capture must be exclusive and physically known"));
+        }
+        Ok(Box::new(v))
+    }).transpose()?;
     let query = Query {
+        official_btree,
         scalar,blob_audit:audit, custody_counts:request.original_blob_custody_counts, reader,append,
         original: original_members(request)?,
         dataset: dataset_original(request)?,
@@ -470,6 +482,21 @@ pub(super) async fn read(
                 original_sql_blob_field:Some(field),..Default::default()};
             v.publication.check(service.clock.as_ref())?;return Ok(R::Observation(observed));
         }
+        // Logical CREATE sees only its already-existing physical identity and positive version.
+        if request.original_oss_btree_ddl.as_ref().is_some_and(|v|v.starts_with(b"LOB0")){
+            let h=&v.value.head;let src=&h.source;
+            let r=h.ordinary.as_ref().ok_or(ReadFailure::Unavailable)?;
+            if h.accepted.is_some() || !v.value.data.is_empty() || h.version==0 || h.version.checked_add(1)!=Some(h.head_revision) {
+                return Err(ReadFailure::Unavailable);
+            }
+            let observed=wire::LanceDeclarationObservation{selection:Some(request),applied:Some(wire_log(v.applied)),
+                observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                table_uuid:src.table_uuid().map_err(|_|ReadFailure::Unavailable)?.to_vec(),physical_id:src.table_id.clone(),
+                dataset_uri:src.dataset_uri.clone(),exact_storage_scope_sha256:src.exact_storage_scope_sha256.to_vec(),
+                generation:src.generation,version:h.version,head_revision:h.head_revision,commit_fingerprint:r.fingerprint.to_vec(),
+                ..Default::default()};
+            v.publication.check(service.clock.as_ref())?;return Ok(R::Observation(observed));
+        }
         if request.original_blob_version_audit.is_some() {
             use prost::Message;
             use sha2::{Digest,Sha256};
@@ -517,6 +544,13 @@ pub(super) async fn read(
             }
             None=>None
         };
+        let original_oss_btree_data_sha256=if request.original_oss_btree_ddl.is_some(){
+            if v.value.head.accepted.is_some() || v.value.head.ordinary.is_none() || v.value.protected_policy.is_some() {
+                return Err(ReadFailure::Unavailable);
+            }
+            meta_protocol::source::lance::official_btree::input::originals(&v.value.head.source,&v.value.data)
+                .ok_or(ReadFailure::Unavailable)?.to_vec()
+        }else{Vec::new()};
         let source = v.value.head.source;
         let protected=v.value.protected_policy.is_some();
         let frame=v.value.positive_blob.as_ref().and_then(|b|b.selected_frame.as_deref()).map(|r|wire::OriginalTaskFrameReference{
@@ -567,7 +601,7 @@ pub(super) async fn read(
             _ => return Err(ReadFailure::Unavailable),
         }};
         let observation = wire::LanceDeclarationObservation {
-            maintenance,
+            original_oss_btree_data_sha256, maintenance,
             data_files: v.value.data.into_iter().map(|file| wire::LanceClosedDataFile {
                 object_key: file.object_key,
                 version_id: file.version_id,

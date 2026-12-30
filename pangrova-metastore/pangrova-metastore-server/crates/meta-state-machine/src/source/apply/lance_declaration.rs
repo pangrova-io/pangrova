@@ -2,6 +2,7 @@
 //! A declared table, its physical root and its ordered name must be reserved
 //! together. The published head starts empty. No manifest is synthesized.
 mod dataset;
+mod official_btree;
 pub(in crate::source) mod scalar_read;
 mod physical_audit;
 mod released_input;
@@ -342,6 +343,17 @@ pub fn read_lance_declaration(
     limits: crate::ApplyLimits,
 ) -> io::Result<Option<Observation>> {
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
+    read_selected(&mut selected,target,q,provider,transport,now)
+}
+
+/// The typed preflight read and original mutation must use exactly the same
+/// active ACL, managed deployment, physical reverse, owner and accepted source.
+pub(in crate::source::apply) fn read_selected(
+    mut selected:&mut Selected<'_, '_>,target:&MetaScopeRoute,q:&Query,
+    provider:&rustls::crypto::CryptoProvider,transport:&meta_protocol::source::transport::SourceTransportActor,
+    now:InstantValue,
+) -> io::Result<Option<Observation>> {
+    let generation=selected.generation;
     let Some(valid_through) = selected.coordinator_owner_purpose(
         transport.certificate_sha256,
         transport.enrollment_revision,
@@ -357,6 +369,11 @@ pub fn read_lance_declaration(
     if selected.acl(AclIdentity::AuthorizationRevision)?
         != Some(AclCell::AuthorizationRevision(q.authorization_revision))
     {
+        return Ok(None);
+    }
+    if q.official_btree.as_ref().is_some_and(|bt| bt.by_name()!=q.by_name() || !bt.by_name() && (q.table_uuid==[0;16] || q.physical_id.is_empty() || q.dataset_uri.is_empty())
+        || q.scalar.is_some() || q.protected.is_some() || q.reader.is_some() || q.append.is_some()
+        || q.original.is_some() || q.maintenance.is_some() || q.dataset.is_some() || q.custody_counts || q.blob_audit.is_some()) {
         return Ok(None);
     }
     if (q.custody_counts || q.blob_audit.is_some()) && (q.custody_counts && q.blob_audit.is_some() || q.by_name() || q.table_uuid == [0;16] || q.reader.is_some()
@@ -392,7 +409,7 @@ pub fn read_lance_declaration(
             return Ok(None);
         };
         expires.min(valid_through)
-    } else if q.custody_counts || q.blob_audit.is_some() {
+    } else if q.official_btree.is_some() || q.custody_counts || q.blob_audit.is_some() {
         if ["SELECT","ALTER"].iter().any(|p| acl.require_scope_privilege(&q.principal,&q.table.tenant,
             &q.table.catalog,Some(&q.table.schema),Some(&q.table.table),p).is_err()) { return Ok(None); }
         valid_through
@@ -454,6 +471,9 @@ pub fn read_lance_declaration(
         || selected.exhausted
     {
         return Ok(None);
+    }
+    if let Some(request)=&q.official_btree {
+        return official_btree::original(&mut selected,q,request,head,declaration,target,transport,now,valid_through,provider);
     }
     if q.custody_counts || q.blob_audit.is_some() {
         use lance::retention::Coverage;

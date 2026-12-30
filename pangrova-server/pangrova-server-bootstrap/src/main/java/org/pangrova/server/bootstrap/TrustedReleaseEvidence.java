@@ -436,6 +436,25 @@ public final class TrustedReleaseEvidence {
             return sourceRoleSignerPublicKey.clone();
         }
 
+        /** The exact independently verified release file, scoped to one named OSS B-tree role.
+         * It is evidence for Meta to reverify, never an issuer, Worker lease or source permit. */
+        public record OssBtreeEvidence(byte[] signer,byte[] body,byte[] signature) {
+            public OssBtreeEvidence {signer=signer.clone();body=body.clone();signature=signature.clone();}
+            @Override public byte[] signer(){return signer.clone();}
+            @Override public byte[] body(){return body.clone();}
+            @Override public byte[] signature(){return signature.clone();}
+        }
+        public OssBtreeEvidence originalOssBtreeEvidence(TrustedReleaseRole expected,String worker) {
+            var cohort=switch(expected){
+                case OFFICIAL_SCALAR_INDEX_BUILD,OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE->"LANCE15:OSS:STABLE_ID:BTREE:";
+                case OFFICIAL_SCALAR_INDEX_SELECTED_READ->"LANCE15:OSS:STABLE_ID:BTREE:EQUALITY:";
+                default->throw new IllegalArgumentException("Not an original OSS B-tree qualification");
+            };
+            if(worker==null || worker.isEmpty() || worker.length()>128 || acceptance.role()!=expected
+                    || !acceptance.cohorts().equals(Set.of(cohort+worker)) || sourceRoleSignature.length!=64 || sourceRoleSignerPublicKey.length!=32)
+                throw new IllegalStateException("Missing original signed OSS B-tree role");
+            return new OssBtreeEvidence(sourceRoleSignerPublicKey,acceptance.canonicalPayload(),sourceRoleSignature);
+        }
         /** Preserve the verified independent retirement proof for replay against Meta's pinned issuer.
          * A versioned reader or writer is not a retirement authority. */
         public byte[] nativeIndexRetirementPayload(String configurationSha256) {
@@ -639,7 +658,12 @@ public final class TrustedReleaseEvidence {
             if (!equalDigest(digest(observation.acceptanceReport()), acceptance.acceptanceSha256())) {
                 throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
             }
-            if (acceptance.role() == TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT
+            boolean ossBtree = switch (acceptance.role()) {
+                case OFFICIAL_SCALAR_INDEX_BUILD, OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_SCALAR_INDEX_SELECTED_READ ->
+                    acceptance.cohorts().size()==1 && acceptance.cohorts().iterator().next().startsWith("LANCE15:OSS:STABLE_ID:BTREE:");
+                default -> false;
+            };
+            if (ossBtree || acceptance.role() == TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT
                     || acceptance.role() == TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK
                     || acceptance.role() == TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER
                     || acceptance.role() == TrustedReleaseRole.META_CATALOG_CONFIG_PROVIDER) {

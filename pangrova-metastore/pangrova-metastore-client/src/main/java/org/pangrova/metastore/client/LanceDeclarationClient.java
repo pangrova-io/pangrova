@@ -727,6 +727,59 @@ public final class LanceDeclarationClient {
         return new Source(head, members);
     }
 
+    /** Acquire the original immutable qualification only; no Native or provider side effect. */
+    public LanceOfficialBtreeClaim.Receipt qualifyOriginalOssBtree(LanceOfficialBtreeClaim.Request original,
+            Instant deadline, MetaCallDeadline workflow) {
+        return LanceOfficialBtreeClaim.acquire(channel,route,original,deadline,workflow);
+    }
+
+    /** Resolve only the signed logical CREATE, never return object receipts or an SDK credential. */
+    public LanceOfficialBtreeSource locateOriginalOssBtree(SourceCoordinatorActor actor,LanceOfficialBtreeSource.Logical original,
+            Instant deadline,MetaCallDeadline workflow) {
+        var owner=original.owner();var name=original.name();
+        if(!owner.anchor().ownerId().equals(actor.coordinatorId()) || !owner.anchor().ownerIncarnation().equals(actor.coordinatorIncarnation())
+                || !owner.coordinatorCertificate().equals(HexFormat.of().formatHex(actor.certificateSha256())) || owner.enrollmentRevision()!=actor.enrollmentRevision())
+            throw invalid(ERROR);
+        var selected=request(actor,name,deadline).setOriginalOssBtreeDdl(original.canonical()).build();
+        var method=MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),ReadLanceDeclarationResponse.parser(),MAX_FRAME);
+        workflow.limit(deadline);var response=MetaClient.unary(channel,method,selected,MAX_FRAME,workflow);var row=response.getObservation();
+        if(!response.hasObservation() || !row.getSelection().equals(selected) || row.getVersion()!=original.version()
+                || row.getHeadRevision()!=row.getVersion()+1 || row.getTableUuid().size()!=16 || row.getGeneration()<=0
+                || !row.getDatasetUri().startsWith("oss://") || !row.getDatasetUri().endsWith("/"+row.getPhysicalId()+".lance")
+                || !row.toBuilder().clearSelection().clearApplied().clearObservedAt().clearObservationExpiresAt()
+                    .clearTableUuid().clearPhysicalId().clearDatasetUri().clearExactStorageScopeSha256().clearGeneration().clearVersion()
+                    .clearHeadRevision().clearCommitFingerprint().build().equals(LanceDeclarationObservation.getDefaultInstance())) throw invalid(ERROR);
+        var at=ReadObservationChecks.requireReadCut(route,row.getSelection().getRoute(),row.getApplied(),row.getObservedAt(),deadline);
+        workflow.limit(ReadObservationChecks.requireExpiry(at,row.getObservationExpiresAt(),deadline,ERROR));
+        var src=new SourcePublicationIntentCodec.SourceIdentity(name.tenant(),name.catalog(),name.schema(),name.table(),row.getPhysicalId(),
+                row.getDatasetUri(),name.catalogIncarnation(),row.getGeneration(),name.catalogRevision(),digest(row.getExactStorageScopeSha256()));
+        if(!row.getTableUuid().equals(id(originalPhysicalUuid(name.tenant(),name.catalog(),name.catalogIncarnation(),src.tableId(),src.generation()))))
+            throw invalid(ERROR);
+        workflow.requireLive();return new LanceOfficialBtreeSource(owner,original.acceptance(),name,src,original.index(),row.getVersion(),digest(row.getCommitFingerprint()));
+    }
+
+    /** Capture an already signed, live format-owned OSS CREATE on its known immutable parent. */
+    public Source originalOssBtree(SourceCoordinatorActor actor,LanceOfficialBtreeSource original,
+            Instant deadline,MetaCallDeadline workflow) {
+        var s=original.source();
+        if (!original.owner().anchor().ownerId().equals(actor.coordinatorId())
+                || !original.owner().anchor().ownerIncarnation().equals(actor.coordinatorIncarnation())
+                || !original.owner().coordinatorCertificate().equals(HexFormat.of().formatHex(actor.certificateSha256()))
+                || original.owner().enrollmentRevision()!=actor.enrollmentRevision()) throw invalid(ERROR);
+        UUID uuid=originalPhysicalUuid(s.tenant(),s.catalog(),s.deploymentIncarnation(),s.tableId(),s.generation());
+        var selected=request(actor,original.name(),deadline).setTableUuid(id(uuid)).setPhysicalId(s.tableId())
+                .setDatasetUri(s.datasetUri()).setOriginalOssBtreeDdl(original.canonical()).build();
+        workflow.limit(deadline);
+        var method=MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),
+                ReadLanceDeclarationResponse.parser(),MAX_MAINTENANCE_FRAME);
+        var response=MetaClient.unary(channel,method,selected,MAX_MAINTENANCE_FRAME,workflow);
+        var h=decode(response,selected,deadline,workflow);var row=response.getObservation();
+        if (row.hasMaintenance() || !h.uuid().equals(uuid) || row.getDataFilesCount()==0 || row.getDataFilesCount()>MAX_MEMBERS)
+            throw invalid(ERROR);
+        var files=members(h,row);original.requireOriginal(h,files,row.getOriginalOssBtreeDataSha256());
+        workflow.requireLive();return new Source(h,files);
+    }
+
     /** Same principal, same authorization cut and original writer for every member of a sealed append chain. */
     public Source originalMembers(SourceCoordinatorActor actor, Name name, Observed expected, Instant deadline,
             MetaCallDeadline workflow) {
@@ -903,7 +956,9 @@ public final class LanceDeclarationClient {
                     + SourceAuthorityChecks.requireReason(response.getUnavailable()));
         }
         var row = response.getObservation();
-        if (!response.hasObservation() || !row.getSelection().equals(request) || row.hasOrdinaryScalarPlan() || row.hasBlobCustodyCounts() || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField() || row.hasOriginalBlobVersionAudit() || row.hasProtectedPolicy()
+        if (!response.hasObservation() || !row.getSelection().equals(request)
+                || request.hasOriginalOssBtreeDdl() != (row.getOriginalOssBtreeDataSha256().size()==32)
+                || !request.hasOriginalOssBtreeDdl() && !row.getOriginalOssBtreeDataSha256().isEmpty() || row.hasOrdinaryScalarPlan() || row.hasBlobCustodyCounts() || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField() || row.hasOriginalBlobVersionAudit() || row.hasProtectedPolicy()
                 || row.hasOriginalExtentReceiptFrame() != (request.hasOriginalAppend() && request.getOriginalAppend().hasMember() || request.hasOriginalBlobReader() && request.getOriginalBlobReader().hasMember()
                     || request.hasDatasetOriginal() && request.getDatasetOriginal().hasOriginalBlobRead() && request.getDatasetOriginal().getOriginalBlobRead().hasMember())
                 || row.getDeclaration().isEmpty() || row.getDeclaration().size() > MAX_DOCUMENT

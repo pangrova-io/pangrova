@@ -15,6 +15,9 @@ use meta_capability::original_v2::pangrova::protocol::v2::{
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+pub mod input;
+pub mod logical;
+pub mod claim;
 const MAX_META: usize = 8 * 1024 * 1024;
 const MAX_WIRE: usize = 16 * 1024 * 1024;
 const MAX_INDEX: u64 = 64 * 1024 * 1024;

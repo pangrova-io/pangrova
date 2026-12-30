@@ -273,6 +273,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_PAIMON_READER = 99;
   SOURCE_INTENT_KIND_LANCE_PROTECTED_READ = 100;
   SOURCE_INTENT_KIND_LANCE_BLOB_READER = 101;
+  SOURCE_INTENT_KIND_LANCE_OFFICIAL_BTREE = 107;
   SOURCE_INTENT_KIND_LANCE_BLOB_READ_CONTROL = 102;
   SOURCE_INTENT_KIND_MATERIALIZATION_INTERVAL_PREPARATION = 103;
   SOURCE_INTENT_KIND_MATERIALIZATION_MODE_CHANGE = 104;
@@ -342,6 +343,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope paimon_reader = 79;
     IntentEnvelope lance_protected_read = 80;
     IntentEnvelope lance_blob_reader = 81;
+    IntentEnvelope lance_official_btree = 87;
     IntentEnvelope lance_blob_read_control = 82;
     IntentEnvelope materialization_interval_preparation = 83;
     IntentEnvelope materialization_mode_change = 84;
@@ -755,6 +757,7 @@ message SourceAuthorityMutationReceipt {
     bytes native_origin_observation_sha256 = 82;
     bytes lance_protected_read_sha256 = 83;
     bytes lance_blob_reader_sha256 = 84;
+    bytes lance_official_btree_sha256 = 90;
     bytes lance_blob_read_control_sha256 = 85;
     bytes materialization_interval_preparation_sha256 = 86;
     SourceMaterializationOutcome materialization_mode_change = 87;
@@ -3116,6 +3119,7 @@ message ReadLanceDeclarationRequest {
   // Counts only, for one authorized immutable source and exact current Raft head.
   LanceBlobVersionAuditQuery original_blob_version_audit = 23;
   LanceScalarPlanSelection ordinary_scalar_selection = 24;
+  optional bytes original_oss_btree_ddl = 25; // Exact signed original CREATE, current source version, table and fingerprint only.
 }
 message LanceScalarPlanSelection {
   string query_id = 1;
@@ -3287,6 +3291,7 @@ message LanceDeclarationObservation {
   LanceBlobVersionAudit.ReleasedInput original_sql_blob_release = 27;
   LanceScalarPlanningEvidence ordinary_scalar_plan = 28;
   LanceBlobCustodyCounts blob_custody_counts = 24; // Exclusive business projection: no object receipts or declaration.
+  bytes original_oss_btree_data_sha256 = 30; // Original full immutable DATA membership, not an index publication.
 }
 message LanceBlobCustodyCounts {
   uint64 declared_revision = 1;

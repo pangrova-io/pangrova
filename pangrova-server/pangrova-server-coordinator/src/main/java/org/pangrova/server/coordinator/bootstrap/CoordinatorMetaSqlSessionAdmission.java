@@ -176,6 +176,23 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
     }
 
+    static void attestOssBtree(StatementExecutionContext context,org.pangrova.parser.api.ast.statement.CreateIndexStatement ddl,
+            org.pangrova.metastore.client.LanceOfficialBtreeSource.Logical expected,SourceIssuerAuthorityClient client,
+            Instant expires,MetaCallDeadline workflow) {
+        requireOriginal(ddl,context);
+        var binding=requireDdl(context);var n=expected.name();
+        var table=org.pangrova.query.session.SessionTableNames.resolveTableRef(ddl.tableName().parts(),context.session());
+        if(!binding.owner().equals(expected.owner()) || !binding.acceptanceSha256().equals(expected.acceptance()) ||
+                !binding.subject().tenant().equals(n.tenant()) || !binding.subject().principal().equals(n.principal()) ||
+                !ddl.indexName().equals(expected.index()) || !ddl.columnNames().equals(List.of("id")) ||
+                !"BTREE".equalsIgnoreCase(ddl.indexType()) || ddl.force() || ddl.ifNotExists() ||
+                !ddl.properties().equals(java.util.Map.of("storage","format","snapshot",Long.toString(expected.version()))) ||
+                !table.catalog().equals(n.catalog()) || !table.schema().equals(n.schema()) || !table.table().equals(n.table()))
+            throw new SecurityException("OSS B-tree lookup differs from its original CREATE INDEX");
+        attestDdl(context.session().sqlSessionAdmission().orElseThrow(),client,expected.owner(),n.tenant(),n.principal(),
+                context.queryId(),expected.statementSha256(),expires,workflow);
+    }
+
     static void attestLance(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             org.pangrova.metastore.client.LanceDeclarationClient.Intent intent,
             Instant expires, MetaCallDeadline workflow) {

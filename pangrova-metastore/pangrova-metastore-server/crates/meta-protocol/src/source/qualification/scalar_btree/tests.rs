@@ -97,6 +97,125 @@ fn signed_oss_btree_publication_and_read_require_original_roles_inventory_and_di
     let o = check(Role::IndependentObserve, &observer, &observe, base).unwrap();
     let q = check(Role::SelectedRead, &select, &reader, published).unwrap();
     assert!(original_pair(&b, &o));
+    // A durable pre-I/O claim only accepts the precise signed pair. Merely encoding an
+    // arbitrary detached signature does not verify it, and selected-read cannot be substituted.
+    use crate::source::lance::official_btree::{
+        claim::{Intent, Named, Original},
+        input::Capture,
+    };
+    use crate::source::{
+        acl::TableIdentity,
+        publication::{DdlExecutionOwner, SourceIdentity},
+        session::SqlOwner,
+        stage::StageWorker,
+    };
+    use crate::storage::{Cursor, PersistedLogId};
+    let uuid = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
+    let c = Capture {
+        owner: DdlExecutionOwner {
+            execution_id: "real-create".into(),
+            owner_id: "coordinator".into(),
+            owner_incarnation: "original".into(),
+            fence: 10,
+            coordinator_certificate_sha256: [17; 32],
+            coordinator_enrollment_revision: 2,
+        },
+        acceptance: [18; 32],
+        actor: SqlOwner {
+            tenant: "tenant".into(),
+            principal: "owner".into(),
+        },
+        authorization_revision: 3,
+        source: SourceIdentity {
+            table: TableIdentity {
+                tenant: "tenant".into(),
+                catalog: "lake".into(),
+                schema: "db".into(),
+                table: "docs".into(),
+            },
+            table_id: uuid.into(),
+            dataset_uri: format!("oss://bucket/wh/{uuid}.lance"),
+            generation: 1,
+            deployment_incarnation: "inc".into(),
+            deployment_revision: 4,
+            exact_storage_scope_sha256: [19; 32],
+        },
+        index: "by_id".into(),
+        version: 2,
+        fingerprint: [20; 32],
+    };
+    let make = |worker: &str, p: &SignedOriginalReleaseRole| Named {
+        worker: worker.to_owned(),
+        report: p.clone(),
+    };
+    let i = Intent {
+        source: c,
+        builder: make("one", &producer),
+        observer: make("two", &observer),
+    };
+    let proc = |m: &WorkerMember, cert| StageWorker {
+        fence: m.fence.clone(),
+        certificate_sha256: [cert; 32],
+        enrollment_revision: 1,
+        registration_revision: m.registration_revision,
+    };
+    let row = Original {
+        at: PersistedLogId {
+            term: 2,
+            node_id: 1,
+            index: 5,
+        },
+        intent: i.clone(),
+        builder: proc(&build, 7),
+        observer: proc(&observe, 8),
+        manifest: base,
+        membership: [21; 32],
+        count: 2,
+        schema: [22; 32],
+    };
+    let mut raw = Vec::new();
+    row.append(&mut raw).unwrap();
+    let mut cur = Cursor::new(&raw);
+    assert_eq!(Original::read(&mut cur).unwrap(), row);
+    cur.finish().unwrap();
+    assert!(historical_pair(
+        ("one", &producer),
+        ("two", &observer),
+        base,
+        policy.native_release_signer_sha256,
+        &provider
+    )
+    .is_ok());
+    assert!(historical_pair(
+        ("one", &producer),
+        ("two", &select),
+        base,
+        policy.native_release_signer_sha256,
+        &provider
+    )
+    .is_err());
+    assert!(historical_pair(
+        ("one", &producer),
+        ("two", &observer),
+        published,
+        policy.native_release_signer_sha256,
+        &provider
+    )
+    .is_err());
+    let mut changed = i.clone();
+    changed.observer = make("one", &observer);
+    assert!(changed.digest().is_err());
+    let mut distinct = row.clone();
+    distinct.observer.certificate_sha256 = distinct.builder.certificate_sha256;
+    assert!(distinct.digest().is_err());
+    let mut stale = row.clone();
+    stale.membership = [23; 32];
+    assert_ne!(stale.digest().unwrap(), row.digest().unwrap());
+    let mut wrong = i.clone();
+    wrong.source.version += 1;
+    assert_eq!(wrong.operation_id().unwrap(), i.operation_id().unwrap()); // the same original cannot allocate a fresh retry
+    assert_ne!(wrong.digest().unwrap(), i.digest().unwrap());
+
     assert!(selected_reader(&q, &b, &o));
     // Same logical ID may have a fresh incarnation, but neither publishing process may read.
     let same = check(Role::SelectedRead, &select, &build, published).unwrap();

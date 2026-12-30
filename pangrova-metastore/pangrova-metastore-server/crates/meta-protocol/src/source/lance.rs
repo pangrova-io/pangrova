@@ -160,6 +160,7 @@ pub struct BlobAuditRequest {
 pub struct ReleasedMediaInput { pub parent:u64, pub execution:String, pub acquisition_acl:u64 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
+    pub official_btree: Option<Box<official_btree::logical::Selection>>,
     pub blob_audit: Option<BlobAuditRequest>,
     pub custody_counts: bool,
     pub append:Option<Box<AppendOriginal>>,

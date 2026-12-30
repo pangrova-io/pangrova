@@ -3056,6 +3056,7 @@ file {
     field { name: "paimon_reader" number: 79 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonReader" }
     field { name: "lance_protected_read" number: 80 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lanceProtectedRead" }
     field { name: "lance_blob_reader" number: 81 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lanceBlobReader" }
+    field { name: "lance_official_btree" number: 87 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lanceOfficialBtree" }
     field { name: "lance_blob_read_control" number: 82 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lanceBlobReadControl" }
     field { name: "materialization_interval_preparation" number: 83 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materializationIntervalPreparation" }
     field { name: "materialization_mode_change" number: 84 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materializationModeChange" }
@@ -3505,6 +3506,7 @@ file {
     field { name: "native_origin_observation_sha256" number: 82 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "nativeOriginObservationSha256" }
     field { name: "lance_protected_read_sha256" number: 83 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "lanceProtectedReadSha256" }
     field { name: "lance_blob_reader_sha256" number: 84 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "lanceBlobReaderSha256" }
+    field { name: "lance_official_btree_sha256" number: 90 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "lanceOfficialBtreeSha256" }
     field { name: "lance_blob_read_control_sha256" number: 85 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "lanceBlobReadControlSha256" }
     field { name: "materialization_interval_preparation_sha256" number: 86 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "materializationIntervalPreparationSha256" }
     field { name: "materialization_mode_change" number: 87 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceMaterializationOutcome" oneof_index: 0 json_name: "materializationModeChange" }
@@ -5900,6 +5902,8 @@ file {
     field { name: "original_blob_custody_counts" number: 22 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "originalBlobCustodyCounts" }
     field { name: "original_blob_version_audit" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobVersionAuditQuery" json_name: "originalBlobVersionAudit" }
     field { name: "ordinary_scalar_selection" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceScalarPlanSelection" json_name: "ordinaryScalarSelection" }
+    field { name: "original_oss_btree_ddl" number: 25 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "originalOssBtreeDdl" proto3_optional: true }
+    oneof_decl { name: "_original_oss_btree_ddl" }
   }
   message_type {
     name: "LanceScalarPlanSelection"
@@ -6082,6 +6086,7 @@ file {
     field { name: "original_sql_blob_release" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobVersionAudit.ReleasedInput" json_name: "originalSqlBlobRelease" }
     field { name: "ordinary_scalar_plan" number: 28 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceScalarPlanningEvidence" json_name: "ordinaryScalarPlan" }
     field { name: "blob_custody_counts" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobCustodyCounts" json_name: "blobCustodyCounts" }
+    field { name: "original_oss_btree_data_sha256" number: 30 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalOssBtreeDataSha256" }
     oneof_decl { name: "_protected_policy" }
   }
   message_type {
@@ -6359,6 +6364,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_PAIMON_READER" number: 99 }
     value { name: "SOURCE_INTENT_KIND_LANCE_PROTECTED_READ" number: 100 }
     value { name: "SOURCE_INTENT_KIND_LANCE_BLOB_READER" number: 101 }
+    value { name: "SOURCE_INTENT_KIND_LANCE_OFFICIAL_BTREE" number: 107 }
     value { name: "SOURCE_INTENT_KIND_LANCE_BLOB_READ_CONTROL" number: 102 }
     value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_INTERVAL_PREPARATION" number: 103 }
     value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_MODE_CHANGE" number: 104 }
