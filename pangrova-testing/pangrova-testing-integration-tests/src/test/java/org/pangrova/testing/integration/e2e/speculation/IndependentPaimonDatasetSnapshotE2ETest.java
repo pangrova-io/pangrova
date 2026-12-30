@@ -30,6 +30,7 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.MinioContainer;
@@ -354,7 +355,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 assertThat(activeIcebergOwners(processes, iceberg)).isOne();
                 var request = JsonMapperFactory.shared().valueToTree(Map.of(
                         "manifestSha256", metadata.path("manifestSha256").asText()));
-                readAndDrain(processes, api, request, old.sdkRows());
+                readAndDrain(processes, api, API, request, old.sdkRows());
 
                 processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
                 await("release original three-format retention owners").pollInterval(Duration.ofSeconds(2))
@@ -573,9 +574,12 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 var firstRetirementDeadline = retention.plus(RETIREMENT_POLL_TOLERANCE);
                 var secondRetention = firstRetirementDeadline.plus(SURVIVING_OWNER_OBSERVATION);
                 publish(processes, 2, snapshot, icebergSnapshot, secondRetention);
+                var firstOwner = requireActiveOwner(processes, 1, old.publication());
+                var secondOwner = requireActiveOwner(processes, 2, old.publication());
+                assertThat(firstOwner.owner()).isNotEqualTo(secondOwner.owner());
                 var request = JsonMapperFactory.shared().valueToTree(Map.of(
                         "manifestSha256", metadata.path("manifestSha256").asText()));
-                readAndDrain(processes, api, request, expected);
+                readAndDrain(processes, api, API, request, expected);
                 if (!mixed) verifyPhysicalPages(processes, api, request.path("manifestSha256").asText(), expected);
                 processes.revokeTenantMembership();
                 var denied = api.request("POST", API + "/open-snapshot", request);
@@ -592,7 +596,12 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 var secondMetadata = api.get(secondApi);
                 requireSnapshotMetadata(secondMetadata, snapshot, icebergSnapshot);
                 assertThat(secondMetadata.path("manifestSha256")).isNotEqualTo(metadata.path("manifestSha256"));
+                assertThat(processes.datasetEvidence(DATASET, 1, SOURCE, "").retired()).isTrue();
+                assertThat(requireActiveOwner(processes, 2, old.publication())).isEqualTo(secondOwner);
                 assertThat(Instant.now()).isBefore(secondRetention);
+                var secondRequest = JsonMapperFactory.shared().valueToTree(Map.of(
+                        "manifestSha256", secondMetadata.path("manifestSha256").asText()));
+                readAndDrain(processes, api, secondApi, secondRequest, expected);
                 processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 2", FLIGHT);
                 await("release the second Paimon Dataset owner").pollDelay(Duration.ZERO)
                         .pollInterval(Duration.ofSeconds(2))
@@ -600,6 +609,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                         .untilAsserted(() ->
                                 assertThat(api.get(secondApi).path("state").asText()).isEqualTo("RETIRED"));
                 assertThat(Instant.now()).isAfterOrEqualTo(secondRetention);
+                assertThat(processes.datasetEvidence(DATASET, 2, SOURCE, "").retired()).isTrue();
                 if (mixed) {
                     assertThat(scalar(processes, "SELECT COUNT(*) FROM " + ICEBERG_SOURCE
                             + " FOR VERSION AS OF " + icebergSnapshot)).isEqualTo(2);
@@ -673,9 +683,22 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         assertThat(observed).isEqualTo(canonical);
     }
 
+    private static ProcessMetaAuthority.DatasetPin requireActiveOwner(IndependentLocalProcesses processes,
+            long version, PaimonRetainedPublication original) throws Exception {
+        var evidence = processes.datasetEvidence(DATASET, version, SOURCE, "");
+        assertThat(evidence.held()).isTrue();
+        var pin = evidence.paimon().orElseThrow();
+        assertThat(pin.owner()).isNotBlank();
+        assertThat(pin.table()).isEqualTo(original.root().tableUuid());
+        assertThat(pin.reference()).isEqualTo(original.revision());
+        assertThat(pin.snapshot()).isEqualTo(original.snapshot());
+        assertThat(pin.fingerprint()).isEqualTo(original.fingerprint());
+        return pin;
+    }
+
     private static void readAndDrain(IndependentLocalProcesses processes, IndependentDatasetSnapshotE2ETest.Api api,
-            JsonNode request, List<Long> expected) throws Exception {
-        var opened = api.json("POST", API + "/open-snapshot", request);
+            String versionPath, JsonNode request, List<Long> expected) throws Exception {
+        var opened = api.json("POST", versionPath + "/open-snapshot", request);
         assertThat(opened.path("manifestSha256")).isEqualTo(request.path("manifestSha256"));
         String readId = opened.path("readId").asText();
         assertThat(readId).isNotBlank();

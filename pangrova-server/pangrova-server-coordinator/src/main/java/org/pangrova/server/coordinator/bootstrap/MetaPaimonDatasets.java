@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.TrainingDatasetClient.Phase;
@@ -60,7 +61,7 @@ record MetaPaimonDatasets(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentP
         return select(deployment, tenant, principal, schema, table, snapshot).observed();
     }
 
-    private record Owner(Row row, DatasetSourceHold hold, Phase phase) {}
+    private record Owner(Row row, DatasetSourceHold hold, Phase phase, long authorizationRevision) {}
 
     private Owner owner(SnapshotPinOwner identity) {
         var id = identity.requireTrainingDataset().id();
@@ -73,7 +74,7 @@ record MetaPaimonDatasets(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentP
             var hold = document.holds().get(i);
             if (id.equals(hold.owner())) {
                 require(row.holds().get(i).paimon().orElseThrow().owner().equals(id));
-                return new Owner(row, hold, row.holds().get(i).phase());
+                return new Owner(row, hold, row.holds().get(i).phase(), selected.authorizationRevision());
             }
         }
         throw new SecurityException("Inconsistent Paimon Dataset owner index");
@@ -102,7 +103,8 @@ record MetaPaimonDatasets(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentP
                 reference.schema(), reference.table(), reference.snapshot());
         require(reference.equals(selected.original().publication().reference()));
         var current = active(reference, identity, preparing);
-        require(current.hold().equals(prior.hold()) && current.phase() == prior.phase());
+        require(current.hold().equals(prior.hold()) && current.phase() == prior.phase()
+                && current.authorizationRevision() == selected.target().access().revision());
         selected.target().requireCurrent();
         return selected;
     }
@@ -120,29 +122,37 @@ record MetaPaimonDatasets(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentP
             Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor) {
         checkpoint.run();
         var source = reopen(reference, identity, false);
-        var result = PaimonSchema.installed(plugins, format -> inspect(format, source, checkpoint, visitor));
-        checkpoint.run();
-        active(reference, identity, false);
-        source.target().requireCurrent();
+        var host = ConnectorServiceLease.captureHostContext();
+        Runnable live = host.callback(() -> {
+            checkpoint.run();
+            source.target().requireCurrent();
+        });
+        Runnable requireOwner = host.callback(() -> {
+            live.run();
+            var owner = active(reference, identity, false);
+            require(owner.authorizationRevision() == source.target().access().revision());
+            live.run();
+        });
+        var result = PaimonSchema.installed(plugins, format -> inspect(format, source, live, requireOwner,
+                file -> host.run(() -> visitor.accept(file))));
+        requireOwner.run();
         return result;
     }
 
-    private static ConnectorReadSelection inspect(PaimonCatalogFormat format, Input source, Runnable checkpoint,
-            Consumer<PaimonRetainedFileRead> visitor) {
+    private static ConnectorReadSelection inspect(PaimonCatalogFormat format, Input source, Runnable live,
+            Runnable requireOwner, Consumer<PaimonRetainedFileRead> visitor) {
         var original = source.original();
         var deployment = source.target().descriptor();
         var declaration = new SourceCatalogDeclaration(original.publication().root().deployment(), deployment.provider(),
                 deployment.properties(), deployment.allowedTenants(), deployment.storageContract());
-        Runnable live = () -> {
-            checkpoint.run();
-            source.target().requireCurrent();
-        };
         try {
-            var result = format.inspect(original.accepted(), original.members().iterator(), source.properties(),
-                    declaration, publication -> {
+            var result = format.inspectPaged(original.accepted(), original.members().iterator(), original::member,
+                    source.properties(), declaration, publication -> {
                         require(publication.equals(original.publication()));
-                        live.run();
+                        // A cached version or local deployment projection cannot keep a released owner alive.
+                        requireOwner.run();
                     }, live, candidates -> {
+                        requireOwner.run();
                         for (var candidate : candidates) {
                             live.run();
                             require(candidate.matchesFingerprint(declaration));
