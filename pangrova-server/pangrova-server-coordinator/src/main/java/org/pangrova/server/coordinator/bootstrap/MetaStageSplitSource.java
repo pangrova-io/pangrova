@@ -257,6 +257,27 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 admitted.requireQuery(session);
                 return admitted.state().selection();
             });
+            if (selected.queryPin().orElse(null) instanceof MetaOrdinaryDatasetSnapshots.Pin pin) {
+                if (predicates.isPresent() || session.stageImportWrite().isPresent() || session.internalMaterializationExecution() || MetaQualityRead.current(state, states).isPresent()
+                        || !pin.queryId().equals(session.queryId())) throw new SecurityException("Changed ordinary Dataset scan purpose");
+                var fence=session.snapshotReadFence().orElseThrow();
+                String table=PlanningSnapshotSelectors.tableKey(selected.name().catalog(),selected.name().schema(),selected.name().table());
+                if (fence.sourceCount()!=1 || !fence.source().equals(table) || fence.snapshot()!=selected.snapshot()
+                        || !fence.sourceIdentity().equals(java.util.HexFormat.of().formatHex(pin.originalRead().toByteArray()))
+                        || !fence.catalogSha256().equals(java.util.HexFormat.of().formatHex(pin.catalogDigest().toByteArray()))
+                        || !session.sourceSnapshots().equals(Map.of(table,selected.snapshot())))
+                    throw new SecurityException("Changed original Dataset projection, catalog, or source fence");
+                var checked=iceberg.prepareDataset(source,session,nativeMembership);
+                // This original F39 SQL qualification has one immutable output file, not an arbitrary range or join.
+                if (checked.splits().size()!=1) throw new SecurityException("Dataset scan requires its original one-file SDK plan");
+                return new SelectedSplit(checked.splits(),raw->{
+                    if(states.apply(session.queryId())!=state || owner.isClosed() || raw.length==0)
+                        throw new SecurityException("Retired Dataset source owner");
+                    state.bindSelectedReadPlan(owner,new MetaOrdinaryDatasetScan(selected,checked.target(),
+                            checked.input(),pin,Sha256Digests.sha256Hex(raw),checked.splits().get(0).data(),fence.planSha256(),
+                            () -> MetaTableReadAuthorization.load(selected,catalogs.read(selected.tenant(),selected.principal())).input()));
+                });
+            }
             var manual = MetaQualityRead.current(state, states);
             var qualityLance=catalogs.protectedLance().filter(role->role.quality.owns(selected));
             if(qualityLance.isPresent()){

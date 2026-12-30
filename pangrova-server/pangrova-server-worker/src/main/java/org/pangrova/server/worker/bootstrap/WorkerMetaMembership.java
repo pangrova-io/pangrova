@@ -27,7 +27,7 @@ import java.util.concurrent.ScheduledExecutorService;
 final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAuthority.TableFree,
         TaskAdmissionAuthority.Embedding, TaskAdmissionAuthority.IcebergCdc,
         TaskAdmissionAuthority.PaimonRead,
-        TaskAdmissionAuthority.DatasetBlobFlight,TaskAdmissionAuthority.OrdinaryLance,TaskAdmissionAuthority.LanceQuality, TaskAdmissionAuthority.ProtectedLance, TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
+        TaskAdmissionAuthority.DatasetSnapshotScan,TaskAdmissionAuthority.DatasetBlobFlight,TaskAdmissionAuthority.OrdinaryLance,TaskAdmissionAuthority.LanceQuality, TaskAdmissionAuthority.ProtectedLance, TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
         TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite,
         TaskAdmissionAuthority.Materialization, TaskAdmissionAuthority.MaterializationReader,
         TaskAdmissionAuthority.RealtimeEvent,
@@ -304,6 +304,12 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
                         original.policy().policy().originalIsBlob()?2:1,fields,original.policy().policy().equals().name()),
                 org.pangrova.protocol.checksum.ProtocolChecksums.sha256(raw).getDigest(),toReceipt.apply(original.manifest()),
                 members.stream().map(toReceipt).toList(),live);
+    }
+
+    @Override public TaskAdmissionProof verifyDatasetSnapshotScan(TaskAdmissionSealRequest seal,ByteString approval) {
+        if(approval==null||!approval.startsWith(SubmitTaskRequest.DATASET_SNAPSHOT_SCAN_PREFIX))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original Dataset SDK scan approval");
+        return readSelection(seal,approval);
     }
 
     @Override

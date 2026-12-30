@@ -72,6 +72,7 @@ impl SignedReadTaskApproval {
     pub fn is_lance_quality(&self)->bool{self.raw.starts_with(Self::QUALITY_LANCE)}
     const SCALAR_LANCE: &[u8] = b"\xffLSR";
     pub fn is_ordinary_scalar(&self)->bool{self.raw.starts_with(Self::SCALAR_LANCE)}
+    pub fn is_dataset_snapshot(&self)->bool{self.raw.starts_with(meta_protocol::source::training::ordinary::scan::MARKER)}
     pub fn is_dataset_flight(&self) -> bool {
         self.raw.starts_with(meta_protocol::source::lance::dataset_flight::MARKER)
     }
@@ -154,6 +155,7 @@ impl SignedReadTaskApproval {
         let mut lance_quality=None;
         let mut protected_lance = None;
         let mut ordinary_scalar=None;
+        let mut dataset_snapshot=None;
         let mut dataset_flight = None;
         let mut external_lance = None;
         let mut paimon = None;
@@ -188,6 +190,11 @@ impl SignedReadTaskApproval {
         } else if self.is_ordinary_scalar() {
             input=input.strip_prefix(Self::SCALAR_LANCE)?;
             ordinary_scalar=Some(meta_protocol::source::lance::scalar_read::Task::decode(frame(&mut input)?).ok()?);
+            (None,None)
+        } else if self.is_dataset_snapshot() {
+            use meta_protocol::source::training::ordinary::scan::{Task,MARKER};
+            input=input.strip_prefix(MARKER)?;
+            dataset_snapshot=Some(Box::new(Task::decode(frame(&mut input)?).ok()?));
             (None,None)
         } else if self.is_dataset_flight() {
             use meta_protocol::source::lance::dataset_flight::{Selection, MARKER};
@@ -498,6 +505,8 @@ impl SignedReadTaskApproval {
             b"pangrova.lance-quality-task.v1\0".to_vec()
         } else if ordinary_scalar.is_some(){
             b"pangrova.lance-ordinary-scalar-task.v1\0".to_vec()
+        } else if dataset_snapshot.is_some() {
+            b"pangrova.dataset-ordinary-snapshot-task.v1\0".to_vec()
         } else if dataset_flight.is_some() {
             b"pangrova.dataset-blob-flight-task.v1\0".to_vec()
         } else if protected_lance.is_some() {
@@ -578,7 +587,7 @@ impl SignedReadTaskApproval {
             indexed,
             remote_shuffle,
             lance_ordinary,
-            ordinary_scalar,protected_lance,lance_quality,dataset_flight,
+            ordinary_scalar,protected_lance,lance_quality,dataset_snapshot,dataset_flight,
             realtime_event,
             iceberg_cdc,
             external_lance,

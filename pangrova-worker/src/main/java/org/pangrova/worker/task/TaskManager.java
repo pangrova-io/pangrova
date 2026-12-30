@@ -464,6 +464,14 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof=scoped.verifyOrdinaryLance(seal,approval);
             if(proof==null || proof.ordinaryScalar().isEmpty())throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No original ordinary scalar worker input");
+        } else if(approval.startsWith(SubmitTaskRequest.DATASET_SNAPSHOT_SCAN_PREFIX)){
+            if(!(authority instanceof TaskAdmissionAuthority.DatasetSnapshotScan scoped) || request.copySourceRead()!=null)
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original Dataset SDK authority");
+            var original=org.pangrova.protocol.catalog.DatasetSnapshotScanTask.require(task,approval);
+            var seal=CanonicalTaskAdmissionSeals.create(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof=scoped.verifyDatasetSnapshotScan(seal,approval);
+            if(proof==null)throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Dataset SDK scan was not selected");
         } else if(datasetFlight){
             if(!(authority instanceof TaskAdmissionAuthority.DatasetBlobFlight scoped) || request.copySourceRead()!=null)
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original Dataset Flight authority");

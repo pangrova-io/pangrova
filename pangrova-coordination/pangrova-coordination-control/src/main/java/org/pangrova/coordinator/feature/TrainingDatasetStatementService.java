@@ -1689,6 +1689,33 @@ public final class TrainingDatasetStatementService {
             mediaPublication().requireCurrentPublishedDerivedMediaAuthority(
                     key, caller.userIdentity(), known.orElseThrow(), clock.instant());
         }
+        var lifetime = caller.queryAuthority().orElse(null);
+        if (lifetime != null && !lifetime.isClosed() && lifecycle.qualifiesOriginalOrdinaryAncestor(
+                key, manifestSha256, lifetime.queryId(), caller.userIdentity(), clock.instant())) {
+            // Only the target DSR1 can open rows. For one retained ancestor, validate its metadata without
+            // compiling another table scan (which would silently resolve the latest rather than the original head).
+            var logical = requireOwner(key, caller);
+            var version = requireVersion(key);
+            var definition = validator.validatePublic(logical.definitionJson(), false);
+            var members = authorizePublicSources(version, logical, caller);
+            var held = DatasetRetainedSourceAuthority.requireSinglePinned(version, members);
+            if (TrainingDatasetDefinitionValidator.multiExternalMedia(definition) || lifetime.isClosed()) {
+                throw invalid("Ordinary ancestor lacks a single authorized retained source");
+            }
+            var permissions = version.intent().orElseThrow().authorizationScope().permissions().stream()
+                    .filter(v -> v.privilege() == org.pangrova.security.api.enums.Privilege.SELECT).toList();
+            requireExactMultiMediaPermissions(java.util.Set.of(TrainingDatasetSourceRetention.name(held.source()).toString()), permissions);
+            validateRetainedSource(version);
+            var association = TrainingDatasetDefinitionValidator.externalMediaAssociation(definition);
+            var owners = requireMediaSourceOwners(version, logical, members, false, association, retention.ownerValidator(version, members));
+            var witness = lifecycle.originalSnapshotAncestry(key, caller.userIdentity(), manifestSha256, clock.instant());
+            if (known.isPresent() && !known.equals(witness) || lifetime.isClosed()
+                    || !lifecycle.qualifiesOriginalOrdinaryAncestor(key, manifestSha256, lifetime.queryId(),
+                            caller.userIdentity(), clock.instant())) throw invalid("Original Dataset ancestor changed");
+            return new ExternalMediaAuthority(logical.definitionSha256(), version.definition().retentionUntil(),
+                    TrainingDatasetDefinitionValidator.externalMedia(definition).orElse(null),
+                    TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).orElse(null), association, owners, witness);
+        }
         var read = snapshotRead(key, caller, manifestSha256, false, false, deliveringData);
         requireUntransformedExternalMedia(read.relation().requireReadPermissions());
         var definition = validator.validatePublic(read.logical().definitionJson(), false);

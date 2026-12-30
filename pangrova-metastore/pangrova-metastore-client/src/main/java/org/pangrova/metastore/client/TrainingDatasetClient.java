@@ -537,6 +537,39 @@ public final class TrainingDatasetClient {
         });
     }
 
+    /** Metadata-only proof of the requested retained ancestor of an already admitted normal Dataset read. */
+    public void requireOriginalAncestor(Key ancestor, Key target, String execution, ByteString lease,
+            ByteString targetManifest, ByteString ancestorManifest, ByteString ancestorHold, Instant deadline,
+            MetaCallDeadline workflow) {
+        AnchorIdentity.requireOrdinaryExecution(execution);
+        if (target.equals(ancestor) || !target.tenant().equals(ancestor.tenant())) throw invalid(INVALID);
+        for (var digest : List.of(lease, targetManifest, ancestorManifest, ancestorHold)) {
+            SourceAuthorityChecks.requireNonzeroDigest(digest.toByteArray(), "Original Dataset scope");
+        }
+        var scope = org.pangrova.protocol.meta.v1.DatasetAncestorScope.newBuilder()
+                .setOriginalTarget(org.pangrova.protocol.meta.v1.IcebergDatasetVersion.newBuilder()
+                        .setTenant(target.tenant()).setCatalog(target.catalog()).setSchema(target.schema())
+                        .setName(target.dataset()).setVersion(target.version()))
+                .setExecutionId(execution).setOriginalLeaseSha256(lease).setOriginalTargetManifestSha256(targetManifest)
+                .setAncestorManifestSha256(ancestorManifest).setAncestorSourceHoldSha256(ancestorHold);
+        var request = at(ancestor).setOriginalAncestor(scope).setRoute(route)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadTrainingDatasetMethod(),
+                ReadTrainingDatasetResponse.parser(), MAX_FRAME);
+        workflow.limit(deadline);
+        var response = MetaClient.unary(channel, method, request, MAX_FRAME, workflow);
+        if (response.hasUnavailable()) throw new IllegalStateException("Dataset ancestor unavailable "
+                + SourceAuthorityChecks.requireReason(response.getUnavailable()));
+        var result = response.getOriginalAncestor();
+        if (!response.hasOriginalAncestor() || !result.getExactQualified() || !request.equals(result.getSelection())
+                || result.getAuthorizationRevision() <= 0 || result.getAuthorizationRevision() > result.getApplied().getIndex()) {
+            throw invalid(INVALID);
+        }
+        var observed = ReadObservationChecks.requireReadCut(route, result.getSelection().getRoute(),
+                result.getApplied(), result.getObservedAt(), deadline);
+        workflow.limit(ReadObservationChecks.requireExpiry(observed, result.getValidThrough(), deadline, INVALID));
+    }
+
     private Optional<Observed> select(ReadTrainingDatasetRequest.Builder selector, Instant deadline,
             MetaCallDeadline workflow, java.util.function.Predicate<Row> matches) {
         return selectAt(selector,deadline,workflow,matches).map(Timed::value);

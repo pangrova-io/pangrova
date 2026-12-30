@@ -52,6 +52,7 @@ public final class ReadTaskWindow {
     /** Distinct window identities prevent a literal read from authorizing a split. */
     public static final class Source {
         public static final Source EMBEDDING = new Source(null, "embedding-output/v1");
+        public static final Source DATASET_SNAPSHOT_SCAN = new Source(null,"dataset-ordinary-snapshot/v1");
         public static final Source DATASET_BLOB_FLIGHT = new Source(null, "dataset-blob-flight/v1");
         public static final Source TABLE_FREE = new Source(null, "table-free-output/v1");
         public static Source paimonDelete(PaimonCatalogClient.Schema row, String acceptance, TaskRequest task,org.pangrova.protocol.catalog.PaimonMutationActions actions) {

@@ -70,3 +70,33 @@ pub fn exact_columns(row:&Row,lease:&Lease,requested:&Read,authorization_revisio
     };
     Some(Projection{columns:a.columns,verify_inline_edges})
 }
+
+/// Verify both forms from the actual immutable published logical plan before accepting a new physical task.
+pub fn original_plan(row:&Row, expected:Hash)->bool {
+    use base64::Engine as _;
+    if expected==[0;32] || row.document.is_empty(){return false}
+    let Ok(doc)=serde_json::from_slice::<serde_json::Value>(&row.document) else{return false};
+    let Some(logical)=doc.get("logical") else{return false};
+    let expected_hex=expected.iter().map(|b|format!("{b:02x}")).collect::<String>();
+    if logical.get("normalizedPlanSha256").and_then(|v|v.as_str())!=Some(expected_hex.as_str()){return false}
+    let Some(raw)=logical.get("normalizedPlan").and_then(|v|v.as_str()) else{return false};
+    let Ok(bytes)=base64::engine::general_purpose::STANDARD.decode(raw) else{return false};
+    !bytes.is_empty() && meta_common::digest::sha256(&bytes)==expected
+}
+
+pub fn manifest_from_lease(row:&Row,lease:&Lease)->Option<Hash>{
+    if row.principal!=lease.principal || lease.request.is_empty()||lease.request.len()>32768
+        || meta_common::digest::sha256(&lease.request)!=lease.identity{return None}
+    // Inspect only the common fields: another legitimate private-purpose admission has a different DSR1 fingerprint.
+    let value=serde_json::from_slice::<serde_json::Value>(&lease.request).ok()?;
+    if value.get("readId")?.as_str()?!=lease.id||value.get("principal")?.as_str()?!=lease.principal{return None}
+    let manifest=value.get("manifest")?.as_str()?;
+    if manifest.len()!=64||!manifest.bytes().all(|c|c.is_ascii_digit() || (b'a'..=b'f').contains(&c)){return None}
+    let mut out=[0u8;32];for(i,b)in out.iter_mut().enumerate(){*b=u8::from_str_radix(&manifest[i*2..i*2+2],16).ok()?}Some(out)
+}
+
+pub fn ancestor_manifest(row:&Row,manifest:Hash)->bool {
+    let Ok(x)=serde_json::from_slice::<Ledger>(&row.control.records) else{return false};
+    x.snapshot.is_some_and(|p|!p.published_at.is_empty() && !p.source_read_identity.is_empty() &&
+        p.manifest_sha256==manifest.iter().map(|b|format!("{b:02x}")).collect::<String>())
+}

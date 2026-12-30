@@ -1785,6 +1785,7 @@ file {
     field { name: "ordinary_lance_scalar_approval" number: 29 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "ordinaryLanceScalarApproval" }
     field { name: "dataset_blob_flight_approval" number: 30 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetBlobFlightApproval" }
     field { name: "lance_quality_approval" number: 31 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "lanceQualityApproval" }
+    field { name: "dataset_snapshot_scan_approval" number: 32 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetSnapshotScanApproval" }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
   }
@@ -1838,6 +1839,7 @@ file {
     field { name: "dataset_blob_flight_approval_sha256" number: 40 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetBlobFlightApprovalSha256" }
     field { name: "lance_quality_approval_sha256" number: 41 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "lanceQualityApprovalSha256" }
     field { name: "lance_quality_input" number: 42 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "lanceQualityInput" }
+    field { name: "dataset_snapshot_scan_approval_sha256" number: 43 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetSnapshotScanApprovalSha256" }
     field { name: "protected_lance_input" number: 37 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "protectedLanceInput" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
@@ -5532,7 +5534,26 @@ file {
     field { name: "next_row" number: 10 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "nextRow" }
     field { name: "paimon_owner" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "paimonOwner" }
     field { name: "physical_snapshot" number: 12 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "physicalSnapshot" }
+    field { name: "original_ancestor" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.DatasetAncestorScope" oneof_index: 0 json_name: "originalAncestor" }
     oneof_decl { name: "selector" }
+  }
+  message_type {
+    name: "DatasetAncestorScope"
+    field { name: "original_target" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergDatasetVersion" json_name: "originalTarget" }
+    field { name: "execution_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "original_lease_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalLeaseSha256" }
+    field { name: "original_target_manifest_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalTargetManifestSha256" }
+    field { name: "ancestor_manifest_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "ancestorManifestSha256" }
+    field { name: "ancestor_source_hold_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "ancestorSourceHoldSha256" }
+  }
+  message_type {
+    name: "DatasetAncestorQualification"
+    field { name: "selection" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadTrainingDatasetRequest" json_name: "selection" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "valid_through" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "validThrough" }
+    field { name: "authorization_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "exact_qualified" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "exactQualified" }
   }
   message_type {
     name: "TrainingDatasetObservation"
@@ -5558,6 +5579,7 @@ file {
     name: "ReadTrainingDatasetResponse"
     field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TrainingDatasetObservation" oneof_index: 0 json_name: "observation" }
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    field { name: "original_ancestor" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.DatasetAncestorQualification" oneof_index: 0 json_name: "originalAncestor" }
     oneof_decl { name: "result" }
   }
   message_type {

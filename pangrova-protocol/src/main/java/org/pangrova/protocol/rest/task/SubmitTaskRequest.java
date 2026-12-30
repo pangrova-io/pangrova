@@ -44,6 +44,7 @@ public final class SubmitTaskRequest {
     }
 
     public static final ByteString ORDINARY_LANCE_SCALAR_PREFIX=org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.MARKER;
+    public static final ByteString DATASET_SNAPSHOT_SCAN_PREFIX=org.pangrova.protocol.catalog.DatasetSnapshotScanTask.MARKER;
     public static final ByteString DATASET_BLOB_FLIGHT_PREFIX=org.pangrova.protocol.catalog.DatasetBlobFlightTask.MARKER;
     public static final ByteString PROTECTED_LANCE_READ_PREFIX=org.pangrova.protocol.catalog.ProtectedLanceTaskContract.MARKER;
     public static final ByteString EXTERNAL_LANCE_READ_PREFIX =
@@ -119,7 +120,7 @@ public final class SubmitTaskRequest {
             throw new IllegalArgumentException("Unexpected fields in task submission");
         }
         var approval = envelope.getTableFreeApproval();
-        if (approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX) || approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)
+        if (approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX) || approval.startsWith(DATASET_SNAPSHOT_SCAN_PREFIX) || approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)
                 || approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER) || approval.startsWith(PROTECTED_LANCE_READ_PREFIX) || approval.startsWith(LANCE_ORDINARY_PREFIX) || approval.startsWith(REMOTE_SHUFFLE_PREFIX)
                 || approval.startsWith(ICEBERG_CDC_PREFIX)
                 || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval) || approval.startsWith(MATERIALIZATION_READER_PREFIX)
@@ -165,6 +166,7 @@ public final class SubmitTaskRequest {
         if(envelope.hasTask() && org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(envelope.getTask())
                 && !approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX))throw new IllegalArgumentException("Original scalar SQL approval is required");
         approval = exclusive(approval, envelope.getDatasetBlobFlightApproval(), DATASET_BLOB_FLIGHT_PREFIX);
+        approval = exclusive(approval, envelope.getDatasetSnapshotScanApproval(), DATASET_SNAPSHOT_SCAN_PREFIX);
         if(envelope.hasTask() && org.pangrova.protocol.catalog.DatasetBlobFlightTask.candidate(envelope.getTask())
                 && !approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX))throw new IllegalArgumentException("Missing exact original Dataset Flight task approval");
         approval = exclusive(approval, envelope.getProtectedLanceReadApproval(), PROTECTED_LANCE_READ_PREFIX);
@@ -262,6 +264,9 @@ public final class SubmitTaskRequest {
         if(approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX)){org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(task,approval);return;}
         if(approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)!=org.pangrova.protocol.catalog.DatasetBlobFlightTask.candidate(task))
             throw new IllegalArgumentException("Different Dataset Flight task purpose");
+        if(approval.startsWith(DATASET_SNAPSHOT_SCAN_PREFIX)){
+            org.pangrova.protocol.catalog.DatasetSnapshotScanTask.require(task,approval);return;
+        }
         if(approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)){
             org.pangrova.protocol.catalog.DatasetBlobFlightTask.require(task,approval);return;
         }
@@ -336,6 +341,8 @@ public final class SubmitTaskRequest {
                 envelope.setLanceQualityApproval(approval);
             } else if (approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX)) {
                 envelope.setOrdinaryLanceScalarApproval(approval);
+            } else if (approval.startsWith(DATASET_SNAPSHOT_SCAN_PREFIX)) {
+                envelope.setDatasetSnapshotScanApproval(approval);
             } else if (approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)) {
                 envelope.setDatasetBlobFlightApproval(approval);
             } else if (approval.startsWith(PROTECTED_LANCE_READ_PREFIX)) {

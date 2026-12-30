@@ -39,6 +39,10 @@ public interface TaskAdmissionAuthority {
         OrdinaryLanceOriginal originalOrdinaryLance(org.pangrova.protocol.rest.task.SubmitTaskRequest request);
     }
 
+    interface DatasetSnapshotScan extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyDatasetSnapshotScan(TaskAdmissionSealRequest seal,ByteString approval);
+    }
+
     interface DatasetBlobFlight extends TaskAdmissionAuthority {
         TaskAdmissionProof verifyDatasetBlobFlight(TaskAdmissionSealRequest seal, ByteString approval);
     }

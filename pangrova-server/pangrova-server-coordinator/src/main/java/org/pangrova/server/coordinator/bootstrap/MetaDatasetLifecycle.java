@@ -1261,6 +1261,35 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         DatasetDerivedSources.published(edit, subject, Objects.requireNonNull(edit.ledger().derived), now);
     }
 
+    @Override public boolean qualifiesOriginalOrdinaryAncestor(Key ancestor, String manifest, String execution,
+            UserIdentity subject, Instant now) {
+        var original = byRead(execution);
+        if (original.isEmpty()) return false;
+        var target = original.orElseThrow();
+        if (target.key().equals(ancestor) || !target.tenant().equals(ancestor.id().tenantId())) return false;
+        var row = target.before().row();
+        if (row.holds().size() != 1 || row.holds().get(0).ordinaryIceberg().isEmpty()) return false;
+        var admission = target.ledger().reads.get(execution);
+        if (admission == null || admission.purpose() != null
+                || admission.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) return false;
+        var edit = Edit.of(target.call(), target.call().require(ancestor));
+        var stored = edit.before().row().holds();
+        if (stored.size() != 1 || stored.get(0).ordinaryIceberg().isEmpty()) return false;
+        require(target.before().readAuthorized() && !target.before().retired() && target.ledger().snapshot != null
+                && target.ledger().snapshot.manifestSha256().equals(admission.manifest())
+                && admission.key().equals(target.key()) && admission.principal().equals(subject.principal())
+                && admission.expires().isAfter(now) && (admission.state() == TrainingDatasetReadState.PREPARING
+                || admission.state() == TrainingDatasetReadState.ACTIVE) && edit.ledger().snapshot != null
+                && edit.ledger().snapshot.manifestSha256().equals(manifest) && edit.before().row().principal().equals(subject.principal()));
+        var leases = row.control().reads().stream().filter(v -> v.id().equals(execution)).toList();
+        require(leases.size() == 1);
+        target.call().client().requireOriginalAncestor(wireKey(ancestor), row.key(), execution, leases.get(0).identity(),
+                ByteString.copyFrom(java.util.HexFormat.of().parseHex(admission.manifest())),
+                ByteString.copyFrom(java.util.HexFormat.of().parseHex(manifest)), stored.get(0).identity(),
+                target.call().deadline(), target.call().workflow());
+        return true;
+    }
+
     @Override public Optional<DatasetDerivedMediaAuthority> originalSnapshotAncestry(Key key, UserIdentity subject,
             String manifestSha256, Instant now) {
         var edit = edit(key);

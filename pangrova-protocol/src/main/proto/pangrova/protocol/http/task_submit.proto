@@ -46,6 +46,7 @@ message TaskSubmission {
   bytes ordinary_lance_scalar_approval = 18; // Exclusive original managed scalar TABLE read.
   bytes dataset_blob_flight_approval = 19;
   bytes lance_quality_approval = 20;
+  bytes dataset_snapshot_scan_approval = 21;
   bytes protected_lance_read_approval = 17; // Exact original protected SQL task only.
 }
 

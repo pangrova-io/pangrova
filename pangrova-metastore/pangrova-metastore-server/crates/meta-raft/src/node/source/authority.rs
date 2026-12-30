@@ -219,6 +219,11 @@ impl RunningGroup {
         .await
     }
 
+    pub async fn read_original_dataset_ancestor(&self,route:meta_protocol::command::MetaScopeRoute,
+            q:meta_protocol::source::training::ordinary::Ancestor,certificate:[u8;32],deadline:ReadDeadline,
+            clock:Arc<dyn TrustedReadClock>)->Result<crate::replica::source::training::SelectedAncestor, ReadFailure>{
+        crate::replica::source::training::read_original_dataset_ancestor(&self.raft,route,q,certificate,deadline,clock).await
+    }
     pub async fn read_training_dataset(
         &self,
         route: meta_protocol::command::MetaScopeRoute,

@@ -317,6 +317,20 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             return new Selection(state.journalAcceptanceSha256(admission), ByteString.EMPTY,
                     ReadTaskWindow.Source.TABLE_FREE);
         }
+        if (state.requireSelectedReadPlan() instanceof MetaOrdinaryDatasetScan scan) {
+            var event=MetaReadAdmission.requireIssued(state,tasks,request);
+            var key=scan.pin().dataset();
+            String raw=org.pangrova.protocol.catalog.DatasetSnapshotRequest.fingerprint(key.tenant(),key.catalog(),key.schema(),
+                    key.dataset(),key.version(),java.util.HexFormat.of().formatHex(scan.pin().manifest().toByteArray()));
+            var expected=SourceIssuerIntentCodec.scopedRequestCommitment(
+                    new SourceIssuerIntentCodec.Owner(key.tenant(),scan.selected().principal()),
+                    new SourceIssuerIntentCodec.Ordinary(),raw);
+            String accepted=state.journalAcceptanceSha256(event);
+            if(!state.hasJournalPublisher()||event.acceptance()==null||!expected.equals(event.acceptance().requestFingerprint())
+                    ||!scan.pin().acceptance().equals(com.google.protobuf.ByteString.fromHex(accepted))
+                    ||!scan.selected().principal().equals(event.acceptance().principal()))throw new SecurityException("Changed original Dataset scan acceptance");
+            return new Selection(accepted,scan.approve(task,seal,worker),ReadTaskWindow.Source.DATASET_SNAPSHOT_SCAN);
+        }
         if (state.requireSelectedReadPlan() instanceof MetaPaimonReadEvidence paimon) {
             var pin=paimon.qualityPin();
             if(pin.isPresent()) {

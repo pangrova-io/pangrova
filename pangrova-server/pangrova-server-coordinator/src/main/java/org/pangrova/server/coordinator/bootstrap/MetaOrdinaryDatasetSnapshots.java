@@ -19,7 +19,7 @@ import java.util.function.Function;
  * The diagnostic SQL label routes an active query; it is never the authority for selecting a manifest. */
 record MetaOrdinaryDatasetSnapshots(Function<String, QueryStateMachine> states) {
     record Pin(String queryId, TrainingDatasetClient.Key dataset, ByteString source, ByteString lease,
-            ByteString manifest, ByteString acceptance, List<String> columns) implements SelectedTableRead.QueryPin {
+            ByteString manifest, ByteString acceptance, ByteString catalogDigest, ByteString originalRead, List<String> columns) implements SelectedTableRead.QueryPin {
         Pin { columns = List.copyOf(columns); }
     }
     record Selected(IcebergInputReader.Input input, Pin pin) {}
@@ -65,7 +65,7 @@ record MetaOrdinaryDatasetSnapshots(Function<String, QueryStateMachine> states) 
                 || !MetaTrainingDatasets.wireKey(admission.key()).equals(row.key())) throw denied();
         var queued = state.journalEvent(QueryState.QUEUED, () -> { throw denied(); });
         var pin = new Pin(id, row.key(), held.identity(), lease.identity(), bytes(admission.manifest()),
-                bytes(state.journalAcceptanceSha256(queued)), admission.columns());
+                bytes(state.journalAcceptanceSha256(queued)), original.catalog(), original.read(), admission.columns());
         var snapshot = new IcebergInputReader.Snapshot(original.headRevision(), version, hex(original.head()), Optional.empty());
         var resolved = runtime.managedIcebergCatalogAuthority().inputs().readDatasetSnapshot(target, original.table(),
                 snapshot, row.key(), pin.source(), pin.lease(), pin.manifest(), id, pin.acceptance(), pin.columns(),

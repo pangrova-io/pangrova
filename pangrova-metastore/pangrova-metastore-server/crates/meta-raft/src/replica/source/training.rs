@@ -42,3 +42,13 @@ pub(crate) async fn read_training_dataset(
     )
     .await
 }
+
+pub type SelectedAncestor=CoordinatorMetadataRead<Option<(u64,meta_protocol::command::InstantValue)>>;
+pub(crate) async fn read_original_dataset_ancestor(root:&ActualRaft,route:MetaScopeRoute,
+    query:meta_protocol::source::training::ordinary::Ancestor,certificate:[u8;32],deadline:ReadDeadline,
+    clock:Arc<dyn TrustedReadClock>)->Result<SelectedAncestor,ReadFailure>{
+    with_coordinator_metadata(root,route,certificate,deadline,clock,move|inner,view,selected,applied,now,route,actor|{
+        meta_state_machine::source::read_original_dataset_ancestor(view,selected.generation,applied,
+            crate::codec::stored_from_library(&selected.applied.1),inner.apply_limits,&query,route,actor,now,inner.crypto_provider()?)
+    }).await
+}

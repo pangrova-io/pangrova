@@ -104,9 +104,18 @@ use crate::source::read::IcebergInputContext;
 /// Physical roster of the original historical snapshot strictly for the currently preparing/active authenticated Dataset read.
 pub(in crate::source) fn dataset_input(s:&mut Selected<'_, '_>,scope:&Read,q:&IcebergInputRequest,
         ctx:&IcebergInputContext<'_>,through:InstantValue)->io::Result<Option<IcebergInput>>{
+    read_for_owner(s, scope,q,ctx.transport.certificate_sha256,ctx.transport.enrollment_revision,
+            ctx.source_route,ctx.now,ctx.provider,through)
+}
+
+// Certificate and enrollment below are from the verified Coordinator channel or from the independently
+// verified original signed Worker task. They are not fields copied from an arbitrary scan request.
+fn read_for_owner(s:&mut Selected<'_, '_>,scope:&Read,q:&IcebergInputRequest,cert:[u8;32],enrollment:u64,
+        route:&meta_protocol::command::MetaScopeRoute,now:InstantValue,
+        provider:&rustls::crypto::CryptoProvider,through:InstantValue)->io::Result<Option<IcebergInput>> {
     if scope.validate().is_err() || scope.dataset.tenant!=q.tenant{return Ok(None)}
     let Some((_,row))=lookup(s,&scope.dataset)? else{return Ok(None)};
-    if row.control.stage!=1 || row.principal!=q.principal || row.intent.is_empty() || row.expires<=ctx.now
+    if row.control.stage!=1 || row.principal!=q.principal || row.intent.is_empty() || row.expires<=now
        || row.holds.len()!=1 || row.holds.iter().any(|h|h.phase!=3){return Ok(None)}
     let [h]=row.holds.as_slice() else{return Ok(None)};
     if h.source!=format!("{}.{}.{}",q.catalog,q.schema,q.table)||h.identity!=scope.hold{return Ok(None)}
@@ -119,22 +128,22 @@ pub(in crate::source) fn dataset_input(s:&mut Selected<'_, '_>,scope:&Read,q:&Ic
         for edge in &release.inputs {
             let Some((_,original))=lookup(s,&edge.key)? else{return Ok(None)};
             let Some(source)=original.control.publication.as_ref() else{return Ok(None)};
-            if original.id==row.id||original.id.tenant!=row.id.tenant||original.expires<=ctx.now
+            if original.id==row.id||original.id.tenant!=row.id.tenant||original.expires<=now
                 || source.release!=edge.release||!ordinary::admission::inline_original(&original){return Ok(None)}
         }
     }
     let columns=projection.columns;
-    if !super::read_authorized(s,&row,lease,ctx.now)? {return Ok(None)}
+    if !super::read_authorized(s,&row,lease,now)? {return Ok(None)}
     let owner=published::DdlExecutionOwner{execution_id:scope.execution.clone(),owner_id:lease.owner.clone(),
         owner_incarnation:lease.incarnation.clone(),fence:i64::try_from(lease.fence).map_err(err)?,
-        coordinator_certificate_sha256:ctx.transport.certificate_sha256,coordinator_enrollment_revision:ctx.transport.enrollment_revision};
-    let Some(anchor)=s.ddl_owner(&owner,ctx.source_route,ctx.now)? else{return Ok(None)};
-    let Some((_,admission,frozen))=crate::source::read::live_freeze(s,ctx.source_route,scope.execution.as_bytes(),ctx.now)? else{return Ok(None)};
+        coordinator_certificate_sha256:cert,coordinator_enrollment_revision:enrollment};
+    let Some(anchor)=s.ddl_owner(&owner,route,now)? else{return Ok(None)};
+    let Some((_,admission,frozen))=crate::source::read::live_freeze(s,route,scope.execution.as_bytes(),now)? else{return Ok(None)};
     if !matches!(admission.origin,meta_protocol::source::query::QueryOrigin::Ordinary)||admission.owner.tenant!=q.tenant
         ||admission.owner.principal!=q.principal||admission.raw_request_fingerprint!=scope.request().map_err(err)?
         ||anchor.anchor.query_tenant.as_deref()!=Some(q.tenant.as_str())
         ||crate::source::publication::require_freeze_outcome(&admission,&frozen).is_err()
-        ||!journal::permits_ddl_statement(s,&owner,scope.acceptance,&admission,ctx.now,ctx.provider)? {return Ok(None)}
+        ||!journal::permits_ddl_statement(s,&owner,scope.acceptance,&admission,now,provider)? {return Ok(None)}
     let Some(cut)=selected(s,&row,h,&q.principal)? else{return Ok(None)};
     let held_source=&cut.receipt.original;
     if !held(s,&cut.receipt)?|| q.authorization_revision!=cut.policy.authorization_revision
@@ -143,7 +152,7 @@ pub(in crate::source) fn dataset_input(s:&mut Selected<'_, '_>,scope:&Read,q:&Ic
     // This full-source Native projection is intentionally narrower than generic Dataset SQL. No unused columns are granted.
     if columns.len()!=cut.policy.columns.len()||!columns.iter().zip(&cut.policy.columns).all(|(a,b)|a==&b.name){return Ok(None)}
     let valid=through.min(row.expires).min(lease.expires).min(anchor.member_expires_at).min(anchor.anchor.anchor.expires_at).min(admission.expires_at);
-    if valid<=ctx.now||s.exhausted{return Ok(None)}
+    if valid<=now||s.exhausted{return Ok(None)}
     let head=&cut.head;
     let mut table=cut.table;
     let mut policy=cut.policy;
@@ -155,4 +164,55 @@ pub(in crate::source) fn dataset_input(s:&mut Selected<'_, '_>,scope:&Read,q:&Ic
     snapshot.require_head(&table,head).map_err(err)?;
     let provenance=IcebergInputProvenance::selected_native(head,true).map_err(err)?;
     Ok(Some(IcebergInput{table,snapshot,policy,provenance,valid_through:valid}))
+}
+
+/// The actual Worker read returns only a grant expiry, never the Dataset document or archive.
+pub(in crate::source) fn worker(s:&mut Selected<'_, '_>, t:&ordinary::scan::Task, owner:&published::DdlExecutionOwner,
+    admitted:&meta_protocol::source::query::OriginalQueryAdmission, principal:&str,acceptance:[u8;32], inventory:&[u8],
+    route:&meta_protocol::command::MetaScopeRoute,now:InstantValue,provider:&rustls::crypto::CryptoProvider)->io::Result<Option<InstantValue>> {
+    let scope=t.scope(&owner.execution_id,acceptance);
+    if t.canonical().is_err() || meta_common::digest::sha256(inventory)!=t.inventory ||
+        scope.request().map_err(err)?!=admitted.raw_request_fingerprint || scope.dataset.tenant!=admitted.owner.tenant
+        || principal!=admitted.owner.principal {return Ok(None)}
+    let Some((_,row))=lookup(s,&scope.dataset)? else{return Ok(None)};
+    let [h]=row.holds.as_slice() else{return Ok(None)};let Some(original)=h.ordinary.as_ref() else{return Ok(None)};
+    if h.identity!=scope.hold || original.table!=t.table || original.snapshot!=t.version || original.head_revision!=t.head_revision
+        || original.head!=t.head || original.metadata!=t.metadata ||
+        !ordinary::admission::original_plan(&row,t.original_plan){return Ok(None)}
+    let names:Vec<_>=h.source.split('.').collect();let [catalog,schema,table]=names.as_slice() else{return Ok(None)};
+    let Some(AclCell::AuthorizationRevision(rev))=s.acl(AclIdentity::AuthorizationRevision)? else{return Ok(None)};
+    let q=IcebergInputRequest{tenant:row.id.tenant.clone(),principal:principal.to_owned(),authorization_revision:rev,catalog:catalog.to_string(),
+        schema:schema.to_string(),table:table.to_string(),catalog_incarnation:original.incarnation.clone(),catalog_revision:original.catalog_revision,
+        table_uuid:Some(t.table),snapshot:Some(IcebergSnapshot{head_revision:t.head_revision,snapshot_id:t.version,head_sha256:t.head}),
+        purpose:meta_protocol::managed::iceberg::IcebergReadPurpose::DatasetSnapshot(Box::new(scope.clone()))};
+    let Some(i)=read_for_owner(s,&scope,&q,owner.coordinator_certificate_sha256,owner.coordinator_enrollment_revision,
+        route,now,provider,admitted.expires_at)? else{return Ok(None)};
+    let IcebergInputProvenance::NativeMembershipEvidence{digest,namespace,..}=&i.provenance else{return Ok(None)};
+    let Some(policy)=crate::source::apply::native_origin::current_for_table(s,route,now,provider,&i.table)? else{return Ok(None)};
+    if *digest!=t.membership || policy.body.namespace(policy.original.clone()).map_err(err)?!=**namespace
+        || s.exhausted {return Ok(None)}
+    Ok(Some(i.valid_through))
+}
+
+/// An original ordinary snapshot may not retire simply because the controlling SQL has finished.
+pub(super) fn original_scan_drained(s:&mut Selected<'_, '_>,row:&Row,lease:&training::Lease)->io::Result<bool>{
+    use meta_protocol::task::window::{TaskWindowAttemptState as A,TaskWindowDrainState,TaskWindowIdentity,TaskWindowSinkContract,TaskWindowState as W};
+    if !row.holds.iter().any(|h|h.ordinary.is_some()) {return Ok(true)}
+    let id=TaskWindowIdentity{execution_id:lease.id.clone(),window_id:ordinary::scan::WINDOW.to_vec(),attempt_number:1};
+    let Some(snapshot)=crate::task::window::read_window(s.view,s.generation,&id,s.previous,4,64*1024)? else{
+        // An execution that never used this read surface can have its own typed drain.
+        // Never infer DSR1 retirement from absence of a one-file window once the public read was accepted.
+        let Some(raw)=ordinary::admission::manifest_from_lease(row,lease) else{return Ok(false)};
+        let Some(accepted)=s.admission(lease.id.as_bytes())? else{return Ok(false)};
+        if accepted.owner.principal!=lease.principal || accepted.owner.tenant!=row.id.tenant{return Ok(false)}
+        return Ok(accepted.raw_request_fingerprint!=ordinary::request_fingerprint(&row.id,raw).map_err(err)? && !s.exhausted);
+    };
+    let root=&snapshot.root;let fence=&root.owner_fence;
+    if fence.execution_id!=lease.id||fence.owner_id!=lease.owner||fence.owner_incarnation!=lease.incarnation
+        ||i64::try_from(lease.fence).ok()!=Some(fence.fencing_token)||!root.released||root.credits_used!=0||root.roster.expected_slots!=1{return Ok(false)}
+    if snapshot.slots.is_empty(){return Ok(root.slots_reserved==0&&root.state==W::Cancelled)}
+    let [slot]=snapshot.slots.as_slice() else{return Ok(false)};let [a]=slot.attempts.as_slice() else{return Ok(false)};
+    Ok(slot.slot_index==0 && slot.sink==TaskWindowSinkContract::PureIdempotent && a.attempt_number==1 && a.credit_released &&
+        root.slots_reserved==1 && matches!((root.state,a.state),(W::Complete,A::Completed)|(W::Cancelled,A::Cancelled)) &&
+        a.terminal.as_ref().is_some_and(|v|v.drain_state==TaskWindowDrainState::Drained))
 }

@@ -683,6 +683,10 @@ public interface TrainingDatasetLifecycleStore extends TrainingDatasetDefinition
         throw new UnsupportedOperationException("Derived media authority is unavailable");
     }
 
+    /** Only the original public Dataset query may attest an exact declared ancestor. Never a physical source grant. */
+    default boolean qualifiesOriginalOrdinaryAncestor(Key ancestor, String manifest, String execution,
+            org.pangrova.security.api.identity.UserIdentity subject, Instant now) { return false; }
+
     /** Recover the original published witness before opening the same ordinary Dataset's read lease.
      * This consults current authority and never grants a source scan or an endpoint. */
     default Optional<DatasetDerivedMediaAuthority> originalSnapshotAncestry(Key key,

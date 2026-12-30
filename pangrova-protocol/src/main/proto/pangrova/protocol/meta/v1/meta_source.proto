@@ -2754,7 +2754,25 @@ message ReadTrainingDatasetRequest {
     string paimon_owner = 11;
     // An explicit exact published-version request for current protected physical-source authorization.
     bool physical_snapshot = 12;
+    // An ancestor's metadata-only qualification under the *different* currently held public Dataset read.
+    DatasetAncestorScope original_ancestor = 13;
   }
+}
+message DatasetAncestorScope {
+  IcebergDatasetVersion original_target = 1;
+  string execution_id = 2;
+  bytes original_lease_sha256 = 3;
+  bytes original_target_manifest_sha256 = 4;
+  bytes ancestor_manifest_sha256 = 5;
+  bytes ancestor_source_hold_sha256 = 6;
+}
+message DatasetAncestorQualification {
+  ReadTrainingDatasetRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant valid_through = 4;
+  uint64 authorization_revision = 5;
+  bool exact_qualified = 6;
 }
 message TrainingDatasetObservation {
   ReadTrainingDatasetRequest selection = 1;
@@ -2783,6 +2801,7 @@ message ReadTrainingDatasetResponse {
   oneof result {
     TrainingDatasetObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
+    DatasetAncestorQualification original_ancestor = 3; // Never carries a canonical Dataset row or physical inventory.
   }
 }
 

@@ -27,6 +27,31 @@ pub(super) async fn read(
         && key.catalog.is_empty()
         && key.schema.is_empty()
         && key.dataset.is_empty();
+    if let Some(Selector::OriginalAncestor(scope)) = request.selector.as_ref() {
+        let d = required(scope.original_target.clone(),"original target dataset")?;
+        let hash = |v:&[u8]| -> Result<[u8;32],Status> {
+            v.try_into().map_err(|_| invalid("invalid original Dataset ancestor digest"))
+        };
+        let selected=meta_protocol::source::training::ordinary::Ancestor{
+            target:Key{tenant:d.tenant,catalog:d.catalog,schema:d.schema,dataset:d.name,version:d.version},
+            ancestor:key, execution:scope.execution_id.clone(), lease:hash(&scope.original_lease_sha256)?,
+            target_manifest:hash(&scope.original_target_manifest_sha256)?, manifest:hash(&scope.ancestor_manifest_sha256)?,
+            hold:hash(&scope.ancestor_source_hold_sha256)?,
+        };
+        selected.validate().map_err(|_|invalid("invalid original Dataset ancestor"))?;
+        let result=async {
+            let deadline=ReadDeadline::for_request(service.clock.as_ref(),absolute)?;
+            let v=service.root.read_original_dataset_ancestor(target,selected,certificate,deadline,service.clock.clone()).await?;
+            let (revision,expiry)=v.value.ok_or(ReadFailure::Unavailable)?;
+            let valid_through=v.expires_at.min(expiry);
+            if valid_through<=v.observed {return Err(ReadFailure::Unavailable)}
+            v.publication.check(service.clock.as_ref())?;
+            Ok(R::OriginalAncestor(wire::DatasetAncestorQualification{selection:Some(request),
+                applied:Some(wire_log(v.applied)),observed_at:Some(wire_time(v.observed)),
+                valid_through:Some(wire_time(valid_through)),authorization_revision:revision,exact_qualified:true}))
+        }.await.unwrap_or_else(|e|R::Unavailable(failure(e)));
+        return Ok(Response::new(wire::ReadTrainingDatasetResponse{result:Some(result)}))
+    }
     let key = match request.selector.as_ref() {
         None => Selection::Exact(key),
         Some(Selector::PhysicalSnapshot(true)) => Selection::PhysicalSnapshot(key),

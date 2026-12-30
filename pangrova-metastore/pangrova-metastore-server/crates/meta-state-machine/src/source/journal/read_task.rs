@@ -46,6 +46,7 @@ pub struct ReadTaskApproval {
     pub ordinary_scalar: Option<meta_protocol::source::lance::scalar_read::Task>,
     pub lance_quality:Option<meta_protocol::source::lance::quality_read::Task>,
     pub dataset_flight:Option<Box<meta_protocol::source::lance::dataset_flight::Selection>>,
+    pub dataset_snapshot:Option<Box<meta_protocol::source::training::ordinary::scan::Task>>,
     pub protected_lance: Option<meta_protocol::source::lance::protected_task::Selection>,
     pub external_lance: Option<meta_protocol::source::external::TaskSelection>,
     pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
@@ -88,12 +89,20 @@ impl ReadTaskApproval {
                 || !self.quality.as_ref().is_some_and(|q|q.parent==i.parent.execution_id && q.parent_token==i.parent.fence
                     && q.rule_id==i.rule_id && q.rule_revision==i.rule_revision && q.stage==i.stage && q.expression_sha256==i.expression_sha256
                     && q.write_commit_fingerprint==i.write_commit_fingerprint)
-                || self.dataset_flight.is_some() || self.ordinary_scalar.is_some() || self.protected_lance.is_some() || self.iceberg.is_some()
+                || self.dataset_snapshot.is_some() || self.dataset_flight.is_some() || self.ordinary_scalar.is_some() || self.protected_lance.is_some() || self.iceberg.is_some()
                 || self.projected.is_some() || self.indexed.is_some() || self.native_ann.is_some() || self.remote_shuffle.is_some()
                 || self.paimon.is_some() || self.paimon_read.is_some() || self.external_lance.is_some() || self.embedding.is_some()
                 || self.realtime_event.is_some() || self.iceberg_cdc || self.lance_ordinary.is_some() || self.insert.is_some()
                 || self.materialization.is_some() || self.materialization_empty.is_some() || self.materialization_native
                 || self.materialization_reader.is_some() {return false;}
+        }
+        if let Some(p)=&self.dataset_snapshot {
+            if p.canonical().is_err() || p.dataset.tenant!=self.tenant || self.lance_quality.is_some() || self.dataset_flight.is_some() || self.ordinary_scalar.is_some()
+                || self.protected_lance.is_some() || self.iceberg.is_some() || self.quality.is_some() || self.projected.is_some()
+                || self.indexed.is_some() || self.native_ann.is_some() || self.remote_shuffle.is_some() || self.paimon.is_some()
+                || self.paimon_read.is_some() || self.external_lance.is_some() || self.embedding.is_some() || self.realtime_event.is_some()
+                || self.iceberg_cdc || self.lance_ordinary.is_some() || self.insert.is_some() || self.materialization.is_some()
+                || self.materialization_empty.is_some() || self.materialization_native || self.materialization_reader.is_some(){return false;}
         }
         if let Some(p)=&self.ordinary_scalar {
             if self.dataset_flight.is_some() || self.protected_lance.is_some() || p.canonical().is_err() || p.source.table.tenant!=self.tenant || self.iceberg.is_some() || self.quality.is_some()
@@ -798,7 +807,7 @@ pub fn read_accepted_task_authority(
         expires_at = expires_at.min(selection.until);
     } else if !foreground_origin(
         admission.origin,
-        approval.dataset_flight.is_some() || approval.ordinary_scalar.is_some() || approval.lance_quality.is_some() || approval.protected_lance.is_some() || approval.iceberg.is_some() || approval.native_ann.is_some() || approval.materialization_empty.is_some()
+        approval.dataset_snapshot.is_some() || approval.dataset_flight.is_some() || approval.ordinary_scalar.is_some() || approval.lance_quality.is_some() || approval.protected_lance.is_some() || approval.iceberg.is_some() || approval.native_ann.is_some() || approval.materialization_empty.is_some()
             || approval.materialization_reader.is_some()
             || approval.paimon_read.is_some()
             || approval.external_lance.is_some()
@@ -893,6 +902,12 @@ pub fn read_accepted_task_authority(
         if !allowed {
             return Ok(None);
         }
+    }
+    if let Some(plan)=&approval.dataset_snapshot {
+        let Some(until)=crate::source::apply::training::ordinary_iceberg::worker(&mut selected,plan,&accepted.original_owner,
+            &admission,&approval.principal,approval.acceptance_sha256,&worker.registration.capability_inventory,
+            source_route,now,provider)? else{return Ok(None)};
+        expires_at=expires_at.min(until);
     }
     if let Some(plan) = &approval.dataset_flight {
         let Some(until) = crate::source::apply::dataset_flight::select(&mut selected, plan,

@@ -83,7 +83,19 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
 
     MaterializationPrepared prepareMaterialization(SplitSourceDescriptor source,QuerySession session,
             Optional<MetaIcebergNativeMembership> archive) {
+        return prepareOriginalSdk(source,session,archive,false);
+    }
+
+    MaterializationPrepared prepareDataset(SplitSourceDescriptor source, QuerySession session,
+            Optional<MetaIcebergNativeMembership> archive) {
+        return prepareOriginalSdk(source,session,archive,true);
+    }
+
+    private MaterializationPrepared prepareOriginalSdk(SplitSourceDescriptor source, QuerySession session,
+            Optional<MetaIcebergNativeMembership> archive, boolean dataset) {
         var selected=source.relationAuthority().selected().orElseThrow();
+        if (dataset != (selected.queryPin().orElse(null) instanceof MetaOrdinaryDatasetSnapshots.Pin)
+                || dataset && (!source.constraint().getDomains().isEmpty() || session.snapshotReadFence().isEmpty())) throw denied();
         var binding=source.readBinding().orElseThrow();
         if(source.stableRowId()||source.constraint()==Constraint.NONE
                 ||binding.snapshotId().orElseThrow()!=selected.snapshot()
@@ -93,7 +105,7 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
         var checked=MetaTableReadAuthorization.load(selected,access);
         var input=checked.input();
         if(input.nativeEvidence().isEmpty()){
-            if(!source.constraint().getDomains().isEmpty())throw denied();
+            if(dataset || !source.constraint().getDomains().isEmpty())throw denied();
             var original=prepare(source,session,Optional.empty(),Optional.empty());
             return new MaterializationPrepared(original.target(),original.input(),List.of(original.split()));
         }

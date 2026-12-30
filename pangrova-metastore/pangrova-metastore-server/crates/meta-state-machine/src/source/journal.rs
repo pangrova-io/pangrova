@@ -2242,6 +2242,17 @@ pub(crate) fn permits_retirement(
 
 /// A parsed foreground DDL cannot be authorized by a session alone. Join its original
 /// admission to the accepted open journal and its exact idempotency index in this view.
+/// Metadata-only access to the genuine active accepted foreground owner. Does not authorize any I/O.
+pub(in crate::source) fn original_dataset_acceptance(s:&mut Selected<'_, '_>,query:&str)
+        ->io::Result<Option<(published::DdlExecutionOwner,[u8;32])>> {
+    let Some((revision,record))=selected_record(s,query,meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES)? else{return Ok(None)};
+    let Some(a)=record.accepted() else{return Ok(None)};
+    let idx=QueryJournalIdempotency::for_record(&record,meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES).map_err(err)?;
+    if a.terminal.is_some() || a.assignment_statement_sha256.is_some() || a.original_owner.execution_id!=query ||
+        selected_index(s,&idx.principal,idx.idempotency_key_sha256)?!=Some((revision,idx)) || s.exhausted{return Ok(None)}
+    Ok(Some((a.original_owner.clone(),a.accepted.acceptance_sha256)))
+}
+
 pub(super) fn permits_ddl_statement(
     selected: &mut Selected<'_, '_>,
     owner: &published::DdlExecutionOwner,

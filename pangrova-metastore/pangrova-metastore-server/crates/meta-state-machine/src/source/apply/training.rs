@@ -43,6 +43,9 @@ pub(super) fn lookup(selected: &mut Selected<'_, '_>, key: &Key) -> io::Result<O
     }
 }
 
+mod ancestor;
+pub use ancestor::read_original_dataset_ancestor;
+
 pub fn read_training_dataset(
     view: &ReadView<'_>,
     generation: u64,
@@ -444,6 +447,7 @@ fn leases(
         }
         if value.status == 3 {
             if !super::dataset_flight::original_drained(selected,value)? {return Ok(false);}
+            if !ordinary_iceberg::original_scan_drained(selected,old,value)? {return Ok(false);}
             if !super::lance_read_control::original_read_control_drained(selected.view,selected.generation,selected.previous,&value.id)? {return Ok(false);}
             if value.worker.is_empty() {
                 if !selected

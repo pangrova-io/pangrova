@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Original ordinary Iceberg source held by a Dataset version, not a generated reader or a write admission.
 pub mod admission;
+pub mod scan;
 use super::{hash, prefix, require_hash, string, text, CodecError, Cursor, Hash, Key};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -107,8 +108,47 @@ impl Read {
     }
     pub fn request(&self)->Result<Hash,CodecError>{
         self.validate()?;
-        let mut wire=b"DSR1".to_vec();
-        self.dataset.append(&mut wire)?;wire.extend(self.manifest);
-        Ok(meta_common::digest::sha256(&wire))
+        request_fingerprint(&self.dataset,self.manifest)
+    }
+}
+pub fn request_fingerprint(key:&Key,manifest:Hash)->Result<Hash,CodecError>{
+    require_hash(&manifest)?;key.key(1)?;
+    let mut wire=b"DSR1".to_vec();key.append(&mut wire)?;wire.extend(manifest);
+    Ok(meta_common::digest::sha256(&wire))
+}
+
+/// Qualified metadata of a different immutable Dataset release in the authenticated target's real recipe.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct Ancestor{
+    pub target:Key,pub ancestor:Key,pub execution:String,pub lease:Hash,pub target_manifest:Hash,
+    pub manifest:Hash,pub hold:Hash
+}
+impl Ancestor {
+    pub fn validate(&self)->Result<(),CodecError>{
+        self.target.key(1)?;self.ancestor.key(1)?;
+        if self.target==self.ancestor||self.target.tenant!=self.ancestor.tenant||
+            crate::state::execution_owner_scope(&self.execution)?!=crate::root::directory::EXECUTION_OWNER_SCOPE{return Err(CodecError::Inconsistent)}
+        for x in [&self.lease,&self.target_manifest,&self.manifest,&self.hold]{require_hash(x)?}
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ancestor_tests {
+    use super::*;
+    #[test]
+    fn metadata_selector_never_identifies_target_as_ancestor_or_accepts_an_unbound_request() {
+        let dataset=Key { tenant:"tenant".into(),catalog:"spec_catalog".into(),schema:"default".into(),
+            dataset:"labels".into(),version:2 };
+        let mut r=Ancestor { target:dataset.clone(),ancestor:Key { version:1,..dataset.clone() },
+            execution:"opened-dataset".into(),lease:[1;32],target_manifest:[2;32],manifest:[3;32],hold:[4;32] };
+        assert!(r.validate().is_ok());
+        let original=r.clone();r.ancestor=r.target.clone();assert!(r.validate().is_err());
+        r=original.clone();r.ancestor.tenant="other".into();assert!(r.validate().is_err());
+        r=original.clone();r.execution=crate::root::anchor::ROOT_RECOVERY_EXECUTION_ID.to_owned();assert!(r.validate().is_err());
+        r=original.clone();r.lease=[0;32];assert!(r.validate().is_err());
+        r=original.clone();r.target_manifest=[0;32];assert!(r.validate().is_err());
+        r=original.clone();r.manifest=[0;32];assert!(r.validate().is_err());
+        r=original;r.hold=[0;32];assert!(r.validate().is_err());
     }
 }
