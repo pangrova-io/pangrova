@@ -145,6 +145,28 @@ class PluginConnectorHandleFactoryTest {
     }
 
     @Test
+    void metaPublicationSealsInstalledConnectorBeforePublishingWithoutCreatingASecondCatalog() {
+        var store = new MetadataBootstrapTest.InMemoryCatalogDeployments();
+        var registry = new org.pangrova.metadata.catalog.registry.CatalogRegistry(memoryTableStores(), store,
+                factory, null, null);
+        try {
+            for (String provider : Set.of("iceberg", "paimon")) {
+                var original = connectorDescriptor("candidate_" + provider, provider);
+                var sealed = registry.sealInstalledConnectorForPublication(original);
+                assertThat(sealed.storageContract()).isNotNull();
+                assertThat(sealed).isEqualTo(original.withStorageContract(sealed.storageContract()));
+                assertThat(sealed.storageContract().provider()).isEqualTo(provider);
+                assertThat(store.getCatalogDescriptor(original.name())).isEmpty();
+            }
+            assertThatThrownBy(() -> registry.sealInstalledConnectorForPublication(
+                    connectorDescriptor("unknown", "nonexistent")))
+                    .isInstanceOf(CatalogProviderNotFoundException.class);
+        } finally {
+            registry.shutdown();
+        }
+    }
+
+    @Test
     void catalogRegistrySealsNewRegistrationAndAlterRevisionFromInstalledPaimonRole() {
         var store = new MetadataBootstrapTest.InMemoryCatalogDeployments();
         var registry = new org.pangrova.metadata.catalog.registry.CatalogRegistry(memoryTableStores(), store,

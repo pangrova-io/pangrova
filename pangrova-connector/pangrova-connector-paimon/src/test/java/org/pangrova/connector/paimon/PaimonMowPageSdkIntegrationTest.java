@@ -153,7 +153,7 @@ class PaimonMowPageSdkIntegrationTest {
         var publication = admitted.publication();
         String warehouse = location.profile().type() == StorageType.S3 ? "s3://bucket/root" : "oss://bucket/root";
         var declaration = new SourceCatalogDeclaration(admitted.declaration().deployment(), "paimon",
-                Map.of("metastore", "pangrova", "warehouse", warehouse), Set.of(publication.root().tenant()));
+                Map.of("type", "meta", "warehouse", warehouse), Set.of(publication.root().tenant()));
         var requestedPages = new ArrayList<Integer>();
         var ordered = publication.sdkMembers(start -> {
             requestedPages.add(start);
@@ -301,7 +301,7 @@ class PaimonMowPageSdkIntegrationTest {
                 run, new PaimonAcceptedRequest(publication, proposal, PaimonAcceptedRequestKind.APPEND),
                 new PaimonInitialSchema(fingerprint, scope.tableRoot() + "/schema/schema-0", json,
                         Sha256Digests.sha256Hex(json)),
-                new SourceCatalogDeclaration(deployment, "paimon", Map.of("metastore", "pangrova"),
+                new SourceCatalogDeclaration(deployment, "paimon", Map.of("type", "meta"),
                         Set.of(root.tenant())));
         return new PaimonCompactionAuthority.Recorded(admission, Instant.now());
     }

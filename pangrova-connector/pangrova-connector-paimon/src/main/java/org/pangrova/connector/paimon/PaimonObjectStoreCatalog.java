@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.api.metadata.ManagedPaimonCatalogProperties;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.fs.FileIO;
@@ -37,8 +38,9 @@ final class PaimonObjectStoreCatalog {
         var io = fileIO(config, providers);
         try {
             var catalogOptions = new Options();
+            boolean managed = ManagedPaimonCatalogProperties.usesMeta(config);
             config.forEach((key, value) -> {
-                if (!key.startsWith("native.storage.")) {
+                if (!key.startsWith("native.storage.") && !(managed && "type".equals(key))) {
                     catalogOptions.setString(key, value);
                 }
             });
@@ -69,7 +71,8 @@ final class PaimonObjectStoreCatalog {
     static ObjectLocation route(Map<String, String> config) {
         String warehouse = require(config, "warehouse");
         URI root = StorageObjectScope.canonical(URI.create(warehouse).getScheme(), warehouse);
-        if (!java.util.Set.of("filesystem", "pangrova").contains(config.getOrDefault("metastore", "filesystem"))
+        if ((!ManagedPaimonCatalogProperties.usesMeta(config)
+                && !"filesystem".equals(config.getOrDefault("metastore", "filesystem")))
                 || config.keySet().stream().anyMatch(PaimonObjectStoreCatalog::alternateStorage)) {
             throw new IllegalArgumentException(
                     "Scoped object metadata requires the filesystem catalog and native storage authority");

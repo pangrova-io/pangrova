@@ -27,7 +27,7 @@ class MetaPaimonCreateTest {
     private static final String ACCEPTANCE = "a".repeat(64);
     private static final UUID TABLE = PaimonCreateDeclaration.tableId("tenant", "lake", "first", "query", ACCEPTANCE);
     private static final Map<String, String> PROPERTIES = Map.of(
-            "warehouse", WAREHOUSE, "metastore", "pangrova",
+            "warehouse", WAREHOUSE, "type", "meta",
             "native.storage.s3.endpoint", "https://fixture.invalid", "native.storage.s3.region", "us-west-1",
             "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
             "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture");

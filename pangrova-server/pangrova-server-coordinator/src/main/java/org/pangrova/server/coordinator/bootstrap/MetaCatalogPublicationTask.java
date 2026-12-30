@@ -25,7 +25,8 @@ import java.time.Instant;
 import java.util.List;
 
 /** Publishes a tenant catalog descriptor under the original admitted execution. */
-record MetaCatalogPublicationTask(CoordinatorMetaCatalogAuthority authority, MetaCatalogDeploymentProjection projection)
+record MetaCatalogPublicationTask(CoordinatorMetaCatalogAuthority authority, MetaCatalogDeploymentProjection projection,
+        java.util.Optional<org.pangrova.metadata.catalog.registry.CatalogRegistry> installedConnectors)
         implements MetadataTask<Statement> {
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
@@ -93,7 +94,11 @@ record MetaCatalogPublicationTask(CoordinatorMetaCatalogAuthority authority, Met
                         "PANGROVA-CATALOG-INCARNATION-V17\0" + binding.owner().anchor().executionId());
                 var descriptor = new CatalogDescriptor(create.name(), CatalogType.CONNECTOR, provider,
                         CatalogState.ACTIVE, properties, "", java.util.Set.of(access.tenant()), incarnation, 1);
-                runtime.catalogWriter().create(descriptor, request, runtime.sourceCatalogAuthority(),
+                var installed = installedConnectors.orElseThrow(() ->
+                        new CatalogBackendException("Catalog publication requires the installed connector inventory"));
+                installed.requireDeploymentOwner(projection);
+                var sealed = installed.sealInstalledConnectorForPublication(descriptor);
+                runtime.catalogWriter().create(sealed, request, runtime.sourceCatalogAuthority(),
                         runtime.catalogConfigProviderAuthority());
             } else {
                 var alter = (AlterCatalogStatement) statement;

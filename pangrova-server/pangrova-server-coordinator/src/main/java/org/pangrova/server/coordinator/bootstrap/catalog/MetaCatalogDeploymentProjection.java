@@ -171,7 +171,7 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
                 && descriptor.state() == CatalogState.ACTIVE
                 && descriptor.deploymentUse() == CatalogDeploymentUse.SERVING
                 && descriptor.revision() > 0
-                && CatalogDescriptorMaterializer.selectsMetaCatalogType(descriptor.properties());
+                && CatalogDescriptorMaterializer.selectsMetaCatalogType(provider, descriptor.properties());
     }
 
     /** Resolve only the acknowledged owner of this exact deployment, never an archived namespace. */

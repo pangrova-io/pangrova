@@ -21,7 +21,7 @@ class MetaWorkerCatalogLookupTest {
     @Test
     void initialPaimonWriterRequiresTheExactDeploymentAndOnlySecretReferences() {
         String prefix = "native.storage.s3.";
-        var properties = new HashMap<>(Map.of("type", "meta", "metastore", "pangrova",
+        var properties = new HashMap<>(Map.of("type", "meta",
                 "warehouse", "s3://bucket/warehouse", prefix + "endpoint", "http://localhost:9000",
                 prefix + "region", "us-east-1", prefix + "tls-enabled", "false",
                 prefix + "path-style-access", "true", prefix + "access-key", "${ENV:ACCESS}",

@@ -180,7 +180,13 @@ final class CatalogDescriptorMaterializer {
         var owner = current.nativeFormatOwner();
         if (!nativeProvider) return owner.isEmpty();
         if (owner.isEmpty()) return false;
-        return owner.get().internalMetaManaged() == selectsMetaCatalogType(descriptor.properties());
+        return owner.get().internalMetaManaged() == selectsMetaCatalogType(descriptor.provider(), descriptor.properties());
+    }
+
+    static boolean selectsMetaCatalogType(String provider, Map<String, String> properties) {
+        return "paimon".equals(provider)
+                ? org.pangrova.connector.api.metadata.ManagedPaimonCatalogProperties.usesMeta(properties)
+                : selectsMetaCatalogType(properties);
     }
 
     static boolean selectsMetaCatalogType(Map<String, String> properties) {

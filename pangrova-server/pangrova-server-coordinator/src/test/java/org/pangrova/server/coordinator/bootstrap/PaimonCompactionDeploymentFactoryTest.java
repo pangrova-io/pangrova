@@ -117,7 +117,7 @@ class PaimonCompactionDeploymentFactoryTest {
             var provisioned = new PaimonMowPlacement(deployment.paimonMow());
             var declaration = new SourceCatalogDeclaration(
                     new SourceCatalogDeployment(original.catalog().name(), original.catalog().incarnation(), 1),
-                    "paimon", Map.of("metastore", "pangrova"), Set.of("tenant"));
+                    "paimon", Map.of("type", "meta"), Set.of("tenant"));
             assertThat(provisioned.catalogPolicy().qualifies(declaration, "tenant")).isTrue();
             assertThat(provisioned.catalogPolicy().qualifies(declaration, "other")).isFalse();
             var placement = provisioned.grants(deployment.grants());
@@ -496,7 +496,7 @@ class PaimonCompactionDeploymentFactoryTest {
     private static OriginalWire originalWire(StaticCompactionAdmission.PeerResources worker) {
         var deployment = new SourceCatalogDeployment("catalog", UUID.randomUUID().toString(), 1);
         var declaration = new SourceCatalogDeclaration(deployment, "paimon",
-                Map.of("metastore", "pangrova"), Set.of("tenant"));
+                Map.of("type", "meta"), Set.of("tenant"));
         var catalog = new StaticCompactionAdmission.CatalogScope("catalog", deployment.incarnation(), 1,
                 HexFormat.of().formatHex(CatalogDeploymentFingerprint.checksum(declaration).getDigest().toByteArray()),
                 "tenant");

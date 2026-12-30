@@ -166,7 +166,7 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
 
     private static void declareCatalog(IndependentLocalProcesses processes, String catalog, boolean paimon,
             String warehouse, String endpoint) throws Exception {
-        String configuration = paimon ? "'connector'='paimon','metastore'='pangrova',"
+        String configuration = paimon ? "'connector'='paimon','type'='meta',"
                 : "'connector'='iceberg','type'='meta',";
         processes.command("CREATE CATALOG " + catalog + " WITH (" + configuration
                 + "'warehouse'='" + warehouse + "','native.storage.oss.endpoint'='" + endpoint + "',"

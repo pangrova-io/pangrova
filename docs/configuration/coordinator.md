@@ -903,7 +903,7 @@ view cannot be used as the current parent of another append.
 ## Authoritative Paimon writes
 
 To enable issued SDK writes on an active Paimon serving catalog with
-`metastore=pangrova`, provision the Coordinator and each participating Worker
+`type=meta`, provision the Coordinator and each participating Worker
 with separate absolute path arguments `--paimon-write-trust-key`,
 `--paimon-write-release` and `--paimon-write-drafts`. The directory must already
 exist, be writable and belong to that process. Provision authenticated tenancy,

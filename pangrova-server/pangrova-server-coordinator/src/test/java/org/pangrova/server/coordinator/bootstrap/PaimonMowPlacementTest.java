@@ -30,7 +30,7 @@ class PaimonMowPlacementTest {
     @Test
     void independentlyProvisionedCatalogKeepsTheExactExistingDeclaration() {
         var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("catalog",
-                UUID.randomUUID().toString(), 1), "paimon", Map.of("metastore", "pangrova"), Set.of("tenant"));
+                UUID.randomUUID().toString(), 1), "paimon", Map.of("type", "meta"), Set.of("tenant"));
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(declaration.deployment().catalog())
                 .setCatalogIncarnationId(declaration.deployment().incarnation()).setCatalogRevision(1)
                 .setConnectorProvider(declaration.provider())
@@ -46,7 +46,7 @@ class PaimonMowPlacementTest {
     @Test
     void originalQualifiedMowRoleRetainsTheExistingGrantAndCatalogFingerprint() {
         var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("catalog",
-                UUID.randomUUID().toString(), 1), "paimon", Map.of("metastore", "pangrova"), Set.of("tenant"));
+                UUID.randomUUID().toString(), 1), "paimon", Map.of("type", "meta"), Set.of("tenant"));
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(declaration.deployment().catalog())
                 .setCatalogIncarnationId(declaration.deployment().incarnation()).setCatalogRevision(1)
                 .setConnectorProvider(declaration.provider())
@@ -71,7 +71,7 @@ class PaimonMowPlacementTest {
     @Test
     void skipsExactInsufficientWorkerWithoutChangingTheNextEligibleGrant() {
         var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("catalog",
-                UUID.randomUUID().toString(), 1), "paimon", Map.of("metastore", "pangrova"), Set.of("tenant"));
+                UUID.randomUUID().toString(), 1), "paimon", Map.of("type", "meta"), Set.of("tenant"));
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(declaration.deployment().catalog())
                 .setCatalogIncarnationId(declaration.deployment().incarnation()).setCatalogRevision(1)
                 .setConnectorProvider(declaration.provider())

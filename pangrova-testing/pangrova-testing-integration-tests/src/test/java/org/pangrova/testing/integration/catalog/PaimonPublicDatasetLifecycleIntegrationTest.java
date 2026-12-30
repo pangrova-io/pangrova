@@ -246,7 +246,7 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
         String provider = storageType.name().toLowerCase(java.util.Locale.ROOT);
         String prefix = "native.storage." + provider + ".";
         return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                Map.of("warehouse", provider + "://fixture-bucket/warehouse", "metastore", "pangrova",
+                Map.of("warehouse", provider + "://fixture-bucket/warehouse", "type", "meta",
                         prefix + "endpoint", endpoint, prefix + "region",
                         storageType == StorageType.OSS ? "cn-hangzhou" : "us-west-1",
                         prefix + "path-style-access", "true", prefix + "tls-enabled", "true",

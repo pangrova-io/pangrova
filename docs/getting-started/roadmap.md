@@ -133,7 +133,7 @@ and data at their original keys, then queried two snapshots and verified the
 rows in each. This covers whole Parquet data files. Delete files,
 index-assisted reads and lifecycle qualification remain open.
 
-Paimon's read-only `metastore=pangrova` catalog on versioned S3 serves
+Paimon's read-only `type=meta` catalog on versioned S3 serves
 current and retained main-branch append snapshots. Public SQL returned the
 same rows as the Paimon SDK for two snapshots after every current object was
 replaced. Removing an original data version caused the historical query to

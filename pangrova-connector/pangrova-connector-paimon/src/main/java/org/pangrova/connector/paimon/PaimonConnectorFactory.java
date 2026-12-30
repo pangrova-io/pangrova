@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.api.metadata.ManagedPaimonCatalogProperties;
 import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
@@ -74,7 +75,7 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     @Override
     public void validateConfiguration(Map<String, String> config) {
         String warehouse = config.getOrDefault("warehouse", "");
-        if ("pangrova".equals(config.get(METASTORE_KEY))) {
+        if (ManagedPaimonCatalogProperties.usesMeta(config)) {
             if (!warehouse.startsWith("s3://") && !warehouse.startsWith("oss://")) {
                 throw new IllegalArgumentException("Paimon accepted snapshot reads require an S3 or OSS warehouse");
             }
@@ -111,7 +112,7 @@ public class PaimonConnectorFactory implements ConnectorFactory {
         var external = context == null
                 ? java.util.Optional.<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService>empty()
                 : context.externalSourceRegistration();
-        if ("pangrova".equals(config.get(METASTORE_KEY))) {
+        if (ManagedPaimonCatalogProperties.usesMeta(config)) {
             var managed = context.managedSourceCatalog();
             var host = context instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.InsertContext initial
                     ? java.util.Optional.<org.pangrova.protocol.catalog.PaimonServingCatalog>of(initial)

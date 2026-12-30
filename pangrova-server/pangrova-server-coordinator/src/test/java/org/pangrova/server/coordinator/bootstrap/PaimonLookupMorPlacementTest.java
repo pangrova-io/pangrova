@@ -32,7 +32,7 @@ class PaimonLookupMorPlacementTest {
     @Test
     void onlyTheOriginalRootAndWorkerIncarnationMayBorrowTheOriginalGrant() throws Exception {
         var deployment = new SourceCatalogDeployment("lake", UUID.randomUUID().toString(), 1);
-        var declaration = new SourceCatalogDeclaration(deployment, "paimon", Map.of("metastore", "pangrova"),
+        var declaration = new SourceCatalogDeclaration(deployment, "paimon", Map.of("type", "meta"),
                 Set.of("tenant"));
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(deployment.catalog())
                 .setCatalogIncarnationId(deployment.incarnation()).setCatalogRevision(deployment.revision())
@@ -51,7 +51,7 @@ class PaimonLookupMorPlacementTest {
         var otherRoot = root(deployment, "tenant", scope);
         assertThat(placement.catalogPolicy().qualifies(declaration, publication(otherRoot))).isFalse();
         var changed = new SourceCatalogDeclaration(deployment, "paimon",
-                Map.of("metastore", "pangrova", "warehouse", "s3://other"), Set.of("tenant"));
+                Map.of("type", "meta", "warehouse", "s3://other"), Set.of("tenant"));
         assertThat(placement.catalogPolicy().qualifies(changed, publication(root))).isFalse();
         assertRecoveryAuthority(declaration, publication(root), publication(otherRoot), changed,
                 role);

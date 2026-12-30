@@ -854,6 +854,19 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
         }
     }
 
+    /** Seal a Meta DDL descriptor against the actual installed connector inventory before any publication. */
+    @org.pangrova.common.api.annotation.Internal
+    public CatalogDescriptor sealInstalledConnectorForPublication(CatalogDescriptor descriptor) {
+        if (descriptor.type() != CatalogType.CONNECTOR || connectorHandleFactory == null) {
+            throw new IllegalStateException("Catalog publication requires its installed connector role");
+        }
+        var sealed = connectorHandleFactory.sealForPublication(descriptor);
+        if (sealed.storageContract() == null || !descriptor.withStorageContract(sealed.storageContract()).equals(sealed)) {
+            throw new IllegalStateException("Catalog publication changed its original descriptor or has no storage owner");
+        }
+        return sealed;
+    }
+
     private CatalogDescriptor sealForPublication(CatalogDescriptor descriptor) {
         if (descriptor.type() == CatalogType.CONNECTOR && connectorHandleFactory != null) {
             return connectorHandleFactory.sealForPublication(descriptor);

@@ -192,7 +192,7 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
         var seed = new PaimonInitialSchema(root.schemaFingerprint(), uri, json, Sha256Digests.sha256Hex(json));
         String scheme = profile.type() == StorageType.S3 ? "s3" : "oss";
         String prefix = "native.storage." + scheme + ".";
-        var config = Map.of("warehouse", scheme + "://bucket/root", "metastore", "pangrova",
+        var config = Map.of("warehouse", scheme + "://bucket/root", "type", "meta",
                 prefix + "endpoint", profile.endpoint(), prefix + "region", profile.region(),
                 prefix + "tls-enabled", "true", prefix + "path-style-access", "false",
                 prefix + "access-key", "fixture", prefix + "secret-key", "secret");

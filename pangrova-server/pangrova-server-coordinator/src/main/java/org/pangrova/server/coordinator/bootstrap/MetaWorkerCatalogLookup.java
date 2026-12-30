@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.metadata.ManagedPaimonCatalogProperties;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
@@ -51,7 +52,7 @@ record MetaWorkerCatalogLookup(CoordinatorMetaRuntime runtime, MetaCatalogDeploy
     static boolean paimonReferences(CatalogDescriptor descriptor, Optional<PaimonOriginalSdkWriteDeployment> role) {
         if (role.isEmpty() || descriptor.storageContract() == null
                 || !MetaCatalogDeploymentProjection.managedPaimon(descriptor)
-                || !"pangrova".equals(descriptor.properties().get("metastore"))
+                || !ManagedPaimonCatalogProperties.usesMeta(descriptor.properties())
                 || !unresolvedCredentials(descriptor.properties()) || !referencesOnly(descriptor)) return false;
         CatalogStorageRoutingContract.validateRaw(descriptor.storageContract(), descriptor.properties());
         var binding = CatalogExecutionBindingFactory.from(descriptor);

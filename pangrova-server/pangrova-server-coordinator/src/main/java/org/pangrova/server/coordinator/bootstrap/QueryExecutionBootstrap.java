@@ -344,7 +344,8 @@ final class QueryExecutionBootstrap {
             }
             tasks.put(ShowSchemasStatement.class, managedSchemas(authority, metaCatalogProjection));
             tasks.put(ShowTablesStatement.class, managedTables(authority, metaCatalogProjection));
-            var publication = new MetaCatalogPublicationTask(authority, metaCatalogProjection);
+            var publication = new MetaCatalogPublicationTask(authority, metaCatalogProjection,
+                    Optional.ofNullable(metadataBootstrap).map(MetadataBootstrap::catalogRegistry));
             tasks.put(org.pangrova.parser.api.ast.CreateCatalogStatement.class, publication);
             tasks.put(org.pangrova.parser.api.ast.statement.AlterCatalogStatement.class, publication);
             tasks.put(org.pangrova.parser.api.ast.statement.DropCatalogStatement.class, publication);

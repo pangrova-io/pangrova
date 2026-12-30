@@ -248,7 +248,7 @@ class PaimonFixedAppendDraftTest {
     private static void requireRetainedOwner(PaimonAppendSelection selected) throws Exception {
         var declaration = new org.pangrova.connector.api.metadata.SourceCatalogDeclaration(
                 selected.root().deployment(), "paimon",
-                java.util.Map.of("warehouse", "s3://bucket/warehouse", "metastore", "pangrova",
+                java.util.Map.of("warehouse", "s3://bucket/warehouse", "type", "meta",
                         "native.storage.s3.endpoint", "https://storage.example", "native.storage.s3.region", "region",
                         "native.storage.s3.path-style-access", "false", "native.storage.s3.tls-enabled", "true",
                         "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "secret"),

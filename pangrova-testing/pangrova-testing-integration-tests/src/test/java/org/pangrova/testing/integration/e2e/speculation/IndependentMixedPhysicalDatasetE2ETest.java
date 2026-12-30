@@ -534,7 +534,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
             URI endpoint, StaticCredentialsProvider credentials) throws Exception {
         String configuration = switch (connector) {
             case "iceberg" -> "'connector'='iceberg','type'='meta',";
-            case "paimon" -> "'connector'='paimon','metastore'='pangrova',";
+            case "paimon" -> "'connector'='paimon','type'='meta',";
             default -> throw new IllegalArgumentException("Unrecognized publication format " + connector);
         };
         String warehouse = "lake".equals(name) ? "warehouse" : name;

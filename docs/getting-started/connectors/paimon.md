@@ -119,7 +119,7 @@ A newly accepted Paimon table exposes its schema and zero rows before its first 
 
 ## Fixed-bucket append with separate compaction
 
-In a versioned S3 catalog with `metastore=pangrova`, enroll the signed
+In a versioned S3 catalog with `type=meta`, enroll the signed
 Paimon write role and the ordinary Paimon compaction workers. Specify a
 positive bucket count, an explicit bucket key and `write-only=true` for
 an unpartitioned Parquet table without a primary key.
@@ -272,7 +272,7 @@ with the current snapshot to inspect the physical file and record counts.
 
 ## Inserting into a managed LOOKUP table
 
-In a versioned S3 catalog with `metastore=pangrova`, use the signed
+In a versioned S3 catalog with `type=meta`, use the signed
 Paimon write role and the usual table creation and insert permissions.
 Declare the fixed primary key and all four options shown below to separate
 the level-zero writer from background compaction.
@@ -387,7 +387,7 @@ permission to create a dynamic table or ingest new rows.
 
 ## Write-only fixed primary keys
 
-In a versioned S3 catalog with `metastore=pangrova`, register the signed
+In a versioned S3 catalog with `type=meta`, register the signed
 Paimon write role and the catalog's independent
 [merge-on-write compaction role](../../configuration/coordinator.md).
 The following declaration explicitly separates ingestion from visibility.
@@ -459,7 +459,7 @@ WITH (
 ```
 
 For reads of ordinary append-only tables in a versioned S3 warehouse enrolled in Pangrova’s
-authoritative Paimon catalog, use `metastore=pangrova`, the literal
+authoritative Paimon catalog, use `type=meta`, the literal
 `s3://` warehouse, and the deployment’s `native.storage.s3.*` settings.
 The first accepted main-branch append publishes the first physical snapshot. An ordinary
 `SELECT` reads the selected committed snapshot. `FOR VERSION AS OF` reads the

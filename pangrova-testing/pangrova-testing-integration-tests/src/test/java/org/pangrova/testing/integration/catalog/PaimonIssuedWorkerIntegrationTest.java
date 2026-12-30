@@ -595,7 +595,7 @@ public class PaimonIssuedWorkerIntegrationTest {
     private static void primaryKeyGenerations(DataSource db, Path scratch, Map<String, String> properties,
             java.util.function.IntSupplier providerRequests) throws Exception {
         var serving = new java.util.HashMap<>(properties);
-        serving.put("metastore", "pangrova");
+        serving.put("type", "meta");
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
                 serving, "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
@@ -904,7 +904,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             java.util.function.IntSupplier providerRequests, boolean dispatch, int successorTasks)
             throws Exception {
         var serving = new java.util.HashMap<>(properties);
-        serving.put("metastore", "pangrova");
+        serving.put("type", "meta");
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
                 serving, "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);

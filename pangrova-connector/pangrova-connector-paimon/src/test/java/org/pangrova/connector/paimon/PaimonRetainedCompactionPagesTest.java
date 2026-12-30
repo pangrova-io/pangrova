@@ -119,7 +119,7 @@ class PaimonRetainedCompactionPagesTest {
                             PaimonAcceptedRequestKind.APPEND),
                     new PaimonInitialSchema(root.schemaFingerprint(), uri + "/schema/schema-0",
                             json, Sha256Digests.sha256Hex(json)),
-                    new SourceCatalogDeclaration(deploy, "paimon", Map.of("metastore", "pangrova"),
+                    new SourceCatalogDeclaration(deploy, "paimon", Map.of("type", "meta"),
                             Set.of(root.tenant())));
             verifyServingStatistics(new PaimonAcceptedRequest(firstPublished, first.proposal(),
                     PaimonAcceptedRequestKind.APPEND), admission.source(),
@@ -420,7 +420,7 @@ class PaimonRetainedCompactionPagesTest {
         long bytes = files.stream().mapToLong(CatalogObjectMembership.Receipt::bytes).sum();
         var receipts = captured.receipts();
         var declaration = new SourceCatalogDeclaration(publication.root().deployment(), "paimon",
-                Map.of("metastore", "pangrova", "warehouse", "s3://bucket/root"), Set.of(publication.root().tenant()));
+                Map.of("type", "meta", "warehouse", "s3://bucket/root"), Set.of(publication.root().tenant()));
         var expected = new java.util.ArrayList<PaimonRetainedFileRead.Candidate>();
         var members = publication.sdkMembers(start -> receipts.subList(start, Math.min(start + 5, receipts.size())),
                 () -> {});

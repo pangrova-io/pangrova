@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.api.metadata.ManagedPaimonCatalogProperties;
 import org.pangrova.connector.paimon.enums.PaimonRetainedCompactionCohort;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
@@ -82,8 +83,8 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
         }
         this.host = DraftBudget.host(fileLimit, spoolLimit);
         this.providers = Objects.requireNonNull(providers);
-        if (!"paimon".equals(declaration.provider()) || !"pangrova".equals(resolved.get("metastore"))
-                || !"pangrova".equals(declaration.properties().get("metastore"))) {
+        if (!"paimon".equals(declaration.provider()) || !ManagedPaimonCatalogProperties.usesMeta(resolved)
+                || !ManagedPaimonCatalogProperties.usesMeta(declaration.properties())) {
             throw new IllegalArgumentException("Expected an enrolled Paimon catalog declaration");
         }
         var installed = new PaimonConnectorFactory().storageContract();
@@ -119,7 +120,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
         var binding = work.catalog();
         var plan = work.attempt().plan();
         var grant = request.getResourceGrant();
-        return "paimon".equals(declaration.provider()) && "pangrova".equals(declaration.properties().get("metastore"))
+        return "paimon".equals(declaration.provider()) && ManagedPaimonCatalogProperties.usesMeta(declaration.properties())
                 && declaration.provider().equals(binding.getConnectorProvider())
                 && target.catalog().equals(binding.getCatalogName())
                 && target.incarnation().equals(binding.getCatalogIncarnationId())

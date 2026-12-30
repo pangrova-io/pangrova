@@ -197,7 +197,9 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
     @Override
     public CatalogDescriptor sealForPublication(CatalogDescriptor descriptor) {
         resolveFactory(descriptor.provider());
-        return descriptor.withStorageContract(installedStorageContract(descriptor));
+        var installed = installedStorageContract(descriptor);
+        CatalogStorageRoutingContract.validateRaw(installed, descriptor.properties());
+        return descriptor.withStorageContract(installed);
     }
 
     private ConnectorStorageContract installedStorageContract(CatalogDescriptor descriptor) {

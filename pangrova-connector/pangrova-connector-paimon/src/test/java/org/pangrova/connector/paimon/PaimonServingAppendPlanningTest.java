@@ -236,7 +236,7 @@ class PaimonServingAppendPlanningTest {
     static PaimonServingCatalog.Initial initial(Map<String, String> options) {
         var uuid = UUID.randomUUID();
         String location = "s3://fixture-bucket/warehouse/pg-" + uuid;
-        var properties = Map.of("warehouse", "s3://fixture-bucket/warehouse", "metastore", "pangrova",
+        var properties = Map.of("warehouse", "s3://fixture-bucket/warehouse", "type", "meta",
                 "native.storage.s3.endpoint", "https://fixture.invalid", "native.storage.s3.region", "us-west-1",
                 "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
                 "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture");

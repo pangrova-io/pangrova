@@ -62,8 +62,13 @@ public final class CatalogConfigPublication {
                 properties, original.comment(), original.allowedTenants(), original.incarnationId(),
                 Math.incrementExact(original.revision()), original.deploymentUse(), original.storageContract());
         if (entry.nativeOwner().isPresent() && entry.nativeOwner().get().internalMetaManaged()
-                != CatalogDescriptorMaterializer.selectsMetaCatalogType(properties)) {
+                != CatalogDescriptorMaterializer.selectsMetaCatalogType(original.provider(), properties)) {
             throw new IllegalArgumentException("Catalog alteration cannot change the native format owner");
+        }
+        if (original.storageContract() != null) {
+            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.validateRaw(original.storageContract(), properties);
+        } else if (entry.nativeOwner().filter(CatalogCellVerifier.NativeFormatOwner::internalMetaManaged).isPresent()) {
+            throw new IllegalArgumentException("Managed catalog has no sealed storage owner");
         }
         publish(next, entry.nativeOwner(), Optional.of(commitment), request, coordinator, provider);
     }
@@ -76,7 +81,10 @@ public final class CatalogConfigPublication {
         }
         Optional<CatalogCellVerifier.NativeFormatOwner> owner = Optional.empty();
         if ("iceberg".equals(descriptor.provider()) || "paimon".equals(descriptor.provider())) {
-            boolean managed = CatalogDescriptorMaterializer.selectsMetaCatalogType(descriptor.properties());
+            boolean managed = CatalogDescriptorMaterializer.selectsMetaCatalogType(descriptor.provider(), descriptor.properties());
+            if (managed && descriptor.storageContract() == null) {
+                throw new IllegalArgumentException("Managed catalog requires its installed storage owner");
+            }
             owner = Optional.of(new CatalogCellVerifier.NativeFormatOwner(managed, managed
                     ? com.google.protobuf.ByteString.copyFromUtf8(descriptor.incarnationId())
                     : com.google.protobuf.ByteString.EMPTY));

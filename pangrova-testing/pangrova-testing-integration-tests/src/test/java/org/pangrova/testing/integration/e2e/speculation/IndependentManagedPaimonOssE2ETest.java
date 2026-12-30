@@ -126,7 +126,7 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
 
     private static ObjectLocation declareCatalog(IndependentLocalProcesses processes, String endpoint, boolean scalar)
             throws Exception {
-        processes.command("CREATE CATALOG lake WITH ('connector'='paimon','metastore'='pangrova',"
+        processes.command("CREATE CATALOG lake WITH ('connector'='paimon','type'='meta',"
                 + "'warehouse'='" + WAREHOUSE + "',"
                 + "'native.storage.oss.endpoint'='" + endpoint + "','native.storage.oss.region'='cn-hangzhou',"
                 + "'native.storage.oss.path-style-access'='true','native.storage.oss.tls-enabled'='true',"

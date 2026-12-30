@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.metadata.ManagedPaimonCatalogProperties;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
@@ -500,7 +501,7 @@ final class TrainingDatasetSourceRetention {
         if (!ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())
                 || descriptor.deploymentUse()
                         != org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING
-                || !"pangrova".equals(properties.get("metastore"))
+                || !ManagedPaimonCatalogProperties.usesMeta(properties)
                 || !properties.getOrDefault("warehouse", "").startsWith("s3://")) {
             throw new IllegalStateException("Serving Paimon Dataset inputs require the enrolled S3 catalog");
         }
