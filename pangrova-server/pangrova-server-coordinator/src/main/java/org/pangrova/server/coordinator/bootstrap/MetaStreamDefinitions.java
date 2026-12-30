@@ -18,6 +18,7 @@ import org.pangrova.metastore.client.StreamDefinitionClient.Scope;
 import org.pangrova.metastore.client.StreamDefinitionClient.Table;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.streaming.api.checkpoint.StreamDefinition;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.StreamStateStore;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
@@ -27,15 +28,13 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
-import java.util.TreeMap;
 import java.util.UUID;
 
 /** The metadata task owns this instance and its one authenticated statement budget. */
 final class MetaStreamDefinitions implements StreamStateStore {
     private static final int MAX_BYTES = 1024 * 1024;
-    private static final String PREFIX = "stream:";
+    private static final String PREFIX = StreamDefinition.CHECKPOINT_PREFIX;
     private final StatementExecutionContext context;
     private final MetaQueryJournalPublisher.InitialQueryEvent binding;
     private final CoordinatorMetaCatalogAuthority.Access access;
@@ -94,35 +93,6 @@ final class MetaStreamDefinitions implements StreamStateStore {
         return UUID.fromString(value.substring(PREFIX.length()));
     }
 
-    private record Original(int version, String tenant, String owner, String name, UUID checkpoint,
-                            String target, String provider, String format,
-                            Map<String, String> source, Map<String, String> properties) {
-        static Original from(StreamState state) {
-            return new Original(1, state.tenantId(), state.creatorIdentity(), state.streamName(),
-                    MetaStreamDefinitions.checkpoint(state), state.targetTable(), state.sourceProvider(),
-                    state.sourceFormat(), new TreeMap<>(state.sourceProperties()),
-                    new TreeMap<>(state.streamProperties()));
-        }
-
-        StreamState materialize(Scope scope, Definition row) throws IOException {
-            if (version != 1 || !scope.tenant().equals(tenant) || !scope.principal().equals(owner)
-                    || !row.name().equals(name) || !row.checkpoint().equals(checkpoint)) {
-                throw new IOException("Changed stream identity");
-            }
-            var lifecycle = row.suspended() ? StreamLifecycleState.SUSPENDED : StreamLifecycleState.RUNNING;
-            var state = StreamState.builder().streamName(name).tenantId(tenant).creatorIdentity(owner)
-                    .checkpointId(PREFIX + checkpoint).targetTable(target).sourceProvider(provider)
-                    .sourceFormat(format).sourceProperties(source).streamProperties(properties)
-                    .schemaVersion(version).createdAt(row.created()).updatedAt(row.updated())
-                    .epoch(row.epoch()).lifecycleState(lifecycle).coordinatorId("").build();
-            if (!row.table().equals(MetaStreamDefinitions.target(state))) {
-                throw new IOException("Changed stream target");
-            }
-            state.batchOffsetsPerPartition();
-            return state;
-        }
-    }
-
     static StreamState readOriginal(Scope scope, Definition row, MetaSourceObjects store,
             org.pangrova.metastore.client.MetaCallDeadline workflow, Runnable requireLive) throws IOException {
         String path = store.location().requireRevisionPath(store.provider().storageType(), row.original());
@@ -133,7 +103,20 @@ final class MetaStreamDefinitions implements StreamStateStore {
         }
         var bytes = store.read(row.original(), row.digest(), MAX_BYTES,
                 workflow, requireLive);
-        return JsonMapperFactory.shared().readValue(bytes, Original.class).materialize(scope, row);
+        return decodeOriginal(scope, row, bytes);
+    }
+
+    static StreamState decodeOriginal(Scope scope, Definition row, byte[] bytes) throws IOException {
+        var definition = JsonMapperFactory.shared().readValue(bytes, StreamDefinition.class);
+        if (definition.version() != StreamDefinition.VERSION || !scope.tenant().equals(definition.tenant())
+                || !scope.principal().equals(definition.owner()) || !row.name().equals(definition.name())
+                || !row.checkpoint().equals(definition.checkpoint())) {
+            throw new IOException("Changed stream identity");
+        }
+        var state = definition.materialize(row.suspended(), row.epoch(), row.created(), row.updated());
+        if (!row.table().equals(target(state))) throw new IOException("Changed stream target");
+        state.batchOffsetsPerPartition();
+        return state;
     }
 
     private List<StreamState> read(Optional<String> name) {
@@ -184,7 +167,8 @@ final class MetaStreamDefinitions implements StreamStateStore {
                     .orElseThrow(() -> new IOException("Missing definition provider identity"));
             var workflow = access.workflow();
             var actor = provider.requireProviderActor(provider.currentProviderActor(deadline, workflow), workflow);
-            byte[] bytes = JsonMapperFactory.writer().writeValueAsBytes(Original.from(state));
+            byte[] bytes = JsonMapperFactory.writer().writeValueAsBytes(
+                    StreamDefinition.from(state, checkpoint(state)));
             String digest = Sha256Digests.sha256Hex(bytes);
             String path = tenantRoot(scope.tenant()) + Sha256Digests.sha256Hex(context.queryId())
                     + "/" + digest + ".json";
