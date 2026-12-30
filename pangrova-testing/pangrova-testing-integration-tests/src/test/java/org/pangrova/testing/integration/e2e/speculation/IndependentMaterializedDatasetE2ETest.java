@@ -137,12 +137,12 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
                     assertThat(nonempty.sourceVersions()).extracting(DatasetVersionStatus.SourceVersion::snapshot)
                             .containsExactly(Long.toString(newSnapshot));
 
-                    assertThat(readLeaseCount(processes, emptyId)).isZero();
+                    assertThat(processes.datasetEvidence(dataset, emptyId.version(), source, "").reads()).isZero();
                     byte[] ipc = datasets.emptyArrowSchemaStream(empty);
                     assertThat(datasets.emptyArrowSchemaStream(empty)).containsExactly(ipc);
                     emptyNativeWire(processes, empty.jobId(), oldSnapshot, empty.schemaSha256(), ipc);
                     Schema emptySchema = readEmptySchema(ipc, columns);
-                    assertThat(readLeaseCount(processes, emptyId)).isZero();
+                    assertThat(processes.datasetEvidence(dataset, emptyId.version(), source, "").reads()).isZero();
 
                     // The same frozen logical query at the newer retained snapshot has one row.
                     // Use the original public range admission and actual Native Flight return stream.
@@ -201,21 +201,19 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
         processes.query("ALTER TRAINING DATASET " + dataset + " PUBLISH VERSION " + version, FLIGHT);
     }
 
-    private static long readLeaseCount(IndependentLocalProcesses processes, DatasetVersionId id) throws Exception {
-        try (var c = processes.metadataDataSource().getConnection(); var q = c.prepareStatement("""
-                SELECT COUNT(*) FROM training_dataset_read_leases
-                WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
-                """)) {
-            q.setString(1, ProcessSecurityAuthority.TENANT);
-            q.setString(2, id.catalog());
-            q.setString(3, id.schema());
-            q.setString(4, id.name());
-            q.setLong(5, id.version());
-            try (var rows = q.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                return rows.getLong(1);
-            }
-        }
+    static TaskReport nativeReport(ProcessMetaAuthority.NativeCompletion receipt, String job) throws Exception {
+        var report = TaskReport.parseFrom(receipt.report());
+        assertThat(report.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE);
+        var attempt = report.getAttempt();
+        assertThat(attempt.toByteArray()).containsExactly(receipt.attempt());
+        assertThat(attempt.getStageId()).isEqualTo(receipt.stage());
+        assertThat(attempt.getPartitionId()).isEqualTo(receipt.partition());
+        assertThat(attempt.hasWorkerExecutionIdentity()).isTrue();
+        assertThat(attempt.getFencingToken()).isPositive();
+        assertThat(report.hasArtifactWork()).isTrue();
+        assertThat(report.getArtifactWork().getJobId()).isEqualTo(job);
+        assertThat(report.getArtifactWork().getFencingToken()).isEqualTo(attempt.getFencingToken());
+        return report;
     }
 
     /** Match all independently completed terminal attempts to the wire identity exposed by the version endpoint. */
@@ -223,37 +221,23 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
             String logicalSha, byte[] ipc) throws Exception {
         String wireSha = Sha256Digests.sha256Hex(ipc);
         int pages = 0;
-        try (var c = processes.metadataDataSource().getConnection(); var q = c.prepareStatement("""
-                SELECT report_bytes,report_sha256,stage_id,partition_id
-                FROM artifact_build_pages WHERE tenant_id=? AND job_id=? AND page_kind='RELATIONAL_PARTITION'
-                    AND state='SUCCEEDED' ORDER BY stage_id,partition_id
-                """)) {
-            q.setString(1, ProcessSecurityAuthority.TENANT);
-            q.setString(2, job);
-            try (var rows = q.executeQuery()) {
-                while (rows.next()) {
-                    byte[] bytes = rows.getBytes("report_bytes");
-                    assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(rows.getString("report_sha256"));
-                    var report = TaskReport.parseFrom(bytes);
-                    assertThat(report.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE);
-                    assertThat(report.getAttempt().getStageId()).isEqualTo(rows.getInt("stage_id"));
-                    assertThat(report.getAttempt().getPartitionId()).isEqualTo(rows.getInt("partition_id"));
-                    var work = report.getArtifactWork();
-                    assertThat(work.getSourceSnapshot()).isEqualTo(Long.toString(snapshot));
-                    assertThat(HexFormat.of().formatHex(work.getTabularOutputSchemaSha256().toByteArray()))
-                            .isEqualTo(logicalSha);
-                    assertThat(HexFormat.of().formatHex(work.getTabularArrowSchemaIpcSha256().toByteArray()))
-                            .isEqualTo(wireSha);
-                    if (pages++ == 0) {
-                        assertThat(rows.getInt("partition_id")).isZero();
-                        assertThat(work.getTabularArrowSchemaIpc().toByteArray()).containsExactly(ipc);
-                    } else {
-                        assertThat(work.getTabularArrowSchemaIpc().isEmpty()).isTrue();
-                    }
-                    assertThat(work.getOutputsCount()).isOne();
-                    assertThat(work.getOutputs(0).getRowCount()).isZero();
-                }
+        var authority = processes.stageAuthority();
+        var reports = authority.meta().generationReports(authority.coordinator(), job);
+        for (var receipt : reports) {
+            var work = nativeReport(receipt, job).getArtifactWork();
+            assertThat(work.getSourceSnapshot()).isEqualTo(Long.toString(snapshot));
+            assertThat(HexFormat.of().formatHex(work.getTabularOutputSchemaSha256().toByteArray()))
+                    .isEqualTo(logicalSha);
+            assertThat(HexFormat.of().formatHex(work.getTabularArrowSchemaIpcSha256().toByteArray()))
+                    .isEqualTo(wireSha);
+            if (pages++ == 0) {
+                assertThat(receipt.partition()).isZero();
+                assertThat(work.getTabularArrowSchemaIpc().toByteArray()).containsExactly(ipc);
+            } else {
+                assertThat(work.getTabularArrowSchemaIpc().isEmpty()).isTrue();
             }
+            assertThat(work.getOutputsCount()).isOne();
+            assertThat(work.getOutputs(0).getRowCount()).isZero();
         }
         assertThat(pages).isPositive();
     }
@@ -290,17 +274,19 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
         Files.createFile(directory.resolve(kind + ".consumed"));
         await("real Worker materialized drain " + kind).atMost(MaterializedDatasetQualificationMain.TIMEOUT)
                 .until(() -> Files.isRegularFile(directory.resolve(kind + ".drained")));
-        try (var c = processes.metadataDataSource().getConnection(); var query = c.prepareStatement("""
-                SELECT state,read_purpose,manifest_sha256 FROM training_dataset_read_leases WHERE read_id=?
-                """)) {
-            query.setString(1, opened.readId());
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo("DRAINED");
-                assertThat(rows.getString(2)).isEqualTo("MATERIALIZED_QUALIFICATION");
-                assertThat(rows.getString(3)).isEqualTo(opened.range().manifestSha256());
-                assertThat(rows.next()).isFalse();
-            }
+        var drained = JsonMapperFactory.shared().readValue(directory.resolve(kind + ".drained").toFile(),
+                MaterializedDatasetQualificationMain.DrainedRead.class);
+        assertThat(drained.readId()).isEqualTo(opened.readId());
+        assertThat(drained.manifest()).isEqualTo(opened.range().manifestSha256());
+        assertThat(drained.strategy()).isEqualTo("MATERIALIZED");
+        assertThat(drained.privateVector()).isTrue();
+        assertThat(drained.sources()).isNotEmpty().doesNotHaveDuplicates();
+        var range = opened.range();
+        String dataset = String.join(".", range.catalog(), range.schema(), range.name());
+        for (var source : drained.sources()) {
+            var evidence = processes.datasetEvidence(dataset, range.version(), source, opened.readId());
+            assertThat(evidence.held()).isTrue();
+            assertThat(evidence.drained()).isTrue();
         }
         return new Read(opened.range().manifestSha256(), List.copyOf(values));
     }

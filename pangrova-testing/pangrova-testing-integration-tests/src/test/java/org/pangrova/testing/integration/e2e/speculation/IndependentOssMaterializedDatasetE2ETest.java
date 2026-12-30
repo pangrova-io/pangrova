@@ -10,6 +10,8 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
@@ -22,6 +24,7 @@ import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -31,7 +34,7 @@ import static org.awaitility.Awaitility.await;
 
 /**
  * Isolated OSS-linked Release Worker qualification: real Native execution,
- * official SDK signatures, versioned HTTPS fixture and PostgreSQL authority.
+ * official SDK signatures, versioned HTTPS fixture and the published MetaServer generation.
  * This test is not a public OSS source or cloud qualification.
  */
 @E2ETest
@@ -123,13 +126,13 @@ class IndependentOssMaterializedDatasetE2ETest extends ContainerTestBase {
         processes.command("CREATE SCHEMA IF NOT EXISTS " + DESTINATION + ".default", FLIGHT);
     }
 
-    private static MaterializedDatasetQualificationMain.Publication awaitPublication(Path directory)
+    private static MaterializedDatasetQualificationMain.MixedPublication awaitPublication(Path directory)
             throws Exception {
         Path receipt = directory.resolve("published.json");
         await("actual OSS Native ordered generation").atMost(MaterializedDatasetQualificationMain.TIMEOUT)
                 .until(() -> Files.isRegularFile(receipt));
         var publication = JsonMapperFactory.shared().readValue(receipt.toFile(),
-                MaterializedDatasetQualificationMain.Publication.class);
+                MaterializedDatasetQualificationMain.MixedPublication.class);
         assertThat(publication.rows()).isEqualTo(4);
         return publication;
     }
@@ -137,40 +140,40 @@ class IndependentOssMaterializedDatasetE2ETest extends ContainerTestBase {
     private record Output(String path, String key, String version) {}
 
     private static List<Output> originals(IndependentLocalProcesses processes,
-            MaterializedDatasetQualificationMain.Publication publication, OssVersionedObjectFixture wire)
+            MaterializedDatasetQualificationMain.MixedPublication publication, OssVersionedObjectFixture wire)
             throws Exception {
         List<Output> outputs = new ArrayList<>();
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT o.opaque_uri,o.exact_revision_key,o.exact_revision_version,o.size_bytes,
-                            o.checksum_sha256,o.exact_revision_provider,o.s3_version_id
-                        FROM training_dataset_lifecycle d
-                        JOIN artifact_build_outputs o USING(tenant_id,job_id)
-                        WHERE d.tenant_id=? AND d.catalog_name=? AND d.dataset_name=? AND d.version=1
-                            AND d.manifest_sha256=? AND d.state='PUBLISHED'
-                            AND o.object_role='TABULAR_DATA'
-                        ORDER BY o.page_id,o.object_ordinal
-                        """)) {
-            statement.setString(1, ProcessSecurityAuthority.TENANT);
-            statement.setString(2, DESTINATION);
-            statement.setString(3, MaterializedDatasetQualificationMain.DATASET);
-            statement.setString(4, publication.manifest());
-            try (var rows = statement.executeQuery()) {
-                while (rows.next()) {
-                    String key = rows.getString(2);
-                    String version = rows.getString(3);
-                    String path = "/" + BUCKET + "/" + key;
-                    assertThat(rows.getString(1)).isEqualTo("oss://" + BUCKET + "/" + key);
-                    assertThat(rows.getString(6)).isEqualTo("OSS");
-                    assertThat(rows.getString(7)).isNull();
-                    assertThat(wire.historicalObject(path, version)).contains(
-                            new OssVersionedObjectFixture.StoredObject(Math.toIntExact(rows.getLong(4)),
-                                    rows.getString(5)));
-                    outputs.add(new Output(path, key, version));
-                }
+        var authority = processes.stageAuthority();
+        long totalRows = 0;
+        for (var receipt : authority.meta().generationReports(authority.coordinator(), publication.job())) {
+            var work = IndependentMaterializedDatasetE2ETest.nativeReport(receipt, publication.job()).getArtifactWork();
+            assertThat(work.getStagingGeneration()).isEqualTo(publication.generation());
+            for (var object : work.getOutputsList()) {
+                if (!object.getObjectRole().equals("TABULAR_DATA")) continue;
+                assertThat(object.hasExactRevision()).isTrue();
+                var revision = object.getExactRevision();
+                assertThat(revision.getProvider()).isEqualTo(ExactObjectRevisionRef.Provider.PROVIDER_OSS);
+                assertThat(revision.getScopeSha256().size()).isEqualTo(32);
+                assertThat(revision.hasSizeBytes()).isTrue();
+                assertThat(revision.getSizeBytes()).isEqualTo(object.getSizeBytes());
+                assertThat(object.getS3VersionId()).isEmpty();
+                String key = revision.getObjectKey();
+                String version = revision.getVersionId();
+                assertThat(key).isNotBlank();
+                assertThat(version).isNotBlank();
+                String path = "/" + BUCKET + "/" + key;
+                assertThat(object.getOpaqueUri()).isEqualTo("oss://" + BUCKET + "/" + key);
+                assertThat(object.getChecksum().getAlgorithm()).isEqualTo(Checksum.Algorithm.ALGORITHM_SHA256);
+                assertThat(object.getChecksum().getDigest().size()).isEqualTo(32);
+                var sha = HexFormat.of().formatHex(object.getChecksum().getDigest().toByteArray());
+                assertThat(wire.historicalObject(path, version)).contains(
+                        new OssVersionedObjectFixture.StoredObject(Math.toIntExact(object.getSizeBytes()), sha));
+                totalRows = Math.addExact(totalRows, object.getRowCount());
+                outputs.add(new Output(path, key, version));
             }
         }
-        assertThat(outputs).isNotEmpty();
+        assertThat(totalRows).isEqualTo(publication.rows());
+        assertThat(outputs).isNotEmpty().doesNotHaveDuplicates();
         assertThat(wire.requests().stream().filter(request -> "NATIVE_OSS_PRESIGNED".equals(request.authorization())
                 && "PUT".equals(request.method()))).hasSize(outputs.size());
         return List.copyOf(outputs);
