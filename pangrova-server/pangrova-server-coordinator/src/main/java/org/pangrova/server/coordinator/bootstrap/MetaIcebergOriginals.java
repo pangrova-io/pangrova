@@ -1,7 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataObject;
@@ -23,7 +22,7 @@ import java.util.Map;
 import java.util.ServiceLoader;
 
 /** One authorized storage scope and one aggregate read budget for the original Iceberg metadata. */
-record MetaIcebergOriginals(ObjectLocation route, CoordinatorMetaCatalogAuthority.Access access,
+record MetaIcebergOriginals(String directory, ObjectLocation route, CoordinatorMetaCatalogAuthority.Access access,
         MetadataReceipt metadata) {
     static MetaIcebergOriginals open(Map<String, String> properties, SecretResolver secrets,
             CoordinatorMetaCatalogAuthority.Access access, Input input) {
@@ -33,27 +32,39 @@ record MetaIcebergOriginals(ObjectLocation route, CoordinatorMetaCatalogAuthorit
 
     static MetaIcebergOriginals open(Map<String, String> properties, SecretResolver secrets,
             CoordinatorMetaCatalogAuthority.Access access, String root, MetadataReceipt receipt) {
-        StorageObjectScope.directory("s3", properties.get("warehouse"), root);
-        StorageObjectScope.object("s3", root + "/metadata", receipt.uri());
-        var route = CatalogMetadataLocation.s3(properties, secrets, access.tenant(), root,
-                ExactSourceReadContract.ICEBERG_REVISION_PROFILE);
-        route.requireRevisionPath(StorageType.S3, receipt.revision());
-        return new MetaIcebergOriginals(route, access, receipt);
+        String scheme = StorageObjectScope.requireRemoteProvider(root).name().toLowerCase(java.util.Locale.ROOT);
+        String directory = StorageObjectScope.directory(scheme, properties.get("warehouse"), root);
+        StorageObjectScope.object(scheme, directory + "metadata", receipt.uri());
+        access.requireLive();
+        var route = CatalogMetadataLocation.managedIceberg(properties, secrets, access.tenant(), root,
+                ExactSourceReadContract.ICEBERG_REVISION_PROFILE, false);
+        requireReceipt(directory, route, receipt);
+        return new MetaIcebergOriginals(directory, route, access, receipt);
+    }
+
+    static void requireReceipt(String directory, ObjectLocation route, MetadataReceipt receipt) {
+        var provider = route.profile().type();
+        String relative = route.requireRevisionPath(provider, receipt.revision());
+        if (!receipt.uri().equals(directory + relative)) {
+            throw new CatalogBackendException("Managed Iceberg receipt differs from the selected object");
+        }
     }
 
     /** Observe only a fresh SDK output before publication. Previously committed parents always use exact receipts. */
     static MetadataObject capture(Map<String, String> properties, SecretResolver secrets,
             CoordinatorMetaCatalogAuthority.Access access, String root, String uri) {
-        var directory = StorageObjectScope.directory("s3", properties.get("warehouse"), root);
-        StorageObjectScope.object("s3", directory + "metadata", uri);
+        String scheme = StorageObjectScope.requireRemoteProvider(root).name().toLowerCase(java.util.Locale.ROOT);
+        var directory = StorageObjectScope.directory(scheme, properties.get("warehouse"), root);
+        StorageObjectScope.object(scheme, directory + "metadata", uri);
         var relative = uri.substring(directory.length());
-        var route = CatalogMetadataLocation.s3(properties, secrets, access.tenant(), root,
-                ExactSourceReadContract.ICEBERG_REVISION_PROFILE);
+        access.requireLive();
+        var route = CatalogMetadataLocation.managedIceberg(properties, secrets, access.tenant(), root,
+                ExactSourceReadContract.ICEBERG_REVISION_PROFILE, true);
         access.requireLive();
         try (var providers = ObjectStoreProviders.openExplicit(route.profile())) {
             var accessor = providers.accessor(route.profile());
             var revision = accessor.headExactVersion(route, relative);
-            if (!relative.equals(route.requireRevisionPath(StorageType.S3, revision))
+            if (!relative.equals(route.requireRevisionPath(route.profile().type(), revision))
                     || revision.sizeBytes() <= 0
                     || revision.sizeBytes() > ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES) {
                 throw new CatalogBackendException("Invalid new Iceberg metadata identity or size");
@@ -84,7 +95,7 @@ record MetaIcebergOriginals(ObjectLocation route, CoordinatorMetaCatalogAuthorit
     List<MetadataObject> read(List<MetadataReceipt> receipts) {
         long remaining = ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES;
         for (var receipt : receipts) {
-            route.requireRevisionPath(StorageType.S3, receipt.revision());
+            requireReceipt(directory, route, receipt);
             if (receipt.revision().sizeBytes() > remaining) {
                 throw new CatalogBackendException("Managed Iceberg metadata exceeds the read budget");
             }
