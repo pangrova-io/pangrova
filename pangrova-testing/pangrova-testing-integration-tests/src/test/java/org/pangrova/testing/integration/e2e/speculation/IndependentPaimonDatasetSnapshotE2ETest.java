@@ -74,6 +74,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             var endpoint = startVersionedMinio(minio);
             try {
                 processes.allowCatalog("lake", "db");
+                processes.enablePaimonMinio();
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 declarePaimonCatalog(processes, endpoint);
@@ -121,6 +122,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                     .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
                             AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
                 processes.allowCatalog("lake", "db");
+                processes.enablePaimonMinio();
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 declarePaimonCatalog(processes, endpoint);
@@ -296,6 +298,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             try {
                 processes.allowCatalog("lake", "db");
                 processes.allowCatalog("dataset_lance", "default");
+                processes.enablePaimonMinio();
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 processes.createSourceCatalog();
@@ -399,6 +402,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
                     .region(Region.US_EAST_1).credentialsProvider(credentials).build()) {
                 processes.allowCatalog("lake", "db");
+                processes.enablePaimonMinio();
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 declarePaimonCatalog(processes, endpoint);
@@ -477,11 +481,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
 
     static void declarePaimonCatalog(IndependentLocalProcesses processes, URI endpoint,
             String name, String prefix) throws Exception {
-        processes.command("CREATE CATALOG " + name + " WITH ('connector'='paimon','type'='meta',"
-                + "'warehouse'='s3://fixture-bucket/" + prefix + "','native.storage.s3.endpoint'='" + endpoint + "',"
-                + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
-                + "'native.storage.s3.tls-enabled'='false','native.storage.s3.access-key'='minioadmin',"
-                + "'native.storage.s3.secret-key'='minioadmin')", FLIGHT);
+        processes.declarePaimonFixture(PaimonQualificationCatalog.minio(name, prefix, endpoint));
     }
 
 
@@ -565,6 +565,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             var endpoint = startVersionedMinio(minio);
             try {
                 processes.allowCatalog("lake", "db");
+                processes.enablePaimonMinio();
                 processes.enableOrdinaryWriteReceipts();
                 if (!mixed) processes.enablePhysicalDatasetQualification();
                 processes.startCoordinatorAndFirstWorker();

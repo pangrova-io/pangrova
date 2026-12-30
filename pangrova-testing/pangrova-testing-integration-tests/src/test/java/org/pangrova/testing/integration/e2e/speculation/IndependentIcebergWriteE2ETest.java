@@ -164,7 +164,10 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                 configure.accept(processes);
                 processes.allowCatalog("lake", "db");
                 if (fleet == Fleet.INDEX || fleet == Fleet.RTREE) processes.configureIcebergScalarArtifacts();
-                if (mixed) processes.allowCatalog("keyed", "db");
+                if (mixed) {
+                    processes.allowCatalog("keyed", "db");
+                    processes.enablePaimonMinio();
+                }
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 declareCatalog(processes, endpoint);

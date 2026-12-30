@@ -364,6 +364,16 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
 
         public ExecutionAnchor anchor() { return anchor; }
 
+        /** A terminal Stage owns its GC decision; only its exact non-query lease can be reused. */
+        public void yieldStageParent(java.util.UUID importId) {
+            if (!anchor.executionId().equals("stage-import:" + Objects.requireNonNull(importId))) {
+                throw new IllegalArgumentException("Not the original reusable Stage parent");
+            }
+            if (closeStarted.compareAndSet(false, true) && !authority.yield(anchor)) {
+                throw new IllegalStateException("Original Stage lease could not be yielded");
+            }
+        }
+
         @Override public void close() {
             if (closeStarted.compareAndSet(false, true)) {
                 // One exact release attempt, never automatic retry or a new acquisition after an unknown result.

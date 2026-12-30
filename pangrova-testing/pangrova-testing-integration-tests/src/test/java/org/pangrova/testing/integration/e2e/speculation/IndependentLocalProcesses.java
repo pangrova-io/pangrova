@@ -125,6 +125,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private Path ordinaryOssCompactionCa;
     private Path ordinaryWriteTrustStore;
     private Path ordinaryS3Ca;
+    private boolean paimonMinio;
+    private final Map<String, org.pangrova.connector.api.metadata.SourceCatalogDeclaration> paimonInputs =
+            new java.util.HashMap<>();
     private Map<String, String> externalRegistrationEnvironment = Map.of();
     private Path originalOssBlobTrustCa;
     private record CoordinatorQualification(Class<?> launcher, String directoryProperty, Path directory,
@@ -876,7 +879,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var workerArgs = new ArrayList<String>();
         for (var sdk : formats) {
             var catalog = bindings.get(sdk);
-            var binding = catalogBinding(catalog.name());
+            var binding = sdk == SdkCompactionFixtureManifest.PAIMON
+                    ? catalogBinding(originalPaimonInput(catalog.name()).declaration()) : catalogBinding(catalog.name());
             declarations.put(sdk, binding);
             var cohort = org.pangrova.protocol.catalog.OriginalSdkWriteQualification.cohort(
                     binding, ProcessSecurityAuthority.TENANT);
@@ -2475,13 +2479,49 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return security.meta().lance(coordinatorId(), catalog, schema, table);
     }
 
+    void enablePaimonMinio() {
+        if (coordinator != null) throw new IllegalStateException("Install fixture credentials before role startup");
+        paimonMinio = true;
+    }
+
+    void declarePaimonFixture(PaimonQualificationCatalog catalog) throws Exception {
+        if (paimonInputs.containsKey(catalog.name()) || !paimonMinio
+                && catalog.properties().get("warehouse").startsWith("s3://")) {
+            throw new IllegalStateException("Missing Paimon fixture setup or duplicate intent");
+        }
+        command(catalog.sql(), org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS);
+        var accepted = security.meta().catalog(coordinatorId(), catalog.name());
+        paimonInputs.put(catalog.name(), catalog.expected(accepted));
+    }
+
+    /** Before enrollment the ordinary Worker endpoint must not disclose this deployment. */
+    ProcessPaimonCatalog originalPaimonInput(String name) throws IOException {
+        var expected = java.util.Objects.requireNonNull(paimonInputs.get(name), "Missing original CREATE input");
+        var current = security.meta().catalog(coordinatorId(), name);
+        if (!current.provider().equals(expected.provider())
+                || !current.incarnation().equals(expected.deployment().incarnation())
+                || current.revision() != expected.deployment().revision()) {
+            throw new IOException("The original Paimon catalog is no longer current");
+        }
+        return new ProcessPaimonCatalog(security.meta(), this::coordinatorId, expected);
+    }
+
     ProcessPaimonCatalog paimon(String name) throws IOException, InterruptedException {
-        return new ProcessPaimonCatalog(security.meta(), this::coordinatorId, sourceDeclaration(name));
+        var observed = sourceDeclaration(name);
+        var expected = originalPaimonInput(name);
+        if (!observed.equals(expected.declaration())) {
+            throw new IOException("Signed qualification does not match the actual Paimon deployment");
+        }
+        return new ProcessPaimonCatalog(security.meta(), this::coordinatorId, observed);
     }
 
     CatalogExecutionBinding catalogBinding(String name) throws IOException, InterruptedException {
-        var declaration = sourceDeclaration(name);
-        return CatalogExecutionBinding.newBuilder().setCatalogName(name)
+        return catalogBinding(sourceDeclaration(name));
+    }
+
+    private static CatalogExecutionBinding catalogBinding(
+            org.pangrova.connector.api.metadata.SourceCatalogDeclaration declaration) {
+        return CatalogExecutionBinding.newBuilder().setCatalogName(declaration.deployment().catalog())
                 .setCatalogIncarnationId(declaration.deployment().incarnation())
                 .setCatalogRevision(declaration.deployment().revision()).setConnectorProvider(declaration.provider())
                 .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint
@@ -3121,6 +3161,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 }
                 builder.environment().put("PANGROVA_NATIVE_S3_CA_BUNDLE", stageStorage.certificate().toString());
             }
+        }
+        if (paimonMinio && ("coordinator".equals(name) || name.startsWith(nodeName + "-worker-"))) {
+            builder.environment().put(PaimonQualificationCatalog.S3_ACCESS, "minioadmin");
+            builder.environment().put(PaimonQualificationCatalog.S3_SECRET, "minioadmin");
         }
         if (ordinaryS3Ca != null && ("coordinator".equals(name) || name.startsWith(nodeName + "-worker-"))) {
             if (stageStorage != null) throw new IllegalStateException("Conflicting S3 certificate owners");

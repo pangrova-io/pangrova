@@ -2221,7 +2221,7 @@ message GenerationAppendTarget {
   string tenant = 1;
   string query = 2;
   bytes proposal_sha256 = 3;
-  uint32 target_column = 4;
+  string target_column = 4;
 }
 message ReadGenerationRequest {
   ReadRoute route = 1;
@@ -2765,6 +2765,8 @@ message LanceBlobAcceptance {
   RaftLogId applied = 10;
   AnchorInstant observed_at = 11;
   AnchorInstant observation_expires_at = 12;
+  // The exact accepted immutable manifest, never the current head.
+  LanceClosedDataFile manifest = 13;
 }
 message ReadLanceBlobAcceptanceResponse {
   oneof result {

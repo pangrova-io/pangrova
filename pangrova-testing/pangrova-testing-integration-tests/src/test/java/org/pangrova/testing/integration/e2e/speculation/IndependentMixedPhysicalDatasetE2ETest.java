@@ -146,6 +146,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                             URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
                     return (initial ? firstWorker : secondWorker).port();
                 });
+                if (wholeCatalogs.containsValue("paimon")) processes.enablePaimonMinio();
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 processes.enrollOrdinaryWorkers();
@@ -532,19 +533,16 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
 
     private long publishWholeSource(IndependentLocalProcesses processes, String name, String connector,
             URI endpoint, StaticCredentialsProvider credentials) throws Exception {
-        String configuration = switch (connector) {
-            case "iceberg" -> "'connector'='iceberg','type'='meta',";
-            case "paimon" -> "'connector'='paimon','type'='meta',";
-            default -> throw new IllegalArgumentException("Unrecognized publication format " + connector);
-        };
         String warehouse = "lake".equals(name) ? "warehouse" : name;
-        processes.command("CREATE CATALOG " + name + " WITH (" + configuration + storage(warehouse, endpoint)
-                + ")", FLIGHT);
         if ("iceberg".equals(connector)) {
+            processes.command("CREATE CATALOG " + name + " WITH ('connector'='iceberg','type'='meta',"
+                    + storage(warehouse, endpoint) + ")", FLIGHT);
             var history = IndependentPhysicalDatasetE2ETest.publishForSql(processes, name, endpoint, credentials);
             assertThat(history.second()).isNotEqualTo(history.first());
             return history.first();
         }
+        if (!"paimon".equals(connector)) throw new IllegalArgumentException("Unexpected format " + connector);
+        processes.declarePaimonFixture(PaimonQualificationCatalog.minio(name, warehouse, endpoint));
         var history = IndependentPaimonDatasetSnapshotE2ETest.publishForSql(processes, name);
         assertThat(history.get(0).sdkRows()).containsExactly(7L);
         assertThat(history.get(1).sdkRows()).containsExactly(7L, 9L);

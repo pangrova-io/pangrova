@@ -130,7 +130,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 30, 33 -> history(command == 33);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
-                case 20, 21, 22, 23, 24, 25, 26, 27 -> files(command);
+                case 20, 21, 22, 23, 24, 25, 26, 27, 62 -> files(command);
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
@@ -189,7 +189,13 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             var actor = new SourceCoordinatorActor(member.getCertificateSha256().toByteArray(),
                     member.getEnrollmentRevision(), id.getCoordinatorId(), id.getIncarnation());
             var files = client.fileRegistryAuthority(source);
-            if (command == 24) {
+            if (command == 62) {
+                if (!member.hasMemberFence() || !member.getMemberFence().getIdentity().equals(id)) {
+                    throw new IOException("Missing original enrolled Stage observer");
+                }
+                new LivePublishedStage(client, execution, client.executionOwner(execution, member.getMemberFence(), 256),
+                        files.stageImports(), actor).observe(requests, replies, end, workflow);
+            } else if (command == 24) {
                 var store = client.tableMaintenance(source);
                 var key = java.util.UUID.fromString(requests.readUTF());
                 var encoded = requests.readBoolean()

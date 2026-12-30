@@ -49,6 +49,27 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
     }
 
     @Override
+    public Map<Integer, String> exactSnapshotFields(UUID tableUuid, String tableRoot, long snapshotId,
+            MetadataObject object) {
+        var metadata = original(tableUuid, tableRoot, object);
+        var snapshot = metadata.currentSnapshot();
+        if (snapshotId <= 0 || snapshot == null || snapshot.snapshotId() != snapshotId
+                || snapshot.schemaId() == null || snapshot.schemaId() != metadata.currentSchemaId()
+                || metadata.schema().columns().isEmpty()) {
+            throw new IllegalArgumentException("No exact current Iceberg snapshot schema");
+        }
+        var fields = new java.util.TreeMap<Integer, String>();
+        var names = new java.util.HashSet<String>();
+        for (var field : metadata.schema().columns()) {
+            if (field.fieldId() <= 0 || field.name().isBlank() || !names.add(field.name())
+                    || fields.putIfAbsent(field.fieldId(), field.name()) != null) {
+                throw new IllegalArgumentException("Incomplete native Iceberg field identity");
+            }
+        }
+        return Map.copyOf(fields);
+    }
+
+    @Override
     public RefreshDraft prepareRefresh(ConnectorReadSelection source, MetadataObject metadata,
             List<String> projection, String targetRoot) {
         if (!(source.handle() instanceof Declaration bound) || !bound.receipt().equals(metadata.receipt())

@@ -112,6 +112,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                     .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
                             AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
                 processes.allowCatalog("lake", "db");
+                processes.enablePaimonMinio();
                 processes.enableOrdinaryWriteReceipts();
                 if (scalar) processes.configureScalarArtifacts(INDEX_ROOT);
                 processes.startCoordinatorAndFirstWorker();
@@ -749,6 +750,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
             try {
                 processes.allowCatalog("lake", "db");
+                processes.enablePaimonMinio();
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
@@ -1027,7 +1029,9 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                     () -> sql.execute("INSERT INTO " + catalogName + ".db.unauthorized VALUES (1,11)"));
             assertThat(refusal.getMessage()).containsIgnoringCase("Paimon");
             var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "unauthorized"));
-            var catalog = processes.paimon(catalogName);
+            assertThatThrownBy(() -> processes.sourceDeclaration(catalogName))
+                    .isInstanceOf(java.io.IOException.class).hasMessageMatching("Exact catalog lookup failed (403|404)");
+            var catalog = processes.originalPaimonInput(catalogName);
             assertThat(catalog.initial(key)).isPresent();
             assertThat(catalog.select(key, OptionalLong.empty())).isEmpty();
         }

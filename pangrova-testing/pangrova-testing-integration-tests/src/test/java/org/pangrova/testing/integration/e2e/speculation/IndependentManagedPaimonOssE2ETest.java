@@ -126,13 +126,7 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
 
     private static ObjectLocation declareCatalog(IndependentLocalProcesses processes, String endpoint, boolean scalar)
             throws Exception {
-        processes.command("CREATE CATALOG lake WITH ('connector'='paimon','type'='meta',"
-                + "'warehouse'='" + WAREHOUSE + "',"
-                + "'native.storage.oss.endpoint'='" + endpoint + "','native.storage.oss.region'='cn-hangzhou',"
-                + "'native.storage.oss.path-style-access'='true','native.storage.oss.tls-enabled'='true',"
-                + (scalar ? "'native.storage.oss.sse-type'='AES256'," : "")
-                + "'native.storage.oss.access-key'='fixture','native.storage.oss.secret-key'='fixture')",
-                ResultProtocol.GRPC_TLS);
+        processes.declarePaimonFixture(PaimonQualificationCatalog.oss("lake", WAREHOUSE, endpoint, scalar));
         return ObjectLocation.forRoot("paimon-warehouse", StorageType.OSS, WAREHOUSE, endpoint, "cn-hangzhou",
                 Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
                 Map.of("path-style-access", "true"));
@@ -140,14 +134,14 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
 
     private static void verifyIndex(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Path root, ObjectLocation source) throws Exception {
+        var report = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, root, "lake");
+        assertThat(wire.currentObjects()).isEmpty();
+        processes.enrollPaimonCompaction("lake", report);
         var serving = processes.paimon("lake");
         var options = CatalogStorageRoutingContract.originalOssEncryptionOptions(serving.declaration().properties());
         assertThat(options).containsEntry("sse-type", "AES256").containsEntry("path-style-access", "true");
         var indexes = ObjectLocation.forRoot("scalar-index", StorageType.OSS, WAREHOUSE + "/indexes",
                 wire.endpoint(), "cn-hangzhou", Map.of(), options);
-        var report = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, root, "lake");
-        assertThat(wire.currentObjects()).isEmpty();
-        processes.enrollPaimonCompaction("lake", report);
         var keys = new java.util.HashMap<String, List<Long>>();
         var payloads = new ArrayList<Long>();
         long probe = 9L;
@@ -253,7 +247,6 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
 
     private static void exercise(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Path root, ObjectLocation location, boolean restart) throws Exception {
-        var serving = processes.paimon("lake");
         var refused = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, root, "lake");
         try (var connection = processes.openJdbc(); var sql = connection.createStatement();
                 var results = sql.executeQuery("SHOW TABLES IN lake.db")) {
@@ -261,6 +254,7 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         }
         assertThat(wire.currentObjects()).isEmpty();
         processes.enrollPaimonCompaction("lake", refused);
+        var serving = processes.paimon("lake");
         PaimonRetainedPublication first;
         PaimonRetainedPublication latest;
         OriginalData data;

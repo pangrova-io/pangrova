@@ -268,7 +268,7 @@ final class StageImportRuntime implements AutoCloseable {
             UUID candidate = selection.apply(manifest, owner);
             return reclaimDisplaced(role, manifest, candidate, actor, owner);
         } finally {
-            lease.close();
+            lease.yieldStageParent(importId);
         }
     }
 

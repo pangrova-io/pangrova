@@ -516,6 +516,29 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return new Shuffle(fence, event, evidence);
     }
 
+    @FunctionalInterface
+    interface HeldStageCheck {
+        void verify(org.pangrova.server.coordinator.bootstrap.MetaPublishedStageMember member) throws Exception;
+    }
+
+    /** Busy is reported only from a live parent read. A refused or uncertain proof is an error. */
+    synchronized boolean withPublishedStage(String coordinator, java.util.UUID id, String manifest,
+            org.pangrova.filesystem.api.object.ObjectLocation location, HeldStageCheck check) throws Exception {
+        commands.write(62); commands.writeUTF(coordinator); commands.writeUTF(id.toString());
+        commands.writeUTF(ProcessSecurityAuthority.TENANT); commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.flush();
+        if (!replies.readBoolean()) return false;
+        try {
+            var member = org.pangrova.server.coordinator.bootstrap.MetaPublishedStageMember.read(replies, id, manifest,
+                    ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER, location);
+            check.verify(member);
+        } finally {
+            commands.writeBoolean(true); commands.flush();
+            if (!replies.readBoolean()) throw new IOException("Original Stage observer did not yield");
+        }
+        return true;
+    }
+
     record OriginalWriteReceipt(String executionId, String fingerprint,
             org.pangrova.persistence.query.api.enums.WriteCommitState state,
             org.pangrova.protocol.meta.v1.SourceIntentKind sourceKind, java.util.UUID table,

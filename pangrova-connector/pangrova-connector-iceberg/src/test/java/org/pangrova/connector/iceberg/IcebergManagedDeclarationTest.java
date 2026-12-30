@@ -48,6 +48,20 @@ class IcebergManagedDeclarationTest {
             .findFirst().orElseThrow();
 
     @Test
+    void exactSnapshotFieldsRejectsEmptySiblingAndForeignTable() throws Exception {
+        var data = original(new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "payload", Types.StringType.get())));
+        assertThat(decoder.exactSnapshotFields(data.uuid(), data.root(), data.snapshot(), data.metadata()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(1, "id", 2, "payload"));
+        assertThatThrownBy(() -> decoder.exactSnapshotFields(data.uuid(), data.root(), data.snapshot(), data.initial()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> decoder.exactSnapshotFields(data.uuid(), data.root(), data.snapshot()+1, data.metadata()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> decoder.exactSnapshotFields(UUID.randomUUID(), data.root(), data.snapshot(), data.metadata()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void retainedCompactionParentRequiresTheExactWriteMarkersAndVersion() throws Exception {
         var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
         try (var catalog = new InMemoryCatalog()) {

@@ -203,7 +203,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         if (paimon.isPresent()) {
             var location = paimon.orElseThrow().location();
             var profile = location.profile();
-            var properties = Map.of("type", "meta", "metastore", "pangrova",
+            var properties = Map.of("type", "meta",
                     "warehouse", "s3://" + profile.bucket() + "/" + location.baseKey(),
                     "native.storage.s3.endpoint", profile.endpoint(),
                     "native.storage.s3.region", profile.region(),

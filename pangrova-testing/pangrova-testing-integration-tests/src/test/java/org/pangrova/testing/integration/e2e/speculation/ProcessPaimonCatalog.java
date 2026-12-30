@@ -93,7 +93,7 @@ record ProcessPaimonCatalog(ProcessMetaAuthority meta, Supplier<String> coordina
     List<TypedRow> rows(PaimonRetainedPublication proof) throws Exception {
         var source = original(proof);
         var rows = new ArrayList<TypedRow>();
-        new PaimonSdkCatalogFormat().read(source.request(), source.members().iterator(), declaration.properties(),
+        new PaimonSdkCatalogFormat().read(source.request(), source.members().iterator(), PaimonQualificationCatalog.sdkProperties(declaration.properties()),
                 selected -> {
                     if (!selected.equals(proof) || !source.equals(original(proof))) {
                         throw new IllegalStateException("Paimon read changed during exact scan");
@@ -147,7 +147,7 @@ record ProcessPaimonCatalog(ProcessMetaAuthority meta, Supplier<String> coordina
             long expected) throws IOException {
         var table = UUID.fromString(in.readUTF());
         var uri = in.readUTF();
-        var scope = new PaimonSdkCatalogFormat().scope(declaration.properties(), uri);
+        var scope = new PaimonSdkCatalogFormat().scope(PaimonQualificationCatalog.sdkProperties(declaration.properties()), uri);
         if (!Sha256Digests.equalSha256(Sha256Digests.sha256Hex(scope.namespaceId()), in.readUTF())) {
             throw new IOException("Paimon object scope changed");
         }

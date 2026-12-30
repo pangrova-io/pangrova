@@ -114,6 +114,19 @@ class CoordinatorExecutionAuthorityIntegrationTest {
                 assertThat(peer.current("stage-clean")).contains(fresh.anchor());
             }
             assertThat(peer.current("stage-clean")).isEmpty();
+            var stageId = java.util.UUID.randomUUID();
+            var stage = "stage-import:" + stageId;
+            try (var observed = ha.acquireFreshExecution(stage, "local", leaseDuration).orElseThrow()) {
+                assertThatThrownBy(() -> observed.yieldStageParent(java.util.UUID.randomUUID()))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThat(peer.current(stage)).contains(observed.anchor());
+                observed.yieldStageParent(stageId);
+                assertThat(peer.current(stage)).isEmpty();
+                var replay = peer.tryAcquire(stage, "other", "peer-process", leaseDuration).orElseThrow();
+                assertThat(replay.fencingToken()).isGreaterThan(observed.anchor().fencingToken());
+                observed.close();
+                assertThat(peer.current(stage)).contains(replay);
+            }
         }
     }
 

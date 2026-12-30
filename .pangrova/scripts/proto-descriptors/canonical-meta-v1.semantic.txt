@@ -4969,7 +4969,7 @@ file {
     field { name: "tenant" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
     field { name: "query" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "query" }
     field { name: "proposal_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "proposalSha256" }
-    field { name: "target_column" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "targetColumn" }
+    field { name: "target_column" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetColumn" }
   }
   message_type {
     name: "ReadGenerationRequest"
@@ -5526,6 +5526,7 @@ file {
     field { name: "applied" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
     field { name: "observed_at" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
     field { name: "observation_expires_at" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "manifest" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceClosedDataFile" json_name: "manifest" }
     oneof_decl { name: "_blob_field_id" }
   }
   message_type {

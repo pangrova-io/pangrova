@@ -5,12 +5,6 @@ import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.file.api.enums.FileSpaceType;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -31,27 +25,12 @@ final class IndependentMultiSourceMediaAssertion {
     static void verify(IndependentLocalProcesses processes, Map<String, String> snapshots, List<Long> expected)
             throws Exception {
         try (var storage = IndependentStageStorage.retainedMedia()) {
-            var db = processes.metadataDataSource();
-            var profiles = new JdbcStorageProfileRegistry(db);
-            assertThat(profiles.createIfAbsent(storage.sourceProfile())).isTrue();
-            var grants = new JdbcGrantStore(db);
-            grants.addGrant(PrivilegeGrant.of("spec_target_insert", Privilege.ALL,
-                    "CATALOG", "spec_catalog", "*", "*", null));
-            for (String role : List.of("spec_process_operator", "spec_target_insert")) {
-                for (Privilege privilege : List.of(Privilege.READ_STORAGE_PROFILE, Privilege.VIEW_STORAGE_PROFILE)) {
-                    grants.addGrant(PrivilegeGrant.of(role, privilege, "STORAGE_PROFILE",
-                            IndependentStageStorage.PROFILE, null, null, null));
-                }
-            }
+            var authority = processes.stageAuthority();
+            var profile = authority.profile(storage.sourceProfile(), "spec_process_operator", "spec_target_insert");
+            authority.reviewerCatalog();
             processes.command("CREATE EXTERNAL STAGE spec_catalog.default.landing URL = '"
                     + storage.stageLocation() + "' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE + "'", FLIGHT);
-            for (String role : List.of("spec_process_operator", "spec_target_insert")) {
-                grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_STAGE,
-                        "STAGE", "spec_catalog", "default", "landing", null));
-            }
-            var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE, "spec_catalog", "default", "landing")
-                    .orElseThrow();
-            var profile = profiles.getCurrentRevision(IndependentStageStorage.PROFILE).orElseThrow();
+            var stage = authority.stage("landing", "spec_process_operator", "spec_target_insert");
             var horizon = Instant.now().plus(Duration.ofMinutes(15));
             var first = IndependentDerivedStageMediaE2ETest.retained(
                     storage, stage, profile, horizon.plusSeconds(60), "camera", "original-camera");
@@ -84,11 +63,11 @@ final class IndependentMultiSourceMediaAssertion {
             String root = media.required("mediaRootSha256").asText();
             assertThat(media.required("members").get(0).required("sourceId").asText()).isEqualTo(sources.get(0));
             assertThat(media.required("members").get(1).required("sourceId").asText()).isEqualTo(sources.get(1));
-            for (String source : sources.subList(0, 2)) grantSource(grants, source);
+            for (String source : sources.subList(0, 2)) grantSource(processes, source);
             int beforeDenied = storage.retainedMediaRequests();
             assertThat(readerMetadata(processes, manifest).statusCode()).isEqualTo(403);
             assertThat(storage.retainedMediaRequests()).isEqualTo(beforeDenied);
-            grantSource(grants, sources.get(2));
+            grantSource(processes, sources.get(2));
             org.awaitility.Awaitility.await("all independent source permissions become current")
                     .atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
                         var allowed = readerMetadata(processes, manifest);
@@ -99,7 +78,7 @@ final class IndependentMultiSourceMediaAssertion {
             processes.verifyInstalledMultiSourceMedia(manifest, root, rows);
             processes.restartQueryCoordinator();
             processes.verifyInstalledMultiSourceMedia(manifest, root, rows);
-            verifyPaged(processes, storage, stage, profile, definition, sources, grants, rows);
+            verifyPaged(processes, storage, stage, profile, definition, sources, rows);
             storage.requireRetainedMediaTraffic();
             org.slf4j.LoggerFactory.getLogger(IndependentMultiSourceMediaAssertion.class)
                     .info("event=ordinary_paged_derived_installed_verified sourceCount=3 targetCount=1 pageCount=2");
@@ -108,7 +87,7 @@ final class IndependentMultiSourceMediaAssertion {
 
     private static void verifyPaged(IndependentLocalProcesses processes, IndependentStageStorage storage,
             org.pangrova.file.api.space.FileSpace stage, org.pangrova.file.api.profile.StorageProfileRevision profile,
-            com.fasterxml.jackson.databind.node.ObjectNode inline, List<String> sources, JdbcGrantStore grants,
+            com.fasterxml.jackson.databind.node.ObjectNode inline, List<String> sources,
             String expectedRows) throws Exception {
         var mapper = JsonMapperFactory.shared();
         var name = "spec_catalog.default.paged_multi_external_media";
@@ -138,13 +117,8 @@ final class IndependentMultiSourceMediaAssertion {
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
         String manifest = api.get(path).required("manifestSha256").asText();
         String root = api.get(path + "/external-media?manifestSha256=" + manifest).required("mediaRootSha256").asText();
-        var third = sources.get(2).split("\\.");
-        var grant = grants.listGrantsForRoles(java.util.Set.of("spec_target_insert")).stream()
-                .filter(value -> value.privilege() == Privilege.SELECT && "TABLE".equals(value.objectType())
-                        && third[0].equals(value.catalog()) && third[1].equals(value.schema())
-                        && third[2].equals(value.table()))
-                .findFirst().orElseThrow();
-        assertThat(grants.revokeGrant(grant.id())).isTrue();
+        processes.stagePrivilege("REVOKE SELECT ON TABLE " + qualified(sources.get(2))
+                + " FROM ROLE spec_target_insert");
         int deniedBefore = storage.retainedMediaRequests();
         try {
             org.awaitility.Awaitility.await("paged label-only source withdrawal becomes current")
@@ -152,7 +126,7 @@ final class IndependentMultiSourceMediaAssertion {
                         assertThat(readerMetadata(processes, path, manifest).statusCode()).isEqualTo(403));
             assertThat(storage.retainedMediaRequests()).isEqualTo(deniedBefore);
         } finally {
-            grantSource(grants, sources.get(2));
+            grantSource(processes, sources.get(2));
         }
         org.awaitility.Awaitility.await("paged independent source grant is restored")
                 .atMost(Duration.ofSeconds(30)).untilAsserted(() ->
@@ -174,8 +148,6 @@ final class IndependentMultiSourceMediaAssertion {
             DatasetExternalMediaManifest.DeclaredMember inputMember) throws Exception {
         var mapper = JsonMapperFactory.shared();
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
-        var db = processes.metadataDataSource();
-        var grants = new JdbcGrantStore(db);
         String table = "spec_catalog.default.derived_labels";
         processes.command("CREATE TABLE " + table + " (id BIGINT)", FLIGHT);
         processes.command("INSERT INTO " + table + " VALUES (42)", FLIGHT);
@@ -189,12 +161,7 @@ final class IndependentMultiSourceMediaAssertion {
         processes.command("CREATE EXTERNAL STAGE spec_catalog.default.derived_landing URL = '"
                 + storage.stageLocation() + "/derived' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE
                 + "'", FLIGHT);
-        for (String role : List.of("spec_process_operator", "spec_target_insert")) {
-            grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_STAGE,
-                    "STAGE", "spec_catalog", "default", "derived_landing", null));
-        }
-        var outputStage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE,
-                "spec_catalog", "default", "derived_landing").orElseThrow();
+        var outputStage = processes.stageAuthority().stage("derived_landing", "spec_process_operator", "spec_target_insert");
         var outputMembers = new java.util.ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
         for (int i = 0; i < 9; i++) {
             String id = "derived-%02d".formatted(i);
@@ -319,7 +286,6 @@ final class IndependentMultiSourceMediaAssertion {
             RecursiveMedia prior, com.fasterxml.jackson.databind.JsonNode approvals) throws Exception {
         var mapper = JsonMapperFactory.shared();
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
-        var db = processes.metadataDataSource();
         String prefix = prior == null ? "recursive" : (prior.version() == 1 ? "supersedes" : "audit_chain");
         long value = prior == null ? 43 : 43 + prior.version();
         String table = "spec_catalog.default." + prefix + "_labels";
@@ -336,13 +302,7 @@ final class IndependentMultiSourceMediaAssertion {
         processes.command("CREATE EXTERNAL STAGE spec_catalog.default." + stageName + " URL = '"
                 + storage.stageLocation() + "/" + prefix + "' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE
                 + "'", FLIGHT);
-        var grants = new JdbcGrantStore(db);
-        for (String role : List.of("spec_process_operator", "spec_target_insert")) {
-            grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_STAGE,
-                    "STAGE", "spec_catalog", "default", stageName, null));
-        }
-        var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE,
-                "spec_catalog", "default", stageName).orElseThrow();
+        var stage = processes.stageAuthority().stage(stageName, "spec_process_operator", "spec_target_insert");
         var members = new java.util.ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
         for (int i = 0; i < 9; i++) {
             String id = (prefix + "-%02d").formatted(i);
@@ -404,10 +364,17 @@ final class IndependentMultiSourceMediaAssertion {
                 new DatasetExternalMediaManifest.Declaration(members, Map.of(), mapping), List.of());
     }
 
-    private static void grantSource(JdbcGrantStore grants, String source) {
-        var parts = source.split("\\.");
-        grants.addGrant(PrivilegeGrant.of("spec_target_insert", Privilege.SELECT, "TABLE",
-                parts[0], parts[1], parts[2], null));
+    private static void grantSource(IndependentLocalProcesses processes, String source) throws java.sql.SQLException {
+        processes.stagePrivilege("GRANT SELECT ON TABLE " + qualified(source) + " TO ROLE spec_target_insert");
+    }
+
+    private static String qualified(String source) {
+        var parts = source.split("\\.", -1);
+        if (parts.length != 3 || java.util.Arrays.stream(parts).anyMatch(String::isBlank)) {
+            throw new IllegalArgumentException("Expected the exact three-part source table");
+        }
+        return java.util.Arrays.stream(parts).map(part -> "\"" + part.replace("\"", "\"\"") + "\"")
+                .collect(java.util.stream.Collectors.joining("."));
     }
 
     private static java.net.http.HttpResponse<String> readerMetadata(

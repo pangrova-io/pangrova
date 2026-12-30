@@ -210,6 +210,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
             try {
                 processes.allowCatalog("lake", "db");
                 processes.allowCatalog("spec_catalog", "default");
+                processes.enablePaimonMinio();
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 processes.createSourceCatalog();

@@ -305,6 +305,12 @@ final class IndependentStageStorage implements AutoCloseable {
     String sourceBucket() { return source; }
     String managedBucket() { return managed; }
 
+    org.pangrova.filesystem.api.object.ObjectLocation managedLocation() {
+        var config = new org.pangrova.config.file.FileStorageConfig(workerProperties(directory));
+        return org.pangrova.filesystem.api.blob.BlobStorageFactory.requireExactManagedLocation(config.providerProperties(),
+                java.util.ServiceLoader.load(org.pangrova.filesystem.api.blob.BlobStorageFactory.class));
+    }
+
     private static String randomKey() {
         byte[] bytes = new byte[32];
         new java.security.SecureRandom().nextBytes(bytes);

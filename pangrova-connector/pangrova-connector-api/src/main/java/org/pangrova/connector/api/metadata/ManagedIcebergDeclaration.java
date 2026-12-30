@@ -49,6 +49,10 @@ public interface ManagedIcebergDeclaration {
         }
     }
 
+    /** Decode only the complete native top-level roster of this exact committed snapshot; no scan authority. */
+    Map<Integer, String> exactSnapshotFields(UUID tableUuid, String tableRoot, long snapshotId,
+            MetadataObject original);
+
     /** Authenticate an empty CREATE or its next direct APPEND from exact, bounded SDK metadata bytes. */
     Publication publication(UUID tableUuid, String tableRoot, MetadataObject metadata,
                             java.util.Optional<MetadataObject> previous);

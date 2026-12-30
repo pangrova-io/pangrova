@@ -66,10 +66,9 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 if (paimon) processes.createSourceCatalog();
                 declareCatalog(processes, catalog, paimon, warehouse, wire.endpoint());
-                var declared = processes.sourceDeclaration(catalog);
                 var key = new SourceTableKey(ProcessSecurityAuthority.TENANT,
                         new SchemaTableName(paimon ? "db" : "default", paimon ? "docs" : "reference_source"));
-                var paimonHeads = paimon ? processes.paimon(catalog) : null;
+                var declared = paimon ? null : processes.sourceDeclaration(catalog);
                 var authority = processes.stageAuthority();
                 if (paimon) {
                     var report = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, root, catalog);
@@ -83,6 +82,7 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
                                     + " namespace=default tables=0 objects=0");
                     processes.enrollIcebergWrites(catalog, report);
                 }
+                var paimonHeads = paimon ? processes.paimon(catalog) : null;
                 processes.command("CREATE TABLE " + source + COLUMNS + (paimon
                         ? " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')"
                         : " WITH ('format-version'='2')"), FLIGHT);
@@ -166,8 +166,11 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
 
     private static void declareCatalog(IndependentLocalProcesses processes, String catalog, boolean paimon,
             String warehouse, String endpoint) throws Exception {
-        String configuration = paimon ? "'connector'='paimon','type'='meta',"
-                : "'connector'='iceberg','type'='meta',";
+        if (paimon) {
+            processes.declarePaimonFixture(PaimonQualificationCatalog.oss(catalog, warehouse, endpoint, false));
+            return;
+        }
+        String configuration = "'connector'='iceberg','type'='meta',";
         processes.command("CREATE CATALOG " + catalog + " WITH (" + configuration
                 + "'warehouse'='" + warehouse + "','native.storage.oss.endpoint'='" + endpoint + "',"
                 + "'native.storage.oss.region'='cn-hangzhou','native.storage.oss.path-style-access'='true',"
