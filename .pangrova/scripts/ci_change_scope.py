@@ -94,8 +94,14 @@ def needs_lance_sdk(paths):
     return False
 
 
+def is_qualification_input(name):
+    probe = ".pangrova/metastore-v17/qualification/"
+    return (name in {".github/workflows/metastore-qualification.yml", probe + "select-scope.sh"}
+            or name.startswith((probe + "actual-store/", probe + "advisory/", probe + "g6/", probe + "rust/")))
+
+
 def needs_tooling(paths):
-    return any(name.startswith((".pangrova/scripts/", ".github/workflows/", ".github/actions/",
+    return any(is_qualification_input(name) or name.startswith((".pangrova/scripts/", ".github/workflows/", ".github/actions/",
                                 "pangrova-velox/test/PatchFlightTypes", "pangrova-velox/bin/"))
                or name == ".pangrova/setup.sh" for name in paths)
 
@@ -112,7 +118,7 @@ def is_manual_benchmark(name):
 
 def needs_runtime(paths):
     for name in paths:
-        if is_local_policy(name) or is_manual_benchmark(name):
+        if is_local_policy(name) or is_manual_benchmark(name) or is_qualification_input(name):
             continue
         # The SDK gate also owns documentation and fixtures inside its input trees.
         if needs_lance_sdk([name]):
@@ -127,6 +133,7 @@ def needs_runtime(paths):
                 ".pangrova/scripts/prepare-e2e-ai-image.py",
                 ".pangrova/scripts/record-feature-acceptance.py",
                 ".pangrova/scripts/run-oss-materialized-qualification.sh",
+                ".pangrova/scripts/verify-surefire-selection.py",
                 ".pangrova/scripts/check-jni-declaration-symmetry.py",
                 ".pangrova/scripts/jni-symbol-symmetry.sh",
                 ".pangrova/scripts/record-native-capability-capture.py",
@@ -169,7 +176,7 @@ def needs_native_checks(paths):
 
 def needs_tpc(paths):
     for name in paths:
-        if is_local_policy(name) or is_manual_benchmark(name):
+        if is_local_policy(name) or is_manual_benchmark(name) or is_qualification_input(name):
             continue
         path = PurePosixPath(name)
         # Runtime resources can be Markdown, and a source package may be named docs.

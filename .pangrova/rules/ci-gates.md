@@ -16,16 +16,19 @@ approvals and documentation conventions belong to the contributor and reviewer.
 Run JMH, SQL latency thresholds and scale comparisons separately. CI may
 validate a workload's data, result and transport contracts without timing it.
 
-## When checks run
+## Selection and evidence
 
-- Draft PRs get fast script feedback. **Draft checks** cannot qualify a merge.
-- On readiness and subsequent updates, [scope selection](../scripts/ci_change_scope.py)
-  uses the complete merge-base diff. Include removals and both sides of renames.
-  Select affected tests, site builds, SDKs, Native platforms and production
-  regression. Rules and local style settings alone need no product build.
-- Main and develop pushes and release calls run the full product correctness
-  chain. Keep independent authority qualification and release evidence separate.
-
-[Validation result](../../.github/workflows/ci.yml) requires all selected jobs.
-Missing, failed, cancelled or unexpectedly skipped checks block acceptance.
-Run the assembled candidate once per distinct environment and input set.
+- Draft PRs get fast script feedback. Readiness and subsequent updates use
+  [the full merge-base diff](../scripts/ci_change_scope.py) for product CI.
+  Count deletions and both sides of renames. Main, develop and release calls
+  run the full product chain. [Validation result](../../.github/workflows/ci.yml)
+  requires every selected job to succeed. Draft feedback cannot qualify a merge.
+- [MetaServer checks](../../.github/workflows/metastore-qualification.yml)
+  select storage, platform and dependency checks together at readiness and
+  by changed inputs on updates. They report separately from product CI.
+  For a fresh run, dispatch the required suite with the exact expected SHA.
+- Record the actual checkout. PR product CI tests the merge revision and
+  MetaServer checks test the head. Keep evidence tied to its revision, inputs
+  and environment. A skipped job supplies no new evidence.
+- Build the current production image once. Verify the artifact and source
+  revision at consumption. Keep independently linked OSS coverage separate.

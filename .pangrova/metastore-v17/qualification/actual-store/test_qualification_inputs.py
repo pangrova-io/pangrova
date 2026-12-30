@@ -1,11 +1,8 @@
-"""Executable exact-scope and mandatory actual runtime evidence checks."""
+"""Mandatory storage evidence checks."""
 import importlib.util
-import os
 from pathlib import Path
 import re
-import subprocess
 import sys
-import tempfile
 import tomllib
 import unittest
 
@@ -313,38 +310,6 @@ class QualificationInputs(unittest.TestCase):
                     good.replace("explicit fixture dispatcher future: 1272 bytes","")) :
             with self.assertRaises(ValueError):
                 verify_test_log(bad+summary)
-    def test_select_exact_inputs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            def git(*args):
-                return subprocess.check_output(["git","-C",tmp,*args],text=True).strip()
-            git("init","-q");git("config","user.name","fixture");git("config","user.email","fixture@example.invalid")
-            def commit(name):
-                p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(name+"\n")
-                git("add",name);git("commit","-qm",name);return git("rev-parse","HEAD")
-            old=commit("unrelated/a")
-            new=commit("unrelated/b")
-            def select(before,expected,action="synchronize",event="pull_request"):
-                output=root/"outputs";output.write_text("")
-                env=dict(os.environ,EXPECTED_SHA=expected,EVENT_NAME=event,EVENT_ACTION=action,
-                         BEFORE_SHA=before,GITHUB_OUTPUT=str(output))
-                result=subprocess.run(["bash",str(HERE/"select-s08-scope.sh")],cwd=tmp,env=env,
-                                     text=True,capture_output=True)
-                return result.returncode,output.read_text()
-            self.assertEqual(select(old,new),(0,f"tested-sha={new}\nselected=false\n"))
-            self.assertEqual(select(old,new,"ready_for_review"),(0,f"tested-sha={new}\nselected=false\n"))
-            client=commit("pangrova-metastore/pangrova-metastore-client/src/main/java/MetaClient.java")
-            self.assertEqual(select(new,client),(0,f"tested-sha={client}\nselected=true\n"))
-            self.assertEqual(select(old,client,"ready_for_review"),(0,f"tested-sha={client}\nselected=true\n"))
-            scoped=commit("pangrova-metastore/pangrova-metastore-server/crates/meta-storage/src/group.rs")
-            self.assertEqual(select(client,scoped),(0,f"tested-sha={scoped}\nselected=true\n"))
-            self.assertNotEqual(select(new,old)[0],0)
-            self.assertNotEqual(select("0"*40,scoped)[0],0)
-            idl=commit("pangrova-protocol/src/main/proto/pangrova/protocol/meta/v1/meta_peer.proto")
-            self.assertEqual(select(scoped,idl),(0,f"tested-sha={idl}\nselected=true\n"))
-            g6=commit(".pangrova/metastore-v17/qualification/g6/acceptance-map.json")
-            self.assertEqual(select(idl,g6),(0,f"tested-sha={g6}\nselected=true\n"))
-            self.assertEqual(select("",g6,"","workflow_dispatch"),(0,f"tested-sha={g6}\nselected=true\n"))
 
 if __name__=="__main__":
     if len(sys.argv)==2:

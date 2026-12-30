@@ -55,23 +55,10 @@ public final class ManagedBlobQualificationMain {
     private static final long MIB = 1024L * 1024;
     private static final NativeOriginalInputLimits LIMITS = new NativeOriginalInputLimits(4, MIB, 4 * MIB, 4);
 
-    public record Input(UserIdentity actor, String tenant, boolean initialOssOnly, boolean ossAppend,
-            OssHeldReadFixture ossHeldRead, boolean stagePublicOss) {
-        public Input(UserIdentity actor, String tenant, boolean initialOssOnly, boolean ossAppend,
-                OssHeldReadFixture ossHeldRead) {
-            this(actor, tenant, initialOssOnly, ossAppend, ossHeldRead, false);
-        }
-
-        public Input(UserIdentity actor, String tenant) { this(actor, tenant, false, false, null); }
-        public Input(UserIdentity actor, String tenant, boolean initialOssOnly) {
-            this(actor, tenant, initialOssOnly, false, null);
-        }
-        public Input(UserIdentity actor, String tenant, boolean initialOssOnly, boolean ossAppend) {
-            this(actor, tenant, initialOssOnly, ossAppend, null);
-        }
+    public record Input(UserIdentity actor, String tenant, boolean initialOssOnly) {
+        public Input(UserIdentity actor, String tenant) { this(actor, tenant, false); }
         public Input {
-            if (actor == null || tenant == null || tenant.isBlank() || (ossAppend && !initialOssOnly)
-                    || (ossHeldRead != null && !ossAppend) || (stagePublicOss && ossHeldRead == null)) {
+            if (actor == null || tenant == null || tenant.isBlank()) {
                 throw new IllegalArgumentException("Managed Blob fixture requires its authenticated tenant");
             }
         }
@@ -84,23 +71,6 @@ public final class ManagedBlobQualificationMain {
 
     public record InitialOss(String executionId, String fingerprint) {}
 
-    public record OssGenerations(InitialOss initial, InitialOss appended) {}
-
-    public record OssHeldReadFixture(String workerId,
-            org.pangrova.protocol.catalog.LanceOssBlobReadQualification qualification, int custodyPort,
-            String workerCertificateSha256, String workerCertificate, String custodyCertificate,
-            String custodyPrivateKey, String rootCa) {
-        public OssHeldReadFixture {
-            if (workerId == null || workerId.isBlank() || qualification == null || custodyPort <= 0
-                    || custodyPort > 65535 || workerCertificate == null || custodyCertificate == null
-                    || custodyPrivateKey == null || rootCa == null) {
-                throw new IllegalArgumentException("Held-media fixture requires its fixed enrolled Worker");
-            }
-            org.pangrova.common.crypto.Sha256Digests.requireSha256(workerCertificateSha256, "actual fixture certificate");
-        }
-    }
-
-    /** Explicit test-only restart of the same OSS owner at its exact accepted head. */
     public record ExtentContinuation(String parentFingerprint, int parentVersion, boolean heldMedia) {
         public ExtentContinuation(String parentFingerprint, int parentVersion) {
             this(parentFingerprint, parentVersion, false);
@@ -141,7 +111,7 @@ public final class ManagedBlobQualificationMain {
         Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
         try {
             bootstrap.start();
-            qualify(bootstrap, config, Path.of(System.getProperty(DIRECTORY_PROPERTY)).toRealPath());
+            qualify(bootstrap, Path.of(System.getProperty(DIRECTORY_PROPERTY)).toRealPath());
             bootstrap.awaitShutdown();
         } finally {
             bootstrap.shutdown();
@@ -162,26 +132,18 @@ public final class ManagedBlobQualificationMain {
         return bootstrap;
     }
 
-    private static void qualify(CoordinatorBootstrap bootstrap, CoordinatorBootstrapConfig config, Path directory)
+    private static void qualify(CoordinatorBootstrap bootstrap, Path directory)
             throws Exception {
         Path request = directory.resolve("input.json");
         await(() -> Files.isRegularFile(request), "catalog and versioned object store");
         var input = JsonMapperFactory.shared().readValue(request.toFile(), Input.class);
-        boolean readOnly = Files.isRegularFile(directory.resolve("historical-public-read-only"));
-        try (var custody = readOnly || input.ossHeldRead() == null
-                ? null : startHeldCustody(bootstrap, config, input.ossHeldRead())) {
-            qualify(bootstrap, directory, input);
-        }
-    }
-
-    private static void qualify(CoordinatorBootstrap bootstrap, Path directory, Input input) throws Exception {
         var caller = new QuerySession(UUID.randomUUID().toString(), Map.of("catalog", CATALOG, "schema", SCHEMA),
                 input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
-        if (Files.isRegularFile(directory.resolve("historical-public-read-only"))) {
-            observeCurrentHistoricalPublicSelection(bootstrap, directory, input, caller);
+        if (Files.isRegularFile(directory.resolve("retained-reader"))) {
+            observeRetainedSelection(bootstrap, directory, input, caller);
             return;
         }
         if (Files.isRegularFile(directory.resolve("extent-read-only"))) {
@@ -192,7 +154,7 @@ public final class ManagedBlobQualificationMain {
             return;
         }
         if (Files.isRegularFile(directory.resolve("genesis-definition-only"))) {
-            if (!input.initialOssOnly() || input.ossAppend() || input.ossHeldRead() != null) {
+            if (!input.initialOssOnly()) {
                 throw new IllegalArgumentException("Original genesis setup must be metadata-only");
             }
             createDefinition(bootstrap, caller, true);
@@ -209,54 +171,11 @@ public final class ManagedBlobQualificationMain {
             Files.move(staged, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             return;
         }
-        // Trusted fixture setup only. The private definition uses the actual connector/Native port,
-        // the ordinary table-registration path and durable tenant metadata, not SQL bypass flags.
-        createDefinition(bootstrap, caller, input.initialOssOnly());
-        var initial = submitWrite(bootstrap, caller, input.tenant(), 1, Optional.empty());
         if (input.initialOssOnly()) {
-            // Same-source original APPEND uses a new admitted Query and actual
-            // V334 accepted parent; no retained-media or public read capability is enabled.
-            var first = new InitialOss(initial.queryId(), initial.commitFingerprint());
-            Path staging = directory.resolve("receipt.staging");
-            if (input.ossAppend()) {
-                var appended = submitWrite(bootstrap, caller, input.tenant(), 2, Optional.empty());
-                var second = new InitialOss(appended.queryId(), appended.commitFingerprint());
-                if (input.ossHeldRead() != null) {
-                    var fixed = input.ossHeldRead();
-                    var worker = bootstrap.getWorkerManager().getActiveWorkers().stream()
-                            .filter(actual -> actual.workerId().equals(fixed.workerId())).findFirst().orElseThrow();
-                    bootstrap.installOriginalOssBlobReadRelease(
-                            new org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.OriginalOssBlobReader(
-                                    worker, fixed.qualification()));
-                    // Expected logical row 0: actual qualified SDK manifest and descriptor confirm physical identity.
-                    var cell = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell(
-                            "payload", 0, 0, 0, acceptedFieldId(bootstrap, second.fingerprint(), 2),
-                            HELD_OSS_OFFSET, HELD_OSS_BYTES);
-                    var referenced = submitWrite(bootstrap, caller, input.tenant(), 3, Optional.of(cell));
-                    JsonMapperFactory.shared().writeValue(staging.toFile(), new OssHeldGenerations(first, second,
-                            new InitialOss(referenced.queryId(), referenced.commitFingerprint())));
-                } else {
-                    JsonMapperFactory.shared().writeValue(staging.toFile(), new OssGenerations(first, second));
-                }
-            } else {
-                JsonMapperFactory.shared().writeValue(staging.toFile(), first);
-            }
-            Path ledger = input.stagePublicOss()
-                    ? directory.getParent().resolve("admission-" + input.ossHeldRead().workerId()) : null;
-            var before = ledger == null ? null
-                    : org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
-            Files.move(staging, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-            if (ledger != null) {
-                var accepted = JsonMapperFactory.shared().readValue(directory.resolve("receipt.json").toFile(),
-                        OssHeldGenerations.class).appended();
-                var observed = awaitReplacementAdmission(ledger, before);
-                var selectedCohort = selectedOssCohort(bootstrap, caller, accepted.fingerprint(), 2, observed);
-                var prepared = Files.writeString(directory.resolve("selected-cohort.staging"), selectedCohort);
-                Files.move(prepared, directory.resolve("selected-cohort.txt"),
-                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-            }
-            return;
+            throw new IllegalStateException("An OSS write needs its allocated genesis or continuation");
         }
+        createDefinition(bootstrap, caller, false);
+        var initial = submitWrite(bootstrap, caller, input.tenant(), 1, Optional.empty());
         var appended = submitWrite(bootstrap, caller, input.tenant(), 2, Optional.empty());
         // Source row is actually selected by the official SDK, not guessed
         // from fragment names or reconstructed from a test-side raw URI.
@@ -296,78 +215,18 @@ public final class ManagedBlobQualificationMain {
         return once.get();
     }
 
-    /** Original local custody route starts only after the actual enrolled Worker is registered. */
-    private static LocalHeldCustody startHeldCustody(CoordinatorBootstrap bootstrap, CoordinatorBootstrapConfig config,
-            OssHeldReadFixture fixture) throws Exception {
-        var actual = bootstrap.getWorkerManager().getActiveWorkers().stream()
-                .filter(worker -> worker.workerId().equals(fixture.workerId())).findFirst().orElseThrow();
-        fixture.qualification().requireInventory(actual.capabilityInventory());
-        var identity = actual.workerExecutionIdentity();
-        var peer = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(actual.workerId(),
-                identity.admissionDomainId(), identity.incarnationId());
-        var registry = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(
-                bootstrap.metadataDataSource());
-        var custody = org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource.FileCustody.registered(
-                Map.of(fixture.workerCertificateSha256(), peer), registry,
-                Duration.ofMillis(config.workerSuspectThresholdMs()), bootstrap.ordinaryFileExchange());
-        java.security.cert.X509Certificate certificate;
-        try (var input = Files.newInputStream(Path.of(fixture.workerCertificate()))) {
-            certificate = (java.security.cert.X509Certificate) java.security.cert.CertificateFactory
-                    .getInstance("X.509").generateCertificate(input);
-        }
-        if (!identity.equals(custody.verifiedPeers().apply(certificate).orElseThrow())) {
-            throw new IllegalStateException("Original fixture certificate did not resolve the actual current Worker");
-        }
-        var tls = org.pangrova.transport.http.tls.PemMutualTls.context(Path.of(fixture.custodyCertificate()),
-                Path.of(fixture.custodyPrivateKey()), Path.of(fixture.rootCa()));
-        var server = com.sun.net.httpserver.HttpsServer.create(
-                new java.net.InetSocketAddress("127.0.0.1", fixture.custodyPort()), 8);
-        server.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(tls) {
-            @Override public void configure(com.sun.net.httpserver.HttpsParameters parameters) {
-                var settings = tls.getDefaultSSLParameters();
-                settings.setNeedClientAuth(true);
-                parameters.setSSLParameters(settings);
-            }
-        });
-        var authorization = ("Bearer " + config.internalAuthSecret()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        server.createContext("/v1/task/file-custody", message -> {
-            try (message) {
-                String supplied = message.getRequestHeaders().getFirst("Authorization");
-                if (!"POST".equals(message.getRequestMethod()) || supplied == null
-                        || !java.security.MessageDigest.isEqual(authorization,
-                                supplied.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
-                    message.sendResponseHeaders(403, -1);
-                    return;
-                }
-                var leaf = (java.security.cert.X509Certificate) ((com.sun.net.httpserver.HttpsExchange) message)
-                        .getSSLSession().getPeerCertificates()[0];
-                var observed = custody.receive(leaf, message.getRequestBody()).toByteArray();
-                message.getResponseHeaders().set("Content-Type", "application/x-protobuf");
-                message.sendResponseHeaders(200, observed.length);
-                message.getResponseBody().write(observed);
-            }
-        });
-        server.start();
-        return new LocalHeldCustody(server);
-    }
-
-    private record LocalHeldCustody(com.sun.net.httpserver.HttpsServer server) implements AutoCloseable {
-        @Override public void close() { server.stop(0); }
-    }
-
-    private static void observeCurrentHistoricalPublicSelection(CoordinatorBootstrap bootstrap, Path directory,
+    private static void observeRetainedSelection(CoordinatorBootstrap bootstrap, Path directory,
             Input input, QuerySession caller) throws Exception {
-        if (!input.stagePublicOss() || !input.initialOssOnly() || !input.ossAppend()) {
-            throw new IllegalArgumentException("Current historical observation requires its real prior OSS fixture");
-        }
-        String reader = Files.readString(directory.resolve("historical-public-read-only"));
-        if (reader.isBlank()) throw new IllegalArgumentException("Historical OSS reader identity is absent");
-        var generations = JsonMapperFactory.shared().readValue(directory.resolve("receipt.json").toFile(),
-                OssHeldGenerations.class);
+        if (!input.initialOssOnly()) throw new IllegalStateException("Retained selection requires OSS");
+        String reader = Files.readString(directory.resolve("retained-reader"));
+        if (reader.isBlank()) throw new IllegalArgumentException("Retained OSS reader identity is absent");
+        var second = JsonMapperFactory.shared().readValue(directory.resolve("receipt-2.json").toFile(),
+                InitialOss.class);
         var ledger = directory.getParent().resolve("admission-" + reader);
         var before = org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
+        Files.writeString(directory.resolve("reader-ready"), reader, java.nio.file.StandardOpenOption.CREATE_NEW);
         var current = awaitReplacementAdmission(ledger, before);
-        var cohort = selectedOssCohort(bootstrap, caller, generations.appended().fingerprint(), 2, current);
+        var cohort = selectedOssCohort(bootstrap, caller, second.fingerprint(), 2, current);
         var staged = Files.writeString(directory.resolve("selected-cohort.staging"), cohort);
         Files.move(staged, directory.resolve("selected-cohort.txt"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
@@ -376,7 +235,7 @@ public final class ManagedBlobQualificationMain {
             throws Exception {
         var expected = JsonMapperFactory.shared().readValue(
                 directory.resolve("genesis-resume.json").toFile(), GenesisDefinition.class);
-        if (!input.initialOssOnly() || input.ossAppend() || input.ossHeldRead() != null
+        if (!input.initialOssOnly()
                 || !expected.tenant().equals(input.tenant())) {
             throw new IllegalArgumentException("Original genesis continuation requires its actual private definition");
         }
@@ -408,7 +267,7 @@ public final class ManagedBlobQualificationMain {
 
     private static void continueExtentFixture(CoordinatorBootstrap bootstrap, Path directory, Input input,
             QuerySession caller) throws Exception {
-        if (!input.initialOssOnly() || input.ossAppend() || input.ossHeldRead() != null || input.stagePublicOss()) {
+        if (!input.initialOssOnly()) {
             throw new IllegalArgumentException("Extent continuation requires the original private OSS fixture");
         }
         var continuation = JsonMapperFactory.shared().readValue(

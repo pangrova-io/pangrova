@@ -10,8 +10,10 @@
   authority. Use its typed API over OpenRaft and RocksDB. Keep external
   connectors independent. Do not add a second store or legacy fallback.
 - Enforce tenant, identity, authorization and ownership at the decision point.
-  Commit state, indexes and receipts atomically. Resolve unknown effects by
-  original operation ID before attempting another write.
+  Check write authority at commit. Commit state, indexes and receipts atomically.
+  Resolve an uncertain effect by its original operation ID. Never resend on timeout.
+- Target the current product. Remove obsolete implementations and upgrade-only
+  fixtures. Preserve same-version recovery, retained data and published contracts.
 - Implement the real path first. Batch related changes. Give concurrent writers
   separate files and build outputs. Preserve protocol field numbers and edit
   generated code only through its source. Keep credentials and local paths out
@@ -21,11 +23,10 @@
 
 ## Work and verification
 
-Read the relevant section below once as needed. Do not preload every file.
-During development, run a focused check to resolve an actual uncertainty.
-Record the expected success and refusal cases as you implement. Reuse builds
-and evidence for matching inputs. A handoff or a commit does not start a new
-test cycle. Update affected public docs and tests with the implementation.
+Load only the relevant rules below. Revisit them when scope or guidance changes.
+During development, use focused checks to unblock implementation. Record expected
+success and refusal cases. Update affected public docs and tests. Reuse matching
+evidence across commits and handoffs. Run the combined regression at integration.
 
 On the assembled candidate, verify correctness, actual test execution and
 supported environments. Report failures, skipped work and remaining risks

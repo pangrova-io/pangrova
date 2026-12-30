@@ -14,6 +14,8 @@ defines enforcement. Avoid mechanical splits and forwarding wrappers.
 
 - Keep public contracts typed. Use the owning API and the narrowest accurate
   dependency scope. Manage versions in the parent build.
+- Carry the caller's deadline through remote calls. Distinguish a rejected
+  request from an unresolved write. Preserve the original request identity.
 - Make resource and thread lifetimes explicit. Close resources on failure,
   release shared ownership safely and avoid holding locks over remote I/O.
 - Propagate actionable errors and preserve their causes. Log enough context
