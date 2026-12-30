@@ -478,6 +478,31 @@ class ExactObjectRangeTransferTest {
     }
 
     /** Pure body/window oracle; actual provider SDK regressions exercise the same physical helper. */
+    @Test
+    void boundedExactSubrangeDoesNotOpenAfterExpiryOrReturnOnCancelledClose() throws Exception {
+        var timer = Executors.newSingleThreadScheduledExecutor();
+        try {
+            var fixture = new Readback(new byte[]{0, 1, 2, 3, 4});
+            var target = ByteBuffer.allocate(2);
+            assertThat(ExactObjectRangeTransfer.copyBounded(fixture, fixture.location, fixture.receipt, 1, 2,
+                    target, () -> java.time.Duration.ofSeconds(5), timer, () -> {})).isEqualTo(2);
+            assertThat(target.array()).containsExactly(1, 2);
+            assertThat(fixture.offsets).containsExactly(1L);
+            assertThat(fixture.closes).isOne();
+            assertThatThrownBy(() -> ExactObjectRangeTransfer.copyBounded(fixture, fixture.location, fixture.receipt,
+                    0, 1, ByteBuffer.allocate(1), () -> java.time.Duration.ZERO, timer, () -> {}))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(fixture.offsets).containsExactly(1L);
+            fixture.closeFails = true;
+            assertThatThrownBy(() -> ExactObjectRangeTransfer.copyBounded(fixture, fixture.location, fixture.receipt,
+                    2, 1, ByteBuffer.allocate(1), () -> java.time.Duration.ofSeconds(5), timer, () -> {}))
+                    .isInstanceOf(IOException.class);
+            assertThat(fixture.offsets).containsExactly(1L, 2L);
+        } finally {
+            timer.shutdownNow();
+        }
+    }
+
     private static final class Readback implements ObjectStoreAccessor {
         private final ObjectLocation location = new ObjectLocation(new StorageProfile("fixture", StorageType.S3,
                 "bucket", "objects", "https://fixture.invalid", "us-east-1", Map.of(), Map.of()), "objects");

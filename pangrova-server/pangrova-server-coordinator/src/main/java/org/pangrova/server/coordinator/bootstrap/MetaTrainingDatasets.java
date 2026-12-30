@@ -39,9 +39,15 @@ import java.util.stream.IntStream;
 class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
     private static final Duration BUDGET = Duration.ofSeconds(10);
     private final Supplier<CoordinatorMetaRuntime> runtime;
+    private final Supplier<MetaSourceObjects> physicalObjects;
 
     MetaTrainingDatasets(Supplier<CoordinatorMetaRuntime> runtime) {
+        this(runtime, () -> null);
+    }
+
+    MetaTrainingDatasets(Supplier<CoordinatorMetaRuntime> runtime, Supplier<MetaSourceObjects> physicalObjects) {
         this.runtime = Objects.requireNonNull(runtime);
+        this.physicalObjects = Objects.requireNonNull(physicalObjects);
     }
 
     @Override public org.pangrova.file.api.profile.CurrentStorageProfile profiles() {
@@ -49,7 +55,7 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
     }
 
     @Override public TrainingDatasetLifecycleStore lifecycle() {
-        return new MetaDatasetLifecycle(runtime);
+        return new MetaDatasetLifecycle(runtime, physicalObjects);
     }
 
     @Override public org.pangrova.coordinator.feature.TrainingDatasetStatementService.ExportOwner exports() {

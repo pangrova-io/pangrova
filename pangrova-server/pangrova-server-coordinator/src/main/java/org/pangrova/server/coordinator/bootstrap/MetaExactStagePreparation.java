@@ -15,7 +15,9 @@ import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Phase;
 import org.pangrova.persistence.file.api.importing.StageImportStore.DisplacedVersion;
-import org.pangrova.persistence.file.api.importing.ExactStagePreparation;
+import org.pangrova.persistence.file.api.importing.StageFrozenReads;
+import org.pangrova.file.api.importing.StageImportAccess.FrozenReadIssue;
+import org.pangrova.persistence.file.api.importing.StageImportStore.FrozenReadObservation;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.Job;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourcePage;
 import org.pangrova.persistence.file.api.importing.StageImportStore.FrozenExactIntent;
@@ -44,7 +46,7 @@ import static org.pangrova.server.coordinator.bootstrap.MetaStageReservation.cha
 
 /** Owns the private preparation release. A verified freeze grants neither a read issuance nor a child write. */
 record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation location,
-        ManagedFileCapabilityKeyring keys) implements MetaStageImportJobs.Delivery, ExactStagePreparation {
+        ManagedFileCapabilityKeyring keys) implements MetaStageImportJobs.Delivery, StageFrozenReads {
     private MetaStageImportIntents.Request owned(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
         var row = requests.owned(id, anchor);
         var manifest = row.job().manifest().orElseThrow(MetaStageReservation::changed);
@@ -262,7 +264,10 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
     @Override
     public List<FrozenStageFile> requireFrozenExactRoster(UUID id, String hash, UserIdentity actor,
             ExecutionAnchor anchor) {
-        var row = owned(id, hash, actor, anchor);
+        return roster(owned(id, hash, actor, anchor), anchor);
+    }
+
+    private List<FrozenStageFile> roster(MetaStageImportIntents.Request row, ExecutionAnchor anchor) {
         var manifest = row.job().manifest().orElseThrow();
         var original = replay(row, anchor).orElseThrow(MetaStageReservation::changed);
         var roster = new ArrayList<FrozenStageFile>(manifest.sources().size());
@@ -296,12 +301,77 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
         return owned(manifest.importId(), manifest.sha256(), actor, anchor).job().terminal();
     }
 
+    private MetaStageFrozenReadJournal journal(UUID id, String hash, UserIdentity actor, ExecutionAnchor owner) {
+        return new MetaStageFrozenReadJournal(requests, owned(id, hash, actor, owner), owner);
+    }
+
+    @Override
+    public void issueFrozenRead(UUID id, String hash, String rows, Original original, UserIdentity actor,
+            ExecutionAnchor owner) {
+        var current = journal(id, hash, actor, owner);
+        var retained = retained(current.row(), owner).orElseThrow(MetaStageReservation::changed);
+        if (!rows.equals(retained.write().rowManifestSha256())) throw changed();
+        current.issue(rows, original);
+    }
+
+    @Override
+    public FrozenReadObservation observeFrozenRead(UUID id, String hash, UserIdentity actor, ExecutionAnchor owner) {
+        return journal(id, hash, actor, owner).observation();
+    }
+
+    @Override
+    public List<FrozenStageFile> requireIssuedFrozenExactRoster(UUID id, String hash, FrozenReadIssue issue,
+            UserIdentity actor, ExecutionAnchor owner) {
+        var current = journal(id, hash, actor, owner);
+        int phase = current.original(issue).phase();
+        if (phase > MetaStageFrozenReadJournal.CLAIMED || !current.row().stored().publication().originalFrozenReadLive()) throw changed();
+        return roster(current.row(), owner);
+    }
+
+    @Override
+    public List<FrozenStageFile> claimIssuedFrozenExactRoster(UUID id, String hash, FrozenReadIssue issue,
+            UserIdentity actor, ExecutionAnchor owner) {
+        journal(id, hash, actor, owner).transition(issue, MetaStageFrozenReadJournal.CLAIMED, 0);
+        var current = journal(id, hash, actor, owner);
+        if (current.original(issue).phase() != MetaStageFrozenReadJournal.CLAIMED
+                || !current.row().stored().publication().originalFrozenReadLive()) throw changed();
+        return roster(current.row(), owner);
+    }
+
+    @Override
+    public void requireLiveFrozenRead(UUID id, String hash, FrozenReadIssue issue, UserIdentity actor,
+            ExecutionAnchor owner) {
+        var current = journal(id, hash, actor, owner);
+        if (current.original(issue).phase() != MetaStageFrozenReadJournal.CLAIMED
+                || !current.row().stored().publication().originalFrozenReadLive()) throw changed();
+    }
+
+    @Override
+    public void recordFrozenReadback(UUID id, String hash, FrozenReadIssue issue, long bytes,
+            UserIdentity actor, ExecutionAnchor owner) {
+        journal(id, hash, actor, owner).transition(issue, MetaStageFrozenReadJournal.JOINED, bytes);
+    }
+
+    @Override
+    public void recordFrozenReadStoppedBeforeStorage(UUID id, String hash, FrozenReadIssue issue,
+            UserIdentity actor, ExecutionAnchor owner) {
+        journal(id, hash, actor, owner).transition(issue, MetaStageFrozenReadJournal.STOPPED_BEFORE, 0);
+    }
+
+    @Override
+    public void recordFrozenReadStoppedAfterStorageJoined(UUID id, String hash, FrozenReadIssue issue,
+            UserIdentity actor, ExecutionAnchor owner) {
+        journal(id, hash, actor, owner).transition(issue, MetaStageFrozenReadJournal.STOPPED_AFTER, 0);
+    }
+
     @Override
     public boolean frozenReadMayRelease(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
-        // No read credentials are installed on this release. Never release an open preparation or started child.
         var row = owned(id, hash, actor, anchor);
-        return row.stored().openTask() == null && !row.job().childSubmissionStarted()
-                && retained(row, anchor).isPresent();
+        if (row.stored().openTask() != null || row.job().childSubmissionStarted() || retained(row, anchor).isEmpty()) {
+            return false;
+        }
+        return !(new MetaStageFrozenReadJournal(requests, row, anchor).observation()
+                instanceof FrozenReadObservation.Pending);
     }
 
     @Override

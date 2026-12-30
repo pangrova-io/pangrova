@@ -125,7 +125,12 @@ public final class StageImportAuthorityClient {
     public record Transfer(int ordinal, String uploadId) {}
 
     public record Publication(StageImportChild child, boolean stopped, Transfer transfer,
-            List<StageImportCopyProgress> progress, StageImportIntake intake, Instant observed, ByteString frozen) {
+            List<StageImportCopyProgress> progress, StageImportIntake intake, Instant observed, ByteString frozen,
+            ByteString originalFrozenRead, boolean originalFrozenReadLive) {
+        public Publication(StageImportChild child, boolean stopped, Transfer transfer,
+                List<StageImportCopyProgress> progress, StageImportIntake intake, Instant observed, ByteString frozen) {
+            this(child, stopped, transfer, progress, intake, observed, frozen, ByteString.EMPTY, false);
+        }
         public Publication(StageImportChild child, boolean stopped, Transfer transfer,
                 List<StageImportCopyProgress> progress, StageImportIntake intake, Instant observed) {
             this(child, stopped, transfer, progress, intake, observed, ByteString.EMPTY);
@@ -133,6 +138,10 @@ public final class StageImportAuthorityClient {
 
         public Publication {
             frozen = MetaWireCodec.snapshot(frozen);
+            originalFrozenRead = MetaWireCodec.snapshot(originalFrozenRead);
+            if (originalFrozenReadLive && originalFrozenRead.isEmpty() || originalFrozenRead.size() > 72 * 1024 || !originalFrozenRead.isEmpty() && frozen.isEmpty()) {
+                throw invalid("Invalid original frozen read observation");
+            }
             if (frozen.size() > 48 * 1024 || !frozen.isEmpty() && (child == null || transfer != null)) {
                 throw invalid("Invalid Stage freeze");
             }
@@ -330,7 +339,7 @@ public final class StageImportAuthorityClient {
     }
 
     public enum Phase {
-        BIND(11), START(12), PUBLISH(13), STOP(14), FREEZE(18), RETIRE(19);
+        BIND(11), START(12), PUBLISH(13), STOP(14), FREEZE(18), RETIRE(19), FROZEN_READ(20);
         private final int tag;
 
         Phase(int tag) { this.tag = tag; }
@@ -340,7 +349,7 @@ public final class StageImportAuthorityClient {
     public MutationOutcome<Long> publication(SourceCoordinatorActor actor, Owner owner, Stored current,
             Phase phase, ByteString evidence, Instant deadline, MetaCallDeadline workflow) {
         owner.requireCurrent(actor);
-        if (current.sealedAt() == null || evidence.size() > (phase == Phase.FREEZE ? 48 * 1024 : MAX_RESULT)
+        if (current.sealedAt() == null || evidence.size() > (phase == Phase.FROZEN_READ ? 72 * 1024 : phase == Phase.FREEZE ? 48 * 1024 : MAX_RESULT)
                 || (phase == Phase.START || phase == Phase.STOP) != evidence.isEmpty()) {
             throw invalid("Invalid Stage publication request");
         }
@@ -570,7 +579,8 @@ public final class StageImportAuthorityClient {
                 : null;
         return new Publication(value.hasChild() ? value.getChild() : null, value.getStopped(), transfer,
                 value.getProgressList(), value.hasIntake() ? value.getIntake() : null,
-                MetaWireCodec.decodeInstant(value.getCut().getObservedAt()), roster.getFrozenExactRows());
+                MetaWireCodec.decodeInstant(value.getCut().getObservedAt()), roster.getFrozenExactRows(),
+                value.getOriginalFrozenRead(), value.getOriginalFrozenReadLive());
     }
 
     /** The physical source identifier is opaque and distinct from the generation-bound logical UUID. */

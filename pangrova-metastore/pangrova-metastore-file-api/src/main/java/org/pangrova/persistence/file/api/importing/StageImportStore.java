@@ -5,7 +5,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess;
-import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -19,7 +18,7 @@ import java.util.UUID;
 
 /** Durable Stage manifest, exact Worker copy admissions and accepted table-snapshot association. */
 @Experimental
-public interface StageImportStore extends ExactStagePreparation {
+public interface StageImportStore extends StageFrozenReads {
     /** Seals an immutable exact source manifest or reconciles the identical prior one. */
     State seal(StageImportManifest manifest, UserIdentity identity, ExecutionAnchor anchor);
     /** Reads only the exact manifest with renewed current authority. */
@@ -66,44 +65,6 @@ public interface StageImportStore extends ExactStagePreparation {
     /** Observes a frozen child's exact durable commit, without publishing the Stage or releasing its FILE holds. */
     Optional<SnapshotPublication> observeCommittedFrozenWrite(UUID id, String manifestSha256,
             UserIdentity identity, ExecutionAnchor anchor);
-
-    /** Reconciles the current frozen roster with its distinct originally scheduled read. */
-    List<FrozenStageFile> requireIssuedFrozenExactRoster(UUID id, String manifestSha256,
-            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor);
-
-    /** Claims exactly one attempt for an already authenticated Worker and returns its frozen roster. */
-    List<FrozenStageFile> claimIssuedFrozenExactRoster(UUID id, String manifestSha256,
-            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor);
-
-    /** Lightweight per-range check of the original live claim; never rereads the whole receipt roster. */
-    void requireLiveFrozenRead(UUID id, String manifestSha256, StageImportAccess.FrozenReadIssue issue,
-            UserIdentity identity, ExecutionAnchor anchor);
-
-    /** Retains only the joined read observation of the originally claimed task, not a write receipt. */
-    void recordFrozenReadback(UUID id, String manifestSha256, StageImportAccess.FrozenReadIssue issue,
-            long verifiedBytes, UserIdentity identity, ExecutionAnchor anchor);
-
-    /** Records an authenticated original claim that stopped without opening a storage owner. */
-    default void recordFrozenReadStoppedBeforeStorage(UUID id, String manifestSha256,
-            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor) {
-        throw new IllegalStateException("Original frozen FILE stop receipt is not installed");
-    }
-
-    /** Records an authenticated originally claimed read that joined after opening storage but did not succeed. */
-    default void recordFrozenReadStoppedAfterStorageJoined(UUID id, String manifestSha256,
-            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor) {
-        throw new IllegalStateException("Original frozen FILE storage exit receipt is not installed");
-    }
-
-    /** Inspect only the unique original read after reauthorizing the frozen Stage; this is not a write permit. */
-    FrozenReadObservation observeFrozenRead(UUID id, String manifestSha256, UserIdentity identity,
-            ExecutionAnchor anchor);
-
-    /** A frozen parent can retire only if no read was issued or the exact original result was joined. */
-    default boolean frozenReadMayRelease(UUID id, String manifestSha256, UserIdentity identity,
-            ExecutionAnchor anchor) {
-        return !(observeFrozenRead(id, manifestSha256, identity, anchor) instanceof FrozenReadObservation.Pending);
-    }
 
     /** Current, exact, durable evidence; absence and uncertainty are deliberately different. */
     sealed interface FrozenReadObservation {

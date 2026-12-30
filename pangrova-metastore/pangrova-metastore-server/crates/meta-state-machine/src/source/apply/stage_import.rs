@@ -501,6 +501,36 @@ impl Transition<'_> {
                             .map_err(err)?,
                     ));
                 }
+                import::Action::FrozenRead(_) => {
+                    let read = after
+                        .1
+                        .progress
+                        .frozen_read
+                        .as_ref()
+                        .ok_or(PlanError::Denied)?;
+                    let original = &read.issue;
+                    let owner = i.owner().ok_or(PlanError::Denied)?;
+                    let grant = selected
+                        .ddl_owner(&owner, &cmd.route, cmd.observed_at)?
+                        .ok_or(PlanError::Denied)?;
+                    let now = i128::from(cmd.observed_at.epoch_second) * 1000
+                        + i128::from(cmd.observed_at.nano / 1_000_000);
+                    let end = grant.anchor.anchor.expires_at;
+                    if owner.owner_id != original.coordinator
+                        || owner.owner_incarnation != original.incarnation
+                        || owner.fence as u64 != original.fence
+                        || grant.execution_route.authority_epoch != original.epoch
+                        || i128::from(original.deadline)
+                            > i128::from(end.epoch_second) * 1000 + i128::from(end.nano / 1_000_000)
+                        || i128::from(original.timestamp) > now
+                        || i128::from(original.deadline) <= now
+                    {
+                        return Err(PlanError::Denied);
+                    }
+                    if !frozen_worker(selected, original, &cmd.route, cmd.observed_at)? {
+                        return Err(PlanError::Denied);
+                    }
+                }
                 import::Action::Reserve(task, _) => {
                     require_live(selected, task, &after.1, &cmd.route, cmd.observed_at)?;
                     let key = task.key(selected.generation).map_err(err)?;
@@ -631,6 +661,29 @@ fn copy_page(
         }
         _ => Err(err("missing or invalid Stage copy page").into()),
     }
+}
+
+fn frozen_worker(
+    selected: &mut Selected<'_, '_>,
+    issue: &import::FrozenIssue,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+) -> io::Result<bool> {
+    let Some((registry, _)) = selected.active_route(WORKER_REGISTRY_SCOPE)? else {
+        return Ok(false);
+    };
+    if registry.group_id != route.group_id
+        || registry.cluster_incarnation != route.cluster_incarnation
+    {
+        return Ok(false);
+    }
+    Ok(selected
+        .registered_worker(&issue.identity, now)?
+        .is_some_and(|member| {
+            member.expires_at > now
+                && member.lifecycle == registry::WorkerLifecycle::Ready
+                && issue.eligible(&member.registration)
+        }))
 }
 
 // The lease, endpoint, parent and immutable source are selected before the

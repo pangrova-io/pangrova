@@ -84,6 +84,10 @@ class MetaDatasetSourceAuthorityTest extends MetaDatasetAuthorityFixture {
                 .publish(proof, Optional.empty(), Optional.empty(), now))
                 .hasMessageContaining("exact retained logical source");
         assertThat(owner.externalMedia(key)).isEmpty();
+        var beforePublication = owner.operation();
+        var wireKey = MetaTrainingDatasets.wireKey(key);
+        assertThat(beforePublication.client().findPhysical(wireKey, beforePublication.deadline(),
+                beforePublication.workflow()).orElseThrow().physicalReadAuthorized()).isFalse();
         owner.confirmSourceHold(key, intent, b,
                 held -> assertThat(held).isEqualTo(b), now);
         assertThatThrownBy(() -> owner.markSnapshotPublished(key, publication, intent, now))
@@ -92,6 +96,11 @@ class MetaDatasetSourceAuthorityTest extends MetaDatasetAuthorityFixture {
                 .publish(proof, Optional.empty(), Optional.empty(), now);
         assertThat(publicationResult.state()).isEqualTo(TrainingDatasetState.PUBLISHED);
         var reopened = store();
+        var physical = reopened.operation();
+        assertThat(physical.client().findPhysical(wireKey, physical.deadline(), physical.workflow()).orElseThrow()
+                .physicalReadAuthorized()).isTrue();
+        assertThat(physical.client().find(wireKey, physical.deadline(), physical.workflow()).orElseThrow()
+                .physicalReadAuthorized()).isFalse();
         assertThat(reopened.externalMedia(key)).contains(proof);
         assertThat(reopened.sourceHolds(key)).extracting(member -> member.hold().source().id())
                 .containsExactly(first.id(), second.id());

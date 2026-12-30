@@ -9,6 +9,8 @@ pub use copy::*;
 mod intake;
 pub use intake::*;
 mod discovery;
+mod frozen_read;
+pub use frozen_read::{FrozenChange, FrozenIssue, FrozenRead};
 pub use copies::*;
 mod preparation;
 mod publication;

@@ -52,7 +52,7 @@ pub fn read_training_dataset(
 ) -> io::Result<Option<Option<training::Observation>>> {
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
     let row = match key {
-        Selection::Exact(k) => lookup(&mut selected, k)?,
+        Selection::Exact(k) | Selection::PhysicalSnapshot(k) => lookup(&mut selected, k)?,
         Selection::Next(after) => {
             let prefix = training::prefix(generation, 1).map_err(err)?;
             let cursor = after
@@ -106,6 +106,10 @@ pub fn read_training_dataset(
         (Selection::Exact(_), Some((_, record))) => lineage::available(&mut selected, record, now)?,
         _ => false,
     };
+    let physical_read_authorized = match (key, &row) {
+        (Selection::PhysicalSnapshot(_), Some((_, record))) => physical_read(&mut selected, record, now)?,
+        _ => false,
+    };
     let cancelled_receipt_count = match (key, &row) {
         (Selection::Exact(_), Some((_, record))) => {
             match retention::disposition(&mut selected, record)? {
@@ -141,8 +145,37 @@ pub fn read_training_dataset(
             execution_retired: retired,
             authorization_revision: authorization,
             lineage_available,
+            physical_read_authorized,
             cancelled_receipt_count,
         })))
+}
+
+// An identity or an immutable bundle is not a grant. Use precisely the selected
+// snapshot owner and retained-source predicates evaluated by a publication CAS.
+fn physical_read(
+    selected: &mut Selected<'_, '_>,
+    row: &Row,
+    now: InstantValue,
+) -> io::Result<bool> {
+    if row.control.stage != 1 || row.expires <= now || row.holds.is_empty()
+        || row.holds.iter().any(|hold| hold.phase != 3)
+    {
+        return Ok(false);
+    }
+    let id = &row.id;
+    let Some(owner) = load_acl(selected, &id.tenant, &row.principal)? else {
+        return Ok(false);
+    };
+    let refs = owner.refs();
+    let acl = owner.view(&refs);
+    let Ok(grants) = acl.scope_privileges(&row.principal, &id.tenant) else {
+        return Ok(false);
+    };
+    Ok(grants.require(&id.catalog, Some(&id.schema), Some(&id.dataset), "ALTER").is_ok()
+        && allowed(row, &grants)
+        && media_authorized(selected, row, &acl)?
+        && lineage::sources(selected, row, &acl, &grants)?
+        && lineage::authorized(selected, row, &acl, now, false)?)
 }
 
 pub(in crate::source) fn authorize(

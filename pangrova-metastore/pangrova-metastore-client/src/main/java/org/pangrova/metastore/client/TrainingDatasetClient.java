@@ -274,7 +274,7 @@ public final class TrainingDatasetClient {
     }
 
     public record Observed(long revision, Row row, boolean readAuthorized, boolean retired,
-            long authorizationRevision, boolean lineageAvailable, OptionalInt cancelledReceiptCount) {}
+            long authorizationRevision, boolean lineageAvailable, boolean physicalReadAuthorized, OptionalInt cancelledReceiptCount) {}
 
     /** Only a proven conflict permits IF NOT EXISTS to compare retained content. */
     public static final class Conflict extends IllegalStateException {
@@ -373,6 +373,11 @@ public final class TrainingDatasetClient {
         return select(at(key), deadline, workflow, row -> key.equals(row.key()));
     }
 
+    /** Explicit expensive original-source authorization; ordinary reads never run this proof. */
+    public Optional<Observed> findPhysical(Key key, Instant deadline, MetaCallDeadline workflow) {
+        return select(at(key).setPhysicalSnapshot(true), deadline, workflow, row -> key.equals(row.key()));
+    }
+
     private static ReadTrainingDatasetRequest.Builder at(Key key) {
         return ReadTrainingDatasetRequest.newBuilder().setTenant(key.tenant()).setCatalog(key.catalog())
                 .setSchema(key.schema()).setDataset(key.dataset()).setVersion(key.version());
@@ -428,11 +433,13 @@ public final class TrainingDatasetClient {
         workflow.limit(ReadObservationChecks.requireExpiry(observed, result.getObservationExpiresAt(), deadline, INVALID));
         var value = result.getCanonicalRow();
         if (!request.hasReadId() && (result.getReadAuthorized() || result.getExecutionRetired())
-                || request.getVersion() == 0 && result.getLineageAvailable()) throw invalid(INVALID);
+                || request.getVersion() == 0 && result.getLineageAvailable()
+                || !request.getPhysicalSnapshot() && result.getPhysicalReadAuthorized()) throw invalid(INVALID);
         if (result.hasCancelledReceiptCount() && (request.getVersion() == 0 || result.getRevision() == 0
                 || result.getCancelledReceiptCount() < 0)) throw invalid(INVALID);
         if (result.getRevision() == 0) {
-            if (result.getReadAuthorized() || result.getExecutionRetired() || result.getLineageAvailable()) {
+            if (result.getReadAuthorized() || result.getExecutionRetired() || result.getLineageAvailable()
+                    || result.getPhysicalReadAuthorized()) {
                 throw invalid(INVALID);
             }
             if (!value.isEmpty() || !result.getRowSha256().isEmpty()) throw invalid(INVALID);
@@ -442,12 +449,14 @@ public final class TrainingDatasetClient {
             throw invalid(INVALID);
         }
         var row = decode(value);
-        if (!matches.test(row) || result.hasCancelledReceiptCount()
+        if (!matches.test(row) || result.getPhysicalReadAuthorized() && (row.control().stage() != 1
+                || row.holds().isEmpty() || row.holds().stream().anyMatch(hold -> hold.phase() != Phase.PINNED))
+                || result.hasCancelledReceiptCount()
                 && (row.control().stage() < 5 || row.control().job().isEmpty())) throw invalid(INVALID);
         workflow.requireLive();
         if (result.getAuthorizationRevision() <= 0) throw invalid(INVALID);
         return Optional.of(new Observed(result.getRevision(), row, result.getReadAuthorized(),
-                result.getExecutionRetired(), result.getAuthorizationRevision(), result.getLineageAvailable(),
+                result.getExecutionRetired(), result.getAuthorizationRevision(), result.getLineageAvailable(), result.getPhysicalReadAuthorized(),
                 result.hasCancelledReceiptCount() ? OptionalInt.of(result.getCancelledReceiptCount()) : OptionalInt.empty()));
     }
 

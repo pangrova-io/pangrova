@@ -56,7 +56,12 @@ fn wire_import(
             snapshot_manifest_sha256: receipt.map_or_else(Vec::new, |v| v.snapshot.to_vec()),
         }
     });
+    let original_frozen_read = if copies.is_some() {
+        job.progress.frozen_read.as_ref().map_or_else(Vec::new, |r| r.wire())
+    } else { Vec::new() };
     wire::StageImportObservation {
+        original_frozen_read,
+        original_frozen_read_live: false,
         child,
         stopped: Some(life.stopped),
         intake: job.progress.intake.map(|v| wire::StageImportIntake {
@@ -466,7 +471,7 @@ pub(super) async fn read(
                     ..Default::default()
                 })
             }
-            FileRegistryObservation::StageOwned(revision, job, rows, child, frozen_exact_rows) => {
+            FileRegistryObservation::StageOwned(revision, job, rows, child, frozen_exact_rows, live) => {
                 let pending = job.progress.lifecycle.pending();
                 let pending_ordinal = pending.map(|u| u32::from(u.ordinal));
                 let pending_upload = pending.map(|u| u.id.clone());
@@ -478,7 +483,7 @@ pub(super) async fn read(
                         capability_sha256: entry.evidence.capability.map(|v| v.to_vec()),
                     })
                     .collect();
-                R::StageImport(wire_import(
+                let mut observed = wire_import(
                     cut,
                     revision,
                     *job,
@@ -490,7 +495,9 @@ pub(super) async fn read(
                     }),
                     child,
                     vec![],
-                ))
+                );
+                observed.original_frozen_read_live = live;
+                R::StageImport(observed)
             }
             FileRegistryObservation::Preparation(
                 revision,

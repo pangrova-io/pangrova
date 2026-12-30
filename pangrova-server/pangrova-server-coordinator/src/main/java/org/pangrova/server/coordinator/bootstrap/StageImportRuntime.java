@@ -416,7 +416,8 @@ final class StageImportRuntime implements AutoCloseable {
         String backend = preparation.requireSameFrozenRead(role);
         var accepted = new org.pangrova.protocol.stage.FrozenStageReadQualification(backend,
                 role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256());
-        var existing = exactOwner(imports).observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
+        var reads = org.pangrova.persistence.file.api.importing.StageFrozenReads.reader(imports);
+        var existing = reads.observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
         if (existing instanceof StageImportStore.FrozenReadObservation.Joined joined) return joined;
         if (existing instanceof StageImportStore.FrozenReadObservation.StoppedBeforeStorage
                 || existing instanceof StageImportStore.FrozenReadObservation.StoppedAfterStorageJoined) {
@@ -426,14 +427,13 @@ final class StageImportRuntime implements AutoCloseable {
             throw new IllegalStateException("Original frozen FILE read remains pending; it cannot be reissued");
         }
         var issuer = new org.pangrova.coordinator.file.importing.FrozenStageReadIssuer(
-                exactOwner(imports), event -> journal.appendTaskIssuancesSync(java.util.List.of(event)),
-                java.time.Clock.systemUTC());
+                reads, java.time.Clock.systemUTC());
         var issued = issuer.issue(manifest, actor, anchor, accepted, deployment.worker(),
                 deps.workers().getActiveWorkers(), deps.coordination().getCurrentEpoch(), deployment.maxReadBytes());
-        var reader = new org.pangrova.coordinator.file.importing.FrozenStageReadCoordinator(exactOwner(imports),
-                (event, read) -> runs.dispatch(exactOwner(imports), event, read, actor, dispatcher::readFrozenStage));
+        var reader = new org.pangrova.coordinator.file.importing.FrozenStageReadCoordinator(reads,
+                (event, read) -> runs.dispatch(reads, event, read, actor, dispatcher::readFrozenStage));
         var observed = reader.executeRecorded(issued.event(), issued.assignment(), actor);
-        var terminal = exactOwner(imports).observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
+        var terminal = reads.observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
         if (!(terminal instanceof StageImportStore.FrozenReadObservation.Joined joined)
                 || !joined.issued().equals(observed.issuanceEventId()) || joined.bytes() != observed.verifiedBytes()) {
             throw new IllegalStateException("Original frozen FILE receipt is not durable");

@@ -1381,6 +1381,10 @@ message StageImportObservation {
   bytes exact_publication = 19;
   // Only for a completed preparation. This observation cannot be used for a fresh admission.
   bytes original_joined_result = 20;
+  // Bounded canonical original frozen read; only for the fenced parent at the selected exact revision.
+  bytes original_frozen_read = 21;
+  // Current fenced parent, ready original Worker and valid original lease at this same observation.
+  bool original_frozen_read_live = 22;
 }
 
 message StageImportIntake {
@@ -2254,6 +2258,8 @@ message ReadTrainingDatasetRequest {
     string export_job = 9;
     bool next_row = 10;
     string paimon_owner = 11;
+    // An explicit exact published-version request for current protected physical-source authorization.
+    bool physical_snapshot = 12;
   }
 }
 message TrainingDatasetObservation {
@@ -2273,6 +2279,9 @@ message TrainingDatasetObservation {
   // Exact releasing or retired version only. Absent if any issued page still lacks drain.
   // A present zero proves cancellation before issuing any page.
   optional uint32 cancelled_receipt_count = 12;
+  // Positive proof for an exact, published physical directory at this cut;
+  // current owner, complete held sources, and target authorization all qualify.
+  bool physical_read_authorized = 13;
 }
 message ReadTrainingDatasetResponse {
   oneof result {

@@ -370,6 +370,19 @@ public final class ExactObjectRangeTransfer {
         return copy(accessor, location, revision, offset, length, destination, checkpoint, null);
     }
 
+    /** Reads only an already authorized range of the acknowledged version. Deadline covers body and close. */
+    public static int copyBounded(ObjectStoreAccessor accessor, ObjectLocation location, ExactObjectRevision revision,
+            long offset, int length, ByteBuffer destination, Supplier<Duration> remaining,
+            ScheduledExecutorService cancellation, Runnable checkpoint) throws IOException {
+        Objects.requireNonNull(remaining);
+        Objects.requireNonNull(cancellation);
+        location.requireRevisionPath(accessor.storageType(), revision);
+        var copied = copyFrom(revision, offset, length, destination, checkpoint,
+                () -> openBounded(accessor, location, revision, offset, length, remaining, cancellation));
+        positiveRemaining(remaining);
+        return copied;
+    }
+
     /** Records the actual response close independently of a successful body or final checkpoint. */
     public static int copy(ObjectStoreAccessor accessor, ObjectLocation location, ExactObjectRevision revision,
             long offset, int length, ByteBuffer destination, Runnable checkpoint, ExactReadDrain drain)

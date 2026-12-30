@@ -19,6 +19,15 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.coordinator.file.importing.FrozenStageReadIssuer;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.file.api.importing.StageImportAccess;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.persistence.file.api.importing.StageFrozenReads;
+import org.pangrova.persistence.file.api.importing.StageImportStore.FrozenReadObservation;
+import org.pangrova.protocol.stage.FrozenStageReadCommand;
+import org.pangrova.protocol.stage.FrozenStageReadQualification;
+import org.pangrova.worker.copy.StageFrozenFileReadback;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
@@ -56,6 +65,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
@@ -68,7 +78,7 @@ import java.util.function.Function;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Private typed Worker task, original issued journal, actual PostgreSQL and official OSS TLS. */
+/** Private typed Worker task, original issued journal, standalone MetaServer and official OSS TLS. */
 class StageExactJoinedTaskIntegrationTest {
     private static final UserIdentity USER = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant"),
             Instant.EPOCH);
@@ -361,9 +371,61 @@ class StageExactJoinedTaskIntegrationTest {
                 StageExactIntentFixture.assertNoChild(db, attempt.manifest().importId(), intent, recovered);
             }
             assertThat(http.requestCount()).isEqualTo(requests);
+            try (var rotated = generations.second()) {
+                verifySeparateFrozenRead(db, attempt.manifest(), recovered, destination, rotated, accessor,
+                        selected.object().checksum());
+            }
             assertThat(anchors.yield(recovered)).isTrue();
         }
     }
+
+    /** Separately issued read against the immutable provider versions after latest-object replacement. */
+    private static void verifySeparateFrozenRead(MetaExactIssuer db, StageImportManifest manifest,
+            ExecutionAnchor owner, ObjectLocation destination, ManagedFileCapabilityKeyring keys,
+            ObjectStoreAccessor accessor, String fixtureEvidence) throws Exception {
+        var reader = StageFrozenReads.reader(db.meta.exactRole(destination, keys).publication());
+        var id = manifest.importId();
+        String hash = manifest.sha256();
+        var roster = reader.requireFrozenExactRoster(id, hash, USER, owner);
+        long expected = roster.stream().mapToLong(file -> file.revision().object().size()).sum();
+        var workers = db.meta.stageWorkers().getActiveWorkers();
+        assertThat(workers).hasSize(1);
+        var worker = workers.get(0);
+        var role = new FrozenStageReadQualification(manifest.backendSha256(), fixtureEvidence,
+                Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
+        var issuer = new FrozenStageReadIssuer(reader, Clock.systemUTC());
+        var installed = new FrozenStageReadIssuer.AcceptedWorker(worker.workerId(), worker.workerExecutionIdentity());
+        var issued = issuer.issue(manifest, USER, owner, role, installed, workers, db.meta.epoch(), expected);
+        var command = FrozenStageReadCommand.from(issued.event().context().eventId(), issued.assignment());
+        var seal = issued.assignment().seal();
+        var issue = new StageImportAccess.FrozenReadIssue(worker.workerId(), seal.getAttempt().getTaskId(),
+                expected, new StageImportAccess.OriginalIssuance(command.issuanceEventId(),
+                command.admissionSha256(), seal.toByteArray()));
+        assertThat(reader.frozenReadMayRelease(id, hash, USER, owner)).isFalse();
+        assertThat(reader.claimIssuedFrozenExactRoster(id, hash, issue, USER, owner)).isEqualTo(roster);
+        assertThatThrownBy(() -> reader.claimIssuedFrozenExactRoster(id, hash, issue, USER, owner))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> reader.recordFrozenReadback(id, hash, issue, expected + 1, USER, owner))
+                .isInstanceOf(RuntimeException.class);
+        var charged = new java.util.concurrent.atomic.AtomicLong();
+        long verified = StageFrozenFileReadback.verifyRoster(roster, expected,
+                () -> reader.requireIssuedFrozenExactRoster(id, hash, issue, USER, owner),
+                file -> reader.requireFrozenExactFile(id, hash, file.sourceSha256(), USER, owner),
+                keys, destination, accessor, charged::addAndGet,
+                () -> reader.requireLiveFrozenRead(id, hash, issue, USER, owner), 64 * 1024);
+        assertThat(verified).isEqualTo(expected);
+        assertThat(charged.get()).isEqualTo(expected);
+        reader.recordFrozenReadback(id, hash, issue, verified, USER, owner);
+        var reopened = StageFrozenReads.reader(db.meta.exactRole(destination, keys).publication());
+        assertThat(reopened.observeFrozenRead(id, hash, USER, owner)).isEqualTo(new FrozenReadObservation.Joined(
+                command.issuanceEventId(), worker.workerId(), verified, roster.get(0).rowManifestSha256()));
+        assertThat(reopened.frozenReadMayRelease(id, hash, USER, owner)).isTrue();
+        assertThatThrownBy(() -> reopened.requireLiveFrozenRead(id, hash, issue, USER, owner))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> issuer.issue(manifest, USER, owner, role, installed, workers,
+                db.meta.epoch(), expected)).isInstanceOf(RuntimeException.class);
+    }
+
 
     private static StageImportRows.Plan verifyExactRows(MetaExactIssuer.Attempt attempt,
             ManagedFileCapabilityKeyring keys, StageImportRows.Target target,

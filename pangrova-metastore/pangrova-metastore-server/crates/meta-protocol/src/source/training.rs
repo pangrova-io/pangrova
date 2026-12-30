@@ -595,12 +595,14 @@ pub struct Observation {
     pub execution_retired: bool,
     pub authorization_revision: u64,
     pub lineage_available: bool,
+    pub physical_read_authorized: bool,
     pub cancelled_receipt_count: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Selection {
     Exact(Key),
+    PhysicalSnapshot(Key),
     Job(String, String),
     Read(String),
     PaimonOwner(String),
@@ -615,7 +617,7 @@ pub fn prefix(generation: u64, tag: u8) -> Result<Vec<u8>, CodecError> {
 impl Selection {
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
-            Self::Exact(k) | Self::Next(Some(k)) => k.key(generation),
+            Self::Exact(k) | Self::PhysicalSnapshot(k) | Self::Next(Some(k)) => k.key(generation),
             Self::Next(None) => prefix(generation, 1),
             Self::Job(t, j) => {
                 let mut p = prefix(generation, 2)?;

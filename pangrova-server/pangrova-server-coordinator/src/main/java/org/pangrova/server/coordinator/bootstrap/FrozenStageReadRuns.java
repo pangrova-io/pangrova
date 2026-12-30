@@ -6,7 +6,7 @@ import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.file.api.importing.FrozenStageFilePage;
 import org.pangrova.file.api.importing.StageImportAccess;
-import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.importing.StageFrozenReads;
 import org.pangrova.protocol.stage.FrozenStageReadAssignment;
 import org.pangrova.protocol.stage.FrozenStageReadCommand;
 import org.pangrova.protocol.stage.FrozenStageReadSourceExchange;
@@ -39,7 +39,7 @@ final class FrozenStageReadRuns {
         permits = new Semaphore(maxActive);
     }
 
-    FrozenStageReadCommand.Observation dispatch(StageImportStore store, TaskStateEvent issued,
+    FrozenStageReadCommand.Observation dispatch(StageFrozenReads store, TaskStateEvent issued,
             FrozenStageReadAssignment read, UserIdentity actor, FrozenStageReadCoordinator.Transport transport) {
         var scope = hold(store, issued, read, actor);
         try {
@@ -49,7 +49,7 @@ final class FrozenStageReadRuns {
         }
     }
 
-    private Lease hold(StageImportStore store, TaskStateEvent issued, FrozenStageReadAssignment read,
+    private Lease hold(StageFrozenReads store, TaskStateEvent issued, FrozenStageReadAssignment read,
             UserIdentity actor) {
         if (issued.issuance() == null || !"SCHEDULED".equals(issued.state())
                 || !issued.queryId().equals(read.parent().executionId())

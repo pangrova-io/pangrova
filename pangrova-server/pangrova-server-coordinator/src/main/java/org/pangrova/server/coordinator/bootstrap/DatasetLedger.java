@@ -52,6 +52,8 @@ final class DatasetLedger {
     Export export;
     Published published;
     SnapshotPublication snapshot;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    MetaDatasetPhysicalReceipt physical;
     Instant publicationAfter;
     Instant retentionAfter;
     DatasetExternalMediaManifest media;

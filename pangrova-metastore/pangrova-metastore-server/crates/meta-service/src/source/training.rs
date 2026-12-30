@@ -29,6 +29,7 @@ pub(super) async fn read(
         && key.dataset.is_empty();
     let key = match request.selector.as_ref() {
         None => Selection::Exact(key),
+        Some(Selector::PhysicalSnapshot(true)) => Selection::PhysicalSnapshot(key),
         Some(Selector::NextRow(true)) => Selection::Next(if empty && key.tenant.is_empty() {
             None
         } else {
@@ -55,6 +56,7 @@ pub(super) async fn read(
             execution_retired,
             authorization_revision,
             lineage_available,
+            physical_read_authorized,
             cancelled_receipt_count,
         ) = match v.value {
             Some(observed) => {
@@ -68,10 +70,11 @@ pub(super) async fn read(
                     observed.execution_retired,
                     observed.authorization_revision,
                     observed.lineage_available,
+                    observed.physical_read_authorized,
                     observed.cancelled_receipt_count,
                 )
             }
-            None => (0, Vec::new(), Vec::new(), false, false, 0, false, None),
+            None => (0, Vec::new(), Vec::new(), false, false, 0, false, false, None),
         };
         let observation = wire::TrainingDatasetObservation {
             selection: Some(request),
@@ -85,6 +88,7 @@ pub(super) async fn read(
             execution_retired,
             authorization_revision,
             lineage_available,
+            physical_read_authorized,
             cancelled_receipt_count,
         };
         v.publication.check(service.clock.as_ref())?;

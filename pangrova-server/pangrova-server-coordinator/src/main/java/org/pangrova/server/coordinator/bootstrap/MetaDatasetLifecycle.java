@@ -50,8 +50,15 @@ import static org.pangrova.server.coordinator.bootstrap.DatasetLedger.Phase;
 
 /** Publication, read admission and reclamation share the original definition revision. */
 final class MetaDatasetLifecycle extends MetaTrainingDatasets implements TrainingDatasetLifecycleStore {
+    private final Supplier<MetaSourceObjects> physicalObjects;
+
     MetaDatasetLifecycle(Supplier<CoordinatorMetaRuntime> runtime) {
-        super(runtime);
+        this(runtime, () -> null);
+    }
+
+    MetaDatasetLifecycle(Supplier<CoordinatorMetaRuntime> runtime, Supplier<MetaSourceObjects> physicalObjects) {
+        super(runtime, physicalObjects);
+        this.physicalObjects = physicalObjects;
     }
 
     static void require(boolean condition) {
@@ -88,6 +95,10 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
             }
             return result;
         }
+    }
+
+    @Override public org.pangrova.ai.control.feature.DatasetPhysicalManifest.Store physicalManifests() {
+        return new MetaDatasetPhysicalStore(this, physicalObjects, Optional.empty());
     }
 
     private Edit edit(Key key) {

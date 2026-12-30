@@ -73,6 +73,7 @@ pub enum Action {
     Transfer(Box<Preparation>, Hash, Upload),
     Exact(Box<Preparation>, Hash, Box<exact::Command>),
     Freeze(Box<exact::Frozen>),
+    FrozenRead(FrozenChange),
     Retire(exact::Id, Hash),
     Bind(Binding),
     Start,
@@ -149,6 +150,10 @@ impl Change {
                 p.push(18);
                 f.append(p)?;
             }
+            Action::FrozenRead(change) => {
+                p.push(20);
+                change.append(p)?;
+            }
             Action::Bind(b) => {
                 p.push(11);
                 b.append(p)?;
@@ -203,6 +208,7 @@ impl Change {
             15 => Action::Intake(r.u16()?, hash(r)?),
             16 => Action::Activate,
             18 => Action::Freeze(Box::new(exact::Frozen::read(r)?)),
+            20 => Action::FrozenRead(FrozenChange::read(r)?),
             19 => Action::Retire(id(r)?, hash(r)?),
             17 => Action::Exact(
                 Box::new(Preparation::read(r)?),
@@ -231,6 +237,7 @@ pub struct Progress {
     pub joined: Vec<u8>,
     pub copied: Vec<u8>,
     pub lifecycle: Lifecycle,
+    pub frozen_read: Option<FrozenRead>,
     pub intake: Option<Intake>,
     pub open: Option<Open>,
     pub discovered: Vec<Head>,
@@ -262,7 +269,18 @@ impl Progress {
         cancelled: bool,
     ) -> Result<(), CodecError> {
         let n = self.discovered.len();
-        if self.lifecycle != Lifecycle::default() && self.sealed.is_none()
+        if self.frozen_read.as_ref().is_some_and(|read| {
+            !o.exact
+                || self.sealed.is_none()
+                || self.open.is_some()
+                || read.issue.job != o.import_id
+                || self
+                    .lifecycle
+                    .binding
+                    .as_ref()
+                    .is_none_or(|b| b.rows != read.issue.rows)
+                || !(0..n).all(|i| self.joined(i))
+        }) || self.lifecycle != Lifecycle::default() && self.sealed.is_none()
             || n > o.paths.len()
             || (self.open.is_some() || !self.joined.is_empty()) && self.sealed.is_none()
             || !self.copied.is_empty() && self.sealed.is_none()
@@ -318,7 +336,11 @@ impl Progress {
                         + 2 * u8::from(!self.joined.is_empty())
                         + 4 * u8::from(!self.copied.is_empty())
                         + 8 * u8::from(self.lifecycle != Lifecycle::default());
-                    p.push(phase);
+                    p.push(if self.frozen_read.is_some() {
+                        20
+                    } else {
+                        phase
+                    });
                     at.append(p);
                     if !self.joined.is_empty() {
                         framed(p, &self.joined)?;
@@ -335,6 +357,9 @@ impl Progress {
                     }
                     if self.lifecycle != Lifecycle::default() {
                         self.lifecycle.append(p, self, o, cancelled)?;
+                    }
+                    if let Some(read) = &self.frozen_read {
+                        p.extend(read.bytes()?);
                     }
                 } else {
                     p.push(0);
@@ -360,7 +385,8 @@ impl Progress {
             }
             2 => v.aborted = true,
             19 => v.intake = Some(Intake::read(r)?),
-            phase @ 3..=18 => {
+            stored @ (3..=18 | 20) => {
+                let phase = if stored == 20 { 17 } else { stored };
                 v.sealed = Some(InstantValue::read(r)?);
                 if (phase - 3) & 2 != 0 {
                     v.joined = read_frame(r, 512)?;
@@ -383,6 +409,9 @@ impl Progress {
                 }
                 if (phase - 3) & 8 != 0 {
                     v.lifecycle = Lifecycle::read(r)?;
+                }
+                if stored == 20 {
+                    v.frozen_read = Some(FrozenRead::read(r)?);
                 }
             }
             _ => return Err(CodecError::Kind),

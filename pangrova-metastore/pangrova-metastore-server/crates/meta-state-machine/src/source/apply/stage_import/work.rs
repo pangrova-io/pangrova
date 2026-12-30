@@ -22,12 +22,60 @@ impl table::LogicalRow for Row {
     }
 }
 
+fn frozen_read(job: &mut Job, change: &import::FrozenChange) -> Result<(), PlanError> {
+    use import::FrozenChange::*;
+    let conflict = || PlanError::Rejected(SourceAuthorityRejection::Conflict);
+    let p = &job.progress;
+    if !job.original.exact
+        || p.aborted
+        || p.lifecycle.terminal()
+        || p.lifecycle.started
+        || p.open.is_some()
+    {
+        return Err(conflict());
+    }
+    if let Issue(issue) = change {
+        if job.cancelled || p.frozen_read.is_some() {
+            return Err(conflict());
+        }
+        issue.require_manifest(job).map_err(|_| conflict())?;
+        job.progress.frozen_read = Some(import::FrozenRead {
+            issue: issue.clone(),
+            phase: 1,
+            bytes: 0,
+        });
+        return Ok(());
+    }
+    let original = p.frozen_read.as_ref().ok_or_else(conflict)?;
+    let (key, phase, bytes) = match change {
+        Claim(key) if original.phase == 1 && !job.cancelled => (key, 2, 0),
+        Join(key, n)
+            if original.phase == 2 && original.issue.require_manifest(job).ok() == Some(*n) =>
+        {
+            (key, 3, *n)
+        }
+        StopBefore(key) if original.phase == 2 => (key, 4, 0),
+        StopAfter(key) if original.phase == 2 => (key, 5, 0),
+        _ => return Err(conflict()),
+    };
+    if *key != original.issue.digest() {
+        return Err(conflict());
+    }
+    let updated = job.progress.frozen_read.as_mut().ok_or_else(conflict)?;
+    updated.phase = phase;
+    updated.bytes = bytes;
+    Ok(())
+}
+
 pub(super) fn advance(job: &mut Job, action: &Action, now: InstantValue) -> Result<(), PlanError> {
     let conflict = || PlanError::Rejected(SourceAuthorityRejection::Conflict);
     let confirmed = match action {
         Action::Finish(task, done) => done.require_source(task, job).map_err(|_| conflict())?,
         _ => false,
     };
+    if let Action::FrozenRead(change) = action {
+        return frozen_read(job, change);
+    }
     let p = &mut job.progress;
     if matches!(action, Action::Retire(..))
         && job.original.exact
@@ -457,9 +505,24 @@ pub fn read_stage_work(
             let entries = publication::roster(&mut selected, &job)?;
             let child = publication::child(&mut selected, &job, now)?;
             let frozen = exact::frozen(&mut selected, &job)?;
+            let live = if let Some(read) = &job.progress.frozen_read {
+                let issue = &read.issue;
+                let instant =
+                    i128::from(now.epoch_second) * 1000 + i128::from(now.nano / 1_000_000);
+                !job.cancelled
+                    && read.phase <= 2
+                    && issue.coordinator == *coordinator
+                    && issue.incarnation == *incarnation
+                    && issue.fence == *fence as u64
+                    && issue.epoch == owned.execution_route.authority_epoch
+                    && instant < i128::from(issue.deadline)
+                    && super::frozen_worker(&mut selected, issue, target, now)?
+            } else {
+                false
+            };
             Ok(
                 (!selected.exhausted).then_some(FileRegistryObservation::StageOwned(
-                    revision, job, entries, child, frozen,
+                    revision, job, entries, child, frozen, live,
                 )),
             )
         }

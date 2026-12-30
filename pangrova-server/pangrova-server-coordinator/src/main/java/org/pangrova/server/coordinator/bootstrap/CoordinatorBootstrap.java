@@ -170,7 +170,9 @@ public final class CoordinatorBootstrap {
                     "QualityResultProvider requires a Meta query process without JDBC metadata");
         }
         if (config.role().isQuery()) {
-            var training = new MetaTrainingDatasets(() -> metaRuntime);
+            var training = new MetaTrainingDatasets(() -> metaRuntime,
+                    () -> metaSourceFrameLocation == null || metaSourceFrameAccessor == null ? null
+                            : new MetaSourceObjects(metaSourceFrameLocation, metaSourceFrameAccessor));
             var features = new MetaFeatureCatalog(() -> metaRuntime, training);
             dataCatalog.publish(new CoordinatorDataCatalog.Stores(features, features, training));
         }
