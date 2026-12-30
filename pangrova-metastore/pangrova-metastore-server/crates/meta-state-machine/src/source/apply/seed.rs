@@ -159,6 +159,7 @@ impl Transition<'_> {
                     .table_cell::<Cell>(seed_key(g, execution).map_err(err)?)?
                     .is_some()
                     || !unclaimed(selected, &seed.prepared)?
+                    || !crate::source::apply::iceberg_seed::unclaimed(selected, &seed.prepared)?
                 {
                     return Err(conflict());
                 }
@@ -260,6 +261,7 @@ mod tests {
                 format_version: 2,
                 head_revision: 1,
                 column_tags: Default::default(),
+                ordinary: None,
                 generated: None,
             }),
             definition_sha256: definition.definition.content_sha256,

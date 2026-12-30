@@ -105,6 +105,9 @@ impl ManagedIcebergCatalogAction {
                 permit: Some(p), ..
             } if p.generated.is_some() => 12,
             Self::CreateTable {
+                permit: Some(p), ..
+            } if p.ordinary.is_some() => 17,
+            Self::CreateTable {
                 permit: Some(_), ..
             } => 10,
             Self::RenameTable {
@@ -127,7 +130,7 @@ impl ManagedIcebergCatalogAction {
                 append_name(out, namespace)?;
                 append_properties(out, entries)?;
                 if let Some(evidence) = permit {
-                    if evidence.generated.is_some() {
+                    if evidence.generated.is_some() || evidence.ordinary.is_some() {
                         return Err(CodecError::Inconsistent);
                     }
                     evidence.append(out)?;
@@ -166,6 +169,9 @@ impl ManagedIcebergCatalogAction {
                 super::identity::root_hash(root)?;
                 append_location(out, root)?;
                 append_location(out, metadata_location)?;
+                if let Some(ordinary) = permit.as_ref().and_then(|p| p.ordinary.as_ref()) {
+                    ordinary.require_location(root, metadata_location, *format_version)?;
+                }
                 if let Some(generated) = permit.as_ref().and_then(|p| p.generated.as_ref()) {
                     generated.require_location(root, metadata_location, *format_version)?;
                     if generated.snapshot.is_some() {
@@ -220,7 +226,7 @@ impl ManagedIcebergCatalogAction {
                     return Err(CodecError::Inconsistent);
                 }
                 if let Some(evidence) = permit {
-                    if evidence.generated.is_some() {
+                    if evidence.generated.is_some() || evidence.ordinary.is_some() {
                         return Err(CodecError::Inconsistent);
                     }
                     evidence.append(out)?;
@@ -255,7 +261,7 @@ impl ManagedIcebergCatalogAction {
                 out.extend(revision(*expected_head_revision)?.to_be_bytes());
                 append_location(out, expected_metadata_location)?;
                 if let Some(evidence) = permit {
-                    if evidence.generated.is_some() {
+                    if evidence.generated.is_some() || evidence.ordinary.is_some() {
                         return Err(CodecError::Inconsistent);
                     }
                     evidence.append(out)?;
@@ -271,7 +277,7 @@ impl ManagedIcebergCatalogAction {
                 namespace: read_name(r)?,
                 properties: read_properties(r)?,
                 permit: if tag == 16 {
-                    Some(Box::new(IcebergDdlPermit::read(r, false)?))
+                    Some(Box::new(IcebergDdlPermit::read(r, false, false)?))
                 } else {
                     None
                 },
@@ -292,7 +298,7 @@ impl ManagedIcebergCatalogAction {
                 namespace: read_name(r)?,
                 expected_revision: r.u64()?,
             },
-            tag @ (4 | 10 | 12) => {
+            tag @ (4 | 10 | 12 | 17) => {
                 let namespace = read_name(r)?;
                 let table = read_name(r)?;
                 let table_uuid: [u8; 16] =
@@ -308,7 +314,7 @@ impl ManagedIcebergCatalogAction {
                     metadata_location,
                     format_version,
                     permit: if tag != 4 {
-                        Some(Box::new(IcebergDdlPermit::read(r, tag == 12)?))
+                        Some(Box::new(IcebergDdlPermit::read(r, tag == 12, tag == 17)?))
                     } else {
                         None
                     },
@@ -347,7 +353,7 @@ impl ManagedIcebergCatalogAction {
                 new_namespace: read_name(r)?,
                 new_table: read_name(r)?,
                 permit: if tag == 14 {
-                    Some(Box::new(IcebergDdlPermit::read(r, false)?))
+                    Some(Box::new(IcebergDdlPermit::read(r, false, false)?))
                 } else {
                     None
                 },
@@ -367,7 +373,7 @@ impl ManagedIcebergCatalogAction {
                 expected_head_revision: r.u64()?,
                 expected_metadata_location: read_location(r)?,
                 permit: if tag == 15 {
-                    Some(Box::new(IcebergDdlPermit::read(r, false)?))
+                    Some(Box::new(IcebergDdlPermit::read(r, false, false)?))
                 } else {
                     None
                 },

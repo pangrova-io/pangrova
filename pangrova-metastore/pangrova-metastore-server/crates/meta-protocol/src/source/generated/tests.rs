@@ -135,6 +135,7 @@ fn publication_command_binds_holder_operation_and_output() {
         revision: 6,
         manifest: manifest(),
         action: OriginalAction::Start,
+        definitions: None,
     };
     let op = intent.operation_id().unwrap();
     assert_eq!(

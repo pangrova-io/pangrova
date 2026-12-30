@@ -17,6 +17,20 @@ fn decode(request: wire::ReadIcebergInputRequest) -> Result<IcebergInputRequest,
     let purpose = match required(request.purpose, "Iceberg input purpose")? {
         Purpose::Select(_) => IcebergReadPurpose::Select,
         Purpose::Write(_) => IcebergReadPurpose::Write,
+        Purpose::MaterializationReader(reader) => {
+            let intent = meta_protocol::source::materialization::ReaderIntent::decode(&reader.canonical_reader_intent)
+                .map_err(|_| invalid("exact materialization reader intent"))?;
+            if reader.columns.is_empty() || reader.columns.len() > 1024 {
+                return Err(invalid("bounded materialization output roster"));
+            }
+            IcebergReadPurpose::MaterializationReader {
+                intent: Box::new(intent),
+                pin_revision: reader.pin_revision,
+                columns: reader.columns.into_iter().map(|column| meta_protocol::source::acl::ReadColumn {
+                    field_id: column.field_id, name: column.name, readable: true, mask: None,
+                }).collect(),
+            }
+        }
         Purpose::Quality(q) => IcebergReadPurpose::Quality {
             parent: DdlExecutionOwner {
                 execution_id: q.parent_execution_id,
@@ -154,6 +168,7 @@ pub(super) async fn read(
                 signed_roster_sha256,
                 members,
                 provenance: Some(match value.provenance {
+                    IcebergInputProvenance::OrdinaryFirstWrite(digest)=>Provenance::OrdinaryWriteSha256(digest.to_vec()),
                     IcebergInputProvenance::GeneratedWrite(digest) => {
                         Provenance::GeneratedWriteSha256(digest.to_vec())
                     }

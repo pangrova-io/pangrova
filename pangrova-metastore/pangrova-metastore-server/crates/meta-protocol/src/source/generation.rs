@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Generation submissions are immutable. A job, its dispatch spec, ordered
 //! pages, idempotency and queue entries share one apply revision.
+pub mod append;
 pub mod control;
 pub mod evidence;
 pub mod lease;
@@ -301,6 +302,7 @@ pub enum Record {
     Control(control::State),
     Multipart(u16, multipart::Entry),
     Reported(evidence::Reported),
+    AppendPin(append::Pin),
     Execution,
     Part(u16, Vec<u8>),
     Idempotency(String),
@@ -320,6 +322,7 @@ impl Cell {
     pub fn key(&self, g: u64) -> Result<Vec<u8>> {
         let a = &self.binding;
         Ok(match &self.record {
+            Record::AppendPin(_) => append::Pin::key(g, &a.tenant, &a.job)?,
             Record::Reported(r) => evidence::Reported::key(g, a, r.created)?,
             Record::Progress { .. } => lease::progress_key(g, &a.tenant, &a.job)?,
             Record::Multipart(position, entry) => {
@@ -332,12 +335,7 @@ impl Cell {
             Record::Leased(l) => lease::lease_key(g, &a.tenant, &a.job, l.position)?,
             Record::Execution => execution_key(g, execution_digest(&a.tenant, &a.job))?,
             Record::Part(n, _) => row_key(g, &a.tenant, &a.job, *n)?,
-            Record::Idempotency(id) => {
-                let mut p = prefix(g, 2)?;
-                text(&mut p, &a.tenant)?;
-                text(&mut p, id)?;
-                p
-            }
+            Record::Idempotency(id) => append::slot_key(g, &a.tenant, id)?,
             Record::Artifact(artifact, generation) => {
                 let mut p = prefix(g, 3)?;
                 for s in [&a.tenant, artifact, generation] {
@@ -363,6 +361,10 @@ impl Cell {
                 p.push(7);
                 p.extend(claimed.to_be_bytes());
                 p.extend(total.to_be_bytes());
+            }
+            Record::AppendPin(pin) => {
+                p.push(14);
+                p.extend(pin.canonical()?);
             }
             Record::Reported(r) => {
                 p.push(13);
@@ -438,6 +440,7 @@ impl Cell {
                 claimed: r.u16()?,
                 total: r.u16()?,
             },
+            14 => Record::AppendPin(append::Pin::read(r)?),
             13 => Record::Reported(evidence::Reported::read(r)?),
             12 => Record::Multipart(r.u16()?, multipart::Entry::read(r)?),
             11 => Record::Control(control::State::read(r)?),
@@ -516,6 +519,7 @@ impl Admission {
             || self.acceptance == [0; 32]
             || self.submission.execution_kind != "BUILD"
             || self.submission.artifact_type == "TABULAR_EXPORT"
+            || self.submission.idempotency.starts_with(append::PREFIX)
         {
             return Err(CodecError::Inconsistent);
         }
@@ -555,6 +559,10 @@ impl Position {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Query {
+    AppendTarget {
+        tenant: String,
+        origin: append::Origin,
+    },
     Execution(Hash),
     Multipart {
         tenant: String,
@@ -586,6 +594,10 @@ pub enum Query {
 impl Query {
     pub fn validate(&self) -> Result<()> {
         match self {
+            Self::AppendTarget { tenant, origin } => {
+                append::slot_key(1, tenant, &origin.slot()?)?;
+            }
+
             Self::Completion {
                 tenant,
                 job,
@@ -643,6 +655,7 @@ impl Query {
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Observation {
+    pub generated_hold: Option<Vec<u8>>,
     pub original: Option<Vec<u8>>,
     pub grant: Option<([u8; 32], Vec<String>)>,
     pub next_page: Option<u32>,

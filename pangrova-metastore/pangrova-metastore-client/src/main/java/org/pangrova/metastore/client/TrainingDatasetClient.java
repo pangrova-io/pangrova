@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.UUID;
@@ -341,9 +342,9 @@ public final class TrainingDatasetClient {
                             in.readLong()));
                 }
                 for (var identities : List.of(pins, reservations)) {
-                    int count = in.readUnsignedShort();
-                    if (count > 1024) throw invalid(INVALID);
-                    for (int i = 0; i < count; i++) identities.add(ByteString.copyFrom(in.readNBytes(32)));
+                    int identityCount = in.readUnsignedShort();
+                    if (identityCount > 1024) throw invalid(INVALID);
+                    for (int i = 0; i < identityCount; i++) identities.add(ByteString.copyFrom(in.readNBytes(32)));
                 }
                 if (pins.isEmpty() && reservations.isEmpty()) throw invalid(INVALID);
             }

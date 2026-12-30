@@ -42,6 +42,23 @@ public final class ScalarObjectStorage {
     }
 
     FileSystemAccessor resolve(CatalogDescriptor descriptor, String tenant, String schema) {
+        return resolve(descriptor, tenant, schema, null);
+    }
+
+    /** Bind every provider call to this statement's original deadline and execution authority. */
+    public FileSystemAccessor resolveBounded(
+            CatalogDescriptor descriptor,
+            String tenant,
+            String schema,
+            java.util.function.Supplier<java.time.Duration> remaining) {
+        return resolve(descriptor, tenant, schema, Objects.requireNonNull(remaining));
+    }
+
+    private FileSystemAccessor resolve(
+            CatalogDescriptor descriptor,
+            String tenant,
+            String schema,
+            java.util.function.Supplier<java.time.Duration> remaining) {
         var scope = new ScalarArtifactIntents.ObjectScope(tenant, descriptor.name(), schema,
                 descriptor.incarnationId(), descriptor.revision());
         var properties = descriptor.properties();
@@ -63,7 +80,7 @@ public final class ScalarObjectStorage {
         var location = ObjectLocation.forRoot("scalar-index", provider, root,
                 properties.get(prefix + "endpoint").replaceAll("/+$", ""), properties.get(prefix + "region"),
                 credentials, options);
-        return new ScalarObjectFiles(receipts, scope, root, location);
+        return new ScalarObjectFiles(receipts, scope, root, location, remaining);
     }
 
     private String credential(String value, String tenant) {

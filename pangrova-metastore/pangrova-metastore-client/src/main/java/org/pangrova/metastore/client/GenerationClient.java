@@ -74,7 +74,8 @@ public final class GenerationClient {
             Instant deadline, MetaCallDeadline workflow) {
         if (!SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
                 || revision <= 0 || !submission.executionKind().equals("BUILD")
-                || submission.artifactType().equals("TABULAR_EXPORT")) {
+                || submission.artifactType().equals("TABULAR_EXPORT")
+                || submission.idempotency().startsWith(GeneratedAppendAdmission.PREFIX)) {
             throw invalid("Generation requires its original accepted build statement");
         }
         var body = encode(out -> {
@@ -83,6 +84,36 @@ public final class GenerationClient {
             out.write(digestBytes(acceptance));
             out.writeLong(revision);
             out.write(submission.canonical());
+        });
+        mutate(body, deadline, workflow);
+    }
+
+    public void submitGenerated(GeneratedAppendAdmission admission, Submission submission,
+            Instant deadline, MetaCallDeadline workflow) {
+        mutate(admission.request(submission, certificate), deadline, workflow);
+    }
+
+    public void advanceGeneratedHold(GeneratedAppendAdmission authority, Work work, Instant deadline,
+            MetaCallDeadline workflow) {
+        var pin = work.generatedHold().orElseThrow();
+        if (!certificate.equals(ByteString.copyFrom(authority.actor().certificateSha256()))
+                || pin.phase() == GeneratedSourceHold.Phase.RELEASED || !pin.query().equals(authority.original().query())
+                || !pin.proposal().equals(authority.original().proposal()) || !pin.target().equals(authority.target())
+                || !pin.table().equals(authority.original().source().uuid()) || pin.snapshot() != authority.original().source().snapshot()
+                || !pin.metadata().equals(authority.original().source().metadataSha256())
+                || !work.original().tenant().equals(authority.original().tenant())) throw invalid("Foreign generated source hold");
+        byte[] body = encode(out -> {
+            out.writeByte(9);
+            out.write(authority.actor().certificateSha256());
+            out.writeLong(authority.actor().enrollmentRevision());
+            CoordinatorMembershipIntentCodec.fence(out, authority.holder());
+            out.writeLong(authority.term());
+            out.writeLong(authority.original().revision());
+            text(out, work.original().tenant(), 1024);
+            text(out, work.original().job(), 1024);
+            out.write(org.pangrova.common.crypto.Sha256Digests.sha256().digest(work.original().canonical()));
+            out.write(pin.canonical());
+            out.writeLong(pin.revision());
         });
         mutate(body, deadline, workflow);
     }
@@ -245,8 +276,11 @@ public final class GenerationClient {
     }
 
     public record Work(Submission original, Optional<Integer> nextPage, Optional<Publication> publication,
-            Optional<Grant> grant, Optional<Instant> cancelled) {
+            Optional<Grant> grant, Optional<Instant> cancelled, Optional<GeneratedSourceHold> generatedHold) {
         public Work {
+            if (original.idempotency().startsWith(GeneratedAppendAdmission.PREFIX) != generatedHold.isPresent()
+                    || generatedHold.filter(p -> p.phase() != GeneratedSourceHold.Phase.PINNED).isPresent()
+                    && (nextPage.isPresent() || grant.isPresent())) throw invalid("Unconfirmed generated source hold");
             if (cancelled.isPresent() && (publication.isPresent() || nextPage.isPresent())) {
                 throw invalid("Cancelled generation with a live page or publication");
             }
@@ -432,6 +466,19 @@ public final class GenerationClient {
 
     public Optional<Work> work(String tenant, String job, Instant deadline, MetaCallDeadline workflow) {
         var page = read(ReadGenerationRequest.newBuilder().setIdentity(identity(tenant, job)), deadline, workflow);
+        return work(page,tenant, Optional.of(job),Optional.empty());
+    }
+
+    /** Discover only the immutable generation admitted by this one committed statement for this column. */
+    public Optional<Work> generatedTarget(GeneratedWorkReader.Work original, String target, Instant deadline,
+            MetaCallDeadline workflow) {
+        var selector=org.pangrova.protocol.meta.v1.GenerationAppendTarget.newBuilder().setTenant(original.tenant())
+                .setQuery(original.query()).setProposalSha256(ByteString.copyFrom(digestBytes(original.proposal()))).setTargetColumn(target);
+        var page=read(ReadGenerationRequest.newBuilder().setAppendTarget(selector),deadline,workflow);
+        return work(page,original.tenant(), Optional.empty(), Optional.of(GeneratedAppendAdmission.slot(original.query(),original.proposal(),target)));
+    }
+
+    private Optional<Work> work(GenerationObservation page,String tenant,Optional<String> job,Optional<String> slot) {
         if (page.hasNext() || page.getCandidatesCount() > 0 || !page.hasOriginal() && page.hasNextPage()) {
             throw invalid("Unexpected scheduler payload");
         }
@@ -439,7 +486,8 @@ public final class GenerationClient {
             return Optional.empty();
         }
         var original = Submission.decode(page.getOriginal().toByteArray());
-        if (!tenant.equals(original.tenant()) || !job.equals(original.job())) {
+        if (!tenant.equals(original.tenant()) || job.filter(v->!v.equals(original.job())).isPresent()
+                || slot.filter(v->!v.equals(original.idempotency())).isPresent()) {
             throw invalid("Wrong generation identity");
         }
         Optional<Publication> published = Optional.empty();
@@ -453,7 +501,9 @@ public final class GenerationClient {
         return Optional.of(new Work(original, page.hasNextPage() ? Optional.of(page.getNextPage()) : Optional.empty(),
                 published, page.hasGrant() ? Optional.of(new Grant(page.getGrant().getAuthoritySha256(),
                         java.util.Set.copyOf(page.getGrant().getCurrentDirectRolesList()))) : Optional.empty(),
-                page.hasCancelledAt() ? Optional.of(MetaWireCodec.decodeInstant(page.getCancelledAt())) : Optional.empty()));
+                page.hasCancelledAt() ? Optional.of(MetaWireCodec.decodeInstant(page.getCancelledAt())) : Optional.empty(),
+                page.hasGeneratedSourceHold() ? Optional.of(GeneratedSourceHold.decode(page.getGeneratedSourceHold(), original,
+                        page.getApplied().getIndex())) : Optional.empty()));
     }
 
     private GenerationObservation read(ReadGenerationRequest.Builder builder, Instant deadline,
@@ -466,10 +516,10 @@ public final class GenerationClient {
             throw new IllegalStateException("Generation unavailable " + reason);
         }
         var page = response.getObservation();
-        if ((page.hasCancelledAt() || page.hasGrant()) && (!request.hasIdentity() || !page.hasOriginal())
+        if ((page.hasGeneratedSourceHold() || page.hasCancelledAt() || page.hasGrant()) && (!(request.hasIdentity() || request.hasAppendTarget()) || !page.hasOriginal())
                 || page.hasMultipart() && !request.hasMultipart()
                 || page.hasCompletion() && !request.hasCompletion()
-                || page.hasPublication() && (!request.hasIdentity() || !page.hasOriginal())
+                || page.hasPublication() && (!(request.hasIdentity() || request.hasAppendTarget()) || !page.hasOriginal())
                 || !request.equals(page.getSelection()) || !page.hasApplied() || !page.hasObservedAt()
                 || !page.hasObservationExpiresAt()) {
             throw invalid("Invalid generation selection");

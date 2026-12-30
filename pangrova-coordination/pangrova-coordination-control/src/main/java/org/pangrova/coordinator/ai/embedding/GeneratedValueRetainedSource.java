@@ -26,7 +26,7 @@ public final class GeneratedValueRetainedSource {
                 table.schemaFingerprint(), selection.read().sourceIdentity(), owner);
     }
 
-    static void acquire(QualifiedTableName table, ConnectorSession session, ConnectorMetadata metadata,
+    public static void acquire(QualifiedTableName table, ConnectorSession session, ConnectorMetadata metadata,
             GeneratedValueSnapshotPin.Reservation request, RetainedCatalogDeployment deployment) {
         var provider = metadata.getGeneratedValueSnapshotPinProvider(session).orElseThrow(() ->
                 new IllegalStateException("Generated source lacks its original retained snapshot provider"));

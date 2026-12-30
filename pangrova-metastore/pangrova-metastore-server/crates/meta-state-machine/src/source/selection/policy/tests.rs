@@ -29,6 +29,7 @@ const NOW: InstantValue = InstantValue {
 
 fn table() -> ManagedIcebergTable {
     ManagedIcebergTable {
+        ordinary: None,
         generated: None,
         column_tags: Default::default(),
         tenant: "tenant".into(),
@@ -405,3 +406,4 @@ fn iceberg_column_tag_requires_the_same_field_and_authority_at_commit() {
 }
 
 mod generated;
+mod ordinary_first;

@@ -88,6 +88,7 @@ pub enum SourceBootstrapCell {
 fn require_original_acl(row: &AclCell) -> Result<(), CodecError> {
     match row {
         AclCell::PaimonRead(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
+        AclCell::OrdinaryFirstWrite(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
         AclCell::GeneratedWrite(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
         AclCell::Delegations(_)
         | AclCell::GrantLocation { .. }
@@ -121,6 +122,8 @@ impl SourceBootstrapCell {
                 | SourceCell::Embedding(_)
                 | SourceCell::ModelReference(_)
                 | SourceCell::GeneratedWork(_)
+                | SourceCell::IcebergCreateSeedSlot(_)
+                | SourceCell::IcebergCreateSeedClaim(_)
                 | SourceCell::EventDispatch(_)
                 | SourceCell::EventPublication(_)
                 | SourceCell::GeneratedPublication(_)
@@ -149,6 +152,8 @@ impl SourceBootstrapCell {
                 | SourceCell::IndexHead(_)
                 | SourceCell::IndexHistory(_)
                 | SourceCell::IndexBuild(_)
+                | SourceCell::IndexArtifact(_)
+                | SourceCell::IndexPin(_)
                 | SourceCell::Generation(_)
                 | SourceCell::CompactionPage(_)
                 | SourceCell::PaimonPointer(_) | SourceCell::PaimonPublication(_)
@@ -1169,6 +1174,8 @@ impl PendingSourceImportProof {
                         | SourceCell::Embedding(_)
                         | SourceCell::ModelReference(_)
                         | SourceCell::GeneratedWork(_)
+                        | SourceCell::IcebergCreateSeedSlot(_)
+                        | SourceCell::IcebergCreateSeedClaim(_)
                         | SourceCell::GeneratedPublication(_)
                         | SourceCell::StageImport(_)
                         | SourceCell::StagePending(_)
@@ -1184,6 +1191,8 @@ impl PendingSourceImportProof {
                         | SourceCell::IndexHead(_)
                         | SourceCell::IndexHistory(_)
                         | SourceCell::IndexBuild(_)
+                        | SourceCell::IndexArtifact(_)
+                        | SourceCell::IndexPin(_)
                         | SourceCell::Generation(_)
                         | SourceCell::CompactionPage(_)
                         | SourceCell::PaimonPointer(_) | SourceCell::PaimonPublication(_)

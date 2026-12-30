@@ -426,6 +426,7 @@ mod tests {
                 content_sha256: [0x34; 32],
             },
             prepared: Box::new(ManagedIcebergTable {
+                ordinary: None,
                 generated: None,
                 tenant: "tenant".into(),
                 catalog: "lake".into(),

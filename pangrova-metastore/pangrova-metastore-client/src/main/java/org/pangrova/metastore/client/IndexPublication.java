@@ -13,6 +13,9 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.metastore.api.ImmutableRootRef;
 import java.util.UUID;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
@@ -25,12 +28,36 @@ public record IndexPublication(Content content, long revision, Instant at, boole
     private static final int MAX = 384 * 1024;
     private static final int MAX_FILES = 2048;
 
-    public record Mapping(String data, String artifact, long rows, long size, String checksum,
-            String snapshot, long sequence) {
+    public record Mapping(
+            String data,
+            String artifact,
+            long rows,
+            long size,
+            String checksum,
+            String snapshot,
+            long sequence,
+            Optional<ExactObjectRevision> original) {
+        public Mapping(
+                String data,
+                String artifact,
+                long rows,
+                long size,
+                String checksum,
+                String snapshot,
+                long sequence) {
+            this(data, artifact, rows, size, checksum, snapshot, sequence, Optional.empty());
+        }
+
         public Mapping {
-            if (rows < 0 || size <= 0 || sequence < 0 || artifact.startsWith("//")
-                    || artifact.split("/", -1)[0].contains(":")) {
-                throw invalid("Invalid local scalar index file identity");
+            if (rows < 0
+                    || size <= 0
+                    || sequence < 0
+                    || artifact.startsWith("//")
+                    || (original.isEmpty() && artifact.split("/", -1)[0].contains(":"))
+                    || original.isPresent()
+                            && (!original.orElseThrow().matchesLocation(artifact, size)
+                                    || size > IndexObjectWrite.MAX_BYTES)) {
+                throw invalid("Invalid scalar index file identity");
             }
             digest(checksum);
         }
@@ -42,6 +69,10 @@ public record IndexPublication(Content content, long revision, Instant at, boole
             out.write(digest(checksum()));
             text(out, snapshot(), 1024);
             out.writeLong(sequence());
+            if (original.isPresent()) {
+                ImmutableRootRefCodec.writeObject(
+                        out, new ImmutableRootRef.ObjectRef(original.orElseThrow(), checksum));
+            }
         }
     }
 
@@ -115,8 +146,27 @@ public record IndexPublication(Content content, long revision, Instant at, boole
             if (count > MAX_FILES) throw invalid("Invalid index mapping count");
             var files = new ArrayList<Mapping>();
             for (int n = 0; n < count; n++) {
-                files.add(new Mapping(read(in), read(in), in.readLong(), in.readLong(),
-                        digest(in), read(in), in.readLong()));
+                String data = read(in), artifact = read(in);
+                long rows = in.readLong(), size = in.readLong();
+                String checksum = digest(in), snapshotId = read(in);
+                long sequence = in.readLong();
+                Optional<ExactObjectRevision> original = Optional.empty();
+                if (artifact.startsWith("s3://") || artifact.startsWith("oss://")) {
+                    var ref = ImmutableRootRefCodec.readObject(in);
+                    if (!checksum.equals(ref.contentSha256()))
+                        throw invalid("Wrong scalar object checksum");
+                    original = Optional.of(ref.revision());
+                }
+                files.add(
+                        new Mapping(
+                                data,
+                                artifact,
+                                rows,
+                                size,
+                                checksum,
+                                snapshotId,
+                                sequence,
+                                original));
             }
             var content = new Content(id, generation, source, physical, snapshot, kind, manifest, files);
             if (!bytes.equals(ByteString.copyFrom(encode(out -> {

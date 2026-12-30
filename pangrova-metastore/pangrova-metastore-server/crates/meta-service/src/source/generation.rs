@@ -17,6 +17,17 @@ pub(super) async fn read(
     use meta_protocol::source::generation::Position;
     use wire::read_generation_request::Selector;
     let query = match required(request.selector.clone(), "generation selection")? {
+        Selector::AppendTarget(a) => Query::AppendTarget {
+            tenant: a.tenant,
+            origin: meta_protocol::source::generation::append::Origin {
+                query: a.query,
+                proposal: a
+                    .proposal_sha256
+                    .try_into()
+                    .map_err(|_| invalid("generated append target"))?,
+                target: a.target_column,
+            },
+        },
         Selector::Multipart(target) => {
             let page = required(target.page, "generation multipart page")?;
             let id = required(page.identity, "multipart identity")?;
@@ -100,6 +111,7 @@ pub(super) async fn read(
             observed_at: Some(wire_time(v.observed)),
             observation_expires_at: Some(wire_time(v.expires_at)),
             original: v.value.original,
+            generated_source_hold: v.value.generated_hold,
             multipart: v.value.multipart.map(|(state, reserved_bytes, etags)| {
                 wire::GenerationMultipartReceipts {
                     state,

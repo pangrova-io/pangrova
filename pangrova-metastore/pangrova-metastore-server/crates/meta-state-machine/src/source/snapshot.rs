@@ -9,6 +9,7 @@ mod file;
 mod iceberg;
 mod lineage;
 mod materialization;
+mod iceberg_seed;
 mod paimon;
 mod quality;
 mod security_audit;
@@ -591,46 +592,51 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                         return Err(err("orphan tenant grant location"));
                     }
                 }
-                AclCell::GeneratedWrite(policy) => {
+                AclCell::GeneratedWrite(_) | AclCell::OrdinaryFirstWrite(_) => {
+                    let (table,incarnation,subject,revision,roles,claimed)=match cell{
+                        AclCell::GeneratedWrite(p)=>(&p.table,&p.catalog_incarnation,&p.principal,p.authorization_revision,&p.direct_roles,p.claimed),
+                        AclCell::OrdinaryFirstWrite(p)=>(&p.table,&p.catalog_incarnation,&p.principal,p.authorization_revision,&p.direct_roles,p.claimed),
+                        _=>unreachable!(),
+                    };
                     let AclCell::AuthorizationRevision(current) =
                         self.acl(AclIdentity::AuthorizationRevision)?
                     else {
                         return Err(err("missing write policy authorization revision"));
                     };
-                    if current < policy.authorization_revision {
-                        return Err(err("future generated write policy"));
+                    if current < revision {
+                        return Err(err("future Iceberg write policy"));
                     }
-                    if current == policy.authorization_revision {
+                    if current == revision {
                         self.acl(AclIdentity::Membership(
-                            policy.table.tenant.clone(),
-                            policy.principal.clone(),
+                            table.tenant.clone(),
+                            subject.clone(),
                         ))?;
                         let AclCell::DirectRoles(assigned) =
-                            self.acl(AclIdentity::DirectRoles(policy.principal.clone()))?
+                            self.acl(AclIdentity::DirectRoles(subject.clone()))?
                         else {
-                            return Err(err("missing generated write subject"));
+                            return Err(err("missing Iceberg write subject"));
                         };
-                        if assigned.roles != policy.direct_roles {
-                            return Err(err("generated write policy role mismatch"));
+                        if assigned.roles != *roles {
+                            return Err(err("Iceberg write policy role mismatch"));
                         }
                     }
-                    if let Some(uuid) = policy.claimed {
+                    if let Some(uuid) = claimed {
                         use meta_protocol::managed::iceberg::{table_uuid_key, IcebergIdentity};
                         let SourceCell::IcebergUuid(binding) =
                             self.source(table_uuid_key(self.generation, uuid).map_err(err)?)?
                         else {
-                            return Err(err("missing claimed generated write UUID"));
+                            return Err(err("missing claimed Iceberg write UUID"));
                         };
                         if let IcebergIdentity::Current {
                             binding: address, ..
                         } = binding.as_ref()
                         {
-                            if address.tenant != policy.table.tenant
-                                || address.catalog != policy.table.catalog
-                                || address.catalog_incarnation != policy.catalog_incarnation
+                            if address.tenant != table.tenant
+                                || address.catalog != table.catalog
+                                || address.catalog_incarnation != *incarnation
                             {
                                 return Err(err(
-                                    "generated write policy belongs to another table catalog",
+                                    "Iceberg write policy belongs to another table catalog",
                                 ));
                             }
                         }
@@ -2012,6 +2018,19 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     || (head.id==*id && head!=history.head().map_err(err)?) {
                     return Err(err("foreign or out-of-order index publication"));
                 }
+                for mapping in history.intent.files.iter().filter(|file| file.original.is_some()) {
+                    let key = meta_protocol::source::indexing::custody::key(
+                        self.generation, id, &history.intent.owner, mapping.sequence,
+                    ).map_err(err)?;
+                    let SourceCell::IndexArtifact(original) = self.source(key)? else {
+                        return Err(err("missing version custody for remote scalar publication"));
+                    };
+                    if original.id != *id || original.owner != history.intent.owner
+                        || original.sealed.as_ref() != Some(mapping)
+                        || original.started.as_ref().and_then(|s| s.original.as_ref()) != mapping.original.as_ref() {
+                        return Err(err("remote scalar publication differs from its original sealed receipt"));
+                    }
+                }
             }
             SourceRelativeValue::Source(SourceCell::IndexPin(row)) => {
                 let key = row.id.key(self.generation).map_err(err)?;
@@ -2136,6 +2155,17 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             }
             SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
                 model.digest().map_err(err)?;
+            }
+            SourceRelativeValue::Source(SourceCell::IcebergCreateSeedSlot(slot)) => {
+                self.check_ordinary_iceberg_seed(record.revision, slot)?;
+            }
+            SourceRelativeValue::Source(SourceCell::IcebergCreateSeedClaim(claim)) => {
+                let SourceCell::IcebergCreateSeedSlot(slot) = self.source(claim.slot_key(self.generation).map_err(err)?)? else {
+                    return Err(err("orphan ordinary Iceberg CREATE claim"));
+                };
+                if slot.reserved.index != record.revision || !slot.seed.claims().map_err(err)?.contains(claim.as_ref()) {
+                    return Err(err("ordinary Iceberg claim differs from reserved owner"));
+                }
             }
             SourceRelativeValue::Source(SourceCell::LanceOrdinarySlot(slot)) => {
                 use meta_protocol::source::ordinary::{key, Phase};

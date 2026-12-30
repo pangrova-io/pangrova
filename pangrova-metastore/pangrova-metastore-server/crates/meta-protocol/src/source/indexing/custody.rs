@@ -2,7 +2,7 @@
 //! Original, attempt-scoped local artifact ownership, independent of a later active head.
 use super::{
     build::{Build, Id, Owner, TAG},
-    publication::{hex, uuid, Mapping},
+    publication::{Mapping, hex, uuid},
     *,
 };
 type Result<T> = std::result::Result<T, CodecError>;
@@ -31,18 +31,22 @@ impl Slot {
     }
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
         if self.sequence >= u64::from(MAX_OBJECTS)
-            || !self.artifact.starts_with('/')
-            || self.artifact.contains("//")
-            || self.artifact.contains('\\')
-            || self.artifact.split('/').any(|v| matches!(v, "." | ".."))
-            || self
-                .artifact
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .contains(':')
+            || !super::remote::remote(&self.artifact)
+                && (!self.artifact.starts_with('/')
+                    || self.artifact.contains("//")
+                    || self.artifact.contains('\\')
+                    || self.artifact.split('/').any(|v| matches!(v, "." | ".."))
+                    || self
+                        .artifact
+                        .split('/')
+                        .next()
+                        .unwrap_or_default()
+                        .contains(':'))
         {
             return Err(CodecError::Bounds);
+        }
+        if super::remote::remote(&self.artifact) {
+            super::remote::require_path(&self.artifact)?;
         }
         field(p, &self.data, 8192)?;
         field(p, &self.artifact, 8192)?;
@@ -90,6 +94,7 @@ pub struct Artifact {
     pub owner: Owner,
     pub slot: Slot,
     pub sealed: Option<Mapping>,
+    pub started: Option<super::remote::Started>,
 }
 impl Artifact {
     pub fn key(&self, g: u64) -> Result<Vec<u8>> {
@@ -107,17 +112,46 @@ impl Artifact {
             }
             result.append(p)?;
         }
+        if super::remote::remote(&self.slot.artifact) {
+            p.push(u8::from(self.started.is_some()));
+            if let Some(started) = &self.started {
+                started.append(p, &self.slot.artifact)?;
+            }
+            if let Some(mapping) = &self.sealed {
+                if mapping.original.is_none()
+                    || self.started.as_ref().and_then(|s| s.original.as_ref())
+                        != mapping.original.as_ref()
+                {
+                    return Err(CodecError::Inconsistent);
+                }
+            }
+        } else if self.started.is_some() {
+            return Err(CodecError::Inconsistent);
+        }
         Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        let id = Id::read(r)?;
+        let owner = Owner::read(r)?;
+        let slot = Slot::read(r)?;
+        let remote = super::remote::remote(&slot.artifact);
         Ok(Self {
-            id: Id::read(r)?,
-            owner: Owner::read(r)?,
-            slot: Slot::read(r)?,
+            id,
+            owner,
+            slot,
             sealed: match r.u8()? {
                 0 => None,
                 1 => Some(Mapping::read(r)?),
                 _ => return Err(CodecError::Kind),
+            },
+            started: if remote {
+                match r.u8()? {
+                    0 => None,
+                    1 => Some(super::remote::Started::read(r)?),
+                    _ => return Err(CodecError::Kind),
+                }
+            } else {
+                None
             },
         })
     }
@@ -197,6 +231,7 @@ mod tests {
             checksum: [8; 32],
             snapshot: "9".into(),
             sequence: 0,
+            original: None,
         };
         (b, owner, Slot::of(&m), m)
     }
@@ -233,6 +268,7 @@ mod tests {
             owner: o.clone(),
             slot: slot.clone(),
             sealed: Some(m),
+            started: None,
         };
         let row = SourceCell::IndexArtifact(Box::new(a.clone()));
         let bytes = row.encode(13).unwrap();
@@ -242,9 +278,11 @@ mod tests {
         let mut other = a.clone();
         other.slot.artifact = "other/file".into();
         assert!(!other.slot.in_attempt(&b, &o));
-        assert!(SourceCell::IndexArtifact(Box::new(other))
-            .encode(13)
-            .is_err());
+        assert!(
+            SourceCell::IndexArtifact(Box::new(other))
+                .encode(13)
+                .is_err()
+        );
         b.claim = Some(Claim {
             owner: o,
             heartbeat: InstantValue {

@@ -5,7 +5,7 @@ use meta_protocol::{
     command::InstantValue,
     managed::iceberg::ManagedTableTarget,
     source::{
-        indexing::{self, publication, Observation, Query},
+        indexing::{self, Observation, Query, publication},
         transport::SourceTransportActor,
     },
     storage::{PersistedLogId, PersistedStoredMembership},
@@ -123,7 +123,17 @@ pub fn read_index_directory(
         if head.id.generation == row.identity.generation
             && input.snapshot == row.definition.snapshot
         {
-            active.push(head.clone());
+            let key = publication::history_key(generation, &head.id).map_err(err)?;
+            let Some(SourceCell::IndexHistory(history)) = selected.source(key)? else {
+                return Err(err("missing exact active index history"));
+            };
+            if history.head().map_err(err)? != head {
+                return Err(err("active index history does not match its head"));
+            }
+            // Never relabel a former catalog deployment's remote version with today's scope.
+            if history.intent.catalog_revision == q.catalog_revision {
+                active.push(head.clone());
+            }
         }
         let Some(id) = q
             .detail

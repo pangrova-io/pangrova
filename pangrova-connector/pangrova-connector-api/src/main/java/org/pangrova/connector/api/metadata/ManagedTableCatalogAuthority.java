@@ -24,6 +24,14 @@ public interface ManagedTableCatalogAuthority {
         void requireCommit(org.pangrova.connector.api.commit.DistributedWriteCommitContext context);
     }
 
+    /** Foreground SQL owner for native empty metadata whose bytes must have an original provider ACK. */
+    interface OriginalCreate {
+        boolean requiresOrdinaryOrigin(Actor actor, String namespace, String table, String root, int formatVersion);
+
+        Receipt createOrdinaryTable(Actor actor, String namespace, String table, String tableUuid,
+                                    String root, String metadataUri, byte[] sdkBytes, java.util.Map<Integer, String> sdkFields);
+    }
+
     /** Authenticated session tenant/principal asserted by the catalog-owner process. */
     record Actor(String tenant, String principal, Publication publication) {
         public Actor(String tenant, String principal) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Immutable generation submissions share the parent catalog transaction or
 //! bind a separate authenticated SQL acceptance. No queue is written early.
+pub(in crate::source) mod append;
 mod control;
 mod evidence;
 pub(in crate::source) mod grant;
@@ -28,6 +29,27 @@ pub(in crate::source) fn authorized(
     selected: &mut Selected<'_, '_>,
     input: &Submission,
 ) -> io::Result<bool> {
+    if input
+        .idempotency
+        .starts_with(meta_protocol::source::generation::append::PREFIX)
+    {
+        let Some((_, c)) = append::read(selected, input)? else {
+            return Ok(false);
+        };
+        let meta_protocol::source::generation::Record::AppendPin(pin) = c.record else {
+            return Ok(false);
+        };
+        if pin.phase != 2 || !append::readable_origin(selected, input, &pin)? {
+            return Ok(false);
+        }
+    }
+    permits(selected, input)
+}
+
+pub(in crate::source) fn permits(
+    selected: &mut Selected<'_, '_>,
+    input: &Submission,
+) -> io::Result<bool> {
     let Some(roster) = load_acl(selected, &input.tenant, &input.principal)? else {
         return Ok(false);
     };
@@ -47,6 +69,20 @@ pub(in crate::source) fn authorized(
 }
 
 pub(super) fn create(
+    selected: &mut Selected<'_, '_>,
+    input: &Submission,
+    revision: u64,
+) -> Result<Vec<Change>, PlanError> {
+    if input
+        .idempotency
+        .starts_with(meta_protocol::source::generation::append::PREFIX)
+    {
+        return Err(PlanError::Denied);
+    }
+    create_original(selected, input, revision)
+}
+
+fn create_original(
     selected: &mut Selected<'_, '_>,
     input: &Submission,
     revision: u64,
@@ -74,6 +110,29 @@ pub(in crate::source) fn authorize(
 ) -> io::Result<Option<SourceAuthorization>> {
     let intent = match intent {
         Intent::Control(request) => return control::authorize(selected, request, route, now),
+        Intent::AppendHold(x) => return append::authorize_advance(selected, x, route, now),
+        Intent::GeneratedAppend(build) => {
+            let Some((access, work, link)) = super::generated::authorize_original(
+                selected,
+                &build.principal,
+                &build.origin.query,
+                build.origin.proposal,
+                route,
+                now,
+            )?
+            else {
+                return Ok(None);
+            };
+            // A malformed/mismatched client proposal is a rejection, never a journal/apply error.
+            if !build
+                .matches(link.generated_original().map_err(err)?, &work)
+                .unwrap_or(false)
+                || !permits(selected, &build.submission)?
+            {
+                return Ok(None);
+            }
+            return Ok(Some(access));
+        }
         Intent::Start(start) => start,
         Intent::Page(request)
         | Intent::Issue(request, _)
@@ -114,7 +173,10 @@ impl Transition<'_> {
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let page = match intent {
-            Intent::Start(_) | Intent::Control(_) => {
+            Intent::AppendHold(_)
+            | Intent::GeneratedAppend(_)
+            | Intent::Start(_)
+            | Intent::Control(_) => {
                 authorize(selected, intent, &cmd.route, cmd.observed_at, self.provider)?
                     .ok_or(PlanError::Denied)?;
                 None
@@ -136,6 +198,8 @@ impl Transition<'_> {
             (Intent::Control(request), None) => {
                 control::plan(selected, request, cmd.observed_at, revision)?
             }
+            (Intent::GeneratedAppend(build), None) => append::seed(selected, build, revision)?,
+            (Intent::AppendHold(x), None) => append::advance(selected, x, revision)?,
             (Intent::Start(start), None) => create(selected, &start.submission, revision)?,
             (
                 Intent::Issue(request, _)

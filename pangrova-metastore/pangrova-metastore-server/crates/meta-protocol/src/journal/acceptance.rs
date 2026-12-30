@@ -2303,6 +2303,7 @@ mod tests {
             authority_epoch: 1,
         };
         let anchor = AnchorState {
+            publication_revision: None,
             anchor: AnchorReceipt {
                 execution_id: "query".into(),
                 owner_id: "coord".into(),

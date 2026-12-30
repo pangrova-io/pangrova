@@ -75,6 +75,7 @@ fn directory_observes_one_complete_cut_and_requires_every_generation_index() {
             nano: 0,
         };
         let query = PublicationQuery {
+            reader: None,
             history: None,
             tenant: "tenant".into(),
             principal: "alice".into(),
@@ -171,6 +172,7 @@ fn directory_observes_one_complete_cut_and_requires_every_generation_index() {
             .is_none());
         assert!(run(&pinned, records - 1, &query).unwrap().is_none());
         let future = PublicationQuery {
+            reader: None,
             minimum_publication_revision: 10,
             ..query.clone()
         };

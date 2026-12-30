@@ -12,6 +12,7 @@ pub const MAX_LOCATION_BYTES: usize = 4096;
 const TAGS: u64 = 1 << 63;
 // Format versions occupy the low seven bits. Ordinary rows keep their exact encoding.
 const GENERATED: u8 = 1 << 7;
+const ORDINARY: u8 = 1 << 6;
 
 pub(super) fn require_location(value: &str) -> Result<(), CodecError> {
     printable(value, MAX_LOCATION_BYTES)
@@ -52,6 +53,7 @@ pub(super) fn uuid_bytes(uuid: [u8; 16]) -> Result<[u8; 16], CodecError> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedIcebergTable {
+    pub ordinary: Option<Box<super::OrdinaryInitial>>,
     pub generated: Option<Box<super::GeneratedColumns>>,
     pub tenant: String,
     pub catalog: String,
@@ -84,6 +86,16 @@ impl ManagedIcebergTable {
             require_advance(previous, &self.metadata_location)?;
         }
         checked_format(self.format_version)?;
+        if let Some(ordinary) = &self.ordinary {
+            if self.generated.is_some() || self.previous_metadata_location.is_some() {
+                return Err(CodecError::Inconsistent);
+            }
+            ordinary.require_location(
+                &self.location,
+                &self.metadata_location,
+                self.format_version,
+            )?;
+        }
         if let Some(generated) = &self.generated {
             generated.require_location(
                 &self.location,
@@ -123,6 +135,9 @@ impl ManagedIcebergTable {
         if let Some(generated) = &self.generated {
             out.push(self.format_version | GENERATED);
             generated.append(out)?;
+        } else if let Some(ordinary) = &self.ordinary {
+            out.push(self.format_version | ORDINARY);
+            ordinary.append(out)?;
         } else {
             out.push(self.format_version);
         }
@@ -150,7 +165,15 @@ impl ManagedIcebergTable {
             _ => return Err(CodecError::NonCanonical),
         };
         let format = r.u8()?;
-        let format_version = format & !GENERATED;
+        let format_version = format & !(GENERATED | ORDINARY);
+        if format & GENERATED != 0 && format & ORDINARY != 0 {
+            return Err(CodecError::Inconsistent);
+        }
+        let ordinary = if format & ORDINARY != 0 {
+            Some(Box::new(super::OrdinaryInitial::read(r)?))
+        } else {
+            None
+        };
         let generated = if format & GENERATED != 0 {
             Some(Box::new(super::GeneratedColumns::read(r)?))
         } else {
@@ -177,6 +200,7 @@ impl ManagedIcebergTable {
             metadata_location,
             previous_metadata_location,
             generated,
+            ordinary,
             format_version,
             head_revision,
             column_tags,

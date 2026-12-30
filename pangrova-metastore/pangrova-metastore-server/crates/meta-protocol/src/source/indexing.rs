@@ -15,6 +15,7 @@ pub mod build;
 pub mod custody;
 pub mod pin;
 pub mod publication;
+pub mod remote;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 

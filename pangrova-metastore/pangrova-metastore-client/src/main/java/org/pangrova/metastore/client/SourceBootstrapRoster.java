@@ -68,6 +68,7 @@ final class SourceBootstrapRoster {
     private static final int ACL_PAIMON_READ_TAG = 12;
     private static final int ACL_ICEBERG_READ_TAG = 7;
     private static final int ACL_GENERATED_WRITE_TAG = 11;
+    private static final int ACL_ORDINARY_FIRST_WRITE_TAG = 13;
     private static final int MAX_READ_COLUMNS = 1024;
     private static final int SESSION_ROSTER_FIELD_TAG = 4;
     private static final int ACL_TENANT_FIELD_TAG = 1;
@@ -173,6 +174,32 @@ final class SourceBootstrapRoster {
         payload.write(0);
         byte[] value = envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, payload.toByteArray());
         return new Row(key.toByteArray(), value, 1, false);
+    }
+
+    static Row aclOrdinaryFirstWrite(String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, long catalogRevision, ReadSubject subject, List<ReadColumn> columns) {
+        columns = List.copyOf(columns);
+        if (catalogRevision <= 0 || columns.isEmpty() || columns.size() > MAX_READ_COLUMNS
+                || columns.stream().anyMatch(c -> !c.readable() || c.mask().isPresent())) {
+            throw new IllegalArgumentException("Incomplete unfiltered ordinary Iceberg first-write schema");
+        }
+        var payload = new ByteArrayOutputStream();
+        payload.write(ACL_ORDINARY_FIRST_WRITE_TAG);
+        for (String value : List.of(tenant, catalog, schema, table, catalogIncarnation)) {
+            frame(payload, policyName(value));
+        }
+        var key = new ByteArrayOutputStream();
+        key.writeBytes(new byte[] {ACL_TAG, 1});
+        frame(key, SOURCE_SCOPE.toByteArray());
+        frame(key, payload.toByteArray());
+        writeU64(payload, catalogRevision);
+        frame(payload, utf8(subject.principal()));
+        writeU64(payload, subject.authorizationRevision());
+        texts(payload, subject.directRoles());
+        writeReadColumns(payload, columns);
+        payload.write(0); // Unclaimed: only the first CREATE can consume the actual UUID.
+        return new Row(key.toByteArray(), envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION,
+                payload.toByteArray()), 1, false);
     }
 
     /** Signed permission for the first UUID occupying one future generated table name. */
@@ -439,7 +466,8 @@ final class SourceBootstrapRoster {
         frame(key, SOURCE_SCOPE.toByteArray());
         try (var in = new DataInputStream(new ByteArrayInputStream(raw, start, length))) {
             int tag = in.readUnsignedByte();
-            if (tag == ACL_ICEBERG_READ_TAG || tag == ACL_GENERATED_WRITE_TAG || tag == ACL_PAIMON_READ_TAG) {
+            if (tag == ACL_ICEBERG_READ_TAG || tag == ACL_GENERATED_WRITE_TAG || tag == ACL_PAIMON_READ_TAG
+                    || tag == ACL_ORDINARY_FIRST_WRITE_TAG) {
                 Row original = readTablePolicy(in, tag);
                 if (in.read() != -1 || !Arrays.equals(relative, original.relativeKey())
                         || !Arrays.equals(raw, original.value())) {
@@ -486,14 +514,15 @@ final class SourceBootstrapRoster {
 
     private static Row readTablePolicy(DataInputStream in, int tag) throws IOException {
         boolean write = tag == ACL_GENERATED_WRITE_TAG;
+        boolean ordinary = tag == ACL_ORDINARY_FIRST_WRITE_TAG;
         boolean paimon = tag == ACL_PAIMON_READ_TAG;
         String tenant = CatalogCellVerifier.text(in);
         String catalog = CatalogCellVerifier.text(in);
         String schema = CatalogCellVerifier.text(in);
         String table = CatalogCellVerifier.text(in);
         String incarnation = CatalogCellVerifier.text(in);
-        UUID tableUuid = write || paimon ? null : new UUID(in.readLong(), in.readLong());
-        long catalogRevision = write || paimon ? in.readLong() : 0;
+        UUID tableUuid = ordinary || write || paimon ? null : new UUID(in.readLong(), in.readLong());
+        long catalogRevision = ordinary || write || paimon ? in.readLong() : 0;
         String declaration = write ? java.util.HexFormat.of().formatHex(in.readNBytes(32)) : null;
         String principal = CatalogCellVerifier.text(in);
         long revision = in.readLong();
@@ -507,15 +536,19 @@ final class SourceBootstrapRoster {
             if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed Paimon read policy");
             return aclPaimonRead(tenant, catalog, schema, table, incarnation, catalogRevision, fingerprint, subject);
         }
-        var snapshot = write ? null : new ReadSnapshot(in.readLong(), CatalogCellVerifier.text(in), in.readLong(),
+        var snapshot = ordinary || write ? null : new ReadSnapshot(in.readLong(), CatalogCellVerifier.text(in), in.readLong(),
                 TransferObject.read(in), IcebergReadRoster.read(in));
-        Optional<String> filter = readExpression(in);
+        Optional<String> filter = ordinary ? Optional.empty() : readExpression(in);
         int count = in.readUnsignedShort();
         if (count > MAX_READ_COLUMNS) throw new IllegalArgumentException("Oversized Iceberg column roster");
         var columns = new ArrayList<ReadColumn>(count);
         for (int i = 0; i < count; i++) {
             columns.add(new ReadColumn(in.readInt(), CatalogCellVerifier.text(in), in.readBoolean(),
                     readExpression(in)));
+        }
+        if (ordinary) {
+            if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed ordinary first-write policy");
+            return aclOrdinaryFirstWrite(tenant, catalog, schema, table, incarnation, catalogRevision, subject, columns);
         }
         if (write) {
             if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed generated write policy");

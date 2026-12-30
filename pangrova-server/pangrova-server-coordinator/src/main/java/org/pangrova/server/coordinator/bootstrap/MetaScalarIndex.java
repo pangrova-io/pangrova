@@ -43,7 +43,9 @@ record MetaScalarIndex(CoordinatorMetaRuntime runtime) {
         }
         var pending = ScalarIndexPublication.prepare(descriptor, request, mappings, claim.revision());
         requireCoverage(source.files(), pending.files());
-        var files = new TreeMap<>(pending.files()).values().stream().map(MetaScalarIndex::local).toList();
+        var files =
+                new TreeMap<>(pending.files())
+                        .values().stream().map(MetaScalarIndex::physical).toList();
         var selected = new IndexPublication.Content(id.index(), id.generation(), request.sourceId(),
                 request.scalarSourceOwnerIdentity(), row.definition().snapshot(), row.definition().type(),
                 pending.manifest().manifestSha256(), files);
@@ -71,12 +73,16 @@ record MetaScalarIndex(CoordinatorMetaRuntime runtime) {
         }
     }
 
-    private static IndexPublication.Mapping local(IndexFileMapping value) {
-        if (value.originalRevision().isPresent()) {
-            throw new IllegalArgumentException("Versioned publications require a storage custody receipt");
-        }
-        return new IndexPublication.Mapping(value.dataFilePath(), value.indexFilePath(), value.rowCount(),
-                value.indexSizeBytes(), value.checksum(), value.snapshotToken(), value.sequenceNum());
+    private static IndexPublication.Mapping physical(IndexFileMapping value) {
+        return new IndexPublication.Mapping(
+                value.dataFilePath(),
+                value.indexFilePath(),
+                value.rowCount(),
+                value.indexSizeBytes(),
+                value.checksum(),
+                value.snapshotToken(),
+                value.sequenceNum(),
+                value.originalRevision());
     }
 
     ScalarIndexPublication readActive(IndexAuthorityClient.Directory expected, IndexAuthorityClient.Row expectedRow,
@@ -101,24 +107,72 @@ record MetaScalarIndex(CoordinatorMetaRuntime runtime) {
 
     private static Optional<ScalarIndexPublication> reopen(IndexAuthorityClient.Directory directory,
             IndexAuthorityClient.Generation id) {
-        return directory.publication().filter(IndexPublication::active).map(p -> {
-            var row = row(directory, id);
-            var content = p.content();
-            long snapshot = content.snapshot().snapshotId();
-            var staged = staged(directory, row, id, snapshot,
-                    row.generation() == id.generation() ? row.updated() : row.created());
-            var mappings = content.files().stream().map(f -> new IndexFileMapping(staged.indexId(), f.data(),
-                    f.artifact(), f.rows(), f.size(), f.checksum(), id.generation(), f.snapshot(), f.sequence(),
-                    p.at(), 0)).toList();
-            var request = new IndexPublicationRequest(staged.indexId(), content.source(), content.physical(),
-                    id.generation(), Long.toString(snapshot), staged.indexType().name(),
-                    IndexGenerationFormat.currentScalar(), mappings.size(), staged.updatedAt(), p.at());
-            var result = ScalarIndexPublication.prepare(staged, request, mappings, p.revision());
-            if (!result.manifest().manifestSha256().equals(content.manifest())) {
-                throw new IllegalStateException("Invalid scalar publication transcript");
-            }
-            return result;
-        });
+        return directory
+                .publication()
+                .filter(IndexPublication::active)
+                .map(
+                        p -> {
+                            var row = row(directory, id);
+                            var content = p.content();
+                            long snapshot = content.snapshot().snapshotId();
+                            var staged =
+                                    staged(
+                                            directory,
+                                            row,
+                                            id,
+                                            snapshot,
+                                            row.generation() == id.generation()
+                                                    ? row.updated()
+                                                    : row.created());
+                            var mappings =
+                                    content.files().stream()
+                                            .map(
+                                                    f ->
+                                                            new IndexFileMapping(
+                                                                    staged.indexId(),
+                                                                    f.data(),
+                                                                    f.artifact(),
+                                                                    f.rows(),
+                                                                    f.size(),
+                                                                    f.checksum(),
+                                                                    id.generation(),
+                                                                    f.snapshot(),
+                                                                    f.sequence(),
+                                                                    p.at(),
+                                                                    0,
+                                                                    f.original(),
+                                                                    f.original().isPresent()
+                                                                            ? directory
+                                                                                    .scope()
+                                                                                    .incarnation()
+                                                                            : "",
+                                                                    f.original().isPresent()
+                                                                            ? directory
+                                                                                    .scope()
+                                                                                    .catalogRevision()
+                                                                            : 0))
+                                            .toList();
+                            var request =
+                                    new IndexPublicationRequest(
+                                            staged.indexId(),
+                                            content.source(),
+                                            content.physical(),
+                                            id.generation(),
+                                            Long.toString(snapshot),
+                                            staged.indexType().name(),
+                                            IndexGenerationFormat.currentScalar(),
+                                            mappings.size(),
+                                            staged.updatedAt(),
+                                            p.at());
+                            var result =
+                                    ScalarIndexPublication.prepare(
+                                            staged, request, mappings, p.revision());
+                            if (!result.manifest().manifestSha256().equals(content.manifest())) {
+                                throw new IllegalStateException(
+                                        "Invalid scalar publication transcript");
+                            }
+                            return result;
+                        });
     }
 
     private static IndexAuthorityClient.Row row(IndexAuthorityClient.Directory directory,

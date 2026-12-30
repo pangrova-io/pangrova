@@ -11,6 +11,7 @@ fn properties() -> Vec<(String, String)> {
 
 fn binding() -> ManagedIcebergTable {
     ManagedIcebergTable {
+        ordinary: None,
         generated: None,
         column_tags: Default::default(),
         tenant: "tenant-a".into(),
@@ -45,6 +46,7 @@ fn managed_iceberg_table_roundtrip_keeps_only_small_pointer_fields() {
 #[test]
 fn managed_iceberg_cancel_requires_new_location_and_nonzero_uuid() {
     let mut table = ManagedIcebergTable {
+        ordinary: None,
         generated: None,
         column_tags: Default::default(),
         tenant: "tenant-a".into(),
@@ -895,6 +897,7 @@ fn original_iceberg_create_binds_the_statement_and_the_exact_sdk_pointer() {
         unreachable!()
     };
     *permit = Some(Box::new(IcebergDdlPermit {
+        ordinary: None,
         generated: None,
         owner: DdlExecutionOwner {
             execution_id: "run".into(),
@@ -948,6 +951,7 @@ fn generated_create_binds_the_declaration_model_incarnation_and_revision() {
     outcome.metadata_location = "s3://bucket/table/metadata/v1".into();
     *metadata_location = outcome.metadata_location.clone();
     *permit = Some(Box::new(IcebergDdlPermit {
+        ordinary: None,
         generated: Some(Box::new(GeneratedColumns {
             metadata: crate::object::ImmutableObjectRef {
                 provider: crate::object::ObjectProvider::S3,
@@ -1038,6 +1042,7 @@ fn original_lifecycle_requires_exact_owner_and_head_and_preserves_receipt_kind()
             _ => unreachable!(),
         };
         *permit = Some(Box::new(IcebergDdlPermit {
+            ordinary: None,
             generated: None,
             owner: DdlExecutionOwner {
                 execution_id: "run".into(),
@@ -1086,4 +1091,159 @@ fn original_lifecycle_requires_exact_owner_and_head_and_preserves_receipt_kind()
         intent.coordinator_certificate_sha256 = [8; 32];
         assert!(intent.ddl_statement_sha256().is_err());
     }
+}
+
+#[test]
+fn ordinary_empty_creation_carries_one_exact_sdk_origin_not_a_snapshot_or_generated_head() {
+    use crate::{
+        object::{ImmutableObjectRef, ObjectProvider},
+        source::publication::DdlExecutionOwner,
+    };
+    let (mut intent, _) = catalog_case(4);
+    let ManagedIcebergCatalogAction::CreateTable {
+        permit,
+        location,
+        metadata_location,
+        ..
+    } = &mut intent.action
+    else {
+        unreachable!()
+    };
+    *location = "oss://bucket/table".into();
+    *metadata_location = "oss://bucket/table/metadata/v1".into();
+    let initial = OrdinaryInitial {
+        metadata: ImmutableObjectRef {
+            provider: ObjectProvider::Oss,
+            scope_sha256: [0x12; 32],
+            object_key: "table/metadata/v1".into(),
+            version_id: "version-1".into(),
+            size_bytes: 79,
+            content_sha256: [0x13; 32],
+        },
+        fields: [(1, "id".into()), (2, "data".into())].into(),
+    };
+    *permit = Some(Box::new(IcebergDdlPermit {
+        ordinary: Some(Box::new(initial.clone())),
+        generated: None,
+        owner: DdlExecutionOwner {
+            execution_id: "run".into(),
+            owner_id: "coordinator".into(),
+            owner_incarnation: "process".into(),
+            fence: 3,
+            coordinator_certificate_sha256: [3; 32],
+            coordinator_enrollment_revision: 1,
+        },
+        acceptance_sha256: [4; 32],
+        authorization_revision: 5,
+    }));
+    let stmt = intent.ddl_statement_sha256().unwrap();
+    let mut prepared = intent.clone();
+    let ManagedIcebergCatalogAction::CreateTable {
+        permit: Some(p), ..
+    } = &mut prepared.action
+    else {
+        unreachable!()
+    };
+    p.ordinary = None;
+    use crate::{
+        object::{
+            transfer::{
+                OriginalAction, OriginalProof, OriginalTransferCuts, OriginalTransferPhase,
+            },
+            ImmutableObjectTarget,
+        },
+        source::input::FrameTransferPhase,
+        storage::PersistedLogId,
+    };
+    let exact = &initial.metadata;
+    let seed = OrdinaryCreateSeed {
+        fields_sha256: OrdinaryInitial::fields_sha256(&initial.fields).unwrap(),
+        prepared,
+        target: ImmutableObjectTarget {
+            provider: exact.provider,
+            scope_sha256: exact.scope_sha256,
+            object_key: exact.object_key.clone(),
+            size_bytes: exact.size_bytes,
+            content_sha256: exact.content_sha256,
+        },
+    };
+    let cut = |index| PersistedLogId {
+        term: 1,
+        node_id: 1,
+        index,
+    };
+    let mut slot = OrdinarySeedSlot {
+        seed,
+        reserved: cut(30),
+        phase: FrameTransferPhase::Reserved,
+        cuts: OriginalTransferCuts::new(OriginalTransferPhase::Reserved, None, None, None).unwrap(),
+    };
+    let keys = slot.seed.slots(1).unwrap();
+    assert_ne!(keys.name, keys.uuid);
+    let mut alias = slot.seed.clone();
+    alias.prepared.catalog = "other".into();
+    let alias_keys = alias.slots(1).unwrap();
+    assert_ne!(keys.name, alias_keys.name);
+    assert_eq!(keys.uuid, alias_keys.uuid);
+    assert_eq!(keys.root, alias_keys.root);
+    let seed_operation = slot.seed.statement_sha256().unwrap();
+    assert_eq!(seed_operation, stmt);
+    let proof = OriginalProof {
+        start_sha256: seed_operation,
+        revision: exact.clone(),
+    };
+    assert!(slot.verified(&intent).unwrap().is_none());
+    slot.advance(&OriginalAction::Start, seed_operation, cut(31))
+        .unwrap();
+    assert!(slot
+        .advance(&OriginalAction::Start, [7; 32], cut(32))
+        .is_err());
+    assert!(slot
+        .advance(&OriginalAction::Verify(proof.clone()), [2; 32], cut(32))
+        .is_err());
+    slot.advance(&OriginalAction::Ack(proof.clone()), [2; 32], cut(32))
+        .unwrap();
+    assert!(slot.verified(&intent).unwrap().is_none());
+    let mut wrong = proof.clone();
+    wrong.revision.version_id = "sibling".into();
+    assert!(slot
+        .advance(&OriginalAction::Verify(wrong), [3; 32], cut(33))
+        .is_err());
+    slot.advance(&OriginalAction::Verify(proof), [3; 32], cut(33))
+        .unwrap();
+    assert_eq!(slot.verified(&intent).unwrap(), Some(exact));
+    let mut changed=intent.clone();
+    let ManagedIcebergCatalogAction::CreateTable{permit:Some(p),..}=&mut changed.action else{unreachable!()};
+    p.ordinary.as_mut().unwrap().fields.insert(1,"sibling".into());
+    assert_ne!(changed.ddl_statement_sha256().unwrap(),stmt);
+    assert!(slot.verified(&changed).unwrap().is_none());
+    let mut persist = Vec::new();
+    slot.append(&mut persist, 33).unwrap();
+    let mut cursor = Cursor::new(&persist);
+    assert_eq!(OrdinarySeedSlot::read(&mut cursor).unwrap(), slot);
+    cursor.finish().unwrap();
+    let req = SourceIntent::ManagedIcebergCatalog(intent);
+    let body = req.encode_body().unwrap();
+    assert_eq!(
+        SourceIntent::decode_body(req.discriminator(), &body).unwrap(),
+        req
+    );
+    let mut table = binding();
+    table.location = "oss://bucket/table".into();
+    table.metadata_location = "oss://bucket/table/metadata/v1".into();
+    table.previous_metadata_location = None;
+    table.ordinary = Some(Box::new(initial));
+    let mut wire = Vec::new();
+    table.append(&mut wire).unwrap();
+    assert_eq!(
+        ManagedIcebergTable::read(&mut Cursor::new(&wire)).unwrap(),
+        table
+    );
+    assert!(table.generated.is_none());
+    assert!(IcebergSnapshot::generated_write(&table, stmt).is_err());
+    table.previous_metadata_location = Some("oss://bucket/table/metadata/previous".into());
+    assert!(table.append(&mut Vec::new()).is_err());
+    table.previous_metadata_location = None;
+    table.location = "oss://sibling/table".into();
+    assert!(table.append(&mut Vec::new()).is_err());
 }

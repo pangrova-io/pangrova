@@ -68,7 +68,7 @@ public final class MaterializationReadPins {
     public record Pending(Query owner, QualifiedTableName logical) implements Result {}
 
     public record Pin(Query owner, Capture capture, UUID pinId, QualifiedTableName physical,
-            Instant expiresAt) implements Result {
+            long pinRevision, Instant expiresAt) implements Result {
         public Pin {
             Objects.requireNonNull(owner);
             Objects.requireNonNull(capture);
@@ -79,6 +79,7 @@ public final class MaterializationReadPins {
                     || !InternalNamespace.SCHEMA_NAME.equals(physical.schema())
                     || !InternalNamespace.isCandidateTable(physical.table())
                     || capture.generationRevision() > owner.publicationRevision()
+                    || pinRevision <= owner.publicationRevision()
                     || expiresAt.isAfter(owner.anchor().expiresAt())) {
                 throw new IllegalArgumentException("Invalid confirmed materialization pin");
             }
@@ -207,7 +208,9 @@ public final class MaterializationReadPins {
         if (!lifetime.isClosed()) throw denied();
         lifetime.requireDrained();
         var receipt = authority.releaseAfterTerminal(owner);
-        if (receipt == null || !owner.equals(receipt.owner()) || receipt.revision() < owner.publicationRevision()) {
+        long requiredRevision = physical.values().stream().mapToLong(Pin::pinRevision).max()
+                .orElse(owner.publicationRevision());
+        if (receipt == null || !owner.equals(receipt.owner()) || receipt.revision() < requiredRevision) {
             throw denied();
         }
         released = receipt;

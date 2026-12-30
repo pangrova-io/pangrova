@@ -1118,6 +1118,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     };
     *permit = Some(Box::new(
         meta_protocol::managed::iceberg::IcebergDdlPermit {
+            ordinary: None,
             generated: None,
             owner: meta_protocol::source::publication::DdlExecutionOwner {
                 execution_id: "unadmitted-query".into(),
@@ -2144,6 +2145,7 @@ fn install_internal_names(db: &GroupDb, fixture: &Fixture) {
             format_version: 2,
             head_revision: 1,
             column_tags: Default::default(),
+            ordinary: None,
             generated: None,
         };
         cells.push(SourceCell::IcebergUuid(Box::new(table.identity())));

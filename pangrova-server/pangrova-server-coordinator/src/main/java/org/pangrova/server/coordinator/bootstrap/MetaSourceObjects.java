@@ -73,7 +73,14 @@ record MetaSourceObjects(ObjectLocation location, ObjectStoreAccessorProvider pr
             Prepared prepared, I intent, SourceObjectTransfer<I, ? super Phase> writer,
             SourceObjectTransfer<I, ? super Phase> coordinator, Instant deadline, MetaCallDeadline workflow,
             Runnable requireCurrent) throws IOException {
-        var proof = transferVerified(prepared, intent, writer, deadline, workflow, requireCurrent);
+        return transfer(prepared, intent, writer, coordinator, deadline, workflow, requireCurrent, "application/json");
+    }
+
+    <I extends SourceObjectTransfer.TransferIdentity> SourceAuthorityMutationReceipt transfer(
+            Prepared prepared, I intent, SourceObjectTransfer<I, ? super Phase> writer,
+            SourceObjectTransfer<I, ? super Phase> coordinator, Instant deadline, MetaCallDeadline workflow,
+            Runnable requireCurrent, String contentType) throws IOException {
+        var proof = transferVerified(prepared, intent, writer, deadline, workflow, requireCurrent, contentType);
         var result = committed(coordinator.mutateOrResolve(intent, proof, deadline, workflow));
         requireCurrent.run();
         return result;
@@ -82,6 +89,15 @@ record MetaSourceObjects(ObjectLocation location, ObjectStoreAccessorProvider pr
     <I extends SourceObjectTransfer.TransferIdentity> SourceObjectTransfer.Commit transferVerified(
             Prepared prepared, I intent, SourceObjectTransfer<I, ? super Phase> writer,
             Instant deadline, MetaCallDeadline workflow, Runnable requireCurrent) throws IOException {
+        return transferVerified(prepared, intent, writer, deadline, workflow, requireCurrent, "application/json");
+    }
+
+    private <I extends SourceObjectTransfer.TransferIdentity> SourceObjectTransfer.Commit transferVerified(
+            Prepared prepared, I intent, SourceObjectTransfer<I, ? super Phase> writer,
+            Instant deadline, MetaCallDeadline workflow, Runnable requireCurrent, String contentType) throws IOException {
+        if (!"application/json".equals(contentType) && !"application/octet-stream".equals(contentType)) {
+            throw new IllegalArgumentException("Unsupported source object content type");
+        }
         requireCurrent.run();
         var started = writer.mutate(intent, new SourceObjectTransfer.Start(), deadline, workflow);
         if (!(started instanceof SourceObjectTransfer.Entered entered)) {
@@ -91,7 +107,7 @@ record MetaSourceObjects(ObjectLocation location, ObjectStoreAccessorProvider pr
         requireCurrent.run();
         var original = ReservedObjectTransfer.putOriginal(provider.accessor(location.profile()), location,
                 prepared.path(), prepared.target(), new ByteArrayInputStream(prepared.bytes()),
-                "application/json", Duration.ofNanos(workflow.remainingNanos()));
+                contentType, Duration.ofNanos(workflow.remainingNanos()));
         // A provider must acknowledge its original even if the foreground lease expired during PUT.
         var custody = MetaCallDeadline.absoluteAfter(ACK_TIMEOUT);
         committed(writer.mutateOrResolve(intent, new SourceObjectTransfer.Ack(proof, original),

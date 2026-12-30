@@ -14,6 +14,8 @@ use crate::{
     storage::{self, CodecError, Cursor, Kind},
 };
 
+mod reader;
+pub use reader::*;
 mod claim;
 pub use claim::*;
 mod seed;
@@ -241,6 +243,8 @@ impl MaterializationHead {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MaterializationCell {
     Clock(String),
+    Reader(Box<ReaderRow>),
+    ReaderHold(Box<ReaderHold>),
     Attempt(Box<Attempt>),
     Deferral(Box<Deferral>),
     Head(Box<MaterializationHead>),
@@ -260,6 +264,8 @@ pub enum MaterializationCell {
 impl MaterializationCell {
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
+            Self::Reader(v) => v.key(generation),
+            Self::ReaderHold(v) => v.key(generation),
             Self::Attempt(v) => v.key(generation),
             Self::Deferral(v) => v.key(generation),
             Self::Clock(tenant) => clock_key(generation, tenant),
@@ -282,6 +288,20 @@ impl MaterializationCell {
         }
         let mut p = Vec::new();
         match self {
+            Self::Reader(v) => {
+                if revision <= v.intent.publication_revision {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(reader::READER);
+                v.append(&mut p)?;
+            }
+            Self::ReaderHold(v) => {
+                if v.pin_revision != revision {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(reader::READER_HOLD);
+                v.append(&mut p)?;
+            }
             Self::Deferral(v) => {
                 p.push(DEFERRAL);
                 v.append(&mut p)?;
@@ -351,6 +371,8 @@ impl MaterializationCell {
         )?;
         let mut r = Cursor::new(payload);
         let value = match r.u8()? {
+            reader::READER => Self::Reader(Box::new(ReaderRow::read(&mut r)?)),
+            reader::READER_HOLD => Self::ReaderHold(Box::new(ReaderHold::read(&mut r)?)),
             DEFERRAL => Self::Deferral(Box::new(Deferral::read(&mut r)?)),
             ATTEMPT => Self::Attempt(Box::new(Attempt::read(&mut r)?)),
             CLOCK => Self::Clock(string(&mut r)?),
@@ -379,6 +401,7 @@ impl MaterializationCell {
 
 #[derive(Clone, Debug)]
 pub struct PublicationQuery {
+    pub reader: Option<ReaderIntent>,
     pub history: Option<HistoryQuery>,
     pub tenant: String,
     pub principal: String,
@@ -388,6 +411,16 @@ pub struct PublicationQuery {
 
 impl PublicationQuery {
     pub fn validate(&self) -> Result<(), CodecError> {
+        if let Some(reader) = &self.reader {
+            reader.append(&mut Vec::new())?;
+            if self.history.is_some() || reader.subject.tenant != self.tenant
+                || reader.subject.principal != self.principal
+                || reader.authorization_revision != self.authorization_revision
+                || reader.publication_revision != self.minimum_publication_revision
+            {
+                return Err(CodecError::Inconsistent);
+            }
+        }
         if let Some(history) = &self.history {
             history.validate(&self.tenant)?;
         }
@@ -422,6 +455,8 @@ pub struct PublishedCommit {
 
 #[derive(Clone, Debug)]
 pub struct PublicationRead {
+    pub reader: Option<(u64, ReaderRow)>,
+    pub reader_location: Option<(String, String)>,
     pub refreshes: Vec<history::RefreshHistory>,
     pub gc: Vec<history::GcHistory>,
     pub valid_through: InstantValue,

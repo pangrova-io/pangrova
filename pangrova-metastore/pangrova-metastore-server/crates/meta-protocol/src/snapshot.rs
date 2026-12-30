@@ -681,6 +681,7 @@ mod tests {
             nano: 0,
         };
         let anchor = AnchorState {
+            publication_revision: None,
             anchor: AnchorReceipt {
                 execution_id: "x".into(),
                 owner_id: c.intent.owner_id.clone(),

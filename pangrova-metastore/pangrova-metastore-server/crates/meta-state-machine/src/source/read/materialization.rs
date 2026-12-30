@@ -47,6 +47,7 @@ pub fn read_materialization_publications(
     now: InstantValue,
     membership: PersistedStoredMembership,
     limits: crate::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<PublicationRead>> {
     if query.validate().is_err() {
         return Ok(None);
@@ -56,6 +57,43 @@ pub fn read_materialization_publications(
     else {
         return Ok(None);
     };
+    if let Some(intent) = &query.reader {
+        use crate::source::apply::materialization_reader;
+        if intent.owner.coordinator_certificate_sha256 != transport.certificate_sha256
+            || intent.owner.coordinator_enrollment_revision != transport.enrollment_revision
+        {
+            return Ok(None);
+        }
+        let publication = selected.original_publication_revision(&intent.owner)?;
+        let Some(auth) = materialization_reader::authorize(
+            &mut selected, intent, publication, target, now, provider,
+        )? else {
+            return Ok(None);
+        };
+        let Some((revision, row)) = materialization_reader::current(&mut selected, intent, now)? else {
+            return Ok(None);
+        };
+        let through = valid_through.min(row.valid_through).min(auth.expires_at.unwrap_or(valid_through));
+        if through <= now || selected.exhausted {
+            return Ok(None);
+        }
+        let location = materialization_reader::native::locations(&mut selected, &row)?;
+        if matches!(&row.selection, meta_protocol::source::materialization::ReaderSelection::Pinned(_))
+            != location.is_some() || selected.exhausted
+        {
+            return Ok(None);
+        }
+        return Ok(Some(PublicationRead {
+            reader: Some((revision, row)),
+            reader_location: location,
+            revision: intent.publication_revision,
+            valid_through: through,
+            declarations: Vec::new(),
+            rows: Vec::new(),
+            refreshes: Vec::new(),
+            gc: Vec::new(),
+        }));
+    }
     if selected.acl(AclIdentity::AuthorizationRevision)?
         != Some(AclCell::AuthorizationRevision(query.authorization_revision))
     {
@@ -286,6 +324,8 @@ fn directory(
         }
     }
     Ok(Some(PublicationRead {
+        reader: None,
+        reader_location: None,
         valid_through,
         revision,
         declarations,

@@ -4,6 +4,7 @@ use crate::CommittedCapacity;
 pub(crate) mod activation;
 pub(crate) mod admission;
 mod apply;
+pub(crate) use apply::materialization_reader::{plan_reader_retirement, ReaderRetirement};
 mod generation;
 pub use generation::read_generation;
 pub(crate) use generation::authorize_generation_execution;
@@ -796,7 +797,9 @@ pub(crate) fn stage_source_authority(
         )
         .map_err(err)?;
     if mutation.entered_now {
-        if matches!(cmd.intent, SourceIntent::QualityResult(_)) {
+        if matches!(cmd.intent, SourceIntent::IcebergCreateSeed(_)) {
+            Ok(TypedResponse::IcebergCreateSeedEntered {receipt: mutation.receipt})
+        } else if matches!(cmd.intent, SourceIntent::QualityResult(_)) {
             Ok(TypedResponse::QualityResultEntered {
                 receipt: mutation.receipt,
             })

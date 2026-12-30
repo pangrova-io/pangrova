@@ -78,6 +78,8 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::StreamCheckpoint(v) => (Kind::StreamCheckpoint, v),
             Action::MaterializationSeed(v) => (Kind::MaterializationSeed, v),
             Action::MaterializationRefresh(v) => (Kind::MaterializationRefresh, v),
+            Action::IcebergCreateSeed(v) => (Kind::IcebergCreateSeed, v),
+            Action::MaterializationReader(v) => (Kind::MaterializationReader, v),
             Action::Materialization(v) => (Kind::Materialization, v),
             Action::Stream(v) => (Kind::Stream, v),
             Action::StageImport(v) => (Kind::StageImport, v),

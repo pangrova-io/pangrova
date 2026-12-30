@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Actor;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec;
@@ -30,17 +31,27 @@ final class MetaIcebergCreation {
     private final CoordinatorMetaCatalogAuthority.Access access;
     private final Optional<GeneratedColumns> generated;
     private final BiFunction<String, String, MetadataObject> capture;
+    @FunctionalInterface
+    interface OriginalOutput {
+        MetadataObject create(String root, String uri, byte[] bytes,
+                java.util.function.Function<org.pangrova.metastore.client.TransferTarget,
+                        org.pangrova.metastore.client.OrdinaryIcebergSeedClient.Intent> authorize,
+                Instant deadline, Runnable requireCurrent);
+    }
+    private final OriginalOutput output;
+    private final java.util.concurrent.atomic.AtomicBoolean writing = new java.util.concurrent.atomic.AtomicBoolean();
     private final AtomicReference<CreateTable> issued = new AtomicReference<>();
 
     MetaIcebergCreation(StatementExecutionContext context, InitialQueryEvent binding, QualifiedTableName target,
             CoordinatorMetaCatalogAuthority.Access access, Optional<GeneratedColumns> generated,
-            BiFunction<String, String, MetadataObject> capture) {
+            BiFunction<String, String, MetadataObject> capture, OriginalOutput output) {
         this.context = context;
         this.binding = binding;
         this.target = target;
         this.access = access;
         this.generated = generated;
         this.capture = capture;
+        this.output = output;
     }
 
     StatementExecutionContext context() { return context; }
@@ -48,9 +59,56 @@ final class MetaIcebergCreation {
     QualifiedTableName target() { return target; }
     CoordinatorMetaCatalogAuthority.Access access() { return access; }
 
+    boolean requiresOrdinaryOrigin(Actor actor, String catalog, String schema, String table, String root, int format) {
+        requireTarget(actor, catalog, schema, table);
+        return generated.isEmpty() && format == 2 && (root.startsWith("s3://") || root.startsWith("oss://"));
+    }
+
+    CreateTable prepareOrdinary(Actor actor, String catalog, String schema, String table, UUID uuid,
+                                String incarnation, long catalogRevision, String root, String uri, byte[] sdkBytes, java.util.Map<Integer,String> sdkFields) {
+        if (!requiresOrdinaryOrigin(actor, catalog, schema, table, root, 2) || !writing.compareAndSet(false, true)) {
+            throw new SecurityException("Missing original ordinary Iceberg CREATE");
+        }
+        if (sdkBytes.length == 0 || sdkBytes.length > ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES) {
+            throw new IllegalArgumentException("Invalid empty Iceberg SDK metadata byte count");
+        }
+        var deadline = binding.admissionExpiry().isBefore(binding.owner().anchor().expiresAt())
+                ? binding.admissionExpiry() : binding.owner().anchor().expiresAt();
+        access.workflow().limit(deadline);
+        var fields=java.util.Map.copyOf(sdkFields);
+        var original = output.create(root, uri, sdkBytes.clone(), transferTarget -> {
+            var prepared = new ManagedIcebergCatalogIntentCodec.Intent(binding.owner().coordinatorCertificate(),
+                    actor.tenant(), actor.principal(), catalog, incarnation, catalogRevision,
+                    new CreateTable(schema, table, uuid, root, uri, 2, Optional.of(new DdlPermit(
+                            binding.owner(), binding.acceptanceSha256(), access.revision(), Optional.empty()))));
+            var seed = new org.pangrova.metastore.client.OrdinaryIcebergSeedClient.Intent(prepared, transferTarget, fields);
+            CoordinatorMetaSqlSessionAdmission.attestIcebergSeed(context.session().sqlSessionAdmission().orElseThrow(),
+                    access.runtime().sourceIssuerAuthority(), seed, deadline, access.workflow());
+            return seed;
+        }, deadline, this::requireOriginal);
+        requireTarget(actor, catalog, schema, table);
+        var publication = MetaIcebergOriginals.decoder().publication(uuid, root, original, Optional.empty());
+        if (!fields.equals(publication.fields()) || publication.snapshot().isPresent() || publication.sequence() != 0
+                || TableDeclarationCompiler.generatedDeclaration(publication.properties()).isPresent()) {
+            throw new SecurityException("Not the requested empty ordinary Iceberg declaration");
+        }
+        var metadata = original.receipt();
+        var head = new ManagedIcebergCatalogIntentCodec.OrdinaryInitial(
+                new org.pangrova.metastore.api.ImmutableRootRef.ObjectRef(metadata.revision(), metadata.sha256()),
+                publication.fields());
+        var permit = new DdlPermit(binding.owner(), binding.acceptanceSha256(), access.revision(),
+                Optional.empty(), Optional.of(head));
+        var action = new CreateTable(schema, table, uuid, root, uri, 2, Optional.of(permit));
+        if (!issued.compareAndSet(null, action)) throw new SecurityException("Iceberg CREATE was already prepared");
+        return action;
+    }
+
     CreateTable prepare(Actor actor, String catalog, String schema, String table,
             UUID uuid, String root, String uri, int format) {
         requireTarget(actor, catalog, schema, table);
+        if (requiresOrdinaryOrigin(actor, catalog, schema, table, root, format)) {
+            throw new SecurityException("Ordinary Iceberg CREATE requires the SDK output and its original PUT");
+        }
         var head = generated.map(columns -> {
             var bytes = capture.apply(root, uri);
             var publication = MetaIcebergOriginals.decoder().publication(uuid, root, bytes, Optional.empty());

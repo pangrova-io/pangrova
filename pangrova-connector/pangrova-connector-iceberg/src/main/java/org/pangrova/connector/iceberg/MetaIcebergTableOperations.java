@@ -157,10 +157,24 @@ final class MetaIcebergTableOperations extends BaseMetastoreTableOperations {
                     || metadata.uuid() == null) {
                 throw invalidBinding();
             }
-            String newMetadataLocation = writeNewMetadataIfRequired(true, metadata);
-            var receipt = owner.authority().createTable(actor, namespace, table,
-                    metadata.uuid().toString(), metadata.location(), newMetadataLocation,
-                    metadata.formatVersion());
+            String newMetadataLocation;
+            ManagedTableCatalogAuthority.Receipt receipt;
+            if (owner.authority() instanceof ManagedTableCatalogAuthority.OriginalCreate original
+                    && original.requiresOrdinaryOrigin(actor, namespace, table, metadata.location(), metadata.formatVersion())) {
+                // The product store authors the SDK's exact initial bytes once. Do not first call SDK FileIO,
+                // then guess which version at that key was ours.
+                var draft = IcebergPublicationMetadata.initial(metadata);
+                newMetadataLocation = draft.uri();
+                receipt = original.createOrdinaryTable(actor, namespace, table, metadata.uuid(),
+                        metadata.location(), newMetadataLocation, draft.bytes(), metadata.schema().columns().stream()
+                                .collect(java.util.stream.Collectors.toUnmodifiableMap(
+                                        org.apache.iceberg.types.Types.NestedField::fieldId,
+                                        org.apache.iceberg.types.Types.NestedField::name)));
+            } else {
+                newMetadataLocation = writeNewMetadataIfRequired(true, metadata);
+                receipt = owner.authority().createTable(actor, namespace, table,
+                        metadata.uuid(), metadata.location(), newMetadataLocation, metadata.formatVersion());
+            }
             requireApplied(receipt, "create table " + identifier, 1, newMetadataLocation);
             observedHeadRevision = receipt.headRevision();
             observedMetadataLocation = receipt.metadataLocation();

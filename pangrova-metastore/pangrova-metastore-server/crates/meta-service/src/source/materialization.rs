@@ -172,7 +172,14 @@ pub(super) async fn read(
         request.absolute_deadline,
         "exact publication deadline",
     )?)?;
+    let reader = if request.reader_intent.is_empty() {
+        None
+    } else {
+        Some(meta_protocol::source::materialization::ReaderIntent::decode(&request.reader_intent)
+            .map_err(|_| invalid("exact materialization reader intent"))?)
+    };
     let query = PublicationQuery {
+        reader,
         history: request
             .history
             .as_ref()
@@ -198,6 +205,24 @@ pub(super) async fn read(
                 service.clock.clone(),
             )
             .await?;
+        if let Some((revision, row)) = &read.value.reader {
+            let response = wire::ReadMaterializationPublicationsResponse {
+                result: Some(Reply::Reader(wire::MaterializationReaderObservation {
+                    route: Some(wire_route(read.route)),
+                    applied: Some(wire_log(read.applied)),
+                    observed_at: Some(wire_time(read.observed)),
+                    observation_expires_at: Some(wire_time(read.expires_at)),
+                    canonical_reader_observation: row.wire_bytes().map_err(|_| ReadFailure::Unavailable)?,
+                    pin_revision: *revision,
+                    physical_root: read.value.reader_location.as_ref().map(|(root, _)| root.clone()),
+                    metadata_uri: read.value.reader_location.as_ref().map(|(_, uri)| uri.clone()),
+                })),
+            };
+            if response.encoded_len() > SEMANTIC_RESPONSE_BYTES {
+                return Err(ReadFailure::Unavailable);
+            }
+            return Ok(response);
+        }
         let response = wire::ReadMaterializationPublicationsResponse {
             result: Some(Reply::Observation(wire::MaterializationDirectory {
                 route: Some(wire_route(read.route)),

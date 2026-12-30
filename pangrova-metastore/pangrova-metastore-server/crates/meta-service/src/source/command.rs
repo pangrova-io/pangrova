@@ -57,6 +57,9 @@ pub(super) async fn mutate(
                     receipt: Some(receipt(r)?),
                 }))
             }
+            TypedResponse::IcebergCreateSeedEntered { receipt: r } => Ok(R::Entered(wire::SourceAuthorityEntered {
+                kind: wire::source_authority_entered::Kind::IcebergCreateSeed as i32, receipt: Some(receipt(r)?),
+            })),
             TypedResponse::MaterializationEntered { receipt: r } => {
                 Ok(R::Entered(wire::SourceAuthorityEntered {
                     kind: wire::source_authority_entered::Kind::Materialization as i32,

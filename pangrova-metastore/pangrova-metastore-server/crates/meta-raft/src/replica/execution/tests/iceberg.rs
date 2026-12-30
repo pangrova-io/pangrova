@@ -158,6 +158,7 @@ pub(super) async fn exercise(
         metadata_location: "s3://bucket/root/metadata/a.metadata.json".into(),
         format_version: 2,
         permit: Some(Box::new(IcebergDdlPermit {
+            ordinary: None,
             generated: declaration.clone(),
             owner: owner.clone(),
             acceptance_sha256: [29; 32],

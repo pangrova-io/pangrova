@@ -134,10 +134,60 @@ pub(in crate::source) fn authorize(
     {
         return Ok(None);
     }
-    let holder = &intent.holder;
+    let principal = meta_protocol::source::generation::append::Principal {
+        certificate: intent.certificate,
+        enrollment: intent.enrollment,
+        holder: intent.holder.clone(),
+        term: intent.term,
+        revision: intent.revision,
+    };
+    let Some((access, work, link)) = authorize_original(
+        selected,
+        &principal,
+        &intent.manifest.query,
+        intent.manifest.proposal,
+        target,
+        now,
+    )?
+    else {
+        return Ok(None);
+    };
+    if matches!(intent.action, OriginalAction::Reserve) {
+        let Some(defs) = &intent.definitions else {
+            return Ok(None);
+        };
+        let Some(bytes) = super::generation::append::final_manifest(selected, &work, &link, defs)?
+        else {
+            return Ok(None);
+        };
+        if intent.manifest.build != meta_protocol::source::generation::append::build_digest(&bytes)
+            || intent.manifest.target.content_sha256 != meta_common::digest::sha256(&bytes)
+            || intent.manifest.target.size_bytes != bytes.len() as i64
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some((access, work)))
+}
+
+pub(in crate::source) fn authorize_original(
+    selected: &mut Selected<'_, '_>,
+    principal: &meta_protocol::source::generation::append::Principal,
+    query: &str,
+    proposal: [u8; 32],
+    target: &MetaScopeRoute,
+    now: InstantValue,
+) -> io::Result<
+    Option<(
+        SourceAuthorization,
+        GeneratedWork,
+        meta_protocol::journal::acceptance::JournalWriteCommit,
+    )>,
+> {
+    let holder = &principal.holder;
     let Some(ready) = selected.coordinator_owner_purpose(
-        intent.certificate,
-        intent.enrollment,
+        principal.certificate,
+        principal.enrollment,
         &holder.identity.coordinator_id,
         &holder.identity.incarnation,
         target,
@@ -150,7 +200,7 @@ pub(in crate::source) fn authorize(
     let Some(term) = selected.leadership(
         target,
         LeadershipPurpose::MaintenanceControl,
-        intent.term,
+        principal.term,
         now,
     )?
     else {
@@ -159,13 +209,13 @@ pub(in crate::source) fn authorize(
     if term.holder != *holder {
         return Ok(None);
     }
-    let Some(link) = journal::write::committed(selected, &intent.manifest.query)? else {
+    let Some(link) = journal::write::committed(selected, query)? else {
         return Ok(None);
     };
     let Some(work) = link.generated_work().map_err(err)? else {
         return Ok(None);
     };
-    if !intent.manifest.matches(&work) {
+    if work.owner.execution_id != query || work.proposal_sha256 != proposal {
         return Ok(None);
     }
     let Some((version, SourceCell::GeneratedWork(seed))) =
@@ -179,7 +229,7 @@ pub(in crate::source) fn authorize(
             selected,
             link.generated_original().map_err(err)?,
             &work,
-            intent.revision,
+            principal.revision,
         )?
     {
         return Ok(None);
@@ -189,6 +239,7 @@ pub(in crate::source) fn authorize(
             expires_at: Some(ready.min(term.valid_through)),
         },
         work,
+        link,
     )))
 }
 

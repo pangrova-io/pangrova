@@ -65,14 +65,19 @@ public final class IcebergInputReader {
     }
 
     /** Only the verified empty INSERT parent uses the SDK's -1 sentinel. It is absent on the wire. */
-    public record Snapshot(long headRevision, long snapshotId, String headSha256, Optional<String> writePolicy) {
+    public record Snapshot(long headRevision, long snapshotId, String headSha256, Optional<String> writePolicy,
+            boolean ordinaryFirstWrite) {
+        public Snapshot(long headRevision, long snapshotId, String headSha256, Optional<String> writePolicy) {
+            this(headRevision, snapshotId, headSha256, writePolicy, false);
+        }
         public Snapshot(long headRevision, long snapshotId, String headSha256) {
             this(headRevision, snapshotId, headSha256, Optional.empty());
         }
         public Snapshot {
             digestBytes(headSha256);
             writePolicy.ifPresent(SourceCatalogIntentCodec::digestBytes);
-            if (headRevision <= 0 || snapshotId <= 0 && (snapshotId != -1 || writePolicy.isEmpty())) {
+            if (headRevision <= 0 || snapshotId <= 0 && (snapshotId != -1 || writePolicy.isEmpty())
+                    || ordinaryFirstWrite && (headRevision != 1 || snapshotId != -1 || writePolicy.isEmpty())) {
                 throw new IllegalArgumentException("Invalid snapshot");
             }
         }
@@ -136,7 +141,7 @@ public final class IcebergInputReader {
             members = List.copyOf(members);
             if (snapshot.writePolicy().isPresent() && (signedRosterSha256.isPresent()
                     || membershipSha256.isPresent() || !members.isEmpty())) {
-                throw new IllegalArgumentException("A generated write cannot also claim a scan roster");
+                throw new IllegalArgumentException("A write-only parent cannot also claim a scan roster");
             }
         }
 
@@ -156,11 +161,63 @@ public final class IcebergInputReader {
         return read(target, uuid, snapshot, Optional.empty(), deadline, workflow, true);
     }
 
+    /** The private namespace is available only under this independently confirmed reader pin. */
+    public Result readMaterialization(Target target, UUID tableUuid, Snapshot snapshot,
+            MaterializationReaderClient.Request owner, long pinRevision, Map<Integer, String> fields,
+            Instant deadline, MetaCallDeadline workflow) {
+        var scope = owner.scope();
+        if (!scope.tenant().equals(target.tenant()) || !scope.principal().equals(target.principal())
+                || scope.authorizationRevision() != target.authorizationRevision()
+                || !owner.logical().catalog().equals(target.catalog())
+                || !"__pangrova_materializations".equals(target.schema())
+                || !target.table().matches("__pg_mat_[a-f0-9]{32}")
+                || tableUuid.equals(new UUID(0, 0)) || snapshot.snapshotId() <= 0
+                || snapshot.writePolicy().isPresent() || pinRevision <= scope.minimumPublicationRevision()
+                || fields.isEmpty() || fields.size() > MAX_COLUMNS
+                || new HashSet<>(fields.values()).size() != fields.size()) {
+            throw new IllegalArgumentException("Missing exact materialization reader and full output roster");
+        }
+        var selection = org.pangrova.protocol.meta.v1.MaterializationReaderSelection.newBuilder()
+                .setCanonicalReaderIntent(ByteString.copyFrom(owner.body())).setPinRevision(pinRevision);
+        fields.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+            if (entry.getKey() <= 0) throw new IllegalArgumentException("Invalid output field identifier");
+            QualityRuleIntentCodec.identifier(entry.getValue(), 256);
+            selection.addColumns(org.pangrova.protocol.meta.v1.MaterializationOutputColumn.newBuilder()
+                    .setFieldId(entry.getKey()).setName(entry.getValue()).build());
+        });
+        var request = ReadIcebergInputRequest.newBuilder().setRoute(route).setTenant(target.tenant())
+                .setPrincipal(target.principal()).setAuthorizationRevision(target.authorizationRevision())
+                .setCatalog(target.catalog()).setCatalogIncarnation(target.incarnation())
+                .setCatalogRevision(target.catalogRevision()).setSchema(target.schema()).setTable(target.table())
+                .setTableUuid(ByteString.copyFrom(ByteBuffer.allocate(16).putLong(tableUuid.getMostSignificantBits())
+                        .putLong(tableUuid.getLeastSignificantBits()).array()))
+                .setSnapshot(snapshot.wire()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
+                .setMaterializationReader(selection).build();
+        workflow.limit(deadline);
+        if (request.getSerializedSize() > REQUEST_LIMIT) {
+            throw new IllegalArgumentException("Materialization output roster exceeds the Native read contract");
+        }
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadIcebergInputMethod(),
+                ReadIcebergInputResponse.parser(), RESPONSE_LIMIT);
+        var reply = MetaClient.unary(channel, method, request, REQUEST_LIMIT, workflow);
+        if (reply.hasUnavailable()) return new Unavailable(SourceAuthorityChecks.requireReason(reply.getUnavailable()));
+        var result = decode(request, reply.getObservation(), deadline);
+        var exactFields = result.columns().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                Column::id, Column::name));
+        if (result.membershipSha256().isEmpty() || result.signedRosterSha256().isPresent()
+                || result.rowFilter().isPresent() || result.columns().stream().anyMatch(c -> !c.readable() || c.requiresMask())
+                || !exactFields.equals(fields)) {
+            throw invalid("Changed materialization Native output authority");
+        }
+        workflow.limit(result.expiresAt());
+        return result;
+    }
+
     private Result read(Target target, Optional<UUID> uuid, Optional<Snapshot> snapshot, Optional<Child> child,
             Instant deadline, MetaCallDeadline workflow, boolean write) {
         workflow.limit(deadline);
         if (!write && snapshot.flatMap(Snapshot::writePolicy).isPresent()) {
-            throw new IllegalArgumentException("A generated write parent cannot select data");
+            throw new IllegalArgumentException("A write-only parent cannot select data");
         }
         var request = ReadIcebergInputRequest.newBuilder().setRoute(route).setTenant(target.tenant())
                 .setPrincipal(target.principal()).setAuthorizationRevision(target.authorizationRevision())
@@ -211,7 +268,7 @@ public final class IcebergInputReader {
                     Long.MAX_VALUE);
             digestBytes(metadata.contentSha256());
             var fields = columns(value);
-            if (snapshot.writePolicy().isPresent()) requireGeneratedFields(value, metadata.revision(), fields);
+            if (snapshot.writePolicy().isPresent()) requireWriteOnlyFields(value, metadata.revision(), fields);
             var table = new Table(request.getSchema(), request.getTable(), uuid.toString(), value.getTableLocation(),
                     value.getMetadataLocation(), value.hasPreviousMetadataLocation()
                             ? value.getPreviousMetadataLocation() : null,
@@ -240,19 +297,23 @@ public final class IcebergInputReader {
 
     private static Snapshot snapshot(ReadIcebergInputRequest request, IcebergInputObservation value) {
         var header = value.getSnapshot();
-        var policy = value.hasGeneratedWriteSha256() ? Optional.of(hex(value.getGeneratedWriteSha256()))
+        boolean ordinary = value.hasOrdinaryWriteSha256();
+        var policy = ordinary ? Optional.of(hex(value.getOrdinaryWriteSha256()))
+                : value.hasGeneratedWriteSha256() ? Optional.of(hex(value.getGeneratedWriteSha256()))
                 : Optional.<String>empty();
         if (policy.isPresent() && (!request.hasWrite() || value.hasRowFilter()
                 || value.hasSignedRosterSha256() || value.getMembersCount() != 0
                 || header.hasSnapshotId() != value.hasPreviousMetadataLocation()
-                || header.hasSnapshotId() && header.getSnapshotId() <= 0)) {
-            throw invalid("Mixed or incomplete generated write evidence");
+                || header.hasSnapshotId() && header.getSnapshotId() <= 0
+                || ordinary && (header.hasSnapshotId() || value.hasPreviousMetadataLocation()
+                        || header.getHeadRevision() != 1))) {
+            throw invalid("Mixed or incomplete write-only evidence");
         }
         return new Snapshot(header.getHeadRevision(), header.hasSnapshotId() ? header.getSnapshotId() : -1,
-                hex(header.getHeadSha256()), policy);
+                hex(header.getHeadSha256()), policy, ordinary);
     }
 
-    private static void requireGeneratedFields(IcebergInputObservation value, ExactObjectRevision revision,
+    private static void requireWriteOnlyFields(IcebergInputObservation value, ExactObjectRevision revision,
             List<Column> fields) {
         var root = value.getTableLocation();
         var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(root);
@@ -261,7 +322,7 @@ public final class IcebergInputReader {
         if (value.getFormatVersion() != 2 || provider != revision.provider()
                 || fields.stream().anyMatch(field -> !field.readable() || field.requiresMask())
                 || !revision.matchesLocation(uri, revision.sizeBytes())) {
-            throw invalid("Invalid generated INSERT policy or metadata");
+            throw invalid("Invalid write-only INSERT policy or metadata");
         }
     }
 

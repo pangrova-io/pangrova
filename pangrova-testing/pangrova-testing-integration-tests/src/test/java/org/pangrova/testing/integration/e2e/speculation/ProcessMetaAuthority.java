@@ -397,6 +397,17 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return java.util.List.copyOf(cohort);
     }
 
+    synchronized IndependentGeneratedAppend generatedAppend(String coordinator, String query, String catalog,
+            String schema, String table, String target, int expectedRows) throws Exception {
+        commands.write(64);
+        for (String value : List.of(coordinator, ProcessSecurityAuthority.USER, ProcessSecurityAuthority.TENANT,
+                query, catalog, schema, table, target)) commands.writeUTF(value);
+        commands.flush();
+        response();
+        if (!replies.readBoolean()) throw new AssertionError("Original generated INSERT has no authorized publication yet");
+        return IndependentGeneratedAppend.read(replies, objects, frameScope, query, target, expectedRows);
+    }
+
     private byte[] completionBytes(int limit) throws IOException {
         int length = replies.readInt();
         if (length <= 0 || length > limit) throw new IOException("Invalid generation receipt length");

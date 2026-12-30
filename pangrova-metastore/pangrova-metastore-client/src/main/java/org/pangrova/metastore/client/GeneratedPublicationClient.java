@@ -65,7 +65,10 @@ public final class GeneratedPublicationClient extends SourceObjectTransfer<Gener
     }
 
     public record Intent(SourceCoordinatorActor actor, CoordinatorProcessFence holder, long term,
-            long revision, Manifest manifest) implements TransferIdentity {
+            long revision, Manifest manifest, java.util.Optional<ByteString> definitions) implements TransferIdentity {
+        public Intent(SourceCoordinatorActor actor, CoordinatorProcessFence holder, long term, long revision, Manifest manifest) {
+            this(actor,holder,term,revision,manifest,java.util.Optional.empty());
+        }
         public Intent {
             CoordinatorMembershipIntentCodec.requireFence(holder);
             if (term <= 0 || revision <= 0 || manifest == null
@@ -97,7 +100,15 @@ public final class GeneratedPublicationClient extends SourceObjectTransfer<Gener
                 out.write(digestBytes(manifest.build()));
                 var target = manifest.destination();
                 out.write(ImmutableRootRefCodec.encodeTarget(target, MAX_BYTES));
-                out.writeByte(phase.tag());
+                if (phase instanceof Reserve && definitions.isPresent()) {
+                    var complete = definitions.orElseThrow();
+                    if (complete.isEmpty() || complete.size() > 448 * 1024) throw invalid(INVALID);
+                    out.writeByte(6);
+                    out.writeInt(complete.size());
+                    complete.writeTo(out);
+                } else {
+                    out.writeByte(phase.tag());
+                }
                 if (phase instanceof Transferred proof) {
                     var exact = new ObjectRef(proof.original(), manifest.digest());
                     target.requireMatches(exact, MAX_BYTES);

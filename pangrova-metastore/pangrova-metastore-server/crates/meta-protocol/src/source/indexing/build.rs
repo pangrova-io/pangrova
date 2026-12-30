@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Scalar work ownership is local to one issued (index UUID, generation).
 //! Losing a heartbeat cannot drop a replacement or authorize publication.
-use super::custody::{Slot, MAX_OBJECTS};
+use super::custody::{MAX_OBJECTS, Slot};
 use super::publication::Mapping;
 use super::*;
 use crate::root::directory::RootActorRole;
@@ -192,6 +192,13 @@ pub enum Action {
     HoldPin,
     CoverPin(super::pin::Coverage),
     DrainPin,
+    StartObject(
+        Slot,
+        super::remote::Route,
+        crate::object::ImmutableObjectTarget,
+    ),
+    AckObject(Slot, crate::object::ImmutableObjectRef),
+    SealObject(Mapping),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Intent {
@@ -227,6 +234,9 @@ impl Intent {
             Action::HoldPin => 8,
             Action::DrainPin => 9,
             Action::CoverPin(_) => 10,
+            Action::StartObject(..) => 11,
+            Action::AckObject(..) => 12,
+            Action::SealObject(_) => 13,
         });
         if self.nonce == [0; 16] {
             return Err(CodecError::Bounds);
@@ -234,7 +244,25 @@ impl Intent {
         p.extend(self.nonce);
         match &self.action {
             Action::Reserve(slot) => slot.append(p)?,
-            Action::Seal(mapping) => mapping.append(p)?,
+            Action::Seal(mapping) if mapping.original.is_none() => mapping.append(p)?,
+            Action::SealObject(mapping) if mapping.original.is_some() => mapping.append(p)?,
+            Action::Seal(_) | Action::SealObject(_) => return Err(CodecError::Inconsistent),
+            Action::StartObject(slot, route, target) => {
+                slot.append(p)?;
+                super::remote::requires_target(&slot.artifact, target)?;
+                route.append(p)?;
+                target.append(p, super::remote::MAX_BYTES)?;
+            }
+            Action::AckObject(slot, original) => {
+                slot.append(p)?;
+                super::remote::requires_original(
+                    &slot.artifact,
+                    original,
+                    original.size_bytes as u64,
+                    &original.content_sha256,
+                )?;
+                original.append(p, super::remote::MAX_BYTES)?;
+            }
             Action::ReservePin(source) => source.append(p)?,
             Action::CoverPin(proof) => proof.append(p)?,
             _ => (),
@@ -257,6 +285,16 @@ impl Intent {
             8 => Action::HoldPin,
             9 => Action::DrainPin,
             10 => Action::CoverPin(super::pin::Coverage::read(r)?),
+            11 => Action::StartObject(
+                Slot::read(r)?,
+                super::remote::Route::read(r)?,
+                crate::object::ImmutableObjectTarget::read(r, super::remote::MAX_BYTES)?,
+            ),
+            12 => Action::AckObject(
+                Slot::read(r)?,
+                crate::object::ImmutableObjectRef::read(r, super::remote::MAX_BYTES)?,
+            ),
+            13 => Action::SealObject(Mapping::read(r)?),
             _ => return Err(CodecError::Kind),
         };
         Ok(Self {

@@ -214,6 +214,7 @@ pub(super) fn plan(
             };
             (
                 AnchorState {
+                    publication_revision: None,
                     anchor: AnchorReceipt {
                         execution_id: intent.execution_id.clone(),
                         owner_id: owner.coordinator_id.clone(),

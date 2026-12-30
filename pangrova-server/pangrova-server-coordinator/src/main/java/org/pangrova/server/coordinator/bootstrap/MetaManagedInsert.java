@@ -262,7 +262,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             sequence = decoder.snapshotSequence(selection);
             properties = selection.declaration().requireExactDeclaration().properties();
         }
-        var generated = input.snapshot().writePolicy().map(ignored ->
+        var generated = input.snapshot().writePolicy().filter(ignored -> !input.snapshot().ordinaryFirstWrite()).map(ignored ->
                 MetaGeneratedWrite.bind(properties, access, connector.getUser(), parent, name, input));
         return openConnector(access, descriptor, (handle, factory) -> new Lease(admission, name, target,
                 input, sequence, generated, handle, handle.getMetadata(connector), factory));

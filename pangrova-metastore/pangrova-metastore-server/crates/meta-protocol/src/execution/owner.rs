@@ -1777,6 +1777,7 @@ impl ExecutionOwnerReceipt {
                 p.push(1);
                 p.extend(
                     AnchorState {
+                        publication_revision: None,
                         anchor: anchor.clone(),
                         version: *anchor_version,
                         recovery_drain_state: *recovery_drain_state,

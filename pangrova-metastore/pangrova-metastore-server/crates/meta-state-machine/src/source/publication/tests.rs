@@ -50,6 +50,7 @@ fn ddl_owner(query: &str) -> DdlExecutionOwner {
 }
 fn ddl_anchor(owner: &DdlExecutionOwner) -> AnchorState {
     AnchorState {
+        publication_revision: None,
         anchor: AnchorReceipt {
             execution_id: owner.execution_id.clone(),
             owner_id: owner.owner_id.clone(),
@@ -359,6 +360,7 @@ impl OriginalSource {
             },
             execution_route: execution_route(),
             anchor: AnchorState {
+                publication_revision: None,
                 anchor: AnchorReceipt {
                     execution_id: "write".into(),
                     owner_id: "coord".into(),

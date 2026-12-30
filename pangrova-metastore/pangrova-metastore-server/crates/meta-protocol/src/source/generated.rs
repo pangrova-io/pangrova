@@ -103,6 +103,7 @@ pub struct Intent {
     pub revision: u64,
     pub manifest: Manifest,
     pub action: OriginalAction,
+    pub definitions: Option<Vec<u8>>,
 }
 
 impl Intent {
@@ -121,7 +122,19 @@ impl Intent {
         p.extend(self.term.to_be_bytes());
         p.extend(self.revision.to_be_bytes());
         self.manifest.append(p)?;
-        p.push(self.action.number());
+        if let Some(bytes) = &self.definitions {
+            if !matches!(self.action, OriginalAction::Reserve)
+                || bytes.is_empty()
+                || bytes.len() > 448 * 1024
+            {
+                return Err(CodecError::Bounds);
+            }
+            p.push(6);
+            p.extend((bytes.len() as u32).to_be_bytes());
+            p.extend(bytes);
+        } else {
+            p.push(self.action.number());
+        }
         if let Some(proof) = self.action.proof() {
             require_hash(&proof.start_sha256)?;
             self.manifest
@@ -134,30 +147,43 @@ impl Intent {
     }
 
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        Ok(Self {
+        let mut intent = Self {
             certificate: hash(r)?,
             enrollment: r.u64()?,
             holder: read_fence(r)?,
             term: r.u64()? as i64,
             revision: r.u64()?,
             manifest: Manifest::read(r)?,
-            action: match r.u8()? {
-                1 => OriginalAction::Reserve,
-                2 => OriginalAction::Start,
-                n @ (3..=5) => {
-                    let proof = OriginalProof {
-                        start_sha256: hash(r)?,
-                        revision: ImmutableObjectRef::read(r, MAX_MANIFEST)?,
-                    };
-                    match n {
-                        3 => OriginalAction::Ack(proof),
-                        4 => OriginalAction::Verify(proof),
-                        _ => OriginalAction::Commit(proof),
-                    }
+            action: OriginalAction::Reserve,
+            definitions: None,
+        };
+        let kind = r.u8()?;
+        intent.action = match kind {
+            6 => {
+                let n = r.u32()? as usize;
+                if n == 0 || n > 448 * 1024 {
+                    return Err(CodecError::Bounds);
                 }
-                _ => return Err(CodecError::Kind),
-            },
-        })
+                intent.definitions = Some(r.take(n)?.to_vec());
+                OriginalAction::Reserve
+            }
+
+            1 => OriginalAction::Reserve,
+            2 => OriginalAction::Start,
+            n @ (3..=5) => {
+                let proof = OriginalProof {
+                    start_sha256: hash(r)?,
+                    revision: ImmutableObjectRef::read(r, MAX_MANIFEST)?,
+                };
+                match n {
+                    3 => OriginalAction::Ack(proof),
+                    4 => OriginalAction::Verify(proof),
+                    _ => OriginalAction::Commit(proof),
+                }
+            }
+            _ => return Err(CodecError::Kind),
+        };
+        Ok(intent)
     }
 
     pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {

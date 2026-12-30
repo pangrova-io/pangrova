@@ -331,6 +331,8 @@ pub(super) fn receipt(
         SourceOutcome::FeatureCatalog(d) => O::FeatureCatalogSha256(d.to_vec()),
         SourceOutcome::StreamCheckpoint(d) => O::StreamCheckpointSha256(d.to_vec()),
         SourceOutcome::MaterializationRefresh(d) => O::MaterializationRefreshSha256(d.to_vec()),
+        SourceOutcome::IcebergCreateSeed(d) => O::IcebergCreateSeedSha256(d.to_vec()),
+        SourceOutcome::MaterializationReader(d) => O::MaterializationReaderSha256(d.to_vec()),
         SourceOutcome::Materialization(o) => {
             O::Materialization(wire::SourceMaterializationOutcome {
                 action: u32::from(o.action),

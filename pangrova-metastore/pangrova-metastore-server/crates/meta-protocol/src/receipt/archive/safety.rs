@@ -602,6 +602,8 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   |O::Embedding(_)
   |O::StreamCheckpoint(_)
   |O::MaterializationRefresh(_)
+  |O::IcebergCreateSeed(_)
+  |O::MaterializationReader(_)
   |O::Materialization(_)
   |O::Stream(_)
   |O::StageImport(_)

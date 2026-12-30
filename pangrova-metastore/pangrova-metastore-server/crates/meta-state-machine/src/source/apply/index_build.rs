@@ -74,6 +74,9 @@ pub(in crate::source) fn authorize(
             Action::HoldPin
             | Action::CoverPin(_)
             | Action::Reserve(_)
+            | Action::StartObject(..)
+            | Action::AckObject(..)
+            | Action::SealObject(_)
             | Action::Seal(_)
             | Action::Heartbeat => {
                 let key = indexing::pin::key(selected.generation, &i.id, &i.owner).map_err(err)?;
@@ -110,7 +113,7 @@ pub(in crate::source) fn authorize(
             {
                 return Ok(None);
             }
-            let Some((expires, roster)) = super::index_publication::authorized_source(
+            let Some(current) = super::index_publication::authorized_source(
                 selected,
                 &build,
                 source.authorization_revision,
@@ -122,6 +125,15 @@ pub(in crate::source) fn authorize(
             else {
                 return Ok(None);
             };
+            let roster = current.roster;
+            let expires = current.expires;
+            if let Action::StartObject(slot, route, target) = &i.action {
+                if roster.is_none()
+                    || !route.authorizes(&current.table, &current.metadata, &slot.artifact, target)
+                {
+                    return Ok(None);
+                }
+            }
             if !matches!(&i.action, Action::ReservePin(_)) && roster.is_some() != coverage.is_some()
             {
                 return Ok(None);
@@ -174,8 +186,10 @@ fn artifact(
 ) -> Result<Option<Change>, PlanError> {
     use meta_protocol::source::indexing::custody::{self, Artifact, Slot};
     let slot = match &i.action {
-        Action::Reserve(slot) => slot.clone(),
-        Action::Seal(mapping) => Slot::of(mapping),
+        Action::Reserve(slot) | Action::StartObject(slot, ..) | Action::AckObject(slot, _) => {
+            slot.clone()
+        }
+        Action::Seal(mapping) | Action::SealObject(mapping) => Slot::of(mapping),
         _ => return Ok(None),
     };
     if !slot.in_attempt(build, &i.owner) {
@@ -206,16 +220,59 @@ fn artifact(
                 owner: i.owner.clone(),
                 slot,
                 sealed: None,
+                started: None,
             }
         }
-        (Action::Seal(mapping), Some(SourceCell::IndexArtifact(mut a)))
-            if u64::from(claim.sealed) == slot.sequence
-                && claim.sealed < claim.reserved
-                && a.id == i.id
+        (Action::StartObject(_, _, target), Some(SourceCell::IndexArtifact(mut a)))
+            if a.id == i.id
                 && a.owner == i.owner
                 && a.slot == slot
                 && a.sealed.is_none()
-                && mapping.snapshot == build.definition.snapshot.snapshot_id.to_string() =>
+                && a.started.is_none()
+                && u64::from(claim.sealed) == slot.sequence
+                && claim.sealed < claim.reserved =>
+        {
+            a.started = Some(indexing::remote::Started {
+                target: target.clone(),
+                original: None,
+            });
+            *a
+        }
+        (Action::AckObject(_, original), Some(SourceCell::IndexArtifact(mut a)))
+            if a.id == i.id
+                && a.owner == i.owner
+                && a.slot == slot
+                && a.sealed.is_none()
+                && u64::from(claim.sealed) == slot.sequence
+                && claim.sealed < claim.reserved =>
+        {
+            let Some(started) = a.started.as_mut() else {
+                return Ok(None);
+            };
+            if started.original.is_some()
+                || started
+                    .target
+                    .require_matches(original, indexing::remote::MAX_BYTES)
+                    .is_err()
+            {
+                return Ok(None);
+            }
+            started.original = Some(original.clone());
+            *a
+        }
+        (
+            Action::Seal(mapping) | Action::SealObject(mapping),
+            Some(SourceCell::IndexArtifact(mut a)),
+        ) if u64::from(claim.sealed) == slot.sequence
+            && claim.sealed < claim.reserved
+            && a.id == i.id
+            && a.owner == i.owner
+            && a.slot == slot
+            && a.sealed.is_none()
+            && a.started.as_ref().and_then(|s| s.original.as_ref())
+                == mapping.original.as_ref()
+            && mapping.original.is_some() == indexing::remote::remote(&slot.artifact)
+            && mapping.snapshot == build.definition.snapshot.snapshot_id.to_string() =>
         {
             claim.sealed += 1;
             a.sealed = Some(mapping.clone());
@@ -306,12 +363,22 @@ impl Transition<'_> {
         let mut changes = Vec::new();
         let accepted = match &i.action {
             Action::Reserve(_)
+            | Action::StartObject(..)
+            | Action::AckObject(..)
+            | Action::SealObject(_)
             | Action::Seal(_)
             | Action::ReservePin(_)
             | Action::HoldPin
             | Action::CoverPin(_)
             | Action::DrainPin => {
-                let write = if matches!(&i.action, Action::Reserve(_) | Action::Seal(_)) {
+                let write = if matches!(
+                    &i.action,
+                    Action::Reserve(_)
+                        | Action::Seal(_)
+                        | Action::StartObject(..)
+                        | Action::AckObject(..)
+                        | Action::SealObject(_)
+                ) {
                     artifact(selected, &mut build, i, revision, cmd.observed_at)?
                 } else {
                     pin(selected, &mut build, i, revision, cmd.observed_at)?

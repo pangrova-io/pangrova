@@ -131,6 +131,18 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
     }
 
+    static void attestIcebergSeed(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            org.pangrova.metastore.client.OrdinaryIcebergSeedClient.Intent seed,
+            Instant expires, MetaCallDeadline workflow) {
+        var permit = ManagedIcebergCatalogIntentCodec.ddlPermit(seed.prepared());
+        if (!initialQueryEvent(selection).acceptanceSha256().equals(permit.acceptanceSha256())
+                || !permit.owner().equals(seed.owner())) {
+            throw new SecurityException("Iceberg seed differs from the original CREATE admission");
+        }
+        attestDdl(selection, client, seed.owner(), seed.prepared().tenant(), seed.prepared().principal(),
+                seed.owner().anchor().executionId(), seed.statementSha256(), expires, workflow);
+    }
+
     static void attestIcebergDdl(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             ManagedIcebergCatalogIntentCodec.Intent intent,
             Instant expires, MetaCallDeadline workflow) {

@@ -1,5 +1,6 @@
 //! Valid catalog inputs can exceed a persisted revision or merged property
 //! budget. Keep those conflicts distinct from an unreadable selected cell.
+mod ordinary_create;
 use super::*;
 use crate::ApplyLimits;
 use meta_protocol::{
@@ -51,6 +52,7 @@ fn namespace(revision: u64, properties: Vec<(String, String)>) -> SourceCell {
 
 fn table(head_revision: u64) -> SourceCell {
     SourceCell::ManagedIcebergTable(Box::new(ManagedIcebergTable {
+        ordinary: None,
         generated: None,
         column_tags: Default::default(),
         tenant: "tenant".into(),

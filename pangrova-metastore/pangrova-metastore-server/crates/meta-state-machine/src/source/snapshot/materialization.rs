@@ -96,6 +96,53 @@ impl SourceSnapshotContext<'_, '_> {
 
     pub(super) fn check_materialization(&mut self, revision: u64, cell: &Cell) -> io::Result<()> {
         match cell {
+            Cell::Reader(row) => {
+                if row.intent.publication_revision >= revision {
+                    return Err(err("materialization reader precedes its original publication cut"));
+                }
+                if let Some(hold) = row.hold(revision).map_err(err)? {
+                    if self.publication_row(hold.key(self.generation).map_err(err)?)?
+                        != (revision, Cell::ReaderHold(Box::new(hold.clone())))
+                    {
+                        return Err(err("materialization reader lacks the generation hold"));
+                    }
+                    let key = capture_key(self.generation, &hold.generation).map_err(err)?;
+                    let (at, Cell::Capture(capture)) = self.publication_row(key)? else {
+                        return Err(err("materialization reader lacks its original capture"));
+                    };
+                    let meta_protocol::source::materialization::ReaderSelection::Pinned(expected) = &row.selection else {
+                        return Err(err("materialization reader hold has no generation"));
+                    };
+                    let super::SourceCell::ManagedIcebergTable(table) =
+                        self.source(capture.table_key(self.generation).map_err(err)?)?
+                    else {
+                        return Err(err("materialization reader physical table missing"));
+                    };
+                    let key = meta_protocol::source::publication::source_head_identity_key(
+                        self.generation, &table.table_identity(), &table.catalog_incarnation).map_err(err)?;
+                    let super::SourceCell::IcebergHead(native) = self.source(key)? else {
+                        return Err(err("materialization reader native head missing"));
+                    };
+                    let exact = meta_protocol::source::materialization::ReaderGeneration::select(
+                        &capture, &table, &native).map_err(err)?;
+                    if at != expected.generation_revision
+                        || capture.refresh.request.revision != row.intent.authorization_revision
+                        || capture.declaration.identity.name != row.intent.logical
+                        || capture.declaration.identity.subject != row.intent.subject || &exact != expected.as_ref()
+                    {
+                        return Err(err("materialization reader differs from its immutable capture"));
+                    }
+                }
+            }
+            Cell::ReaderHold(hold) => {
+                let key = hold.intent.key(self.generation).map_err(err)?;
+                let (at, Cell::Reader(row)) = self.publication_row(key)? else {
+                    return Err(err("orphan materialization generation hold"));
+                };
+                if at != revision || row.hold(at).map_err(err)?.as_ref() != Some(hold.as_ref()) {
+                    return Err(err("materialization generation hold changed original owner"));
+                }
+            }
             Cell::Clock(tenant) => {
                 self.acl(super::AclIdentity::Tenant(tenant.clone()))?;
             }

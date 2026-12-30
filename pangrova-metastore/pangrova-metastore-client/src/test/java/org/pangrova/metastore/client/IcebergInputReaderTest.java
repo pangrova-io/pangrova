@@ -133,6 +133,24 @@ class IcebergInputReaderTest {
     }
 
     @Test
+    void ordinaryFirstWriteUsesAnExplicitUnfilteredOperatorRecordAndCannotGrantRowReads() {
+        var subject = new SourceBootstrapCodec.ReadSubject("reader", 3, List.of("auditor"));
+        var id = new SourceBootstrapCodec.ReadColumn(1, "id", true, Optional.empty());
+        var row = SourceBootstrapCodec.aclOrdinaryFirstWrite("tenant", "lake", "raw", "events",
+                "d1", 1, subject, List.of(id));
+        assertEquals("80ec3cc95f11bd0f148ffc9ca26f1da6550c0fd240b9d5081f16efb6bb220966",
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(row.value()));
+        SourceBootstrapCodec.rosterSummary(List.of(row));
+        var other = SourceBootstrapCodec.aclOrdinaryFirstWrite("tenant", "lake", "raw", "other", "d1", 1,
+                subject, List.of(id));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(
+                List.of(new SourceBootstrapCodec.Row(other.relativeKey(), row.value(), 1, false))));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclOrdinaryFirstWrite("tenant",
+                "lake", "raw", "events", "d1", 1, subject,
+                List.of(new SourceBootstrapCodec.ReadColumn(1, "id", true, Optional.of("mask(id)")))));
+    }
+
+    @Test
     void generatedWritePolicyIsBoundToTheSubjectAndExactName() {
         var owner = new SourceBootstrapCodec.ReadSubject("reader", 3, List.of("auditor"));
         var column = new SourceBootstrapCodec.ReadColumn(1, "id", true, Optional.empty());

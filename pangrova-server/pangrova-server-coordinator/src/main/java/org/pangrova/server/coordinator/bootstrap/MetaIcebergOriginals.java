@@ -50,6 +50,36 @@ record MetaIcebergOriginals(String directory, ObjectLocation route, CoordinatorM
         }
     }
 
+    /** One uploader on either enrolled provider: reserve, fresh START, exact ACK, verify; never latest HEAD. */
+    static MetadataObject createOrdinary(Map<String, String> properties, SecretResolver secrets,
+            CoordinatorMetaCatalogAuthority.Access access, String root, String uri, byte[] bytes,
+            java.util.function.Function<org.pangrova.metastore.client.TransferTarget,
+                    org.pangrova.metastore.client.OrdinaryIcebergSeedClient.Intent> authorize,
+            java.time.Instant deadline, Runnable requireCurrent) {
+        String scheme = StorageObjectScope.requireRemoteProvider(root).name().toLowerCase(java.util.Locale.ROOT);
+        String directory = StorageObjectScope.directory(scheme, properties.get("warehouse"), root);
+        StorageObjectScope.object(scheme, directory + "metadata", uri);
+        requireCurrent.run();
+        var route = CatalogMetadataLocation.managedIceberg(properties, secrets, access.tenant(), root,
+                ExactSourceReadContract.ICEBERG_REVISION_PROFILE, true);
+        try (var providers = ObjectStoreProviders.openExplicit(route.profile())) {
+            var objects = new MetaSourceObjects(route, providers);
+            var draft = objects.prepare(uri.substring(directory.length()), bytes,
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes),
+                    Math.toIntExact(ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES));
+            var seed = authorize.apply(new org.pangrova.metastore.client.TransferTarget(draft.target(), draft.digest()));
+            requireCurrent.run();
+            var client = access.runtime().icebergSeeds();
+            MetaSourceObjects.committed(client.reserve(seed, deadline, access.workflow()));
+            var verified = objects.transferVerified(draft, seed, client, deadline, access.workflow(), requireCurrent);
+            var receipt = new MetadataReceipt(uri, verified.original(), draft.digest());
+            requireReceipt(directory, route, receipt);
+            return new MetadataObject(receipt, bytes);
+        } catch (IOException failure) {
+            throw new CatalogBackendException("Ordinary Iceberg original transfer was not verified", failure);
+        }
+    }
+
     /** Observe only a fresh SDK output before publication. Previously committed parents always use exact receipts. */
     static MetadataObject capture(Map<String, String> properties, SecretResolver secrets,
             CoordinatorMetaCatalogAuthority.Access access, String root, String uri) {

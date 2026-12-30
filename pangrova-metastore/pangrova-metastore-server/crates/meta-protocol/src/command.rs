@@ -663,6 +663,7 @@ pub enum TypedResponse {
     GeneratedPublicationEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
+    IcebergCreateSeedEntered { receipt: crate::source::publication::SourceAuthorityReceipt },
     MaterializationEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },

@@ -613,7 +613,7 @@ pub(crate) fn stage(
         if acquire {
             match crate::source::authorize_generation_execution(
                 view,
-                g,
+                selected,
                 before,
                 snapshot,
                 &intent.execution_id,
@@ -750,7 +750,7 @@ pub(crate) fn stage(
             return Ok(reject(Reject::Capacity));
         }
     }
-    let plan = match transition::plan(
+    let mut plan = match transition::plan(
         &intent,
         cmd.observed_at,
         anchor.as_ref().map(|(_, a)| a),
@@ -808,15 +808,18 @@ pub(crate) fn stage(
     let publication_revision = match &intent.action {
         ExecutionAction::AcquireTenant { tenant_id, .. }
         | ExecutionAction::AcquireQualityRead { tenant_id, .. } => {
-            let Some(value) = crate::source::read::select_publication_revision(
-                view, g, prev, tenant_id, batch,
-            )? else {
+            let Some(value) =
+                crate::source::read::select_publication_revision(view, g, prev, tenant_id, batch)?
+            else {
                 return Ok(reject(Reject::PermissionDenied));
             };
             Some(value)
         }
         _ => None,
     };
+    if plan.anchor.version == 1 && anchor.is_none() {
+        plan.anchor.publication_revision = publication_revision;
+    }
     let charge = match slots.plan(
         &intent.action,
         anchor.as_ref().map(|(_, a)| a),
@@ -829,6 +832,17 @@ pub(crate) fn stage(
             advance(batch)?;
             return Ok(reject(reason));
         }
+    };
+    let reader_retirement = if matches!(&intent.action,
+        ExecutionAction::ReplaceExpired { .. } | ExecutionAction::Retire { .. }
+            | ExecutionAction::RecoverCoordinatorWork { .. })
+    {
+        anchor.as_ref().filter(|(_, original)| original.query_tenant.is_some())
+            .map(|(_, original)| crate::source::plan_reader_retirement(
+                view, g, before, &original.anchor, budget.max_journal_event_bytes, false))
+            .transpose()?
+    } else {
+        None
     };
     let value = plan.anchor.encode(revision).map_err(err)?;
     let iv = OwnerIndex {
@@ -962,6 +976,9 @@ pub(crate) fn stage(
         if k != &new_index_key {
             batch.delete(Family::Auxiliary, k).map_err(err)?;
         }
+    }
+    if let Some(readers) = reader_retirement {
+        readers.stage(batch)?;
     }
     charge.stage(batch)?;
     expiry.stage(batch)?;
@@ -1438,6 +1455,7 @@ struct ClaimChange {
     new_owner: Vec<u8>,
     new_index: Vec<u8>,
     expiry: ExpiryChange,
+    reader_retirement: Option<crate::source::ReaderRetirement>,
 }
 #[allow(clippy::too_many_arguments)]
 fn stage_claim(
@@ -1706,6 +1724,13 @@ fn stage_claim(
             }
             next_policy = candidate_policy;
             next_token = plan.token;
+            let reader_retirement = if anchor.query_tenant.is_some() {
+                Some(crate::source::plan_reader_retirement(
+                    view, g, before, &anchor.anchor, policy.max_journal_event_bytes, true,
+                )?)
+            } else {
+                None
+            };
             changes.push(ClaimChange {
                 key,
                 value,
@@ -1713,6 +1738,7 @@ fn stage_claim(
                 new_owner,
                 new_index: ni,
                 expiry: expiry_change,
+                reader_retirement,
             });
         }
         if !page.has_more {
@@ -1762,6 +1788,9 @@ fn stage_claim(
             .map_err(err)?
     }
     for c in changes {
+        if let Some(readers) = c.reader_retirement {
+            readers.stage(batch)?;
+        }
         c.expiry.stage(batch)?;
         if c.old_owner != c.new_owner {
             batch.delete(Family::Auxiliary, &c.old_owner).map_err(err)?;

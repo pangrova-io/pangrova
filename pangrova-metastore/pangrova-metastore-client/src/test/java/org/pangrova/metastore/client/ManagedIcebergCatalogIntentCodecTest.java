@@ -233,6 +233,30 @@ final class ManagedIcebergCatalogIntentCodecTest {
                 "08".repeat(32), "tenant-a", "alice", "lake", "inc", 2, rename));
     }
 
+    @Test
+    void ordinaryEmptyIcebergCreateBindsOriginalWithoutGrantingASnapshotOrGeneratedPolicy() {
+        var owner = new DdlOwner(new ExecutionAnchor("run", "coordinator", "process", 3,
+                Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "03".repeat(32), 1);
+        var object = new org.pangrova.metastore.api.ImmutableRootRef.ObjectRef(
+                new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.OSS,
+                        "12".repeat(32), "table/metadata/v1", "version-1", 79), "13".repeat(32));
+        var original = new ManagedIcebergCatalogIntentCodec.OrdinaryInitial(object, Map.of(1, "id", 2, "data"));
+        var permit = new ManagedIcebergCatalogIntentCodec.DdlPermit(owner, "04".repeat(32), 5,
+                Optional.empty(), Optional.of(original));
+        var uuid = UUID.fromString("07070707-0707-0707-0707-070707070707");
+        var create = new ManagedIcebergCatalogIntentCodec.CreateTable("raw", "events", uuid,
+                "oss://bucket/table", "oss://bucket/table/metadata/v1", 2, Optional.of(permit));
+        org.junit.jupiter.api.Assertions.assertFalse(lifecycleHash(create).isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> new ManagedIcebergCatalogIntentCodec.CreateTable(
+                "raw", "events", uuid, "oss://sibling/table", "oss://bucket/table/metadata/v1", 2, Optional.of(permit)));
+        assertThrows(IllegalArgumentException.class, () -> new ManagedIcebergCatalogIntentCodec.CreateTable(
+                "raw", "events", uuid, "s3://bucket/table", "s3://bucket/table/metadata/v1", 2, Optional.of(permit)));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ManagedIcebergCatalogIntentCodec.CreateNamespace("raw", Map.of(), Optional.of(permit)));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ManagedIcebergCatalogIntentCodec.OrdinaryInitial(object, Map.of(1, "id", 2, "id")));
+    }
+
     private static String lifecycleHash(ManagedIcebergCatalogIntentCodec.Action action) {
         return ManagedIcebergCatalogIntentCodec.ddlStatementSha256(new ManagedIcebergCatalogIntentCodec.Intent(
                 "03".repeat(32), "tenant-a", "alice", "lake", "inc", 2, action));

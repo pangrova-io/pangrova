@@ -167,7 +167,7 @@ impl IcebergReadPolicy {
     }
 }
 
-fn append_columns(out: &mut Vec<u8>, columns: &[ReadColumn]) -> Result<(), CodecError> {
+pub(super) fn append_columns(out: &mut Vec<u8>, columns: &[ReadColumn]) -> Result<(), CodecError> {
     if !(1..=MAX_COLUMNS).contains(&columns.len()) {
         return Err(CodecError::Bounds);
     }
@@ -197,7 +197,7 @@ fn append_columns(out: &mut Vec<u8>, columns: &[ReadColumn]) -> Result<(), Codec
     Ok(())
 }
 
-fn read_columns(r: &mut Cursor<'_>) -> Result<Vec<ReadColumn>, CodecError> {
+pub(super) fn read_columns(r: &mut Cursor<'_>) -> Result<Vec<ReadColumn>, CodecError> {
     let count = r.u16()? as usize;
     if !(1..=MAX_COLUMNS).contains(&count) {
         return Err(CodecError::Bounds);

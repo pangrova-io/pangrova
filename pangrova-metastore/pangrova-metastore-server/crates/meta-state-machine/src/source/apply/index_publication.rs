@@ -62,7 +62,11 @@ pub(in crate::source) fn authorize(
     {
         return Ok(None);
     }
-    let Some((mut expires, roster)) = authorized_source(
+    let Some(AuthorizedSource {
+        mut expires,
+        roster,
+        ..
+    }) = authorized_source(
         selected,
         &b,
         i.authorization_revision,
@@ -95,6 +99,13 @@ pub(in crate::source) fn authorize(
     )))
 }
 
+pub(super) struct AuthorizedSource {
+    pub(super) expires: InstantValue,
+    pub(super) roster: Option<[u8; 32]>,
+    pub(super) table: String,
+    pub(super) metadata: meta_protocol::object::ImmutableObjectRef,
+}
+
 pub(super) fn authorized_source(
     selected: &mut Selected<'_, '_>,
     b: &Build,
@@ -103,7 +114,7 @@ pub(super) fn authorized_source(
     physical: &[u8; 32],
     until: InstantValue,
     now: InstantValue,
-) -> io::Result<Option<(InstantValue, Option<[u8; 32]>)>> {
+) -> io::Result<Option<AuthorizedSource>> {
     let t = &b.target;
     let request = IcebergInputRequest {
         tenant: t.tenant.clone(),
@@ -158,7 +169,12 @@ pub(super) fn authorized_source(
     } else {
         None
     };
-    Ok((!selected.exhausted).then_some((until.min(input.valid_through), roster)))
+    Ok((!selected.exhausted).then_some(AuthorizedSource {
+        expires: until.min(input.valid_through),
+        roster,
+        table: input.table.location,
+        metadata: input.policy.metadata,
+    }))
 }
 
 impl Transition<'_> {

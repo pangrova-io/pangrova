@@ -52,17 +52,24 @@ public final class MaterializationAuthorityClient {
     private final ReadRoute route;
 
     private final MaterializationSeedClient seeds;
+    private final MaterializationReaderClient readers;
 
     MaterializationAuthorityClient(Channel channel, MetaRoute route, String leaf) {
         this.channel = Objects.requireNonNull(channel);
         this.route = MetaWireCodec.encodeRoute(route);
         if (!SOURCE.equals(this.route.getScopeId())) throw invalid();
         seeds = new MaterializationSeedClient(channel, route, leaf);
+        readers = new MaterializationReaderClient(channel, route);
     }
 
     /** Private metadata staging on the same admitted Coordinator channel. */
     public MaterializationSeedClient seeds() {
         return seeds;
+    }
+
+    /** Exact reader holds under an original SQL owner, distinct from directory listings. */
+    public MaterializationReaderClient readers() {
+        return readers;
     }
 
     public record Scope(String tenant, String principal, long authorizationRevision, long minimumPublicationRevision) {

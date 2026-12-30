@@ -126,6 +126,8 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 41 -> publication();
                 case 42 -> eventHead();
                 case 43 -> generationReports();
+                case 64 -> new LiveGeneratedAppend(registry, source, execution, coordinators, coordinatorIds)
+                        .observe(requests, replies);
                 case 44 -> datasetEvidence();
                 case 30, 33 -> history(command == 33);
                 case 31 -> securityEvents();

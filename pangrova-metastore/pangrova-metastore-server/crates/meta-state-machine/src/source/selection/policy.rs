@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Read the signed complete policy from the same cut as the current ACL and
 //! accepted table head. An absent policy is never a claim of unrestricted access.
+mod ordinary_write;
 use crate::source::{iceberg, OwnedAcl, Selected};
 use meta_protocol::{
     managed::iceberg::ManagedIcebergTable,

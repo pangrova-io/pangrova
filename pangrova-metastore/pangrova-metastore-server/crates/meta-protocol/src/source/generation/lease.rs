@@ -94,6 +94,8 @@ impl Request {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Intent {
     Start(Box<Admission>),
+    GeneratedAppend(Box<append::Build>),
+    AppendHold(Box<append::Advance>),
     Control(Box<control::Request>),
     Page(Box<Request>),
     Multipart(Box<Request>, Box<multipart::Mutation>),
@@ -105,6 +107,20 @@ pub enum Intent {
 impl Intent {
     pub fn transport_subject(&self) -> (crate::root::directory::RootActorRole, Hash, Option<u64>) {
         let owner = match self {
+            Self::AppendHold(v) => {
+                return (
+                    crate::root::directory::RootActorRole::Coordinator,
+                    v.principal.certificate,
+                    Some(v.principal.enrollment),
+                )
+            }
+            Self::GeneratedAppend(v) => {
+                return (
+                    crate::root::directory::RootActorRole::Coordinator,
+                    v.principal.certificate,
+                    Some(v.principal.enrollment),
+                )
+            }
             Self::Start(v) => &v.owner,
             Self::Control(v) => &v.owner,
             Self::Page(v)
@@ -155,6 +171,14 @@ impl Intent {
                 v.append(p)?;
                 m.append(p)
             }
+            Self::AppendHold(v) => {
+                p.push(9);
+                v.append(p)
+            }
+            Self::GeneratedAppend(v) => {
+                p.push(8);
+                v.append(p)
+            }
             Self::Start(v) => {
                 p.push(1);
                 v.append(p)
@@ -167,6 +191,8 @@ impl Intent {
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
         let v = match r.u8()? {
+            9 => Self::AppendHold(Box::new(append::Advance::read(r)?)),
+            8 => Self::GeneratedAppend(Box::new(append::Build::read(r)?)),
             6 => Self::Control(Box::new(control::Request::read(r)?)),
             7 => Self::Multipart(
                 Box::new(Request::read(r)?),

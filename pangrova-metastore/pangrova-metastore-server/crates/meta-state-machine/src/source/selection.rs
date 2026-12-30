@@ -578,6 +578,25 @@ impl<'a, 'b> Selected<'a, 'b> {
             .map(|(_, anchor)| anchor))
     }
 
+    /// Only the original query acquisition selected this revision. Renewal
+    /// cannot import a later directory cut or synthesize an old missing one.
+    pub(super) fn original_publication_revision(
+        &mut self,
+        expected: &published::DdlExecutionOwner,
+    ) -> io::Result<Option<u64>> {
+        let Some((_, state)) = self.execution_anchor(&expected.execution_id, |anchor| {
+            anchor.owner_id == expected.owner_id && anchor.owner_incarnation == expected.owner_incarnation
+                && anchor.fencing_token == expected.fence
+        })? else {
+            return Ok(None);
+        };
+        if state.retired || state.recovery_drain_state != 0 || state.query_tenant.is_none()
+            || state.quality_parent.is_some() || self.exhausted {
+            return Ok(None);
+        }
+        Ok(state.publication_revision)
+    }
+
     /// The authoritative execution and its reverse row share one revision.
     /// A caller requiring an exact original owner can reject a successor before reading its index.
     pub(super) fn execution_anchor(

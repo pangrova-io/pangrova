@@ -92,18 +92,47 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         return selected.createResult(row.id(), IndexState.BUILDING);
     }
 
-    private record PreparedScalar(MetaScalarBuildService service, MetaScalarOriginal original,
-            org.pangrova.connector.api.index.FileSystemAccessor output) {}
+    private record PreparedScalar(
+            MetaScalarBuildService service,
+            MetaScalarOriginal original,
+            MetaScalarObjectWrite.Output output) {}
 
     /** Open no writer until all immutable metadata preflight has succeeded and CREATE actually committed. */
     private Optional<PreparedScalar> prepareScalar(Selection selected, Definition definition, Source source) {
         if (IndexType.fromStableId(definition.type()).requiresNativeArtifact() || !source.wholeReadable()) return Optional.empty();
-        return builders.get().flatMap(installed -> installed.output().flatMap(output -> {
-            var catalog = projection.getCatalogDescriptor(selected.table().catalog()).filter(selected.catalog()::matches)
-                    .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaIndexDeclarations::denied);
-            return MetaScalarOriginal.select(selected.access(), selected.directory(), catalog, selected.table(), secrets,
-                    source.selection(), source.input()).map(original -> new PreparedScalar(installed, original, output));
-        }));
+        return builders.get()
+                .flatMap(
+                        installed -> {
+                            var catalog =
+                                    projection
+                                            .getCatalogDescriptor(selected.table().catalog())
+                                            .filter(selected.catalog()::matches)
+                                            .filter(MetaCatalogDeploymentProjection::managedIceberg)
+                                            .orElseThrow(MetaIndexDeclarations::denied);
+                            return MetaScalarOriginal.select(
+                                            selected.access(),
+                                            selected.directory(),
+                                            catalog,
+                                            selected.table(),
+                                            secrets,
+                                            source.selection(),
+                                            source.input())
+                                    .flatMap(
+                                            original ->
+                                                    MetaScalarObjectWrite.select(
+                                                                    installed.root(),
+                                                                    installed.output(),
+                                                                    original,
+                                                                    selected.directory().scope(),
+                                                                    catalog,
+                                                                    secrets)
+                                                            .map(
+                                                                    output ->
+                                                                            new PreparedScalar(
+                                                                                    installed,
+                                                                                    original,
+                                                                                    output)));
+                        });
     }
 
     private void submitScalar(Selection selected, UUID id, int generation, Definition definition, PreparedScalar prepared) {

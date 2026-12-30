@@ -1853,6 +1853,7 @@ mod tests {
     }
     fn anchor(actor: &ArchiveAuthority, expiry: i64) -> AnchorState {
         AnchorState {
+            publication_revision: None,
             anchor: AnchorReceipt {
                 execution_id: actor.actor.execution_id.clone(),
                 owner_id: actor.actor.owner_id.clone(),

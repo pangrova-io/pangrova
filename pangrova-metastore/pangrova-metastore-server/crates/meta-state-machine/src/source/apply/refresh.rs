@@ -600,6 +600,7 @@ mod tests {
         use meta_storage::{AtomicBatch, CommitOutcome, Family};
         let (root, db, bounds) = source_test_db("materialization-candidate");
         let table = |name: &str, uuid: u8, location: &str| ManagedIcebergTable {
+            ordinary: None,
             generated: None,
             tenant: "tenant".into(),
             catalog: "lake".into(),

@@ -130,6 +130,7 @@ impl SourceSnapshotContext<'_, '_> {
                     | Record::Published(_)
                     | Record::Control(_)
                     | Record::Reported(_)
+                    | Record::AppendPin(_)
             )
         {
             let key = row_key(g, &b.tenant, &b.job, 0).map_err(err)?;
@@ -139,7 +140,13 @@ impl SourceSnapshotContext<'_, '_> {
             let SourceRelativeValue::Source(SourceCell::Generation(c)) = &original.value else {
                 return Err(err("wrong generation header"));
             };
-            if original.revision >= revision || c.binding != *b {
+            let seeded = matches!(&row.record,Record::AppendPin(pin) if pin.phase==1);
+            if (if seeded {
+                original.revision != revision
+            } else {
+                original.revision >= revision
+            }) || c.binding != *b
+            {
                 return Err(err("foreign generation progress"));
             }
             head = Some((original.revision, (**c).clone()));
@@ -158,6 +165,35 @@ impl SourceSnapshotContext<'_, '_> {
             Err(err("wrong generation peer"))
         })?
         .ok_or_else(|| err("incomplete generation submission"))?;
+        let input = b.decode(&bytes).map_err(err)?;
+        if input
+            .idempotency
+            .starts_with(meta_protocol::source::generation::append::PREFIX)
+        {
+            use meta_protocol::source::generation::append::Pin;
+            let Some(entry) = self.optional_record(Pin::key(g, &b.tenant, &b.job).map_err(err)?)?
+            else {
+                return Err(err("missing original generated snapshot hold"));
+            };
+            let SourceRelativeValue::Source(SourceCell::Generation(c)) = &entry.value else {
+                return Err(err("foreign source hold"));
+            };
+            let Record::AppendPin(pin) = &c.record else {
+                return Err(err("wrong generated source hold"));
+            };
+            if c.binding != *b
+                || pin.origin.slot().map_err(err)? != input.idempotency
+                || (pin.phase == 1 && entry.revision != origin)
+                || (pin.phase > 1 && entry.revision <= origin)
+            {
+                return Err(err(
+                    "generated source hold differs from original submission",
+                ));
+            }
+            if matches!(&row.record, Record::AppendPin(_)) {
+                return Ok(());
+            }
+        }
         use meta_protocol::source::generation::evidence::{evidence_key, Reported};
         if let Record::Reported(r) = &row.record {
             let input = b.decode(&bytes).map_err(err)?;

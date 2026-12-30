@@ -48,6 +48,17 @@ pub fn read_iceberg_input(
     else {
         return Ok(None);
     };
+    if let IcebergReadPurpose::MaterializationReader { intent, pin_revision, columns } = &request.purpose {
+        if intent.owner.coordinator_certificate_sha256 != context.transport.certificate_sha256
+            || intent.owner.coordinator_enrollment_revision != context.transport.enrollment_revision
+        {
+            return Ok(None);
+        }
+        return crate::source::apply::materialization_reader::native::select_native(
+            &mut selected, intent, *pin_revision, request, columns, context.source_route,
+            context.now, through, context.provider,
+        );
+    }
     if matches!(request.purpose, IcebergReadPurpose::Quality { .. }) {
         let Some(expiry) = journal::quality_expiry(&mut selected, context, request)? else {
             return Ok(None);
@@ -73,6 +84,10 @@ pub(in crate::source) fn select(
     valid_through: InstantValue,
     insert: bool,
 ) -> io::Result<Option<IcebergInput>> {
+    if matches!(request.purpose, IcebergReadPurpose::MaterializationReader { .. }) {
+        // A private reader can only enter the dedicated owner/pin proof path.
+        return Ok(None);
+    }
     let g = selected.generation;
     let Some(owned) = load_acl(selected, &request.tenant, &request.principal)? else {
         return Ok(None);
@@ -123,6 +138,12 @@ pub(in crate::source) fn select(
         || !rule_matches(selected, request, &table, now)?
     {
         return Ok(None);
+    }
+    if insert && table.ordinary.is_some() {
+        let Some((policy,proof))=selected.ordinary_first_write(&table,&owned,&request.principal,request.authorization_revision)? else{return Ok(None);};
+        let snapshot=IcebergSnapshot::ordinary_first_write(&table,proof).map_err(err)?;
+        if selected.exhausted || request.snapshot.as_ref().is_some_and(|wanted|wanted!=&snapshot){return Ok(None);}
+        return Ok(Some(IcebergInput{table,snapshot,provenance:IcebergInputProvenance::OrdinaryFirstWrite(proof),policy,valid_through}));
     }
     if insert && table.generated.is_some() {
         let Some((policy, proof)) = selected.generated_write_policy(

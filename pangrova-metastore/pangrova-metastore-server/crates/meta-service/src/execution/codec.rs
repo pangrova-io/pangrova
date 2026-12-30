@@ -293,6 +293,7 @@ pub(super) fn receipt(
             coordinator_work,
             quality_parent,
             query_tenant,
+            publication_revision,
         })),
         ExecutionOwnerOutcome::RenewedOwned { anchors } => {
             Outcome::RenewedOwned(wire::ExecutionRenewedOwned {

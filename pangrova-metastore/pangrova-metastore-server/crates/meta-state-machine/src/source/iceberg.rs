@@ -98,7 +98,7 @@ fn prefix_has_records(selected: &Selected<'_, '_>, prefix: Vec<u8>) -> io::Resul
     }
 }
 
-fn catalog_descriptor(
+pub(super) fn catalog_descriptor(
     selected: &mut Selected<'_, '_>,
     intent: &ManagedIcebergCatalogIntent,
 ) -> io::Result<Option<meta_protocol::source::catalog::CatalogDescriptor>> {
@@ -171,6 +171,16 @@ pub(super) fn authorize(
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<InstantValue>> {
+    authorize_statement(selected, intent, None, target, now, provider)
+}
+
+pub(super) fn authorize_statement(
+    selected: &mut Selected<'_, '_>,
+    intent: &ManagedIcebergCatalogIntent,
+    seed_statement: Option<[u8;32]>,
+    target: &MetaScopeRoute, now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<InstantValue>> {
     let Some((current, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
         return Ok(None);
     };
@@ -192,8 +202,21 @@ pub(super) fn authorize(
     else {
         return Ok(None);
     };
-    if catalog_descriptor(selected, intent)?.is_none() {
+    let Some(descriptor) = catalog_descriptor(selected, intent)? else {
         return Ok(None);
+    };
+    if let Some(origin) = intent.ddl_permit().and_then(|p| p.ordinary.as_ref()) {
+        use meta_protocol::{object::ObjectProvider, source::catalog::RoutePolicy};
+        let Some(storage) = descriptor.storage.as_ref() else {
+            return Ok(None);
+        };
+        let route = match origin.metadata.provider {
+            ObjectProvider::S3 => storage.s3,
+            ObjectProvider::Oss => storage.oss,
+        };
+        if route != RoutePolicy::RequireStandardBinding {
+            return Ok(None);
+        }
     }
     let Some(acl) = load_acl(selected, &intent.tenant, &intent.principal)? else {
         return Ok(None);
@@ -267,7 +290,7 @@ pub(super) fn authorize(
         if subject.query_operation_id != query
             || subject.tenant != intent.tenant
             || subject.principal != intent.principal
-            || intent.ddl_statement_sha256().ok() != Some(subject.statement_sha256)
+            || seed_statement.or_else(|| intent.ddl_statement_sha256().ok()) != Some(subject.statement_sha256)
         {
             return Ok(None);
         }
@@ -287,6 +310,16 @@ pub(super) fn authorize(
         return Ok(current.expires_at.map(|until| expires.min(until)));
     }
     Ok(Some(expires))
+}
+
+pub(super) fn seed_destination(selected:&mut Selected<'_, '_>,seed:&meta_protocol::managed::iceberg::OrdinaryCreateSeed,
+    revision:u64)->io::Result<bool>{
+    let table=seed.candidate().map_err(err)?;
+    let g=selected.generation;
+    let key=namespace_key(g,&table.tenant,&table.catalog,&table.catalog_incarnation,&table.namespace).map_err(err)?;
+    if decode_namespace(selected,key,table.catalog_revision)?.is_none() || !selected.publication_name_available(&table.catalog_incarnation,&table.table_identity())?
+        || !super::apply::seed::unclaimed(selected,&table)? {return Ok(false);}
+    Ok(selected.plan_row(None,Some(&table),revision)?.is_some() && !selected.exhausted)
 }
 
 pub(super) fn plan(
@@ -414,7 +447,9 @@ pub(super) fn plan(
                 &intent.catalog,
                 &intent.catalog_incarnation,
                 namespace,
-            )? || prefix_has_records(
+            )? || prefix_has_records(selected, meta_protocol::managed::iceberg::OrdinarySeedClaim::namespace_prefix(
+                g,&intent.tenant,&intent.catalog,&intent.catalog_incarnation,namespace,
+            ).map_err(err)?)? || prefix_has_records(
                 selected,
                 table_prefix(
                     g,
@@ -465,6 +500,7 @@ pub(super) fn plan(
                 return Ok(PlanDecision::Conflict);
             };
             let record = ManagedIcebergTable {
+                ordinary: permit.as_ref().and_then(|p| p.ordinary.clone()),
                 generated: permit.as_ref().and_then(|p| p.generated.clone()),
                 column_tags: Default::default(),
                 catalog_incarnation: intent.catalog_incarnation.clone(),
@@ -492,9 +528,22 @@ pub(super) fn plan(
             let Some(mut changes) = selected.plan_row(None, Some(&record), revision)? else {
                 return Ok(PlanDecision::Conflict);
             };
+            if record.ordinary.is_some() {
+                let Some(consume)=super::apply::iceberg_seed::consume(selected,intent)? else {return Ok(PlanDecision::Conflict)};
+                changes.extend(consume);
+            } else if !super::apply::iceberg_seed::unclaimed(selected,&record)? {
+                return Ok(PlanDecision::Conflict);
+            }
             // A grant belongs to the first UUID occupying the reserved name. Even
             // a differently shaped first occupant must prevent subsequent reuse.
             use meta_protocol::source::acl::{AclCell, AclIdentity};
+            let ordinary_id = AclIdentity::OrdinaryFirstWrite(record.table_identity(),record.catalog_incarnation.clone());
+            if let Some(AclCell::OrdinaryFirstWrite(mut grant))=selected.acl(ordinary_id.clone())?{
+                if grant.claimed.is_none(){
+                    grant.claimed=Some(*table_uuid);
+                    changes.push(Change::Put(ordinary_id.key(g).map_err(err)?,AclCell::OrdinaryFirstWrite(grant).encode(revision).map_err(err)?));
+                }
+            }
             let id = AclIdentity::GeneratedWrite(
                 record.table_identity(),
                 record.catalog_incarnation.clone(),
@@ -563,6 +612,11 @@ pub(super) fn plan(
                 || existing.head_revision != *expected_head_revision
                 || existing.metadata_location != *expected_metadata_location
             {
+                return Ok(PlanDecision::Conflict);
+            }
+            // Never erase a captured empty SDK root through a pointer-only or
+            // unrelated write. Its first successor requires its own original parent proof.
+            if existing.ordinary.is_some() {
                 return Ok(PlanDecision::Conflict);
             }
             // Neither a generic quality receipt nor a CDC proof can replace a
@@ -716,7 +770,7 @@ pub(super) fn plan(
             if !selected.publication_name_available(
                 &intent.catalog_incarnation,
                 &intent.table_identity(new_namespace, new_table),
-            )? {
+            )? || !crate::source::apply::iceberg_seed::unclaimed(selected, &record)? {
                 return Ok(PlanDecision::Conflict);
             }
             let Some(changes) = selected.plan_row(Some(&existing), Some(&record), revision)? else {

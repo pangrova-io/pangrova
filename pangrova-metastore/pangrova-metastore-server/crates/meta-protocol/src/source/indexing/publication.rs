@@ -30,7 +30,11 @@ pub fn history_key(g: u64, id: &Generation) -> Result<Vec<u8>> {
     p.extend(id.generation.to_be_bytes());
     Ok(p)
 }
-pub fn matches_physical(physical: &[u8;32], revision: u64, table: &crate::managed::iceberg::ManagedIcebergTable) -> bool {
+pub fn matches_physical(
+    physical: &[u8; 32],
+    revision: u64,
+    table: &crate::managed::iceberg::ManagedIcebergTable,
+) -> bool {
     let original = format!("{}\0{}\0EMPTY", uuid(&table.table_uuid), table.location);
     *physical == physical_hash(original.as_bytes()) && revision == table.head_revision
 }
@@ -79,18 +83,21 @@ pub struct Mapping {
     pub checksum: Hash,
     pub snapshot: String,
     pub sequence: u64,
+    pub original: Option<crate::object::ImmutableObjectRef>,
 }
 impl Mapping {
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
         field(p, &self.data, 8192)?;
         field(p, &self.artifact, 8192)?;
         // Only local scalar files are admitted without an exact object version and custody proof.
-        if self.artifact.starts_with("//")
-            || self
-                .artifact
-                .split('/')
-                .next()
-                .is_some_and(|s| s.contains(':'))
+        if self.original.is_some() != super::remote::remote(&self.artifact)
+            || self.artifact.starts_with("//")
+            || self.original.is_none()
+                && self
+                    .artifact
+                    .split('/')
+                    .next()
+                    .is_some_and(|s| s.contains(':'))
             || self.artifact.split('/').any(|s| s == ".." || s == ".")
             || self.size == 0
             || self.rows.max(self.size).max(self.sequence) > i64::MAX as u64
@@ -103,17 +110,32 @@ impl Mapping {
         p.extend(self.checksum);
         field(p, &self.snapshot, 1024)?;
         p.extend(self.sequence.to_be_bytes());
+        if let Some(original) = &self.original {
+            super::remote::requires_original(&self.artifact, original, self.size, &self.checksum)?;
+            original.append(p, super::remote::MAX_BYTES)?;
+        }
         Ok(())
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        let data = text(r, 8192)?;
+        let artifact = text(r, 8192)?;
+        let is_remote = super::remote::remote(&artifact);
         Ok(Self {
-            data: text(r, 8192)?,
-            artifact: text(r, 8192)?,
+            data,
+            artifact,
             rows: r.u64()?,
             size: r.u64()?,
             checksum: hash(r)?,
             snapshot: text(r, 1024)?,
             sequence: r.u64()?,
+            original: if is_remote {
+                Some(crate::object::ImmutableObjectRef::read(
+                    r,
+                    super::remote::MAX_BYTES,
+                )?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -414,6 +436,7 @@ mod tests {
                 checksum: [11; 32],
                 snapshot: "25".into(),
                 sequence: 1,
+                original: None,
             }],
         };
         v.manifest = v.transcript().unwrap();

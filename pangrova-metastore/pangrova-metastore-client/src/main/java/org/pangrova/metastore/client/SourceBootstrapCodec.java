@@ -456,6 +456,13 @@ public final class SourceBootstrapCodec {
                 catalogRevision, declarationSha256, subject, rowFilter, columns);
     }
 
+    /** Operator-signed complete native schema for one future first ordinary append. No row reads. */
+    public static Row aclOrdinaryFirstWrite(String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, long catalogRevision, ReadSubject subject, List<ReadColumn> columns) {
+        return SourceBootstrapRoster.aclOrdinaryFirstWrite(tenant, catalog, schema, table, catalogIncarnation,
+                catalogRevision, subject, columns);
+    }
+
     /** Additional restrictions on current role grants bound to the exact Iceberg metadata file. */
     public static Row aclIcebergRead(String tenant, String catalog, String schema, String table,
             String catalogIncarnation, UUID tableUuid, ReadSubject subject, ReadSnapshot snapshot,

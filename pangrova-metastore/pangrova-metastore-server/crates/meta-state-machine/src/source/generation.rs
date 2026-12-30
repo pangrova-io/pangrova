@@ -126,7 +126,52 @@ pub fn read_generation(
     query.validate().map_err(err)?;
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
     let mut result = Observation::default();
+    // Resolve the special slot only after the original committed source is authorized. Missing is not denial.
+    let alias;
+    let query = if let Query::AppendTarget { tenant, origin } = query {
+        use meta_protocol::source::acl::{AclCell, AclIdentity};
+        let Some(link) = journal::write::committed(&mut selected, &origin.query)? else {
+            return Ok(None);
+        };
+        let Some(work) = link.generated_work().map_err(err)? else {
+            return Ok(None);
+        };
+        let Some(AclCell::AuthorizationRevision(revision)) =
+            selected.acl(AclIdentity::AuthorizationRevision)?
+        else {
+            return Ok(None);
+        };
+        if &work.tenant != tenant
+            || !origin.matches(&work)
+            || !apply::generated::readable(
+                &mut selected,
+                link.generated_original().map_err(err)?,
+                &work,
+                revision,
+            )?
+        {
+            return Ok(None);
+        }
+        let id = origin.slot().map_err(err)?;
+        let key = meta_protocol::source::generation::append::slot_key(generation, tenant, &id)
+            .map_err(err)?;
+        let Some(SourceCell::Generation(row)) = selected.source(key)? else {
+            return Ok((!selected.exhausted).then_some(result));
+        };
+        if !matches!(&row.record,Record::Idempotency(v) if v==&id) || &row.binding.tenant != tenant
+        {
+            return Err(err("foreign generated target"));
+        }
+        alias = Query::Exact {
+            tenant: tenant.clone(),
+            job: row.binding.job.clone(),
+        };
+        &alias
+    } else {
+        query
+    };
     match query {
+        Query::AppendTarget { .. } => return Err(err("unresolved generated target")),
         Query::Multipart { .. } => {
             return super::apply::generation::multipart::read(
                 &mut selected,
@@ -200,8 +245,33 @@ pub fn read_generation(
                 let digest = meta_common::digest::sha256(bytes);
                 let input =
                     meta_protocol::source::generation::Submission::decode(bytes).map_err(err)?;
-                if !super::apply::generation::authorized(&mut selected, &input)? {
+                if !super::apply::generation::permits(&mut selected, &input)? {
                     return Ok(None);
+                }
+                let mut dispatchable = true;
+                if input
+                    .idempotency
+                    .starts_with(meta_protocol::source::generation::append::PREFIX)
+                {
+                    let Some((revision, cell)) =
+                        super::apply::generation::append::read(&mut selected, &input)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Record::AppendPin(pin) = cell.record else {
+                        return Err(err("wrong generated pin"));
+                    };
+                    if !super::apply::generation::append::readable_origin(
+                        &mut selected,
+                        &input,
+                        &pin,
+                    )? {
+                        return Ok(None);
+                    }
+                    dispatchable = pin.phase == 2;
+                    let mut wire = pin.canonical().map_err(err)?;
+                    wire.extend(revision.to_be_bytes());
+                    result.generated_hold = Some(wire);
                 }
                 let total = input.initial_pages().len() as u16;
                 let (claimed, count) =
@@ -216,8 +286,12 @@ pub fn read_generation(
                 if state.is_none_or(|v| v.after.is_some_and(|available| available <= now)) {
                     result.next_page = (claimed < total).then_some(u32::from(claimed));
                 }
+                if !dispatchable {
+                    result.next_page = None;
+                }
                 if let Some(grant) =
                     super::apply::generation::grant::current(&mut selected, &input)?
+                        .filter(|_| dispatchable)
                 {
                     result.grant = Some((grant.digest().map_err(err)?, grant.roles));
                 }
@@ -325,7 +399,7 @@ fn execution_original(
 /// to that same comparison set, never a detached client-side preflight.
 pub(crate) fn authorize_generation_execution(
     view: &ReadView<'_>,
-    generation: u64,
+    hard: &crate::SelectedHardState,
     applied: PersistedLogId,
     capacity: crate::CommittedCapacity,
     execution: &str,
@@ -334,8 +408,13 @@ pub(crate) fn authorize_generation_execution(
     let Some(digest) = meta_protocol::source::generation::execution_selector(execution) else {
         return Ok(Some(false));
     };
-    let mut selected =
-        Selected::at_prior_committed(view, generation, applied, capacity.membership, capacity);
+    let mut selected = Selected::at_prior_committed(
+        view,
+        hard.generation,
+        applied,
+        hard.membership.clone(),
+        capacity,
+    );
     let allowed = if let Some(bytes) = execution_original(&mut selected, digest)? {
         let input = meta_protocol::source::generation::Submission::decode(&bytes).map_err(err)?;
         super::apply::generation::authorized(&mut selected, &input)?

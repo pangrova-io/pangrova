@@ -136,7 +136,7 @@ class MaterializationReadPinsTest {
         return new Pin(owner, new Capture(logical, new UUID(0, 1), new UUID(0, 2), 24, "catalog-inc",
                 3, new UUID(0, 3), 21, 22, "98".repeat(32), "ef".repeat(32), Sha256Digests.sha256Hex(URI),
                 METADATA, CONTENT),
-                new UUID(0, 4), PHYSICAL, expiry);
+                new UUID(0, 4), PHYSICAL, 31, expiry);
     }
 
     private static SelectedTableRead evidence(long snapshot, String digest) {

@@ -241,6 +241,12 @@ public final class MetaClient implements AutoCloseable {
         return new LineageDeliveryClient(selected.channel(), route, selected.localLeafSha256());
     }
 
+    OrdinaryIcebergSeedClient icebergSeeds(MetaRoute route) {
+        requireRoute(route);
+        return new OrdinaryIcebergSeedClient(selected.channel(), route,
+                java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
+    }
+
     MaterializationDefinitionClient materializationDefinitions(MetaRoute route) {
         requireRoute(route);
         return new MaterializationDefinitionClient(selected.channel(), route,

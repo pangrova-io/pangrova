@@ -69,7 +69,72 @@ public final class IndexBuildClient {
     /** Seal only the same reserved write after its actual output stream closed successfully. */
     public Result seal(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,
             IndexPublication.Mapping mapping, Instant deadline, MetaCallDeadline budget) {
-        return mutate(enrollment, index, generation, attempt.toString(), 6, encode(mapping::append), deadline, budget);
+        return mutate(
+                enrollment,
+                index,
+                generation,
+                attempt.toString(),
+                mapping.original().isPresent() ? 13 : 6,
+                encode(mapping::append),
+                deadline,
+                budget);
+    }
+
+    public Result startObject(
+            CurrentCoordinatorEnrollment enrollment,
+            UUID index,
+            int generation,
+            UUID attempt,
+            IndexObjectWrite.Slot slot,
+            IndexObjectWrite.Route route,
+            org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget target,
+            Instant deadline,
+            MetaCallDeadline budget) {
+        if (!target.target().matchesUri(java.net.URI.create(slot.path())))
+            throw invalid("Wrong scalar object target");
+        return mutate(
+                enrollment,
+                index,
+                generation,
+                attempt.toString(),
+                11,
+                encode(
+                        out -> {
+                            slot.append(out);
+                            route.append(out);
+                            out.write(
+                                    ImmutableRootRefCodec.encodeTarget(
+                                            target, IndexObjectWrite.MAX_BYTES));
+                        }),
+                deadline,
+                budget);
+    }
+
+    public Result acknowledgeObject(
+            CurrentCoordinatorEnrollment enrollment,
+            UUID index,
+            int generation,
+            UUID attempt,
+            IndexObjectWrite.Slot slot,
+            org.pangrova.metastore.api.ImmutableRootRef.ObjectRef original,
+            Instant deadline,
+            MetaCallDeadline budget) {
+        if (!original.revision().matchesLocation(slot.path(), original.revision().sizeBytes())
+                || original.revision().sizeBytes() > IndexObjectWrite.MAX_BYTES)
+            throw invalid("Wrong scalar object ACK");
+        return mutate(
+                enrollment,
+                index,
+                generation,
+                attempt.toString(),
+                12,
+                encode(
+                        out -> {
+                            slot.append(out);
+                            ImmutableRootRefCodec.writeObject(out, original);
+                        }),
+                deadline,
+                budget);
     }
 
     public Result reservePin(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,

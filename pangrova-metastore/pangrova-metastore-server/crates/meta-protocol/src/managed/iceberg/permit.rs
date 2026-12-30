@@ -179,6 +179,7 @@ fn hash(r: &mut Cursor<'_>) -> Result<Hash, CodecError> {
 /// Statement owner and acceptance bound to the exact catalog action. Only CREATE carries generated columns.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IcebergDdlPermit {
+    pub ordinary: Option<Box<super::OrdinaryInitial>>,
     pub generated: Option<Box<super::GeneratedColumns>>,
     pub owner: DdlExecutionOwner,
     pub acceptance_sha256: Hash,
@@ -187,20 +188,35 @@ pub struct IcebergDdlPermit {
 
 impl IcebergDdlPermit {
     pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        if self.ordinary.is_some() && self.generated.is_some() {
+            return Err(CodecError::Inconsistent);
+        }
         self.owner.append(out)?;
         digest(out, self.acceptance_sha256)?;
         out.extend(revision(self.authorization_revision)?.to_be_bytes());
         if let Some(value) = &self.generated {
             value.append(out)?;
         }
+        if let Some(value) = &self.ordinary {
+            value.append(out)?;
+        }
         Ok(())
     }
 
-    pub(super) fn read(r: &mut Cursor<'_>, generated: bool) -> Result<Self, CodecError> {
+    pub(super) fn read(
+        r: &mut Cursor<'_>,
+        generated: bool,
+        ordinary: bool,
+    ) -> Result<Self, CodecError> {
         Ok(Self {
             owner: DdlExecutionOwner::read(r)?,
             acceptance_sha256: hash(r)?,
             authorization_revision: r.u64()?,
+            ordinary: if ordinary {
+                Some(Box::new(super::OrdinaryInitial::read(r)?))
+            } else {
+                None
+            },
             generated: if generated {
                 Some(Box::new(super::GeneratedColumns::read(r)?))
             } else {

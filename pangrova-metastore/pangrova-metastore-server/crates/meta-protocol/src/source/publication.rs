@@ -620,6 +620,8 @@ pub enum SourceCell {
     NativeNameIndex(crate::managed::format::NativeNameIndex),
     ManagedFormatJournal(Box<crate::managed::format::ManagedFormatJournal>),
     ManagedIcebergNamespace(Box<crate::managed::iceberg::ManagedIcebergNamespace>),
+    IcebergCreateSeedSlot(Box<crate::managed::iceberg::OrdinarySeedSlot>),
+    IcebergCreateSeedClaim(Box<crate::managed::iceberg::OrdinarySeedClaim>),
     ManagedIcebergTable(Box<crate::managed::iceberg::ManagedIcebergTable>),
     IcebergUuid(Box<crate::managed::iceberg::IcebergIdentity>),
     IcebergRoot(Box<crate::managed::iceberg::IcebergIdentity>),
@@ -703,6 +705,8 @@ impl SourceCell {
             | Self::IcebergRoot(_)
             | Self::PaimonEvolution(_)
             | Self::Paimon(_)
+            | Self::IcebergCreateSeedSlot(_)
+            | Self::IcebergCreateSeedClaim(_)
             | Self::ManagedIcebergTable(_) => crate::managed::format::MANAGED_SOURCE_FEATURES,
             _ => FEATURE_SOURCE_PUBLICATION,
         }
@@ -798,6 +802,8 @@ impl SourceCell {
                 p.push(27);
                 v.append(&mut p)?;
             }
+            Self::IcebergCreateSeedSlot(v) => { p.push(101); v.append(&mut p, revision)?; }
+            Self::IcebergCreateSeedClaim(v) => { p.push(102); v.append(&mut p)?; }
             Self::ManagedIcebergTable(v) => {
                 p.push(20);
                 v.append(&mut p)?;
@@ -1054,6 +1060,8 @@ impl SourceCell {
             27 => Self::IcebergRoot(Box::new(crate::managed::iceberg::IcebergIdentity::read(
                 &mut r,
             )?)),
+            101 => Self::IcebergCreateSeedSlot(Box::new(crate::managed::iceberg::OrdinarySeedSlot::read(&mut r)?)),
+            102 => Self::IcebergCreateSeedClaim(Box::new(crate::managed::iceberg::OrdinarySeedClaim::read(&mut r)?)),
             20 => Self::ManagedIcebergTable(Box::new(
                 crate::managed::iceberg::ManagedIcebergTable::read(&mut r)?,
             )),
@@ -1353,6 +1361,8 @@ impl SourceCell {
                 &v.catalog_incarnation,
                 &v.namespace,
             ),
+            Self::IcebergCreateSeedSlot(v) => Ok(v.seed.slots(generation)?.execution),
+            Self::IcebergCreateSeedClaim(v) => v.key(generation),
             Self::ManagedIcebergTable(v) => crate::managed::iceberg::table_key(
                 generation,
                 &v.tenant,
@@ -1695,6 +1705,8 @@ pub enum SourceIntent {
     StreamCheckpoint(Box<crate::source::stream::checkpoint::Freeze>),
     MaterializationSeed(Box<crate::source::materialization::SeedIntent>),
     MaterializationRefresh(Box<crate::source::materialization::Refresh>),
+    IcebergCreateSeed(Box<crate::managed::iceberg::OrdinarySeedIntent>),
+    MaterializationReader(Box<crate::source::materialization::ReaderIntent>),
     Materialization(Box<crate::source::materialization::Intent>),
     Stream(Box<crate::source::stream::Intent>),
     StageImport(Box<crate::source::file::import::Request>),
@@ -1769,6 +1781,8 @@ impl SourceIntent {
             | Self::StreamCheckpoint(_)
             | Self::MaterializationSeed(_)
             | Self::MaterializationRefresh(_)
+            | Self::IcebergCreateSeed(_)
+            | Self::MaterializationReader(_)
             | Self::Materialization(_)
             | Self::Stream(_)
             | Self::StageImport(_)
@@ -1823,6 +1837,8 @@ impl SourceIntent {
             SourceIntent::StreamCheckpoint(_) => 60,
             SourceIntent::MaterializationSeed(_) => 66,
             SourceIntent::MaterializationRefresh(_) => 63,
+            SourceIntent::IcebergCreateSeed(_) => 97,
+            SourceIntent::MaterializationReader(_) => 96,
             SourceIntent::Materialization(_) => 61,
             SourceIntent::Stream(_) => 56,
             SourceIntent::StageImport(_) => 64,
@@ -1912,6 +1928,8 @@ impl SourceIntent {
             SourceIntent::StreamCheckpoint(i) => i.append(p)?,
             SourceIntent::MaterializationSeed(i) => i.append(p)?,
             SourceIntent::MaterializationRefresh(i) => i.append(p)?,
+            SourceIntent::IcebergCreateSeed(i) => i.append(p)?,
+            SourceIntent::MaterializationReader(i) => i.append(p)?,
             SourceIntent::Materialization(i) => i.append(p)?,
             SourceIntent::Stream(i) => i.append(p)?,
             SourceIntent::StageImport(i) => i.append(p)?,
@@ -1991,6 +2009,10 @@ impl SourceIntent {
             )),
             63 => SourceIntent::MaterializationRefresh(Box::new(
                 crate::source::materialization::Refresh::read(r)?,
+            )),
+            97 => SourceIntent::IcebergCreateSeed(Box::new(crate::managed::iceberg::OrdinarySeedIntent::read(r)?)),
+            96 => SourceIntent::MaterializationReader(Box::new(
+                crate::source::materialization::ReaderIntent::read(r)?,
             )),
             61 => SourceIntent::Materialization(Box::new(
                 crate::source::materialization::Intent::read(r)?,
@@ -2240,6 +2262,10 @@ impl SourceIntent {
             (Self::MaterializationRefresh(i), SourceOutcome::MaterializationRefresh(o)) => {
                 i.operation_id()? == *o
             }
+            (Self::IcebergCreateSeed(i), SourceOutcome::IcebergCreateSeed(o)) => i.operation_id()? == *o,
+            (Self::MaterializationReader(i), SourceOutcome::MaterializationReader(o)) => {
+                i.digest()? == *o
+            }
             (Self::Materialization(i), SourceOutcome::Materialization(o)) => i.matches_outcome(o),
             (Self::Stream(i), SourceOutcome::Stream(o)) => i.matches_outcome(o),
             (Self::StageImport(i), SourceOutcome::StageImport(d)) => i.digest()? == *d,
@@ -2429,6 +2455,9 @@ impl SourceIntent {
                 i.seed.request.owner.coordinator_certificate_sha256,
                 Some(i.seed.request.owner.coordinator_enrollment_revision),
             ),
+            Self::IcebergCreateSeed(i) => (Role::Coordinator, i.seed.prepared.coordinator_certificate_sha256,
+                i.seed.prepared.ddl_permit().map(|p| p.owner.coordinator_enrollment_revision)),
+            Self::MaterializationReader(i) => i.transport_subject(),
             Self::MaterializationRefresh(i) => (
                 Role::Coordinator,
                 i.request.owner.coordinator_certificate_sha256,
@@ -2565,6 +2594,8 @@ impl SourceAuthorityCommand {
             SourceIntent::StreamCheckpoint(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationSeed(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationRefresh(i) => Some(i.operation_id()?),
+            SourceIntent::IcebergCreateSeed(i) => Some(i.operation_id()?.to_vec()),
+            SourceIntent::MaterializationReader(i) => Some(i.operation_id()?),
             SourceIntent::Materialization(i) => Some(i.operation_id()?),
             SourceIntent::Stream(i) => Some(i.operation_id()?),
             SourceIntent::Semantic(i) => Some(i.operation_id()?),
@@ -2801,6 +2832,8 @@ pub enum SourceOutcome {
     Index(crate::source::indexing::Outcome),
     Embedding(Hash),
     MaterializationRefresh([u8; 32]),
+    IcebergCreateSeed([u8; 32]),
+    MaterializationReader([u8; 32]),
     EventPublication([u8; 32]),
     EventSlot([u8; 32]),
     LanceOrdinarySlot([u8; 32]),
@@ -3165,6 +3198,12 @@ impl SourceAuthorityReceipt {
                 crate::source::session::require_hash(&d)?;
                 p.extend(d);
             }
+            SourceOutcome::IcebergCreateSeed(d) => { p.push(89); crate::source::session::require_hash(&d)?; p.extend(d); }
+            SourceOutcome::MaterializationReader(d) => {
+                p.push(88);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
             SourceOutcome::MaterializationRefresh(d) => {
                 p.push(40);
                 crate::source::session::require_hash(&d)?;
@@ -3490,6 +3529,8 @@ impl SourceAuthorityReceipt {
             67 => SourceOutcome::FeatureCatalog(hash(&mut r)?),
             37 => SourceOutcome::StreamCheckpoint(hash(&mut r)?),
             40 => SourceOutcome::MaterializationRefresh(hash(&mut r)?),
+            89 => SourceOutcome::IcebergCreateSeed(hash(&mut r)?),
+            88 => SourceOutcome::MaterializationReader(hash(&mut r)?),
             38 => SourceOutcome::Materialization(crate::source::materialization::Outcome::read(
                 &mut r,
             )?),

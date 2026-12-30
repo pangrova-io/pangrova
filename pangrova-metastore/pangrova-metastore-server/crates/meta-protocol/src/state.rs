@@ -205,6 +205,9 @@ pub struct AnchorState {
     pub recovery_drain_state: u8,
     pub retired: bool,
     pub query_tenant: Option<String>,
+    /// Exact publication cut selected by the original foreground acquisition.
+    /// Absent on earlier persisted anchors; they cannot acquire materialization reader pins.
+    pub publication_revision: Option<u64>,
     pub coordinator_work: Option<crate::execution::owner::CoordinatorWork>,
     pub quality_parent: Option<(String, i64)>,
 }
@@ -261,12 +264,25 @@ impl AnchorState {
         }
         Ok(p)
     }
+    fn state_payload(&self, revision: u64) -> Result<Vec<u8>, CodecError> {
+        let mut p = self.payload()?;
+        if let Some(publication) = self.publication_revision {
+            if self.query_tenant.is_none() || publication >= revision || publication > i64::MAX as u64 {
+                return Err(CodecError::Inconsistent);
+            }
+            // Optional versioned suffix belongs to persisted state only. The
+            // receipt retains its existing separately framed publication field.
+            p.push(1);
+            p.extend(publication.to_be_bytes());
+        }
+        Ok(p)
+    }
     pub fn encode(&self, revision: u64) -> Result<Vec<u8>, CodecError> {
         encode(
             Kind::AnchorState,
             revision,
             FEATURE_RENEW_OWNED,
-            &self.payload()?,
+            &self.state_payload(revision)?,
             MAX_STATE,
         )
     }
@@ -276,9 +292,15 @@ impl AnchorState {
             return Err(CodecError::Feature);
         }
         let mut c = Cursor::new(p);
-        let v = Self::read_payload(&mut c)?;
+        let mut v = Self::read_payload(&mut c)?;
+        if !c.rest.is_empty() {
+            if c.u8()? != 1 {
+                return Err(CodecError::NonCanonical);
+            }
+            v.publication_revision = Some(c.u64()?);
+        }
         c.finish()?;
-        if v.payload()? != p {
+        if v.state_payload(rev)? != p {
             return Err(CodecError::NonCanonical);
         }
         Ok((rev, v))
@@ -294,6 +316,7 @@ impl AnchorState {
             } else {
                 None
             },
+            publication_revision: None,
             coordinator_work: crate::execution::owner::CoordinatorWork::read(c)?,
             quality_parent: if flag(c)? {
                 Some((read_text(c)?, c.u64()? as i64))
@@ -2153,8 +2176,35 @@ mod tests {
         c.intent_sha256 = c.intent.digest().unwrap();
         c
     }
+    #[test]
+    fn original_publication_cut_has_a_distinct_persisted_zero_and_survives_renewal() {
+        let c = command();
+        let (mut old, _) = anchor(&c, "query", 20);
+        old.query_tenant = Some("tenant".into());
+        old.version = 1;
+        old.recovery_drain_state = 0;
+        old.coordinator_work = None;
+        old.quality_parent = None;
+        old.publication_revision = None;
+        let encoded = old.encode(20).unwrap();
+        assert_eq!(AnchorState::decode(&encoded).unwrap().1.publication_revision, None);
+        let mut acquired = old.clone();
+        acquired.publication_revision = Some(0);
+        let encoded = acquired.encode(20).unwrap();
+        assert_eq!(AnchorState::decode(&encoded).unwrap().1, acquired);
+        acquired.anchor.expires_at = instant(30);
+        acquired.version += 1;
+        assert_eq!(AnchorState::decode(&acquired.encode(21).unwrap()).unwrap().1.publication_revision, Some(0));
+        acquired.publication_revision = Some(21);
+        assert!(acquired.encode(21).is_err());
+        acquired.publication_revision = Some(1);
+        acquired.query_tenant = None;
+        assert!(acquired.encode(21).is_err());
+    }
+
     fn anchor(c: &RenewOwnedCommand, id: &str, expiry: i64) -> (AnchorState, OwnerIndex) {
         let a = AnchorState {
+            publication_revision: None,
             anchor: AnchorReceipt {
                 execution_id: id.into(),
                 owner_id: c.intent.owner_id.clone(),

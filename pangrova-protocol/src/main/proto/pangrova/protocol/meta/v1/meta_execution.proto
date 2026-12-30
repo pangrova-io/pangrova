@@ -81,6 +81,8 @@ message ReadWorkerExecutionAuthorityRequest {
   bytes remote_shuffle_approval = 24;
   bytes iceberg_cdc_approval = 25;
   bytes paimon_read_approval = 26;
+  // Separate signed approval for the exact original pinned materialization reader.
+  bytes materialization_reader_approval = 27;
 }
 
 // Canonical reference to the selected metadata object. Only a Worker admitted

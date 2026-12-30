@@ -52,8 +52,13 @@ impl IcebergTaskSelection {
     /// Reuse the snapshot and policy checks for a write without treating an
     /// output-handle digest as a source file.
     pub fn matches_write_target(&self, input: &IcebergInput) -> bool {
-        if let IcebergInputProvenance::GeneratedWrite(authorized) = input.provenance {
-            return input.table.generated.is_some()
+        let write=match input.provenance{
+            IcebergInputProvenance::GeneratedWrite(proof)=>Some((proof,input.table.generated.is_some())),
+            IcebergInputProvenance::OrdinaryFirstWrite(proof)=>Some((proof,super::IcebergSnapshot::ordinary_first_write(&input.table,proof).as_ref()==Ok(&input.snapshot))),
+            _=>None,
+        };
+        if let Some((authorized,allowed))=write {
+            return allowed
                 && self.roster_sha256 == authorized
                 && self.snapshot == input.snapshot
                 && self.table_uuid == input.table.table_uuid

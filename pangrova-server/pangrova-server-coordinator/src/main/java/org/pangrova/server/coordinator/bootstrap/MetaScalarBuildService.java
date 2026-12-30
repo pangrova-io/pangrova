@@ -15,7 +15,9 @@ import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 
 /** Physical scalar writer only. Claims, source holds, outputs and publications all belong to Meta. */
-record MetaScalarBuildService(IndexBuildCoordinator builder, Optional<FileSystemAccessor> output) implements AutoCloseable {
+record MetaScalarBuildService(
+        IndexBuildCoordinator builder, String root, Optional<FileSystemAccessor> output)
+        implements AutoCloseable {
     static MetaScalarBuildService open(CoordinatorBootstrapConfig host, CatalogRegistry handles,
             MetaCatalogDeploymentProjection projection, MetricsProvider metrics) {
         if (!host.indexingEnabled() || !host.role().isMaintenance()) {
@@ -32,8 +34,11 @@ record MetaScalarBuildService(IndexBuildCoordinator builder, Optional<FileSystem
         var configured = MetaIcebergOriginals.decoder();
         var output = configured instanceof org.pangrova.connector.api.index.LocalScalarOutput local
                 ? local.createOnlyLocal(root) : Optional.<FileSystemAccessor>empty();
-        return new MetaScalarBuildService(new IndexBuildCoordinator(resources,
-                metrics == null ? null : new IndexBuildMetrics(metrics)), output);
+        return new MetaScalarBuildService(
+                new IndexBuildCoordinator(
+                        resources, metrics == null ? null : new IndexBuildMetrics(metrics)),
+                root,
+                output);
     }
 
     @Override

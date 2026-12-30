@@ -27,7 +27,7 @@ import java.util.UUID;
  * PostgreSQL catalog table or local metadata fallback is consulted.
  */
 @Internal
-final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalogAuthority {
+final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalogAuthority, ManagedTableCatalogAuthority.OriginalCreate {
     private static final Duration CALL_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
 
@@ -90,6 +90,20 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
     @Override
     public Receipt dropNamespace(Actor actor, String namespace, long expectedRevision) {
         return mutate(actor, new ManagedIcebergCatalogIntentCodec.DropNamespace(namespace, expectedRevision));
+    }
+
+    @Override
+    public boolean requiresOrdinaryOrigin(Actor actor, String namespace, String table, String root, int formatVersion) {
+        return creation.orElseThrow(() -> new SecurityException("No original Iceberg CREATE statement"))
+                .requiresOrdinaryOrigin(actor, catalog, namespace, table, root, formatVersion);
+    }
+
+    @Override
+    public Receipt createOrdinaryTable(Actor actor, String namespace, String table, String uuid,
+                                       String root, String metadataUri, byte[] sdkBytes, java.util.Map<Integer, String> sdkFields) {
+        var selected = creation.orElseThrow(() -> new SecurityException("No original Iceberg CREATE statement"));
+        return mutate(actor, selected.prepareOrdinary(actor, catalog, namespace, table, UUID.fromString(uuid),
+                incarnation, revision, root, metadataUri, sdkBytes, sdkFields));
     }
 
     @Override

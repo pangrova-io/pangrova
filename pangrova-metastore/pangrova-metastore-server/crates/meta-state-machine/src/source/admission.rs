@@ -756,9 +756,22 @@ pub fn qualify_source_transport(
                 expires_at: Some(until),
             }
         }
+        SourceIntent::IcebergCreateSeed(i) => {
+            let Some(auth)=apply::iceberg_seed::authorize(&mut selected,i,target,now,provider)? else {no!()};
+            auth
+        }
         SourceIntent::MaterializationSeed(i) => {
             let Some(auth) = apply::seed::authorize(&mut selected, i, target, now, provider)?
             else {
+                no!()
+            };
+            auth
+        }
+        SourceIntent::MaterializationReader(i) => {
+            let publication = selected.original_publication_revision(&i.owner)?;
+            let Some(auth) = apply::materialization_reader::authorize(
+                &mut selected, i, publication, target, now, provider,
+            )? else {
                 no!()
             };
             auth

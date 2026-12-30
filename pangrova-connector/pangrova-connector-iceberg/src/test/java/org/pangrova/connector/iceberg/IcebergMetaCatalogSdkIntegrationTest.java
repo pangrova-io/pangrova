@@ -874,6 +874,60 @@ class IcebergMetaCatalogSdkIntegrationTest {
         }
     }
 
+    @Test
+    void ordinaryOriginalOwnerReceivesTheOnlyNativeEmptyOutputBeforeCatalogCas() throws Exception {
+        class OriginalOwner extends FixtureAuthority implements ManagedTableCatalogAuthority.OriginalCreate {
+            int outputs;
+
+            @Override
+            public boolean requiresOrdinaryOrigin(Actor actor, String ns, String name, String root, int format) {
+                return format == 2;
+            }
+
+            @Override
+            public Receipt createOrdinaryTable(Actor actor, String ns, String name, String uuid, String root,
+                                                String uri, byte[] bytes, java.util.Map<Integer,String> fields) {
+                try {
+                    var path = Path.of(java.net.URI.create(uri));
+                    // The plugin must not first write through its own FileIO.
+                    assertThat(Files.exists(path)).isFalse();
+                    var parsed = IcebergPublicationMetadata.read(new org.apache.iceberg.inmemory.InMemoryInputFile(uri, bytes));
+                    assertThat(parsed.uuid()).isEqualTo(uuid);
+                    assertThat(fields).isEqualTo(parsed.schema().columns().stream().collect(java.util.stream.Collectors.toMap(
+                            org.apache.iceberg.types.Types.NestedField::fieldId,org.apache.iceberg.types.Types.NestedField::name)));
+                    assertThat(parsed.location()).isEqualTo(root);
+                    assertThat(parsed.schema().columns()).extracting(org.apache.iceberg.types.Types.NestedField::name)
+                            .containsExactlyElementsOf(INITIAL_SCHEMA.columns().stream().map(org.apache.iceberg.types.Types.NestedField::name).toList());
+                    IcebergPublicationMetadata.requireInitial(parsed);
+                    Files.createDirectories(path.getParent());
+                    Files.write(path, bytes, java.nio.file.StandardOpenOption.CREATE_NEW);
+                    outputs++;
+                    return super.createTable(actor, ns, name, uuid, root, uri, 2);
+                } catch (java.io.IOException exception) {
+                    throw new java.io.UncheckedIOException(exception);
+                }
+            }
+
+            @Override
+            public Receipt createTable(Actor actor, String ns, String name, String uuid, String root,
+                                       String uri, int format) {
+                throw new AssertionError("URI-only CREATE bypassed the original SDK output");
+            }
+        }
+        var owner = new OriginalOwner();
+        var connector = createConnector(owner);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of());
+            var table = IcebergCatalogSessionScope.run(SESSION, () -> metadata.catalog()
+                    .buildTable(TABLE, INITIAL_SCHEMA).withProperty("format-version", "2").create());
+            assertThat(table.currentSnapshot()).isNull();
+            assertThat(owner.outputs).isOne();
+        } finally {
+            connector.shutdown();
+        }
+    }
+
     private Connector createConnector(FixtureAuthority authority) {
         return new IcebergConnectorFactory().create(CATALOG,
                 Map.of("type", "meta", "warehouse", warehouse.toUri().toString()), context(authority));
@@ -923,7 +977,7 @@ class IcebergMetaCatalogSdkIntegrationTest {
     }
 
     /** Local test authority fixture; deliberately stores only names and current/previous pointers. */
-    private static final class FixtureAuthority implements ManagedTableCatalogAuthority {
+    private static class FixtureAuthority implements ManagedTableCatalogAuthority {
         private final Map<String, Long> namespaceRevisions = new LinkedHashMap<>();
         private final Map<String, Long> headRevisions = new LinkedHashMap<>();
         private final Map<String, String> tabledUuid = new LinkedHashMap<>();

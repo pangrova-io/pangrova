@@ -343,3 +343,108 @@ fn only_complete_original_generated_page_reports_seal_a_build() {
     original.pages.push(next_stage);
     assert!(!verify(&original, Some(proof)));
 }
+
+#[test]
+fn generated_append_slot_is_cross_language_and_cannot_be_borrowed_by_generic_build() {
+    use crate::coordinator::{CoordinatorFence, CoordinatorIdentity};
+    use crate::storage::Cursor;
+    let origin = append::Origin {
+        query: "q-42".into(),
+        proposal: [7; 32],
+        target: "v_embedding".into(),
+    };
+    assert_eq!(
+        origin.slot().unwrap(),
+        "generated-append-v17:7ce18bf651e0459c4d2de59a0e8fd2e1f3bdf2f64807adcda81824e1a6be4919"
+    );
+    let mut other = origin.clone();
+    other.query.push('2');
+    assert_ne!(other.slot().unwrap(), origin.slot().unwrap());
+    other = origin.clone();
+    other.target.push('2');
+    assert_ne!(other.slot().unwrap(), origin.slot().unwrap());
+    let mut submission = input();
+    submission.execution_kind = "BUILD".into();
+    submission.artifact_type = "GENERATED_COLUMN_VALUES".into();
+    submission.idempotency = origin.slot().unwrap();
+    let build = append::Build {
+        principal: append::Principal {
+            certificate: [5; 32],
+            enrollment: 2,
+            holder: CoordinatorFence {
+                identity: CoordinatorIdentity {
+                    coordinator_id: "c".into(),
+                    incarnation: "i".into(),
+                },
+                generation: 3,
+                token: 5,
+            },
+            term: 11,
+            revision: 42,
+        },
+        origin,
+        definitions: vec![1],
+        submission,
+    };
+    let intent = Intent::GeneratedAppend(Box::new(build.clone()));
+    let mut bytes = vec![];
+    intent.append(&mut bytes).unwrap();
+    assert_eq!(bytes[0], 8);
+    assert_eq!(Intent::read(&mut Cursor::new(&bytes)).unwrap(), intent);
+    let mut bad = build;
+    bad.submission.idempotency = "ordinary-ddl".into();
+    assert!(Intent::GeneratedAppend(Box::new(bad))
+        .append(&mut vec![])
+        .is_err());
+}
+
+#[test]
+fn generated_roster_tracks_each_declared_target_not_the_number_of_models() {
+    use crate::managed::iceberg::{GeneratedColumns, PinnedModelRevision};
+    use meta_capability::original_v2::pangrova::protocol::v2::{
+        ExecutionMode, GeneratedColumnDefinition, GeneratedColumnSet,
+    };
+    use prost::Message;
+    let definition = |name: &str| GeneratedColumnDefinition {
+        target_column: name.into(),
+        logical_model_name: "embed".into(),
+        source_columns: vec!["body".into()],
+        execution_mode: ExecutionMode::Async as i32,
+        ..Default::default()
+    };
+    let set = GeneratedColumnSet {
+        schema_version: 1,
+        definitions: vec![definition("first"), definition("second")],
+    };
+    let bytes = set.encode_to_vec();
+    let mut head = GeneratedColumns {
+        metadata: crate::object::ImmutableObjectRef {
+            provider: crate::object::ObjectProvider::S3,
+            scope_sha256: [3; 32],
+            object_key: "table/metadata/v2".into(),
+            version_id: "v2".into(),
+            size_bytes: 12,
+            content_sha256: [4; 32],
+        },
+        snapshot: Some((5, 2)),
+        declaration: sha256(&bytes),
+        models: vec![PinnedModelRevision {
+            name: "embed".into(),
+            incarnation: [1; 16],
+            version: 2,
+            dimension: 384,
+            digest: [8; 32],
+        }],
+    };
+    assert_eq!(
+        append::roster(&bytes, &head).unwrap(),
+        vec!["first", "second"]
+    );
+    let mut changed = set;
+    changed.definitions[0].target_column = "foreign".into();
+    assert!(append::roster(&changed.encode_to_vec(), &head).is_err());
+    changed.definitions[0].target_column = "SECOND".into();
+    let duplicate = changed.encode_to_vec();
+    head.declaration = sha256(&duplicate);
+    assert!(append::roster(&duplicate, &head).is_err());
+}

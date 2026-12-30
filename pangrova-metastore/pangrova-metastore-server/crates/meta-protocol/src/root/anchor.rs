@@ -241,6 +241,7 @@ pub fn plan(
     let expiry = state::plus_millis(observed, intent.lease_millis)?;
     let next = match (intent.action, current, index) {
         (RootRecoveryAnchorAction::Acquire, None, None) => AnchorState {
+            publication_revision: None,
             anchor: AnchorReceipt {
                 execution_id: ROOT_RECOVERY_EXECUTION_ID.into(),
                 owner_id: owner.into(),
@@ -302,6 +303,7 @@ pub fn root_anchor_capacity(generation: u64) -> Result<(u64, u64), CodecError> {
         ROOT_RECOVERY_EXECUTION_ID,
     )?;
     let anchor = AnchorState {
+        publication_revision: None,
         anchor: AnchorReceipt {
             execution_id: ROOT_RECOVERY_EXECUTION_ID.into(),
             owner_id: owner,

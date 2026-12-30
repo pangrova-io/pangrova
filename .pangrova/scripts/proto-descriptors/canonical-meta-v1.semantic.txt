@@ -1780,6 +1780,7 @@ file {
     field { name: "remote_shuffle_approval" number: 24 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "remoteShuffleApproval" }
     field { name: "iceberg_cdc_approval" number: 25 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergCdcApproval" }
     field { name: "paimon_read_approval" number: 26 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "paimonReadApproval" }
+    field { name: "materialization_reader_approval" number: 27 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationReaderApproval" }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
   }

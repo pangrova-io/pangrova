@@ -185,6 +185,7 @@ fn one_future_name_is_claimed_once_and_requires_the_original_write_scope() {
             metadata_location: current.metadata_location.clone(),
             format_version: 2,
             permit: Some(Box::new(IcebergDdlPermit {
+                ordinary: None,
                 generated: current.generated.clone(),
                 owner: DdlExecutionOwner {
                     execution_id: "run".into(),

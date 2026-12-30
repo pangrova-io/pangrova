@@ -11,6 +11,8 @@ mod identity;
 mod input;
 pub use input::*;
 mod namespace;
+mod ordinary;
+pub use ordinary::{OrdinaryCreateSeed, OrdinaryInitial, OrdinarySeedClaim, OrdinarySeedIntent, OrdinarySeedSlot};
 mod permit;
 pub use permit::{GeneratedAppend, IcebergDdlPermit, IcebergWritePermit};
 mod table;
@@ -78,7 +80,13 @@ impl ManagedIcebergCatalogIntent {
 
     pub fn ddl_statement_sha256(&self) -> Result<[u8; 32], CodecError> {
         use sha2::{Digest, Sha256};
-        self.ddl_permit().ok_or(CodecError::Kind)?;
+        let permit=self.ddl_permit().ok_or(CodecError::Kind)?;
+        if permit.ordinary.is_some() {
+            // The admitted seed and its CAS are one statement. Only the actual
+            // verified reservation below can supply the post-PUT immutable version.
+            self.append(&mut Vec::new())?;
+            return OrdinaryCreateSeed::from_create(self)?.statement_sha256();
+        }
         let mut bytes = if matches!(
             &self.action,
             ManagedIcebergCatalogAction::CreateTable { .. }

@@ -145,7 +145,9 @@ pub(super) fn plan(
     };
     value.verify(lease, input).map_err(|_| conflict())?;
     if let Some((_, bytes)) = &value.completed {
-        if !multipart::verified(selected, &binding, position, bytes)? {
+        if !super::append::verify_source_report(selected, input, bytes)?
+            || !multipart::verified(selected, &binding, position, bytes)?
+        {
             return Err(if selected.exhausted {
                 unavailable()
             } else {

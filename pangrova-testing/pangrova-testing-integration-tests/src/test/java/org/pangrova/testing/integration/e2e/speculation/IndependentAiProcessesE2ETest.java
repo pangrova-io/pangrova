@@ -217,14 +217,12 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
 
     private static GeneratedSqlPublicationAssertions.PublicationReceipt appendAndAwaitPublication(
             IndependentLocalProcesses processes, String table, int id) throws Exception {
-        processes.command("INSERT INTO spec_catalog.default." + table + " (id, content) VALUES ("
+        var append = processes.command("INSERT INTO spec_catalog.default." + table + " (id, content) VALUES ("
                 + id + ", 'generated document " + id + "')", ResultProtocol.GRPC_TLS);
-        Awaitility.await("committed generated snapshot " + id).atMost(Duration.ofMinutes(2))
-                .pollInterval(Duration.ofMillis(250)).untilAsserted(() ->
-                        GeneratedSqlPublicationAssertions.requireColumnPublished(processes.metadataDataSource(),
-                                "spec_catalog", table, "embedding", id));
-        var receipt = GeneratedSqlPublicationAssertions.requireColumnPublished(processes.metadataDataSource(),
-                "spec_catalog", table, "embedding", id);
+        var receipt = Awaitility.await("original INSERT " + append.queryId()).atMost(Duration.ofMinutes(2))
+                .pollInterval(Duration.ofMillis(250)).ignoreException(AssertionError.class).until(() ->
+                        IndependentGeneratedAppend.observe(processes, append.queryId(), "spec_catalog", "default",
+                                table, "embedding", id).receipt(), java.util.Objects::nonNull);
         org.slf4j.LoggerFactory.getLogger(IndependentAiProcessesE2ETest.class)
                 .info("event=verified_generated_publication rows={} receipt={}", id, receipt);
         return receipt;

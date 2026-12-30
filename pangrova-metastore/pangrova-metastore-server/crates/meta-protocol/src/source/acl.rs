@@ -14,6 +14,8 @@ pub mod privilege;
 mod read_members;
 mod scopes;
 mod table_read;
+mod ordinary_write;
+pub use ordinary_write::OrdinaryFirstWritePolicy;
 pub use read_members::{IcebergReadMember, IcebergReadRole};
 pub use scopes::ScopePrivileges;
 pub use table_read::{GeneratedWritePolicy, IcebergReadPolicy, PaimonReadPolicy, ReadColumn};
@@ -434,6 +436,7 @@ pub enum AclCell {
     PaimonRead(Box<PaimonReadPolicy>),
     IcebergRead(Box<IcebergReadPolicy>),
     GeneratedWrite(Box<GeneratedWritePolicy>),
+    OrdinaryFirstWrite(Box<OrdinaryFirstWritePolicy>),
 }
 impl AclCell {
     fn payload(&self) -> Result<Vec<u8>, CodecError> {
@@ -462,6 +465,7 @@ impl AclCell {
                 p.push(4);
                 g.append(&mut p)?;
             }
+            Self::OrdinaryFirstWrite(policy) => { p.push(13); policy.append(&mut p)?; }
             Self::GeneratedWrite(policy) => {
                 p.push(11);
                 policy.append(&mut p)?;
@@ -592,6 +596,7 @@ impl AclCell {
                 record: privilege::PrivilegeRecord::read(&mut r)?,
             },
             6 => Self::AuthorizationRevision(r.u64()?),
+            13 => Self::OrdinaryFirstWrite(Box::new(OrdinaryFirstWritePolicy::read(&mut r)?)),
             12 => Self::PaimonRead(Box::new(PaimonReadPolicy::read(&mut r)?)),
             11 => Self::GeneratedWrite(Box::new(GeneratedWritePolicy::read(&mut r)?)),
             7 => Self::IcebergRead(Box::new(IcebergReadPolicy::read(&mut r)?)),
@@ -631,6 +636,7 @@ impl AclCell {
                 ..
             } => AclIdentity::PrivilegeRecord(tenant.clone(), principal.clone(), request.clone()),
             Self::AuthorizationRevision(_) => AclIdentity::AuthorizationRevision,
+            Self::OrdinaryFirstWrite(policy) => AclIdentity::OrdinaryFirstWrite(policy.table.clone(),policy.catalog_incarnation.clone()),
             Self::GeneratedWrite(policy) => AclIdentity::GeneratedWrite(
                 policy.table.clone(),
                 policy.catalog_incarnation.clone(),
@@ -662,6 +668,7 @@ pub enum AclIdentity {
     PaimonRead(TableIdentity, String),
     IcebergRead(String, [u8; 16], String),
     GeneratedWrite(TableIdentity, String),
+    OrdinaryFirstWrite(TableIdentity, String),
 }
 /// Shared exact prefix for every ACL cell in the selected source generation.
 /// No caller may scan another scope through this helper.
@@ -830,6 +837,9 @@ impl AclIdentity {
                 }
             }
             Self::AuthorizationRevision => identity.push(6),
+            Self::OrdinaryFirstWrite(table,incarnation) => {
+                identity.push(13);table.append(&mut identity)?;string(&mut identity,incarnation)?;
+            }
             Self::GeneratedWrite(table, incarnation) => {
                 identity.push(11);
                 table.append(&mut identity)?;

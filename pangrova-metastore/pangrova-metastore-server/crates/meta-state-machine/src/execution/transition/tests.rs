@@ -105,6 +105,7 @@ fn authenticated_bulk_renewal_original_complete_roster_no_expired_revival() {
     policy.bytes = 300;
     let rb = receipt_budget();
     let anchor = |name: &str, token: i64, expiry: i64| AnchorState {
+        publication_revision: None,
         anchor: AnchorReceipt {
             execution_id: name.into(),
             owner_id: "owner".into(),
