@@ -16,12 +16,20 @@ import java.util.UUID;
 /**
  * Business definition of a declared materialization.
  *
- * <p>The current immutable definition remains at business revision one across
- * control and publication epochs. A declaration does not establish a readable
+ * <p>The immutable definition carries its own business revision; control and
+ * publication epochs never replace that revision. A declaration does not establish a readable
  * generation, a runnable maintenance schedule, or authority to open a source.</p>
  */
 public record MaterializationDeclaration(MaterializationId id, MaterializationKind kind,
-        UUID incarnation, String principal, Duration lag, RefreshMode mode, Optional<StrategyId> strategy) {
+        UUID incarnation, String principal, Duration lag, RefreshMode mode, Optional<StrategyId> strategy,
+        long definitionRevision) {
+    public MaterializationDeclaration {
+        if(definitionRevision<1)throw new IllegalArgumentException("Definition revision must be positive");
+    }
+    public MaterializationDeclaration(MaterializationId id,MaterializationKind kind,UUID incarnation,
+            String principal,Duration lag,RefreshMode mode,Optional<StrategyId> strategy){
+        this(id,kind,incarnation,principal,lag,mode,strategy,1);
+    }
 
     /** Current materialization directory, including publication heads and declaration observations. */
     public static final MetadataReadSchema READ_SCHEMA = new MetadataReadSchema("materialization", "publications", 1);
@@ -61,8 +69,10 @@ public record MaterializationDeclaration(MaterializationId id, MaterializationKi
     /** Interpret the exact active generation selected by the serving authority. */
     public Status status(Observation observation) {
         var published = observation.published();
+        if(published.isPresent()&&definitionRevision>observation.epoch())
+            throw new IllegalArgumentException("Published definition exceeds its committed object epoch");
         var state = published.isPresent() ? ObjectState.ACTIVE : ObjectState.CREATING;
-        var object = new MaterializationObject(id, kind, new IncarnationId(incarnation), 1, observation.epoch(),
+        var object = new MaterializationObject(id, kind, new IncarnationId(incarnation), definitionRevision, observation.epoch(),
                 published.map(g -> new GenerationId(g.id())), observation.suspended() ? ObjectState.SUSPENDED : state,
                 new Principal(principal), SecurityMode.DEFINER, mode, strategy,
                 observation.created(), observation.updated());

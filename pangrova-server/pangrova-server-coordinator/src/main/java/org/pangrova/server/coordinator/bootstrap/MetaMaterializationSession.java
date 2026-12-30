@@ -150,7 +150,14 @@ final class MetaMaterializationSession {
     }
 
     private record Original(int version, Identity identity, String sql, List<String> groups,
-            long lagMillis, RefreshMode mode, IncrementalStrategy strategy) {
+            long lagMillis, RefreshMode mode, IncrementalStrategy strategy,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+            long replacedDefinitionRevision) {
+        Original {
+            if(version==1?replacedDefinitionRevision!=0:version!=2||replacedDefinitionRevision<2)
+                throw denied();
+        }
+        long definitionOrdinal(){return version==1?1:replacedDefinitionRevision;}
         Status status(long epoch, boolean suspended, Instant created, Instant updated,
                 Optional<Generation> published, Optional<Duration> override) {
             var name = identity.name();
@@ -158,7 +165,7 @@ final class MetaMaterializationSession {
                     new QualifiedName(List.of(name.catalog(), name.schema(), name.table())));
             return MaterializationDeclarations.status(id, identity.dynamic(), identity.incarnation(),
                     identity.principal(), override.orElseGet(() -> Duration.ofMillis(lagMillis)), Optional.ofNullable(mode),
-                    Optional.ofNullable(strategy), epoch, suspended, created, updated, published);
+                    Optional.ofNullable(strategy), epoch, suspended, created, updated, published,definitionOrdinal());
         }
     }
 
@@ -306,7 +313,7 @@ final class MetaMaterializationSession {
             byte[] bytes = storage.read(row.original(), row.digest(), MAX_BYTES,
                     access.workflow(), this::requireCurrent);
             var original = JsonMapperFactory.shared().readValue(bytes, Original.class);
-            if (original.version() != 1 || !identity(row).equals(original.identity())) throw denied();
+            if (!identity(row).equals(original.identity())||original.definitionOrdinal()>Math.max(1L,row.epoch())) throw denied();
             return original;
         } catch (IOException failed) {
             throw failure(failed);
@@ -585,7 +592,7 @@ final class MetaMaterializationSession {
                 new UUID(uuid.getLong(), uuid.getLong()), dynamic, List.of(sourceIdentity(bound)));
         var original = new Original(1, identity, new AstPrinter().print(bound),
                 context.session().userIdentity().groups().stream().sorted().toList(), lag.toMillis(),
-                mode.orElse(null), strategy.orElse(null));
+                mode.orElse(null), strategy.orElse(null),0);
         if (!Duration.ofMillis(original.lagMillis()).equals(lag)) throw unavailable();
         original.status(0, false, Instant.EPOCH, Instant.EPOCH, Optional.empty(), Optional.empty());
         var declared = define(original);
@@ -594,6 +601,44 @@ final class MetaMaterializationSession {
                 Optional.of(declared.statementSha256()));
         return new CreateBootstrap(
                 result(id, "published"), Optional.of(insert));
+    }
+
+    /** Explicit original CREATE OR REPLACE. The current generation remains
+     * visible until the new verified definition and physical publication are
+     * committed together. A missing source never alters the existing head. */
+    CreateBootstrap replace(MaterializationId id,Query query,Duration lag,Optional<RefreshMode> mode,
+            Optional<IncrementalStrategy> strategy){
+        if(scheduled.isPresent()||modeChange!=null||dependencyReader!=null||intervalRequest!=null)throw denied();
+        var name=name(id);
+        var existing=directory().declarations().stream().filter(value->value.name().equals(name)).findFirst();
+        if(existing.isEmpty())return create(id,false,query,lag,mode,strategy,false);
+        var row=existing.orElseThrow();
+        if(row.dynamicTable()||row.suspended()||row.active().isEmpty()||row.sources().size()!=1||row.sources().get(0).logical()
+                ||!access.canManage(ManagedDdl.ALTER,name.catalog(),name.schema())
+                ||!access.canManage(ManagedDdl.CREATE_TABLE,name.catalog(),name.schema()))throw denied();
+        var previous=original(row);
+        if(!previous.groups().equals(context.session().userIdentity().groups().stream().sorted().toList()))throw denied();
+        // The replacement currently retains the exact source binding and
+        // current scheduler policy; a changed source set or configured lag
+        // needs the independent reverse-edge/schedule replacement proof.
+        var bound=MetaMaterializationProjection.bind(query,SessionTableNames.defaultCatalog(context.session()),
+                SessionTableNames.defaultSchema(context.session()));
+        if(!row.sources().equals(List.of(sourceIdentity(bound)))||!Duration.ofMillis(previous.lagMillis()).equals(lag))
+            throw unavailable();
+        var active=row.active().orElseThrow();
+        var retained=access.runtime().materializationAuthority().retained(scope,name,active.id(),deadline,access.workflow());
+        if(!retained.incarnation().equals(row.incarnation())||!retained.generation().equals(active.id()))throw denied();
+        var replacement=new Original(2,identity(row),new AstPrinter().print(bound),
+                previous.groups(),previous.lagMillis(),mode.orElse(null),strategy.orElse(null),
+                Math.incrementExact(previous.definitionOrdinal()));
+        replacement.status(row.epoch(),false,row.created(),row.updated(),Optional.empty(),row.targetLagOverride());
+        var fence=new org.pangrova.metastore.client.MaterializationDefinitionClient.ModeChange(row.digest(),
+                retained.wire().getAttempt().getDefinitionRevision(),active.id(),Optional.empty(),true);
+        var declared=defineMode(replacement,Math.incrementExact(row.epoch()),fence);
+        var draft=(Draft)declared.operation();
+        this.modeChange=fence.bind(declared.statementSha256());
+        var insert=prepareGeneration(identity(row),draft.digest(),Math.incrementExact(row.epoch()),bound,Optional.empty());
+        return new CreateBootstrap(result(id,"definition replaced"),Optional.of(insert));
     }
 
     CreateBootstrap changeMode(Identifier identifier,boolean dynamic,RefreshMode mode,Optional<IncrementalStrategy> strategy){
@@ -609,7 +654,8 @@ final class MetaMaterializationSession {
         var active=row.active().orElseThrow();
         var retained=access.runtime().materializationAuthority().retained(scope,name,active.id(),deadline,access.workflow());
         if(!retained.incarnation().equals(row.incarnation())||!retained.generation().equals(active.id()))throw denied();
-        var replacement=new Original(1,identity(row),original.sql(),original.groups(),original.lagMillis(),mode,strategy.orElse(null));
+        var replacement=new Original(original.version(),identity(row),original.sql(),original.groups(),
+                original.lagMillis(),mode,strategy.orElse(null),original.replacedDefinitionRevision());
         replacement.status(row.epoch(),row.suspended(),row.created(),row.updated(),Optional.empty(),row.targetLagOverride());
         var fence=new org.pangrova.metastore.client.MaterializationDefinitionClient.ModeChange(row.digest(),
                 retained.wire().getAttempt().getDefinitionRevision(),active.id(),Optional.empty());

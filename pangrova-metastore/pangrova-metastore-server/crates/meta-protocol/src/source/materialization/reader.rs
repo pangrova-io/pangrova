@@ -3,6 +3,7 @@
 //! are durable in the same state cut; a physical table name grants nothing.
 use super::*;
 use crate::{
+    index::Hash,
     managed::format::{IcebergHead, MAX_NATIVE_METADATA_BYTES},
     managed::iceberg::ManagedIcebergTable,
     source::{
@@ -326,6 +327,81 @@ impl ReaderRow {
     }
 }
 
+/// Original immutable selected acknowledgement, written with the reader row
+/// and reverse hold in one Raft batch. Its pin commitment survives legitimate
+/// removal of the reader key and proves exactly which generation was held.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ReaderAcquisition {
+    pub intent_sha256:Hash,
+    pub row_sha256:Hash,
+    pub selection:u8,
+    pub generation:Option<[u8;16]>,
+}
+impl ReaderAcquisition {
+    pub fn from_row(row:&ReaderRow)->Result<Self,CodecError>{
+        let (selection,generation)=match &row.selection{
+            ReaderSelection::Ordinary=>(1,None),ReaderSelection::Pending=>(2,None),
+            ReaderSelection::Pinned(g)=>(3,Some(g.generation)),
+        };
+        let mut sha=Sha256::new();sha.update(b"PANGROVA-META-MATERIALIZATION-READER-PIN-ROW-V17\0");sha.update(row.wire_bytes()?);
+        Ok(Self{intent_sha256:row.intent.digest()?,row_sha256:sha.finalize().into(),selection,generation})
+    }
+    pub fn require(&self)->Result<(),CodecError>{
+        require_hash(&self.intent_sha256)?;require_hash(&self.row_sha256)?;
+        if !matches!(self.selection,1..=3)||(self.selection==3)!=self.generation.is_some()
+            ||self.generation==Some([0;16]){return Err(CodecError::Inconsistent)}Ok(())
+    }
+    // Intent digest remains the existing receipt prefix.
+    pub(crate) fn append_extension(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        self.require()?;p.push(1);p.push(self.selection);
+        if let Some(g)=self.generation{p.extend(g)}p.extend(self.row_sha256);Ok(())
+    }
+    pub(crate) fn read_extension(r:&mut Cursor<'_>,intent_sha256:Hash)->Result<Self,CodecError>{
+        if r.u8()?!=1{return Err(CodecError::Kind)}
+        let selection=r.u8()?;let generation=if selection==3{Some(id(r)?)}else{None};
+        let v=Self{intent_sha256,row_sha256:hash(r)?,selection,generation};
+        v.require()?;Ok(v)
+    }
+}
+
+/// A bounded same-owner diagnostic, never a physical source or file grant.
+#[derive(Clone,Debug)]
+pub struct ReaderPinStateQuery{
+    pub tenant:String,
+    pub principal:String,
+    pub authorization_revision:u64,
+    pub minimum_publication_revision:u64,
+    pub execution:String,
+    pub name:TableIdentity,
+    pub generation:[u8;16],
+    pub original:Option<(ReaderIntent,u64)>,
+}
+impl ReaderPinStateQuery{
+    pub fn validate(&self)->Result<(),CodecError>{
+        self.name.append(&mut Vec::new())?;
+        if self.tenant!=self.name.tenant||self.generation==[0;16]||self.authorization_revision==0
+            ||self.authorization_revision>i64::MAX as u64||self.principal.is_empty()
+            ||crate::state::execution_owner_scope(&self.execution)?!=crate::root::directory::EXECUTION_OWNER_SCOPE{
+            return Err(CodecError::Inconsistent)
+        }
+        if let Some((intent,pin))=&self.original{
+            intent.append(&mut Vec::new())?;
+            if intent.owner.execution_id!=self.execution||intent.logical!=self.name||intent.subject.tenant!=self.tenant
+                ||intent.subject.principal!=self.principal||intent.dependency.is_some()||*pin<=intent.publication_revision{
+                return Err(CodecError::Inconsistent)
+            }
+        }Ok(())
+    }
+}
+#[derive(Clone,Debug)]
+pub struct ReaderPinStateObservation{
+    pub intent:ReaderIntent,
+    pub pin_revision:u64,
+    pub generation:[u8;16],
+    pub terminal:Option<([u8;16],u64)>,
+    pub valid_through:InstantValue,
+}
+
 /// Reverse index used by retention. Expiry does not authorize deleting the
 /// held generation; the original execution must reach its terminal drain.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -500,5 +576,32 @@ mod tests {
             (10, index.clone())
         );
         assert!(index.encode(11).is_err());
+        // Original typed receipt binds the actually held generation and full
+        // acquisition row, not only the previously requested query intent.
+        use crate::source::publication::{SourceAuthorityReceipt,SourceOutcome};
+        let acquired=ReaderAcquisition::from_row(&row).unwrap();
+        let receipt=SourceAuthorityReceipt{
+            operation_id:row.intent.operation_id().unwrap(),intent_sha256:[9;32],
+            applied_revision:10,absolute_deadline:at(20),outcome:SourceOutcome::MaterializationReaderSelected(acquired.clone()),
+        };
+        let original=receipt.encode(8192).unwrap();
+        assert_eq!(SourceAuthorityReceipt::decode(&original,8192).unwrap(),receipt);
+        assert_eq!(acquired.generation,Some([2;16]));
+        assert_eq!(acquired.selection,3);
+        let mut changed=row.clone();
+        let ReaderSelection::Pinned(generation)=&mut changed.selection else{unreachable!()};
+        generation.generation=[8;16];
+        let other=ReaderAcquisition::from_row(&changed).unwrap();
+        assert_ne!(other.generation,acquired.generation);
+        assert_ne!(other.row_sha256,acquired.row_sha256);
+        assert_eq!(other.intent_sha256,acquired.intent_sha256);
+        let mut invalid=acquired.clone();invalid.selection=1;assert!(invalid.require().is_err());
+        let query=ReaderPinStateQuery{tenant:"tenant".into(),principal:"alice".into(),
+            authorization_revision:5,minimum_publication_revision:9,execution:"reader".into(),
+            name:row.intent.logical.clone(),generation:[2;16],original:Some((row.intent.clone(),10))};
+        assert!(query.validate().is_ok());
+        let mut foreign=query.clone();foreign.execution="another".into();assert!(foreign.validate().is_err());
+        let mut wrong=query;wrong.original.as_mut().unwrap().1=9;assert!(wrong.validate().is_err());
+
     }
 }

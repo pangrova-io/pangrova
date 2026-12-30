@@ -218,6 +218,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 41 -> publication();
                 case 72 -> materializationPhysical(false);
                 case 76 -> materializationPhysical(true);
+                case 79 -> materializationPinState();
                 case 42 -> eventHead();
                 case 43 -> generationReports();
                 case 64 -> new LiveGeneratedAppend(registry, source, execution, coordinators, coordinatorIds)
@@ -681,6 +682,32 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 var physical=authority.physical(scope,name,expected,end,budget);
                 active.requireLive();budget.requireLive();physical.wire().writeDelimitedTo(replies);
             }
+        }
+    }
+
+    private void materializationPinState() throws IOException {
+        var coordinator=coordinators.get(requests.readUTF());
+        if(coordinator==null)throw new IOException("Missing original query pin Coordinator");
+        String principal=requests.readUTF(),tenant=requests.readUTF();
+        var name=new MaterializationAuthorityClient.Name(requests.readUTF(),requests.readUTF(),requests.readUTF());
+        String execution=requests.readUTF();
+        var generation=java.util.UUID.fromString(requests.readUTF());
+        var prior=java.util.Optional.<MaterializationAuthorityClient.PinState>empty();
+        if(requests.readBoolean()){
+            var wire=org.pangrova.protocol.meta.v1.MaterializationPinStateObservation.parseDelimitedFrom(requests);
+            if(wire==null)throw new IOException("Missing exact original prior reader pin");
+            prior=java.util.Optional.of(MaterializationAuthorityClient.decodePinOriginal(wire));
+        }
+        try(var client=new MetaClient(coordinator)){
+            var limit=Duration.ofSeconds(20);
+            var end=MetaCallDeadline.absoluteAfter(limit);
+            var budget=MetaCallDeadline.start(end,limit);
+            var membership=client.sourceCatalogAuthority(source).readTenantMembership(principal,OptionalLong.empty(),end,budget);
+            if(!(membership instanceof SourceCatalogAuthorityClient.ActiveTenantMembership active)
+                    ||!tenant.equals(active.tenant()))throw new IOException("Missing current materialization tenant");
+            var scope=new MaterializationAuthorityClient.Scope(tenant,principal,active.authorizationRevision(),0);
+            var original=client.materializationAuthority(source).pinState(scope,name,execution,generation,prior,end,budget);
+            active.requireLive();budget.requireLive();original.wire().writeDelimitedTo(replies);
         }
     }
 

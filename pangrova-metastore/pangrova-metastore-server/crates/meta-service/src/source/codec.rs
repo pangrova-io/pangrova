@@ -340,6 +340,7 @@ pub(super) fn receipt(
         SourceOutcome::LanceBlobReadControl(d) => O::LanceBlobReadControlSha256(d.1.to_vec()),
         SourceOutcome::PaimonReader(d) => O::PaimonReaderSha256(d.1.to_vec()),
         SourceOutcome::MaterializationReader(d) => O::MaterializationReaderSha256(d.to_vec()),
+        SourceOutcome::MaterializationReaderSelected(o)=>O::MaterializationReaderSha256(o.intent_sha256.to_vec()),
         SourceOutcome::MaterializationIntervalPreparation(d)=>O::MaterializationIntervalPreparationSha256(d.to_vec()),
         SourceOutcome::MaterializationModeChange(o)=>O::MaterializationModeChange(wire::SourceMaterializationOutcome{action:u32::from(o.action),epoch:Some(o.epoch),incarnation:o.checkpoint.to_vec(),start_sha256:o.start.map(|v|v.to_vec()).unwrap_or_default()}),
         SourceOutcome::Materialization(o) => {

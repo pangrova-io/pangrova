@@ -370,11 +370,14 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             throw new SecurityException("Missing original mode-change draft");
         var parsed=new org.pangrova.parser.syntax.AntlrSqlParser().parse(context.stateMachine().getSql());
         org.pangrova.parser.api.ast.Identifier name;boolean dynamic;
-        if(parsed instanceof org.pangrova.parser.api.ast.statement.AlterDynamicTableStatement alter
+        boolean replacement=intent.modeChange().orElseThrow().definitionReplacement();
+        if(replacement&&parsed instanceof org.pangrova.parser.api.ast.CreateMaterializedViewStatement create
+                &&create.orReplace()&&!create.ifNotExists()){name=create.name();dynamic=false;}
+        else if(!replacement&&parsed instanceof org.pangrova.parser.api.ast.statement.AlterDynamicTableStatement alter
                 &&alter.action() instanceof org.pangrova.parser.api.ast.statement.AlterDynamicTableAction.SetRefreshMode){name=alter.name();dynamic=true;}
-        else if(parsed instanceof org.pangrova.parser.api.ast.statement.AlterMaterializedViewStatement alter
+        else if(!replacement&&parsed instanceof org.pangrova.parser.api.ast.statement.AlterMaterializedViewStatement alter
                 &&alter.action() instanceof org.pangrova.parser.api.ast.statement.AlterMaterializedViewAction.SetRefreshMode){name=alter.name();dynamic=false;}
-        else throw new SecurityException("Only original SET REFRESH_MODE may prepare a replacement definition");
+        else throw new SecurityException("The original accepted CREATE OR REPLACE or SET REFRESH_MODE must match its typed transition");
         var parts=org.pangrova.coordinator.materialization.MaterializationDeclarations.object(name,context).name().parts();
         if(dynamic!=intent.dynamicTable()||!intent.name().equals(new org.pangrova.metastore.client.MaterializationAuthorityClient.Name(parts.get(0),parts.get(1),parts.get(2)))
                 ||admitted.materializationMode.get()!=null)throw new SecurityException("Changed original SET REFRESH_MODE target");

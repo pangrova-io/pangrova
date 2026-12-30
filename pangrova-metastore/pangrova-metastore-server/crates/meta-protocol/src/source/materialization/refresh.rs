@@ -548,7 +548,7 @@ mod tests {
     fn mode_change_has_exact_original_statement_and_full_seed_not_an_incremental_claim(){
         use crate::object::transfer::OriginalAction;
         let mut full=refresh();full.request.epoch=2;
-        let prior=ModeChangeFence{previous_definition_sha256:[0x54;32],previous_definition_revision:4,base_generation:[0x55;16]};
+        let prior=ModeChangeFence{previous_definition_sha256:[0x54;32],previous_definition_revision:4,base_generation:[0x55;16],replacement:false};
         let draft=crate::source::definition::Draft{target:crate::object::ImmutableObjectTarget{
             provider:crate::object::ObjectProvider::S3,scope_sha256:[0x12;32],object_key:"root/new-definition.json".into(),
             size_bytes:64,content_sha256:full.definition_sha256},provider:[0x29;32],enrollment:3};
@@ -566,6 +566,20 @@ mod tests {
         assert_eq!(Refresh::read(&mut cursor).unwrap(),full);cursor.finish().unwrap();
         let mut wrong=full.clone();wrong.request.epoch=1;assert!(wrong.operation_id().is_err());
         let mut wrong=full.clone();wrong.mode_change.as_mut().unwrap().original_statement_sha256=[0;32];assert!(wrong.operation_id().is_err());
+        // Definition replacement is separately signed even with identical
+        // source, physical output and previous definition fence.
+        let mut replace=request.clone();replace.original.request.identity.dynamic_table=false;replace.fence.replacement=true;
+        let mut same_mode=replace.clone();same_mode.fence.replacement=false;
+        assert_ne!(replace.statement_sha256().unwrap(),same_mode.statement_sha256().unwrap());
+        assert_ne!(replace.operation_id().unwrap(),same_mode.operation_id().unwrap());
+        let mut replacement_body=Vec::new();replace.append(&mut replacement_body).unwrap();
+        let mut replacement_cursor=Cursor::new(&replacement_body);
+        assert_eq!(ModeChangeIntent::read(&mut replacement_cursor).unwrap(),replace);replacement_cursor.finish().unwrap();
+        let mut changed=full.clone();changed.request.identity.dynamic_table=false;
+        changed.mode_change=Some(ModeChangeBinding{fence:replace.fence.clone(),original_statement_sha256:replace.statement_sha256().unwrap()});
+        let mut changed_bytes=Vec::new();changed.append(&mut changed_bytes).unwrap();let mut cursor=Cursor::new(&changed_bytes);
+        assert_eq!(Refresh::read(&mut cursor).unwrap(),changed);cursor.finish().unwrap();
+        changed.request.identity.dynamic_table=true;assert!(changed.operation_id().is_err());
         let mut wrong=full;wrong.interval=Some(Interval{kind:IntervalKind::AppendOnly,base_generation:[0x66;16],
             before_retained_use_sha256:[0x31;32],before_snapshot:17,target_snapshot:23,exact_sdk_interval_sha256:[0x32;32],preparation_sha256:[0x67;32]});
         assert!(wrong.operation_id().is_err());

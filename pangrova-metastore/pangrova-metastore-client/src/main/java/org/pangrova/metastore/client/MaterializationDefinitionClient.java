@@ -162,14 +162,18 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
     /** The new immutable definition is a private candidate until the same ALTER publishes a real FULL generation. */
     public record ModeChange(String previousDefinitionSha256,long previousDefinitionRevision,UUID baseGeneration,
-            Optional<String> originalStatementSha256){
+            Optional<String> originalStatementSha256,boolean definitionReplacement){
         public ModeChange{
             digestBytes(previousDefinitionSha256);Objects.requireNonNull(originalStatementSha256);
             originalStatementSha256.ifPresent(SourceCatalogIntentCodec::digestBytes);
             if(previousDefinitionRevision<=0||baseGeneration.equals(new UUID(0,0)))throw invalid(INVALID);
         }
+        public ModeChange(String previousDefinitionSha256,long previousDefinitionRevision,UUID baseGeneration,
+                Optional<String> originalStatementSha256){
+            this(previousDefinitionSha256,previousDefinitionRevision,baseGeneration,originalStatementSha256,false);
+        }
         public ModeChange bind(String original){if(originalStatementSha256.isPresent())throw invalid(INVALID);
-            return new ModeChange(previousDefinitionSha256,previousDefinitionRevision,baseGeneration,Optional.of(original));}
+            return new ModeChange(previousDefinitionSha256,previousDefinitionRevision,baseGeneration,Optional.of(original),definitionReplacement);}
         void fence(java.io.DataOutputStream out)throws java.io.IOException{
             out.write(digestBytes(previousDefinitionSha256));out.writeLong(previousDefinitionRevision);out.write(uuid(baseGeneration));
         }
@@ -191,7 +195,8 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             Objects.requireNonNull(interval);Objects.requireNonNull(dependency);Objects.requireNonNull(modeChange);
             if(modeChange.isPresent()){
                 var mode=modeChange.orElseThrow();
-                if(epoch<2||sources.size()!=1||sources.get(0).logical()||initialLagMillis.isPresent()||bootstrapCreateSha256.isPresent()
+                if(epoch<2||sources.size()!=1||sources.get(0).logical()||mode.definitionReplacement()&&dynamicTable
+                        ||initialLagMillis.isPresent()||bootstrapCreateSha256.isPresent()
                         ||interval.isPresent()||dependency.isPresent()||mode.originalStatementSha256().isPresent()!=(operation instanceof Seed||operation instanceof Refresh)
                         ||!(operation instanceof Draft||operation instanceof Seed||operation instanceof Refresh))throw invalid(INVALID);
             }
@@ -360,7 +365,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
         private void writeModeChange(java.io.DataOutputStream out)throws java.io.IOException{
             if(modeChange.isPresent()){
-                var mode=modeChange.orElseThrow();out.writeByte(0x76);mode.fence(out);
+                var mode=modeChange.orElseThrow();out.writeByte(mode.definitionReplacement()?0x75:0x76);mode.fence(out);
                 out.write(digestBytes(mode.originalStatementSha256().orElseThrow()));
             }
         }
@@ -400,7 +405,8 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-SEED-V17\0"), seedBody()));
             }
             Action action = operation instanceof Change control ? control : new Reserve();
-            return HexFormat.of().formatHex(hash(ascii(modeChange.isPresent()?"PANGROVA-META-MATERIALIZATION-MODE-CHANGE-V17\0":
+            return HexFormat.of().formatHex(hash(ascii(modeChange.isPresent()?(modeChange.orElseThrow().definitionReplacement()
+                    ?"PANGROVA-META-MATERIALIZATION-DEFINITION-REPLACEMENT-V17\0":"PANGROVA-META-MATERIALIZATION-MODE-CHANGE-V17\0"):
                     "PANGROVA-META-MATERIALIZATION-DDL-V17\0"), body(this, action)));
         }
     }
@@ -463,7 +469,10 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             throw invalid("Mismatched materialization operation");
         }
         return SourceCatalogIntentCodec.encode(out -> {
-            if(intent.modeChange().isPresent())intent.modeChange().orElseThrow().fence(out);
+            if(intent.modeChange().isPresent()){
+                var transition=intent.modeChange().orElseThrow();transition.fence(out);
+                if(transition.definitionReplacement())out.writeByte(0x75);
+            }
             out.writeByte(action.tag());
             writeIdentity(out, intent);
             if (intent.operation() instanceof SetTargetLag lag) {
@@ -486,7 +495,8 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
     @Override
     SourceAuthorityMutationRequest encode(ReadRoute route, Intent intent, Action action, Instant deadline) {
         boolean mode=intent.modeChange().isPresent();
-        var id = ByteString.copyFrom(hash(ascii(mode?"PANGROVA-META-MATERIALIZATION-MODE-CHANGE-OP-V17\0":
+        var id = ByteString.copyFrom(hash(ascii(mode?(intent.modeChange().orElseThrow().definitionReplacement()
+                ?"PANGROVA-META-MATERIALIZATION-DEFINITION-REPLACEMENT-OP-V17\0":"PANGROVA-META-MATERIALIZATION-MODE-CHANGE-OP-V17\0"):
                 "PANGROVA-META-MATERIALIZATION-OP-V17\0"),
                 SourceCatalogIntentCodec.encode(out -> {
                     text(out, intent.owner().anchor().executionId(), 128);

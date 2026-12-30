@@ -196,6 +196,41 @@ pub(super) async fn read(
         request.absolute_deadline,
         "exact publication deadline",
     )?)?;
+    if let Some(selector)=request.pin_state_selector {
+        use meta_protocol::source::materialization::{ReaderIntent,ReaderPinStateQuery};
+        if request.history.is_some()||request.schedule_selector.is_some()||request.physical_selector.is_some()
+            ||request.retained_selector.is_some()||!request.reader_intent.is_empty()||!request.interval_intent.is_empty(){
+            return Err(invalid("ambiguous materialization pin state"))
+        }
+        let original=match (selector.original_reader_intent,selector.pin_revision){
+            (None,None)=>None,
+            (Some(raw),Some(revision))=>Some((ReaderIntent::decode(&raw).map_err(|_|invalid("original materialization pin intent"))?,revision)),
+            _=>return Err(invalid("incomplete original materialization pin selector")),
+        };
+        let q=ReaderPinStateQuery{tenant:request.tenant.clone(),principal:request.principal,
+            authorization_revision:request.expected_authorization_revision,minimum_publication_revision:request.minimum_publication_revision,
+            execution:selector.execution_id,name:meta_protocol::source::acl::TableIdentity{tenant:request.tenant,catalog:selector.catalog,
+                schema:selector.schema,table:selector.table},generation:selector.exact_generation_id.try_into().map_err(|_|invalid("exact pin generation"))?,original};
+        q.validate().map_err(|_|invalid("bounded original pin observation"))?;
+        let response=async{
+            let deadline=ReadDeadline::for_request(service.clock.as_ref(),absolute)?;
+            let v=service.root.read_materialization_pin_state(target,q,certificate,deadline,service.clock.clone()).await?;
+            let mut original=Vec::new();
+            v.value.intent.append(&mut original).map_err(|_|ReadFailure::Unavailable)?;
+            let terminal=v.value.terminal;
+            let result=wire::ReadMaterializationPublicationsResponse{result:Some(Reply::PinState(wire::MaterializationPinStateObservation{
+                route:Some(wire_route(v.route)),applied:Some(wire_log(v.applied)),observed_at:Some(wire_time(v.observed)),
+                observation_expires_at:Some(wire_time(v.expires_at)),execution_id:v.value.intent.owner.execution_id,
+                generation_id:v.value.generation.to_vec(),owner_principal:v.value.intent.subject.principal,
+                canonical_reader_intent:original,pin_revision:v.value.pin_revision,
+                phase:(if terminal.is_some(){"RELEASED"}else{"HELD"}).into(),terminal_event:terminal.map(|(event,_)|event.to_vec()),
+                terminal_revision:terminal.map(|(_,revision)|revision),
+            }))};
+            if prost::Message::encoded_len(&result)>SEMANTIC_RESPONSE_BYTES{return Err(ReadFailure::Unavailable)}
+            v.publication.check(service.clock.as_ref())?;Ok(result)
+        }.await.unwrap_or_else(|e|wire::ReadMaterializationPublicationsResponse{result:Some(Reply::Unavailable(failure(e)))});
+        return Ok(Response::new(response));
+    }
     if let Some(selector) = request.schedule_selector {
         if !request.tenant.is_empty() || !request.principal.is_empty()
             || request.expected_authorization_revision != 0 || request.minimum_publication_revision != 0

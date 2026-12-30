@@ -8,6 +8,8 @@ mod generated;
 pub use generated::read_generated_work;
 mod indexing;
 mod materialization;
+mod materialization_pin_state;
+pub use materialization_pin_state::read_materialization_pin_state;
 pub(super) mod materialization_schedule;
 mod materialization_due;
 pub use materialization_due::read_materialization_schedule_page;

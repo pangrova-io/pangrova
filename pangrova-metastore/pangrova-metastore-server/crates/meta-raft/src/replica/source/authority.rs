@@ -2092,6 +2092,18 @@ pub(crate) async fn read_materialization_schedule_page(
     Ok(result)
 }
 
+pub(crate) async fn read_materialization_pin_state(
+    root:&ActualRaft,route:MetaScopeRoute,query:meta_protocol::source::materialization::ReaderPinStateQuery,
+    certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)
+    ->Result<CoordinatorMetadataRead<meta_protocol::source::materialization::ReaderPinStateObservation>,ReadFailure>{
+    let mut result=with_coordinator_metadata(root,route,certificate,deadline,clock.clone(),
+        move |inner,view,selected,applied,observed,target,actor|{
+            meta_state_machine::source::read_materialization_pin_state(view,selected.generation,applied,target,&query,actor,observed,
+                crate::codec::stored_from_library(&selected.applied.1),inner.apply_limits)
+        }).await?;
+    result.limit_publication(clock.as_ref(),result.value.valid_through)?;Ok(result)
+}
+
 pub(crate) async fn read_materialization_publications(
     root: &ActualRaft,
     route: MetaScopeRoute,

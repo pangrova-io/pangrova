@@ -36,10 +36,17 @@ public final class MaterializationDeclarations {
     public static Status status(MaterializationId id, boolean dynamic, UUID incarnation, String principal,
             Duration lag, Optional<RefreshMode> mode, Optional<IncrementalStrategy> strategy,
             long epoch, boolean suspended, Instant created, Instant updated, Optional<Generation> published) {
+        return status(id,dynamic,incarnation,principal,lag,mode,strategy,epoch,suspended,created,updated,published,1);
+    }
+
+    public static Status status(MaterializationId id, boolean dynamic, UUID incarnation, String principal,
+            Duration lag, Optional<RefreshMode> mode, Optional<IncrementalStrategy> strategy,
+            long epoch, boolean suspended, Instant created, Instant updated, Optional<Generation> published,
+            long definitionRevision) {
         var observation = new Observation(epoch, suspended, created, updated, published);
         var refresh = MaterializationRefreshSelection.from(mode, strategy);
         return new MaterializationDeclaration(id, kind(dynamic), incarnation, principal, lag,
-                refresh.mode(), refresh.strategy()).status(observation);
+                refresh.mode(), refresh.strategy(),definitionRevision).status(observation);
     }
 
     /** Already selected authoritative schedule and publication kind. The

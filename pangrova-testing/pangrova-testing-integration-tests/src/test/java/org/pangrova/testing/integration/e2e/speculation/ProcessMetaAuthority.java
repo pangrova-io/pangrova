@@ -242,6 +242,28 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return original;
     }
 
+    synchronized org.pangrova.metastore.client.MaterializationAuthorityClient.PinState materializationPinState(
+            String coordinator,String name,String execution,java.util.UUID generation,
+            java.util.Optional<org.pangrova.metastore.client.MaterializationAuthorityClient.PinState> prior)throws IOException{
+        var parts=name.split("[.]",-1);
+        if(parts.length!=3)throw new IllegalArgumentException("Expected qualified logical materialization");
+        commands.write(79);commands.writeUTF(coordinator);commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);for(var part:parts)commands.writeUTF(part);
+        commands.writeUTF(execution);commands.writeUTF(generation.toString());commands.writeBoolean(prior.isPresent());
+        if(prior.isPresent())prior.orElseThrow().wire().writeDelimitedTo(commands);
+        commands.flush();response();
+        var wire=org.pangrova.protocol.meta.v1.MaterializationPinStateObservation.parseDelimitedFrom(replies);
+        if(wire==null)throw new IOException("Missing original query reader pin");
+        var pin=org.pangrova.metastore.client.MaterializationAuthorityClient.decodePinOriginal(wire);
+        if(!pin.execution().equals(execution)||!pin.generation().equals(generation)
+                ||!pin.tenant().equals(ProcessSecurityAuthority.TENANT)||!pin.principal().equals(ProcessSecurityAuthority.USER)
+                ||!String.join(".",pin.logical().catalog(),pin.logical().schema(),pin.logical().table()).equals(name)
+                ||prior.isEmpty()&&pin.released())throw new IOException("Changed original query reader pin");
+        if(prior.isPresent()&&(!prior.orElseThrow().wire().getCanonicalReaderIntent().equals(wire.getCanonicalReaderIntent())
+                ||prior.orElseThrow().pinRevision()!=pin.pinRevision()))throw new IOException("Changed original acquired pin");
+        return pin;
+    }
+
     /** Independent official provider GET by exact object version only, never latest/HEAD or local catalog. */
     byte[] readMaterializationObject(String uri,ExactObjectRevision ref,String digest)throws IOException{
         if(ref.provider()!=StorageType.S3 ||ref.sizeBytes()<=0||ref.sizeBytes()>64L*1024*1024

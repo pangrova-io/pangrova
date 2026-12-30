@@ -4589,6 +4589,36 @@ file {
     field { name: "physical_selector" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationPhysicalSelector" json_name: "physicalSelector" }
     field { name: "retained_selector" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationRetainedSelector" json_name: "retainedSelector" }
     field { name: "interval_intent" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intervalIntent" }
+    field { name: "pin_state_selector" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationPinStateSelector" json_name: "pinStateSelector" }
+  }
+  message_type {
+    name: "MaterializationPinStateSelector"
+    field { name: "execution_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "catalog" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "schema" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schema" }
+    field { name: "table" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "exact_generation_id" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exactGenerationId" }
+    field { name: "original_reader_intent" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "originalReaderIntent" proto3_optional: true }
+    field { name: "pin_revision" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "pinRevision" proto3_optional: true }
+    oneof_decl { name: "_original_reader_intent" }
+    oneof_decl { name: "_pin_revision" }
+  }
+  message_type {
+    name: "MaterializationPinStateObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "execution_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "generation_id" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "generationId" }
+    field { name: "owner_principal" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerPrincipal" }
+    field { name: "canonical_reader_intent" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalReaderIntent" }
+    field { name: "pin_revision" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "pinRevision" }
+    field { name: "phase" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "phase" }
+    field { name: "terminal_event" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "terminalEvent" proto3_optional: true }
+    field { name: "terminal_revision" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "terminalRevision" proto3_optional: true }
+    oneof_decl { name: "_terminal_event" }
+    oneof_decl { name: "_terminal_revision" }
   }
   message_type {
     name: "MaterializationIntervalObservation"
@@ -4917,6 +4947,7 @@ file {
     field { name: "physical" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationPhysicalObservation" oneof_index: 0 json_name: "physical" }
     field { name: "retained" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationRetainedObservation" oneof_index: 0 json_name: "retained" }
     field { name: "interval" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationIntervalObservation" oneof_index: 0 json_name: "interval" }
+    field { name: "pin_state" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationPinStateObservation" oneof_index: 0 json_name: "pinState" }
     oneof_decl { name: "result" }
   }
   message_type {

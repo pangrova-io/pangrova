@@ -383,6 +383,10 @@ impl Transition<'_> {
                 revision,
             )?);
         }
+        let outcome=if matches!(&row.selection,ReaderSelection::Pinned(_)){
+            SourceOutcome::MaterializationReaderSelected(meta_protocol::source::materialization::ReaderAcquisition::from_row(&row).map_err(err)?)
+        }else{SourceOutcome::MaterializationReader(row.intent.digest().map_err(err)?)};
+
         changes.push(super::refresh::put(
             Cell::Reader(Box::new(row)),
             g,
@@ -399,7 +403,7 @@ impl Transition<'_> {
                 intent_sha256: cmd.intent_sha256,
                 absolute_deadline: cmd.absolute_deadline,
                 applied_revision: revision,
-                outcome: SourceOutcome::MaterializationReader(intent.digest().map_err(err)?),
+                outcome,
             },
         })
     }

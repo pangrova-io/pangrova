@@ -1871,6 +1871,31 @@ message ReadMaterializationPublicationsRequest {
   MaterializationPhysicalSelector physical_selector = 10;
   MaterializationRetainedSelector retained_selector = 11; // Exact historical source-use evidence only.
   bytes interval_intent = 12; // Original accepted interval with all three retained endpoints.
+  // Original query's private pin state, not a data read or generation grant.
+  MaterializationPinStateSelector pin_state_selector = 13;
+}
+message MaterializationPinStateSelector {
+  string execution_id = 1;
+  string catalog = 2;
+  string schema = 3;
+  string table = 4;
+  bytes exact_generation_id = 5;
+  optional bytes original_reader_intent = 6;
+  optional uint64 pin_revision = 7;
+}
+message MaterializationPinStateObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string execution_id = 5;
+  bytes generation_id = 6;
+  string owner_principal = 7;
+  bytes canonical_reader_intent = 8;
+  uint64 pin_revision = 9;
+  string phase = 10;
+  optional bytes terminal_event = 11;
+  optional uint64 terminal_revision = 12;
 }
 // Private pre-freeze interval observation. The original query owns all three
 // durable holds and current ACL; this is never a generic historical read grant.
@@ -2169,6 +2194,7 @@ message ReadMaterializationPublicationsResponse {
     MaterializationPhysicalObservation physical = 5;
     MaterializationRetainedObservation retained = 6;
     MaterializationIntervalObservation interval = 7;
+    MaterializationPinStateObservation pin_state = 8;
   }
 }
 

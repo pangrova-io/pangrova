@@ -118,6 +118,23 @@ class MaterializationDeclarationsTest {
     }
 
     @Test
+    void originalReplacementDefinitionOrdinalRemainsDistinctFromRefreshAndControlEpochs(){
+        var selected=Optional.of(new MaterializationDeclaration.Generation(GENERATION,PUBLISHED));
+        var row=MaterializationDeclarations.status(MaterializationId.parse("tenant-a/lake.raw.totals"),false,
+                new UUID(4,2),"alice",Duration.ZERO,Optional.empty(),Optional.empty(),REVISION,false,
+                CREATED,PUBLISHED,selected,2);
+        assertThat(MaterializationDeclarations.result(Optional.of(false),null,List.of(observed(row))).rows())
+                .singleElement().satisfies(value->{
+                    assertThat(value.getLong("object_revision")).isEqualTo(REVISION);
+                    assertThat(value.getLong("definition_revision")).isEqualTo(2L);
+                    assertThat(value.getLong("published_definition_revision")).isEqualTo(2L);
+                });
+        assertThatThrownBy(()->MaterializationDeclarations.status(MaterializationId.parse("tenant-a/lake.raw.totals"),false,
+                new UUID(4,2),"alice",Duration.ZERO,Optional.empty(),Optional.empty(),1,false,
+                CREATED,PUBLISHED,selected,2)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void currentBusinessDeclarationRetainsExactSqlAndArrowResults() {
         var pending = status(true, REVISION, false, CREATED, CREATED, Optional.empty());
         var active = status(false, REVISION, false, CREATED, PUBLISHED,

@@ -77,7 +77,7 @@ pub use meta_protocol::source::acl::{FileAclCheck, FileAclObject};
 pub use read::read_generated_work;
 pub use read::{
     read_catalog_acl, read_catalog_config_transfer, read_file_acl, read_iceberg_input,
-    read_index_directory, read_managed_iceberg_catalog, read_materialization_publications, read_materialization_schedule_page,
+    read_index_directory, read_managed_iceberg_catalog, read_materialization_publications,read_materialization_pin_state, read_materialization_schedule_page,
     read_quality_result, read_quality_rules, read_scheduled_quality_rules, read_semantic_view,
     read_source_active_tenant, read_source_query_admission, read_source_sql_open_receipt,
     read_source_sql_session, read_write_quality_rules, CatalogAclCheck, EffectiveCatalogAcl,

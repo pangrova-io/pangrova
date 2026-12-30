@@ -12,12 +12,14 @@ use crate::{
 use sha2::{Digest,Sha256};
 pub(super) const MODE_CHANGE:u8=30;
 const MARKER:u8=0x76;
+const REPLACEMENT:u8=0x75;
 
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ModeChangeFence {
     pub previous_definition_sha256:Hash,
     pub previous_definition_revision:u64,
     pub base_generation:[u8;16],
+    pub replacement:bool,
 }
 impl ModeChangeFence {
     fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
@@ -26,7 +28,7 @@ impl ModeChangeFence {
         p.extend(self.previous_definition_sha256);p.extend(self.previous_definition_revision.to_be_bytes());p.extend(self.base_generation);Ok(())
     }
     fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
-        let value=Self{previous_definition_sha256:hash(r)?,previous_definition_revision:r.u64()?,base_generation:id(r)?};
+        let value=Self{previous_definition_sha256:hash(r)?,previous_definition_revision:r.u64()?,base_generation:id(r)?,replacement:false};
         value.append(&mut Vec::new())?;Ok(value)
     }
     pub fn matches(&self,row:&Declaration)->bool{
@@ -43,20 +45,25 @@ impl ModeChangeIntent{
     pub fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
         if self.original.request.epoch<2||self.original.request.initial_lag_ms.is_some()
                 ||self.original.request.identity.sources.len()!=1||self.original.request.identity.sources[0].ordinary().is_none()
-                ||!matches!(&self.original.action,Action::Define(..)){return Err(CodecError::Inconsistent)}
-        self.fence.append(p)?;self.original.append(p)
+                ||!matches!(&self.original.action,Action::Define(..))
+                ||self.fence.replacement&&self.original.request.identity.dynamic_table{return Err(CodecError::Inconsistent)}
+        self.fence.append(p)?;if self.fence.replacement{p.push(REPLACEMENT)}self.original.append(p)
     }
     pub fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
-        let value=Self{fence:ModeChangeFence::read(r)?,original:Intent::read(r)?};value.append(&mut Vec::new())?;Ok(value)
+        let mut fence=ModeChangeFence::read(r)?;
+        if r.rest.first()==Some(&REPLACEMENT){r.u8()?;fence.replacement=true}
+        let value=Self{fence,original:Intent::read(r)?};value.append(&mut Vec::new())?;Ok(value)
     }
     pub fn statement_sha256(&self)->Result<Hash,CodecError>{
         let Action::Define(draft,_)=&self.original.action else{return Err(CodecError::Kind)};
-        let mut body=b"PANGROVA-META-MATERIALIZATION-MODE-CHANGE-V17\0".to_vec();
+        let mut body=if self.fence.replacement{b"PANGROVA-META-MATERIALIZATION-DEFINITION-REPLACEMENT-V17\0".to_vec()}
+            else{b"PANGROVA-META-MATERIALIZATION-MODE-CHANGE-V17\0".to_vec()};
         Self{fence:self.fence.clone(),original:Intent{request:self.original.request.clone(),action:Action::Define(draft.clone(),OriginalAction::Reserve)}}.append(&mut body)?;
         Ok(Sha256::digest(body).into())
     }
     pub fn operation_id(&self)->Result<Vec<u8>,CodecError>{
-        let mut body=b"PANGROVA-META-MATERIALIZATION-MODE-CHANGE-OP-V17\0".to_vec();
+        let mut body=if self.fence.replacement{b"PANGROVA-META-MATERIALIZATION-DEFINITION-REPLACEMENT-OP-V17\0".to_vec()}
+            else{b"PANGROVA-META-MATERIALIZATION-MODE-CHANGE-OP-V17\0".to_vec()};
         framed(&mut body,self.original.request.owner.execution_id.as_bytes())?;
         body.push(self.original.number());Ok(Sha256::digest(body).to_vec())
     }
@@ -72,14 +79,15 @@ pub(super) fn append_binding(p:&mut Vec<u8>,request:&Request,bootstrap:Option<Ha
     dependency:Option<&DependencySeedBinding>,mode:Option<&ModeChangeBinding>)->Result<(),CodecError>{
     if let Some(value)=mode{
         if request.epoch<2||bootstrap.is_some()||interval.is_some()||dependency.is_some()
-            ||request.identity.sources.len()!=1||request.identity.sources[0].ordinary().is_none(){return Err(CodecError::Inconsistent)}
-        p.push(MARKER);value.fence.append(p)?;require_hash(&value.original_statement_sha256)?;p.extend(value.original_statement_sha256);
+            ||request.identity.sources.len()!=1||request.identity.sources[0].ordinary().is_none()||value.fence.replacement&&request.identity.dynamic_table{return Err(CodecError::Inconsistent)}
+        p.push(if value.fence.replacement{REPLACEMENT}else{MARKER});value.fence.append(p)?;require_hash(&value.original_statement_sha256)?;p.extend(value.original_statement_sha256);
     }Ok(())
 }
 pub(super) fn read_binding(r:&mut Cursor<'_>,request:&Request,bootstrap:Option<Hash>,interval:Option<&Interval>,
     dependency:Option<&DependencySeedBinding>)->Result<Option<ModeChangeBinding>,CodecError>{
-    if r.rest.first()!=Some(&MARKER){return Ok(None)}
-    r.u8()?;let value=ModeChangeBinding{fence:ModeChangeFence::read(r)?,original_statement_sha256:hash(r)?};
+    let replacement=match r.rest.first(){Some(&MARKER)=>false,Some(&REPLACEMENT)=>true,_=>return Ok(None)};
+    r.u8()?;let mut fence=ModeChangeFence::read(r)?;fence.replacement=replacement;
+    let value=ModeChangeBinding{fence,original_statement_sha256:hash(r)?};
     append_binding(&mut Vec::new(),request,bootstrap,interval,dependency,Some(&value))?;Ok(Some(value))
 }
 
@@ -125,11 +133,13 @@ impl ModeChangeRow{
             if committed.index!=revision||self.original().is_none()||committed.index<=latest.index{return Err(CodecError::Inconsistent)}
             committed.append_payload(p);
         }else if latest.index!=revision{return Err(CodecError::Inconsistent)}
+        if self.fence.replacement{p.push(REPLACEMENT)}
         Ok(())
     }
     pub fn read(r:&mut Cursor<'_>,revision:u64)->Result<Self,CodecError>{
-        let fence=ModeChangeFence::read(r)?;let original_statement_sha256=hash(r)?;let pending=Pending::read(r)?;let previous=Box::new(Declaration::read(r)?);
+        let mut fence=ModeChangeFence::read(r)?;let original_statement_sha256=hash(r)?;let pending=Pending::read(r)?;let previous=Box::new(Declaration::read(r)?);
         let committed=match r.u8()?{0=>None,1=>Some(PersistedLogId::read_payload(r)?),_=>return Err(CodecError::Kind)};
+        if r.rest.first()==Some(&REPLACEMENT){r.u8()?;fence.replacement=true}
         let value=Self{fence,original_statement_sha256,pending,previous,committed};value.append(&mut Vec::new(),revision)?;Ok(value)
     }
 }

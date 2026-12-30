@@ -186,9 +186,11 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
     }
 
     private PlanExecutionFactory.CreateBootstrap view(CreateMaterializedViewStatement statement, StatementExecutionContext context) {
-        if (statement.orReplace()) throw unavailable();
         var id = MaterializationDeclarations.object(statement.name(), context);
-        return select(context).create(id, false, statement.query(), statement.targetLag(),
+        var session=select(context);
+        if(statement.orReplace())return session.replace(id,statement.query(),statement.targetLag(),
+                statement.refreshMode(),statement.incrementalStrategy());
+        return session.create(id, false, statement.query(), statement.targetLag(),
                 statement.refreshMode(), statement.incrementalStrategy(), statement.ifNotExists());
     }
 

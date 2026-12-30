@@ -236,6 +236,97 @@ public final class MaterializationAuthorityClient {
         return new Physical(wire,generation,membership,base);
     }
 
+    /** Exact original query pin diagnostic, not a grant to read the physical table. */
+    public record PinState(org.pangrova.protocol.meta.v1.MaterializationPinStateObservation wire,
+            String execution,UUID generation,String tenant,String principal,Name logical,long pinRevision,
+            Optional<UUID> terminalEvent,Optional<Long> terminalRevision) {
+        public boolean released(){return terminalEvent.isPresent();}
+    }
+
+    public PinState pinState(Scope scope,Name name,String execution,UUID expected,Optional<PinState> prior,
+            Instant deadline,MetaCallDeadline workflow) {
+        var selection=org.pangrova.protocol.meta.v1.MaterializationPinStateSelector.newBuilder()
+                .setExecutionId(execution).setCatalog(name.catalog()).setSchema(name.schema()).setTable(name.table())
+                .setExactGenerationId(ByteString.copyFrom(java.nio.ByteBuffer.allocate(16)
+                        .putLong(expected.getMostSignificantBits()).putLong(expected.getLeastSignificantBits()).array()));
+        prior.ifPresent(original->{
+            if(!original.execution().equals(execution)||!original.generation().equals(expected)
+                    ||!original.tenant().equals(scope.tenant())||!original.principal().equals(scope.principal())
+                    ||!original.logical().equals(name))throw invalid();
+            selection.setOriginalReaderIntent(original.wire().getCanonicalReaderIntent())
+                    .setPinRevision(original.pinRevision());
+        });
+        var request=ReadMaterializationPublicationsRequest.newBuilder().setRoute(route)
+                .setTenant(scope.tenant()).setPrincipal(scope.principal())
+                .setExpectedAuthorizationRevision(scope.authorizationRevision())
+                .setMinimumPublicationRevision(scope.minimumPublicationRevision())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setPinStateSelector(selection).build();
+        workflow.limit(deadline);
+        var response=MetaClient.unary(channel,READ,request,REQUEST_BYTES,workflow);
+        if(!response.hasPinState())throw invalid();
+        var wire=response.getPinState();
+        var observed=ReadObservationChecks.requireReadCut(route,wire.getRoute(),wire.getApplied(),wire.getObservedAt(),deadline);
+        workflow.limit(ReadObservationChecks.requireExpiry(observed,wire.getObservationExpiresAt(),deadline,
+                "Invalid original pin observation expiry"));
+        try{
+            var pin=decodePinOriginal(wire);
+            if(!pin.execution().equals(execution)||!pin.generation().equals(expected)
+                    ||!pin.tenant().equals(scope.tenant())||!pin.principal().equals(scope.principal())
+                    ||!pin.logical().equals(name)||prior.isEmpty()&&pin.released())throw invalid();
+            prior.ifPresent(original->{
+                if(pin.pinRevision()!=original.pinRevision()||!wire.getCanonicalReaderIntent().equals(
+                        original.wire().getCanonicalReaderIntent())||(original.released()
+                        &&(!pin.terminalEvent().equals(original.terminalEvent())
+                        ||!pin.terminalRevision().equals(original.terminalRevision()))))throw invalid();
+            });
+            workflow.requireLive();return pin;
+        }catch(IOException failure){throw invalid();}
+    }
+
+    public static PinState decodePinOriginal(org.pangrova.protocol.meta.v1.MaterializationPinStateObservation wire)
+            throws IOException {
+        var original=wire.getCanonicalReaderIntent();
+        if(original.isEmpty()||original.size()>REQUEST_BYTES||wire.getPinRevision()<=0||!wire.hasApplied()
+                ||wire.getApplied().getIndex()<wire.getPinRevision())throw invalid();
+        try(var in=new java.io.DataInputStream(original.newInput())){
+            String execution=pinText(in,4096);
+            pinText(in,4096);pinText(in,4096);
+            if(in.readLong()<=0)throw invalid();
+            pinDigest(in);
+            if(in.readLong()<=0)throw invalid();
+            pinDigest(in);
+            String tenant=pinText(in,1024),principal=pinText(in,1024);
+            if(in.readLong()<=0)throw invalid();
+            long sourceCut=in.readLong();
+            if(sourceCut<0||sourceCut>=wire.getPinRevision()||!tenant.equals(pinText(in,256)))throw invalid();
+            var name=new Name(pinText(in,256),pinText(in,256),pinText(in,256));
+            if(in.read()!=-1||!execution.equals(wire.getExecutionId())
+                    ||!principal.equals(wire.getOwnerPrincipal()))throw invalid();
+            var generation=uuid(wire.getGenerationId());
+            var terminal=wire.hasTerminalEvent()?Optional.of(uuid(wire.getTerminalEvent())):Optional.<UUID>empty();
+            var revision=wire.hasTerminalRevision()?Optional.of(wire.getTerminalRevision()):Optional.<Long>empty();
+            if(terminal.isPresent()!=revision.isPresent()||revision.filter(value->value<=wire.getPinRevision()
+                    ||value>=wire.getApplied().getIndex()).isPresent()
+                    ||!wire.getPhase().equals(terminal.isPresent()?"RELEASED":"HELD"))throw invalid();
+            return new PinState(wire,execution,generation,tenant,principal,name,wire.getPinRevision(),terminal,revision);
+        }
+    }
+
+    private static String pinText(java.io.DataInputStream in,int max)throws IOException{
+        int length=in.readUnsignedShort();
+        if(length==0||length>max)throw invalid();
+        byte[] raw=in.readNBytes(length);
+        String value=new String(raw,StandardCharsets.UTF_8);
+        if(raw.length!=length||value.isBlank()||value.indexOf(0)>=0
+                ||!Arrays.equals(raw,value.getBytes(StandardCharsets.UTF_8)))throw invalid();
+        return value;
+    }
+
+    private static void pinDigest(java.io.DataInputStream in)throws IOException{
+        byte[] raw=in.readNBytes(32);
+        if(raw.length!=32||Arrays.equals(raw,new byte[32]))throw invalid();
+    }
+
     /** Historical retained-source evidence. This is never a grant to open a past native table. */
     public record RetainedSource(int role, Name source, UUID tableUuid, long headRevision,
             Optional<Long> snapshot, ByteString headSha256, ByteString useSha256, long heldRevision,

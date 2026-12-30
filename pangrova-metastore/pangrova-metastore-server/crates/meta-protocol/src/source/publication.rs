@@ -2498,6 +2498,9 @@ impl SourceIntent {
             (Self::PaimonReader(i), SourceOutcome::PaimonReader(o)) => i.digest()? == o.0 && o.1 != [0; 32],
             (Self::MaterializationIntervalPreparation(i),SourceOutcome::MaterializationIntervalPreparation(o))=>i.digest()?==*o,
             (Self::MaterializationModeChange(i),SourceOutcome::MaterializationModeChange(o))=>i.original.matches_outcome(o),
+            (Self::MaterializationReader(i), SourceOutcome::MaterializationReaderSelected(o)) => {
+                o.require()?;i.digest()?==o.intent_sha256
+            }
             (Self::MaterializationReader(i), SourceOutcome::MaterializationReader(o)) => {
                 i.digest()? == *o
             }
@@ -3103,6 +3106,7 @@ pub enum SourceOutcome {
     LanceBlobReadControl((Hash,Hash)),
     PaimonReader(([u8; 32], [u8; 32])),
     MaterializationReader([u8; 32]),
+    MaterializationReaderSelected(crate::source::materialization::ReaderAcquisition),
     MaterializationIntervalPreparation([u8;32]),
     MaterializationModeChange(crate::source::materialization::Outcome),
     EventPublication([u8; 32]),
@@ -3486,6 +3490,9 @@ impl SourceAuthorityReceipt {
             }
             SourceOutcome::MaterializationIntervalPreparation(d)=>{p.push(96);crate::source::session::require_hash(&d)?;p.extend(d);}
             SourceOutcome::MaterializationModeChange(ref o)=>{p.push(97);o.append(&mut p)?;}
+            SourceOutcome::MaterializationReaderSelected(ref o) => {
+                p.push(88);p.extend(o.intent_sha256);o.append_extension(&mut p)?;
+            }
             SourceOutcome::MaterializationReader(d) => {
                 p.push(88);
                 crate::source::session::require_hash(&d)?;
@@ -3824,7 +3831,8 @@ impl SourceAuthorityReceipt {
             100 => SourceOutcome::LanceOfficialBtree((hash(&mut r)?, hash(&mut r)?)),
             95 => SourceOutcome::LanceBlobReadControl((hash(&mut r)?,hash(&mut r)?)),
             91 => SourceOutcome::PaimonReader((hash(&mut r)?, hash(&mut r)?)),
-            88 => SourceOutcome::MaterializationReader(hash(&mut r)?),
+            88 => {let digest=hash(&mut r)?;if r.rest.is_empty(){SourceOutcome::MaterializationReader(digest)}
+                else{SourceOutcome::MaterializationReaderSelected(crate::source::materialization::ReaderAcquisition::read_extension(&mut r,digest)?)}},
             96=>SourceOutcome::MaterializationIntervalPreparation(hash(&mut r)?),
             97=>SourceOutcome::MaterializationModeChange(crate::source::materialization::Outcome::read(&mut r)?),
             38 => SourceOutcome::Materialization(crate::source::materialization::Outcome::read(
