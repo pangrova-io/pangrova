@@ -354,6 +354,7 @@ mod tests {
         ad.require_journal(&j).unwrap();
         let n = &w.proof_namespace;
         let new = NativeNameCustody {
+            last_promotion:None,confirmed_scope:Vec::new(),
             domain: NativeNameDomain {
                 exclusive_namespace_sha256: n.exclusive_namespace_sha256,
                 proof_root_uri: n.root_uri.clone(),
@@ -410,6 +411,7 @@ mod tests {
         assert!(custody.published.node(&custody.domain).unwrap().is_none());
         assert!(reserve_first_original(&j, &custody, &slot, id, at(6)).is_err());
         assert!(reserve_first_original(&staging, &new, &slot, id, at(6)).is_err());
+        super::super::native_control::check_first_original(staging.clone(), custody.clone());
         let mut foreign = slot;
         foreign.owner.write.commit_fingerprint = [59; 32];
         assert!(reserve_first_original(&j, &new, &foreign, id, at(5)).is_err());

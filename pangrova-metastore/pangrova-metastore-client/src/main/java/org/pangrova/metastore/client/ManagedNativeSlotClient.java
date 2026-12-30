@@ -1,0 +1,328 @@
+package org.pangrova.metastore.client;
+
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.*;
+
+import com.google.protobuf.ByteString;
+
+import io.grpc.*;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.ManagedFormatIntentCodec.*;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.*;
+
+import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.*;
+
+/** Original actor, admitted write and one immutable SDK target. A read is never a PUT grant. */
+@Internal
+public final class ManagedNativeSlotClient {
+    private static final int PACKET = 256 * 1024, ENVELOPE = PACKET + 8192;
+    private static final MethodDescriptor<
+                    ReadManagedIcebergCatalogRequest, ReadManagedIcebergCatalogResponse>
+            READ =
+                    MetaWireCodec.boundedResponse(
+                            SourceAuthorityServiceGrpc.getReadManagedIcebergCatalogMethod(),
+                            ReadManagedIcebergCatalogResponse.parser(),
+                            ENVELOPE);
+    private final Channel channel;
+    private final ReadRoute route;
+    private final String leaf;
+
+    ManagedNativeSlotClient(Channel channel, MetaRoute r, String localLeaf) {
+        this.channel = Objects.requireNonNull(channel);
+        route = MetaWireCodec.encodeRoute(r);
+        leaf = localLeaf;
+        if (!route.getScopeId()
+                .equals(ByteString.copyFromUtf8("system/security-source-publication/v1")))
+            throw bad();
+    }
+
+    @FunctionalInterface
+    public interface ProofPages {
+        byte[] read(TransferObject exact, int remainingBytes) throws IOException;
+    }
+
+    public enum Phase {
+        RESERVED,
+        STARTED,
+        ADMITTED,
+        ACKNOWLEDGED,
+        VERIFIED
+    }
+
+    public record Slot(
+            Address address,
+            String commitment,
+            TransferTarget target,
+            Phase phase,
+            Optional<RaftLogId> cut,
+            Optional<String> claim,
+            Optional<Instant> deadline,
+            Optional<TransferObject> original) {}
+
+    /**
+     * Page bytes are returned only to the signed writer; an observer receives an acknowledged
+     * object only.
+     */
+    public record Observation(
+            String journal,
+            String custody,
+            Actor actor, Actor peer,
+            boolean metadataObject,
+            ByteString path,
+            ByteString pageBytes,
+            Optional<Slot> slot,
+            Instant validThrough) {
+        /** Never substitutes for PKIX or hostname verification. Only the actual original peer is trusted. */
+        public javax.net.ssl.X509ExtendedTrustManager peerTrust(java.nio.file.Path roots){
+            try{return MetaPeerTrust.create(roots,peer.certificateSha256());}
+            catch(Exception e){throw new IllegalArgumentException("Invalid qualified native proof peer trust",e);}
+        }
+    }
+
+    private record Page(TransferObject object, byte[] raw) {}
+
+    public Observation read(
+            Write w,
+            ByteString admission,
+            TransferTarget target,
+            boolean observer,
+            ProofPages cold,
+            Instant end,
+            MetaCallDeadline flow)
+            throws IOException {
+        Objects.requireNonNull(cold);
+        if (admission.size() != 32) throw bad();
+        var pages = new ArrayList<Page>();
+        int budget = PACKET;
+        String j = null, c = null;
+        flow.limit(end);
+        for (int n = 0; n <= 32; n++) {
+            var raw = probe(w, admission, target, observer, j, c, pages);
+            if (raw.length > PACKET) throw bad();
+            var id = w.identity();
+            var req =
+                    ReadManagedIcebergCatalogRequest.newBuilder()
+                            .setRoute(route)
+                            .setTenant(id.tenant())
+                            .setPrincipal(w.principal())
+                            .setCatalog(id.catalog())
+                            .setAbsoluteDeadline(MetaWireCodec.encodeInstant(end))
+                            .setManagedNativeSlot(ByteString.copyFrom(raw))
+                            .build();
+            var reply = MetaClient.unary(channel, READ, req, ENVELOPE, flow);
+            var through =
+                    ManagedCatalogObservation.requireNativeSlot(
+                            route,
+                            reply,
+                            id.catalog(),
+                            id.deploymentIncarnation(),
+                            id.deploymentRevision(),
+                            end);
+            flow.limit(through);
+            var data = reply.getObservation().getManagedNativeSlot();
+            if (data.isEmpty() || data.size() > PACKET) throw bad();
+            try (var in = new DataInputStream(data.newInput())) {
+                if (in.readUnsignedByte() != 2
+                        || !java.security.MessageDigest.isEqual(
+                                bytes(in, 32), Sha256Digests.sha256().digest(raw))) throw bad();
+                String j2 = hash(in), c2 = hash(in);
+                var actor = new Actor(hash(in), hash(in), in.readLong());
+                var peer=new Actor(hash(in),hash(in),in.readLong());
+                if (actor.certificateSha256().equals(peer.certificateSha256())||actor.permanentProcessSha256().equals(peer.permanentProcessSha256())
+                        ||observer&&!w.owner().coordinatorCertificate().equals(peer.certificateSha256())||!leaf.equals(actor.certificateSha256())
+                        || !observer && !leaf.equals(w.owner().coordinatorCertificate())
+                        || j != null && (!j.equals(j2) || !c.equals(c2))) throw bad();
+                j = j2;
+                c = c2;
+                int which = in.readUnsignedByte();
+                if (which == 1) {
+                    var original = TransferObject.read(in);
+                    var r = original.revision();
+                    if (in.read() != -1
+                            || n == 32
+                            || r.sizeBytes() <= 0
+                            || r.sizeBytes() > budget
+                            || pages.stream().anyMatch(p -> p.object().equals(original))
+                            || !w.proofNamespace().providerScopeSha256().equals(r.scopeSha256()))
+                        throw bad();
+                    // Only exact versions that the server proved reachable under this job may be
+                    // read.
+                    flow.requireLive();
+                    byte[] actual = cold.read(original, budget);
+                    flow.requireLive();
+                    if (actual == null
+                            || actual.length != r.sizeBytes()
+                            || !Sha256Digests.sha256Hex(actual).equals(original.contentSha256()))
+                        throw bad();
+                    budget -= actual.length;
+                    pages.add(new Page(original, actual.clone()));
+                    continue;
+                }
+                ByteString path = ByteString.EMPTY, body = ByteString.EMPTY;
+                Optional<Slot> slot;
+                if (which == 2 && !observer) {
+                    int len = in.readUnsignedShort();
+                    if (len > 32768) throw bad();
+                    path = ByteString.copyFrom(bytes(in, len));
+                    int size = in.readInt();
+                    if (size <= 0 || size > PACKET / 2) throw bad();
+                    body = ByteString.copyFrom(bytes(in, size));
+                    int present = in.readUnsignedByte();
+                    if (present > 1) throw bad();
+                    slot = present == 0 ? Optional.empty() : Optional.of(slot(in));
+                    if (slot.isPresent()
+                            && (!(slot.get().address() instanceof GlobalNamePage g)
+                                    || !g.expectedGlobalCustodySha256().equals(c)
+                                    || slot.get().target().sizeBytes() != body.size()
+                                    || !slot.get()
+                                            .target()
+                                            .contentSha256()
+                                            .equals(Sha256Digests.sha256Hex(body.toByteArray()))))
+                        throw bad();
+                } else if (which == 3 || which == 4 && observer) {
+                    var found = slot(in);
+                    slot = Optional.of(found);
+                    if (which == 3
+                                    && (!(found.address() instanceof OriginalName)
+                                            || !found.target().equals(target))
+                            || which == 4
+                                    && (!(found.address() instanceof GlobalNamePage g)
+                                            || !g.expectedGlobalCustodySha256().equals(c))
+                            || observer && found.phase() != Phase.ACKNOWLEDGED) throw bad();
+                } else throw bad();
+                if (in.read() != -1) throw bad();
+                return new Observation(j, c, actor, peer, which == 3, path, body, slot, through);
+            }
+        }
+        throw bad();
+    }
+
+    static byte[] probe(
+            Write w,
+            ByteString a,
+            TransferTarget target,
+            boolean observer,
+            String j,
+            String c,
+            List<Page> pages) {
+        return encode(
+                out -> {
+                    out.writeByte(1);
+                    ManagedFormatIntentCodec.write(out, w);
+                    a.writeTo(out);
+                    out.writeByte(observer ? 1 : 0);
+                    out.write(target.canonicalBytes(Long.MAX_VALUE));
+                    if (j == null) {
+                        if (c != null || !pages.isEmpty()) throw bad();
+                        out.writeByte(0);
+                    } else {
+                        out.writeByte(1);
+                        out.write(digestBytes(j));
+                        out.write(digestBytes(c));
+                    }
+                    out.writeByte(pages.size());
+                    for (var page : pages) {
+                        page.object.encodeTo(out);
+                        out.write(page.raw);
+                    }
+                });
+    }
+
+    private static Slot slot(DataInputStream in) throws IOException {
+        int length = in.readUnsignedShort();
+        if (length < 17 || length > 17000) throw bad();
+        Address address;
+        try (var r = new DataInputStream(new ByteArrayInputStream(bytes(in, length)))) {
+            int tag = r.readUnsignedByte();
+            var id = new UUID(r.readLong(), r.readLong());
+            address =
+                    switch (tag) {
+                        case 1 ->
+                                new OriginalName(
+                                        id,
+                                        hash(r),
+                                        ByteString.copyFrom(bytes(r, 32 + 2 * 256 * 32)));
+                        case 3 -> new GlobalNamePage(id, hash(r));
+                        default -> throw bad();
+                    };
+            if (r.read() != -1) throw bad();
+        }
+        String expected = hash(in);
+        int tag = in.readUnsignedByte();
+        StorageType type =
+                switch (tag) {
+                    case 1 -> StorageType.S3;
+                    case 2 -> StorageType.OSS;
+                    default -> throw bad();
+                };
+        String scope = hash(in);
+        int n = in.readUnsignedShort();
+        if (n <= 0 || n > 1024) throw bad();
+        String key =
+                StandardCharsets.UTF_8
+                        .newDecoder()
+                        .decode(ByteBuffer.wrap(bytes(in, n)))
+                        .toString();
+        var target = new TransferTarget(type, scope, key, in.readLong(), hash(in));
+        int index = in.readUnsignedByte();
+        if (index < 1 || index > 5) throw bad();
+        var phase = Phase.values()[index - 1];
+        RaftLogId cut = null;
+        String claim = null;
+        Instant deadline = null;
+        TransferObject original = null;
+        if (phase == Phase.STARTED || phase == Phase.ADMITTED) {
+            cut =
+                    RaftLogId.newBuilder()
+                            .setTerm(in.readLong())
+                            .setNodeId(in.readLong())
+                            .setIndex(in.readLong())
+                            .build();
+            if (cut.getIndex() <= 0 || cut.getTerm() <= 0 || cut.getNodeId() <= 0) throw bad();
+            claim = hash(in);
+            if (phase == Phase.STARTED) {
+                long seconds = in.readLong();
+                int nanos = in.readInt();
+                if (nanos < 0 || nanos >= 1000000000 || nanos % 1000 != 0) throw bad();
+                deadline = Instant.ofEpochSecond(seconds, nanos);
+            }
+        } else if (phase == Phase.ACKNOWLEDGED || phase == Phase.VERIFIED) {
+            original = TransferObject.read(in);
+            target.requireMatches(original, Long.MAX_VALUE);
+        }
+        return new Slot(
+                address,
+                expected,
+                target,
+                phase,
+                Optional.ofNullable(cut),
+                Optional.ofNullable(claim),
+                Optional.ofNullable(deadline),
+                Optional.ofNullable(original));
+    }
+
+    private static byte[] bytes(DataInputStream in, int size) throws IOException {
+        byte[] raw = in.readNBytes(size);
+        if (raw.length != size) throw new EOFException();
+        return raw;
+    }
+
+    private static String hash(DataInputStream in) throws IOException {
+        String value = HexFormat.of().formatHex(bytes(in, 32));
+        if (value.equals("00".repeat(32))) throw bad();
+        return value;
+    }
+
+    private static IllegalArgumentException bad() {
+        return new IllegalArgumentException(
+                "Changed or unavailable original native slot observation");
+    }
+}

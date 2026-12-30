@@ -17,7 +17,8 @@ public final class MetaPrivateObjectRouteSettings {
         CATALOG_CONFIG_PROVIDER("meta.catalog-config-provider.storage."),
         SOURCE_FRAME_PROVIDER("meta.source-frame-provider.storage."),
         QUERY_JOURNAL_PROVIDER("meta.query-journal-provider.storage."),
-        NATIVE_PROOF_READER("meta.native-proof-reader.storage.");
+        NATIVE_PROOF_READER("meta.native-proof-reader.storage."),
+        NATIVE_PROOF_WRITER("meta.native-proof-writer.storage.");
 
         private final String prefix;
 

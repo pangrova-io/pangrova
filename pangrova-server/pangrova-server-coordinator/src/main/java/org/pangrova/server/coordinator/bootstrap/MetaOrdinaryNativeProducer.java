@@ -18,7 +18,9 @@ import java.util.HexFormat;
 final class MetaOrdinaryNativeProducer {
     private MetaOrdinaryNativeProducer() {}
 
-    static void admit(
+    record Pending(ManagedFormatIntentCodec.Write write,com.google.protobuf.ByteString originalOperation){}
+
+    static Pending admit(
             MetaOrdinaryIcebergCommit source,
             MetaWriteJournal.Selected selected,
             WriteCommitEntry entry,
@@ -67,9 +69,10 @@ final class MetaOrdinaryNativeProducer {
                         HexFormat.of().formatHex(fragments.digest()),
                         Sha256Digests.sha256Hex(entry.writeOutputBinding()));
         var action = proof.pending();
+        var operation=ManagedFormatIntentCodec.ordinaryOperation(w,action);
         var call =
                 writes.originalManagedFormat(
-                        w, action, ManagedFormatIntentCodec.ordinaryOperation(w, action), deadline);
+                        w, action, operation, deadline);
         current.run();
         var ack = writes.mutate(call, flow);
         var known =
@@ -90,5 +93,6 @@ final class MetaOrdinaryNativeProducer {
             throw new IOException(
                     "Original native admission is unconfirmed; no SDK metadata can be submitted");
         current.run();
+        return new Pending(w,operation);
     }
 }

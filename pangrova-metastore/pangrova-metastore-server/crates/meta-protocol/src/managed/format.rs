@@ -5,6 +5,10 @@
 mod iceberg;
 mod membership_archive;
 mod ordinary_admit;
+mod native_control;
+mod native_probe;
+pub use native_probe::ManagedNativeSlotQuery;
+pub use native_control::{NativeSlotControl, NativeControlStep, SelectedNativePages, native_effect_operation};
 pub use ordinary_admit::{OrdinaryNativeAdmission,OrdinaryNativeRequest,OrdinaryNativeQuery,reserve_first_original};
 mod private_materialization_admit;
 pub use private_materialization_admit::{PrivateNativeAdmission,PrivateNativeRequest,PrivateNativeQuery,PrivateNativeObservation,private_native_declaration};
@@ -2309,6 +2313,8 @@ pub enum ManagedFormatAction {
     Publish { expected_preparation_sha256: Hash },
     AbortNeverDispatched { expected_journal_sha256: Hash },
     SlotEffect(crate::managed::slots::effects::NativeSlotEffectIntent),
+    Control(Box<NativeSlotControl>),
+    BoundEffect { original_admission: Hash, effect:Box<crate::managed::slots::effects::NativeSlotEffectIntent> },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedFormatIntent {
@@ -2324,6 +2330,8 @@ impl ManagedFormatIntent {
             ManagedFormatAction::Publish { .. } => 2,
             ManagedFormatAction::AbortNeverDispatched { .. } => 3,
             ManagedFormatAction::SlotEffect(effect) => effect.tag(),
+            ManagedFormatAction::Control(_) => 5,
+            ManagedFormatAction::BoundEffect{effect,..} => effect.tag(),
         }
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -2343,6 +2351,10 @@ impl ManagedFormatIntent {
                 p.extend(h);
             }
             ManagedFormatAction::SlotEffect(effect) => effect.append(p)?,
+            ManagedFormatAction::Control(c)=>c.append(p)?,
+            ManagedFormatAction::BoundEffect{original_admission,effect}=>{
+                nonzero(original_admission)?;p.push(0xa5);p.extend(original_admission);effect.append(p)?;
+            },
         }
         Ok(())
     }
@@ -2357,6 +2369,10 @@ impl ManagedFormatIntent {
             },
             3 => ManagedFormatAction::AbortNeverDispatched {
                 expected_journal_sha256: hash(r)?,
+            },
+            5 => ManagedFormatAction::Control(Box::new(NativeSlotControl::read(r)?)),
+            tag @ (6 | 7) if r.rest.first()==Some(&0xa5) =>{
+                r.u8()?; ManagedFormatAction::BoundEffect{original_admission:hash(r)?,effect:Box::new(crate::managed::slots::effects::NativeSlotEffectIntent::read(r,tag)?)}
             },
             tag @ (6 | 7) => ManagedFormatAction::SlotEffect(
                 crate::managed::slots::effects::NativeSlotEffectIntent::read(r, tag)?,

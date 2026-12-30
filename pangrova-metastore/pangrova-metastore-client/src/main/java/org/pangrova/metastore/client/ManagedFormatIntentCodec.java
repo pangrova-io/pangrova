@@ -108,8 +108,48 @@ public final class ManagedFormatIntentCodec {
         }
     }
 
-    public sealed interface Action permits Admit, AdmitOrdinary, AdmitMaterialization, Publish, AbortNeverDispatched, SlotEffect {
+    public sealed interface Action permits Admit, AdmitOrdinary, AdmitMaterialization, Publish, AbortNeverDispatched, SlotEffect, NativeControl, BoundEffect {
         int tag();
+    }
+
+    /** Only the currently signed original actor can use these private native steps. */
+    public sealed interface Step permits ReserveNamePage, StartSlot, VerifySlot, ConfirmNamePage {}
+    public record ReserveNamePage(ByteString path) implements Step { public ReserveNamePage { path=boundedPath(path); } }
+    public record ConfirmNamePage(ByteString path) implements Step { public ConfirmNamePage { path=boundedPath(path); } }
+    private static ByteString boundedPath(ByteString path){if(path==null||path.size()>32768)throw invalid();return MetaWireCodec.snapshot(path);}
+    public record StartSlot(Address address,String expectedSlot,Instant deadline) implements Step{
+        public StartSlot{Objects.requireNonNull(address);digestBytes(expectedSlot);Objects.requireNonNull(deadline);if(deadline.getNano()%1000!=0)throw invalid();}
+    }
+    public record VerifySlot(Address address,String expectedSlot,TransferObject original,String readSha256) implements Step {
+        public VerifySlot{Objects.requireNonNull(address);digestBytes(expectedSlot);Objects.requireNonNull(original);if(!original.contentSha256().equals(readSha256))throw invalid();}
+    }
+    public record NativeControl(String expectedJournal,String expectedCustody, Actor actor,Step step) implements Action {
+        public NativeControl{digestBytes(expectedJournal);digestBytes(expectedCustody);Objects.requireNonNull(actor);Objects.requireNonNull(step);}
+        public int tag(){return 5;}
+        byte[] body(){return encode(out->{
+            out.write(digestBytes(expectedJournal));out.write(digestBytes(expectedCustody));out.write(digestBytes(actor.certificateSha256()));
+            out.write(digestBytes(actor.permanentProcessSha256()));out.writeLong(actor.enrollmentRevision());
+            if(step instanceof ReserveNamePage pg){out.writeByte(1);out.writeShort(pg.path().size());pg.path().writeTo(out);}
+            else if(step instanceof ConfirmNamePage pg){out.writeByte(4);out.writeShort(pg.path().size());pg.path().writeTo(out);}
+            else if(step instanceof StartSlot start){out.writeByte(2);writeAddress(out,start.address());out.write(digestBytes(start.expectedSlot()));
+                out.writeLong(start.deadline().getEpochSecond());out.writeInt(start.deadline().getNano());}
+            else if(step instanceof VerifySlot verify){out.writeByte(3);writeAddress(out,verify.address());out.write(digestBytes(verify.expectedSlot()));
+                verify.original().encodeTo(out);out.write(digestBytes(verify.readSha256()));}
+        });}
+    }
+    /** Generic effect records remain non-authoritative. This form additionally names
+     * the one accepted SQL REDO or private materialization admission in the current journal. */
+    public record BoundEffect(String originalAdmission, SlotEffect slot) implements Action {
+        public BoundEffect{digestBytes(originalAdmission);Objects.requireNonNull(slot);}
+        public int tag(){return slot.tag();}
+    }
+    public static ByteString nativeOperation(Write w,Action action){
+        byte[] commitment=SourceCatalogIntentCodec.hash(ascii("PANGROVA-META-ORIGINAL-NATIVE-WRITE-V17\0"),encode(out->write(out,w)));
+        if(action instanceof NativeControl c)return ByteString.copyFrom(SourceCatalogIntentCodec.hash(ascii("PANGROVA-META-NATIVE-SLOT-CONTROL-V17\0"),
+                encode(out->{out.write(commitment);out.write(c.body());})));
+        if(action instanceof BoundEffect b)return ByteString.copyFrom(SourceCatalogIntentCodec.hash(ascii("PANGROVA-META-NATIVE-SLOT-EFFECT-V17\0"),
+                encode(out->{out.write(commitment);out.write(digestBytes(b.originalAdmission()));out.writeByte(b.tag());writeEffect(out,b.slot());})));
+        throw invalid();
     }
 
     public record Admit() implements Action {
@@ -402,6 +442,7 @@ public final class ManagedFormatIntentCodec {
 
     /** Encode one exact original managed native action, not an I/O grant. */
     public static EncodedIntent original(Write write, Action action, ByteString operation, Instant deadline) {
+        if((action instanceof NativeControl || action instanceof BoundEffect) && !nativeOperation(write,action).equals(operation))throw invalid();
         if (action instanceof AdmitOrdinary ordinary && !ordinaryOperation(write,ordinary).equals(operation)) throw invalid();
         if(action instanceof AdmitMaterialization privateWrite&&!privateMaterializationOperation(write,privateWrite).equals(operation))throw invalid();
         return SourcePublicationIntentCodec.command(
@@ -416,13 +457,15 @@ public final class ManagedFormatIntentCodec {
                         out.write(digestBytes(publish.expectedPreparationSha256()));
                     } else if (action instanceof AbortNeverDispatched abort) {
                         out.write(digestBytes(abort.expectedJournalSha256()));
+                    } else if(action instanceof NativeControl control){out.write(control.body());
+                    } else if(action instanceof BoundEffect b){out.writeByte(0xa5);out.write(digestBytes(b.originalAdmission()));writeEffect(out,b.slot());
                     } else if (action instanceof SlotEffect slot) {
                         writeEffect(out, slot);
                     }
                 }), deadline);
     }
 
-    private static void write(DataOutputStream out, Write write) throws IOException {
+    static void write(DataOutputStream out, Write write) throws IOException {
         out.writeByte(write.format().tag());
         var identity = write.identity();
         for (String part : List.of(identity.tenant(), identity.catalog(), identity.schema(), identity.table())) {
@@ -458,8 +501,7 @@ public final class ManagedFormatIntentCodec {
         out.writeLong(write.baseHeadRevision());
     }
 
-    private static void writeEffect(DataOutputStream out, SlotEffect slot) throws IOException {
-        var address = slot.address();
+    static void writeAddress(DataOutputStream out, Address address) throws IOException {
         out.writeByte(address instanceof OriginalName ? 1 : address instanceof WriteCheckpoint ? 2 : address instanceof IcebergMembershipArchive ? 4 : GLOBAL_NAME_PAGE);
         uuid(out, address.reservation());
         if (address instanceof OriginalName name) {
@@ -470,6 +512,9 @@ public final class ManagedFormatIntentCodec {
         } else if (address instanceof GlobalNamePage page) {
             out.write(digestBytes(page.expectedGlobalCustodySha256()));
         }
+    }
+    private static void writeEffect(DataOutputStream out, SlotEffect slot) throws IOException {
+        writeAddress(out,slot.address());
         out.write(digestBytes(slot.expectedJournalSha256()));
         out.write(digestBytes(slot.expectedSlotSha256()));
         var effect = slot.effect();

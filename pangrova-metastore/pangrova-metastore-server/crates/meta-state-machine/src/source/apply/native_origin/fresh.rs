@@ -156,6 +156,7 @@ impl Transition<'_> {
         let custody_root_sha256 = published.commitment(&domain).map_err(err)?;
         let row = SourceCell::NativeNameCustody(Box::new(
             meta_protocol::managed::names::NativeNameCustody {
+                last_promotion:None,confirmed_scope:Vec::new(),
                 domain,
                 original_origin: origin.original.clone(),
                 published,

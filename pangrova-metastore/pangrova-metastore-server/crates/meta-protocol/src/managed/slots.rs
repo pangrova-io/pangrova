@@ -15,7 +15,7 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 pub mod effects;
-const MAX_OBJECT_BYTES: u64 = i64::MAX as u64;
+pub(super) const MAX_OBJECT_BYTES: u64 = i64::MAX as u64;
 pub const MAX_ACTIVE_WINDOW_SLOTS: usize = 128;
 pub const MAX_ACTIVE_WINDOW_BYTES: usize = 768 * 1024;
 fn hash(r: &mut Cursor<'_>) -> Result<Hash, CodecError> {
@@ -338,7 +338,7 @@ impl NativeSlotPlan {
         self.require_write(write)?;
         self.structural_commitment()
     }
-    fn require_original_structural(&self, original: &ImmutableObjectRef) -> Result<(), CodecError> {
+    pub(super) fn require_original_structural(&self, original: &ImmutableObjectRef) -> Result<(), CodecError> {
         self.append_structural(&mut Vec::new())?;
         original.validate_native_slot(MAX_OBJECT_BYTES)?;
         if original.provider != self.target.provider

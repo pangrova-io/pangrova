@@ -48,6 +48,7 @@ pub use apply::lance_namespace::read_lance_namespace;
 pub use apply::lance_declaration::{read_lance_blob_acceptance, read_lance_declaration, read_lance_preplan};
 pub use apply::training::read_training_dataset;
 pub use apply::ordinary_native::read_ordinary_native_original;
+pub use apply::native_slot::read_managed_native_slot;
 pub use apply::refresh::native_admit::read_private_native_original;
 pub use apply::iceberg_append::{read_ordinary_iceberg_append,read_ordinary_iceberg_preparation};
 pub use apply::native_origin::read_native_origin_observation;
@@ -815,6 +816,8 @@ pub(crate) fn stage_source_authority(
     if mutation.entered_now {
         if matches!(cmd.intent, SourceIntent::IcebergCreateSeed(_)) {
             Ok(TypedResponse::IcebergCreateSeedEntered {receipt: mutation.receipt})
+        } else if matches!(&cmd.intent, SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::BoundEffect{effect,..} if effect.tag()==6)){
+            Ok(TypedResponse::NativeProviderEntered {receipt:mutation.receipt})
         } else if matches!(cmd.intent, SourceIntent::OrdinaryIcebergAppend(_)) {
             Ok(TypedResponse::OrdinaryIcebergAppendEntered {receipt: mutation.receipt})
         } else if matches!(cmd.intent, SourceIntent::LanceBlobReadControl(_)) {

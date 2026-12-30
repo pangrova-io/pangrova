@@ -247,6 +247,11 @@ public final class MetaClient implements AutoCloseable {
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
+    ManagedNativeSlotClient nativeSlots(MetaRoute route){
+        requireRoute(route);
+        return new ManagedNativeSlotClient(selected.channel(),route, java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
+    }
+
     OrdinaryIcebergAppendClient icebergAppends(MetaRoute route) {
         requireRoute(route);
         return new OrdinaryIcebergAppendClient(selected.channel(), route,

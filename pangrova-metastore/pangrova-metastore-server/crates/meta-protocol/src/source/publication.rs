@@ -1929,6 +1929,7 @@ impl SourceIntent {
         match self {
             Self::QualifyNativeProofPolicy(i) if i.inspection_operation().is_ok_and(|v|v.is_some()) || i.fresh_install_operation().is_ok_and(|v|v.is_some()) => Ok(()),
             Self::ManagedFormat(i) if matches!(&i.action,crate::managed::format::ManagedFormatAction::AdmitOrdinary(_))=>Ok(()),
+            Self::ManagedFormat(i) if matches!(&i.action,crate::managed::format::ManagedFormatAction::Control(_)|crate::managed::format::ManagedFormatAction::BoundEffect{..})=>Ok(()),
             Self::ManagedFormat(i) if matches!(&i.action,crate::managed::format::ManagedFormatAction::AdmitMaterialization(_))=>Ok(()),
             Self::ManagedFormat(_)
             | Self::QualifyNativeProofPolicy(_)
@@ -2401,7 +2402,7 @@ impl SourceIntent {
                     && effect_state_sha256.is_some()
                         == matches!(
                             &i.action,
-                            crate::managed::format::ManagedFormatAction::SlotEffect(_)
+                            crate::managed::format::ManagedFormatAction::SlotEffect(_)|crate::managed::format::ManagedFormatAction::BoundEffect{..}
                         )
             }
             (
@@ -2598,6 +2599,8 @@ impl SourceIntent {
                 Some(i.owner.coordinator_enrollment_revision),
             ),
             Self::ManagedFormat(i) => match &i.action {
+                crate::managed::format::ManagedFormatAction::Control(c)=>(Role::Coordinator,c.actor.certificate_sha256,Some(c.actor.enrollment_revision)),
+                crate::managed::format::ManagedFormatAction::BoundEffect{effect,..}=>(Role::Coordinator,effect.provider().certificate_sha256,Some(effect.provider().enrollment_revision)),
                 crate::managed::format::ManagedFormatAction::SlotEffect(e) => (
                     Role::Coordinator,
                     e.provider().certificate_sha256,
@@ -2829,6 +2832,8 @@ impl SourceAuthorityCommand {
             SourceIntent::IcebergCreateSeed(i) => Some(i.operation_id()?.to_vec()),
             SourceIntent::ManagedFormat(i)=>match &i.action{
                 crate::managed::format::ManagedFormatAction::AdmitOrdinary(o)=>Some(o.operation(&i.write)?.to_vec()),
+                crate::managed::format::ManagedFormatAction::Control(c)=>Some(c.operation(&i.write)?.to_vec()),
+                crate::managed::format::ManagedFormatAction::BoundEffect{original_admission,effect}=>Some(crate::managed::format::native_effect_operation(*original_admission,effect,&i.write)?.to_vec()),
                 crate::managed::format::ManagedFormatAction::AdmitMaterialization(o)=>Some(o.operation(&i.write)?.to_vec()),
                 _=>None,
             },
@@ -3289,7 +3294,7 @@ impl SourceAuthorityReceipt {
                 effect_state_sha256,
             } => {
                 let slot = matches!(action, 6 | 7);
-                if !slot && !(1..=4).contains(&action) && action!=8 || slot != effect_state_sha256.is_some() {
+                if !slot && !(1..=5).contains(&action) && action!=8 || slot != effect_state_sha256.is_some() {
                     return Err(CodecError::Kind);
                 }
                 nonzero(&journal_sha256)?;

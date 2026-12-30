@@ -1343,6 +1343,8 @@ message ReadManagedIcebergCatalogRequest {
     bytes ordinary_iceberg_preparation = 15;
     // Same enrolled foreground producer and original committed REDO only; not an I/O grant.
     bytes ordinary_native_original = 16;
+    // Original slot metadata for the exact active journal, qualified producer or independent observer.
+    bytes managed_native_slot = 18;
     // Same frozen private materialization writer and its original committed REDO; no ordinary mutation grant.
     bytes materialization_native_original = 17;
   }
@@ -1488,6 +1490,7 @@ message ManagedIcebergCatalogObservation {
   optional bytes ordinary_iceberg_append = 14;
   optional bytes ordinary_iceberg_preparation = 15;
   optional bytes ordinary_native_original = 16;
+  optional bytes managed_native_slot = 18;
   optional bytes materialization_native_original = 17;
 }
 

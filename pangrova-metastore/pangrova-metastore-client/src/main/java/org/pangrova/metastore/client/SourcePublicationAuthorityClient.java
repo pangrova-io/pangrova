@@ -299,7 +299,8 @@ public final class SourcePublicationAuthorityClient {
                 new NativeFormatReceipt(
                         write.format(),
                         action.tag(),
-                        action instanceof ManagedFormatIntentCodec.SlotEffect));
+                        action instanceof ManagedFormatIntentCodec.SlotEffect || action instanceof ManagedFormatIntentCodec.BoundEffect,
+                        action instanceof ManagedFormatIntentCodec.BoundEffect && action.tag()==6));
     }
 
     /** Freeze one bounded managed native catalog pointer/binding action. */
@@ -378,7 +379,7 @@ public final class SourcePublicationAuthorityClient {
     private record NativeInspectionReceipt(ByteString operation) implements NativeReceipt {}
 
     private record NativeFormatReceipt(
-            ManagedFormatIntentCodec.Format format, int action, boolean effect)
+            ManagedFormatIntentCodec.Format format, int action, boolean effect, boolean freshProvider)
             implements NativeReceipt {}
 
     private record NativePolicyReceipt(String policySha256, String exclusiveNamespaceSha256)
@@ -735,7 +736,9 @@ public final class SourcePublicationAuthorityClient {
                         original.task != null
                                 && original.task.mayEnterIo()
                                 && result.getEntered().getKind() == expectedKind;
-                if (!(stageEntered || taskEntered) || !result.getEntered().hasReceipt()) {
+                boolean nativeProviderEntered = original.nativeFormat instanceof NativeFormatReceipt f && f.freshProvider()
+                        && result.getEntered().getKind() == SourceAuthorityEntered.Kind.NATIVE_PROVIDER;
+                if (!(stageEntered || taskEntered || nativeProviderEntered) || !result.getEntered().hasReceipt()) {
                     throw invalid("Unexpected original source entry");
                 }
                 var receipt = requireReceipt(original, result.getEntered().getReceipt());

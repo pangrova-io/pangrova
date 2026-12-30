@@ -23,6 +23,7 @@ pub(super) mod generated;
 pub(super) mod iceberg_seed;
 pub(super) mod iceberg_append;
 pub(super) mod ordinary_native;
+pub(super) mod native_slot;
 pub(super) mod native_origin;
 pub(super) mod index_publication;
 pub(super) mod index_build;
@@ -266,6 +267,9 @@ impl Transition<'_> {
             SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::AdmitMaterialization(_))=>{
                 let meta_protocol::managed::format::ManagedFormatAction::AdmitMaterialization(o)=&i.action else{return Err(PlanError::Denied);};
                 self.admit_private_native(selected,i,o)
+            }
+            SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::Control(_)|meta_protocol::managed::format::ManagedFormatAction::BoundEffect{..})=>{
+                self.native_slot_control(selected,i)
             }
             SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::AdmitOrdinary(_))=>{
                 let meta_protocol::managed::format::ManagedFormatAction::AdmitOrdinary(o)=&i.action else{return Err(PlanError::Denied);};

@@ -58,3 +58,28 @@ owner, path style, exact encryption settings, and the observer's own credentials
 **Do not copy the producer's credential into an observer route.** The observer
 checks the actual AWS controls and immutable versions before attesting; arbitrary
 prefixes or an S3-compatible server are not substitutes.
+
+## Runtime roles for Native SDK slot verification
+
+Configure these only after the original signed qualification has been installed.
+The writer and observer must be different enrolled Coordinator processes with
+the original, separately qualified identities. Both use the existing private
+mTLS transport, CA and service authentication. The observer must have its
+private file-control listener and signed roster configured at startup.
+
+* **Writer:** set `meta.native-slot-peer.role=writer`, provide its explicitly
+  authorized `meta.native-proof-writer.storage.*` route, and set
+  `meta.native-slot-peer.observer-url` to the single fixed
+  `https://<observer-host>:<private-port>/v1/task/managed-native-slot/verify`.
+  Do not put data-read aliases or observer credentials on this role.
+* **Observer:** set `meta.native-slot-peer.role=observer`, provide the original
+  read-only `meta.native-proof-reader.storage.*`, and list the 1–8 qualified
+  data-route aliases in `meta.native-slot-peer.data-aliases` (comma-separated).
+  Use the same independently authorized `meta.native-fresh-observer.data.<alias>.storage.*`
+  routes described above. Do not configure a writer route or observer URL here.
+
+This endpoint is a notification, not an authorization service. No credential,
+provider reply or caller-selected URL is carried in its body. The publisher
+rereads Meta for the exact independently verified immutable object. A lost HTTP
+response never authorizes a second PUT. Leaving runtime roles unconfigured
+does not enable native publication or register an observer.

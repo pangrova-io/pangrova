@@ -13,13 +13,24 @@ final class ManagedCatalogObservation {
 
     static Instant require(ReadRoute route, ReadManagedIcebergCatalogResponse response, String catalog,
             String incarnation, long catalogRevision, Instant deadline) {
-        if(response.hasObservation()&&response.getObservation().hasMaterializationNativeOriginal())
+        if(response.hasObservation()&&(response.getObservation().hasMaterializationNativeOriginal()||response.getObservation().hasManagedNativeSlot()))
             throw invalid("Foreign private materialization REDO observation");
+        return requireIdentity(route,response,catalog,incarnation,catalogRevision,deadline);
+    }
+
+    static Instant requireNativeSlot(ReadRoute route,ReadManagedIcebergCatalogResponse response,String catalog,
+            String incarnation,long catalogRevision,Instant deadline){
+        var v=response.getObservation();
+        if(!response.hasObservation()||!v.getPresent()||!v.hasManagedNativeSlot()||v.hasMaterializationNativeOriginal()
+                ||v.hasOrdinaryNativeOriginal()||v.hasOrdinaryIcebergAppend()||v.hasOrdinaryIcebergPreparation()
+                ||v.hasPaimonSchema()||v.hasVisibleTables()||v.hasVisibleNamespaces()||v.getTablesCount()!=0||v.getNamespacesCount()!=0)
+            throw invalid("Foreign or mixed native slot observation");
         return requireIdentity(route,response,catalog,incarnation,catalogRevision,deadline);
     }
 
     static Instant requirePrivate(ReadRoute route,ReadManagedIcebergCatalogResponse response,String catalog,
             String incarnation,long catalogRevision,Instant deadline){
+        if(response.hasObservation()&&response.getObservation().hasManagedNativeSlot())throw invalid("Foreign native slot observation");
         if(!response.hasObservation())throw invalid("Missing private materialization REDO observation");
         var value=response.getObservation();
         if(!value.getPresent()||!value.hasMaterializationNativeOriginal()||value.hasOrdinaryNativeOriginal()

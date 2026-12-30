@@ -131,9 +131,10 @@ final class HttpBootstrap {
                                 coordinatorBootstrap.generationMultipart(),
                                 coordinatorBootstrap.externalIcebergProof());
                         // Only an explicit separate observer role is exposed on the existing mTLS listener.
-                        return roster.indexReferenceObserver()
+                        var original=roster.indexReferenceObserver()
                                 ? control.withIndexReferenceObserver(coordinatorBootstrap.indexSnapshotReferenceObserver())
                                 : control;
+                        return coordinatorBootstrap.nativeSlotObserver().map(original::withManagedNativeObserver).orElse(original);
                     }));
             httpServer.bind();
             return httpServer.getPort();

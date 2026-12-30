@@ -81,6 +81,16 @@ public final class CoordinatorBootstrap {
     private ObjectStoreAccessorProvider metaCatalogConfigAccessor;
     private ObjectLocation metaSourceFrameLocation;
     private ObjectStoreAccessorProvider metaSourceFrameAccessor;
+    private MetaNativeSlotDeployment.Settings nativeSlotRole;
+    void configureNativeSlots(MetaNativeSlotDeployment.Settings settings){
+        if(!lifecycle.canConfigureStartup()||nativeSlotRole!=null || config.shuffleTlsConfig()==null
+                ||config.internalAuthSecret()==null||config.internalAuthSecret().isBlank()
+                ||(!settings.writer() && config.transport().fileCustodyPeerRoster().isEmpty()))throw new IllegalStateException("Native proof roles require explicit private mTLS provisioning");
+        nativeSlotRole=java.util.Objects.requireNonNull(settings);
+    }
+    java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ManagedNativeSlotResource.Verify> nativeSlotObserver(){
+        return metaRuntime.nativeSlotObserver();
+    }
     private ObjectLocation nativeProofReadLocation;
     private ObjectStoreAccessorProvider nativeProofReadAccessor;
     private MetaSqlSessionSettings metaSqlSessionSettings;
@@ -519,6 +529,7 @@ public final class CoordinatorBootstrap {
 
     private void startQueryAndHttp(MetaStartup meta) {
         metaRuntime = openMetaRuntime(meta);
+        if(nativeSlotRole!=null)metaRuntime.installNativeSlots(nativeSlotRole,config.shuffleTlsConfig(),config.internalAuthSecret());
         ha = new HighAvailabilityBootstrap(config, executionAuthority, metaRuntime, observability.metricsProvider());
         startCatalogs(meta);
         if (config.indexingEnabled() && config.role().isMaintenance()) {

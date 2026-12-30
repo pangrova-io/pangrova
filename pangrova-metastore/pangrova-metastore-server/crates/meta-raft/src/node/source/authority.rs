@@ -928,6 +928,21 @@ impl RunningGroup {
             .await
     }
 
+    pub async fn read_managed_native_slot(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::managed::format::ManagedNativeSlotQuery,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::managed::iceberg::OrdinaryAppendObservation>,
+        ReadFailure,
+    > {
+        authority::read_managed_native_slot(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
     pub async fn read_private_native_original(&self,route:MetaScopeRoute,
         query:meta_protocol::managed::format::PrivateNativeQuery,tenant:String,principal:String,catalog:String,
         certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)

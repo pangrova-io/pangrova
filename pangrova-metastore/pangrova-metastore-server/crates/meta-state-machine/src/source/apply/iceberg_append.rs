@@ -126,61 +126,20 @@ pub(in crate::source) fn authorize_transfer(
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
-    let OriginalAction::Ack(proof) = &i.action else {
-        let auth=authorize(selected, &i.slot.owner, route, now, provider)?;
-        if auth.is_none(){return Ok(None);}
-        let owner=&i.slot.owner.write.owner; let g=selected.generation;
-        let Some((rev,SourceCell::ManagedFormatJournal(j)))=selected.table_cell::<SourceCell>(published::original_journal_key(g,&owner.execution_id).map_err(err)?)? else{return Ok(None);};
-        let Some((original,SourceCell::OrdinaryNativeAdmission(a)))=selected.table_cell::<SourceCell>(published::ordinary_native_admission_key(g,&owner.execution_id).map_err(err)?)? else{return Ok(None);};
-        if rev!=j.current_applied().index || original!=j.created.index || a.request.owner!=i.slot.owner || a.require_journal(&j).is_err() || selected.exhausted{return Ok(None);}
-        use meta_protocol::managed::{format::ManagedFormatJournalPhase,slots::{NativeSlotKind,NativeSlotPhase}};
-        let ok=match (&j.phase,&i.action){
-            (ManagedFormatJournalPhase::PendingNeverDispatched,OriginalAction::Reserve)=>true,
-            (ManagedFormatJournalPhase::Staging{window,..},action)=>{
-                let Some(original)=window.active.iter().find(|n|n.plan.kind==NativeSlotKind::IcebergOriginal&&n.plan.target==i.slot.target) else{return Ok(None);};
-                // A real provider admission or independent verification is mandatory; a name
-                // reservation, original account inspection or caller assertion alone cannot PUT.
-                match (action,&original.phase){
-                    (OriginalAction::Reserve,_)=>true,
-                    (OriginalAction::Start,NativeSlotPhase::Admitted(_))=>true,
-                    (OriginalAction::Verify(proof), NativeSlotPhase::Verified(v))=>v.ack.original==proof.revision,
-                    _=>false,
-                }
-            }
-            _=>false,
-        };
-        if !ok{return Ok(None);}
-        return Ok(auth);
-    };
-    let g = selected.generation;
-    let Some((rev, SourceCell::OrdinaryIcebergAppendSlot(s))) =
-        selected.table_cell::<SourceCell>(i.slot.key(g).map_err(err)?)?
-    else {
-        return Ok(None);
-    };
-    if s.slot != i.slot
-        || s.last().index != rev
-        || selected.table_cell::<SourceCell>(i.slot.claim_key(g).map_err(err)?)?
-            != Some((
-                s.reserved.index,
-                SourceCell::OrdinaryIcebergAppendClaim(Box::new(i.slot.clone())),
-            ))
-    {
-        return Ok(None);
-    }
-    let ok = match &s.phase {
-        FrameTransferPhase::Started { start_sha256 } => *start_sha256 == proof.start_sha256,
-        FrameTransferPhase::Acknowledged {
-            start_sha256,
-            revision,
-        }
-        | FrameTransferPhase::Verified {
-            start_sha256,
-            revision,
-        } => *start_sha256 == proof.start_sha256 && revision == &proof.revision,
-        _ => false,
-    };
-    Ok((ok && !selected.exhausted).then_some(SourceAuthorization { expires_at: None }))
+    // Only the initial reservation is accepted here. START/ACK/VERIFY are projected
+    // atomically by the bound native journal, never by a second sidecar mutation.
+    if !matches!(i.action, OriginalAction::Reserve) { return Ok(None); }
+    let auth=authorize(selected, &i.slot.owner, route, now, provider)?;
+    if auth.is_none(){return Ok(None);}
+    let owner=&i.slot.owner.write.owner; let g=selected.generation;
+    let Some((rev,SourceCell::ManagedFormatJournal(j)))=selected.table_cell::<SourceCell>(
+        published::original_journal_key(g,&owner.execution_id).map_err(err)?)? else{return Ok(None);};
+    let Some((original,SourceCell::OrdinaryNativeAdmission(a)))=selected.table_cell::<SourceCell>(
+        published::ordinary_native_admission_key(g,&owner.execution_id).map_err(err)?)? else{return Ok(None);};
+    if rev!=j.current_applied().index || original!=j.created.index || a.request.owner!=i.slot.owner
+        || a.require_journal(&j).is_err() || selected.exhausted
+        || !matches!(j.phase,meta_protocol::managed::format::ManagedFormatJournalPhase::PendingNeverDispatched) {return Ok(None);}
+    Ok(auth)
 }
 
 impl Transition<'_> {
@@ -238,27 +197,7 @@ impl Transition<'_> {
                     cuts: OriginalTransferCuts::reserved(),
                 })
             }
-            OriginalAction::Start | OriginalAction::Ack(_) | OriginalAction::Verify(_) => {
-                let Some((rev, SourceCell::OrdinaryIcebergAppendSlot(mut current))) = existing
-                else {
-                    return Err(conflict());
-                };
-                if current.slot != *slot
-                    || rev != current.last().index
-                    || custody
-                        != Some((
-                            current.reserved.index,
-                            SourceCell::OrdinaryIcebergAppendClaim(Box::new(slot.clone())),
-                        ))
-                {
-                    return Err(conflict());
-                }
-                current
-                    .advance(&intent.action, cmd.intent_sha256, cut)
-                    .map_err(|_| conflict())?;
-                current
-            }
-            OriginalAction::Commit(_) => return Err(conflict()),
+            _ => return Err(conflict()),
         };
         let c = SourceCell::OrdinaryIcebergAppendSlot(value);
         changes.push(Change::Put(
@@ -270,7 +209,7 @@ impl Transition<'_> {
         }
         Ok(Mutation {
             changes,
-            entered_now: matches!(intent.action, OriginalAction::Start),
+            entered_now: false,
             receipt: SourceAuthorityReceipt {
                 operation_id: cmd.operation_id.clone(),
                 intent_sha256: cmd.intent_sha256,

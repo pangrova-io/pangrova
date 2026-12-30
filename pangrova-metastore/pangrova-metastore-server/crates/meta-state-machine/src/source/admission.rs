@@ -878,6 +878,9 @@ pub fn qualify_source_transport(
         SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::AdmitMaterialization(_))=>{
             let Some(auth)=apply::refresh::native_admit::authorize(&mut selected,i,target,now,provider)? else{no!()};auth
         }
+        SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::Control(_)|meta_protocol::managed::format::ManagedFormatAction::BoundEffect{..})=>{
+            let Some(auth)=apply::native_slot::authorize(&mut selected,i,transport,target,now,provider)? else{no!()};auth
+        }
         SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::AdmitOrdinary(_))=>{
             let Some(auth)=apply::ordinary_native::authorize(&mut selected,i,target,now,provider)? else{no!()};auth
         }

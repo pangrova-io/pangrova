@@ -206,6 +206,28 @@ pub(super) async fn read_managed_iceberg(
             }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
             return Ok(Response::new(response));
         }
+
+        Query::ManagedNativeSlot(raw) => {
+            let page=meta_protocol::managed::format::ManagedNativeSlotQuery::decode(&raw).map_err(|_|invalid("native slot owner"))?;
+            let write=&page.write;let id=&write.identity;
+            if id.table.tenant!=w.tenant || write.principal!=w.principal || id.table.catalog!=w.catalog{
+                return Err(invalid("managed native slot source differs"));
+            }
+            let name=id.table.catalog.clone();let inc=id.deployment_incarnation.clone();let rev=id.deployment_revision;
+            let response=async{
+                let deadline=ReadDeadline::for_request(service.clock.as_ref(),absolute)?;
+                let v=service.root.read_managed_native_slot(target,page,certificate,deadline,service.clock.clone()).await?;
+                let response=wire::ReadManagedIcebergCatalogResponse{result:Some(R::Observation(wire::ManagedIcebergCatalogObservation{
+                    route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),
+                    observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                    catalog:name,catalog_incarnation:inc,catalog_revision:rev,present:true,managed_native_slot:Some(v.value.exact),
+                    ..Default::default()
+                }))};
+                if prost::Message::encoded_len(&response)>MAX_MANAGED_ICEBERG_RESPONSE_BYTES{return Err(ReadFailure::Unavailable)}
+                v.publication.check(service.clock.as_ref())?;Ok(response)
+            }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
+            return Ok(Response::new(response));
+        }
         Query::MaterializationNativeOriginal(raw)=>{
             let q=meta_protocol::managed::format::PrivateNativeQuery::decode(&raw)
                 .map_err(|_|invalid("private materialization native original"))?;
@@ -418,7 +440,7 @@ pub(super) async fn read_managed_iceberg(
                 ordinary_iceberg_append: None,
                 ordinary_iceberg_preparation: None,
                 ordinary_native_original: None,
-                materialization_native_original:None,
+                materialization_native_original:None,managed_native_slot:None,
                 catalog: value.catalog.clone(),
                 catalog_incarnation: value.catalog_incarnation.clone(),
                 catalog_revision: value.catalog_revision,

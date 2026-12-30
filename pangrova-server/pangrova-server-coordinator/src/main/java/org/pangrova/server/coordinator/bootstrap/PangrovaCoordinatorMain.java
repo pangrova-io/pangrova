@@ -318,6 +318,7 @@ public final class PangrovaCoordinatorMain {
         bootstrap.configureMetaDeployment(selected);
         bootstrap.configureMetaSqlSession(org.pangrova.config.MetaSqlSessionSettings.from(configuration));
         var keys = configuration.toMap().keySet();
+        MetaNativeSlotDeployment.Settings.from(configuration).ifPresent(bootstrap::configureNativeSlots);
         boolean catalogConfigRoute = keys.stream()
                 .anyMatch(key -> key.startsWith("meta.catalog-config-provider.storage."));
         if (selected.catalogConfigProvider().isPresent() && !catalogConfigRoute) {

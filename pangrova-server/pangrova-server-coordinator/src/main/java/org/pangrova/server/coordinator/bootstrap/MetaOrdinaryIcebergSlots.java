@@ -19,11 +19,11 @@ import java.util.UUID;
 
 /** Every SDK callback crosses the same original query/owner Meta route. No local journal or object listing. */
 record MetaOrdinaryIcebergSlots(CatalogWriteObjectReservation.Plan plan, OrdinaryIcebergAppendClient client,
-        OrdinaryIcebergAppendClient.Owner owner, Instant deadline, MetaCallDeadline workflow, Runnable checkOwner, java.util.concurrent.ConcurrentMap<UUID,String> pendingAcknowledgements)
+        OrdinaryIcebergAppendClient.Owner owner, Instant deadline, MetaCallDeadline workflow, Runnable checkOwner, java.util.concurrent.ConcurrentMap<UUID,MetaNativeOriginalSlots.Permit> pendingAcknowledgements, java.util.concurrent.atomic.AtomicReference<MetaNativeOriginalSlots> nativeOwner)
         implements CatalogWriteObjectReservation.Authority {
     MetaOrdinaryIcebergSlots(CatalogWriteObjectReservation.Plan plan, OrdinaryIcebergAppendClient client,
             OrdinaryIcebergAppendClient.Owner owner, Instant deadline, MetaCallDeadline workflow, Runnable checkOwner) {
-        this(plan,client,owner,deadline,workflow,checkOwner,new java.util.concurrent.ConcurrentHashMap<>());
+        this(plan,client,owner,deadline,workflow,checkOwner,new java.util.concurrent.ConcurrentHashMap<>(),new java.util.concurrent.atomic.AtomicReference<>());
     }
     MetaOrdinaryIcebergSlots {
         var w=owner.write();var s=w.scope();
@@ -67,22 +67,24 @@ record MetaOrdinaryIcebergSlots(CatalogWriteObjectReservation.Plan plan, Ordinar
         MetaSourceObjects.committed(client.mutateOrResolve(bind(slot),new SourceObjectTransfer.Reserve(),deadline,workflow));
         return slot;
     }
+    void bindNative(MetaNativeOriginalSlots value) {
+        if(!nativeOwner.compareAndSet(null,java.util.Objects.requireNonNull(value)))throw new IllegalStateException("Original native producer already bound");
+    }
+    private MetaNativeOriginalSlots nativeSlots()throws IOException{
+        var actual=nativeOwner.get();if(actual==null)throw new IOException("Original native SDK owner has not been admitted");return actual;
+    }
     @Override public void start(CatalogWriteObjectReservation slot)throws IOException{
         checkOwner.run();var key=bind(slot);
-        var result=client.mutate(key,new SourceObjectTransfer.Start(),deadline,workflow);
-        if (!(result instanceof SourceObjectTransfer.Entered fresh)) throw new IOException("Original Iceberg START was not freshly entered");
-        String start=fresh.claimStart(key,deadline,workflow);
-        if (pendingAcknowledgements.putIfAbsent(slot.id(),start)!=null) throw new IOException("Duplicate in-flight Iceberg START");
+        var fresh=nativeSlots().beforePut(key.target());
+        if(pendingAcknowledgements.putIfAbsent(slot.id(),fresh)!=null)throw new IOException("Duplicate original SDK grant");
     }
     @Override public void acknowledge(CatalogWriteObjectReservation slot,ExactObjectRevision original)throws IOException{
-        slot.requireRevision(original);var key=bind(slot);
-        String start=pendingAcknowledgements.get(slot.id());
-        if(start==null) throw new IOException("No original in-flight SDK provider submission");
-        // Only deposit this exact version. Observation and VERIFY must still have
-        // a live foreground owner; neither can be recovered from a guessed HEAD.
-        var cap=java.time.Duration.ofSeconds(5);var custody=MetaCallDeadline.absoluteAfter(cap);
-        MetaSourceObjects.committed(client.mutateOrResolve(key,new SourceObjectTransfer.Ack(start,original),custody,MetaCallDeadline.start(custody,cap)));
-        pendingAcknowledgements.remove(slot.id(),start);
+        slot.requireRevision(original);bind(slot);
+        var fresh=pendingAcknowledgements.get(slot.id());
+        if(fresh==null)throw new IOException("No original in-flight SDK provider submission");
+        // Both native and ordinary SDK ACKs commit at one applied cut. No new START.
+        nativeSlots().acknowledge(fresh,original);
+        pendingAcknowledgements.remove(slot.id(),fresh);
     }
     @Override public ExactObjectRevision acknowledged(CatalogWriteObjectReservation slot)throws IOException{
         checkOwner.run();return exact(slot).original().orElseThrow(()->new IOException("No original explicit provider acknowledgement")).revision();
@@ -90,7 +92,9 @@ record MetaOrdinaryIcebergSlots(CatalogWriteObjectReservation.Plan plan, Ordinar
     @Override public CatalogObjectMembership.Receipt confirm(CatalogWriteObjectReservation slot, ExactObjectRevision original,String observedSha256)throws IOException{
         checkOwner.run();var receipt=slot.verified(original,observedSha256);var row=exact(slot);
         if (!original.equals(row.original().orElseThrow(()->new IOException("Original ACK missing")).revision())) throw new IOException("Different original Iceberg version");
-        if (row.phase()!=4) MetaSourceObjects.committed(client.mutateOrResolve(row.slot(),new SourceObjectTransfer.Verify(row.start().orElseThrow(),original),deadline,workflow));
+        nativeSlots().awaitVerified(row.slot().target(),original);
+        var verified=exact(slot);
+        if(verified.phase()!=4 || !verified.original().orElseThrow().revision().equals(original))throw new IOException("Independent native and SDK verification cuts differ");
         return receipt;
     }
 }

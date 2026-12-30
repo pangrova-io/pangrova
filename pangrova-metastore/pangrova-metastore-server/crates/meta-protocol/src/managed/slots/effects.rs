@@ -24,7 +24,7 @@ pub enum NativeSlotAddress {
     },
 }
 impl NativeSlotAddress {
-    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
             Self::Original {
                 reservation,
@@ -59,7 +59,7 @@ impl NativeSlotAddress {
         }
         Ok(())
     }
-    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let v = match r.u8()? {
             1 => Self::Original {
                 reservation: NativeSlotId::read(r)?,

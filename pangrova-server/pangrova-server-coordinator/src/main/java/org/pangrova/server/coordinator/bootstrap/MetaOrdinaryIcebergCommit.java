@@ -134,8 +134,11 @@ record MetaOrdinaryIcebergCommit(
                                                     resolvedCatalog,
                                                     drafts,
                                                     deployment.spoolLimit(),
-                                                    live,prior,()->MetaOrdinaryNativeProducer.admit(this,journal,entry,
-                                                            slotsClient,owner,access.runtime().sourcePublicationAuthority(),deadline,workflow,live))
+                                                    live,prior,()->{
+                                                        var pending=MetaOrdinaryNativeProducer.admit(this,journal,entry,
+                                                            slotsClient,owner,access.runtime().sourcePublicationAuthority(),deadline,workflow,live);
+                                                        authority.bindNative(access.runtime().nativeOriginalSlots(pending.write(),pending.originalOperation(),deadline,workflow,live));
+                                                    })
                                             .orElseThrow(
                                                     () ->
                                                             new IllegalStateException(

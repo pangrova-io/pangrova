@@ -137,6 +137,8 @@ public final class SelectedMetaScope {
         return client.icebergSeeds(route);
     }
 
+    public ManagedNativeSlotClient nativeSlots(){ return client.nativeSlots(route); }
+
     public OrdinaryIcebergAppendClient icebergAppends() {
         return client.icebergAppends(route);
     }

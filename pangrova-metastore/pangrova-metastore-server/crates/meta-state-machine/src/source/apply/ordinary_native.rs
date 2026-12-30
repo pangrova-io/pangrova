@@ -194,6 +194,36 @@ pub(in crate::source) fn authorize(
     }
     Ok(Some(o.authority))
 }
+/// A stored admission can be selected only while this exact original foreground
+/// owner, input, signed policy, REDO and immutable base remain valid together.
+pub(in crate::source) fn authorize_existing(
+    s: &mut Selected<'_, '_>,
+    a: &OrdinaryNativeAdmission,
+    j: &ManagedFormatJournal,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    p: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SourceAuthorization>> {
+    if a.require_journal(j).is_err() || !j.created.at_or_before(s.applied) {
+        return Ok(None);
+    }
+    let Some(o) = original(s, &a.request.owner, route, now, p)? else {
+        return Ok(None);
+    };
+    let w = &j.write;
+    if a.request.original_redo != o.redo
+        || a.request.redo_committed_at != o.recorded.index
+        || w.proof_namespace != o.proof
+        || w.subject_attestation_sha256 != o.subject
+        || w.query_admission_sha256 != o.admission
+        || w.require_head(&ManagedFormatHead::Iceberg(o.base)).is_err()
+        || s.exhausted
+    {
+        return Ok(None);
+    }
+    Ok(Some(o.authority))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn read_ordinary_native_original(
     view: &ReadView<'_>,

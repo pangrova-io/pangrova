@@ -656,6 +656,21 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 .map(writer -> sourceRoute.on(writer).qualityResultAuthority());
     }
 
+    private MetaNativeSlotDeployment nativeSlotDeployment;
+    synchronized void installNativeSlots(MetaNativeSlotDeployment.Settings settings,org.pangrova.coordinator.transport.ShuffleTlsConfig tls,String secret){
+        if(started||closed||retired||nativeSlotDeployment!=null)throw new IllegalStateException("Native provider role is startup-only");
+        nativeSlotDeployment=new MetaNativeSlotDeployment(settings,this,tls,secret);
+    }
+    synchronized MetaNativeOriginalSlots nativeOriginalSlots(org.pangrova.metastore.client.ManagedFormatIntentCodec.Write write,com.google.protobuf.ByteString admission,
+            java.time.Instant end,MetaCallDeadline flow,Runnable current){
+        requireLive();if(nativeSlotDeployment==null)throw new IllegalStateException("Original native writer role not installed");
+        return nativeSlotDeployment.writer(write,admission,end,flow,current);
+    }
+    synchronized java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ManagedNativeSlotResource.Verify> nativeSlotObserver(){
+        if(closed||retired)throw new IllegalStateException("Native provider role retired");
+        return nativeSlotDeployment==null?java.util.Optional.empty():nativeSlotDeployment.observer();
+    }
+
     synchronized SelectedMetaScope metadataScope() {
         requireLive();
         return sourceRoute.on(client);
@@ -997,6 +1012,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                         selectedDiscovery.close();
                     }
                 },
+                ResourceCloser.present(nativeSlotDeployment, MetaNativeSlotDeployment::close),
                 ResourceCloser.present(semanticDefinitionClient, MetaClient::close),
                 ResourceCloser.present(qualityResultClient, MetaClient::close),
                 ResourceCloser.present(catalogConfigClient, MetaClient::close),

@@ -987,12 +987,60 @@ impl NativeNameFold {
         Ok(v)
     }
 }
+/// One replayable promotion on the existing singleton. Only sparse absence-path *references*,
+/// the immutable previous root, and the two versioned/independently verified original slot
+/// receipts are retained. No provider body and no unbounded list of earlier promotions.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct NativeNamePromotion {
+    pub prior:NativeNameRoot, pub fold:NativeNameFold, pub original:NativeSlot,
+    pub scope_path:Vec<u8>,pub uri_path:Vec<u8>,
+}
+impl NativeNamePromotion {
+    pub fn require(&self,d:&NativeNameDomain,published:&NativeNameRoot,write:&ManagedFormatWrite)->Result<(),CodecError>{
+        let f=&self.fold;let o=&self.original;
+        f.require_selected(d,&self.prior,write,o)?;
+        let first=f.first_verified_slot.as_ref().ok_or(CodecError::Inconsistent)?;
+        let second=f.pending_page.as_ref().ok_or(CodecError::Inconsistent)?;
+        let at=published.last_promoted.ok_or(CodecError::Inconsistent)?;
+        first.require_verified(write)?;second.require_verified(write)?;
+        let scope=if self.scope_path.is_empty() {
+            if self.prior.node(d)?.is_some(){return Err(CodecError::Inconsistent)}
+            OriginalPath::empty_tree(d,d.identity(&f.claim,NativeNameKeyKind::ScopeKey)?)?
+        }else{OriginalPath::decode(&self.scope_path,d)?};
+        let uri=OriginalPath::decode(&self.uri_path,d)?;
+        if scope.body().is_some() ||uri.body().is_some(){return Err(CodecError::Inconsistent)}
+        let seed=NativeNameFold{claim:f.claim.clone(),prior_root_sha256:f.prior_root_sha256,created:f.created,
+             first_page:None,first_verified_at:None, first_verified_slot:None,pending_page:Some(first.clone())};
+        let x=seed.prepare_first(d,&self.prior,&scope)?;
+        let raw=x.bytes().ok_or(CodecError::Inconsistent)?;
+        let kind=seed.confirm_first(d,&self.prior,write,o,&scope,raw,f.first_verified_at.ok_or(CodecError::Inconsistent)?)?;
+        let replay=NativeNameFold{pending_page:Some(second.clone()),..kind};
+        if &replay!=f{return Err(CodecError::Inconsistent)}
+        let y=replay.prepare_second(d,&self.prior,&uri)?;
+        if replay.complete(d,&self.prior,write,o,&uri,y.bytes().ok_or(CodecError::Inconsistent)?,at)?!=*published{return Err(CodecError::Inconsistent)}
+        Ok(())
+    }
+    fn append(&self,p:&mut Vec<u8>,d:&NativeNameDomain)->Result<(),CodecError>{
+        let from=p.len();
+        self.prior.append(p,d)?;self.fold.append(p,d,&self.prior)?;self.original.append_structural(p)?;
+        framed(p,&self.scope_path)?;framed(p,&self.uri_path)?;
+        if p.len()-from>Self::BOUND{return Err(CodecError::Bounds)}
+        Ok(())
+    }
+    const BOUND:usize=32*1024;
+    fn read(r:&mut Cursor<'_>,d:&NativeNameDomain)->Result<Self,CodecError>{
+        let prior=NativeNameRoot::read(r,d)?;let fold=NativeNameFold::read(r,d,&prior)?;
+        Ok(Self{prior,fold,original:NativeSlot::read_structural(r)?,scope_path:read_frame(r,Self::BOUND)?,uri_path:read_frame(r,Self::BOUND)?})
+    }
+}
 /// Single canonical current singleton, SourceCell21, relative32 subtype10.
 /// No new scope, authority, secondary root or one row per native object.
 /// Structural codec never qualifies a dispatch: the selected original write
 /// and current original Reserved slot remain mandatory on every action.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeNameCustody {
+    pub last_promotion:Option<Box<NativeNamePromotion>>,
+    pub confirmed_scope:Vec<u8>,
     pub domain: NativeNameDomain,
     pub original_origin: ImmutableObjectRef,
     pub published: NativeNameRoot,
@@ -1031,6 +1079,19 @@ impl NativeNameCustody {
                 f.append(p, &self.domain, &self.published)?;
             }
         }
+        // Old empty/first-reservation records retain their exact canonical prefix and body.
+        // A trailing typed extension is only present when a real path or promotion exists.
+        if self.last_promotion.is_some()||!self.confirmed_scope.is_empty(){
+            let begin=p.len();p.push(0xc1);
+            if self.confirmed_scope.is_empty(){p.push(0)}else{
+               if self.active.as_ref().is_none_or(|f|f.first_verified_slot.is_none()) || self.published.root.is_none(){return Err(CodecError::Inconsistent)}
+               let path=OriginalPath::decode(&self.confirmed_scope,&self.domain)?;
+               if path.body().is_some(){return Err(CodecError::Inconsistent)}
+               p.push(1);framed(p,&self.confirmed_scope)?;
+            }
+            if let Some(last)=&self.last_promotion{p.push(1);last.append(p,&self.domain)?;}else{p.push(0);}
+            if p.len()-begin>NativeNamePromotion::BOUND{return Err(CodecError::Bounds)}
+        }
         Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -1044,8 +1105,15 @@ impl NativeNameCustody {
             1 => Some(NativeNameFold::read(r, &domain, &published)?),
             _ => return Err(CodecError::Kind),
         };
+        let (confirmed_scope,last_promotion)=if r.rest.is_empty(){(Vec::new(),None)}else{
+            if r.u8()?!=0xc1{return Err(CodecError::Kind)}
+            let scope=match r.u8()?{0=>Vec::new(),1=>{let v=read_frame(r,NativeNamePromotion::BOUND)?;if v.is_empty(){return Err(CodecError::NonCanonical)}v},_=>return Err(CodecError::Kind)};
+            let last=match r.u8()?{0=>None,1=>Some(Box::new(NativeNamePromotion::read(r,&domain)?)),_=>return Err(CodecError::Kind)};
+            if scope.is_empty()&&last.is_none(){return Err(CodecError::NonCanonical)}
+            (scope,last)
+        };
         let v = Self {
-            domain,
+            last_promotion,confirmed_scope,domain,
             original_origin,
             published,
             active,
@@ -1100,6 +1168,9 @@ impl NativeNameCustody {
             + 1
             + 24
             + 2 * (1 + slot);
+        // Extension is replaced atomically; budget for the entire bounded last receipt
+        // and any transient first path already at reservation, not after I/O.
+        let max=max.checked_add(NativeNamePromotion::BOUND).ok_or(CodecError::Bounds)?;
         if max.checked_add(1).is_none_or(|n| n > 64 * 1024) {
             return Err(CodecError::Bounds);
         }
@@ -1360,6 +1431,7 @@ pub(crate) mod tests {
             content_sha256: origin_hash,
         };
         let custody = NativeNameCustody {
+            last_promotion:None,confirmed_scope:Vec::new(),
             domain: d.clone(),
             original_origin: origin,
             published,
@@ -1527,6 +1599,7 @@ pub(crate) mod tests {
             content_sha256: origin_hash,
         };
         let mut state = NativeNameCustody {
+            last_promotion:None,confirmed_scope:Vec::new(),
             domain: d.clone(),
             original_origin: origin.clone(),
             published: empty.clone(),
@@ -1694,6 +1767,7 @@ pub(crate) mod tests {
                     )
                     .unwrap();
                 state = NativeNameCustody {
+                    last_promotion:None,confirmed_scope:Vec::new(),
                     domain: d.clone(),
                     original_origin: origin.clone(),
                     published: root,

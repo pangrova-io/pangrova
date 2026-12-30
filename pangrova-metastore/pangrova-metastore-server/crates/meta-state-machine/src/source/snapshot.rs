@@ -1122,12 +1122,12 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 let SourceCell::NativeOriginInspection(o)=self.source(pubn::native_origin_inspection_key(g).map_err(err)?)? else{return Err(err("missing original physical witness"));};
                 f.require_install(&o,&p,r,c,self.applied_log).map_err(err)?;
                 if c.changed_at.index!=record.revision{return Err(err("invalid native name custody cut"));}
+                self.check_native_promotion(c)?;
                 if let Some(fold)=&c.active{
                     let execution=&fold.claim.execution_id;
                     let SourceCell::ManagedFormatJournal(j)=self.source(pubn::original_journal_key(g,execution).map_err(err)?)? else{return Err(err("missing native SDK original journal"));};
-                    let SourceCell::OrdinaryNativeAdmission(a)=self.source(pubn::ordinary_native_admission_key(g,execution).map_err(err)?)? else{return Err(err("missing foreground native original"));};
-                    self.check_pending_native(&a,&j,j.created.index)?;self.check_ordinary_reserved(&a,&j,c)?;
-                }else if c.changed_at.index!=r || c.published!=meta_protocol::managed::names::NativeNameRoot::empty(){
+                    self.check_original_native_owner(&j,Some(c))?;
+                }else if c.published.last_promoted.map_or(c.changed_at.index!=r,|p|p!=c.changed_at){
                     return Err(err("native global custody is not the qualified original state"));
                 }
                 self.historical_actor(RootActorRole::Administrator,o.original.administrator_certificate_sha256,o.original.administrator_enrollment_revision,c.changed_at)?;
@@ -1144,13 +1144,11 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 self.check_pending_native(a,&j,record.revision)?;
             }
             SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j)) if matches!(j.phase,ManagedFormatJournalPhase::PendingNeverDispatched|ManagedFormatJournalPhase::Staging{..})=>{
-                let SourceCell::OrdinaryNativeAdmission(a)=self.source(source::ordinary_native_admission_key(self.generation,&j.write.owner.execution_id).map_err(err)?)? else{return Err(err("unqualified original native journal"));};
                 if j.current_applied().index!=record.revision{return Err(err("invalid native journal cut"));}
-                self.check_pending_native(&a,j,j.created.index)?;
                 if matches!(j.phase,ManagedFormatJournalPhase::Staging{..}){
                     let SourceCell::NativeNameCustody(c)=self.source(source::native_global_name_custody_key(self.generation).map_err(err)?)? else{return Err(err("missing physical native name custody"));};
-                    self.check_ordinary_reserved(&a,j,&c)?;
-                }
+                    self.check_original_native_owner(j,Some(&c))?;
+                }else{self.check_original_native_owner(j,None)?;}
             }
             SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j)) => {
                 let w = &j.write;
