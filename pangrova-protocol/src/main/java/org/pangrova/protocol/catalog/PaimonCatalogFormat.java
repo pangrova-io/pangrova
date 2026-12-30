@@ -185,6 +185,10 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
     /** Pure selected declaration from already-authorized accepted metadata, with unknown physical work statistics. */
     ConnectorReadSelection metadataSelection(PaimonRetainedPublication publication, PaimonInitialSchema seed);
 
+    /** Exact native schema plus zero rows at an authorized original observation, never a data-file selection. */
+    ConnectorReadSelection emptySelection(PaimonServingCatalog.Initial initial);
+
+
     /**
      * Exact retained schema and already admitted physical file candidates, not an ordinary task or row read.
      * The host supplies receipts in their original durable ordinal order, which is canonical URI order.

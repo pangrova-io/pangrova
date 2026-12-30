@@ -171,6 +171,38 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
     let both = db.read_view().unwrap();
     let append = read(&both, &catalog, Append, 11).unwrap().unwrap();
+    // A table grant alone was denied above. Only the exact original raw-read slot claimed
+    // in the creation transaction may now return zero, never a made-up first publication.
+    {
+        let direct = load_acl(&mut selected(&both, 32), "tenant", "writer")
+            .unwrap().unwrap().direct_roles;
+        let mut policy = meta_protocol::source::acl::PaimonReadPolicy {
+            table: declaration.table.clone(),
+            catalog_incarnation: declaration.incarnation.clone(),
+            catalog_revision: declaration.catalog_revision,
+            principal: "writer".into(),
+            authorization_revision: 2,
+            direct_roles: direct.roles.clone(),
+            fingerprint: declaration.fingerprint,
+            claimed: Some((declaration.uuid, declaration.schema_sha256)),
+        };
+        for (matches, claimed) in [(true, policy.claimed), (false, Some(([7; 16], declaration.schema_sha256)))] {
+            policy.claimed = claimed;
+            let cell = AclCell::PaimonRead(Box::new(policy.clone()));
+            let mut write = AtomicBatch::new(limits);
+            write.put(Family::State, &cell.identity().key(2).unwrap(), &cell.encode(2).unwrap()).unwrap();
+            assert_eq!(db.commit(write).unwrap(), CommitOutcome::Applied);
+            let checked = db.read_view().unwrap();
+            let value = read(&checked, &catalog, PaimonSchemaPurpose::Read, 32).unwrap();
+            assert_eq!(value.is_some(), matches);
+            if let Some(empty) = value {
+                assert!(empty.raw_read && empty.publication.is_none());
+                assert_eq!(empty.reference_revision, append.reference_revision);
+                assert_eq!(empty.declaration.uuid, declaration.uuid);
+            }
+            assert!(read(&checked, &catalog, PaimonSchemaPurpose::Dataset(1), 32).unwrap().is_none());
+        }
+    }
     let scope = QualityScope {
         target: QualityTarget {
             tenant: "tenant".into(),

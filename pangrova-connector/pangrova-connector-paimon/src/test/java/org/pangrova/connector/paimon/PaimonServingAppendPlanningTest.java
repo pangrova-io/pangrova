@@ -170,7 +170,13 @@ class PaimonServingAppendPlanningTest {
         var evolved = new PaimonRetainedPublication.Root(root.deployment(), root.tenant(), root.tableUuid(),
                 root.branch(), root.schema(), root.table(), root.scope(), 1, next.fingerprint());
         var current = new PaimonServingCatalog.Initial(evolved, UUID.randomUUID(), next, original.declaration());
-        assertThat(format.metadataInitial(current).handle().tableIdentity().orElseThrow().schemaFingerprint())
+        var empty = format.emptySelection(current);
+        assertThat(empty.snapshotId()).isEmpty();
+        for (String unavailable : List.of("-1", "0", "1")) {
+            assertThatThrownBy(() -> empty.handle().withTimeTravelSnapshot(unavailable))
+                    .hasMessageContaining("immutable");
+        }
+        assertThat(empty.handle().tableIdentity().orElseThrow().schemaFingerprint())
                 .isEqualTo(next.fingerprint());
         assertThatThrownBy(() -> format.addUnpublishedBigint(root, seed, "ID"))
                 .isInstanceOf(IllegalArgumentException.class);

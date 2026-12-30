@@ -33,6 +33,31 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
     }
 
     @Override
+    public void requireSelectedEmpty(SplitSourceDescriptor source, QuerySession session) {
+        var state = states.apply(session.queryId());
+        var owner = session.queryAuthority().orElseThrow();
+        var proof = source.relationAuthority().empty().orElseThrow();
+        var selected = proof.declaration();
+        if (state == null || state.connectorAuthority() != owner || owner.isClosed()
+                || !state.hasJournalOwnership() || !state.isOwnedBy(selected.principal())
+                || !selected.tenant().equals(session.tenantId())
+                || !selected.principal().equals(session.userIdentity().principal()) || source.stableRowId()
+                || MetaQualityRead.current(state, states).isPresent() || !session.sourceSnapshots().isEmpty()) {
+            throw new SecurityException("Selected empty stage lost its original admitted query");
+        }
+        try (var ignored = owner.enterOperation()) {
+            var binding = source.readBinding().orElseThrow();
+            proof.requireBinding(binding);
+            var access = catalogs.read(selected.tenant(), selected.principal());
+            var original = catalogs.paimon().orElseThrow().requireEmpty(access, proof, owner);
+            if (!original.equals(binding)
+                    || !source.tableColumns().equals(binding.declaration().requireExactDeclaration().columns())) {
+                throw new SecurityException("Empty Paimon read changed after original policy evaluation");
+            }
+        }
+    }
+
+    @Override
     public SelectedSplit prepareSelected(SplitSourceDescriptor source, QuerySession session) {
         var state = states.apply(session.queryId());
         var owner = session.queryAuthority().orElseThrow();

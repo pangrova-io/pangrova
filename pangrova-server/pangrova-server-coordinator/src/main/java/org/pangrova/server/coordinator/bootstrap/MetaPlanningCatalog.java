@@ -182,7 +182,11 @@ final class MetaPlanningCatalog implements PlanningCatalog {
             if (authority instanceof CoordinatorMetaCatalogAuthority managed
                     && projection.getCatalogDescriptor(key.catalog())
                             .filter(MetaCatalogDeploymentProjection::managedPaimon).isPresent()) {
-                return Optional.of(managed.paimon().orElseThrow().select(managed, access, key, snapshot));
+                var paimon = managed.paimon().orElseThrow();
+                var owner = session.getQueryAuthority();
+                return Optional.of(owner.isPresent()
+                        ? paimon.select(managed, access, key, snapshot, owner.orElseThrow())
+                        : paimon.select(managed, access, key, snapshot));
             }
             if (authority instanceof CoordinatorMetaCatalogAuthority source
                     && source.externalLance().filter(role -> role.role().inventory().table().equals(key)).isPresent()) {

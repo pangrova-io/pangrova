@@ -29,6 +29,15 @@ class IndependentPaimonCurrentReadE2ETest extends ContainerTestBase {
             var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
             processes.command("CREATE TABLE " + table + " (id BIGINT) WITH ('file.format'='parquet',"
                     + "'manifest.merge-min-count'='1000')", ResultProtocol.GRPC_TLS);
+            assertThat(rows(processes, table)).isEmpty();
+            try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                    var count = sql.executeQuery("SELECT COUNT(*) FROM " + table)) {
+                assertThat(count.next()).isTrue();
+                assertThat(count.getLong(1)).isZero();
+                assertThat(count.wasNull()).isFalse();
+                assertThat(count.next()).isFalse();
+            }
+            // A fresh query after first publication must never reuse the previous empty observation.
             processes.command("INSERT INTO " + table + " VALUES (7), (9)", ResultProtocol.GRPC_TLS);
             var catalog = processes.paimon("lake");
             var selected = catalog.select(key, OptionalLong.empty()).orElseThrow().publication();

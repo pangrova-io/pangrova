@@ -3,9 +3,12 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
+import org.pangrova.connector.api.metadata.EmptyPaimonReadProof;
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.PaimonCatalogClient.Schema;
@@ -14,6 +17,7 @@ import org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorMetaCatalogAuthority.Access;
@@ -61,8 +65,37 @@ record MetaPaimonRead(MetaCatalogDeploymentProjection projection, SecretResolver
 
     Selection select(CoordinatorMetaCatalogAuthority catalogs, Access access, QualifiedTableName key,
             OptionalLong snapshot) {
+        return select(catalogs, access, key, snapshot, Optional.empty());
+    }
+
+    Selection select(CoordinatorMetaCatalogAuthority catalogs, Access access, QualifiedTableName key,
+            OptionalLong snapshot, ConnectorQueryAuthority owner) {
+        try (var operation = owner.enterOperation()) {
+            return select(catalogs, access, key, snapshot, Optional.of(owner));
+        }
+    }
+
+    private Selection select(CoordinatorMetaCatalogAuthority catalogs, Access access, QualifiedTableName key,
+            OptionalLong snapshot, Optional<ConnectorQueryAuthority> owner) {
         var target = target(access, key);
-        var row = target.read(SchemaPurpose.READ, access.deadline());
+        var cut = target.foreground();
+        var row = cut.schema();
+        if (row.published().isEmpty()) {
+            if (snapshot.isPresent() || owner.isEmpty()) throw denied();
+            var properties = new MetaPaimonTables(catalogs, projection, secrets, plugins).resolved(target);
+            var descriptor = target.descriptor();
+            var selection = PaimonSchema.installed(plugins, format -> {
+                var schema = PaimonSchema.restore(format, properties, row);
+                var declaration = new SourceCatalogDeclaration(schema.root().deployment(), descriptor.provider(),
+                        descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract());
+                var initial = new PaimonServingCatalog.Initial(schema.root(), row.reference(), schema.seed(), declaration);
+                var binding = format.emptySelection(initial);
+                var proof = MetaPaimonEmptyRead.capture(owner.orElseThrow(), cut, target, schema, binding);
+                return new Selection(binding, proof);
+            });
+            target.requireCurrent();
+            return selection;
+        }
         if (snapshot.isPresent() && snapshot.getAsLong() != row.parentSnapshot()) throw denied();
         var properties = new MetaPaimonTables(catalogs, projection, secrets, plugins).resolved(target);
         var schema = PaimonSchema.installed(plugins, format -> PaimonSchema.restore(format, properties, row));
@@ -75,6 +108,16 @@ record MetaPaimonRead(MetaCatalogDeploymentProjection projection, SecretResolver
         return new Selection(observation.selection(), new SelectedTableRead(access.tenant(), access.principal(), access.revision(),
                 schema.root().deployment(), key, binding.schemaIdentity().orElseThrow().tableIdentity(),
                 row.headRevision(), row.parentSnapshot(), row.published().orElseThrow().requestDigest(), metadata));
+    }
+
+    ConnectorReadSelection requireEmpty(Access access, EmptyPaimonReadProof proof, ConnectorQueryAuthority owner) {
+        try (var operation = owner.enterOperation()) {
+            var original = MetaPaimonEmptyRead.original(proof, owner);
+            var target = target(access, original.declaration().name());
+            var binding = original.recheck(target.foreground());
+            target.requireCurrent();
+            return binding;
+        }
     }
 
     private static MetaPaimonParent parent(MetaPaimonTables.Selection target, PaimonSchema schema, Schema row) {

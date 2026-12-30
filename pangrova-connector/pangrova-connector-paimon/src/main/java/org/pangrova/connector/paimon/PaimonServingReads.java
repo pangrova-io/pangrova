@@ -265,7 +265,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var key = new SourceTableKey(tenant(session), table);
         var selected = host.select(key, OptionalLong.empty());
         if (selected.isPresent()) return handle(selected.orElseThrow(), false);
-        return host.initial(key).map(initial -> new InitialHandle(initial, format.metadataInitial(initial)))
+        return host.initial(key).map(initial -> new InitialHandle(initial, format.emptySelection(initial)))
                 .orElse(null);
     }
 
@@ -361,7 +361,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         if (!current.equals(observed.original())) {
             throw new IllegalStateException("Original Paimon empty head changed");
         }
-        return new InitialHandle(current, format.metadataInitial(current));
+        return new InitialHandle(current, format.emptySelection(current));
     }
 
     private InitialHandle readInitial(ConnectorSession session, InitialHandle observed) {
@@ -371,7 +371,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         if (!retained.equals(original)) {
             throw new IllegalStateException("Original Paimon empty read differs from its observed declaration");
         }
-        return new InitialHandle(retained, format.metadataInitial(retained));
+        return new InitialHandle(retained, format.emptySelection(retained));
     }
 
     private ConnectorReadSelection selection(ConnectorSession session, ConnectorTableHandle table) {

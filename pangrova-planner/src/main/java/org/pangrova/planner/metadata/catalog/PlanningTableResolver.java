@@ -82,8 +82,10 @@ final class PlanningTableResolver {
             var selected = observed.binding();
             var declaration = selected.declaration().requireExactDeclaration();
             if (!declaration.table().equals(new SchemaTableName(key.schema(), key.table()))
-                    || selected.handle().incrementalRange().isPresent() || selected.physicalOwner().isEmpty()
-                    || requested.isPresent() && !requested.equals(selected.snapshotId())) {
+                    || selected.handle().incrementalRange().isPresent()
+                    || (selected.physicalOwner().isEmpty() && observed.emptyEvidence().isEmpty())
+                    || requested.isPresent() && !requested.equals(selected.snapshotId())
+                    || observed.emptyEvidence().isPresent() && (requested.isPresent() || expected != null)) {
                 throw new IllegalStateException("Selected source differs from the requested physical read");
             }
             var owner = PlanningSnapshotSelectors.requireExactTableIdentity(selected);
@@ -96,7 +98,7 @@ final class PlanningTableResolver {
             }
             var relation = new PlanningRelationAuthority(key,
                     org.pangrova.connector.api.metadata.table.RelationName.physical(key.table()),
-                    Optional.of(observed.evidence()));
+                    observed.snapshotEvidence(), observed.emptyEvidence());
             return MetadataResolvedTable.fromSelected(relation, () -> {
                 catalog.requireLive(key.catalog());
                 return selected;

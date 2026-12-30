@@ -113,6 +113,18 @@ record MetaPaimonTables(CoordinatorMetaCatalogAuthority authority, MetaCatalogDe
             var row = access.runtime().paimonCatalog().read(access.tenant(), actor, target.catalog(),
                     descriptor.incarnationId(), descriptor.revision(), target.schema(), target.table(),
                     purpose, deadline, access.workflow());
+            return requireRow(row);
+        }
+
+        PaimonCatalogClient.Foreground foreground() {
+            var cut = access.runtime().paimonCatalog().foreground(access.tenant(), actor, target.catalog(),
+                    descriptor.incarnationId(), descriptor.revision(), target.schema(), target.table(),
+                    access.deadline(), access.workflow());
+            requireRow(cut.schema());
+            return cut;
+        }
+
+        private PaimonCatalogClient.Schema requireRow(PaimonCatalogClient.Schema row) {
             if (!row.tenant().equals(access.tenant()) || !row.actor().equals(actor)
                     || !row.catalog().equals(target.catalog()) || !row.schema().equals(target.schema())
                     || !row.table().equals(target.table()) || !row.incarnation().equals(descriptor.incarnationId())

@@ -29,6 +29,11 @@ public interface StageSplitSource {
         throw new SecurityException("No authority for selected physical reads");
     }
 
+    /** Accepts a proven empty source under its original query owner, without inventing a split. */
+    default void requireSelectedEmpty(SplitSourceDescriptor source, QuerySession session) {
+        throw new SecurityException("No authority for selected empty physical reads");
+    }
+
     List<QuerySplit> fetchAndFilterSplits(
             PlanFragment fragment, List<SplitSourceDescriptor> sources, Map<String, Long> snapshotOverrides,
             QuerySession session, FileGranularity fileGranularity);

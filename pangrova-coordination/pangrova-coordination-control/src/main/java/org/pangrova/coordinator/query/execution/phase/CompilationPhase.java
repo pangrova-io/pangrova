@@ -234,7 +234,8 @@ public final class CompilationPhase implements QueryExecutionPhase {
         if (source.relationAuthority().relation().metadataKind().isPresent()) return java.util.Optional.empty();
         return source.readBinding().filter(binding ->
                 binding.state() == org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY
-                        && binding.physicalOwner().isPresent() && binding.snapshotId().isEmpty())
+                        && (binding.physicalOwner().isPresent() || source.relationAuthority().empty().isPresent())
+                        && binding.snapshotId().isEmpty())
                 .map(ignored -> source.relationAuthority().base());
     }
 

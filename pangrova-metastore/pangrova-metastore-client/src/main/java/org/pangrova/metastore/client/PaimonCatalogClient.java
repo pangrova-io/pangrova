@@ -204,22 +204,46 @@ public final class PaimonCatalogClient {
         public byte[] schemaJson() { return schemaJson.clone(); }
     }
 
+    /** One actual read cut. It can certify an empty declaration only before any snapshot was published. */
+    public static final class Foreground {
+        private final Schema schema;
+        private final long observedAt;
+
+        private Foreground(Schema schema, long observedAt) {
+            this.schema = schema;
+            this.observedAt = observedAt;
+        }
+
+        public Schema schema() { return schema; }
+        public long observedAt() { return observedAt; }
+    }
+
+    public Foreground foreground(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
+            String namespace, String table, Instant deadline, MetaCallDeadline workflow) {
+        return observe(tenant, actor, catalog, incarnation, catalogRevision, namespace, table,
+                SchemaPurpose.READ, 0, deadline, workflow);
+    }
+
     public enum SchemaPurpose { DESCRIBE, ALTER, APPEND, READ }
 
     /** Resolve one authorized table and its exact SDK schema in a single applied view. */
     public Schema read(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
             String schema, String table, SchemaPurpose purpose, Instant deadline, MetaCallDeadline workflow) {
-        return read(tenant, actor, catalog, incarnation, catalogRevision, schema, table, purpose, 0, deadline, workflow);
+        var result = observe(tenant, actor, catalog, incarnation, catalogRevision, schema, table, purpose,
+                0, deadline, workflow).schema();
+        // Existing published-only callers cannot acquire an empty read without an original foreground owner.
+        if (purpose == SchemaPurpose.READ && result.published().isEmpty()) throw invalid("No Paimon publication");
+        return result;
     }
 
     public Schema dataset(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
             String schema, String table, long snapshot, Instant deadline, MetaCallDeadline workflow) {
         if (snapshot <= 0) throw invalid("Missing retained Paimon version");
-        return read(tenant, actor, catalog, incarnation, catalogRevision, schema, table, SchemaPurpose.READ, snapshot,
-                deadline, workflow);
+        return observe(tenant, actor, catalog, incarnation, catalogRevision, schema, table, SchemaPurpose.READ, snapshot,
+                deadline, workflow).schema();
     }
 
-    private Schema read(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
+    private Foreground observe(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
             String schema, String table, SchemaPurpose purpose, long snapshot, Instant deadline, MetaCallDeadline workflow) {
         Objects.requireNonNull(purpose);
         workflow.limit(deadline);
@@ -255,8 +279,7 @@ public final class PaimonCatalogClient {
         if (snapshot != 0 && row.getPublication().getSnapshotId() != snapshot) {
             throw invalid("The retained Paimon version differs from the Dataset input");
         }
-        if (row.getRawRead() != (purpose == SchemaPurpose.READ)
-                || row.getRawRead() && !row.hasPublication()) {
+        if (row.getRawRead() != (purpose == SchemaPurpose.READ)) {
             throw invalid("Missing or unexpected Paimon row authorization");
         }
         if (row.hasPublication() && (purpose == SchemaPurpose.ALTER
@@ -269,7 +292,7 @@ public final class PaimonCatalogClient {
         var reference = row.getReferenceRevision().asReadOnlyByteBuffer();
         var hex = HexFormat.of();
         workflow.limit(expires);
-        return new Schema(tenant, actor, catalog, incarnation, catalogRevision, schema, table,
+        return new Foreground(new Schema(tenant, actor, catalog, incarnation, catalogRevision, schema, table,
                 new UUID(id.getLong(), id.getLong()), row.getRoot(),
                 hex.formatHex(row.getStorageNamespaceSha256().toByteArray()), row.getNativeNamespace(),
                 row.getSchemaId(), hex.formatHex(row.getFingerprint().toByteArray()),
@@ -277,7 +300,7 @@ public final class PaimonCatalogClient {
                 hex.formatHex(row.getDeclarationSha256().toByteArray()), row.getAuthorizationRevision(),
                 new UUID(reference.getLong(), reference.getLong()), row.getSchemaRevision(),
                 row.hasPublication() ? java.util.Optional.of(PaimonPublicationReader.head(
-                        row.getPublication(), value.getApplied().getIndex())) : java.util.Optional.empty());
+                        row.getPublication(), value.getApplied().getIndex())) : java.util.Optional.empty()), value.getApplied().getIndex());
     }
 
     /** Resolve only the immutable SDK original from a previously selected published head. */

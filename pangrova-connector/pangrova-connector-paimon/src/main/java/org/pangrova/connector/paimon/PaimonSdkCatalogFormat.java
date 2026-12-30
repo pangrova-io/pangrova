@@ -678,7 +678,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 metadataSchema(publication.root(), seed, true));
     }
 
-    ConnectorReadSelection metadataInitial(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial) {
+    @Override public ConnectorReadSelection emptySelection(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial) {
         return PaimonRetainedReadSelection.fromInitial(initial,
                 metadataSchema(initial.root(), initial.seed(), false));
     }

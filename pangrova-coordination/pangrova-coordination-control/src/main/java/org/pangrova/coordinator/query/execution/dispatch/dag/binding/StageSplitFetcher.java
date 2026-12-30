@@ -98,6 +98,16 @@ public final class StageSplitFetcher {
         var fragment = plan.stagePlan().requireLiveFragment();
         var sourcePlan = fragment.prepareSplitSources();
         var sources = sourcePlan.descriptors();
+        if (sources.stream().anyMatch(source -> source.relationAuthority().empty().isPresent())) {
+            if (sources.size() != 1 || materialization.isPresent() || writeMode != null || filter != null
+                    || !overrides.isEmpty() || !session.sourceSnapshots().isEmpty()
+                    || fileGranularity == null) {
+                throw new SecurityException("Selected empty reads require one original unversioned input");
+            }
+            splitSource.requireSelectedEmpty(sources.get(0), session);
+            sourcePlan.requireCurrent();
+            return new FetchedSplits(List.of(), sourcePlan, false);
+        }
         if (sources.stream().anyMatch(source -> source.relationAuthority().selected().isPresent())) {
             if (sources.size() != 1 || materialization.isPresent() || writeMode != null || filter != null
                     || !overrides.equals(session.sourceSnapshots()) || fileGranularity == null) {

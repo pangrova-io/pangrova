@@ -1,6 +1,7 @@
 package org.pangrova.planner.metadata.catalog;
 
 import org.pangrova.connector.api.metadata.SelectedTableRead;
+import org.pangrova.connector.api.metadata.EmptyPaimonReadProof;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -31,12 +32,33 @@ public interface PlanningCatalog {
     /** Only a definite absence returns empty. The reader owns admission of the physical source. */
     Optional<Selection> select(QualifiedTableName table, OptionalLong snapshot);
 
-    record Selection(ConnectorReadSelection binding, SelectedTableRead evidence) {
+    record Selection(ConnectorReadSelection binding, Optional<SelectedTableRead> snapshotEvidence,
+            Optional<EmptyPaimonReadProof> emptyEvidence) {
+        public Selection(ConnectorReadSelection binding, SelectedTableRead evidence) {
+            this(binding, Optional.of(evidence), Optional.empty());
+        }
+
+        public Selection(ConnectorReadSelection binding, EmptyPaimonReadProof evidence) {
+            this(binding, Optional.empty(), Optional.of(evidence));
+        }
+
         public Selection {
-            if (!binding.snapshotId().equals(OptionalLong.of(evidence.snapshot()))
-                    || !binding.schemaIdentity().orElseThrow().tableIdentity().equals(evidence.identity())) {
-                throw new IllegalArgumentException("Read declaration differs from policy evidence");
+            if (snapshotEvidence.isPresent() == emptyEvidence.isPresent()) {
+                throw new IllegalArgumentException("A selection requires exactly one original read authority");
             }
+            if (emptyEvidence.isPresent()) {
+                emptyEvidence.orElseThrow().requireBinding(binding);
+            } else {
+                var evidence = snapshotEvidence.orElseThrow();
+                if (!binding.snapshotId().equals(OptionalLong.of(evidence.snapshot()))
+                        || !binding.schemaIdentity().orElseThrow().tableIdentity().equals(evidence.identity())) {
+                    throw new IllegalArgumentException("Read declaration differs from policy evidence");
+                }
+            }
+        }
+
+        public SelectedTableRead evidence() {
+            return snapshotEvidence.orElseThrow(() -> new IllegalStateException("Empty selection has no snapshot"));
         }
     }
 

@@ -54,8 +54,8 @@ final class PaimonRetainedReadSelection {
     static ConnectorReadSelection fromInitial(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial,
             TableSchema schema) {
         var root = initial.root();
-        String identity = "paimon-empty-v1:" + root.tableUuid() + ":" + initial.revision()
-                + ":" + root.schemaFingerprint();
+        String identity = org.pangrova.connector.api.metadata.EmptyPaimonReadProof.sourceIdentity(
+                root.tableUuid(), initial.revision(), root.schemaFingerprint());
         return fromDeclaration(root, schema, new TableStatistics(0, 0, 0, Map.of()),
                 ReadSnapshotState.EMPTY, OptionalLong.empty(), identity);
     }
@@ -66,7 +66,7 @@ final class PaimonRetainedReadSelection {
         var fields = columns.typedColumns();
         var declaration = new ConnectorTableReadMetadata(columns, TableDeclarationEvidence.EXACT);
         var identity = tableIdentity(root);
-        var handle = new Handle(identity, selectedIdentity, snapshot.orElse(-1), schema.partitionKeys());
+        var handle = new Handle(identity, selectedIdentity, snapshot, schema.partitionKeys());
         var schemaIdentity = new ConnectorReadSchemaIdentity(identity, "paimon.branch-fields.v1:" + root.branch(),
                 fields, FieldIdStability.SELECTED_SOURCE);
         return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, handle.readIdentity(),
@@ -99,7 +99,7 @@ final class PaimonRetainedReadSelection {
     }
 
     /** No mutable catalog operation or ordinary SDK dispatch capability is attached to this handle. */
-    private record Handle(TableIdentity identity, String readIdentity, long snapshot,
+    private record Handle(TableIdentity identity, String readIdentity, OptionalLong snapshot,
             List<String> partitionKeys) implements ConnectorTableHandle {
         private Handle {
             partitionKeys = List.copyOf(partitionKeys);
@@ -109,12 +109,15 @@ final class PaimonRetainedReadSelection {
 
         @Override
         public ConnectorTableHandle withTimeTravelSnapshot(String snapshotToken) {
-            if (!Long.toString(snapshot).equals(snapshotToken)) {
+            if (snapshot.isEmpty() || !Long.toString(snapshot.getAsLong()).equals(snapshotToken)) {
                 throw new IllegalArgumentException("Retained Paimon read selector is immutable");
             }
             return this;
         }
 
-        @Override public String toString() { return "PaimonRetainedSelection[snapshot=" + snapshot + "]"; }
+        @Override public String toString() {
+            return snapshot.isPresent() ? "PaimonRetainedSelection[snapshot=" + snapshot.getAsLong() + "]"
+                    : "PaimonRetainedSelection[empty]";
+        }
     }
 }

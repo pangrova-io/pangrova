@@ -147,7 +147,9 @@ pub(in crate::source) fn authorized(
         let Some(AclCell::PaimonRead(p)) = selected.acl(id)? else {
             return Ok(None);
         };
-        if value.publication.is_none()
+        // Only a current foreground READ may observe an authentically unpublished declaration.
+        // Dataset and retained page requests still require a real, accepted publication.
+        if (value.publication.is_none() && purpose != PaimonSchemaPurpose::Read)
             || p.table != target
             || p.claimed != Some((value.declaration.uuid, value.schema_sha256))
             || p.catalog_revision != catalog.revision
