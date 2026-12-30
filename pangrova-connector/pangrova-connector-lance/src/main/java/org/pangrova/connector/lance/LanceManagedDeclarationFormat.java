@@ -55,6 +55,21 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
         return new LanceManagedInsert(table, session, parent, manifest, revalidate);
     }
 
+    @Override
+    public ConnectorMetadata retention(String catalog, SourceTableState head, AcceptedSourceSnapshot snapshot,
+            ConnectorSession session, org.pangrova.protocol.catalog.LanceBlobRetention.Controller controller,
+            Runnable revalidate) {
+        var table = LanceCatalogStore.decode(head);
+        if (!table.catalog().equals(catalog) || !table.datasetUri().startsWith("s3://")
+                || table.version() <= 0 || table.version() != snapshot.version()
+                || !table.tableId().equals(snapshot.tableId()) || !table.datasetUri().equals(snapshot.datasetUri())
+                || !LanceManagedBlobDeclaration.declared(table.properties())) {
+            throw new IllegalArgumentException("Expiration requires the accepted managed S3 Blob declaration");
+        }
+        return new LanceRetentionSelection(table, session,
+                new org.pangrova.connector.api.metadata.SourceSnapshot(head, snapshot), controller, revalidate);
+    }
+
     private static LanceTableHandle initial(String catalog, SourceTableState original) {
         var table = LanceCatalogStore.decode(original);
         if (!table.catalog().equals(catalog) || table.version() != 0 || table.revision() != 1

@@ -117,7 +117,10 @@ public final class StageSplitFetcher {
             // BYTE_RANGES denotes consumer capability. A selected Iceberg file remains one whole object
             // even when the exchange has several physical producers.
             if (fileGranularity == FileGranularity.BYTE_RANGES) {
-                var split = prepared.split().data();
+                if (prepared.splits().size() != 1) {
+                    throw new SecurityException("An exchange scan requires one exact Iceberg object");
+                }
+                var split = prepared.splits().get(0).data();
                 if (!split.hasIcebergExactTableRoot() || split.getStartOffset() != 0
                         || split.getLength() != org.pangrova.protocol.source.ExactSourceReadContract
                                 .require(split).sizeBytes()) {
@@ -125,7 +128,7 @@ public final class StageSplitFetcher {
                 }
             }
             sourcePlan.requireCurrent();
-            return new FetchedSplits(List.of(prepared.split()), sourcePlan, false, Optional.of(prepared));
+            return new FetchedSplits(prepared.splits(), sourcePlan, false, Optional.of(prepared));
         }
         if (materialization.isPresent()) {
             if (!"INSERT".equals(writeMode)) {

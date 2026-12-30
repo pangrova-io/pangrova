@@ -86,6 +86,7 @@ pub struct Build {
     pub principal: String,
     pub definition: Definition,
     pub claim: Option<Claim>,
+    pub grant: Option<super::rebuild::Grant>,
 }
 impl Build {
     pub fn issued(i: &super::Intent, root: Hash) -> Option<Self> {
@@ -103,6 +104,7 @@ impl Build {
             principal: i.principal.clone(),
             definition: definition.clone(),
             claim: None,
+            grant: None,
         })
     }
     pub fn matches(&self, d: &Directory) -> bool {
@@ -132,7 +134,9 @@ impl Build {
             return Err(CodecError::Inconsistent);
         }
         self.definition.append(p)?;
-        p.push(u8::from(self.claim.is_some()));
+        p.push(u8::from(self.claim.is_some()) | u8::from(self.grant.is_some()) << 1);
+        if let Some(grant)=&self.grant {grant.append(p)?;}
+
         if let Some(c) = &self.claim {
             c.owner.append(p)?;
             c.heartbeat.validate()?;
@@ -151,13 +155,17 @@ impl Build {
         Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        let id=Id::read(r)?;
+        let target=ManagedTableTarget::read(r)?;
+        let root=hash(r)?;
+        let principal=text(r,1024)?;
+        let definition=Definition::read(r)?;
+        let flags=r.u8()?;
+        if flags>3 {return Err(CodecError::Kind);}
+        let grant=if flags&2!=0 {Some(super::rebuild::Grant::read(r)?)} else {None};
         Ok(Self {
-            id: Id::read(r)?,
-            target: ManagedTableTarget::read(r)?,
-            root: hash(r)?,
-            principal: text(r, 1024)?,
-            definition: Definition::read(r)?,
-            claim: match r.u8()? {
+            id,target,root,principal,definition,grant,
+            claim: match flags&1 {
                 0 => None,
                 1 => {
                     let owner = Owner::read(r)?;
@@ -199,6 +207,7 @@ pub enum Action {
     ),
     AckObject(Slot, crate::object::ImmutableObjectRef),
     SealObject(Mapping),
+    ReconcileCommit(super::rebuild::Reconcile),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Intent {
@@ -208,6 +217,18 @@ pub struct Intent {
     pub nonce: [u8; 16],
 }
 impl Intent {
+    /// Authenticate the exact action14 original a maintenance reader asks to resume.
+    pub fn decode_reconcile(body: &[u8]) -> Result<Self> {
+        if body.len() > 2048 { return Err(CodecError::Bounds); }
+        let mut r=Cursor {rest:body};
+        let value=Self::read(&mut r)?;
+        let mut canonical=Vec::new();
+        value.append(&mut canonical)?;
+        if !matches!(value.action,Action::ReconcileCommit(_)) || canonical!=body || !r.rest.is_empty() {
+            return Err(CodecError::NonCanonical);
+        }
+        Ok(value)
+    }
     pub fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
         (
             RootActorRole::Coordinator,
@@ -237,12 +258,14 @@ impl Intent {
             Action::StartObject(..) => 11,
             Action::AckObject(..) => 12,
             Action::SealObject(_) => 13,
+            Action::ReconcileCommit(_) => 14,
         });
         if self.nonce == [0; 16] {
             return Err(CodecError::Bounds);
         }
         p.extend(self.nonce);
         match &self.action {
+            Action::ReconcileCommit(proof) => proof.append(p)?,
             Action::Reserve(slot) => slot.append(p)?,
             Action::Seal(mapping) if mapping.original.is_none() => mapping.append(p)?,
             Action::SealObject(mapping) if mapping.original.is_some() => mapping.append(p)?,
@@ -295,6 +318,7 @@ impl Intent {
                 crate::object::ImmutableObjectRef::read(r, super::remote::MAX_BYTES)?,
             ),
             13 => Action::SealObject(Mapping::read(r)?),
+            14 => Action::ReconcileCommit(super::rebuild::Reconcile::read(r)?),
             _ => return Err(CodecError::Kind),
         };
         Ok(Self {

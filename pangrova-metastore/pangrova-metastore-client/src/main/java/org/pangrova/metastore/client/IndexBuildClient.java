@@ -172,7 +172,29 @@ public final class IndexBuildClient {
         return mutate(enrollment, index, generation, attempt.toString(), 9, new byte[0], deadline, budget);
     }
 
+    /** Issue the exact successor of a retained declaration, under a fresh table maintenance term. */
+    public record CommittedWork(Result status, ByteString original) {}
+    public CommittedWork reconcileCommit(CurrentCoordinatorEnrollment enrollment, UUID index, int generation,
+            UUID leaseAttempt, long leaseEpoch, long originalRevision, String proposal,
+            Instant deadline, MetaCallDeadline budget) {
+        if (leaseEpoch <= 0 || originalRevision <= 0 || leaseAttempt.equals(new UUID(0,0)))
+            throw invalid("Invalid committed scalar work or maintenance term");
+        var value = mutateOriginal(enrollment, index, generation, leaseAttempt.toString(), 14, encode(out -> {
+            out.writeLong(originalRevision);
+            out.write(SourceCatalogIntentCodec.digestBytes(proposal));
+            out.writeLong(leaseAttempt.getMostSignificantBits());
+            out.writeLong(leaseAttempt.getLeastSignificantBits());
+            out.writeLong(leaseEpoch);
+        }), deadline, budget);
+        return new CommittedWork(value.status(),value.original());
+    }
+
     private Result mutate(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, String owner,
+            int action, byte[] payload, Instant deadline, MetaCallDeadline budget) {
+        return mutateOriginal(enrollment,index,generation,owner,action,payload,deadline,budget).status();
+    }
+
+    private CommittedWork mutateOriginal(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, String owner,
             int action, byte[] payload, Instant deadline, MetaCallDeadline budget) {
         if (!enrollment.hasIdentity() || !enrollment.getCertificateSha256().equals(certificate)
                 || enrollment.getEnrollmentRevision() <= 0 || generation < 0 || index.equals(new UUID(0, 0))) {
@@ -202,11 +224,11 @@ public final class IndexBuildClient {
         SourceAuthorityChecks.requireReceipt(request, receipt);
         var result = receipt.getIndexBuild();
         if (!operation.equals(result.getOperationSha256())
-                || result.hasHeartbeat() != (result.getAccepted() && action != Action.RELEASE.code)) {
+                || result.hasHeartbeat() != (result.getAccepted() && action != Action.RELEASE.code && action != 14)) {
             throw invalid("Index build receipt differs from the original operation");
         }
-        return new Result(result.getAccepted(), result.hasHeartbeat()
-                ? Optional.of(MetaWireCodec.decodeInstant(result.getHeartbeat())) : Optional.empty(), receipt.getAppliedRevision());
+        return new CommittedWork(new Result(result.getAccepted(), result.hasHeartbeat()
+                ? Optional.of(MetaWireCodec.decodeInstant(result.getHeartbeat())) : Optional.empty(), receipt.getAppliedRevision()), ByteString.copyFrom(body));
     }
 
     /** The expected claim revision is the receipt of this holder's last acquire or heartbeat. */

@@ -622,6 +622,7 @@ pub enum SourceCell {
     ManagedIcebergNamespace(Box<crate::managed::iceberg::ManagedIcebergNamespace>),
     IcebergCreateSeedSlot(Box<crate::managed::iceberg::OrdinarySeedSlot>),
     IcebergCreateSeedClaim(Box<crate::managed::iceberg::OrdinarySeedClaim>),
+    NativeOriginInspection(Box<crate::managed::origin::observation::NativeOriginInspection>),
     OrdinaryIcebergAppendSlot(Box<crate::managed::iceberg::OrdinaryAppendSlot>),
     OrdinaryIcebergAppendClaim(Box<crate::managed::iceberg::OrdinaryAppendObject>),
     ManagedIcebergTable(Box<crate::managed::iceberg::ManagedIcebergTable>),
@@ -641,6 +642,7 @@ pub enum SourceCell {
     LancePublication(Box<crate::source::ordinary::PublicationState>),
     LanceVersion(crate::source::ordinary::Version),
     BlobRetentionOrigin(crate::source::lance::retention::Origin),
+    BlobRetentionCoverage(crate::source::lance::retention::Coverage),
     BlobMetadataCustody(Box<crate::source::lance::retention::Custody>),
     LanceDeclaration(Box<crate::source::lance::Slot>),
     LanceNamespace(Box<crate::source::lance::namespace::Namespace>),
@@ -713,6 +715,7 @@ impl SourceCell {
             | Self::Paimon(_)
             | Self::IcebergCreateSeedSlot(_)
             | Self::IcebergCreateSeedClaim(_)
+            | Self::NativeOriginInspection(_)
             | Self::OrdinaryIcebergAppendSlot(_)
             | Self::OrdinaryIcebergAppendClaim(_)
             | Self::ManagedIcebergTable(_) => crate::managed::format::MANAGED_SOURCE_FEATURES,
@@ -812,6 +815,7 @@ impl SourceCell {
             }
             Self::IcebergCreateSeedSlot(v) => { p.push(101); v.append(&mut p, revision)?; }
             Self::IcebergCreateSeedClaim(v) => { p.push(102); v.append(&mut p)?; }
+            Self::NativeOriginInspection(v) => { p.push(121); v.append(&mut p, revision)?; }
             Self::OrdinaryIcebergAppendSlot(v) => { p.push(103); v.append(&mut p, revision)?; }
             Self::OrdinaryIcebergAppendClaim(v) => { p.push(104); v.append(&mut p)?; }
             Self::ManagedIcebergTable(v) => {
@@ -974,6 +978,7 @@ impl SourceCell {
                 p.push(29);
                 v.append(&mut p)?;
             }
+            Self::BlobRetentionCoverage(v) => { p.push(120); p.push(1); v.append(&mut p, revision)?; }
             Self::BlobMetadataCustody(v) => { p.push(119); v.append(&mut p)?; }
             Self::BlobRetentionOrigin(v) => { p.push(117); v.append(&mut p, revision)?; }
             Self::LanceVersion(v) => {
@@ -1079,6 +1084,7 @@ impl SourceCell {
             )?)),
             101 => Self::IcebergCreateSeedSlot(Box::new(crate::managed::iceberg::OrdinarySeedSlot::read(&mut r)?)),
             102 => Self::IcebergCreateSeedClaim(Box::new(crate::managed::iceberg::OrdinarySeedClaim::read(&mut r)?)),
+            121 => Self::NativeOriginInspection(Box::new(crate::managed::origin::observation::NativeOriginInspection::read(&mut r)?)),
             103 => Self::OrdinaryIcebergAppendSlot(Box::new(crate::managed::iceberg::OrdinaryAppendSlot::read(&mut r)?)),
             104 => Self::OrdinaryIcebergAppendClaim(Box::new(crate::managed::iceberg::OrdinaryAppendObject::read(&mut r)?)),
             20 => Self::ManagedIcebergTable(Box::new(
@@ -1151,6 +1157,7 @@ impl SourceCell {
             91 => Self::IndexHead(crate::source::indexing::publication::Head::read(&mut r)?),
             69 => Self::Generation(Box::new(crate::source::generation::Cell::read(&mut r)?)),
             55 => Self::CompactionPage(Box::new(crate::source::compaction::Cell::read(&mut r)?)),
+            120 if r.u8()? == 1 => Self::BlobRetentionCoverage(crate::source::lance::retention::Coverage::read(&mut r)?),
             119 => Self::BlobMetadataCustody(Box::new(crate::source::lance::retention::Custody::read(&mut r)?)),
             117 => Self::BlobRetentionOrigin(crate::source::lance::retention::Origin::read(&mut r)?),
             71 => Self::LanceVersion(crate::source::ordinary::Version::read(&mut r)?),
@@ -1229,6 +1236,7 @@ pub fn native_name_index_key(
     identity.extend(index.identity_digest()?);
     source_key(generation, 32, &identity)
 }
+pub fn native_origin_inspection_key(generation: u64) -> Result<Vec<u8>, CodecError> { source_key(generation, 32, b"native-origin-inspection/v1") }
 pub fn native_global_name_custody_key(generation: u64) -> Result<Vec<u8>, CodecError> {
     source_key(generation, 32, &[10])
 }
@@ -1386,6 +1394,7 @@ impl SourceCell {
             ),
             Self::IcebergCreateSeedSlot(v) => Ok(v.seed.slots(generation)?.execution),
             Self::IcebergCreateSeedClaim(v) => v.key(generation),
+            Self::NativeOriginInspection(_) => native_origin_inspection_key(generation),
             Self::OrdinaryIcebergAppendSlot(v) => v.slot.key(generation),
             Self::OrdinaryIcebergAppendClaim(v) => v.claim_key(generation),
             Self::ManagedIcebergTable(v) => crate::managed::iceberg::table_key(
@@ -1426,6 +1435,7 @@ impl SourceCell {
             Self::LanceVersion(v) => v.key(generation),
             Self::BlobRetentionOrigin(v) => v.key(generation),
             Self::BlobMetadataCustody(v) => v.key(generation),
+            Self::BlobRetentionCoverage(v) => v.key(generation),
             Self::LanceOrdinarySlot(v) => v.key(generation),
             Self::LanceDeclaration(v) => v.key(generation),
             Self::LanceNamespace(v) => v.name.key(generation),
@@ -1772,6 +1782,7 @@ impl SourceIntent {
     /// has a separate authenticated bootstrap entry.
     pub fn require_ordinary_authority(&self) -> Result<(), SourceAuthorityRejection> {
         match self {
+            Self::QualifyNativeProofPolicy(i) if i.inspection_operation().is_ok_and(|v|v.is_some()) => Ok(()),
             Self::ManagedFormat(_)
             | Self::QualifyNativeProofPolicy(_)
             | Self::QualifyCatalogConfig(_) => Err(SourceAuthorityRejection::Unsupported),
@@ -2205,7 +2216,7 @@ impl SourceIntent {
                     ..
                 },
             ) => {
-                i.qualification.body.commitment()? == *policy_sha256
+                i.inspection_operation()?.is_none() && i.qualification.body.commitment()? == *policy_sha256
                     && i.qualification.body.exclusive_namespace_sha256
                         == *exclusive_namespace_sha256
             }
@@ -2302,6 +2313,7 @@ impl SourceIntent {
                 i.operation_id()? == *o
             }
             (Self::IcebergCreateSeed(i), SourceOutcome::IcebergCreateSeed(o)) => i.operation_id()? == *o,
+            (Self::QualifyNativeProofPolicy(i), SourceOutcome::NativeOriginInspection(o)) => i.inspection_operation()? == Some(*o),
             (Self::OrdinaryIcebergAppend(i), SourceOutcome::OrdinaryIcebergAppend(o)) => i.operation_id()? == *o,
             (Self::PaimonReader(i), SourceOutcome::PaimonReader(o)) => i.digest()? == o.0 && o.1 != [0; 32],
             (Self::MaterializationReader(i), SourceOutcome::MaterializationReader(o)) => {
@@ -2436,6 +2448,7 @@ impl SourceIntent {
                 i.administrator_certificate_sha256,
                 Some(i.administrator_enrollment_revision),
             ),
+            Self::QualifyNativeProofPolicy(i) if matches!(i.action,crate::managed::origin::NativeProofPolicyInstallAction::WitnessOriginalBytes{..}) => (Role::Coordinator,i.qualification.body.observer.certificate_sha256,Some(i.qualification.body.observer.enrollment_revision)),
             Self::QualifyNativeProofPolicy(i) => (
                 Role::Administrator,
                 i.administrator_certificate_sha256,
@@ -2638,6 +2651,7 @@ impl SourceAuthorityCommand {
             SourceIntent::MaterializationSeed(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationRefresh(i) => Some(i.operation_id()?),
             SourceIntent::IcebergCreateSeed(i) => Some(i.operation_id()?.to_vec()),
+            SourceIntent::QualifyNativeProofPolicy(i) => i.inspection_operation()?.map(|hash|hash.to_vec()),
             SourceIntent::OrdinaryIcebergAppend(i) => Some(i.operation_id()?.to_vec()),
             SourceIntent::PaimonReader(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationReader(i) => Some(i.operation_id()?),
@@ -2878,6 +2892,7 @@ pub enum SourceOutcome {
     Embedding(Hash),
     MaterializationRefresh([u8; 32]),
     IcebergCreateSeed([u8; 32]),
+    NativeOriginInspection([u8; 32]),
     OrdinaryIcebergAppend([u8; 32]),
     PaimonReader(([u8; 32], [u8; 32])),
     MaterializationReader([u8; 32]),
@@ -2929,6 +2944,7 @@ impl SourceAuthorityReceipt {
         if matches!(
             self.outcome,
             SourceOutcome::ManagedFormat { .. }
+                | SourceOutcome::NativeOriginInspection(_)
                 | SourceOutcome::NativeProofPolicyQualified { .. }
                 | SourceOutcome::ManagedIcebergCatalog(_)
                 | SourceOutcome::PaimonAddColumn(_)
@@ -3246,6 +3262,7 @@ impl SourceAuthorityReceipt {
                 p.extend(d);
             }
             SourceOutcome::IcebergCreateSeed(d) => { p.push(89); crate::source::session::require_hash(&d)?; p.extend(d); }
+            SourceOutcome::NativeOriginInspection(d) => { p.push(92); crate::source::session::require_hash(&d)?; p.extend(d); }
             SourceOutcome::OrdinaryIcebergAppend(d) => { p.push(90); crate::source::session::require_hash(&d)?; p.extend(d); }
             SourceOutcome::PaimonReader(d) => {
                 p.push(91);
@@ -3585,6 +3602,7 @@ impl SourceAuthorityReceipt {
             37 => SourceOutcome::StreamCheckpoint(hash(&mut r)?),
             40 => SourceOutcome::MaterializationRefresh(hash(&mut r)?),
             89 => SourceOutcome::IcebergCreateSeed(hash(&mut r)?),
+            92 => SourceOutcome::NativeOriginInspection(hash(&mut r)?),
             90 => SourceOutcome::OrdinaryIcebergAppend(hash(&mut r)?),
             91 => SourceOutcome::PaimonReader((hash(&mut r)?, hash(&mut r)?)),
             88 => SourceOutcome::MaterializationReader(hash(&mut r)?),

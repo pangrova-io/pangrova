@@ -611,6 +611,36 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return new AcceptedBlob(owner, membership, selected, rows, fieldId, uri, current, manifest);
     }
 
+    record RetainedBlob(AcceptedBlob acceptance, ExactReceipt pack, java.time.Instant acceptedAt,
+            long revision, String parentFingerprint, String parentPack, String indexSha256, int indexBytes) {}
+
+    synchronized RetainedBlob retainedBlob(String coordinator, String catalog, String schema, String table,
+            long version) throws IOException {
+        commands.write(67); commands.writeUTF(coordinator); commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT); commands.writeUTF(catalog); commands.writeUTF(schema);
+        commands.writeUTF(table); commands.writeLong(version); commands.flush(); response();
+        var id = replies.readUTF(); var fp = replies.readUTF(); var selected = replies.readLong();
+        var rows = replies.readLong(); int field = replies.readInt(); var uri = replies.readUTF();
+        var scope = replies.readUTF(); boolean current = replies.readBoolean();
+        var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(uri);
+        var manifest = exact(provider, scope); var pack = exact(provider, scope);
+        var time = java.time.Instant.parse(replies.readUTF()); long revision = replies.readLong();
+        var parent = replies.readUTF(); var parentPack = replies.readUTF(); var index = replies.readUTF();
+        long bytes = replies.readLong();
+        if (selected != version || version <= 0 || rows <= 0 || field < 0 || id.isBlank() || revision <= 0
+                || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(fp)
+                || (selected == 1) != parent.isEmpty() || parent.isEmpty() != parentPack.isEmpty()
+                || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(index)
+                || bytes <= 0 || bytes > 64 * 1024 || bytes >= pack.revision().sizeBytes()
+                || pack.revision().sizeBytes() > 1024 * 1024 || !pack.uri().equals(uri
+                        + "/_pangrova/blob-extents/" + fp + "/" + pack.sha256() + ".bin")
+                || !manifest.uri().equals(uri + "/_pangrova/prepared/" + fp + ".manifest")) {
+            throw new IOException("Foreign or incomplete retained Blob history");
+        }
+        return new RetainedBlob(new AcceptedBlob(id, fp, selected, rows, field, uri, current, manifest), pack,
+                time, revision, parent, parentPack, index, Math.toIntExact(bytes));
+    }
+
     synchronized java.util.Optional<OriginalWriteReceipt> originalWriteReceipt(String coordinator, String id)
             throws IOException {
         return historicalWrite(coordinator, id).map(OriginalBlobAdmissionEvidence::receipt);

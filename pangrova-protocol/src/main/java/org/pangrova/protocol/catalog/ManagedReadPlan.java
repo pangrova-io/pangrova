@@ -40,25 +40,28 @@ final class ManagedReadPlan {
     private ManagedReadPlan() {}
 
     static DataSplit requireEnvelope(TaskRequest task) {
+        return requireEnvelope(task, 1).get(0);
+    }
+
+    static java.util.List<DataSplit> requireEnvelope(TaskRequest task, int maxSplits) {
         var attempt = task.getAttempt();
         var bytes = task.getSubstraitPlan();
         String policy = task.getSecurity().getPolicyContextHash();
-        if (task.getSplitsCount() != 1 || !attempt.hasWorkerExecutionIdentity()
+        if (task.getSplitsCount() < 1 || task.getSplitsCount() > maxSplits || !attempt.hasWorkerExecutionIdentity()
                 || attempt.getStageId() != 0 || attempt.getPartitionId() != 0
                 || bytes.isEmpty() || bytes.size() > MAX_PLAN_BYTES || !policy.matches("[a-f0-9]{64}")
                 || !task.getResourceGrant().getGrantId().equals(attempt.getTaskId() + ":grant")) {
             throw denied();
         }
-        var split = task.getSplits(0);
         var expected = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_READ)
                 .setProtocol(task.getProtocol()).setAttempt(attempt).setSecurity(task.getSecurity())
                 .setSubstraitPlan(bytes).setSubstraitPlanChecksum(ProtocolChecksums.sha256(bytes))
-                .addSplits(split).setResourceGrant(task.getResourceGrant())
+                .addAllSplits(task.getSplitsList()).setResourceGrant(task.getResourceGrant())
                 .setDeadlineEpochMs(task.getDeadlineEpochMs()).setTraceContext(task.getTraceContext())
                 .setExecutionOptions(TaskExecutionOptions.newBuilder().putSessionProperties(POLICY, policy)
                         .setDirectResultOutput(true)).build();
         if (!task.equals(expected)) throw denied();
-        return split;
+        return task.getSplitsList();
     }
 
     static Plan parse(ByteString bytes) {

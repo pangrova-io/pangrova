@@ -152,11 +152,15 @@ impl SignedReadTaskApproval {
             (None, None)
         } else if self.is_paimon_read() {
             input = input.strip_prefix(Self::PAIMON_READ)?;
-            // The elected Worker independently verifies the exact plan and split.
+            let roster = input.starts_with(&[0u8; 32]);
+            if roster {
+                input = input.strip_prefix(&[0u8; 32][..])?.strip_prefix(b"R2")?;
+            }
+            // The elected Worker independently verifies the requested plan and every exact split.
             digest(&mut input)?;
             digest(&mut input)?;
-            paimon_read = Some(Box::new(meta_protocol::source::paimon::PaimonReadTarget {
-                member_sha256: digest(&mut input)?,
+            let binding = digest(&mut input)?;
+            let mut selection = meta_protocol::source::paimon::PaimonReadTarget {
                 authorization_revision: number(&mut input)?,
                 catalog: text(&mut input)?,
                 incarnation: text(&mut input)?,
@@ -167,8 +171,29 @@ impl SignedReadTaskApproval {
                 head_revision: number(&mut input)?,
                 snapshot: number(&mut input)?,
                 request_sha256: digest(&mut input)?,
-                ordinal: u32::from_be_bytes(input.split_off(..4)?.try_into().ok()?),
-            }));
+                members: Vec::new(),
+            };
+            let first = u32::from_be_bytes(input.split_off(..4)?.try_into().ok()?);
+            if roster {
+                if first != u32::MAX { return None; }
+                let n = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?);
+                if !(2..=16).contains(&n) { return None; }
+                let mut framed = b"PANGROVA-PAIMON-MEMBERS-V2\0".to_vec();
+                framed.extend(u32::from(n).to_be_bytes());
+                let mut seen = std::collections::BTreeSet::new();
+                for _ in 0..n {
+                    let ordinal = u32::from_be_bytes(input.split_off(..4)?.try_into().ok()?);
+                    let member = digest(&mut input)?;
+                    if !seen.insert(ordinal) || ordinal == u32::MAX { return None; }
+                    selection.members.push((ordinal,member));
+                    framed.extend(member);
+                }
+                if meta_common::digest::sha256(&framed) != binding { return None; }
+            } else {
+                if first == u32::MAX { return None; }
+                selection.members.push((first,binding));
+            }
+            paimon_read=Some(Box::new(selection));
             (None, None)
         } else if self.is_paimon() {
             input = input.strip_prefix(Self::PAIMON)?;
@@ -280,6 +305,8 @@ impl SignedReadTaskApproval {
             b"pangrova.iceberg-cdc-task.v1\0".to_vec()
         } else if realtime_event.is_some() {
             b"pangrova.realtime-event-task.v1\0".to_vec()
+        } else if paimon_read.as_ref().is_some_and(|r| r.members.len() > 1) {
+            b"pangrova.paimon-read-roster.v2\0".to_vec()
         } else if paimon_read.is_some() {
             b"pangrova.paimon-read-task.v1\0".to_vec()
         } else if paimon.is_some() {

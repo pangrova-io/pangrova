@@ -62,7 +62,7 @@ impl Window {
             || run
                 .details
                 .keys()
-                .filter(|k| k.starts_with("retention_"))
+                .filter(|k| k.starts_with("retention_arg"))
                 .count()
                 != 4
         {

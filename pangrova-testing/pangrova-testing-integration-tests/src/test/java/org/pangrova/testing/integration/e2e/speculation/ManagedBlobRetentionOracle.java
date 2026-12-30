@@ -23,7 +23,7 @@ final class ManagedBlobRetentionOracle {
 
     private ManagedBlobRetentionOracle() {}
 
-    static void requireProtectedHistory(IndependentLocalProcesses processes, String catalog, byte[] original)
+    static void requireProtectedHistory(IndependentLocalProcesses processes, String catalog, byte[] original, S3Client s3)
             throws Exception {
         var cutoff = System.currentTimeMillis() - Duration.ofDays(30).toMillis();
         try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement()) {
@@ -43,6 +43,34 @@ final class ManagedBlobRetentionOracle {
             var expected = Arrays.copyOfRange(original, 23, 70);
             assertThat(current.readAt(0, 47)).containsExactly(expected);
             assertThat(source.readAt(23, 47)).containsExactly(expected);
+            var authority = processes.stageAuthority();
+            ProcessMetaAuthority.RetainedBlob parent = null;
+            for (int version = 1; version <= 10; version++) {
+                var held = authority.meta().retainedBlob(authority.coordinator(), catalog, "default", "records", version);
+                var originalVersion = held.acceptance();
+                assertThat(originalVersion.currentHead()).isEqualTo(version == 10);
+                if (parent != null) {
+                    assertThat(held.parentFingerprint()).isEqualTo(parent.acceptance().fingerprint());
+                    assertThat(held.parentPack()).isEqualTo(parent.pack().sha256());
+                    assertThat(held.revision()).isGreaterThan(parent.revision());
+                    assertThat(held.acceptedAt()).isAfterOrEqualTo(parent.acceptedAt());
+                }
+                var pack = held.pack();
+                var object = s3.getObjectAsBytes(r -> r.bucket(BUCKET).key(pack.revision().objectKey())
+                        .versionId(pack.revision().versionId()));
+                assertThat(object.response().versionId()).isEqualTo(pack.revision().versionId());
+                var bytes = object.asByteArray();
+                assertThat((long) bytes.length).isEqualTo(pack.revision().sizeBytes());
+                assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes)).isEqualTo(pack.sha256());
+                assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(Arrays.copyOf(bytes, held.indexBytes())))
+                        .isEqualTo(held.indexSha256());
+                if (version >= 4) {
+                    var inherited = client.mediaRef(catalog, "default", "records", "payload", version, 3).orElseThrow();
+                    assertThat(inherited.manifestSha256()).isEqualTo(originalVersion.manifest().sha256());
+                    assertThat(inherited.readAt(23, 47)).containsExactly(expected);
+                }
+                parent = held;
+            }
         }
         try (var db = processes.metadataDataSource().getConnection();
                 var q = db.prepareStatement("""

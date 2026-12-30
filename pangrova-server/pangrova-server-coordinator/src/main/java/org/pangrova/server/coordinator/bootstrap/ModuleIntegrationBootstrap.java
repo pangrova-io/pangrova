@@ -78,6 +78,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     // Indexing
     private IndexingBootstrap indexingBootstrap;
     private MetaScalarBuildService metaScalar;
+    private AutoCloseable metaScalarReconciliation;
     private IndexQueryBootstrap indexQueryBootstrap;
 
     private MetaStreamDiscovery streamDiscovery;
@@ -284,6 +285,13 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         metaScalar = MetaScalarBuildService.open(config, handles, projection, metrics);
     }
 
+    synchronized void startMetaScalarReconciliation(MetaIndexDeclarations declarations) {
+        if (metaScalar == null || metaScalarReconciliation != null) {
+            throw new IllegalStateException("Original scalar reconciliation requires one installed build owner");
+        }
+        metaScalarReconciliation = declarations.startReconciliation(this::tableMaintenanceLease);
+    }
+
     MetaScalarBuildService getMetaScalar() { return metaScalar; }
 
     IndexingBootstrap getIndexingBootstrap() { return indexingBootstrap; }
@@ -377,8 +385,11 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     private void closeIndexing() {
-        ResourceCloser.closeAll(null, () -> closeModule(metaScalar, "meta_scalar"),
+        ResourceCloser.closeAll(null,
+                () -> closeModule(metaScalarReconciliation, "meta_scalar_reconciliation"),
+                () -> closeModule(metaScalar, "meta_scalar"),
                 () -> closeModule(indexingBootstrap, "indexing"));
+        metaScalarReconciliation = null;
         metaScalar = null;
         indexingBootstrap = null;
     }

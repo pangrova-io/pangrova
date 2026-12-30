@@ -188,6 +188,18 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         return managedTableAccess(user, tenant, catalog, schema, mutation);
     }
 
+    /** A lease-fenced maintenance observation, not a synthesized SQL user or cached ACL. */
+    Access committedIndexAccess(org.pangrova.metastore.client.IndexCommitWork.Holder held) {
+        var check=new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT,held.catalog(),held.schema(),null);
+        var access=load(Optional.of(held.tenant()),held.principal(),held.tenant(),Optional.of(check));
+        if (!access.evaluate(acl -> acl.authorized() && acl.canAlterAllTables(held.catalog(),held.schema())))
+            throw new AuthorizationDeniedException("Committed index declaration no longer has ALTER and SELECT");
+        return access;
+    }
+    CoordinatorMetaRuntime indexWorkRuntime() {
+        return Objects.requireNonNull(selected.get(), "Meta index work runtime missing");
+    }
+
     Access managedTableAccess(UserIdentity user, String tenant, String catalog, String schema, boolean mutation) {
         if (user == null || user.principal() == null || user.principal().isBlank()
                 || tenant == null || tenant.isBlank()) {

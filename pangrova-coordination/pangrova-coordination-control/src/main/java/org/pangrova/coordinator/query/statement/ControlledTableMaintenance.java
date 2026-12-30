@@ -103,6 +103,18 @@ public final class ControlledTableMaintenance {
     private volatile WorkerReclusterDispatcher reclusterDispatcher;
     private volatile org.pangrova.coordinator.query.audit.TableControlAuditEmitter audit;
     private volatile CompactionPageAuthority compactionAuthority;
+    private volatile ManagedBlobExpiration blobExpiration;
+
+    @FunctionalInterface
+    public interface ManagedBlobExpiration {
+        List<TypedRow> withOriginal(TableControlRecord record, ConnectorSession session,
+                java.util.function.Function<ConnectorMetadata, List<TypedRow>> execute);
+    }
+
+    public synchronized void installManagedBlobExpiration(ManagedBlobExpiration owner) {
+        if (blobExpiration != null) throw new IllegalStateException("Blob expiration owner is already installed");
+        blobExpiration = java.util.Objects.requireNonNull(owner);
+    }
 
     // The process owns host installation and shutdown; both callers borrow the same qualification and execution.
     private volatile WorkerCompactionExecution workerCompaction;
@@ -522,8 +534,20 @@ public final class ControlledTableMaintenance {
         }
         ConnectorSession session = SessionContextConverter.toConnectorSession(
                 context, ref.catalog(), ref.schema());
-        ConnectorMetadata metadata = ConnectorTableLookup.getMetadata(
-                catalogs, ref.catalog(), session);
+        var owner = blobExpiration;
+        if (owner != null && operation == MaintenanceOperation.EXPIRE_SNAPSHOTS && record.isUsable()
+                && "LANCE".equals(record.format())) {
+            return owner.withOriginal(record, session, metadata -> executeSelected(operation, ref, context, mode,
+                    arguments, requireActive, minimumAge, control, record, policy, session, metadata));
+        }
+        return executeSelected(operation, ref, context, mode, arguments, requireActive, minimumAge, control, record,
+                policy, session, ConnectorTableLookup.getMetadata(catalogs, ref.catalog(), session));
+    }
+
+    private List<TypedRow> executeSelected(MaintenanceOperation operation, QualifiedTableName ref, QuerySession context,
+            String mode, Map<String, String> arguments, Runnable requireActive, Optional<Duration> minimumAge,
+            TableControlService control, TableControlRecord record, TableMaintenancePolicy policy,
+            ConnectorSession session, ConnectorMetadata metadata) {
         boolean automatic = MODE_AUTOMATIC.equals(mode);
         // A write notification carries only a name. It cannot grant the system principal
         // the writer's tenant or guarantee that the table still exists at dispatch time.
@@ -608,6 +632,14 @@ public final class ControlledTableMaintenance {
                 var details = new LinkedHashMap<>(ConnectorMaintenanceRun.admission(
                         session.getProperties().getOrDefault("tenant_id", ""), held.holderId(), held.epoch()));
                 connectorArguments.values().forEach((name, value) -> details.put("retention_" + name, value));
+                // Stable table control UUID and connector physical UUID are different identities.
+                if (blobExpiration != null && record.isUsable()) {
+                    details.put("retention_catalog", record.catalog());
+                    details.put("retention_catalog_incarnation", record.catalogIncarnationId());
+                    details.put("retention_catalog_revision", String.valueOf(record.catalogRevision()));
+                    details.put("retention_physical", record.formatTableUuid());
+                    details.put("retention_location", record.formatLocation());
+                }
                 admission = Map.copyOf(details);
             }
             // Meta verifies the durable Lance expiration attempt against this exact table lease.

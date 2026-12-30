@@ -62,7 +62,7 @@ public final class IcebergMembershipStream {
                     || !Sha256Digests.isSha256Hex(signedPolicyObjectSha256)
                     || signedPolicy.provider() != provider || signedPolicy.sizeBytes() <= 0
                     || signedPolicy.sizeBytes() > 8192 || !signedPolicy.scopeSha256().equals(providerScopeSha256)
-                    || !signedPolicy.matchesLocation(rootUri + "/native-policy/" + signedPolicySha256 + ".bin")) {
+                    || !signedPolicy.matchesLocation(rootUri + "/native-policy/" + signedPolicySha256 + ".bin", signedPolicy.sizeBytes())) {
                 throw new IllegalArgumentException("Invalid original native proof namespace");
             }
         }
@@ -90,7 +90,7 @@ public final class IcebergMembershipStream {
             if (!Sha256Digests.isSha256Hex(objectSha256) || proofObject.sizeBytes() <= 0
                     || proofObject.sizeBytes() > 64L * 1024 * 1024 * 1024
                     || !proofObject.scopeSha256().equals(namespace.providerScopeSha256())
-                    || !proofObject.matchesLocation(uri)) {
+                    || !proofObject.matchesLocation(uri, proofObject.sizeBytes())) {
                 throw new IllegalArgumentException("Invalid original native membership version or namespace");
             }
         }

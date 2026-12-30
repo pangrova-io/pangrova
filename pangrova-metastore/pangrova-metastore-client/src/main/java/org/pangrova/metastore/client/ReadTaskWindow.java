@@ -59,6 +59,7 @@ public final class ReadTaskWindow {
         private static final String MATERIALIZATION = "materialization-output/v1";
 
         private final DataSplit split;
+        private final java.util.List<String> roster;
         private final TaskRequest event;
         private final ByteString window;
         private final boolean compaction;
@@ -70,6 +71,7 @@ public final class ReadTaskWindow {
 
         private Source(CompactionWindow group) {
             this.split = null;
+            this.roster = java.util.List.of();
             this.event = null;
             this.window = group.id();
             this.compaction = true;
@@ -118,6 +120,7 @@ public final class ReadTaskWindow {
 
         private Source(DataSplit split, ByteString ordinary) {
             this.split = split;
+            this.roster = java.util.List.of();
             this.event = null;
             this.compaction = false;
             this.window = ordinary;
@@ -135,6 +138,7 @@ public final class ReadTaskWindow {
 
         private Source(TaskRequest event) {
             this.split = null;
+            this.roster = java.util.List.of();
             this.event = event;
             this.compaction = false;
             this.window = ByteString.copyFromUtf8(event.getCdcIngest().hasRealtimeOutput()
@@ -144,6 +148,7 @@ public final class ReadTaskWindow {
 
         private Source(DataSplit split, String id) {
             this.split = split;
+            this.roster = java.util.List.of();
             this.event = null;
             this.compaction = false;
             this.window = ByteString.copyFromUtf8(id);
@@ -165,8 +170,27 @@ public final class ReadTaskWindow {
         }
 
         public static Source paimonRead(TaskRequest task) {
-            return new Source(org.pangrova.protocol.catalog.PaimonReadTaskContract.requireShape(task),
-                    "paimon-read-output/v1");
+            var splits = org.pangrova.protocol.catalog.PaimonReadTaskContract.requireSplits(task);
+            if (splits.size() == 1) return new Source(splits.get(0), "paimon-read-output/v1");
+            return new Source(splits);
+        }
+
+        private Source(java.util.List<DataSplit> physical) {
+            this.split = physical.get(0);
+            this.roster = physical.stream().map(DataSplit::getSplitId).toList();
+            this.event = null;
+            this.compaction = false;
+            this.window = ByteString.copyFromUtf8("paimon-read-roster/v2");
+        }
+
+        private int workUnits() { return roster.isEmpty() ? 1 : roster.size(); }
+
+        private boolean failedUnits(String task, org.pangrova.protocol.v2.TaskReport report) {
+            var c = report.getCoverage();
+            if (!roster.isEmpty()) return !c.getAllWorkUnitsFailed() && c.getFailedWorkUnitIdsList().equals(roster);
+            return c.getAllWorkUnitsFailed() ? c.getFailedWorkUnitIdsCount() == 0
+                    : c.getFailedWorkUnitIdsCount() == 1 && (split == null ? task : split.getSplitId())
+                            .equals(c.getFailedWorkUnitIds(0));
         }
 
         /** A distinct pure read window for one exact external Lance registration. */
@@ -199,8 +223,8 @@ public final class ReadTaskWindow {
             if (split == null) return coverage.getSourceSnapshotsCount() == 0;
             if (!report.hasCoverage()) return report.getState() != TaskState.TASK_STATE_FINISHED;
             var source = SourceSnapshotReport.newBuilder().setSourceId(split.getSourceId())
-                    .setSnapshotId(split.getSourceSnapshot()).setExpectedWorkUnits(1)
-                    .setCompletedWorkUnits(report.getState() == TaskState.TASK_STATE_FINISHED ? 1 : 0).build();
+                    .setSnapshotId(split.getSourceSnapshot()).setExpectedWorkUnits(workUnits())
+                    .setCompletedWorkUnits(report.getState() == TaskState.TASK_STATE_FINISHED ? workUnits() : 0).build();
             return coverage.getSourceSnapshotsCount() == 1 && source.equals(coverage.getSourceSnapshots(0));
         }
     }
@@ -350,7 +374,7 @@ public final class ReadTaskWindow {
                 "Expected a finished Native output");
         var coverage = actual.getCoverage();
         require(coverage.getCompletionState() == CompletionState.COMPLETION_STATE_COMPLETE
-                && coverage.getExpectedWorkUnits() == 1 && coverage.getCompletedWorkUnits() == 1
+                && coverage.getExpectedWorkUnits() == source.workUnits() && coverage.getCompletedWorkUnits() == source.workUnits()
                 && coverage.getCoverageRatio() == 1.0 && coverage.getFailedWorkUnitIdsCount() == 0
                 && !coverage.getAllWorkUnitsFailed(), "Incomplete task coverage");
         return actual;
@@ -363,12 +387,9 @@ public final class ReadTaskWindow {
         if (actual.hasCoverage()) {
             var coverage = actual.getCoverage();
             require(coverage.getCompletionState() == CompletionState.COMPLETION_STATE_PARTIAL
-                    && coverage.getExpectedWorkUnits() == 1 && coverage.getCompletedWorkUnits() == 0
+                    && coverage.getExpectedWorkUnits() == source.workUnits() && coverage.getCompletedWorkUnits() == 0
                     && coverage.getCoverageRatio() == 0.0
-                    && (coverage.getAllWorkUnitsFailed() ? coverage.getFailedWorkUnitIdsCount() == 0
-                            : coverage.getFailedWorkUnitIdsCount() == 1
-                                    && (source.split == null ? task : source.split.getSplitId())
-                                            .equals(coverage.getFailedWorkUnitIds(0))),
+                    && source.failedUnits(task, actual),
                     "Inconsistent read failure evidence");
         }
         return actual;

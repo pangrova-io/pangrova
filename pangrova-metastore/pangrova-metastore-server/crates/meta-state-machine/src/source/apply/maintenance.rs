@@ -5,6 +5,7 @@ use meta_protocol::source::{
     maintenance::{self as model, Action, Cell, Intent, Run, Summary},
 };
 use meta_storage::{ScanStart, StateFamily};
+mod protected_blob;
 fn conflict() -> PlanError {
     PlanError::Rejected(SourceAuthorityRejection::Conflict)
 }
@@ -137,6 +138,10 @@ impl Transition<'_> {
         let g = selected.generation;
         let mut cells = Vec::new();
         match &intent.action {
+            Action::ProtectedBlob {run,table,catalog_incarnation,catalog_revision,authorization_revision} => {
+                protected_blob::require_all_protected(selected, &intent.actor, run, table, catalog_incarnation,
+                    *catalog_revision, *authorization_revision, cmd.observed_at)?;
+            }
             Action::Policy(value) => {
                 if let Some(Cell::Policy(old)) =
                     selected.maintenance_cell(model::policy_key(g, &value.table).map_err(err)?)?
@@ -148,6 +153,12 @@ impl Transition<'_> {
                 cells.push(Cell::Policy(value.clone()));
             }
             Action::Admit(run) => {
+                // Only the Lance controlled SQL path records retention arguments. Validate its
+                // durable invocation before accepting a run; never accept a caller's separate bounds.
+                if run.details.keys().any(|k| k.starts_with("retention_arg")) {
+                    meta_protocol::source::lance::retention::Window::for_run(run, &intent.actor)
+                        .map_err(|_| conflict())?;
+                }
                 if selected
                     .maintenance_cell(model::run_key(g, &run.run).map_err(err)?)?
                     .is_some()

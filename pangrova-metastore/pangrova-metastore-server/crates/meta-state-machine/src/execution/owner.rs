@@ -847,7 +847,7 @@ pub(crate) fn stage(
     let schedule_retirement = if reader_retirement.is_some() {
         let (_, original) = anchor.as_ref().ok_or_else(|| err("missing original retired execution"))?;
         crate::source::plan_schedule_retirement(
-            view, g, before, &original.anchor, now, revision, budget.max_journal_event_bytes,
+            view, g, before, &original.anchor, cmd.observed_at, revision, budget.max_journal_event_bytes,
         )?
     } else {
         None

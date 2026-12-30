@@ -16,6 +16,7 @@ pub mod custody;
 pub mod pin;
 pub mod publication;
 pub mod remote;
+pub mod rebuild;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -283,6 +284,7 @@ impl Directory {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
+    pub retained: bool,
     pub detail: Option<build::Id>,
     pub name: crate::source::acl::TableIdentity,
     pub catalog_incarnation: String,
@@ -291,7 +293,14 @@ pub struct Query {
     pub authorization_revision: u64,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Retention {
+    pub dropped: bool,
+    pub current_generation: u32,
+    pub source_through: Option<InstantValue>,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Observation {
+    pub retention: Option<Retention>,
     pub active: Vec<publication::Head>,
     pub publication: Option<publication::Published>,
     pub table_uuid: Id,

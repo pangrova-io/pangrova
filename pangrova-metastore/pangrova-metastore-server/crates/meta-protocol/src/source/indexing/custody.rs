@@ -192,6 +192,7 @@ mod tests {
             generation: 2,
         };
         let b = Build {
+            grant: None,
             id: id.clone(),
             target: ManagedTableTarget {
                 tenant: "tenant".into(),

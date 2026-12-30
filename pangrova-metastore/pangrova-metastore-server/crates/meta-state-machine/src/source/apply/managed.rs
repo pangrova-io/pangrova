@@ -111,6 +111,9 @@ impl Transition<'_> {
                                 self.applied,
                                 self.provider,
                             )?);
+                            // No work is synthesized by recovery, SELECT or an invalid commit.
+                            // This index is written atomically with the original journal link.
+                            changes.extend(super::index_rebuild::discover(selected, i, revision)?);
                             self.write_commit = Some(plan);
                         }
                         Mutation {

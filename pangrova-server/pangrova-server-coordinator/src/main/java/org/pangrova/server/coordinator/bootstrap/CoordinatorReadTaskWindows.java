@@ -29,6 +29,9 @@ final class CoordinatorReadTaskWindows {
     private record Key(String execution, String task) { }
 
     private final Map<Key, Pending> outstanding = new HashMap<>();
+    // Local exclusion only; the durable original custody and Meta receipt still own every transition.
+    // Retain an uncertain preparation until the original execution retires, never start another PUT.
+    private final Map<Key, Boolean> preparing = new HashMap<>();
     private final TaskWindowObjects objects;
     private final Path admission;
 
@@ -49,19 +52,34 @@ final class CoordinatorReadTaskWindows {
         String execution = seal.getAttempt().getQueryOrJobId();
         var key = new Key(execution, seal.getAttempt().getTaskId());
         boolean remote = permit.event().issuance().drainIdentity().remoteShuffle();
+        permit.requireCurrent().run();
+        // Check exclusivity and bounded capacity before entering provider I/O.
+        synchronized (outstanding) {
+            if (outstanding.size() + preparing.size() >= CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS
+                    || outstanding.containsKey(key) || preparing.containsKey(key)
+                    || outstanding.entrySet().stream().anyMatch(entry -> entry.getKey().execution().equals(execution)
+                            && (!remote || !entry.getValue().remote))
+                    || preparing.entrySet().stream().anyMatch(entry -> entry.getKey().execution().equals(execution)
+                            && (!remote || !entry.getValue()))) {
+                throw new IllegalStateException("Duplicate or excessive outstanding read window");
+            }
+            preparing.put(key, remote);
+        }
         var custody = TaskWindowCustody.begin(admission, seal.getAttempt().getExecutionOwner().getOwnerIncarnation(),
                 execution, remote ? source.id() : ByteString.EMPTY);
         var roster = objects.put(custody, tenant, execution, TaskWindowObjects.Purpose.ROSTER, seal.toByteArray(),
-                workflow, () -> runtime.requireConfirmedReady(workflow));
+                workflow, () -> {
+                    runtime.requireConfirmedReady(workflow);
+                    permit.requireCurrent().run();
+                });
         var window = windows.readOutput(source, seal, roster.revision(), roster.sha256(), expiry);
         var pending = new Pending(runtime, windows, window, seal, tenant, custody, permit);
         synchronized (outstanding) {
-            if (outstanding.size() >= CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS
-                    || outstanding.entrySet().stream().anyMatch(entry -> entry.getKey().execution().equals(execution)
-                            && (!remote || !entry.getValue().remote))
+            if (!Boolean.valueOf(remote).equals(preparing.get(key))
                     || outstanding.putIfAbsent(key, pending) != null) {
-                throw new IllegalStateException("Duplicate or excessive outstanding read window");
+                throw new IllegalStateException("Original read window preparation was retired");
             }
+            preparing.remove(key);
         }
         pending.reserve();
     }
@@ -105,6 +123,8 @@ final class CoordinatorReadTaskWindows {
         synchronized (outstanding) {
             outstanding.entrySet().removeIf(entry -> entry.getKey().execution().equals(execution)
                     && entry.getValue().released);
+            // Retirement frees only a local exclusion, not a provider object or a Meta slot.
+            preparing.keySet().removeIf(key -> key.execution().equals(execution));
         }
     }
 

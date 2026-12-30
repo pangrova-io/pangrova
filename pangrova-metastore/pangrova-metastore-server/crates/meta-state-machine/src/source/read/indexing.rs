@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Resolve the tenant, ACL, table UUID and declarations from the same Meta cut.
 use super::*;
+mod retained;
 use meta_protocol::{
     command::InstantValue,
     managed::iceberg::ManagedTableTarget,
@@ -51,6 +52,9 @@ pub fn read_index_directory(
         table: q.name.table.clone(),
         table_uuid,
     };
+    if q.retained {
+        return retained::read(&mut selected,q,&target,now,valid_through);
+    }
     let key = indexing::key(generation, &target).map_err(err)?;
     let (revision, rows): (u64, Vec<indexing::Entry>) = match selected.source(key)? {
         Some(SourceCell::Index(row)) if row.root_sha256 == binding.root_sha256 => (
@@ -176,6 +180,7 @@ pub fn read_index_directory(
         publication = Some(*record);
     }
     Ok((!selected.exhausted).then_some(Observation {
+        retention: None,
         active,
         publication,
         table_uuid,

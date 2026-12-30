@@ -67,6 +67,20 @@ public final class TableMaintenanceClient {
                 .orElse(ByteString.EMPTY)).setLimit(limit), deadline, workflow).orElseThrow();
     }
 
+    public IndexCommitWork.Page indexCommits(Optional<UUID> after, int limit, Instant deadline, MetaCallDeadline workflow) {
+        if (limit < 1 || limit > 8) throw invalid("Invalid committed index discovery limit");
+        var raw=read(ReadTableMaintenanceRequest.newBuilder().setAfterIndexCommit(after.map(TableMaintenanceClient::id)
+                .orElse(ByteString.EMPTY)).setLimit(limit),deadline,workflow).orElseThrow();
+        return IndexCommitWork.page(raw,after,limit);
+    }
+
+    public Optional<IndexCommitWork.Holder> indexCommitHolder(IndexCommitWork.Table work, IndexCommitWork.Index index,
+            IndexBuildClient.CommittedWork accepted, Instant deadline, MetaCallDeadline workflow) {
+        if (!accepted.status().accepted() || !work.indices().contains(index)) return Optional.empty();
+        return read(ReadTableMaintenanceRequest.newBuilder().setIndexCommitHolder(accepted.original()),deadline,workflow)
+                .map(value -> IndexCommitWork.holder(value,work,index));
+    }
+
     private static ByteString id(UUID id) {
         if (NIL.equals(id)) throw new IllegalArgumentException("Invalid maintenance identity");
         return ByteString.copyFrom(java.nio.ByteBuffer.allocate(16)
@@ -91,6 +105,19 @@ public final class TableMaintenanceClient {
         workflow.limit(ReadObservationChecks.requireExpiry(
                 observed, page.getObservationExpiresAt(), deadline, "Expired maintenance observation"));
         return page.hasOriginal() ? Optional.of(page.getOriginal()) : Optional.empty();
+    }
+
+    /** No physical grant: succeeds only when the active run's complete original history is protected. */
+    public void requireProtectedBlob(org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment actor,
+            LanceDeclarationClient.Name name, UUID run, Instant deadline, MetaCallDeadline workflow) {
+        var action = encode(out -> {
+            out.writeByte(6);
+            out.writeLong(run.getMostSignificantBits()); out.writeLong(run.getLeastSignificantBits());
+            for (String part : java.util.List.of(name.tenant(), name.catalog(), name.schema(), name.table(),
+                    name.catalogIncarnation())) SourceCatalogIntentCodec.text(out, part, 1024);
+            out.writeLong(name.catalogRevision()); out.writeLong(name.authorizationRevision());
+        });
+        commit(actor, action, deadline, workflow);
     }
 
     /** Only a definitive conflicting admission can be deferred to the original Worker drain path. */

@@ -17,9 +17,14 @@ import org.pangrova.planner.analysis.SplitSourceDescriptor;
 @FunctionalInterface
 public interface StageSplitSource {
     /** The final task plan must be recorded against the owner that prepared this exact split. */
-    record SelectedSplit(QuerySplit split, java.util.function.Consumer<byte[]> bindPlan) {
+    record SelectedSplit(List<QuerySplit> splits, java.util.function.Consumer<byte[]> bindPlan) {
+        public SelectedSplit(QuerySplit single, java.util.function.Consumer<byte[]> bindPlan) {
+            this(List.of(single), bindPlan);
+        }
+
         public SelectedSplit {
-            java.util.Objects.requireNonNull(split);
+            splits = List.copyOf(splits);
+            if (splits.isEmpty()) throw new IllegalArgumentException("A positive selection needs its physical input");
             java.util.Objects.requireNonNull(bindPlan);
         }
     }

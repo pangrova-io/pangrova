@@ -82,10 +82,11 @@ pub(crate) fn plan_schedule_retirement(
         return Err(err("schedule retirement changed original claim"));
     }
     let journal_key = query_acceptance_key(g, &original.execution_id).map_err(err)?;
-    let journal_raw = view
-        .read(Family::State, &journal_key)
-        .map_err(err)?
-        .ok_or_else(|| err("schedule retirement original journal missing"))?;
+    let Some(journal_raw) = view.read(Family::State, &journal_key).map_err(err)? else {
+        // Recovery may retain the elected occurrence without an accepted
+        // terminal. This is not authorization to release it or start another.
+        return Ok(None);
+    };
     let (journal_at, journal) =
         QueryJournalRecord::decode(&journal_raw, max_event_bytes).map_err(err)?;
     prior(journal_at, applied.index)?;
@@ -99,10 +100,10 @@ pub(crate) fn plan_schedule_retirement(
         ..
     } = journal
     else {
-        return Err(err("schedule retirement lacks committed original terminal"));
+        return Ok(None);
     };
     let Some(terminal) = value.terminal else {
-        return Err(err("schedule retirement terminal event missing"));
+        return Ok(None);
     };
     let accepted = &value.original_owner;
     if accepted.execution_id != original.execution_id

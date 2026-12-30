@@ -1296,6 +1296,16 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
             }
+            SourceRelativeValue::Source(SourceCell::BlobRetentionCoverage(c)) => {
+                use meta_protocol::source::lance::{declaration_key, Slot};
+                let key = declaration_key(self.generation, c.table).map_err(err)?;
+                let d = self.optional_record(key)?.ok_or_else(|| err("missing original Blob coverage declaration"))?;
+                if d.revision != c.declared_revision || !matches!(d.value,
+                    SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot)) if matches!(slot.as_ref(),
+                        Slot::Document(v) if v.declaration_sha256 == c.declaration && v.source.table_uuid() == Ok(c.table))) {
+                    return Err(err("Blob coverage was not created with the original table"));
+                }
+            }
             SourceRelativeValue::Source(SourceCell::BlobMetadataCustody(custody)) => {
                 let key = source::original_stage_seal_key(self.generation, &custody.fingerprint).map_err(err)?;
                 let stored = self.optional_record(key)?.ok_or_else(|| err("missing original Blob custody seal"))?;
@@ -2139,6 +2149,25 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 if !build.matches(&directory) {
                     return Err(err("index build disagrees with declaration"));
                 }
+                if let Some(grant)=&build.grant {
+                    use meta_protocol::{journal::{acceptance::{query_acceptance_key,QueryJournalRecord},provider::MAX_JOURNAL_EVENT_BYTES},
+                        managed::iceberg::ManagedIcebergCatalogAction,source::indexing::rebuild::Work};
+                    let key=query_acceptance_key(self.generation,&grant.execution).map_err(err)?;
+                    let (_,journal)=QueryJournalRecord::decode(&self.raw(&key)?,MAX_JOURNAL_EVENT_BYTES).map_err(err)?;
+                    journal.require_at(self.applied_log).map_err(err)?;
+                    let original=journal.write_commit().ok_or_else(||err("missing original index build commit"))?;
+                    let intent=original.generated_original().map_err(err)?;
+                    let ManagedIcebergCatalogAction::CommitTable{expected_head_revision,permit:Some(permit),..}=&intent.action else {return Err(err("wrong committed index build source"));};
+                    if original.committed_at.index!=grant.proof.revision || grant.proof.revision>=record.revision
+                        || build.id.generation==0 || journal.query_id()!=grant.execution || permit.owner.execution_id!=grant.execution
+                        || !Work::target(intent).is_some_and(|t|Work::physical(&build.target,&t))
+                        || expected_head_revision.checked_add(1)!=Some(build.definition.snapshot.head_revision)
+                        || Work::original_digest(intent).map_err(err)?!=grant.proof.proposal
+                        || grant.holder.attempt!=meta_protocol::source::compaction::uuid(&grant.proof.attempt)
+                        || build.claim.as_ref().is_some_and(|c|c.owner.coordinator!=grant.holder.coordinator
+                            ||c.owner.incarnation!=grant.holder.incarnation ||c.owner.enrollment!=grant.holder.enrollment
+                            ||c.owner.certificate!=grant.holder.certificate) {return Err(err("unauthorized committed index build"));}
+                }
                 if let Some(claim) = &build.claim {
                     let mut last = None;
                     for sequence in 0..claim.reserved {
@@ -2233,6 +2262,31 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             }
             SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
                 model.digest().map_err(err)?;
+            }
+            SourceRelativeValue::Source(SourceCell::NativeOriginInspection(row)) => {
+                let origin=row.original.read_original_plan().ok_or_else(||err("not an original reservation"))?;
+                let plan=&row.original.qualification;
+                let who=&plan.body;
+                let cut=row.witnessed_at.unwrap_or(row.reserved_at);
+                if row.current_revision()!=record.revision || !cut.at_or_before(self.applied_log)
+                    || who.observer.certificate_sha256==row.original.administrator_certificate_sha256
+                    || who.writer.certificate_sha256==row.original.administrator_certificate_sha256 {
+                    return Err(err("invalid native origin observer chronology"));
+                }
+                let admin=self.historical_actor(RootActorRole::Administrator,row.original.administrator_certificate_sha256,
+                    row.original.administrator_enrollment_revision,cut)?;
+                let writer=self.native_historical_actor(&who.writer,cut)?;
+                let observer=self.native_historical_actor(&who.observer,cut)?;
+                if writer.process_incarnation==observer.process_incarnation || admin.process_incarnation==observer.process_incarnation
+                    || admin.process_incarnation==writer.process_incarnation {return Err(err("native origin roles were not independent"))}
+                let marker=meta_protocol::root::genesis::RootGenesisCommitment::decode(&crate::preimage::need(self.view,Family::HardState,
+                    meta_protocol::root::genesis::ROOT_GENESIS_KEY)?).map_err(err)?;
+                let key=meta_protocol::source::policy::source_scope_policy_key(self.generation).map_err(err)?;
+                let (_,policy)=meta_protocol::source::policy::SourceScopePolicy::decode(&self.raw(&key)?).map_err(err)?;
+                // Recheck both original signatures and physical routing; the row by itself is
+                // never an installed native namespace, even after its read-only witness returns.
+                plan.verify(self.provider,marker.operator_signer_sha256,&policy,&who.root_route,&who.source_route).map_err(err)?;
+                origin.verify_signatures(plan,policy.maximum_records,self.provider,marker.operator_signer_sha256,policy.native_release_signer_sha256).map_err(err)?;
             }
             SourceRelativeValue::Source(SourceCell::OrdinaryIcebergAppendSlot(slot)) => {
                 self.check_ordinary_append_slot(record.revision, slot)?;

@@ -24,6 +24,14 @@ pub(super) async fn read(
         Lookup::WorkerRunId(v) if request.limit.is_none() => Query::WorkerStatus(id(v)?),
         Lookup::PolicyTableId(v) if request.limit.is_none() => Query::Policy(id(v)?),
         Lookup::SummaryTableId(v) if request.limit.is_none() => Query::Summary(id(v)?),
+        Lookup::AfterIndexCommit(v) => Query::IndexCommits(
+            if v.is_empty() {None} else {Some(id(v)?)},
+            request.limit.filter(|n|(1..=8).contains(n)).ok_or_else(|| invalid("index commit page"))?,
+        ),
+        Lookup::IndexCommitHolder(body) if request.limit.is_none() => Query::IndexCommitHolder(
+            meta_protocol::source::indexing::build::Intent::decode_reconcile(&body)
+                .map_err(|_| invalid("original index commit holder"))?,
+        ),
         Lookup::AfterRunId(v) => Query::Expired(
             if v.is_empty() { None } else { Some(id(v)?) },
             request

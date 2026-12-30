@@ -160,7 +160,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 30, 33 -> history(command == 33);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
-                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63 -> files(command);
+                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 67 -> files(command);
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
@@ -382,6 +382,22 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 var target = new LanceDeclarationClient.Name(tenant, principal, current.observation().authorizationRevision(),
                         catalogName, catalog.incarnation(), catalog.revision(), schema, table);
                 var declarations = client.sourcePublicationAuthority(source).lanceDeclarations();
+                if (command == 67) {
+                    long version = requests.readLong();
+                    if (version <= 0) throw new IOException("Expected one original retained version");
+                    var accepted = declarations.retainedBlob(actor, target, version, end, workflow);
+                    var origin = accepted.retention().orElseThrow();
+                    current.requireLive(); workflow.requireLive();
+                    replies.writeUTF(accepted.queryId()); replies.writeUTF(accepted.commitFingerprint());
+                    replies.writeLong(accepted.version()); replies.writeLong(accepted.rows());
+                    replies.writeInt(accepted.fieldId()); replies.writeUTF(accepted.uri());
+                    replies.writeUTF(accepted.storageScope()); replies.writeBoolean(accepted.currentHead());
+                    exact(accepted.manifest()); exact(origin.pack()); replies.writeUTF(origin.acceptedAt().toString());
+                    replies.writeLong(origin.acceptedRevision());
+                    replies.writeUTF(origin.parentFingerprint().orElse("")); replies.writeUTF(origin.parentPackSha256().orElse(""));
+                    replies.writeUTF(origin.indexSha256()); replies.writeLong(origin.indexBytes());
+                    return;
+                }
                 if (command == 63) {
                     long version = requests.readLong();
                     String execution = requests.readUTF();

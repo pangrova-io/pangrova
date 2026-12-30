@@ -21,6 +21,7 @@ pub(crate) async fn read_table_maintenance(
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<SelectedTableMaintenance, ReadFailure> {
+    let target=route.clone();
     with_coordinator_metadata(
         root,
         route,
@@ -33,6 +34,8 @@ pub(crate) async fn read_table_maintenance(
                 selected.generation,
                 applied,
                 &query,
+                &target,
+                certificate,
                 observed,
                 crate::codec::stored_from_library(&selected.applied.1),
                 inner.apply_limits,

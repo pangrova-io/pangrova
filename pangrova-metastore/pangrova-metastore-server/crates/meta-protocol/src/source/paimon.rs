@@ -38,8 +38,7 @@ pub struct PaimonReadTarget {
     pub head_revision: u64,
     pub snapshot: u64,
     pub request_sha256: Hash,
-    pub ordinal: u32,
-    pub member_sha256: Hash,
+    pub members: Vec<(u32, Hash)>,
 }
 
 /// Signed, statement-local identity of an unpublished first append. No catalog-head read may substitute for this.

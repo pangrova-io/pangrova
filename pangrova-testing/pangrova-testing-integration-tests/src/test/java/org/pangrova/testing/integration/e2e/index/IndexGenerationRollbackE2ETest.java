@@ -1,13 +1,11 @@
 package org.pangrova.testing.integration.e2e.index;
 
-import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 
-import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
-import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.types.value.TypedRow;
+import org.pangrova.metastore.client.IndexAuthorityClient;
+import org.pangrova.metastore.client.IndexPublication;
+import org.pangrova.server.coordinator.bootstrap.MetaIndexHistoryFixture;
 import org.pangrova.connector.api.metadata.SnapshotPinProvider;
-import org.pangrova.indexing.api.descriptor.IndexDescriptor;
-import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.junit.jupiter.api.BeforeAll;
@@ -19,10 +17,6 @@ import org.junit.jupiter.api.TestInfo;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
 
@@ -217,14 +211,13 @@ class IndexGenerationRollbackE2ETest extends SqlE2ETestBase {
             sqlRunner.executeDdl("CREATE INDEX idx_drop2 ON " + fqn()
                     + "(status) USING BLOOM_FILTER");
             IndexReadiness.awaitReady(sqlRunner, fqn(), "idx_drop2");
-            JdbcIndexMetadataStore store = new JdbcIndexMetadataStore(stateStoreDataSource(), TableWriteAuthorityFixture.create()::requireCurrent);
-            IndexDescriptor initial = requireIndex(store, "idx_drop2");
-            long initialSnapshot = Long.parseLong(initial.buildSnapshotId());
+            var initial = requireIndex("idx_drop2");
+            long initialSnapshot = initial.definition().snapshot().snapshotId();
             SnapshotPinProvider pins = snapshotPins();
-            assertThat(pins.getSnapshotPinsForIndex(CATALOG, SCHEMA, tableName, initial.indexId()))
+            assertThat(pins.getSnapshotPinsForIndex(CATALOG, SCHEMA, tableName, initial.id().toString()))
                     .extracting(org.pangrova.connector.api.index.SnapshotPinReference::snapshotToken)
                     .contains(Long.toString(initialSnapshot));
-            List<IndexFileMapping> initialFiles = store.getIndexFileMappings(initial.indexId());
+            var initialFiles = files(initial.id(),initial.generation());
             assertThat(initialFiles).isNotEmpty().allSatisfy(mapping -> {
                 assertThat(mapping.generation()).isEqualTo(initial.generation());
                 assertPhysicalIndexFile(mapping);
@@ -239,18 +232,19 @@ class IndexGenerationRollbackE2ETest extends SqlE2ETestBase {
             await("rebuilt scalar generation and physical files")
                     .atMost(Duration.ofSeconds(30))
                     .untilAsserted(() -> {
-                        IndexDescriptor rebuilt = requireIndex(store, "idx_drop2");
-                        assertThat(rebuilt.state()).isEqualTo(IndexState.READY);
+                        var rebuilt = requireIndex("idx_drop2");
+                        assertThat(rebuilt.activeRevision()).isPresent();
                         assertThat(rebuilt.generation()).isEqualTo(initial.generation() + 1);
-                        assertThat(rebuilt.buildSnapshotId()).isNotEqualTo(initial.buildSnapshotId());
-                        long rebuiltSnapshot = Long.parseLong(rebuilt.buildSnapshotId());
+                        assertThat(rebuilt.definition().snapshot()).isNotEqualTo(initial.definition().snapshot());
+                        long rebuiltSnapshot = rebuilt.definition().snapshot().snapshotId();
                         assertThat(pins.getSnapshotPinsForIndex(
-                                CATALOG, SCHEMA, tableName, initial.indexId()))
+                                CATALOG, SCHEMA, tableName, initial.id().toString()))
                                 .extracting(org.pangrova.connector.api.index.SnapshotPinReference::snapshotToken)
                                 .containsExactlyInAnyOrder(
                                         Long.toString(initialSnapshot), Long.toString(rebuiltSnapshot));
-                        List<IndexFileMapping> files = store.getIndexFileMappings(initial.indexId());
-                        assertThat(files).extracting(IndexFileMapping::generation)
+                        var files = java.util.stream.Stream.concat(files(initial.id(),initial.generation()).stream(),
+                                files(rebuilt.id(),rebuilt.generation()).stream()).toList();
+                        assertThat(files).extracting(PhysicalMapping::generation)
                                 .contains(initial.generation(), rebuilt.generation());
                         files.forEach(mapping -> assertPhysicalIndexFile(mapping));
                     });
@@ -262,13 +256,18 @@ class IndexGenerationRollbackE2ETest extends SqlE2ETestBase {
 
             // DROP INDEX — should mark ALL generations (gen 1 + gen 2) as DROPPED
             sqlRunner.executeDdl("DROP INDEX idx_drop2 ON " + fqn());
-            assertThat(store.findIndex(initial.indexId()).orElseThrow().state())
-                    .isEqualTo(IndexState.DROPPED);
+            var retired=history().retained(initial.id(),initial.generation());
+            assertThat(retired.dropped()).isTrue();
+            assertThat(retired.declaration().generation()).isEqualTo(initial.generation()+1);
+            var retiredSuccessor=history().retained(initial.id(),retired.declaration().generation());
+            assertThat(retiredSuccessor.dropped()).isTrue();
+            assertThat(retired.original().active()).isFalse();assertThat(retiredSuccessor.original().active()).isFalse();
             // DROP retires query use immediately. The default grace period keeps
             // both physical generations and Iceberg refs until the GC cycle.
-            assertThat(pins.getSnapshotPinsForIndex(CATALOG, SCHEMA, tableName, initial.indexId()))
+            assertThat(pins.getSnapshotPinsForIndex(CATALOG, SCHEMA, tableName, initial.id().toString()))
                     .hasSize(2);
-            store.getIndexFileMappings(initial.indexId()).forEach(mapping -> assertPhysicalIndexFile(mapping));
+            files(initial.id(),initial.generation()).forEach(mapping -> assertPhysicalIndexFile(mapping));
+            files(initial.id(),retired.declaration().generation()).forEach(mapping -> assertPhysicalIndexFile(mapping));
 
             // Verify no active index remains
             List<TypedRow> indexesAfter = sqlRunner.execute("SHOW INDEXES FROM " + fqn());
@@ -332,31 +331,29 @@ class IndexGenerationRollbackE2ETest extends SqlE2ETestBase {
     /**
      * Counts distinct generations for a given index in the metadata store.
      */
-    private int countIndexGenerations(String table, String indexName) {
-        try (Connection conn = stateStoreDataSource().getConnection();
-             PreparedStatement ps = conn.prepareStatement(
-                     "SELECT COUNT(DISTINCT mappings.generation) FROM index_file_mappings mappings "
-                             + "JOIN index_descriptors descriptors ON mappings.index_id = descriptors.index_id "
-                             + "WHERE descriptors.tenant_id = ? AND descriptors.catalog_name = ? "
-                             + "AND descriptors.schema_name = ? AND descriptors.table_name = ? "
-                             + "AND descriptors.index_name = ?")) {
-            bindIndexIdentity(ps, table, indexName);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt(1) : 0;
-            }
-        } catch (SQLException e) {
-            throw new IllegalStateException("Cannot inspect persisted index generations", e);
+    private MetaIndexHistoryFixture history() {
+        return new MetaIndexHistoryFixture(fileAuthorityFixture(),authenticatedCatalogSession(CATALOG),CATALOG,SCHEMA,tableName);
+    }
+    private IndexAuthorityClient.Row requireIndex(String name){
+        var rows=history().directory().rows().stream().filter(r -> r.definition().name().equals(name)).toList();
+        assertThat(rows).hasSize(1);var row=rows.get(0);assertThat(row.activeRevision()).isPresent();return row;
+    }
+    private int countIndexGenerations(String table,String name){
+        assertThat(table).isEqualTo(tableName);var row=requireIndex(name);
+        // Open originals, retaining N and N-1 before attributing either physical generation.
+        var observed=new java.util.HashSet<Integer>();
+        for(int n=Math.max(0,row.generation()-1);n<=row.generation();n++){
+            var current=files(row.id(),n);assertThat(current).isNotEmpty();
+            current.forEach(m->{assertPhysicalIndexFile(m);observed.add(m.generation());});
         }
+        return observed.size();
     }
-
-    private IndexDescriptor requireIndex(JdbcIndexMetadataStore store, String indexName) {
-        return store.findIndexesByTable(
-                        authenticatedCatalogSession(CATALOG).getProperties().get("tenant_id"),
-                        CATALOG, SCHEMA, tableName).stream()
-                .filter(index -> index.indexName().equals(indexName))
-                .findFirst().orElseThrow();
+    private record PhysicalMapping(int generation,IndexPublication.Mapping original) {}
+    private List<PhysicalMapping> files(java.util.UUID id,int generation){
+        var selected=history().retained(id,generation).original().content();assertThat(selected.id()).isEqualTo(id);
+        assertThat(selected.generation()).isEqualTo(generation);return selected.files().stream()
+                .map(f->new PhysicalMapping(selected.generation(),f)).toList();
     }
-
     private SnapshotPinProvider snapshotPins() {
         var current = authenticatedCatalogSession(CATALOG);
         var scoped = org.pangrova.metadata.connector.DefaultConnectorSession.fromSessionContext(
@@ -369,60 +366,24 @@ class IndexGenerationRollbackE2ETest extends SqlE2ETestBase {
                 .getSnapshotPinProvider().orElseThrow();
     }
 
-    private void assertPhysicalIndexFile(IndexFileMapping mapping) {
-        Path path = Path.of(mapping.indexFilePath());
-        assertThat(Files.isRegularFile(path)).as("persisted scalar index file: %s", path).isTrue();
+    private void assertPhysicalIndexFile(PhysicalMapping value) {
+        var m=value.original();String location=m.artifact();
+        Path path=location.startsWith("file:")?Path.of(java.net.URI.create(location)):Path.of(location);
+        assertThat(path.isAbsolute()).isTrue();
+        assertThat(Files.isRegularFile(path)).as("persisted scalar index file: %s",path).isTrue();
         try {
-            assertThat(Files.size(path)).isEqualTo(mapping.indexSizeBytes());
-        } catch (java.io.IOException failure) {
-            throw new IllegalStateException("Cannot read persisted scalar index file " + path, failure);
-        }
-    }
-
-    /**
-     * Counts non-DROPPED descriptors for the exact tenant and table.
-     */
-    private int countActiveIndexDescriptors(String table, String indexName) {
-        try (Connection conn = stateStoreDataSource().getConnection();
-             PreparedStatement ps = conn.prepareStatement(
-                     "SELECT COUNT(*) FROM index_descriptors "
-                             + "WHERE tenant_id = ? AND catalog_name = ? AND schema_name = ? "
-                             + "AND table_name = ? AND index_name = ? AND state != 'DROPPED'")) {
-            bindIndexIdentity(ps, table, indexName);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt(1) : 0;
+            assertThat(Files.size(path)).isEqualTo(m.size());var sha=java.security.MessageDigest.getInstance("SHA-256");
+            try(var in=new java.security.DigestInputStream(Files.newInputStream(path),sha)){
+                in.transferTo(java.io.OutputStream.nullOutputStream());
             }
-        } catch (SQLException e) {
-            throw new IllegalStateException("Cannot inspect persisted index state", e);
-        }
+            assertThat(java.util.HexFormat.of().formatHex(sha.digest())).isEqualTo(m.checksum());
+        }catch(java.io.IOException|java.security.NoSuchAlgorithmException e){throw new IllegalStateException("Cannot verify "+path,e);}
     }
-
-    /**
-     * Counts index file mappings for a given index (detects stale files).
-     */
-    private int countIndexFileMappings(String table, String indexName) {
-        try (Connection conn = stateStoreDataSource().getConnection();
-             PreparedStatement ps = conn.prepareStatement(
-                     "SELECT COUNT(*) FROM index_file_mappings mappings "
-                             + "JOIN index_descriptors descriptors ON mappings.index_id = descriptors.index_id "
-                             + "WHERE descriptors.tenant_id = ? AND descriptors.catalog_name = ? "
-                             + "AND descriptors.schema_name = ? AND descriptors.table_name = ? "
-                             + "AND descriptors.index_name = ?")) {
-            bindIndexIdentity(ps, table, indexName);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt(1) : 0;
-            }
-        } catch (SQLException e) {
-            throw new IllegalStateException("Cannot inspect persisted index file mappings", e);
-        }
+    private int countActiveIndexDescriptors(String table,String name){
+        assertThat(table).isEqualTo(tableName);
+        return Math.toIntExact(history().directory().rows().stream().filter(r->r.definition().name().equals(name)).count());
     }
-
-    private void bindIndexIdentity(PreparedStatement statement, String table, String indexName)
-            throws SQLException {
-        statement.setString(1, authenticatedCatalogSession(CATALOG).getProperties().get("tenant_id"));
-        statement.setString(2, CATALOG);
-        statement.setString(3, SCHEMA);
-        statement.setString(4, table);
-        statement.setString(5, indexName);
+    private int countIndexFileMappings(String table,String name){
+        assertThat(table).isEqualTo(tableName);var row=requireIndex(name);return files(row.id(),row.generation()).size();
     }
 }

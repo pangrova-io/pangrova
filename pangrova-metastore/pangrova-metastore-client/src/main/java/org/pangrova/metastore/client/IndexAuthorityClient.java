@@ -143,19 +143,37 @@ public final class IndexAuthorityClient {
     }
 
     public Selection read(Scope scope, Optional<Generation> detail, Instant deadline, MetaCallDeadline workflow) {
+        return observe(scope,detail,false,deadline,workflow).selection();
+    }
+
+    /** Not an active-generation hint: only the exact known historical original, for retention inspection. */
+    public sealed interface RetainedResult permits RetainedGeneration,RefusedRetained {}
+    public record RefusedRetained(Reason reason) implements RetainedResult {}
+    public record RetainedGeneration(UUID tableId, Row declaration, boolean dropped, IndexPublication original,
+            Optional<Instant> sourceProtectedThrough) implements RetainedResult {}
+    private record Projected(Selection selection,Optional<RetainedGeneration> retained) {}
+
+    public RetainedResult readRetained(Scope scope,Generation id,Instant deadline,MetaCallDeadline workflow) {
+        var result=observe(scope,Optional.of(id),true,deadline,workflow);
+        if(result.selection() instanceof Refused refused) return new RefusedRetained(refused.reason());
+        return result.retained().orElseThrow(()->invalid("Missing original retained index receipt"));
+    }
+
+    private Projected observe(Scope scope, Optional<Generation> detail,boolean retained,Instant deadline, MetaCallDeadline workflow) {
         workflow.limit(deadline);
         var request = ReadIndexDirectoryRequest.newBuilder().setRoute(route)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setTenant(scope.tenant())
                 .setPrincipal(scope.principal()).setAuthorizationRevision(scope.authorizationRevision())
                 .setCatalog(scope.catalog()).setCatalogIncarnation(scope.incarnation())
                 .setCatalogRevision(scope.catalogRevision()).setSchema(scope.schema()).setTable(scope.table());
+        if(retained)request.setRetainedGeneration(true);
         detail.ifPresent(id -> request.setPublicationIndex(ByteString.copyFrom(encode(out -> {
             out.writeLong(id.index().getMostSignificantBits());
             out.writeLong(id.index().getLeastSignificantBits());
         }))).setPublicationGeneration(id.generation()));
         var response = MetaClient.unary(channel, READ, request.build(), 64 * 1024, workflow);
         if (response.hasUnavailable()) {
-            return new Refused(SourceAuthorityChecks.requireReason(response.getUnavailable()));
+            return new Projected(new Refused(SourceAuthorityChecks.requireReason(response.getUnavailable())),Optional.empty());
         }
         var observed = response.getObservation();
         if (!observed.hasDirectoryRevision() || observed.getDirectoryRevision() > observed.getApplied().getIndex()
@@ -181,12 +199,26 @@ public final class IndexAuthorityClient {
             return row;
         }).toList();
         Optional<IndexPublication> selected = Optional.empty();
+        Optional<RetainedGeneration> audit=Optional.empty();
         if (observed.hasPublication()) {
             var expected = detail.orElseThrow(() -> invalid("Unrequested publication"));
             selected = Optional.of(publication(rows, expected, observed.getPublication(),
                     observed.getApplied().getIndex(), at));
+            var proof=observed.getPublication();
+            if (retained) {
+                if(!proof.hasDeclarationDropped() || !proof.hasCurrentGeneration() || proof.getActive() || rows.size()!=1
+                    || rows.get(0).generation()!=proof.getCurrentGeneration() || rows.get(0).activeRevision().isPresent())
+                    throw invalid("Wrong retained index authority response");
+                Optional<Instant> through=proof.hasSourceProtectedThrough()?
+                    Optional.of(MetaWireCodec.decodeInstant(proof.getSourceProtectedThrough())):Optional.empty();
+                // May be expired; never invent an Iceberg tag or extend provider protection beyond this horizon.
+                audit=Optional.of(new RetainedGeneration(uuid(observed.getTableUuid()),rows.get(0),
+                    proof.getDeclarationDropped(),selected.orElseThrow(),through));
+            } else if(proof.hasDeclarationDropped()||proof.hasCurrentGeneration()||proof.hasSourceProtectedThrough()){
+                throw invalid("Unexpected retained generation data");
+            }
         }
-        return new Directory(scope, uuid(observed.getTableUuid()), observed.getDirectoryRevision(), rows, expiry, selected);
+        return new Projected(new Directory(scope, uuid(observed.getTableUuid()), observed.getDirectoryRevision(), rows, expiry, selected),audit);
     }
 
     /** An authorized historical generation is readable for rollback but cannot be the current READY generation. */

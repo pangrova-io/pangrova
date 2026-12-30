@@ -84,7 +84,8 @@ pub(super) fn read_allowed(
         || target.snapshot != head.snapshot
         || target.head_revision != head.applied
         || target.request_sha256 != head.request_sha256
-        || target.ordinal >= head.member_count
+        || target.members.is_empty() || target.members.len() > 16
+        || target.members.iter().any(|(ordinal,_)| *ordinal >= head.member_count)
     {
         return Ok(false);
     }
@@ -97,23 +98,26 @@ pub(super) fn read_allowed(
     if applied != head.applied || version.pointer.reference != head.reference {
         return Ok(false);
     }
-    let Some(id) = version.commit.slots.get(target.ordinal as usize) else {
-        return Ok(false);
-    };
-    let key = model::slot_key(g, id).map_err(err)?;
-    let Some((at, member)) = selected.table_cell::<SourceCell>(key)? else {
-        return Ok(false);
-    };
-    let Some(object) = model::object(&member, &target.uuid) else {
-        return Ok(false);
-    };
-    let mut bytes = Vec::from(object.scope_sha256);
-    for text in [&object.object_key, &object.version_id] {
-        bytes.extend((text.len() as u32).to_be_bytes());
-        bytes.extend(text.as_bytes());
+    let mut seen = std::collections::BTreeSet::new();
+    for (ordinal, original) in &target.members {
+        if !seen.insert(*ordinal) { return Ok(false); }
+        let Some(id) = version.commit.slots.get(*ordinal as usize) else {
+            return Ok(false);
+        };
+        let key = model::slot_key(g, id).map_err(err)?;
+        let Some((at, member)) = selected.table_cell::<SourceCell>(key)? else {
+            return Ok(false);
+        };
+        let Some(object) = model::object(&member, &target.uuid) else {
+            return Ok(false);
+        };
+        let mut bytes = Vec::from(object.scope_sha256);
+        for text in [&object.object_key, &object.version_id] {
+            bytes.extend((text.len() as u32).to_be_bytes());
+            bytes.extend(text.as_bytes());
+        }
+        bytes.extend(object.size_bytes.to_be_bytes());
+        if at >= applied || meta_common::digest::sha256(&bytes) != *original { return Ok(false); }
     }
-    bytes.extend(object.size_bytes.to_be_bytes());
-    Ok(!selected.exhausted
-        && at < applied
-        && meta_common::digest::sha256(&bytes) == target.member_sha256)
+    Ok(!selected.exhausted)
 }

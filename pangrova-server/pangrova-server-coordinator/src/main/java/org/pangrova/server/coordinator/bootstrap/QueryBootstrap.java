@@ -654,6 +654,7 @@ final class QueryBootstrap {
     private SelfIntelligenceBootstrap selfIntelligence;
     private volatile java.util.concurrent.ScheduledFuture<?> artifactPoll;
     private MetaGeneratedMaintenanceLoop metaGeneratedMaintenance;
+    private java.util.concurrent.ScheduledExecutorService metaMaterializationScheduler;
     private static final long TRAINING_PUBLICATION_POLL_SECONDS = 60;
     private volatile java.util.concurrent.ScheduledFuture<?> trainingPublicationPoll;
     private volatile TrainingDatasetRetentionPoll trainingRetentionPoll;
@@ -923,7 +924,16 @@ final class QueryBootstrap {
         var publishedReads = generation == null ? null
                 : new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver(
                         generation.jobs());
-        if (publishedReads != null && generatedAnnRead != null) {
+        if (generation == null && metaRuntime != null && catalog != null
+                && metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority
+                && sourceObjects != null && sourceObjects.isPresent()) {
+            var overlay = new MetaGeneratedOverlayReads(authority, this::originalPublisher,
+                    sourceObjects::orElseThrow, catalog);
+            generatedValueReads = new org.pangrova.coordinator.generation.read.GeneratedValueReadResolver(overlay, catalog);
+            publishedReads = org.pangrova.generation.publication.read.PublishedGenerationBindingResolver
+                    .foreground(overlay);
+        }
+        if (generation != null && publishedReads != null && generatedAnnRead != null) {
             publishedReads.installGeneratedAnnRead(generatedAnnRead);
         }
         var featureViewService =
@@ -1028,6 +1038,10 @@ final class QueryBootstrap {
         if (trainingReadPoll != null) trainingReadPoll.cancel(false);
         if (artifactPoll != null) artifactPoll.cancel(false);
         if (metaGeneratedMaintenance != null) metaGeneratedMaintenance.close();
+        if (metaMaterializationScheduler != null) {
+            metaMaterializationScheduler.shutdownNow();
+            org.pangrova.common.concurrency.ExecutorDrain.shutdownAndAwait(metaMaterializationScheduler, 30_000);
+        }
         if (trainingPublicationPoll != null) trainingPublicationPoll.cancel(false);
         if (trainingRetentionPoll != null) trainingRetentionPoll.close();
         if (selfIntelligence != null) selfIntelligence.stopScheduling();
@@ -1086,6 +1100,29 @@ final class QueryBootstrap {
     }
 
     /** Starts coordination-dependent background work after the shared authority has started. */
+    void startMetaMaterializationScheduler(
+            org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection election) {
+        if (!config.role().isMaintenance() || metaRuntime == null || queryManager == null) return;
+        if (metaMaterializationScheduler != null) throw new IllegalStateException("Materialization scheduler already started");
+        var scheduler = new MetaMaterializationScheduler(metaRuntime, () -> {
+            var epoch = election.verifiedHeldEpoch();
+            if (epoch.isEmpty()) return Optional.empty();
+            return Optional.of(new MetaMaterializationScheduler.Leadership(
+                    metaRuntime.currentProcessFence(), epoch.orElseThrow()));
+        }, queryManager, new OtelExecutionTraceContextFactory(),
+                Duration.ofSeconds(config.queryTimeoutSeconds()));
+        // A slow native refresh admission must not block the health or leadership renewal thread.
+        metaMaterializationScheduler = ManagedExecutorFactory.newSingleThreadScheduledExecutor(
+                "meta-materialization-scheduler");
+        metaMaterializationScheduler.scheduleWithFixedDelay(() -> {
+            try {
+                scheduler.tick();
+            } catch (RuntimeException unavailable) {
+                LOG.warn("event=meta_materialization_scheduler_deferred", unavailable);
+            }
+        }, 0, 1, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
     void startMetaGeneratedMaintenance(java.util.function.Supplier<MetaSourceObjects> objects,
             org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection election) {
         if (!config.role().isMaintenance() || metaRuntime == null || generation != null
@@ -1215,6 +1252,13 @@ final class QueryBootstrap {
     }
 
     private void validateArtifactSnapshot(org.pangrova.generation.api.job.GenerationJob job) {
+        if (metaRuntime != null && generation == null
+                && GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(job.artifactType())
+                && job.idempotencyKey().startsWith("generated-append-v17:")) {
+            if (metadataBootstrap == null) throw new IllegalStateException("Generated append lacks its catalog owner");
+            MetaGeneratedBuilds.validateHeld(() -> metaRuntime, metadataBootstrap.catalogRegistry(), job);
+            return;
+        }
         if (GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())
                 && job.artifactId().startsWith("training-dataset/")) {
             var training = queryExecutionBootstrap.trainingDatasetService();

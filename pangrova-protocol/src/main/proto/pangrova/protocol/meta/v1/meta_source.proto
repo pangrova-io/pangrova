@@ -114,6 +114,8 @@ service SourceAuthorityService {
   // Exact current effective catalog/ACL view for one authenticated tenant/principal.
   // This read never grants a mutation, provider START or ACL/role change.
   rpc ReadSourceCatalogAcl(ReadSourceCatalogAclRequest) returns (ReadSourceCatalogAclResponse);
+  // Exact reserved physical-origin observation, visible only to its signed enrolled observer.
+  rpc ReadNativeOriginObservation(ReadNativeOriginObservationRequest) returns (ReadNativeOriginObservationResponse);
   // Bounded current namespace/table bindings and metadata-location pointer for
   // one authenticated Coordinator actor. No native metadata or manifest bytes.
   rpc ReadIcebergInput(ReadIcebergInputRequest) returns (ReadIcebergInputResponse);
@@ -534,6 +536,28 @@ message SourceIndexOutcome {
   optional bool dropped = 3;
 }
 
+message ReadNativeOriginObservationRequest {
+  ReadRoute route = 1;
+  bytes reserved_observation_sha256 = 2;
+  uint64 reservation_revision = 3;
+  AnchorInstant absolute_deadline = 4;
+}
+message NativeOriginObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant valid_through = 4;
+  bytes reserved_observation_sha256 = 5;
+  uint64 reservation_revision = 6;
+  bytes canonical_initial_qualification = 7;
+}
+message ReadNativeOriginObservationResponse {
+  oneof result {
+    NativeOriginObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
 message ReadIndexDirectoryRequest {
   ReadRoute route = 1;
   AnchorInstant absolute_deadline = 2;
@@ -547,6 +571,7 @@ message ReadIndexDirectoryRequest {
   string table = 10;
   optional bytes publication_index = 11;
   optional uint32 publication_generation = 12;
+  optional bool retained_generation = 13;
 }
 
 message IndexDefinitionObservation {
@@ -567,6 +592,9 @@ message IndexPublicationObservation {
   uint64 revision = 2;
   AnchorInstant published_at = 3;
   bool active = 4;
+  optional bool declaration_dropped = 5;
+  optional uint32 current_generation = 6;
+  AnchorInstant source_protected_through = 7;
 }
 
 message IndexProperty {
@@ -652,6 +680,7 @@ message SourceAuthorityMutationReceipt {
     bytes iceberg_create_seed_sha256 = 79;
     bytes ordinary_iceberg_append_sha256 = 80;
     bytes paimon_reader_sha256 = 81;
+    bytes native_origin_observation_sha256 = 82;
     bytes generation_sha256 = 61;
     bytes compaction_page_sha256 = 53;
     bytes table_maintenance_sha256 = 54;
@@ -1693,6 +1722,40 @@ message ReadMaterializationPublicationsRequest {
   MaterializationHistoryRequest history = 7;
   // Exact original query reader request; mutually exclusive with history.
   bytes reader_intent = 8;
+  // Private current maintenance term, mutually exclusive with reader and history.
+  MaterializationScheduleSelector schedule_selector = 9;
+}
+
+message MaterializationScheduleSelector {
+  CoordinatorProcessFence holder = 1;
+  optional int64 epoch = 2;
+  optional bytes after = 3;
+  optional uint32 limit = 4;
+}
+message MaterializationSchedulePage {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  CoordinatorProcessFence holder = 5;
+  optional int64 epoch = 6;
+  optional bytes after = 7;
+  optional bytes last_visited = 8;
+  bool complete = 9;
+  repeated MaterializationDueSchedule rows = 10;
+  uint64 authorization_revision = 11;
+}
+message MaterializationDueSchedule {
+  string tenant = 1;
+  string principal = 2;
+  string catalog = 3;
+  string catalog_incarnation = 4;
+  uint64 catalog_revision = 5;
+  string schema = 6;
+  string name = 7;
+  bool dynamic_table = 8;
+  ScheduledMaterializationSelection original = 9;
+  uint64 target_lag_ms = 10;
 }
 
 message MaterializationHistoryRequest {
@@ -1827,6 +1890,7 @@ message ReadMaterializationPublicationsResponse {
     MaterializationDirectory observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
     MaterializationReaderObservation reader = 3;
+    MaterializationSchedulePage schedule_page = 4;
   }
 }
 
@@ -2798,6 +2862,7 @@ message ReadLanceBlobAcceptanceRequest {
     string execution_id = 3;
     // Select a version only through its original accepted retention index.
     bool accepted_version = 5;
+    bool accepted_current = 6;
   }
   uint64 version = 4;
 }
@@ -2809,6 +2874,16 @@ message LanceBlobRetentionOrigin {
   bytes parent_pack_sha256 = 5;
   bytes pack_index_sha256 = 6;
   uint64 pack_index_bytes = 7;
+}
+message LanceBlobRetentionHead {
+  bytes table_uuid = 1;
+  string physical_id = 2;
+  int64 generation = 3;
+  int64 head_revision = 4;
+  bytes schema_sha256 = 5;
+  bytes declaration = 6;
+  bytes declaration_sha256 = 7;
+  int64 version = 8;
 }
 message LanceBlobAcceptance {
   ReadLanceBlobAcceptanceRequest original = 1;
@@ -2826,6 +2901,7 @@ message LanceBlobAcceptance {
   // The exact accepted immutable manifest, never the current head.
   LanceClosedDataFile manifest = 13;
   LanceBlobRetentionOrigin retention_origin = 14;
+  LanceBlobRetentionHead retention_head = 15;
 }
 message ReadLanceBlobAcceptanceResponse {
   oneof result {

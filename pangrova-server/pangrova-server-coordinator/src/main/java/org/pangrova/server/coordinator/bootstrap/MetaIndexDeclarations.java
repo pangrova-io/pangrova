@@ -135,7 +135,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                         });
     }
 
-    private void submitScalar(Selection selected, UUID id, int generation, Definition definition, PreparedScalar prepared) {
+    private java.util.concurrent.CompletableFuture<?> submitScalar(Selection selected, UUID id, int generation, Definition definition, PreparedScalar prepared) {
         var access = selected.access();
         var view = selected.client().read(selected.directory().scope(), access.deadline(), access.workflow());
         if (view instanceof IndexAuthorityClient.Refused refusal) throw rejected(refusal.reason());
@@ -145,10 +145,35 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         var row = current.rows().stream().filter(r -> r.id().equals(id) && r.generation() == generation
                 && r.definition().equals(definition)).findFirst().orElseThrow(() ->
                         new CatalogBackendException("Index generation superseded before build"));
-        if (row.activeRevision().isPresent()) return;
+        if (row.activeRevision().isPresent()) return java.util.concurrent.CompletableFuture.completedFuture(null);
         var snapshot = new Selection(access, selected.catalog(), selected.table(), selected.client(), current);
-        new MetaScalarBuild(access.runtime(), prepared.service().builder()).submit(snapshot.descriptor(row), current,
+        return new MetaScalarBuild(access.runtime(), prepared.service().builder()).submit(snapshot.descriptor(row), current,
                 prepared.original(), prepared.output(), access.deadline(), access.workflow());
+    }
+
+    AutoCloseable startReconciliation(java.util.function.Supplier<org.pangrova.persistence.coordination.api.lease.DistributedLease> leases) {
+        return new MetaScalarReconcile(catalogs::indexWorkRuntime,leases,this);
+    }
+
+    java.util.concurrent.CompletableFuture<?> submitCommitted(org.pangrova.metastore.client.IndexCommitWork.Holder held) {
+        var access=catalogs.committedIndexAccess(held);
+        var catalog=access.catalog(held.catalog()).filter(c -> c.incarnationId().equals(held.incarnation()))
+                .orElseThrow(MetaIndexDeclarations::denied);
+        projection.requireCurrent(held.tenant(), List.of(catalog));
+        var table=new QualifiedTableName(held.catalog(),held.schema(),held.table());
+        var scope=new IndexAuthorityClient.Scope(held.tenant(),held.principal(),access.revision(),held.catalog(),held.incarnation(),
+                catalog.revision(),held.schema(),held.table());
+        var client=access.runtime().indexAuthority();
+        var view=client.read(scope,access.deadline(),access.workflow());
+        if (!(view instanceof Directory directory) || !directory.tableUuid().equals(held.tableId())) throw denied();
+        var selected=new Selection(access,catalog,table,client,directory);
+        var row=directory.rows().stream().filter(r -> r.id().equals(held.indexId()) && r.generation()==held.generation())
+                .findFirst().orElseThrow(MetaIndexDeclarations::denied);
+        if (row.activeRevision().isPresent()) return java.util.concurrent.CompletableFuture.completedFuture(null);
+        var source=source(selected);
+        if(!source.input().snapshot().equals(row.definition().snapshot())) throw denied();
+        var prepared=prepareScalar(selected,row.definition(),source).orElseThrow(MetaIndexDeclarations::denied);
+        return submitScalar(selected,row.id(),row.generation(),row.definition(),prepared);
     }
 
     private StatementResult drop(DropIndexStatement statement, StatementExecutionContext context) {

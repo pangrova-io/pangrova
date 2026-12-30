@@ -250,6 +250,10 @@ public final class ReadTaskApproval {
 
     /** A raw row selection is bound to a committed slot, never just the table name. */
     public static ByteString paimonRead(PaimonCatalogClient.Schema row, TaskRequest task, int ordinal) {
+        return paimonRead(row, task, java.util.List.of(ordinal));
+    }
+
+    public static ByteString paimonRead(PaimonCatalogClient.Schema row, TaskRequest task, java.util.List<Integer> ordinals) {
         var prefix = org.pangrova.protocol.catalog.PaimonReadTaskContract.prefix(task);
         var head = row.published().orElseThrow();
         var split = task.getSplits(0);
@@ -261,7 +265,8 @@ public final class ReadTaskApproval {
                 || deployment.getCatalogRevision() != row.catalogRevision()
                 || !String.join(".", row.catalog(), row.schema(), row.table()).equals(split.getSourceId())
                 || head.snapshot() != split.getFileDetail().getPaimon().getSnapshotId()
-                || ordinal < 0 || ordinal >= head.members()) {
+                || ordinals.size() != task.getSplitsCount() || ordinals.stream().anyMatch(i -> i < 0 || i >= head.members())
+                || new java.util.HashSet<>(ordinals).size() != ordinals.size()) {
             throw new IllegalArgumentException("Changed Paimon read deployment, subject or original");
         }
         return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
@@ -277,7 +282,16 @@ public final class ReadTaskApproval {
             out.writeLong(head.applied());
             out.writeLong(head.snapshot());
             out.write(HexFormat.of().parseHex(head.requestDigest()));
-            out.writeInt(ordinal);
+            if (ordinals.size() == 1) {
+                out.writeInt(ordinals.get(0));
+            } else {
+                out.writeInt(-1);
+                out.writeShort(ordinals.size());
+                for (int i = 0; i < ordinals.size(); i++) {
+                    out.writeInt(ordinals.get(i));
+                    org.pangrova.protocol.catalog.PaimonReadTaskContract.memberDigest(task.getSplits(i)).writeTo(out);
+                }
+            }
         }));
     }
 
@@ -468,6 +482,7 @@ public final class ReadTaskApproval {
         if (selection.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)) return "pangrova.lance-ordinary-task.v1";
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) return "pangrova.iceberg-cdc-task.v1";
         if (selection.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)) return "pangrova.realtime-event-task.v1";
+        if (org.pangrova.protocol.catalog.PaimonReadTaskContract.isRoster(selection)) return "pangrova.paimon-read-roster.v2";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) return "pangrova.paimon-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v2";
         if (selection.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {

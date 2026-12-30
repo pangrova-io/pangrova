@@ -22,6 +22,7 @@ mod file_registry;
 pub(super) mod generated;
 pub(super) mod iceberg_seed;
 pub(super) mod iceberg_append;
+pub(super) mod native_origin;
 pub(super) mod index_publication;
 pub(super) mod index_build;
 mod index_rebuild;
@@ -240,6 +241,8 @@ impl Transition<'_> {
             SourceIntent::Quality(i) => self.quality_mutation(selected, i),
             SourceIntent::Semantic(i) => self.semantic_mutation(selected, i),
             SourceIntent::ManagedIcebergCatalog(i) => self.managed_iceberg_catalog(selected, i),
+            SourceIntent::QualifyNativeProofPolicy(i) if i.inspection_operation().is_ok_and(|v|v.is_some()) =>
+                self.inspect_native_origin(selected,i),
             SourceIntent::ManagedFormat(_)
             | SourceIntent::QualifyCatalogConfig(_)
             | SourceIntent::QualifyNativeProofPolicy(_) => {

@@ -188,7 +188,16 @@ public final class LanceDeclarationClient {
 
     public record BlobAcceptance(String queryId, String commitFingerprint, long version, long rows, int fieldId,
                                  String uri, String storageScope, String manifestSha256, boolean currentHead,
-                                 ExactReceipt manifest, Optional<RetentionOrigin> retention) {}
+                                 ExactReceipt manifest, Optional<RetentionOrigin> retention, Optional<RetentionHead> head) {}
+
+    /** Original declaration plus the real accepted head coordinates, never the ordinary-write payload digest. */
+    public record RetentionHead(UUID tableUuid, String physicalId, long generation, long revision,
+            ByteString schema, ByteString declaration) {}
+
+    public BlobAcceptance currentBlobForRetention(SourceCoordinatorActor actor, Name name, Instant deadline,
+            MetaCallDeadline workflow) {
+        return blob(actor, name, 0, Optional.empty(), Optional.empty(), true, deadline, workflow);
+    }
 
     /** Exact Raft acceptance time and Native pack pointer. This metadata cannot authorize provider I/O. */
     public record RetentionOrigin(Instant acceptedAt, long acceptedRevision, Optional<String> parentFingerprint,
@@ -213,7 +222,9 @@ public final class LanceDeclarationClient {
             Instant deadline, MetaCallDeadline workflow) {
         var selected = request(actor, name, deadline).build();
         var call = ReadLanceBlobAcceptanceRequest.newBuilder().setSelection(selected).setVersion(version);
-        if (retained) call.setAcceptedVersion(true);
+        boolean current = retained && version == 0;
+        if (current) call.setAcceptedCurrent(true);
+        else if (retained) call.setAcceptedVersion(true);
         execution.ifPresent(call::setExecutionId);
         fingerprint.ifPresent(value -> call.setFingerprint(ByteString.copyFrom(digestBytes(value))));
         var original = call.build();
@@ -245,12 +256,31 @@ public final class LanceDeclarationClient {
                 || row.getManifest().getSizeBytes() > 256L * 1024 * 1024
                 || !row.getManifest().getSha256().equals(row.getManifestSha256())) throw invalid(ERROR);
         var closed = manifest(row.getDatasetUri(), originalFingerprint, scope, row.getManifest());
-        if (row.hasRetentionOrigin() != retained) throw invalid(ERROR);
+        if (row.hasRetentionOrigin() != retained || row.hasRetentionHead() != current) throw invalid(ERROR);
+        Optional<RetentionHead> head = Optional.empty();
+        if (current) {
+            var meta = row.getRetentionHead();
+            version = meta.getVersion();
+            if (!row.getCurrentHead() || version <= 0 || version == Long.MAX_VALUE || !row.getDatasetUri().startsWith("s3://")
+                    || meta.getHeadRevision() != version + 1 || meta.getGeneration() <= 0
+                    || meta.getPhysicalId().isBlank() || meta.getTableUuid().size() != 16
+                    || !row.getDatasetUri().endsWith("/" + meta.getPhysicalId() + ".lance")
+                    || meta.getSchemaSha256().size() != 32 || meta.getDeclaration().isEmpty()
+                    || meta.getDeclaration().size() > MAX_DOCUMENT || !meta.getDeclarationSha256().equals(
+                            ByteString.copyFrom(Sha256Digests.sha256().digest(meta.getDeclaration().toByteArray())))) {
+                throw invalid(ERROR);
+            }
+            var bytes = meta.getTableUuid().asReadOnlyByteBuffer();
+            var uuid = new UUID(bytes.getLong(), bytes.getLong());
+            if (uuid.version() != 8 || uuid.variant() != 2) throw invalid(ERROR);
+            head = Optional.of(new RetentionHead(uuid, meta.getPhysicalId(), meta.getGeneration(),
+                    meta.getHeadRevision(), meta.getSchemaSha256(), meta.getDeclaration()));
+        }
         var origin = retained ? Optional.of(retention(row.getRetentionOrigin(), version, originalFingerprint,
                 row.getDatasetUri(), scope, observed, row.getApplied().getIndex())) : Optional.<RetentionOrigin>empty();
         workflow.requireLive();
         return new BlobAcceptance(row.getExecutionId(), originalFingerprint, version, row.getRows(),
-                row.getBlobFieldId(), row.getDatasetUri(), scope, closed.sha256(), row.getCurrentHead(), closed, origin);
+                row.getBlobFieldId(), row.getDatasetUri(), scope, closed.sha256(), row.getCurrentHead(), closed, origin, head);
     }
 
     private static RetentionOrigin retention(org.pangrova.protocol.meta.v1.LanceBlobRetentionOrigin proof,

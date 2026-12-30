@@ -29,6 +29,12 @@ public interface LanceDeclarationFormat {
     ConnectorMetadata insert(String catalog, SourceTableState head, Optional<AcceptedSourceSnapshot> parent,
             Optional<ExactObjectRevision> manifest, ConnectorSession session, Runnable revalidate);
 
+    /** A real declared, versioned S3 Blob selected only within its original controlled expiry. */
+    default ConnectorMetadata retention(String catalog, SourceTableState head, AcceptedSourceSnapshot snapshot,
+            ConnectorSession session, LanceBlobRetention.Controller controller, Runnable revalidate) {
+        throw new UnsupportedOperationException("The installed format does not own an expiration selection");
+    }
+
     /** Only the original event publisher may allocate a write against this accepted event head. */
     ConnectorMetadata events(org.pangrova.connector.api.metadata.table.SchemaTableName name,
             AcceptedSourceSnapshot base, long rows, String store, ConnectorSession session,

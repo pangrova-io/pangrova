@@ -57,7 +57,11 @@ pub(super) async fn read(
         (None, None) => None,
         _ => return Err(invalid("index generation selector")),
     };
+    if request.retained_generation.is_some_and(|v| !v || detail.is_none()) {
+        return Err(invalid("retained history requires an exact generation"));
+    }
     let query = Query {
+        retained: request.retained_generation==Some(true),
         detail,
         name: TableIdentity {
             tenant: request.tenant,
@@ -136,6 +140,9 @@ pub(super) async fn read(
                 publication: match read.value.publication {
                     None => None,
                     Some(p) => Some(wire::IndexPublicationObservation {
+                        declaration_dropped: read.value.retention.as_ref().map(|r|r.dropped),
+                        current_generation: read.value.retention.as_ref().map(|r|r.current_generation),
+                        source_protected_through: read.value.retention.as_ref().and_then(|r|r.source_through).map(wire_time),
                         publication_body: p.body().map_err(|_| ReadFailure::Unavailable)?,
                         revision: p.revision,
                         published_at: Some(wire_time(p.at)),

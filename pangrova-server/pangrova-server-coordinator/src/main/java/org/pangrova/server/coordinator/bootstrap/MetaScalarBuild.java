@@ -25,7 +25,7 @@ record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator bui
     private static final Logger LOG = LoggerFactory.getLogger(MetaScalarBuild.class);
     private static final Duration CLEANUP_BUDGET = Duration.ofSeconds(5);
 
-    void submit(
+    java.util.concurrent.CompletableFuture<org.pangrova.indexing.build.IndexBuildResult> submit(
             IndexDescriptor index,
             IndexAuthorityClient.Directory directory,
             MetaScalarOriginal original,
@@ -287,6 +287,7 @@ record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator bui
                         index.indexId(), index.generation(), outcome, failure);
             }
         });
+        return result;
     }
 
     private static IndexFileMapping mapping(

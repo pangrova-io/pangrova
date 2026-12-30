@@ -2,6 +2,7 @@
 //! All maintenance writes require the live issuing process. A table term and
 //! the selected execution must both belong to that process at the apply cut.
 mod status;
+mod index_work;
 use super::*;
 use meta_protocol::{
     command::InstantValue,
@@ -50,6 +51,15 @@ impl Selected<'_, '_> {
         let (run, recovery) = match &i.action {
             Action::Policy(_) => return Ok(Some(until)),
             Action::Admit(v) => (v.as_ref(), None),
+            Action::ProtectedBlob {run, ..} => {
+                let Some(Cell::Run(original)) =
+                    self.maintenance_cell(model::run_key(self.generation,run).map_err(err)?)?
+                    else { return Ok(None); };
+                if original.run != *run || original.terminal.is_some() || original.operation != 4
+                    || original.worker { return Ok(None); }
+                stored=original;
+                (stored.as_ref(),None)
+            }
             Action::Finish {
                 run,
                 admission,
@@ -149,6 +159,8 @@ pub fn read_table_maintenance(
     generation: u64,
     applied: PersistedLogId,
     query: &Query,
+    route: &MetaScopeRoute,
+    certificate: [u8; 32],
     now: InstantValue,
     membership: PersistedStoredMembership,
     limits: crate::ApplyLimits,
@@ -158,6 +170,8 @@ pub fn read_table_maintenance(
         Query::Run(id) | Query::WorkerStatus(id) => model::run_key(generation, id),
         Query::Policy(id) => model::policy_key(generation, id),
         Query::Summary(id) => model::summary_key(generation, id),
+        Query::IndexCommits(after, limit) => return index_work::page(&mut selected,*after,*limit).map(|v|Some(Some(v))),
+        Query::IndexCommitHolder(intent) => return index_work::holder(&mut selected,route,certificate,intent,now).map(Some),
         Query::Expired(after, limit) => {
             return expired(&mut selected, *after, *limit, now).map(|v| Some(Some(v)))
         }

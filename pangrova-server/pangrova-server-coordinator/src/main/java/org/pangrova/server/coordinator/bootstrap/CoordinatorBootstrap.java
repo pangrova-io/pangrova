@@ -610,6 +610,7 @@ public final class CoordinatorBootstrap {
         if (maintenance) {
             startMaintenanceLeadership();
             if (meta.sourceFrames() != null && metaSourceFrameAccessor != null) {
+                query.startMetaMaterializationScheduler(maintenanceLeaderElection);
                 query.startMetaGeneratedMaintenance(
                         () -> new MetaSourceObjects(meta.sourceFrames(), metaSourceFrameAccessor),
                         maintenanceLeaderElection);

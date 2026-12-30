@@ -1771,7 +1771,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         }
                     }
                     PublishedLanceSchemaOracle.verifyBlob(processes, db, CATALOG, s3, oracle);
-                    ManagedBlobRetentionOracle.requireProtectedHistory(processes, CATALOG, original);
+                    ManagedBlobRetentionOracle.requireProtectedHistory(processes, CATALOG, original, s3);
                     rejectFilteredBlobSource(processes, db, insert);
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();

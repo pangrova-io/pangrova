@@ -489,6 +489,10 @@ final class QueryExecutionBootstrap {
     private void registerCatalogTasks(Map<Class<? extends Statement>, MetadataTask<?>> tasks,
             CatalogRegistry catalogRegistry, java.util.function.Supplier<QueryDispatcher> dispatcher) {
         var controlledMaintenance = moduleBootstrap.controlledMaintenance(catalogRegistry, config.coordinatorId());
+        if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+            controlledMaintenance.installManagedBlobExpiration(new MetaManagedBlobExpiration(authority,
+                    metaCatalogProjection, config.core().pluginDirectory()));
+        }
         if (config.internalAuthSecret() != null && !config.internalAuthSecret().isBlank()) {
             controlledMaintenance.setReclusterDispatcher(
                     new org.pangrova.coordinator.clustering.WorkerReclusterDispatcher(
@@ -698,10 +702,14 @@ final class QueryExecutionBootstrap {
 
     private void registerMetaGovernanceTasks() {
         if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
-            new MetaIndexDeclarations(authority, metaCatalogProjection, metaSecrets,
+            var indexDeclarations = new MetaIndexDeclarations(authority, metaCatalogProjection, metaSecrets,
                     () -> config.role().isMaintenance() ? Optional.ofNullable(moduleBootstrap)
-                            .map(ModuleIntegrationBootstrap::getMetaScalar) : Optional.empty())
-                    .register(metadataFactory);
+                            .map(ModuleIntegrationBootstrap::getMetaScalar) : Optional.empty());
+            indexDeclarations.register(metadataFactory);
+            if (config.role().isMaintenance() && config.indexingEnabled() && moduleBootstrap != null
+                    && moduleBootstrap.getMetaScalar() != null) {
+                moduleBootstrap.startMetaScalarReconciliation(indexDeclarations);
+            }
             new MetaColumnTags(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
             MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
                     sourceObjects, manualReads, config.role().isMaintenance() && moduleBootstrap != null

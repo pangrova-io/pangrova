@@ -19,7 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /** A single resolved table and its original session. No authority to list sibling tables or mutate schemas. */
-abstract sealed class LanceWriteSelection implements ConnectorMetadata permits LanceManagedInsert, LanceEventWriter {
+abstract sealed class LanceWriteSelection implements ConnectorMetadata permits LanceManagedInsert, LanceEventWriter, LanceRetentionSelection {
     final LanceTableHandle table;
     private final ConnectorSession original;
 
@@ -29,7 +29,7 @@ abstract sealed class LanceWriteSelection implements ConnectorMetadata permits L
     }
 
     private boolean sameSession(ConnectorSession session) {
-        if (this instanceof LanceEventWriter) return original == session;
+        if (this instanceof LanceEventWriter || this instanceof LanceRetentionSelection) return original == session;
         return original.getQueryAuthority().orElseThrow() == session.getQueryAuthority().orElseThrow();
     }
 

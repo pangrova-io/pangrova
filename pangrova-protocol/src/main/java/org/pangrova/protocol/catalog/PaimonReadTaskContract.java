@@ -12,6 +12,7 @@ import org.pangrova.protocol.v2.TaskRequest;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 
@@ -26,23 +27,35 @@ public final class PaimonReadTaskContract {
                         && split.hasExactSourceRevision());
     }
 
-    public static DataSplit requireShape(TaskRequest task) {
-        var split = ManagedReadPlan.requireEnvelope(task);
-        if (!isCandidate(task) || !split.hasPaimonExactTableRoot()
-                || !"paimon".equals(split.getCatalog().getConnectorProvider())
-                || ExactSourceReadContract.isPaimonLogicalRead(split)
-                || task.getResourceGrant().getObjectStoreWriteBytes() != 0
-                || task.getResourceGrant().getNativeMemoryBytes() <= 0) {
-            throw new IllegalArgumentException("Expected an exact foreground Paimon append file");
+    /** The append-file roster is additionally bounded by the complete 3072-byte signed control envelope. */
+    public static final int MAX_ROSTER = 16;
+    private static final ByteString ROSTER = SubmitTaskRequest.PAIMON_READ_PREFIX
+            .concat(ByteString.copyFrom(new byte[32])).concat(ByteString.copyFromUtf8("R2"));
+
+    public static boolean isRoster(ByteString approval) { return approval.startsWith(ROSTER); }
+
+    public static List<DataSplit> requireSplits(TaskRequest task) {
+        var splits = ManagedReadPlan.requireEnvelope(task, MAX_ROSTER);
+        var first = splits.get(0);
+        var ids = new HashSet<String>();
+        var objects = new HashSet<String>();
+        if (!isCandidate(task) || task.getResourceGrant().getObjectStoreWriteBytes() != 0
+                || task.getResourceGrant().getNativeMemoryBytes() <= 0) throw denied();
+        for (var split : splits) {
+            if (!split.hasPaimonExactTableRoot() || split.hasExternalPaimonRead() || !split.getFileDetail().hasPaimon()
+                    || !"paimon".equals(split.getConnectorId()) || !"paimon".equals(split.getCatalog().getConnectorProvider())
+                    || ExactSourceReadContract.isPaimonLogicalRead(split) || !split.getCatalog().equals(first.getCatalog())
+                    || !split.getSourceId().equals(first.getSourceId()) || !split.getSourceSnapshot().equals(first.getSourceSnapshot())
+                    || !split.getPaimonExactTableRoot().equals(first.getPaimonExactTableRoot())
+                    || split.getFileDetail().getPaimon().getSnapshotId() != first.getFileDetail().getPaimon().getSnapshotId()
+                    || !ids.add(split.getSplitId()) || !objects.add(split.getOpaqueLocation())) throw denied();
+            ExactSourceReadContract.require(split);
         }
-        ManagedReadPlan.requireCount(task.getSubstraitPlan(), split.getSourceId());
-        ExactSourceReadContract.require(split);
-        return split;
+        PaimonForegroundPlan.require(task.getSubstraitPlan(), first.getSourceId());
+        return List.copyOf(splits);
     }
 
-    /** Reproduce the same scope, key, version and size digest as the same-view Meta slot lookup. */
-    public static ByteString prefix(TaskRequest task) {
-        var split = requireShape(task);
+    public static ByteString memberDigest(DataSplit split) {
         var member = ExactSourceReadContract.require(split);
         var digest = Sha256Digests.sha256();
         digest.update(HexFormat.of().parseHex(member.scopeSha256()));
@@ -52,9 +65,30 @@ public final class PaimonReadTaskContract {
             digest.update(bytes);
         }
         digest.update(ByteBuffer.allocate(Long.BYTES).putLong(member.sizeBytes()).array());
-        return SubmitTaskRequest.PAIMON_READ_PREFIX.concat(task.getSubstraitPlanChecksum().getDigest())
-                .concat(ByteString.copyFrom(Sha256Digests.sha256().digest(split.toByteArray())))
-                .concat(ByteString.copyFrom(digest.digest()));
+        return ByteString.copyFrom(digest.digest());
+    }
+
+    private static ByteString rosterDigest(String domain, List<ByteString> members) {
+        var digest = Sha256Digests.sha256();
+        digest.update(domain.getBytes(StandardCharsets.US_ASCII));
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(members.size()).array());
+        members.forEach(value -> digest.update(value.asReadOnlyByteBuffer()));
+        return ByteString.copyFrom(digest.digest());
+    }
+
+    /** Both verifier and issuer bind every original in its issued order, never just split zero. */
+    public static ByteString prefix(TaskRequest task) {
+        var splits = requireSplits(task);
+        var originals = splits.stream().map(split -> ByteString.copyFrom(Sha256Digests.sha256().digest(split.toByteArray()))).toList();
+        var members = splits.stream().map(PaimonReadTaskContract::memberDigest).toList();
+        var plan = task.getSubstraitPlanChecksum().getDigest();
+        if (splits.size() == 1) return SubmitTaskRequest.PAIMON_READ_PREFIX.concat(plan).concat(originals.get(0)).concat(members.get(0));
+        return ROSTER.concat(plan).concat(rosterDigest("PANGROVA-PAIMON-SPLITS-V2\0", originals))
+                .concat(rosterDigest("PANGROVA-PAIMON-MEMBERS-V2\0", members));
+    }
+
+    private static IllegalArgumentException denied() {
+        return new IllegalArgumentException("Expected exact physical members from one Paimon publication");
     }
 
     public static TaskAdmissionSealRequest require(TaskRequest task, ByteString approval) {

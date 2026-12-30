@@ -378,6 +378,9 @@ impl Cell {
 pub enum Action {
     Policy(Policy),
     Admit(Box<Run>),
+    /// Evaluate only a governed Lance no-work outcome; never an object deletion grant.
+    ProtectedBlob { run: Id, table: super::acl::TableIdentity, catalog_incarnation:String,
+                    catalog_revision:u64, authorization_revision:u64 },
     Finish {
         run: Id,
         admission: Hash,
@@ -430,6 +433,12 @@ impl Intent {
                 p.push(2);
                 p.extend(v.admission()?);
             }
+            Action::ProtectedBlob { run, table, catalog_incarnation, catalog_revision, authorization_revision } => {
+                if *run==ZERO || catalog_incarnation.is_empty() || catalog_incarnation.len()>1024
+                    || *catalog_revision == 0 || *authorization_revision == 0 {return Err(CodecError::Bounds)}
+                p.push(6); p.extend(run); table.append(p)?; text(p,catalog_incarnation)?;
+                p.extend(catalog_revision.to_be_bytes()); p.extend(authorization_revision.to_be_bytes());
+            }
             Action::Finish {
                 run,
                 admission,
@@ -457,6 +466,8 @@ impl Intent {
             action: match r.u8()? {
                 1 => Action::Policy(Policy::read(r)?),
                 2 => Action::Admit(Box::new(Run::read(r)?)),
+                6 => Action::ProtectedBlob { run:id(r)?,table:super::acl::TableIdentity::read(r)?,
+                    catalog_incarnation:string(r)?,catalog_revision:r.u64()?,authorization_revision:r.u64()? },
                 tag @ (3 | 5) => Action::Finish {
                     run: id(r)?,
                     admission: r.take(32)?.try_into().map_err(|_| CodecError::Truncated)?,
@@ -478,6 +489,8 @@ pub enum Query {
     WorkerStatus(Id),
     Summary(Id),
     Expired(Option<Id>, u32),
+    IndexCommits(Option<Id>, u32),
+    IndexCommitHolder(super::indexing::build::Intent),
 }
 
 #[cfg(test)]
