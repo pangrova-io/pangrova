@@ -38,15 +38,15 @@ environment/file secrets and AWS KMS are separate implementation artifacts.
 OAuth2 owns its JJWT/Jackson/cache dependencies; KMS owns AWS configuration and SDK.
 `EncryptedData` and the `KeyManager` extension live in the SDK-free API.
 
-Security store ports belong to `pangrova-metastore-security-api`. Connection-bound
-current-role/grant/policy and model authority ports belong to `persistence-jdbc-api`.
-Their Connection is borrowed from the caller. `AuthorizationPublicationLock` specifies
-transaction-scoped acquisition without committing, rolling back or closing that connection.
-Core's deferred authorization and policy reader now receive their backend collaborators
-explicitly. Security Core's production dependency closure contains no persistence backend.
-Lock → current roles → grants → policy checks, and row validation before mask reads,
-remain in the original order. The Metadata adapter still selects the PostgreSQL readers;
-whole-workflow ownership and Server-only composition remain unfinished P5 work.
+Security store ports belong to `pangrova-metastore-security-api`.
+The access module evaluates deferred permissions against one borrowed
+authority view. The caller supplies the guard, role lookup, grants and
+policy observations for that view. Security checks the principal before
+acquiring the guard, resolves the current roles and grants, then validates
+row policies before reading masks. A failed observation aborts authorization.
+The access module neither opens a database connection nor owns the lifetime
+of the supplied view. Its runtime classpath does not require the internal
+JDBC API.
 
 `pangrova-metastore-security-postgresql` owns the extracted SQL readers, policy stores,
 audit writer, codecs and authorization gate. `pangrova-metastore-security-memory`

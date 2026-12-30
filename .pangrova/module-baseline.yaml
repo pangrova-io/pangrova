@@ -3941,7 +3941,6 @@ artifacts:
     pomDependencies:
       pangrova-common: compile
       pangrova-connector-api: compile
-      pangrova-metastore-jdbc-api: compile
       pangrova-metastore-security-api: compile
       pangrova-metastore-security-postgresql: test
       pangrova-security-api: compile
@@ -3954,12 +3953,10 @@ artifacts:
     imports:
       main:
         - pangrova-common
-        - pangrova-metastore-jdbc-api
         - pangrova-metastore-security-api
         - pangrova-security-api
       test:
         - pangrova-connector-api
-        - pangrova-metastore-jdbc-api
         - pangrova-metastore-security-api
         - pangrova-metastore-security-postgresql
         - pangrova-security-api

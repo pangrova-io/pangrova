@@ -4,14 +4,11 @@ import org.pangrova.security.api.authorization.DeferredAuthorizationScope.Policy
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
 import org.pangrova.security.authorization.DeferredSubjectContext;
 import org.pangrova.security.api.mask.ColumnMask;
-import org.pangrova.persistence.jdbc.api.security.policy.CurrentPolicyReader;
 import java.util.Objects;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.rowfilter.RowPolicy;
 
-import java.sql.Connection;
-import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -20,11 +17,16 @@ import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /** Reads and renders current policy content without leaving the publication transaction. */
-public final class DeferredPolicyReader {
-    private final CurrentPolicyReader current;
+public final class DeferredPolicyReader<V, E extends Exception> {
+    public interface Policies<V, E extends Exception> {
+        List<RowPolicy> readRows(V view, TablePermission permission) throws E;
+        List<ColumnMask> readMasks(V view, TablePermission permission) throws E;
+    }
+
+    private final Policies<V, E> current;
 
     /** Borrows a thread-safe reader; policy evaluation never owns its database transaction. */
-    public DeferredPolicyReader(CurrentPolicyReader current) {
+    public DeferredPolicyReader(Policies<V, E> current) {
         this.current = Objects.requireNonNull(current, "current");
     }
 
@@ -34,15 +36,15 @@ public final class DeferredPolicyReader {
         return DeferredSubjectContext.fromPrincipal(principal, tenant);
     }
 
-    public PolicySnapshot observe(Connection connection, String principal, Set<String> roles,
-                                  TablePermission permission) throws SQLException {
-        return observe(connection, principal, roles, permission,
-                () -> current.readRows(connection, permission), () -> current.readMasks(connection, permission));
+    public PolicySnapshot observe(V view, String principal, Set<String> roles,
+                                  TablePermission permission) throws E {
+        return render(principal, roles, permission,
+                () -> current.readRows(view, permission), () -> current.readMasks(view, permission));
     }
 
     /** Owner adapter supplies identity-bound masks while rendering stays in the security owner. */
-    public PolicySnapshot observe(Connection connection, String principal, Set<String> roles,
-            TablePermission permission, RowReader rows, MaskReader readMasks) throws SQLException {
+    public static <E extends Exception> PolicySnapshot render(String principal, Set<String> roles,
+            TablePermission permission, RowReader<E> rows, MaskReader<E> readMasks) throws E {
         // The principal is the persisted authenticated subject, not a maintenance identity.
         // Groups and ephemeral authentication attributes are deliberately not reconstructed.
         var subject = restorePrincipal(principal, null);
@@ -66,13 +68,13 @@ public final class DeferredPolicyReader {
     }
 
     @FunctionalInterface
-    public interface RowReader {
-        List<RowPolicy> read() throws SQLException;
+    public interface RowReader<E extends Exception> {
+        List<RowPolicy> read() throws E;
     }
 
     @FunctionalInterface
-    public interface MaskReader {
-        List<ColumnMask> read() throws SQLException;
+    public interface MaskReader<E extends Exception> {
+        List<ColumnMask> read() throws E;
     }
 
 }

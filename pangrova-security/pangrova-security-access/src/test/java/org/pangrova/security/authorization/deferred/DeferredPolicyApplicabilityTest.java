@@ -107,10 +107,15 @@ class DeferredPolicyApplicabilityTest extends ContainerTestBase {
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                new DeferredAuthorization(AuthorizationTransactionGate::lockPublication,
-                        new JdbcCurrentDirectRoleReader(), new JdbcCurrentGrantReader())
-                        .requireCurrent(connection, "alice", scope,
-                                new DeferredPolicyReader(new JdbcCurrentPolicyReader())::observe);
+                var policies = new JdbcCurrentPolicyReader();
+                new DeferredAuthorization<java.sql.Connection, java.sql.SQLException>(
+                        AuthorizationTransactionGate::lockPublication,
+                        new JdbcCurrentDirectRoleReader()::requireCurrentRoles,
+                        new JdbcCurrentGrantReader()::readRoleGrants)
+                        .requireCurrent(connection, "alice", scope, (view, principal, roles, permission) ->
+                                DeferredPolicyReader.render(principal, roles, permission,
+                                        () -> policies.readRows(view, permission),
+                                        () -> policies.readMasks(view, permission)));
             } finally {
                 connection.rollback();
             }

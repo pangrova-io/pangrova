@@ -12,7 +12,6 @@ import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository;
 import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentGrantReader;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentPolicyReader;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.security.authorization.deferred.DeferredAuthorization;
 import org.pangrova.security.authorization.deferred.DeferredPolicyReader;
@@ -29,10 +28,9 @@ import org.pangrova.security.api.exception.AuthorizationDeniedException;
  */
 public final class PostgresTableControlWriteAuthority implements TableControlWriteAuthority {
 
-    private final DeferredAuthorization authorization = new DeferredAuthorization(
-            AuthorizationTransactionGate::lockPublication, new JdbcCurrentDirectRoleReader(),
-                    new JdbcCurrentGrantReader());
-    private final DeferredPolicyReader policies = new DeferredPolicyReader(new JdbcCurrentPolicyReader());
+    private final DeferredAuthorization<Connection, SQLException> authorization = new DeferredAuthorization<>(
+            AuthorizationTransactionGate::lockPublication, new JdbcCurrentDirectRoleReader()::requireCurrentRoles,
+            new JdbcCurrentGrantReader()::readRoleGrants);
     private final TableControlPolicyProjections projections;
 
     public PostgresTableControlWriteAuthority(TableControlPolicyProjections projections) {
@@ -61,7 +59,7 @@ public final class PostgresTableControlWriteAuthority implements TableControlWri
             throw new AuthorizationDeniedException(denial);
         }
         UUID tableId = identity == null ? null : identity.tableId();
-        return policies.observe(connection, principal, roles, permission,
+        return DeferredPolicyReader.render(principal, roles, permission,
                 () -> projections.projectRows(tableId, table.catalog(), table.schema(), table.table(),
                         JdbcRowPolicyStore.listForCurrentTable(connection, table.catalog(), table.schema(),
                                 table.table(), tableId)),

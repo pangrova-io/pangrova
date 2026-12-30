@@ -2,7 +2,6 @@ package org.pangrova.security.authorization.deferred;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.persistence.jdbc.api.security.policy.CurrentPolicyReader;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
@@ -35,7 +34,7 @@ class DeferredAuthorizationTransactionTest {
     void authorityAndPolicyUseTheSameBorrowedTransactionInOrder() throws Exception {
         var connection = borrowedConnection();
         var calls = new ArrayList<String>();
-        var authorization = new DeferredAuthorization(c -> {
+        var authorization = new DeferredAuthorization<Connection, SQLException>(c -> {
             assertThat(c).isSameAs(connection);
             calls.add("lock");
         }, (c, principal) -> {
@@ -64,7 +63,7 @@ class DeferredAuthorizationTransactionTest {
     @Test
     void rawReadRequiresOnlySelectButNeverBypassesCurrentRowOrColumnPolicy() throws Exception {
         var connection = borrowedConnection();
-        var authorization = new DeferredAuthorization(c -> assertThat(c).isSameAs(connection),
+        var authorization = new DeferredAuthorization<Connection, SQLException>(c -> assertThat(c).isSameAs(connection),
                 (c, p) -> ROLES,
                 (c, r) -> grants().stream().filter(grant -> grant.privilege() == Privilege.SELECT).toList());
         var permission = SCOPE.permissions().get(0);
@@ -81,7 +80,7 @@ class DeferredAuthorizationTransactionTest {
     @Test
     void lockFailureDoesNotReadStaleAuthorityOrReplaceTheFailure() {
         var failure = new SQLException("publication lock unavailable");
-        var authorization = new DeferredAuthorization(c -> { throw failure; },
+        var authorization = new DeferredAuthorization<Connection, SQLException>(c -> { throw failure; },
                 (c, p) -> { throw new AssertionError("roles read before lock"); },
                 (c, r) -> { throw new AssertionError("grants read before lock"); });
         assertThatThrownBy(() -> authorization.requireCurrent(borrowedConnection(), "alice", SCOPE,
@@ -91,7 +90,7 @@ class DeferredAuthorizationTransactionTest {
 
     @Test
     void revokedPermissionStopsBeforePolicyProjection() {
-        var authorization = new DeferredAuthorization(c -> {}, (c, p) -> ROLES, (c, r) -> List.of());
+        var authorization = new DeferredAuthorization<Connection, SQLException>(c -> {}, (c, p) -> ROLES, (c, r) -> List.of());
         assertThatThrownBy(() -> authorization.requireCurrent(borrowedConnection(), "alice", SCOPE,
                 (c, p, r, permission) -> { throw new AssertionError("policy read after denial"); }))
                 .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("revoked");
@@ -99,7 +98,7 @@ class DeferredAuthorizationTransactionTest {
 
     @Test
     void absentAuthenticatedSubjectStopsBeforeAcquiringLock() {
-        var authorization = new DeferredAuthorization(c -> {
+        var authorization = new DeferredAuthorization<Connection, SQLException>(c -> {
             throw new AssertionError("lock acquired");
         },
                 (c, p) -> ROLES, (c, r) -> grants());
@@ -111,7 +110,7 @@ class DeferredAuthorizationTransactionTest {
     @Test
     void unstableRowPolicyStopsBeforeReadingMasks() {
         var calls = new ArrayList<String>();
-        var reader = new DeferredPolicyReader(new CurrentPolicyReader() {
+        var reader = new DeferredPolicyReader<>(new DeferredPolicyReader.Policies<Connection, SQLException>() {
             @Override
             public List<RowPolicy> readRows(Connection connection, TablePermission permission) {
                 calls.add("rows");
@@ -135,7 +134,7 @@ class DeferredAuthorizationTransactionTest {
         var columns = Set.of("email", "phone");
         var scope = DeferredAuthorizationScope.raw(TABLE, columns, TABLE);
         var calls = new ArrayList<String>();
-        var reader = new DeferredPolicyReader(new CurrentPolicyReader() {
+        var reader = new DeferredPolicyReader<>(new DeferredPolicyReader.Policies<Connection, SQLException>() {
             @Override
             public List<RowPolicy> readRows(Connection supplied, TablePermission permission) {
                 assertThat(supplied).isSameAs(connection);
@@ -160,7 +159,7 @@ class DeferredAuthorizationTransactionTest {
 
     @Test
     void absentPolicySubjectIsRejectedBeforeAnyDatabaseRead() {
-        var reader = new DeferredPolicyReader(new CurrentPolicyReader() {
+        var reader = new DeferredPolicyReader<>(new DeferredPolicyReader.Policies<Connection, SQLException>() {
             @Override
             public List<RowPolicy> readRows(Connection connection, TablePermission permission) {
                 throw new AssertionError("row read before subject validation");

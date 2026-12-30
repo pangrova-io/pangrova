@@ -1,9 +1,6 @@
 package org.pangrova.security.authorization.deferred;
 
-import org.pangrova.persistence.jdbc.api.security.policy.CurrentDirectRoleReader;
-import org.pangrova.persistence.jdbc.api.security.policy.AuthorizationPublicationLock;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
-import org.pangrova.persistence.jdbc.api.security.policy.CurrentGrantReader;
 import java.util.Objects;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
@@ -11,54 +8,67 @@ import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TableP
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.PrivilegeGrant;
 
-import java.sql.Connection;
-import java.sql.SQLException;
 import java.util.List;
 import java.util.Set;
 
-/** Current direct-role authority for background work, read on the metadata transaction connection. */
-public final class DeferredAuthorization {
-    private final AuthorizationPublicationLock publicationLock;
-    private final CurrentDirectRoleReader currentRoles;
-    private final CurrentGrantReader currentGrants;
+/** Checks all deferred permissions against one borrowed authority view. */
+public final class DeferredAuthorization<V, E extends Exception> {
+    @FunctionalInterface
+    public interface Guard<V, E extends Exception> {
+        void lockPublication(V view) throws E;
+    }
 
-    /** Borrows thread-safe backend collaborators; the caller retains connection ownership. */
-    public DeferredAuthorization(AuthorizationPublicationLock publicationLock,
-            CurrentDirectRoleReader currentRoles, CurrentGrantReader currentGrants) {
+    @FunctionalInterface
+    public interface Roles<V, E extends Exception> {
+        Set<String> requireCurrentRoles(V view, String principal) throws E;
+    }
+
+    @FunctionalInterface
+    public interface Grants<V, E extends Exception> {
+        List<PrivilegeGrant> readRoleGrants(V view, Set<String> roles) throws E;
+    }
+
+    private final Guard<V, E> publicationLock;
+    private final Roles<V, E> currentRoles;
+    private final Grants<V, E> currentGrants;
+
+    /** Borrows thread-safe backend collaborators; the caller retains view ownership. */
+    public DeferredAuthorization(Guard<V, E> publicationLock,
+            Roles<V, E> currentRoles, Grants<V, E> currentGrants) {
         this.publicationLock = Objects.requireNonNull(publicationLock, "publicationLock");
         this.currentRoles = Objects.requireNonNull(currentRoles, "currentRoles");
         this.currentGrants = Objects.requireNonNull(currentGrants, "currentGrants");
     }
 
     /** Metadata owners must provide their stable-identity policy projection on the same transaction. */
-    public Set<String> requireCurrent(Connection connection, String principal, DeferredAuthorizationScope scope,
-            PolicyObserver observer) throws SQLException {
+    public Set<String> requireCurrent(V view, String principal, DeferredAuthorizationScope scope,
+            PolicyObserver<V, E> observer) throws E {
         if (principal == null || principal.isBlank()) {
             throw new AuthorizationDeniedException("Deferred work requires its real authenticated subject");
         }
-        publicationLock.lockPublication(connection);
-        Set<String> roles = currentRoles.requireCurrentRoles(connection, principal);
-        List<PrivilegeGrant> grants = currentGrants.readRoleGrants(connection, roles);
+        publicationLock.lockPublication(view);
+        Set<String> roles = currentRoles.requireCurrentRoles(view, principal);
+        List<PrivilegeGrant> grants = currentGrants.readRoleGrants(view, roles);
         for (TablePermission permission : scope.permissions()) {
             requirePermission(grants, permission);
             if (permission.readMode() != AuthorizedReadMode.NONE) {
-                requireCurrentPolicy(connection, principal, roles, permission, observer);
+                requireCurrentPolicy(view, principal, roles, permission, observer);
             }
         }
         return roles;
     }
 
     /** Re-checks a single raw SELECT without granting or requiring a write permission. */
-    public Set<String> requireRawSelect(Connection connection, String principal, TablePermission permission,
-            PolicyObserver observer) throws SQLException {
+    public Set<String> requireRawSelect(V view, String principal, TablePermission permission,
+            PolicyObserver<V, E> observer) throws E {
         if (principal == null || principal.isBlank() || permission.privilege() != Privilege.SELECT
                 || permission.readMode() != AuthorizedReadMode.RAW_READ || permission.columns().isEmpty()) {
             throw new AuthorizationDeniedException("Raw artifact reads require an exact authenticated SELECT");
         }
-        publicationLock.lockPublication(connection);
-        Set<String> roles = currentRoles.requireCurrentRoles(connection, principal);
-        requirePermission(currentGrants.readRoleGrants(connection, roles), permission);
-        requireCurrentPolicy(connection, principal, roles, permission, observer);
+        publicationLock.lockPublication(view);
+        Set<String> roles = currentRoles.requireCurrentRoles(view, principal);
+        requirePermission(currentGrants.readRoleGrants(view, roles), permission);
+        requireCurrentPolicy(view, principal, roles, permission, observer);
         return roles;
     }
 
@@ -75,9 +85,9 @@ public final class DeferredAuthorization {
         }
     }
 
-    private static void requireCurrentPolicy(Connection connection, String principal, Set<String> roles,
-            TablePermission permission, PolicyObserver observer) throws SQLException {
-        var current = observer.observe(connection, principal, roles, permission);
+    private void requireCurrentPolicy(V view, String principal, Set<String> roles,
+            TablePermission permission, PolicyObserver<V, E> observer) throws E {
+        var current = observer.observe(view, principal, roles, permission);
         if (permission.readMode() == AuthorizedReadMode.RAW_READ) {
             if (current.rowFilter().isPresent()
                     || current.columnMasks().values().stream().anyMatch(java.util.Optional::isPresent)) {
@@ -91,8 +101,8 @@ public final class DeferredAuthorization {
     }
 
     @FunctionalInterface
-    public interface PolicyObserver {
-        DeferredAuthorizationScope.PolicySnapshot observe(Connection connection, String principal, Set<String> roles,
-                TablePermission permission) throws SQLException;
+    public interface PolicyObserver<V, E extends Exception> {
+        DeferredAuthorizationScope.PolicySnapshot observe(V view, String principal, Set<String> roles,
+                TablePermission permission) throws E;
     }
 }

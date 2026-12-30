@@ -985,7 +985,7 @@ artifacts:
     packageRoots: [org.pangrova.security.audit, org.pangrova.security.authentication, org.pangrova.security.authorization, org.pangrova.security.crypto, org.pangrova.security.exception, org.pangrova.security.mask, org.pangrova.security.rowfilter, org.pangrova.security.tenant]
     exports: [org.pangrova.security.audit, org.pangrova.security.authentication, org.pangrova.security.authorization, org.pangrova.security.crypto, org.pangrova.security.exception, org.pangrova.security.mask, org.pangrova.security.rowfilter, org.pangrova.security.tenant]
     testPackageRoots: [org.pangrova.security.testinfra]
-    allowedImports: [pangrova-common, pangrova-metastore-jdbc-api, pangrova-metastore-security-api, pangrova-security-api]
+    allowedImports: [pangrova-common, pangrova-metastore-security-api, pangrova-security-api]
     forbiddenImports: [pangrova-metastore-security-postgresql, pangrova-metastore-security-memory, pangrova-metastore-generation-postgresql, pangrova-coordination-control, pangrova-worker, pangrova-parser, pangrova-planner]
     providers: {}
 
