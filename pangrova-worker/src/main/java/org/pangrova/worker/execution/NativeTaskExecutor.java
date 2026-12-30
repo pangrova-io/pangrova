@@ -88,6 +88,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         materializationReadAdmission = java.util.Objects.requireNonNull(verifier);
     }
 
+    private volatile java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.OrdinaryLanceOriginal> ordinaryLanceRead;
+    public synchronized void installOrdinaryLanceRead(java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.OrdinaryLanceOriginal> selected) {
+        if(ordinaryLanceRead!=null)throw new IllegalStateException("Protected Lance reader already installed");
+        ordinaryLanceRead=java.util.Objects.requireNonNull(selected);
+    }
     private volatile java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.ProtectedLanceOriginal> protectedLanceRead;
     public synchronized void installProtectedLanceRead(java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.ProtectedLanceOriginal> selected) {
         if(protectedLanceRead!=null)throw new IllegalStateException("Protected Lance reader already installed");
@@ -373,6 +378,14 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         var approval = admission.submission().taskApproval();
         // An authenticated PLT1 is a metadata/planning pin, not a normal Lance DATA grant.
         // There is deliberately no fallback to generic catalog runtime storage.
+        if (org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(request)
+                || approval.startsWith(org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.MARKER)) {
+            org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(request, approval);
+            var selected=ordinaryLanceRead;
+            if(selected==null)throw new SecurityException("Protected Lance SQL requires its original Worker-bound physical reader");
+            return org.pangrova.worker.catalog.WorkerOrdinaryLanceRead.prepare(admission.submission(),catalogRuntime,
+                    managedReadOwner,selected.apply(admission.submission()));
+        }
         if (org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(request)
                 || approval.startsWith(org.pangrova.protocol.catalog.ProtectedLanceTaskContract.MARKER)) {
             org.pangrova.protocol.catalog.ProtectedLanceTaskContract.require(request, approval);

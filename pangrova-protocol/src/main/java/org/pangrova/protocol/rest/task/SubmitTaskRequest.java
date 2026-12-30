@@ -37,6 +37,7 @@ public final class SubmitTaskRequest {
                 || approval.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER);
     }
 
+    public static final ByteString ORDINARY_LANCE_SCALAR_PREFIX=org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.MARKER;
     public static final ByteString DATASET_BLOB_FLIGHT_PREFIX=org.pangrova.protocol.catalog.DatasetBlobFlightTask.MARKER;
     public static final ByteString PROTECTED_LANCE_READ_PREFIX=org.pangrova.protocol.catalog.ProtectedLanceTaskContract.MARKER;
     public static final ByteString EXTERNAL_LANCE_READ_PREFIX =
@@ -112,7 +113,7 @@ public final class SubmitTaskRequest {
             throw new IllegalArgumentException("Unexpected fields in task submission");
         }
         var approval = envelope.getTableFreeApproval();
-        if (approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX) || approval.startsWith(PROTECTED_LANCE_READ_PREFIX) || approval.startsWith(LANCE_ORDINARY_PREFIX) || approval.startsWith(REMOTE_SHUFFLE_PREFIX)
+        if (approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX) || approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX) || approval.startsWith(PROTECTED_LANCE_READ_PREFIX) || approval.startsWith(LANCE_ORDINARY_PREFIX) || approval.startsWith(REMOTE_SHUFFLE_PREFIX)
                 || approval.startsWith(ICEBERG_CDC_PREFIX)
                 || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval) || approval.startsWith(MATERIALIZATION_READER_PREFIX)
                 || approval.startsWith(REALTIME_EVENT_PREFIX)
@@ -147,6 +148,9 @@ public final class SubmitTaskRequest {
                 envelope.getPaimonReadApproval().startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)
                         ? org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER : PAIMON_READ_PREFIX);
         approval = exclusive(approval, envelope.getPaimonWriteApproval(), PAIMON_WRITE_PREFIX);
+        approval = exclusive(approval, envelope.getOrdinaryLanceScalarApproval(), ORDINARY_LANCE_SCALAR_PREFIX);
+        if(envelope.hasTask() && org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(envelope.getTask())
+                && !approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX))throw new IllegalArgumentException("Original scalar SQL approval is required");
         approval = exclusive(approval, envelope.getDatasetBlobFlightApproval(), DATASET_BLOB_FLIGHT_PREFIX);
         if(envelope.hasTask() && org.pangrova.protocol.catalog.DatasetBlobFlightTask.candidate(envelope.getTask())
                 && !approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX))throw new IllegalArgumentException("Missing exact original Dataset Flight task approval");
@@ -234,6 +238,9 @@ public final class SubmitTaskRequest {
     }
 
     private static void requireApprovalPurpose(TaskRequest task, ByteString approval) {
+        if(approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX)!=org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(task))
+            throw new IllegalArgumentException("Ordinary Lance scalar purpose mismatch");
+        if(approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX)){org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(task,approval);return;}
         if(approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)!=org.pangrova.protocol.catalog.DatasetBlobFlightTask.candidate(task))
             throw new IllegalArgumentException("Different Dataset Flight task purpose");
         if(approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)){
@@ -306,6 +313,8 @@ public final class SubmitTaskRequest {
             requireApprovalPurpose(taskRequest, approval);
             if (approval.startsWith(ICEBERG_WRITE_PREFIX)) {
                 envelope.setIcebergWriteApproval(approval);
+            } else if (approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX)) {
+                envelope.setOrdinaryLanceScalarApproval(approval);
             } else if (approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)) {
                 envelope.setDatasetBlobFlightApproval(approval);
             } else if (approval.startsWith(PROTECTED_LANCE_READ_PREFIX)) {

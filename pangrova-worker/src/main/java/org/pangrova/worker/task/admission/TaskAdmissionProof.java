@@ -14,7 +14,13 @@ public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, j
         java.util.Optional<MaterializationReaderEvidence> materializationReader,
         java.util.Optional<com.google.protobuf.ByteString> materializationEmptyDeclaration,
         java.util.Optional<com.google.protobuf.ByteString> materializationNativeInput,
-        java.util.Optional<com.google.protobuf.ByteString> protectedLance) {
+        java.util.Optional<com.google.protobuf.ByteString> protectedLance,
+        java.util.Optional<com.google.protobuf.ByteString> ordinaryScalar) {
+    public TaskAdmissionProof(long epoch,Instant end,java.util.Optional<Head> head,java.util.Optional<MaterializationReaderEvidence> reader,
+            java.util.Optional<com.google.protobuf.ByteString> empty,java.util.Optional<com.google.protobuf.ByteString> nativeInput,
+            java.util.Optional<com.google.protobuf.ByteString> protectedLance){
+        this(epoch,end,head,reader,empty,nativeInput,protectedLance,java.util.Optional.empty());
+    }
     public TaskAdmissionProof(long originalControlEpoch,Instant expiresAt,java.util.Optional<Head> writeHead,
             java.util.Optional<MaterializationReaderEvidence> materializationReader,
             java.util.Optional<com.google.protobuf.ByteString> materializationEmptyDeclaration,
@@ -50,6 +56,11 @@ public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, j
     }
 
     public TaskAdmissionProof {
+        Objects.requireNonNull(ordinaryScalar,"ordinaryScalar");
+        if(ordinaryScalar.filter(v->v.isEmpty()||v.size()>96*1024).isPresent()
+                || ordinaryScalar.isPresent() && (writeHead.isPresent()||materializationReader.isPresent()||protectedLance.isPresent()
+                        ||materializationEmptyDeclaration.isPresent()||materializationNativeInput.isPresent()))
+            throw new IllegalArgumentException("Ordinary scalar SELECT cannot share a purpose");
         Objects.requireNonNull(protectedLance,"protectedLance");
         if(protectedLance.filter(v->v.isEmpty()||v.size()>96*1024).isPresent()
                 || protectedLance.isPresent() && (writeHead.isPresent()||materializationReader.isPresent()||

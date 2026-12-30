@@ -322,6 +322,14 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             return new Selection(state.journalAcceptanceSha256(admission),
                     paimon.approve(task, seal), ReadTaskWindow.Source.paimonRead(task));
         }
+        if(state.requireSelectedReadPlan() instanceof MetaOrdinaryLanceEvidence ordinary){
+            var admission=MetaReadAdmission.require(state,tasks,request);
+            return new Selection(state.journalAcceptanceSha256(admission),ordinary.approve(task,seal),ReadTaskWindow.Source.ordinaryScalarLance(task));
+        }
+        if(state.requireSelectedReadPlan() instanceof MetaProtectedLanceEvidence protectedRead){
+            var admission=MetaReadAdmission.require(state,tasks,request);
+            return new Selection(state.journalAcceptanceSha256(admission),protectedRead.approve(task,seal),ReadTaskWindow.Source.protectedLance(task));
+        }
         if (state.requireSelectedReadPlan() instanceof MetaExternalLanceEvidence registered) {
             var admission = MetaReadAdmission.require(state, tasks, request);
             return new Selection(state.journalAcceptanceSha256(admission),

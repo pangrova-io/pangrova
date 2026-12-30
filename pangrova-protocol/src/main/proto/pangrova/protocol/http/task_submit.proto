@@ -43,6 +43,7 @@ message TaskSubmission {
   bytes paimon_read_approval = 15;
   // Detached proof for the exact pinned materialization reader only.
   bytes materialization_reader_approval = 16;
+  bytes ordinary_lance_scalar_approval = 18; // Exclusive original managed scalar TABLE read.
   bytes dataset_blob_flight_approval = 19;
   bytes protected_lance_read_approval = 17; // Exact original protected SQL task only.
 }

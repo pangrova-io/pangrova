@@ -621,6 +621,7 @@ public final class ReadTaskApproval {
             var fields = new DataOutputStream(envelope);
             if (!selection.isEmpty()) {
                 if ((!SubmitTaskRequest.isIcebergRead(selection)
+                        && !selection.startsWith(SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.DATASET_BLOB_FLIGHT_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
@@ -700,6 +701,7 @@ public final class ReadTaskApproval {
     }
 
     private static String domain(ByteString selection) {
+        if(selection.startsWith(SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX))return "pangrova.lance-ordinary-scalar-task.v1";
         if(selection.startsWith(SubmitTaskRequest.DATASET_BLOB_FLIGHT_PREFIX))return "pangrova.dataset-blob-flight-task.v1";
         if(selection.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX))return "pangrova.protected-lance-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)) {

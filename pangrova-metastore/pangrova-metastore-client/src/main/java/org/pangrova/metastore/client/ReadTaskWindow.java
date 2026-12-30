@@ -413,6 +413,10 @@ public final class ReadTaskWindow {
         }
 
         /** A distinct pure read window for one exact external Lance registration. */
+        public static Source ordinaryScalarLance(org.pangrova.protocol.v2.TaskRequest task) {
+            return new Source("ordinary-lance-scalar-output/v1",org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.requireRoster(task));
+        }
+
         public static Source protectedLance(org.pangrova.protocol.v2.TaskRequest task) {
             return new Source("protected-lance-read-output/v1",org.pangrova.protocol.catalog.ProtectedLanceTaskContract.requireRoster(task));
         }

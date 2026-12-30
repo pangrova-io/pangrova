@@ -114,6 +114,7 @@ public final class WorkerTaskBootstrap {
         TaskManager tm = new TaskManager(deps, config.workerId(), refs.admissionIncarnation(),
                 new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
         if (catalogOwner != null) catalogOwner.installManagedReadOwner(tm.currentAdmissionOwner());
+        if (catalogOwner != null) catalogOwner.installOrdinaryLanceRead(tm::requireOriginalOrdinaryLance);
         if (catalogOwner != null) catalogOwner.installProtectedLanceRead(tm::requireOriginalProtectedLance);
         var materializationEmptyVerifier=refs.materializationEmptyVerifier();
         if(materializationEmptyVerifier.isPresent()){

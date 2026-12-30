@@ -76,6 +76,7 @@ public final class WorkerExecutionAuthorityClient {
         private final MetaCallDeadline originalProof;
         private final IcebergWriteTaskContract.Head writeHead;
         private final MaterializationReaderEvidence materializationReader;
+        private final ByteString ordinaryScalar;
         private final ByteString protectedLance;
         private final ByteString materializationEmptyDeclaration;
         private final ByteString materializationNativeInput;
@@ -87,7 +88,8 @@ public final class WorkerExecutionAuthorityClient {
                 Instant expiresAt,
                 MetaCallDeadline originalProof,
                 IcebergWriteTaskContract.Head writeHead, MaterializationReaderEvidence materializationReader, ByteString originalFramePolicy,
-                ByteString materializationEmptyDeclaration,ByteString materializationNativeInput,ByteString protectedLance) {
+                ByteString materializationEmptyDeclaration,ByteString materializationNativeInput,ByteString protectedLance,ByteString ordinaryScalar) {
+            this.ordinaryScalar=ordinaryScalar;
             this.protectedLance=protectedLance;
             this.originalFramePolicy=originalFramePolicy;
             this.sourceRoute = sourceRoute;
@@ -105,6 +107,7 @@ public final class WorkerExecutionAuthorityClient {
             return java.util.Optional.ofNullable(writeHead);
         }
 
+        public java.util.Optional<ByteString> ordinaryScalarInput(){return ordinaryScalar.isEmpty()?java.util.Optional.empty():java.util.Optional.of(ordinaryScalar);}
         public java.util.Optional<ByteString> protectedLanceInput(){
             return protectedLance.isEmpty()?java.util.Optional.empty():java.util.Optional.of(protectedLance);
         }
@@ -176,6 +179,7 @@ public final class WorkerExecutionAuthorityClient {
             throw denied();
         }
         approval = MetaWireCodec.snapshot(approval);
+        boolean scalar = approval.startsWith(SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX);
         boolean datasetFlight = approval.startsWith(SubmitTaskRequest.DATASET_BLOB_FLIGHT_PREFIX);
         boolean protectedLance = approval.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX);
         boolean external = approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX);
@@ -197,7 +201,7 @@ public final class WorkerExecutionAuthorityClient {
         boolean quality = approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX);
         boolean reader = approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX);
         boolean literal = !(paimonRead || iceberg || quality || write || paimon || external || embedding
-                || refresh || reader || protectedLance || datasetFlight || event || ordinary || remote || cdc);
+                || refresh || reader || scalar || protectedLance || datasetFlight || event || ordinary || remote || cdc);
         var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
                 : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
         if (!localLease.hasFence() || !localLease.hasRegistrationRevision()
@@ -251,6 +255,7 @@ public final class WorkerExecutionAuthorityClient {
                         .setAdmissionSealSha256(sealSha)
                         .setTableFreeApproval(literal ? approval : ByteString.EMPTY)
                         .setExternalLanceReadApproval(external ? approval : ByteString.EMPTY)
+                        .setOrdinaryLanceScalarApproval(scalar ? approval : ByteString.EMPTY)
                         .setDatasetBlobFlightApproval(datasetFlight ? approval : ByteString.EMPTY)
                         .setProtectedLanceReadApproval(protectedLance ? approval : ByteString.EMPTY)
                         .setIcebergReadApproval(iceberg ? approval : ByteString.EMPTY)
@@ -273,7 +278,7 @@ public final class WorkerExecutionAuthorityClient {
         var response =
                 ClientCalls.blockingUnaryCall(
                         channel,
-                        reader || empty || nativeInput || protectedLance ? READ_MRD : READ,
+                        reader || empty || nativeInput || protectedLance || scalar ? READ_MRD : READ,
                         CallOptions.DEFAULT.withDeadlineAfter(
                                 workflow.remainingNanos(), TimeUnit.NANOSECONDS),
                         original);
@@ -321,6 +326,7 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getAdmissionSealSha256().equals(sealSha)
                 || !v.getTableFreeApprovalSha256().equals(
                         literal ? approvalDigest : ByteString.EMPTY)
+                || !v.getOrdinaryLanceScalarApprovalSha256().equals(scalar ? approvalDigest : ByteString.EMPTY)
                 || !v.getDatasetBlobFlightApprovalSha256().equals(datasetFlight ? approvalDigest : ByteString.EMPTY)
                 || !v.getProtectedLanceReadApprovalSha256().equals(protectedLance ? approvalDigest : ByteString.EMPTY)
                 || !v.getExternalLanceReadApprovalSha256().equals(external ? approvalDigest : ByteString.EMPTY)
@@ -366,6 +372,8 @@ public final class WorkerExecutionAuthorityClient {
                 throw denied();
             }
         }
+        var scalarInput=v.getOrdinaryLanceScalarInput();
+        if(scalar!=!scalarInput.isEmpty() || scalarInput.size()>96*1024)throw denied();
         var protectedInput=v.getProtectedLanceInput();
         if(protectedLance!=!protectedInput.isEmpty() || protectedInput.size()>96*1024)throw denied();
         var membership = v.getMaterializationReaderOriginalMembership();
@@ -381,7 +389,7 @@ public final class WorkerExecutionAuthorityClient {
         var nativeEvidence=v.getMaterializationNativeInput();
         if(nativeInput!=!nativeEvidence.isEmpty()||nativeEvidence.size()>64*1024)throw denied();
         return new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow, head,
-                materializationReader, policy,emptyDeclaration,nativeEvidence,protectedInput);
+                materializationReader, policy,emptyDeclaration,nativeEvidence,protectedInput,scalarInput);
     }
 
     private MetaRoute selected(ReadRoute actual, ByteString scope) {

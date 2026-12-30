@@ -93,6 +93,10 @@ public final class NativeDatasetControlService implements AutoCloseable {
         if(protectedManifestVerifier!=null)throw new IllegalStateException("Protected manifest verifier already installed");
         protectedManifestVerifier=Objects.requireNonNull(verifier);
     }
+    private volatile java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,com.google.protobuf.ByteString> scalarVerifier;
+    public synchronized void installOrdinaryScalarManifestVerifier(java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,com.google.protobuf.ByteString> value){
+        if(scalarVerifier!=null)throw new IllegalStateException("Ordinary scalar manifest verifier already installed");scalarVerifier=Objects.requireNonNull(value);
+    }
     @FunctionalInterface public interface BlobReadWitness{
         void advance(org.pangrova.protocol.catalog.OriginalBlobReadControlCommand actual,com.google.protobuf.ByteString ticket,com.google.protobuf.ByteString joined);
     }
@@ -340,7 +344,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
             }
             if (command.getCommandType()==RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS) {
                 var scan=command.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class);
-                if(scan.hasProtectedManifestInput()){
+                if(scan.hasProtectedManifestInput() || scan.hasOrdinaryScalarManifest()){
                     requireMetadataEnvelope(command);
                     return protectedManifest(command,scan);
                 }
@@ -649,10 +653,14 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private byte[] protectedManifest(RuntimeCommand command,org.pangrova.protocol.v2.DatasetScanPartitionsRequest q)
             throws InvalidProtocolBufferException {
         var verifier=protectedManifestVerifier;
-        org.pangrova.protocol.catalog.ProtectedLanceManifestContract.require(q,true);
-        if(verifier==null || nativeAllocationListener==null || nativeDrainUnconfirmed.get())
+        boolean scalar=q.hasOrdinaryScalarManifest();
+        if(scalar)org.pangrova.protocol.catalog.LanceScalarManifestContract.require(q,true);
+        else org.pangrova.protocol.catalog.ProtectedLanceManifestContract.require(q,true);
+        if((scalar?scalarVerifier==null:verifier==null) || nativeAllocationListener==null || nativeDrainUnconfirmed.get())
             throw new SecurityException("Protected metadata requires the enrolled Worker and original Native memory owner");
-        var fields=verifier.apply(q);
+        var fields=scalar?null:verifier.apply(q);
+        var scalarPin=scalar?scalarVerifier.apply(q):null;
+        if(scalar && !q.getOrdinaryScalarManifest().getOriginalScalarPin().equals(scalarPin))throw new SecurityException("Foreign scalar SQL metadata authority");
         long requested=Math.addExact(Math.multiplyExact(4L,q.getMetadataBudgetBytes()),1024L*1024L);
         long granted=nativeAllocationListener.reserve(requested);boolean release=true;
         try{
@@ -664,8 +672,13 @@ public final class NativeDatasetControlService implements AutoCloseable {
             if(!response.getSuccess() || !response.getPayload().is(org.pangrova.protocol.v2.DatasetScanPartitionsResult.class))
                 throw new IllegalStateException("Original protected metadata parser refused this source");
             var page=response.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsResult.class);
-            org.pangrova.protocol.catalog.ProtectedLanceManifestContract.page(q,page,fields);
-            if(!fields.equals(verifier.apply(q)))throw new SecurityException("Protected source changed before Worker settlement");
+            if(scalar){
+                org.pangrova.protocol.catalog.LanceScalarManifestContract.fields(q,page);
+                if(!scalarPin.equals(scalarVerifier.apply(q)))throw new SecurityException("Scalar source changed before Worker settlement");
+            }else{
+                org.pangrova.protocol.catalog.ProtectedLanceManifestContract.page(q,page,fields);
+                if(!fields.equals(verifier.apply(q)))throw new SecurityException("Protected source changed before Worker settlement");
+            }
             return raw;
         }finally{
             if(release && granted>0)nativeAllocationListener.unreserve(granted);

@@ -21,6 +21,7 @@ pub(super) enum Issued {
     PaimonRoster(u64),
     PaimonLogical(u64),
     ExternalLance(u64),
+    ScalarLance(u64),
     ProtectedLance(u64),
     DatasetFlight(u64),
     RealtimeEvent(u64),
@@ -85,6 +86,7 @@ impl Issued {
             return Self::PaimonRead(revision);
         }
         if approval.dataset_flight.is_some() { return Self::DatasetFlight(revision); }
+        if approval.ordinary_scalar.is_some(){return Self::ScalarLance(revision);}
         if approval.protected_lance.is_some() {return Self::ProtectedLance(revision);}
         if approval.external_lance.is_some() {
             return Self::ExternalLance(revision);
@@ -116,6 +118,7 @@ impl Issued {
             Self::PaimonRoster(r) => (r, b"paimon-read-roster/v2"),
             Self::PaimonLogical(r) => (r, b"paimon-logical-read/v1"),
             Self::DatasetFlight(r) => (r, meta_protocol::source::lance::dataset_flight::WINDOW),
+            Self::ScalarLance(r)=>(r,b"ordinary-lance-scalar-output/v1"),
             Self::ProtectedLance(r) => (r,b"protected-lance-read-output/v1"),
             Self::ExternalLance(r) => (r, b"external-lance-read-output/v1"),
             Self::Projected(r) => (r,b"iceberg-projected-roster/v1"),

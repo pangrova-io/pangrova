@@ -33,6 +33,10 @@ public interface WorkerMembership extends TaskAdmissionAuthority, AutoCloseable 
     void requireLive();
 
     /** Private pre-plan metadata role; an unenrolled or ordinary implementation cannot authorize it. */
+    default com.google.protobuf.ByteString verifyOrdinaryScalarManifest(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+        throw new SecurityException("Original protected Lance manifest verification is not installed");
+    }
+
     default java.util.Map<String,Integer> verifyProtectedManifest(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
         throw new SecurityException("Original protected Lance manifest verification is not installed");
     }

@@ -1782,6 +1782,7 @@ file {
     field { name: "paimon_read_approval" number: 26 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "paimonReadApproval" }
     field { name: "materialization_reader_approval" number: 27 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationReaderApproval" }
     field { name: "protected_lance_read_approval" number: 28 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "protectedLanceReadApproval" }
+    field { name: "ordinary_lance_scalar_approval" number: 29 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "ordinaryLanceScalarApproval" }
     field { name: "dataset_blob_flight_approval" number: 30 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetBlobFlightApproval" }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
@@ -1831,6 +1832,8 @@ file {
     field { name: "materialization_empty_declaration" number: 34 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationEmptyDeclaration" }
     field { name: "materialization_native_input" number: 35 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationNativeInput" }
     field { name: "protected_lance_read_approval_sha256" number: 36 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "protectedLanceReadApprovalSha256" }
+    field { name: "ordinary_lance_scalar_approval_sha256" number: 38 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "ordinaryLanceScalarApprovalSha256" }
+    field { name: "ordinary_lance_scalar_input" number: 39 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "ordinaryLanceScalarInput" }
     field { name: "dataset_blob_flight_approval_sha256" number: 40 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetBlobFlightApprovalSha256" }
     field { name: "protected_lance_input" number: 37 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "protectedLanceInput" }
     oneof_decl { name: "_task_revision" }

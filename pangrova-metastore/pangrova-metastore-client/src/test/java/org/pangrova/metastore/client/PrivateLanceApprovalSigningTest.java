@@ -35,7 +35,7 @@ final class PrivateLanceApprovalSigningTest {
                                         .setOwnerId("coord").setOwnerIncarnation("boot").setFencingToken(8))).build();
                 java.util.function.Function<ByteString,ByteString> sign=prefix->ReadTaskApproval.sign(prefix,route,seal,
                         new SourceIssuerIntentCodec.Owner("tenant","alice"),"44".repeat(32),"worker",7,end,leaf,key);
-                for(var input:java.util.List.of(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX)){
+                for(var input:java.util.List.of(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX,SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX)){
                     var output=sign.apply(input);
                     assertTrue(output.startsWith(input)); assertTrue(output.size()>input.size()+leaf.getEncoded().length);
                 }

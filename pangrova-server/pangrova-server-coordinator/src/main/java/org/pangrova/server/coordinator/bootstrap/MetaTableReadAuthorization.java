@@ -56,6 +56,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         var previous = selected.get(key);
         if (previous != null) {
             if (!previous.read().equals(read)) throw denied();
+            catalogs.protectedLance().filter(role->role.ordinary.owns(read)).ifPresent(role->role.ordinary.require(access,read));
             access.requireLive();
             return;
         }
@@ -79,6 +80,13 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
             return;
         }
         if (ConnectorFormat.LANCE.formatName().equals(read.identity().format())) {
+            var ordinary=catalogs.protectedLance().filter(role->role.ordinary.owns(read));
+            if(ordinary.isPresent()){
+                var fields=ordinary.get().ordinary.require(access,read).fields();
+                var columns=fields.entrySet().stream().map(f->new Column(f.getValue(),f.getKey(),true,Optional.empty(),Map.of()))
+                        .collect(Collectors.toUnmodifiableMap(Column::name,Function.identity()));
+                selected.put(key,new Policy(read,Optional.empty(),columns));return;
+            }
             var restrictedReader=catalogs.protectedLance().filter(role->role.owns(read));
             if(restrictedReader.isPresent()){
                 restrictedReader.orElseThrow().require(access,read);protectedLance.put(key,read);return;

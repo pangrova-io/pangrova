@@ -44,15 +44,17 @@ final class MetaProtectedLanceRead {
     private final MetaCatalogDeploymentProjection projection;
     private final Optional<Path> plugins;
     private volatile Function<String,QueryStateMachine> states;
-    private record Control(OrdinaryPublicationStorage store,java.util.function.Supplier<org.pangrova.coordinator.metadata.NativeDatasetControlClient> clients){}
+    record Control(OrdinaryPublicationStorage store,java.util.function.Supplier<org.pangrova.coordinator.metadata.NativeDatasetControlClient> clients){}
     private volatile Control control;
+    final MetaOrdinaryLanceRead ordinary;
+    Control control(){if(control==null)throw denied();return control;}
     synchronized void bindManifestControl(OrdinaryPublicationStorage store,java.util.function.Supplier<org.pangrova.coordinator.metadata.NativeDatasetControlClient> clients) {
         if(control!=null)throw new IllegalStateException("Protected manifest control already installed");
         control=new Control(java.util.Objects.requireNonNull(store),java.util.Objects.requireNonNull(clients));
     }
 
     MetaProtectedLanceRead(MetaCatalogDeploymentProjection projection,Optional<Path> plugins){
-        this.projection=java.util.Objects.requireNonNull(projection);this.plugins=plugins;
+        this.projection=java.util.Objects.requireNonNull(projection);this.plugins=plugins;this.ordinary=new MetaOrdinaryLanceRead(this,projection,plugins);
     }
     synchronized void bindQueryStates(Function<String,QueryStateMachine> selected){
         if(states!=null)throw new IllegalStateException("Protected Lance issuer already installed");
@@ -69,7 +71,7 @@ final class MetaProtectedLanceRead {
     private record Declaration(ConnectorTableMetadata metadata,boolean stableTake) {}
     record Rules(SelectedTableRead read,Set<String> names,String row,Optional<LanceProtectedRead.BigintOperand> replacement){}
     boolean owns(SelectedTableRead read){return read.queryPin().orElse(null) instanceof Pin;}
-    private String acceptance(Access access,ConnectorQueryAuthority owner){
+    String acceptance(Access access,ConnectorQueryAuthority owner){
         var lookup=states;var state=lookup==null?null:lookup.apply(owner.queryId());
         if(state==null || owner.isClosed() || state.connectorAuthority()!=owner || !state.hasJournalOwnership()
                 || !state.isOwnedBy(access.principal()) || !access.tenant().equals(state.getTenantId()))throw denied();
@@ -78,7 +80,13 @@ final class MetaProtectedLanceRead {
     Selection select(Access access,QualifiedTableName key,OptionalLong version,CatalogSnapshot catalog,ConnectorQueryAuthority issuer){
         if(version.isPresent() && version.getAsLong()<=0)throw denied();
         var acceptance=acceptance(access,issuer);
-        var role=read(access,key,version.orElse(0),catalog,issuer,acceptance);var spec=role.policy().policy();var src=spec.source();
+        var decision=ordinary.decision(access,key,version.orElse(0),catalog,issuer,acceptance);
+        if(decision instanceof org.pangrova.metastore.client.LanceScalarRead.Ordinary plain)
+            return ordinary.select(access,key,catalog,issuer,acceptance,plain);
+        if(!(decision instanceof org.pangrova.metastore.client.LanceScalarRead.ProtectedRequired restricted))throw denied();
+        var role=read(access,key,version.orElse(0),catalog,issuer,acceptance);
+        if(!Sha256Digests.sha256Hex(role.policy().canonical()).equals(restricted.policySha256()))throw denied();
+        var spec=role.policy().policy();var src=spec.source();
         var originalDeclaration=declaration(key,role);var metadata=originalDeclaration.metadata();var id=new TableIdentity("LANCE",src.tableId(),src.datasetUri(),spec.schemaSha256());
         var pin=new Pin(issuer,acceptance,role);
         var original=new MetadataReceipt(role.manifest().uri(),role.manifest().revision(),role.manifestSha256());

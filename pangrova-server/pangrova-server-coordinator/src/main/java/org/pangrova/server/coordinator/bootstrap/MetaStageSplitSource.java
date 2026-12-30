@@ -238,6 +238,23 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 return admitted.state().selection();
             });
             var manual = MetaQualityRead.current(state, states);
+            var ordinaryLance=catalogs.protectedLance().filter(role->role.ordinary.owns(selected));
+            if(ordinaryLance.isPresent()) {
+                String key=PlanningSnapshotSelectors.tableKey(selected.name().catalog(),selected.name().schema(),selected.name().table());
+                if(manual.isPresent() || source.stableRowId() || source.constraint()==org.pangrova.connector.api.metadata.Constraint.NONE
+                        || !source.tableColumns().equals(source.readBinding().orElseThrow().declaration().requireExactDeclaration().columns())
+                        || !session.sourceSnapshots().isEmpty() && !session.sourceSnapshots().equals(Map.of(key,selected.snapshot())))
+                    throw new SecurityException("Ordinary SQL source differs from the original session selection");
+                var access=catalogs.read(selected.tenant(),selected.principal());
+                var candidates=ordinaryLance.orElseThrow().ordinary.require(access,selected).splits();
+                // Weight is a scheduling estimate, not a fabricated physical partition/row count.
+                return new SelectedSplit(candidates.stream().map(f->new QuerySplit(f,List.of())).toList(),raw->{
+                    if(states.apply(session.queryId())!=state || owner.isClosed() || raw.length==0)
+                        throw new SecurityException("Ordinary Lance plan lost the original query");
+                    state.bindSelectedReadPlan(owner,new MetaOrdinaryLanceEvidence(catalogs,selected,candidates,
+                            Sha256Digests.sha256Hex(raw),revision));
+                });
+            }
             var protectedLance=catalogs.protectedLance().filter(role->role.owns(selected));
             if(protectedLance.isPresent()) {
                 String key=PlanningSnapshotSelectors.tableKey(selected.name().catalog(),selected.name().schema(),selected.name().table());

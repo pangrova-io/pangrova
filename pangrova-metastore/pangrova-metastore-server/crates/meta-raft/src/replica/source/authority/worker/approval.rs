@@ -68,6 +68,8 @@ impl SignedReadTaskApproval {
 
     const INSERT: &[u8] = b"\xffIWR";
 
+    const SCALAR_LANCE: &[u8] = b"\xffLSR";
+    pub fn is_ordinary_scalar(&self)->bool{self.raw.starts_with(Self::SCALAR_LANCE)}
     pub fn is_dataset_flight(&self) -> bool {
         self.raw.starts_with(meta_protocol::source::lance::dataset_flight::MARKER)
     }
@@ -145,6 +147,7 @@ impl SignedReadTaskApproval {
         let mut insert = None;
         let mut indexed = None;
         let mut protected_lance = None;
+        let mut ordinary_scalar=None;
         let mut dataset_flight = None;
         let mut external_lance = None;
         let mut paimon = None;
@@ -161,6 +164,10 @@ impl SignedReadTaskApproval {
             let port = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?);
             remote_shuffle = Some((partition, port));
             (Some(Box::new(iceberg_selection(&mut input, false)?)), None)
+        } else if self.is_ordinary_scalar() {
+            input=input.strip_prefix(Self::SCALAR_LANCE)?;
+            ordinary_scalar=Some(meta_protocol::source::lance::scalar_read::Task::decode(frame(&mut input)?).ok()?);
+            (None,None)
         } else if self.is_dataset_flight() {
             use meta_protocol::source::lance::dataset_flight::{Selection, MARKER};
             input = input.strip_prefix(MARKER)?;
@@ -449,6 +456,8 @@ impl SignedReadTaskApproval {
             b"pangrova.embedding-task.v1\0".to_vec()
         } else if remote_shuffle.is_some() {
             b"pangrova.remote-shuffle-task.v1\0".to_vec()
+        } else if ordinary_scalar.is_some(){
+            b"pangrova.lance-ordinary-scalar-task.v1\0".to_vec()
         } else if dataset_flight.is_some() {
             b"pangrova.dataset-blob-flight-task.v1\0".to_vec()
         } else if protected_lance.is_some() {
@@ -524,6 +533,7 @@ impl SignedReadTaskApproval {
             remote_shuffle,
             lance_ordinary,
             protected_lance,
+            ordinary_scalar,
             dataset_flight,
             realtime_event,
             iceberg_cdc,

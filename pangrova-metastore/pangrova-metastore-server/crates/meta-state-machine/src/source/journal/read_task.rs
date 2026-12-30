@@ -42,6 +42,7 @@ pub struct ReadTaskApproval {
     pub coordinator_enrollment_revision: u64,
     pub worker_id: String,
     pub expires_at: InstantValue,
+    pub ordinary_scalar: Option<meta_protocol::source::lance::scalar_read::Task>,
     pub dataset_flight: Option<Box<meta_protocol::source::lance::dataset_flight::Selection>>,
     pub protected_lance: Option<meta_protocol::source::lance::protected_task::Selection>,
     pub external_lance: Option<meta_protocol::source::external::TaskSelection>,
@@ -78,6 +79,14 @@ impl ReadTaskApproval {
         intent: &WorkerExecutionProofIntent,
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
+        if let Some(p)=&self.ordinary_scalar {
+            if self.dataset_flight.is_some() || self.protected_lance.is_some() || p.canonical().is_err() || p.source.table.tenant!=self.tenant || self.iceberg.is_some() || self.quality.is_some()
+                || self.projected.is_some() || self.indexed.is_some() || self.native_ann.is_some() || self.remote_shuffle.is_some()
+                || self.paimon.is_some() || self.paimon_read.is_some() || self.external_lance.is_some() || self.embedding.is_some()
+                || self.realtime_event.is_some() || self.iceberg_cdc || self.lance_ordinary.is_some() || self.insert.is_some()
+                || self.materialization.is_some() || self.materialization_empty.is_some() || self.materialization_native
+                || self.materialization_reader.is_some() { return false; }
+        }
         if let Some(p) = &self.dataset_flight {
             if p.canonical().is_err() || p.dataset.tenant != self.tenant || self.protected_lance.is_some()
                 || self.iceberg.is_some() || self.quality.is_some() || self.projected.is_some() || self.indexed.is_some()
@@ -570,7 +579,7 @@ pub fn read_accepted_task_authority(
         return Ok(Some(SelectedWorkerExecutionProof {
             original_frame_policy: None,
             write_head: None,
-            protected_lance_input:None,
+            ordinary_scalar_input:None,protected_lance_input:None,
             materialization_reader: None,
             materialization_empty_declaration:None,
             materialization_native_input:None,
@@ -773,7 +782,7 @@ pub fn read_accepted_task_authority(
         expires_at = expires_at.min(selection.until);
     } else if !foreground_origin(
         admission.origin,
-        approval.protected_lance.is_some() || approval.iceberg.is_some() || approval.native_ann.is_some() || approval.materialization_empty.is_some()
+        approval.ordinary_scalar.is_some() || approval.protected_lance.is_some() || approval.iceberg.is_some() || approval.native_ann.is_some() || approval.materialization_empty.is_some()
             || approval.materialization_reader.is_some()
             || approval.paimon_read.is_some()
             || approval.external_lance.is_some()
@@ -871,6 +880,11 @@ pub fn read_accepted_task_authority(
             &worker.registration.capability_inventory, now, provider)? else { return Ok(None); };
         expires_at = expires_at.min(until);
     }
+    let ordinary_scalar_input=if let Some(p)=&approval.ordinary_scalar {
+        let Some(value)=crate::source::apply::lance_declaration::scalar_read::worker(&mut selected,p,&accepted.original_owner,&admission,
+            &approval.principal,approval.acceptance_sha256,source_route,now,provider)? else{return Ok(None);};
+        Some(value)
+    }else{None};
     let protected_lance_input=if let Some(p)=&approval.protected_lance {
         let Some(evidence)=crate::source::apply::protected_lance_task::select(&mut selected,p,
             &accepted.original_owner,&admission,&approval.principal,approval.acceptance_sha256,source_route,now,provider)? else{return Ok(None);};
@@ -927,7 +941,7 @@ pub fn read_accepted_task_authority(
     Ok(Some(SelectedWorkerExecutionProof {
             original_frame_policy: None,
         write_head,
-        protected_lance_input,
+        ordinary_scalar_input,protected_lance_input,
         materialization_reader,
         materialization_empty_declaration,
         materialization_native_input,

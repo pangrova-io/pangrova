@@ -59,6 +59,7 @@ pub struct MaterializationReaderProof {
 pub struct SelectedWorkerExecutionProof {
     pub original_frame_policy:Option<[u8;32]>,
     pub write_head: Option<Box<IcebergWriteHead>>,
+    pub ordinary_scalar_input:Option<Vec<u8>>,
     pub protected_lance_input:Option<Vec<u8>>,
     pub materialization_reader: Option<MaterializationReaderProof>,
     pub materialization_empty_declaration:Option<Vec<u8>>,
@@ -265,7 +266,7 @@ pub fn read_worker_execution_authority(
         original_frame_policy:Some(meta_protocol::source::policy::frame_policy_sha256(&worker.qualification.frame_provider).map_err(err)?),
         write_head: None,
         materialization_reader: None,
-        protected_lance_input:None,
+        ordinary_scalar_input:None,protected_lance_input:None,
         materialization_empty_declaration:None,
         materialization_native_input:None,
         expires_at,
