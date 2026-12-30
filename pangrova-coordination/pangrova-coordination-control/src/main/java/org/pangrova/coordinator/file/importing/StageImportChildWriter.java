@@ -69,7 +69,7 @@ public final class StageImportChildWriter implements StageImportJobService.Child
                 || !binding.sqlSha256().equals(plan.sqlSha256())
                 || !binding.rowManifestSha256().equals(plan.rowManifestSha256())) throw denied();
         var permit = StageImportWriteAdmission.permit(binding, manifest.importId(), manifest.sha256(), parent);
-        return submitOriginal(manifest, plan, actor, permit, allowSubmission) == StageImportChildObservation.ACCEPTED
+        return submitOriginal(manifest, plan, actor, permit, () -> allowSubmission) == StageImportChildObservation.ACCEPTED
                 ? writes.accepted(state, binding, parent) : Optional.empty();
     }
 
@@ -87,11 +87,13 @@ public final class StageImportChildWriter implements StageImportJobService.Child
         }
         if (!imports.requireStartedFrozenWrite(manifest.importId(), manifest.sha256(), actor, permit.parentAnchor())
                 .write().equals(input.binding())) throw denied();
-        return submitOriginal(manifest, input.rows(), actor, permit, allowSubmission);
+        return submitOriginal(manifest, input.rows(), actor, permit, () -> allowSubmission
+                && imports.authorizeFrozenNativeDispatch(manifest.importId(), manifest.sha256(), claim, actor,
+                        permit.parentAnchor()));
     }
 
     private StageImportChildObservation submitOriginal(StageImportManifest manifest, StageImportRows.Plan plan,
-            UserIdentity actor, StageImportWritePermit permit, boolean allowSubmission) {
+            UserIdentity actor, StageImportWritePermit permit, java.util.function.BooleanSupplier authorizeDispatch) {
         String childId = plan.childExecutionId();
         if (!manifest.principal().equals(actor.principal())) throw denied();
         var request = original(manifest, childId, plan.sqlSha256(), plan.rowManifestSha256());
@@ -100,7 +102,7 @@ public final class StageImportChildWriter implements StageImportJobService.Child
         }
         // A durable write or a running candidate also prevents submitting a second child.
         if (writes.exists(manifest, childId, permit.parentAnchor()) || queries.getQueryState(childId).isPresent()
-                || !allowSubmission) return StageImportChildObservation.UNRESOLVED;
+                || !authorizeDispatch.getAsBoolean()) return StageImportChildObservation.UNRESOLVED;
         var session = new QuerySession(childId, Map.of(), actor, manifest.tenantId(), Optional.empty(),
                 traces.capture(),
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),

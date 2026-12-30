@@ -16,6 +16,10 @@ pub struct NativeClaim {
     pub incarnation: [u8; 16],
 }
 impl NativeClaim {
+    pub fn digest(&self) -> Result<Hash, CodecError> {
+        Ok(Sha256::digest(self.bytes()?).into())
+    }
+
     pub fn identity(&self) -> WorkerIdentity {
         WorkerIdentity {
             worker_id: self.worker.clone(),

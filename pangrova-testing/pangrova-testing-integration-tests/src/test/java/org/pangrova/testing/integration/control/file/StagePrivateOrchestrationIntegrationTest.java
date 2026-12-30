@@ -4,7 +4,6 @@ import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordinator.file.importing.FrozenStageNativeInput;
@@ -26,17 +25,13 @@ import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
+import org.pangrova.persistence.file.api.importing.StageFrozenNativeOutputs;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.stage.FrozenStageReadAssignment;
 import org.pangrova.protocol.stage.FrozenStageReadCommand;
 import org.pangrova.protocol.stage.FrozenStageReadQualification;
-import org.pangrova.query.api.journal.JournalEventContext;
-import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
-import org.pangrova.query.api.journal.QueryStateEvent;
-import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.TestExchangeTransport;
@@ -112,8 +107,11 @@ class StagePrivateOrchestrationIntegrationTest {
             boolean cancelClaimBeforeAdmission, boolean stopBeforeStorage, boolean stopAfterRangeOpen,
             boolean loseStorageExitReceipt) throws Exception {
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider();
+                var readWorker = TaskManager.forHttpWiringOnly(); var tls = new TestTlsAuthority(directory);
+                var peer = new FrozenReadPeer(readWorker, tls);
                 var db = new MetaExactIssuer(directory, StageExactJoinedTaskIntegrationTest.exactDestination(
-                        http.location("incoming").profile().endpoint()))) {
+                        http.location("incoming").profile().endpoint()), "worker", readWorker.workerExecutionIdentity().toProto(),
+                        peer.server.getPort(), peer.server.getCopyTaskTlsPort())) {
             var incoming = http.location("incoming");
             var destination = StageExactJoinedTaskIntegrationTest.exactDestination(incoming.profile().endpoint());
             var accessor = uploader.accessor(incoming.profile());
@@ -206,8 +204,8 @@ class StagePrivateOrchestrationIntegrationTest {
                     assertThat(ownership.release(reader)).isTrue();
                 }
             }
-            try (var keys = generations.second(); var readWorker = TaskManager.forHttpWiringOnly()) {
-                var store = org.pangrova.persistence.file.api.importing.StageImportPublication.exactOwner(
+            try (var keys = generations.second()) {
+                var store = StageFrozenNativeOutputs.nativeOutputs(
                         db.meta.exactRole(destination, keys).publication());
                 var recovered = ownership.acquire(opened.manifest().executionId()).orElseThrow();
                 assertThat(store.observeFrozenExactIntent(opened.manifest(), USER, recovered)).contains(frozen);
@@ -336,20 +334,23 @@ class StagePrivateOrchestrationIntegrationTest {
                         store, opened.manifest(), USER, recovered, keys))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("joined FILE receipt");
                 int requestsBeforeWorker = http.requestCount();
-                var acquired = readThroughPrivateListener(directory, readWorker, store, worker -> {
+                var workers = db.meta.stageWorkers().getActiveWorkers();
+                assertThat(workers).hasSize(1);
+                var registered = workers.get(0);
+                var acquired = readThroughPrivateListener(peer, registered, store, worker -> {
                     var inventory = worker.capabilityInventory();
                     var role = new FrozenStageReadQualification(destination.revisionScopeSha256(), "3".repeat(64),
                             Sha256Digests.sha256Hex(inventory.toByteArray()));
                     var installed = new FrozenStageReadIssuer.AcceptedWorker(worker.workerId(), local);
                     var issuer = new FrozenStageReadIssuer(store, clock);
                     assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                            List.of(), 1, combinedBytes)).isInstanceOf(IllegalStateException.class);
+                            List.of(), db.meta.epoch(), combinedBytes)).isInstanceOf(IllegalStateException.class);
                     assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                            List.of(worker), 1, combinedBytes - 1)).isInstanceOf(IllegalStateException.class);
+                            List.of(worker), db.meta.epoch(), combinedBytes - 1)).isInstanceOf(IllegalStateException.class);
                     var issued = issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                            List.of(worker), 1, combinedBytes);
+                            List.of(worker), db.meta.epoch(), combinedBytes);
                     var replay = issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                            List.of(worker), 1, combinedBytes);
+                            List.of(worker), db.meta.epoch(), combinedBytes);
                     assertThat(replay.event().context()).isEqualTo(issued.event().context());
                     assertThat(replay.assignment()).isEqualTo(issued.assignment());
                     assertThat(store.observeFrozenRead(id, digest, USER, recovered))
@@ -358,7 +359,7 @@ class StagePrivateOrchestrationIntegrationTest {
                     assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isFalse();
                     assertRetirementGuard(store, id, digest, recovered, false);
                     assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                            List.of(worker), 1, combinedBytes + 1)).isInstanceOf(RuntimeException.class);
+                            List.of(worker), db.meta.epoch(), combinedBytes + 1)).isInstanceOf(RuntimeException.class);
                     return issued;
                 }, readOwner, stopBeforeStorage || stopAfterRangeOpen);
                 if (stopBeforeStorage || stopAfterRangeOpen) {
@@ -500,11 +501,11 @@ class StagePrivateOrchestrationIntegrationTest {
                     assertThat(nativeInput.rows().rows().stream().map(StageImportRows.FileRow::uri))
                             .containsExactly(selected.locator().uri(), different.locator().uri());
                     if (cancelClaimBeforeAdmission) {
-                        store.claimFrozenNativeWrite(id, digest, nativeClaim(nativeInput), USER, successor);
+                        store.claimFrozenNativeWrite(id, digest, nativeClaim(nativeInput, registered), USER, successor);
                         StageExactIntentFixture.assertNoChild(db, id, frozen, successor);
                     }
                     if (claimChild) {
-                        verifyOriginalClaim(db, store, opened, successor, nativeInput);
+                        verifyOriginalClaim(db, store, opened, successor, nativeInput, registered, uploader);
                         assertThat(ownership.release(successor)).isTrue();
                         return;
                     }
@@ -520,7 +521,8 @@ class StagePrivateOrchestrationIntegrationTest {
                             .isInstanceOf(AccessDeniedException.class);
                     assertThat(store.observeFrozenWriteTerminal(opened.manifest(), USER, cancelledOwner)).isEmpty();
                     assertThat(store.abort(id, digest, USER, cancelledOwner).aborted()).isTrue();
-                    assertThat(db.role.jobs().owned(id, cancelledOwner).terminal()).isEmpty();
+                    // STOP and the terminal state are one atomic Meta transition, not separate PG writes.
+                    assertThat(db.role.jobs().owned(id, cancelledOwner).terminal()).contains(StageImportTerminal.ABORTED);
                     assertThat(ownership.release(cancelledOwner)).isTrue();
                     // A successor must recover the durable abort without reopening a FILE locator or the child.
                     var terminalOwner = ownership.acquire(opened.manifest().executionId()).orElseThrow();
@@ -537,21 +539,24 @@ class StagePrivateOrchestrationIntegrationTest {
         }
     }
 
-    private static StageImportStore.FrozenNativeClaim nativeClaim(FrozenStageNativeInput.Prepared input) {
+    private static StageImportStore.FrozenNativeClaim nativeClaim(FrozenStageNativeInput.Prepared input, WorkerInfo worker) {
         var binding = input.binding();
         return new StageImportStore.FrozenNativeClaim(binding.childExecutionId(), input.read().issued(),
                 binding.rowManifestSha256(), input.outputInventory().expectedProjectionSha256(),
-                "e".repeat(64), "selected-write-Worker", UUID.randomUUID(),
-                UUID.randomUUID(), "f".repeat(64));
+                input.binding().sqlSha256(), worker.workerId(),
+                UUID.fromString(worker.workerExecutionIdentity().admissionDomainId()),
+                UUID.fromString(worker.workerExecutionIdentity().incarnationId()),
+                Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
     }
 
-    private static void verifyOriginalClaim(MetaExactIssuer db, StageImportStore store,
+    private static void verifyOriginalClaim(MetaExactIssuer db, StageFrozenNativeOutputs store,
             MetaExactIssuer.Opened opened, ExecutionAnchor owner,
-            FrozenStageNativeInput.Prepared input) throws Exception {
+            FrozenStageNativeInput.Prepared input, WorkerInfo originalWorker,
+            org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider provider) throws Exception {
         var id = opened.manifest().importId();
         var sha = opened.manifest().sha256();
         var binding = input.binding();
-        var claim = nativeClaim(input);
+        var claim = nativeClaim(input, originalWorker);
         var wrong = new StageImportStore.FrozenNativeClaim(claim.childExecutionId(), UUID.randomUUID(),
                 claim.rowManifestSha256(), claim.physicalProjectionSha256(),
                 claim.qualificationSha256(), claim.workerId(),
@@ -572,7 +577,12 @@ class StagePrivateOrchestrationIntegrationTest {
         assertThat(started.write().fileColumn()).isEqualTo(binding.fileColumn());
         assertThat(started.write().expectedRows()).isEqualTo(binding.expectedRows());
         assertThat(store.observeFrozenNativeClaim(id, sha, USER, owner)).contains(claim);
-        verifyOriginalChildQueryAdmission(db, opened.manifest(), owner, input);
+        assertThatThrownBy(() -> store.requireAuthorizedFrozenWrite(id, sha, USER, owner))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThat(store.authorizeFrozenNativeDispatch(id, sha, claim, USER, owner)).isTrue();
+        assertThat(store.authorizeFrozenNativeDispatch(id, sha, claim, USER, owner)).isFalse();
+        verifyOriginalChildQueryAdmission(db, opened.manifest(), owner, input, provider,
+                () -> store.requireAuthorizedFrozenWrite(id, sha, USER, owner));
         var inventory = input.outputInventory();
         for (var row : input.rows().rows()) {
             inventory.observe(row.uri(), row.mimeType(), row.sizeBytes(), row.checksum(), row.createdAt());
@@ -588,7 +598,8 @@ class StagePrivateOrchestrationIntegrationTest {
     }
 
     private static void verifyOriginalChildQueryAdmission(MetaExactIssuer db, StageImportManifest manifest,
-            ExecutionAnchor owner, FrozenStageNativeInput.Prepared input) {
+            ExecutionAnchor owner, FrozenStageNativeInput.Prepared input,
+            org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider provider, Runnable requireStarted) {
         var anchors = db.meta.anchors();
         String child = input.binding().childExecutionId();
         var grant = anchors.tryAcquire(child, owner.ownerId(), owner.ownerIncarnation(),
@@ -596,39 +607,33 @@ class StagePrivateOrchestrationIntegrationTest {
         var request = new QueryAcceptanceRequest(manifest.principal(),
                 StageImportRows.idempotencyKeyDigest(manifest.importId()),
                 StageImportRows.requestFingerprint(manifest, input.rows()));
-        var receipt = QueryAcceptance.pending(request, child, QueryAcceptance.DEFAULT_RETENTION_MS);
-        var event = new QueryStateEvent(JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()),
-                child, input.rows().sql(), "{}", "QUEUED", null, receipt);
-        try (var journal = frozenJournal(db)) {
-            assertThat(journal.acceptFencedQuerySync(event, grant).newExecution()).isTrue();
-            var retry = new QueryStateEvent(JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()),
-                    child, input.rows().sql(), "{}", "QUEUED", null, receipt);
-            var replay = journal.acceptFencedQuerySync(retry, grant);
-            assertThat(replay.newExecution()).isFalse();
-            assertThat(replay.acceptance()).isEqualTo(receipt);
-            assertThat(journal.latestQueryEvent(child)).contains(event);
-            assertThat(journal.findAcceptance(manifest.principal(), request.idempotencyKeyDigest())).contains(receipt);
-        }
+        org.pangrova.server.coordinator.bootstrap.MetaFrozenStageQueryFixture.acceptAndReopen(
+                db.meta, db.destination, provider, manifest.tenantId(), request, grant, requireStarted);
     }
 
     private record ActualFrozenRead(FrozenStageReadIssuer.Issued original,
             FrozenStageReadCommand.Observation observation) {}
 
-    private static ActualFrozenRead readThroughPrivateListener(Path directory, TaskManager manager,
-            StageImportStore store, java.util.function.Function<WorkerInfo, FrozenStageReadIssuer.Issued> persist,
-            java.util.function.Function<FrozenStageReadIssuer.Issued, FrozenStageReadHandler> openReader,
-            boolean stopBeforeStorage) throws Exception {
-        try (var tls = new TestTlsAuthority(directory)) {
+    /** The same physical listener and Worker incarnation are enrolled in Meta before any Stage work. */
+    private static final class FrozenReadPeer implements AutoCloseable {
+        final TestTlsAuthority tls;
+        final TestTlsAuthority.Identity coordinator;
+        final String secret = UUID.randomUUID().toString();
+        final WorkerHttpServer server;
+        final AtomicInteger entered = new AtomicInteger();
+        final AtomicInteger closed = new AtomicInteger();
+        final java.util.concurrent.atomic.AtomicReference<FrozenStageReadHandler> active =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final FrozenStageReadResource endpoint;
+
+        FrozenReadPeer(TaskManager manager, TestTlsAuthority tls) throws Exception {
+            this.tls = tls;
             var worker = tls.issue("frozen-worker", "localhost", false);
-            var coordinator = tls.issue("frozen-coordinator", "localhost", false);
-            String secret = UUID.randomUUID().toString();
+            coordinator = tls.issue("frozen-coordinator", "localhost", false);
             var config = new WorkerHttpServer.WorkerHttpConfig(0, "localhost", 0, secret, "grpc",
                     new WorkerHttpServer.CopyTaskTls(worker.certificateChain(), worker.privateKey(), tls.root()));
-            var server = new WorkerHttpServer(config, manager, TestExchangeTransport.INSTANCE);
-            var entered = new AtomicInteger();
-            var closed = new AtomicInteger();
-            var active = new java.util.concurrent.atomic.AtomicReference<FrozenStageReadHandler>();
-            var endpoint = new FrozenStageReadResource((certificate, locator) -> {
+            server = new WorkerHttpServer(config, manager, TestExchangeTransport.INSTANCE);
+            endpoint = new FrozenStageReadResource((certificate, locator) -> {
                 if (!certificate.getSubjectX500Principal().getName().equals("CN=frozen-coordinator")) {
                     throw new AccessDeniedException("Unrecognized fixture coordinator");
                 }
@@ -636,62 +641,74 @@ class StagePrivateOrchestrationIntegrationTest {
                 return java.util.Objects.requireNonNull(active.get()).read(certificate, locator);
             }, 1);
             server.installFrozenStageRead(endpoint, closed::incrementAndGet);
-            try (var dispatcher = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(),
-                    new NoOpTracingProvider(), secret)) {
-                server.start();
-                var unissued = new FrozenStageReadCommand(UUID.randomUUID(), "0".repeat(64));
-                byte[] payload = CompactionStageFrames.write(unissued, FrozenStageReadCommand.MAX_BYTES);
-                var plaintext = HttpClient.newBuilder().build();
-                var privateClient = HttpClient.newBuilder().sslContext(PemMutualTls.context(
-                        coordinator.certificateChain(), coordinator.privateKey(), tls.root())).build();
-                String http = "http://localhost:" + server.getPort();
-                String https = "https://localhost:" + server.getCopyTaskTlsPort();
-                var plainResponse = plaintext.send(readRequest(http, secret, payload),
-                        HttpResponse.BodyHandlers.discarding());
-                assertThat(plainResponse.statusCode()).isEqualTo(403);
-                var rejected = privateClient.send(readRequest(https, "incorrect", payload),
-                        HttpResponse.BodyHandlers.discarding());
-                assertThat(rejected.statusCode()).isEqualTo(401);
-                assertThat(entered.get()).isZero();
-                dispatcher.configureCopyTaskTls(new ShuffleTlsConfig(coordinator.certificateChain(),
-                        coordinator.privateKey(), tls.root(), "localhost"));
-                var workerView = new WorkerInfo("worker", "localhost", server.getPort(), 0, 0,
-                        HealthState.ACTIVE, MemoryPressure.NONE, 0, 0, 1024, Instant.now(), 0, null, 2, null,
-                        List.of(), null, StageWorkerRegistrationIntegrationTest.actualNativeCatalogue(),
-                        server.getCopyTaskTlsPort(), manager.workerExecutionIdentity());
-                var issued = persist.apply(workerView);
-                var event = issued.event();
-                var original = issued.assignment();
-                active.set(openReader.apply(issued));
-                var attempt = original.seal().getAttempt();
-                dispatcher.setControlEpochSupplier(attempt::getControlEpoch);
-                dispatcher.setExecutionOwnerResolver(ignored ->
-                        org.pangrova.protocol.rest.task.ExecutionOwnerIdentity.from(attempt.getExecutionOwner()));
-                dispatcher.setRecoveryWorkers(List::of);
-                assertThatThrownBy(() -> dispatcher.readFrozenStage(event, original))
-                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("not currently registered");
-                assertThat(entered.get()).isZero();
-                dispatcher.setRecoveryWorkers(() -> List.of(workerView));
-                var accepted = new FrozenStageReadCoordinator(store, (task, assignment) -> {
-                    dispatcher.readFrozenStage(task, assignment);
-                    throw new IllegalStateException("Fixture drops the reply after Worker completion");
-                });
-                if (stopBeforeStorage) {
-                    assertThatThrownBy(() -> accepted.executeRecorded(event, original, USER))
-                            .isInstanceOf(RuntimeException.class);
-                    assertThat(entered.get()).isOne();
-                    return new ActualFrozenRead(issued, null);
-                }
-                var observed = accepted.executeRecorded(event, original, USER);
+            server.start();
+        }
+
+        @Override public void close() throws Exception {
+            server.stop();
+            assertThatThrownBy(() -> server.installFrozenStageRead(endpoint, closed::incrementAndGet))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("unstarted");
+            server.stop();
+            assertThat(closed.get()).isOne();
+        }
+    }
+
+    private static ActualFrozenRead readThroughPrivateListener(FrozenReadPeer peer, WorkerInfo workerView,
+            StageFrozenNativeOutputs store, java.util.function.Function<WorkerInfo, FrozenStageReadIssuer.Issued> persist,
+            java.util.function.Function<FrozenStageReadIssuer.Issued, FrozenStageReadHandler> openReader,
+            boolean stopBeforeStorage) throws Exception {
+        var tls = peer.tls;
+        var secret = peer.secret;
+        var coordinator = peer.coordinator;
+        var server = peer.server;
+        var entered = peer.entered;
+        var active = peer.active;
+        assertThat(workerView.httpPort()).isEqualTo(server.getPort());
+        assertThat(workerView.copyTaskTlsPort()).isEqualTo(server.getCopyTaskTlsPort());
+        try (var dispatcher = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(),
+                new NoOpTracingProvider(), secret)) {
+            var unissued = new FrozenStageReadCommand(UUID.randomUUID(), "0".repeat(64));
+            byte[] payload = CompactionStageFrames.write(unissued, FrozenStageReadCommand.MAX_BYTES);
+            var plaintext = HttpClient.newBuilder().build();
+            var privateClient = HttpClient.newBuilder().sslContext(PemMutualTls.context(
+                    coordinator.certificateChain(), coordinator.privateKey(), tls.root())).build();
+            String http = "http://localhost:" + server.getPort();
+            String https = "https://localhost:" + server.getCopyTaskTlsPort();
+            var plainResponse = plaintext.send(readRequest(http, secret, payload),
+                    HttpResponse.BodyHandlers.discarding());
+            assertThat(plainResponse.statusCode()).isEqualTo(403);
+            var rejected = privateClient.send(readRequest(https, "incorrect", payload),
+                    HttpResponse.BodyHandlers.discarding());
+            assertThat(rejected.statusCode()).isEqualTo(401);
+            assertThat(entered.get()).isZero();
+            dispatcher.configureCopyTaskTls(new ShuffleTlsConfig(coordinator.certificateChain(),
+                    coordinator.privateKey(), tls.root(), "localhost"));
+            var issued = persist.apply(workerView);
+            var event = issued.event();
+            var original = issued.assignment();
+            active.set(openReader.apply(issued));
+            var attempt = original.seal().getAttempt();
+            dispatcher.setControlEpochSupplier(attempt::getControlEpoch);
+            dispatcher.setExecutionOwnerResolver(ignored ->
+                    org.pangrova.protocol.rest.task.ExecutionOwnerIdentity.from(attempt.getExecutionOwner()));
+            dispatcher.setRecoveryWorkers(List::of);
+            assertThatThrownBy(() -> dispatcher.readFrozenStage(event, original))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("not currently registered");
+            assertThat(entered.get()).isZero();
+            dispatcher.setRecoveryWorkers(() -> List.of(workerView));
+            var accepted = new FrozenStageReadCoordinator(store, (task, assignment) -> {
+                dispatcher.readFrozenStage(task, assignment);
+                throw new IllegalStateException("Fixture drops the reply after Worker completion");
+            });
+            if (stopBeforeStorage) {
+                assertThatThrownBy(() -> accepted.executeRecorded(event, original, USER))
+                        .isInstanceOf(RuntimeException.class);
                 assertThat(entered.get()).isOne();
-                return new ActualFrozenRead(issued, observed);
-            } finally {
-                server.stop();
-                assertThatThrownBy(() -> server.installFrozenStageRead(endpoint, closed::incrementAndGet))
-                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("unstarted");
-                server.stop();
-                assertThat(closed.get()).isOne();
+                return new ActualFrozenRead(issued, null);
             }
+            var observed = accepted.executeRecorded(event, original, USER);
+            assertThat(entered.get()).isOne();
+            return new ActualFrozenRead(issued, observed);
         }
     }
 
@@ -711,12 +728,9 @@ class StagePrivateOrchestrationIntegrationTest {
                 assignment.maxReadBytes(), issuance);
     }
 
-    private static QueryStateJournal frozenJournal(MetaExactIssuer db) {
-        if (db.role.journal() instanceof QueryStateJournal journal) return journal;
-        throw new AssertionError("A qualified Stage reader must supply its original query journal");
-    }
 
-    private static void assertRetirementGuard(StageImportStore store, UUID id, String digest,
+
+    private static void assertRetirementGuard(StageFrozenNativeOutputs store, UUID id, String digest,
             ExecutionAnchor owner, boolean shouldRetire) {
         var observation = store.observeFrozenRead(id, digest, USER, owner);
         assertThat(observation).isNotInstanceOf(StageImportStore.FrozenReadObservation.Absent.class);
@@ -724,7 +738,7 @@ class StagePrivateOrchestrationIntegrationTest {
         assertThat(store.observeFrozenRead(id, digest, USER, owner)).isEqualTo(observation);
     }
 
-    private static Optional<Long> durableReadback(StageImportStore store, UUID id, String digest,
+    private static Optional<Long> durableReadback(StageFrozenNativeOutputs store, UUID id, String digest,
             ExecutionAnchor owner, StageImportAccess.FrozenReadIssue issue) {
         var result = store.observeFrozenRead(id, digest, USER, owner);
         if (!(result instanceof StageImportStore.FrozenReadObservation.Joined joined)) return Optional.empty();

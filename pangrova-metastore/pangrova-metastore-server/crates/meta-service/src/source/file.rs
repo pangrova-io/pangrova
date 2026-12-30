@@ -48,6 +48,7 @@ fn wire_import(
             published: life.published.is_some(),
             original_native_claim: Vec::new(),
             inspected_table_version: None,
+            native_dispatch_authorized: false,
             write_state: state.as_ref().map(|s| match s {
                 Child::Missing => 0,
                 Child::Pending => 1,
@@ -474,6 +475,7 @@ pub(super) async fn read(
                 })
             }
             FileRegistryObservation::StageOwned(revision, job, rows, child, frozen_exact_rows, live, version) => {
+                let dispatch_authorized = job.progress.dispatch_authorized == Some(true);
                 let placement = job.progress.native.as_ref().map(|claim| claim.bytes()).transpose()
                     .map_err(|_| meta_raft::replica::ReadFailure::Unavailable)?.unwrap_or_default();
                 let pending = job.progress.lifecycle.pending();
@@ -503,6 +505,7 @@ pub(super) async fn read(
                 observed.original_frozen_read_live = live;
                 if let Some(child) = &mut observed.child {
                     child.original_native_claim = placement;
+                    child.native_dispatch_authorized = dispatch_authorized;
                     child.inspected_table_version = Some(version);
                 }
                 R::StageImport(observed)

@@ -6,6 +6,26 @@ use meta_protocol::{
     source::{file::import::ChildOwner, query::QueryOrigin},
 };
 
+/// Only a durable pre-dispatch placement may use this absence check. Unavailable
+/// storage, scan exhaustion, or any original query/admission/anchor makes it fail closed.
+pub(in crate::source) fn never_admitted(
+    selected: &mut Selected<'_, '_>,
+    edge: &ChildOwner,
+    principal: &str,
+) -> io::Result<bool> {
+    let anchor = state::authoritative_anchor_key(selected.generation, &edge.child).map_err(err)?;
+    Ok(selected.admission_record(edge.child.as_bytes())?.is_none()
+        && selected_record(
+            selected,
+            &edge.child,
+            meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES,
+        )?
+        .is_none()
+        && selected_index(selected, principal, edge.idempotency_key())?.is_none()
+        && selected.get(anchor)?.is_none()
+        && !selected.exhausted)
+}
+
 pub(in crate::source) fn retired_prewrite_failure(
     selected: &mut Selected<'_, '_>,
     edge: &ChildOwner,

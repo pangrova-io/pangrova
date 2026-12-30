@@ -2998,6 +2998,7 @@ file {
     field { name: "index_build" number: 60 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "indexBuild" }
     field { name: "index_publication" number: 75 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "indexPublication" }
     field { name: "materialization_reader" number: 76 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materializationReader" }
+    field { name: "iceberg_create_seed" number: 77 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "icebergCreateSeed" }
     field { name: "generation" number: 59 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "generation" }
     field { name: "compaction_page" number: 51 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "compactionPage" }
     field { name: "table_maintenance" number: 52 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "tableMaintenance" }
@@ -3383,6 +3384,7 @@ file {
     field { name: "index_build" number: 62 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceIndexBuildOutcome" oneof_index: 0 json_name: "indexBuild" }
     field { name: "index_publication_sha256" number: 77 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "indexPublicationSha256" }
     field { name: "materialization_reader_sha256" number: 78 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "materializationReaderSha256" }
+    field { name: "iceberg_create_seed_sha256" number: 79 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "icebergCreateSeedSha256" }
     field { name: "generation_sha256" number: 61 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "generationSha256" }
     field { name: "compaction_page_sha256" number: 53 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "compactionPageSha256" }
     field { name: "table_maintenance_sha256" number: 54 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "tableMaintenanceSha256" }
@@ -3416,6 +3418,7 @@ file {
       value { name: "EVENT_SLOT" number: 9 }
       value { name: "LANCE_ORDINARY_SLOT" number: 10 }
       value { name: "TRAINING_DATASET" number: 16 }
+      value { name: "ICEBERG_CREATE_SEED" number: 17 }
       value { name: "PAIMON_PUBLICATION" number: 15 }
       value { name: "GENERATED_PUBLICATION" number: 12 }
       value { name: "STREAM" number: 7 }
@@ -3793,10 +3796,22 @@ file {
     field { name: "select" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergMetadataSelection" oneof_index: 0 json_name: "select" }
     field { name: "quality" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergQualitySelection" oneof_index: 0 json_name: "quality" }
     field { name: "write" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergMetadataSelection" oneof_index: 0 json_name: "write" }
+    field { name: "materialization_reader" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationReaderSelection" oneof_index: 0 json_name: "materializationReader" }
     oneof_decl { name: "purpose" }
     oneof_decl { name: "_authorization_revision" }
     oneof_decl { name: "_catalog_revision" }
     oneof_decl { name: "_table_uuid" }
+  }
+  message_type {
+    name: "MaterializationReaderSelection"
+    field { name: "canonical_reader_intent" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalReaderIntent" }
+    field { name: "pin_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "pinRevision" }
+    field { name: "columns" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationOutputColumn" json_name: "columns" }
+  }
+  message_type {
+    name: "MaterializationOutputColumn"
+    field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "fieldId" }
+    field { name: "name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
   }
   message_type {
     name: "IcebergReadColumn"
@@ -3835,6 +3850,7 @@ file {
     field { name: "membership_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "membershipSha256" }
     field { name: "signed_metadata_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "signedMetadataSha256" }
     field { name: "generated_write_sha256" number: 20 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "generatedWriteSha256" }
+    field { name: "ordinary_write_sha256" number: 21 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryWriteSha256" }
     field { name: "table_location" number: 13 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tableLocation" }
     field { name: "metadata_location" number: 14 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "metadataLocation" }
     field { name: "previous_metadata_location" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "previousMetadataLocation" proto3_optional: true }
@@ -4112,6 +4128,7 @@ file {
     field { name: "published" number: 9 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "published" }
     field { name: "original_native_claim" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalNativeClaim" }
     field { name: "inspected_table_version" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "inspectedTableVersion" proto3_optional: true }
+    field { name: "native_dispatch_authorized" number: 12 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "nativeDispatchAuthorized" }
     oneof_decl { name: "_base_version" }
     oneof_decl { name: "_started" }
     oneof_decl { name: "_write_state" }
@@ -4493,6 +4510,10 @@ file {
     field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
     field { name: "canonical_reader_observation" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalReaderObservation" }
     field { name: "pin_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "pinRevision" }
+    field { name: "physical_root" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "physicalRoot" proto3_optional: true }
+    field { name: "metadata_uri" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "metadataUri" proto3_optional: true }
+    oneof_decl { name: "_physical_root" }
+    oneof_decl { name: "_metadata_uri" }
   }
   message_type {
     name: "ReadMaterializationPublicationsResponse"
@@ -4944,6 +4965,13 @@ file {
     field { name: "revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "revision" }
   }
   message_type {
+    name: "GenerationAppendTarget"
+    field { name: "tenant" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "query" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "query" }
+    field { name: "proposal_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "proposalSha256" }
+    field { name: "target_column" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "targetColumn" }
+  }
+  message_type {
     name: "ReadGenerationRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
@@ -4952,6 +4980,7 @@ file {
     field { name: "execution_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "executionSha256" }
     field { name: "completion" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationCompletionSelector" oneof_index: 0 json_name: "completion" }
     field { name: "multipart" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationMultipartSelector" oneof_index: 0 json_name: "multipart" }
+    field { name: "append_target" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationAppendTarget" oneof_index: 0 json_name: "appendTarget" }
     oneof_decl { name: "selector" }
   }
   message_type {
@@ -4980,8 +5009,10 @@ file {
     field { name: "grant" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationDispatchGrant" json_name: "grant" }
     field { name: "cancelled_at" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "cancelledAt" }
     field { name: "multipart" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationMultipartReceipts" json_name: "multipart" }
+    field { name: "generated_source_hold" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 2 json_name: "generatedSourceHold" proto3_optional: true }
     oneof_decl { name: "_original" }
     oneof_decl { name: "_next_page" }
+    oneof_decl { name: "_generated_source_hold" }
   }
   message_type {
     name: "ReadGenerationResponse"
@@ -5687,6 +5718,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_INDEX_BUILD" number: 79 }
     value { name: "SOURCE_INTENT_KIND_INDEX_PUBLICATION" number: 95 }
     value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_READER" number: 96 }
+    value { name: "SOURCE_INTENT_KIND_ICEBERG_CREATE_SEED" number: 97 }
     value { name: "SOURCE_INTENT_KIND_GENERATION" number: 78 }
     value { name: "SOURCE_INTENT_KIND_COMPACTION_PAGE" number: 70 }
     value { name: "SOURCE_INTENT_KIND_TABLE_MAINTENANCE" number: 71 }

@@ -130,7 +130,9 @@ public final class StageImportJobService implements AutoCloseable {
 
             @Override
             public boolean release(ExecutionAnchor anchor) {
-                return coordination.releaseRecoveryClaim(anchor);
+                // A Stage parent is a renewable work scope: its durable terminal is in Stage.
+                // Releasing it as a terminal SQL execution would permanently forbid GC and recovery.
+                return coordination.yieldExecution(anchor);
             }
         };
     }

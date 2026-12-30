@@ -111,7 +111,9 @@ public final class StageImportWriteAdmission {
                     installed.keys());
             var claim = nativeInputs(imports).observeFrozenNativeClaim(manifest.importId(), manifest.sha256(), actor,
                     permit.parentAnchor()).orElseThrow(StageImportWriteAdmission::denied);
-            if (!claim.equals(installed.writer().apply(prepared))) throw denied();
+            if (!claim.equals(installed.writer().apply(prepared))
+                    || !nativeInputs(imports).requireAuthorizedFrozenWrite(manifest.importId(), manifest.sha256(), actor,
+                            permit.parentAnchor()).write().equals(prepared.binding())) throw denied();
             return requirePlan(manifest, permit, prepared.nativePermit(claim), prepared.binding(),
                     prepared.rows(), session);
         }

@@ -343,6 +343,71 @@ mod tests {
     }
 
     #[test]
+    fn stage_native_dispatch_distinguishes_unknown_unissued_and_authorized_after_reopen() {
+        let issue = FrozenIssue::read(&mut Cursor::new(&framed_issue(&original()))).unwrap();
+        let read = FrozenRead {
+            issue: Box::new(issue.clone()),
+            phase: 3,
+            bytes: 11,
+        };
+        let claim = NativeClaim {
+            child: [9; 16],
+            read_event: issue.event,
+            rows: issue.rows,
+            projection: [10; 32],
+            acceptance: [11; 32],
+            inventory: [12; 32],
+            worker: issue.identity.worker_id.clone(),
+            domain: [13; 16],
+            incarnation: [14; 16],
+        };
+        for (phase, dispatch) in [(21, None), (22, Some(false)), (23, Some(true))] {
+            let mut p = vec![];
+            p.extend(1u16.to_be_bytes());
+            framed(&mut p, b"version").unwrap();
+            framed(&mut p, b"etag").unwrap();
+            p.extend(11u64.to_be_bytes());
+            p.push(phase);
+            InstantValue {
+                epoch_second: 1,
+                nano: 0,
+            }
+            .append(&mut p);
+            framed(&mut p, &[1]).unwrap();
+            framed(&mut p, &[1]).unwrap();
+            p.extend([0, 1]);
+            Binding {
+                child: id_text(&claim.child),
+                base: 0,
+                rows: claim.rows,
+                sql: [15; 32],
+            }
+            .append(&mut p)
+            .unwrap();
+            p.extend([1, 0, 0]);
+            p.extend(read.bytes().unwrap());
+            p.extend(claim.bytes().unwrap());
+            let mut r = Cursor::new(&p);
+            let original = Progress::read(&mut r).unwrap();
+            r.finish().unwrap();
+            assert_eq!(original.dispatch_authorized, dispatch);
+            assert_eq!(original.native, Some(claim.clone()));
+        }
+        let once = Change {
+            fence: 9,
+            action: Action::AuthorizeNative(claim.digest().unwrap()),
+        };
+        let mut wire = vec![];
+        once.append(&mut wire).unwrap();
+        assert_eq!(Change::read(&mut Cursor::new(&wire)).unwrap(), once);
+        let zero = Change {
+            fence: 9,
+            action: Action::AuthorizeNative([0; 32]),
+        };
+        assert!(zero.append(&mut vec![]).is_err());
+    }
+
+    #[test]
     fn frozen_read_canonical_original_survives_terminal_replay() {
         let original = original();
         let issue = FrozenIssue::read(&mut Cursor::new(&framed_issue(&original))).unwrap();

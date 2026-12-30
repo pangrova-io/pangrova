@@ -511,8 +511,8 @@ final class StageImportRuntime implements AutoCloseable {
         var restored = qualifyNativeWriter(frozenNativeChild.orElseThrow(), prepared);
         var claim = existing.orElseThrow();
         if (!claim.equals(restored)) throw new IllegalStateException("Original frozen FILE Native writer changed");
-        // After a crash between claim and submission, only the same query ID, SQL and durable
-        // idempotency key may be submitted. Original journal or live evidence still prevents a second start.
+        // A retained placement may submit only if the single-use dispatch transition was never taken.
+        // After an uncertain dispatch, inspect the original child without resending it.
         return writer.startFrozen(nativeInputs(imports), manifest, prepared, claim, actor,
                 prepared.nativePermit(claim), true);
     }

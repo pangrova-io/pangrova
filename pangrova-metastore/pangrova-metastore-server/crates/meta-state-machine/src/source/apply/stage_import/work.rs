@@ -89,7 +89,27 @@ pub(super) fn advance(job: &mut Job, action: &Action, now: InstantValue) -> Resu
         }
         claim.require_original(job).map_err(|_| conflict())?;
         job.progress.native = Some(claim.clone());
+        job.progress.dispatch_authorized = Some(false);
         job.progress.lifecycle.started = true;
+        return Ok(());
+    }
+    if let Action::AuthorizeNative(original) = action {
+        let p = &job.progress;
+        if job.cancelled
+            || p.aborted
+            || p.open.is_some()
+            || p.lifecycle.terminal()
+            || !p.lifecycle.started
+            || p.dispatch_authorized != Some(false)
+        {
+            return Err(conflict());
+        }
+        let claim = p.native.as_ref().ok_or_else(conflict)?;
+        claim.require_original(job).map_err(|_| conflict())?;
+        if claim.digest().map_err(|_| conflict())? != *original {
+            return Err(conflict());
+        }
+        job.progress.dispatch_authorized = Some(true);
         return Ok(());
     }
     let p = &mut job.progress;

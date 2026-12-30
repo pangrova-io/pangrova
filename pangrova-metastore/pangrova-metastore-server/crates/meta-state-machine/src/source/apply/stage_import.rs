@@ -60,7 +60,8 @@ fn writer_deadline(
         return Ok(None);
     };
     let o = &job.original;
-    if o.table_id != t.table_uuid
+    if o.exact && job.progress.dispatch_authorized != Some(true)
+        || o.table_id != t.table_uuid
         || o.catalog_incarnation != t.catalog_incarnation
         || o.catalog_revision != scope.catalog_revision
         || o.table.tenant != t.tenant
@@ -504,6 +505,36 @@ impl Transition<'_> {
                         return Err(PlanError::Denied);
                     }
                     changes.push(child_edge(selected, &after.1, i, applied_revision)?);
+                }
+                import::Action::AuthorizeNative(_) => {
+                    let old = &before.as_ref().ok_or(PlanError::Denied)?.1;
+                    let claim = old.progress.native.as_ref().ok_or(PlanError::Denied)?;
+                    let binding = old
+                        .progress
+                        .lifecycle
+                        .binding
+                        .as_ref()
+                        .ok_or(PlanError::Denied)?;
+                    let key =
+                        import::child_key(selected.generation, &binding.child).map_err(err)?;
+                    let Some(SourceCell::StageChild(edge)) = selected.source(key)? else {
+                        return Err(PlanError::Denied);
+                    };
+                    let owner = i.owner().ok_or(PlanError::Denied)?;
+                    if binding.base != version
+                        || edge.parent != owner
+                        || import::ChildOwner::selected(old, owner).map_err(err)? != *edge
+                        || !native_worker(selected, claim, &cmd.route, cmd.observed_at)?
+                        || publication::child(selected, old, cmd.observed_at)?
+                            != Some(import::Child::Missing)
+                        || !journal::stage::never_admitted(
+                            selected,
+                            &edge,
+                            &old.original.principal,
+                        )?
+                    {
+                        return Err(PlanError::Denied);
+                    }
                 }
                 import::Action::FrozenRead(_) => {
                     let read = after

@@ -115,7 +115,7 @@ final class MetaLancePublication implements OrdinaryFileCustodyExchange.Publicat
         var manifest = row.job().manifest().orElseThrow();
         var writer = permit.frozenNativeWriter().orElseThrow();
         if (row.stored().cancelRequested() || row.stored().aborted() || row.job().terminal().isPresent()
-                || !child.getStarted() || !child.hasInspectedTableVersion()
+                || !child.getStarted() || !child.getNativeDispatchAuthorized() || !child.hasInspectedTableVersion()
                 || child.getInspectedTableVersion() != permit.baseVersion() || child.getBaseVersion() != permit.baseVersion()
                 || !manifest.sha256().equals(permit.manifestSha256()) || !manifest.tenantId().equals(intent.tenantId())
                 || !manifest.principal().equals(intent.principal()) || !original.childExecutionId().equals(intent.queryId())

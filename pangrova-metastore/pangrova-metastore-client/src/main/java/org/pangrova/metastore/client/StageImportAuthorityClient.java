@@ -339,7 +339,8 @@ public final class StageImportAuthorityClient {
     }
 
     public enum Phase {
-        BIND(11), START(12), PUBLISH(13), STOP(14), FREEZE(18), RETIRE(19), FROZEN_READ(20), NATIVE_CLAIM(21);
+        BIND(11), START(12), PUBLISH(13), STOP(14), FREEZE(18), RETIRE(19), FROZEN_READ(20), NATIVE_CLAIM(21),
+        AUTHORIZE_NATIVE(22);
         private final int tag;
 
         Phase(int tag) { this.tag = tag; }
@@ -350,6 +351,7 @@ public final class StageImportAuthorityClient {
             Phase phase, ByteString evidence, Instant deadline, MetaCallDeadline workflow) {
         owner.requireCurrent(actor);
         if (current.sealedAt() == null || evidence.size() > (phase == Phase.FROZEN_READ ? 72 * 1024 : phase == Phase.FREEZE ? 48 * 1024 : phase == Phase.NATIVE_CLAIM ? 2048 : MAX_RESULT)
+                || phase == Phase.AUTHORIZE_NATIVE && evidence.size() != HASH_SIZE
                 || (phase == Phase.START || phase == Phase.STOP) != evidence.isEmpty()) {
             throw invalid("Invalid Stage publication request");
         }

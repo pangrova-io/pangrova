@@ -22,5 +22,9 @@ public interface StageFrozenNativeInputs extends StageFrozenReads {
             UserIdentity actor, ExecutionAnchor owner);
     Optional<FrozenNativeClaim> observeFrozenNativeClaim(UUID id, String hash, UserIdentity actor,
             ExecutionAnchor owner);
+    /** Returns true only for the caller whose original transition first permitted outbound SQL. */
+    boolean authorizeFrozenNativeDispatch(UUID id, String hash, FrozenNativeClaim claim,
+            UserIdentity actor, ExecutionAnchor owner);
+    FrozenExactIntent requireAuthorizedFrozenWrite(UUID id, String hash, UserIdentity actor, ExecutionAnchor owner);
     FrozenExactIntent requireStartedFrozenWrite(UUID id, String hash, UserIdentity actor, ExecutionAnchor owner);
 }

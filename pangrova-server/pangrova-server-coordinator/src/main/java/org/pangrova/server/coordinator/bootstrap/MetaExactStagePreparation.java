@@ -265,7 +265,15 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
     @Override
     public List<FrozenStageFile> requireFrozenExactRoster(UUID id, String hash, UserIdentity actor,
             ExecutionAnchor anchor) {
-        return roster(owned(id, hash, actor, anchor), anchor);
+        var row = owned(id, hash, actor, anchor);
+        requireReadable(row);
+        return roster(row, anchor);
+    }
+
+    private static void requireReadable(MetaStageImportIntents.Request row) {
+        if (row.job().cancelRequested() || row.job().terminal().isPresent() || row.stored().openTask() != null) {
+            throw changed();
+        }
     }
 
     private List<FrozenStageFile> roster(MetaStageImportIntents.Request row, ExecutionAnchor anchor) {
@@ -281,6 +289,7 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
             ExecutionAnchor anchor) {
         var row = owned(id, hash, actor, anchor);
         var manifest = row.job().manifest().orElseThrow();
+        requireReadable(row);
         int ordinal = manifest.sources().indexOf(manifest.requireSource(source));
         return file(manifest, replay(row, anchor).orElseThrow(MetaStageReservation::changed), ordinal);
     }
@@ -392,6 +401,29 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
     }
 
     @Override
+    public FrozenExactIntent requireAuthorizedFrozenWrite(UUID id, String hash, UserIdentity actor, ExecutionAnchor owner) {
+        var row = owned(id, hash, actor, owner);
+        var input = nativeInput(row, owner, true);
+        if (!row.stored().publication().child().getNativeDispatchAuthorized()) throw changed();
+        return input;
+    }
+
+    @Override
+    public boolean authorizeFrozenNativeDispatch(UUID id, String hash, FrozenNativeClaim claim,
+            UserIdentity actor, ExecutionAnchor owner) {
+        var row = owned(id, hash, actor, owner);
+        nativeInput(row, owner, true);
+        var child = row.stored().publication().child();
+        if (MetaStageNativePlacement.selected(child).filter(claim::equals).isEmpty()) throw changed();
+        if (child.getNativeDispatchAuthorized()) return false;
+        var digest = org.pangrova.common.crypto.Sha256Digests.sha256()
+                .digest(MetaStageNativePlacement.encode(claim).toByteArray());
+        requests.publication(row, owner, Phase.AUTHORIZE_NATIVE, ByteString.copyFrom(digest));
+        requireAuthorizedFrozenWrite(id, hash, actor, owner);
+        return true;
+    }
+
+    @Override
     public FrozenNativeClaim claimFrozenNativeWrite(UUID id, String hash, FrozenNativeClaim claim,
             UserIdentity actor, ExecutionAnchor owner) {
         var row = owned(id, hash, actor, owner);
@@ -476,7 +508,13 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
     @Override
     public State abort(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
         var row = owned(id, hash, actor, anchor);
-        if (!row.stored().publication().stopped()) requests.publication(row, anchor, Phase.STOP, ByteString.EMPTY);
+        if (!row.stored().publication().stopped()) {
+            if (new MetaStageFrozenReadJournal(requests, row, anchor).observation()
+                    instanceof FrozenReadObservation.Pending) {
+                throw new IllegalStateException("Original frozen FILE read drain is not proved");
+            }
+            requests.publication(row, anchor, Phase.STOP, ByteString.EMPTY);
+        }
         var current = read(id, hash, actor, anchor);
         if (!current.aborted()) throw changed();
         return current;
@@ -496,8 +534,7 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
         return current;
     }
 
-    // Exact multipart receipts use activeExactMultipart. Governed handles, child dispatch and publish
-    // are outside this release's authority.
+    // Exact multipart transfers and native child dispatch use their dedicated qualified contracts.
     @Override public boolean allowChildSubmission(Job sealed, ExecutionAnchor anchor) { throw changed(); }
     @Override public State bindWrite(UUID id, String hash, StageWriteIntent binding, UserIdentity actor,
             ExecutionAnchor anchor) { throw changed(); }

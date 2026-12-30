@@ -224,6 +224,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_INDEX_BUILD = 79;
   SOURCE_INTENT_KIND_INDEX_PUBLICATION = 95;
   SOURCE_INTENT_KIND_MATERIALIZATION_READER = 96;
+  SOURCE_INTENT_KIND_ICEBERG_CREATE_SEED = 97;
   SOURCE_INTENT_KIND_GENERATION = 78;
   SOURCE_INTENT_KIND_COMPACTION_PAGE = 70;
   SOURCE_INTENT_KIND_TABLE_MAINTENANCE = 71;
@@ -285,6 +286,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope index_build = 60;
     IntentEnvelope index_publication = 75;
     IntentEnvelope materialization_reader = 76;
+    IntentEnvelope iceberg_create_seed = 77;
     IntentEnvelope generation = 59;
     IntentEnvelope compaction_page = 51;
     IntentEnvelope table_maintenance = 52;
@@ -643,6 +645,7 @@ message SourceAuthorityMutationReceipt {
     SourceIndexBuildOutcome index_build = 62;
     bytes index_publication_sha256 = 77;
     bytes materialization_reader_sha256 = 78;
+    bytes iceberg_create_seed_sha256 = 79;
     bytes generation_sha256 = 61;
     bytes compaction_page_sha256 = 53;
     bytes table_maintenance_sha256 = 54;
@@ -669,6 +672,7 @@ message SourceAuthorityEntered {
     EVENT_SLOT = 9;
     LANCE_ORDINARY_SLOT = 10;
     TRAINING_DATASET = 16;
+    ICEBERG_CREATE_SEED = 17;
     PAIMON_PUBLICATION = 15;
     GENERATED_PUBLICATION = 12;
     STREAM = 7;
@@ -1087,7 +1091,19 @@ message ReadIcebergInputRequest {
     IcebergQualitySelection quality = 14;
     // A literal INSERT may select an explicitly authorized empty CREATE parent.
     IcebergMetadataSelection write = 15;
+    MaterializationReaderSelection materialization_reader = 16;
   }
+}
+
+// Exact private materialization reader identity and full output roster.
+message MaterializationReaderSelection {
+  bytes canonical_reader_intent = 1;
+  uint64 pin_revision = 2;
+  repeated MaterializationOutputColumn columns = 3;
+}
+message MaterializationOutputColumn {
+  uint32 field_id = 1;
+  string name = 2;
 }
 
 message IcebergReadColumn {
@@ -1130,6 +1146,8 @@ message IcebergInputObservation {
     bytes signed_metadata_sha256 = 12;
     // An exact one-UUID write policy. Never a read roster or scan grant.
     bytes generated_write_sha256 = 20;
+    // Original signed ordinary first-append policy, not a scan grant.
+    bytes ordinary_write_sha256 = 21;
   }
   string table_location = 13;
   string metadata_location = 14;
@@ -1411,6 +1429,8 @@ message StageImportChild {
   bytes original_native_claim = 10;
   // Current target version from the same authorized linear read; absent is not the frozen base.
   optional uint64 inspected_table_version = 11;
+  // Positive evidence from the current fenced parent; absence is not proof of no dispatch.
+  bool native_dispatch_authorized = 12;
 }
 
 message StageImportCopyProgress {
@@ -1763,6 +1783,9 @@ message MaterializationReaderObservation {
   // Canonical business observation for the exact original reader identity.
   bytes canonical_reader_observation = 5;
   uint64 pin_revision = 6;
+  // Only returned for the exact pinned private reader.
+  optional string physical_root = 7;
+  optional string metadata_uri = 8;
 }
 
 message ReadMaterializationPublicationsResponse {
@@ -2193,6 +2216,13 @@ message GenerationPublicationProof {
   AnchorInstant published_at = 3;
   uint64 revision = 4;
 }
+// Exact original INSERT target; selected under the live query owner.
+message GenerationAppendTarget {
+  string tenant = 1;
+  string query = 2;
+  bytes proposal_sha256 = 3;
+  uint32 target_column = 4;
+}
 message ReadGenerationRequest {
   ReadRoute route = 1;
   AnchorInstant absolute_deadline = 2;
@@ -2202,6 +2232,7 @@ message ReadGenerationRequest {
     bytes execution_sha256 = 5;
     GenerationCompletionSelector completion = 6;
     GenerationMultipartSelector multipart = 7;
+    GenerationAppendTarget append_target = 8;
   }
 }
 message GenerationCandidate {
@@ -2227,6 +2258,8 @@ message GenerationObservation {
   GenerationDispatchGrant grant = 11;
   AnchorInstant cancelled_at = 12;
   GenerationMultipartReceipts multipart = 13;
+  // Canonical bounded hold for an exact original generated source identity; no object contents.
+  optional bytes generated_source_hold = 14;
 }
 message ReadGenerationResponse {
   oneof result {

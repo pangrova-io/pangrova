@@ -75,6 +75,7 @@ pub enum Action {
     Freeze(Box<exact::Frozen>),
     FrozenRead(FrozenChange),
     NativeClaim(NativeClaim),
+    AuthorizeNative(Hash),
     Retire(exact::Id, Hash),
     Bind(Binding),
     Start,
@@ -151,6 +152,11 @@ impl Change {
                 p.push(18);
                 f.append(p)?;
             }
+            Action::AuthorizeNative(hash) => {
+                require_hash(hash)?;
+                p.push(22);
+                p.extend(hash);
+            }
             Action::NativeClaim(claim) => {
                 p.push(21);
                 p.extend(claim.bytes()?);
@@ -215,6 +221,11 @@ impl Change {
             18 => Action::Freeze(Box::new(exact::Frozen::read(r)?)),
             20 => Action::FrozenRead(FrozenChange::read(r)?),
             21 => Action::NativeClaim(NativeClaim::read(r)?),
+            22 => {
+                let key = hash(r)?;
+                require_hash(&key)?;
+                Action::AuthorizeNative(key)
+            }
             19 => Action::Retire(id(r)?, hash(r)?),
             17 => Action::Exact(
                 Box::new(Preparation::read(r)?),
@@ -245,6 +256,8 @@ pub struct Progress {
     pub lifecycle: Lifecycle,
     pub frozen_read: Option<FrozenRead>,
     pub native: Option<NativeClaim>,
+    /// None on older records: never confuse an unknown dispatch with a proved unissued one.
+    pub dispatch_authorized: Option<bool>,
     pub intake: Option<Intake>,
     pub open: Option<Open>,
     pub discovered: Vec<Head>,
@@ -276,26 +289,29 @@ impl Progress {
         cancelled: bool,
     ) -> Result<(), CodecError> {
         let n = self.discovered.len();
-        if self.native.as_ref().is_some_and(|claim| {
-            self.frozen_read.as_ref().is_none_or(|r| {
-                r.phase != 3 || r.issue.event != claim.read_event || r.issue.rows != claim.rows
-            }) || self
-                .lifecycle
-                .binding
-                .as_ref()
-                .is_none_or(|b| b.child != id_text(&claim.child) || b.rows != claim.rows)
-        }) || self.frozen_read.as_ref().is_some_and(|read| {
-            !o.exact
-                || self.sealed.is_none()
-                || self.open.is_some()
-                || read.issue.job != o.import_id
-                || self
+        if self.dispatch_authorized.is_some() && (self.native.is_none() || !self.lifecycle.started)
+            || self.native.as_ref().is_some_and(|claim| {
+                self.frozen_read.as_ref().is_none_or(|r| {
+                    r.phase != 3 || r.issue.event != claim.read_event || r.issue.rows != claim.rows
+                }) || self
                     .lifecycle
                     .binding
                     .as_ref()
-                    .is_none_or(|b| b.rows != read.issue.rows)
-                || !(0..n).all(|i| self.joined(i))
-        }) || self.lifecycle != Lifecycle::default() && self.sealed.is_none()
+                    .is_none_or(|b| b.child != id_text(&claim.child) || b.rows != claim.rows)
+            })
+            || self.frozen_read.as_ref().is_some_and(|read| {
+                !o.exact
+                    || self.sealed.is_none()
+                    || self.open.is_some()
+                    || read.issue.job != o.import_id
+                    || self
+                        .lifecycle
+                        .binding
+                        .as_ref()
+                        .is_none_or(|b| b.rows != read.issue.rows)
+                    || !(0..n).all(|i| self.joined(i))
+            })
+            || self.lifecycle != Lifecycle::default() && self.sealed.is_none()
             || n > o.paths.len()
             || (self.open.is_some() || !self.joined.is_empty()) && self.sealed.is_none()
             || !self.copied.is_empty() && self.sealed.is_none()
@@ -351,7 +367,9 @@ impl Progress {
                         + 2 * u8::from(!self.joined.is_empty())
                         + 4 * u8::from(!self.copied.is_empty())
                         + 8 * u8::from(self.lifecycle != Lifecycle::default());
-                    p.push(if self.native.is_some() {
+                    p.push(if let Some(issued) = self.dispatch_authorized {
+                        22 + u8::from(issued)
+                    } else if self.native.is_some() {
                         21
                     } else if self.frozen_read.is_some() {
                         20
@@ -405,7 +423,7 @@ impl Progress {
             }
             2 => v.aborted = true,
             19 => v.intake = Some(Intake::read(r)?),
-            stored @ (3..=18 | 20..=21) => {
+            stored @ (3..=18 | 20..=23) => {
                 let phase = if stored >= 20 { 17 } else { stored };
                 v.sealed = Some(InstantValue::read(r)?);
                 if (phase - 3) & 2 != 0 {
@@ -433,7 +451,8 @@ impl Progress {
                 if stored >= 20 {
                     v.frozen_read = Some(FrozenRead::read(r)?);
                 }
-                if stored == 21 {
+                v.dispatch_authorized = (stored >= 22).then_some(stored == 23);
+                if stored >= 21 {
                     v.native = Some(NativeClaim::read(r)?);
                 }
             }

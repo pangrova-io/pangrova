@@ -103,6 +103,15 @@ pub(super) fn child(
                 return Err(err("Stage child acceptance no longer names this binding"));
             }
             let original = &job.original;
+            // Placement alone can never reach SQL, storage or a writer. This release proof
+            // applies only to an explicit negative dispatch flag and an empty original query.
+            if original.exact
+                && job.cancelled
+                && job.progress.dispatch_authorized == Some(false)
+                && journal::stage::never_admitted(selected, &edge, &original.principal)?
+            {
+                return Ok(Some(Child::Aborted));
+            }
             let stopped = journal::stage::retired_prewrite_failure(
                 selected,
                 &edge,
@@ -362,6 +371,7 @@ fn require_parent_for(
             .map_err(|_| PlanError::Denied)?;
         let peer = claim.identity();
         if !ordinary
+            || job.progress.dispatch_authorized != Some(true)
             || worker
                 .is_some_and(|(d, i)| d != peer.admission_domain_id || i != peer.incarnation_id)
             || !super::native_worker(selected, claim, target, now)?
