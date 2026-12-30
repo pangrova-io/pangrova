@@ -25,7 +25,7 @@ pub(in crate::source) fn current(
         return Ok(false);
     };
     let i = &b.declaration;
-    let Some(def) = &i.definition else {
+    let Some(def) = b.definition() else {
         return Ok(false);
     };
     if !b.matches(s).map_err(err)? || until.is_some_and(|end| end > b.protected_until) {
@@ -42,8 +42,8 @@ pub(in crate::source) fn current(
         || !d.rows.iter().any(|r| {
             !r.identity.dropped
                 && r.identity.index_id == i.index_id
-                && r.identity.generation == i.generation
-                && r.definition == *def
+                && r.identity.generation == b.generation()
+                && r.definition == def
                 && r.principal == s.principal
         })
     {

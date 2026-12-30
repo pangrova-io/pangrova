@@ -46,6 +46,11 @@ pub struct Graph<'a> {
     pub kinds: Vec<Kind>,
     job: Value,
 }
+/// A global BM25 replacement must account for every signed physical Data object exactly once.
+/// The old publication, a matching count, or a nonempty source-map is not a current corpus.
+mod input;
+pub use input::owns_complete_input;
+
 impl<'a> Graph<'a> {
     pub fn parse(s: &'a Submission) -> Option<Self> {
         if s.artifact_type != "TEXT_INDEX"
@@ -304,7 +309,7 @@ mod tests {
     fn hex(v: &[u8]) -> String {
         v.iter().map(|b| format!("{b:02x}")).collect()
     }
-    fn make() -> (Submission, Vec<Evidence>, Publication) {
+    pub(super) fn make() -> (Submission, Vec<Evidence>, Publication) {
         let id = "10000000-0000-4000-8000-000000000002";
         let job = format!(
             "index-build:tenant-{}:{id}:generation:2:attempt:{}",

@@ -34,6 +34,10 @@ pub(super) async fn read(
             if v.is_empty() {None} else {Some(id(v)?)},
             request.limit.filter(|n|(1..=8).contains(n)).ok_or_else(|| invalid("index commit page"))?,
         ),
+        Lookup::IndexCommitHolder(body) if request.limit.is_none() && body.starts_with(b"\xffTCH1")=>{
+            if body.len()<22{return Err(invalid("known original text commit"));}let table=body[5..21].try_into().map_err(|_|invalid("original table UUID"))?;
+            Query::TextCommitHolder(table,meta_protocol::source::indexing::build::Intent::decode_reconcile(&body[21..]).map_err(|_|invalid("original enrolled text holder"))?)
+        }
         Lookup::IndexCommitHolder(body) if request.limit.is_none() => Query::IndexCommitHolder(
             meta_protocol::source::indexing::build::Intent::decode_reconcile(&body)
                 .map_err(|_| invalid("original index commit holder"))?,

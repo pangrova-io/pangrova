@@ -24,9 +24,33 @@ pub(super) fn discover(
         Some(SourceCell::Index(d)) => d,
         _ => return Err(err("invalid committed index directory").into()),
     };
-    let Some(work) = Work::select(intent, &directory).map_err(err)? else {
+    let Some(mut work) = Work::select(intent, &directory).map_err(err)? else {
         return Ok(Vec::new());
     };
+    // A historical logical-only native declaration is not a physical predecessor.
+    // Do not create unrecoverable work, or block a real data commit because an old
+    // index had no qualified generation. Corrupt actual siblings still fail closed.
+    let mut originals=Vec::with_capacity(work.indices.len());
+    for id in &work.indices {
+        let Some(row)=directory.rows.iter().find(|r|r.identity.index_id==id.index) else{return Err(err("unknown index in original commit").into());};
+        if row.definition.kind==2 {
+            let key=indexing::native::Binding::key_for(selected.generation,&target.tenant,
+                &meta_protocol::source::compaction::uuid(&id.index),&id.generation.to_string()).map_err(err)?;
+            match selected.table_cell::<SourceCell>(key)? {
+                Some((at,SourceCell::IndexNativeBinding(b))) if at<=directory.revision && b.generation()==id.generation &&
+                    b.root==work.directory_root&&b.declaration.index_id==id.index&&Work::physical(&target,&b.declaration.target)&&
+                    b.definition().as_ref()==Some(&row.definition)=>{
+                        if b.declaration.generation!=0{continue;} // explicit ALTER is not the originating CREATE
+                    },
+                None=>continue,
+                _=>return Err(err("foreign Native index predecessor in table commit").into()),
+            }
+        }
+        originals.push(id.clone());
+    }
+    if selected.exhausted {return Err(PlanError::Denied);}
+    if originals.is_empty(){return Ok(Vec::new());}
+    work.indices=originals;
     let key = work.key(selected.generation).map_err(err)?;
     let prior = selected.table_cell::<SourceCell>(key.clone())?;
     if selected.exhausted {

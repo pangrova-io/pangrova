@@ -68,7 +68,7 @@ impl Work {
             .iter()
             .filter(|r| {
                 !r.identity.dropped
-                    && !matches!(r.definition.kind, 2 | 11)
+                    && r.definition.kind != 11
                     && r.definition.snapshot.head_revision <= *expected_head_revision
             })
             .map(|r| build::Id {

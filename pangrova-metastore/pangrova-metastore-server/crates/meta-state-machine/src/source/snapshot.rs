@@ -3,6 +3,7 @@
 //! No provider IO, current ACL replay override, or compatibility row parser.
 mod generation;
 mod index_retirement;
+mod index_text_commit;
 mod compaction;
 mod maintenance;
 mod external;
@@ -2293,9 +2294,10 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     return Err(err("Native index binding differs from original signed DDL or same-revision Generation")); }
                 let SourceCell::Index(d)=self.source(indexing::key(g,&i.target).map_err(err)?)? else{return Err(err("missing Native index declaration"));};
                 if d.root_sha256!=b.root || !indexing::rebuild::Work::physical(&d.target,&i.target) || d.revision<record.revision
-                    || !d.rows.iter().any(|r| r.identity.index_id==i.index_id && r.identity.generation>=i.generation &&
-                        (r.identity.generation!=i.generation || Some(&r.definition)==i.definition.as_ref())){
+                    || !d.rows.iter().any(|r| r.identity.index_id==i.index_id && r.identity.generation>=b.generation() &&
+                        (r.identity.generation!=b.generation() || b.definition().as_ref()==Some(&r.definition))){
                     return Err(err("original Native index no longer has its immutable declaration identity")); }
+                if let Some(origin)=b.committed.as_deref(){self.original_text_successor(b,origin,record.revision)?;}
             }
             SourceRelativeValue::Source(SourceCell::IndexRebuildWork(work)) => {
                 use meta_protocol::journal::{
@@ -2319,6 +2321,18 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     return Err(err("wrong committed index directory cut"));
                 }
                 for id in &work.indices {
+                    if directory.rows.iter().any(|row|row.identity.index_id==id.index && row.definition.kind==2){
+                        let binding_key=meta_protocol::source::indexing::native::Binding::key_for(self.generation,&work.target.tenant,
+                            &meta_protocol::source::compaction::uuid(&id.index),&id.generation.to_string()).map_err(err)?;
+                        let original=self.optional_record(binding_key)?.ok_or_else(||err("missing original BM25 declaration for committed work"))?;
+                        let SourceRelativeValue::Source(SourceCell::IndexNativeBinding(b))=original.value else{return Err(err("foreign BM25 declaration"));};
+                        if original.revision>work.directory_revision || b.root!=work.directory_root || b.generation()!=id.generation ||
+                            b.declaration.index_id!=id.index || !meta_protocol::source::indexing::rebuild::Work::physical(&b.declaration.target,&work.target) ||
+                            b.definition().is_none_or(|d|d.kind!=2 || d.snapshot.head_revision>=work.committed_head) {
+                            return Err(err("inconsistent original BM25 declaration in committed work"));
+                        }
+                        continue;
+                    }
                     let SourceCell::IndexBuild(build) = self.source(id.key(self.generation).map_err(err)?)? else {
                         return Err(err("missing committed work declaration"));
                     };

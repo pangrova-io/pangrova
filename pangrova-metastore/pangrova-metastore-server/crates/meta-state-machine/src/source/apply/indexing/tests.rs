@@ -121,7 +121,7 @@ fn native_drop_work_requires_the_exact_signed_generation_and_does_not_authorize_
     i.definition.as_mut().unwrap().kind=2;
     let d=first(&i);
     let b=Binding{declaration:i.clone(),root:d.root_sha256,roster:[0x31;32],protected_until:NOW,
-        job:"native-index-job".into(),digest:[0x32;32],statement:[0x33;32]};
+        job:"native-index-job".into(),digest:[0x32;32],statement:[0x33;32],committed:None};
     let mut drop=i.clone();
     drop.owner.execution_id="actual-drop".into();
     drop.definition=None;drop.expected_revision=d.revision;
@@ -139,4 +139,28 @@ fn native_drop_work_requires_the_exact_signed_generation_and_does_not_authorize_
     assert!(DropWork::from_drop(&generation,4,&b,&after,8,NOW).is_err());
     let mut wrong=drop.clone();wrong.definition=i.definition.clone();
     assert!(DropWork::from_drop(&wrong,4,&b,&after,8,NOW).is_err());
+}
+
+#[test]
+fn committed_text_keeps_the_real_creating_statement_and_non_interchangeable_write() {
+    use indexing::native::{Binding,committed::Origin};
+    let mut creation=create();
+    creation.definition.as_mut().unwrap().kind=2;
+    let mut write=creation.owner.clone();write.execution_id="separately-admitted-INSERT".into();
+    let next=IcebergSnapshot{head_revision:6,snapshot_id:102,head_sha256:[7;32]};
+    let base=Binding{declaration:creation.clone(),root:[0x11;32],roster:[0x12;32],protected_until:NOW,job:"fixture".into(),
+        digest:[0x13;32],statement:[0x14;32],committed:None};
+    let o=Origin{generation:1,predecessor:base.digest,predecessor_issued:7,predecessor_published:8,predecessor_manifest:[21;32],
+        predecessor_reports:[22;32],journal_revision:11,proposal:[23;32],commit_fingerprint:[24;32],writer:write,snapshot:next.clone()};
+    let candidate=Binding{committed:Some(Box::new(o.clone())),..base.clone()};
+    let row=SourceCell::IndexNativeBinding(Box::new(candidate.clone()));
+    assert_eq!(SourceCell::decode(&row.encode(13).unwrap()).unwrap(),(13,row));
+    assert_eq!(candidate.declaration,creation);assert_eq!(candidate.statement,base.statement);
+    assert_ne!(candidate.key(1).unwrap(),base.key(1).unwrap());assert_eq!(candidate.generation(),1);
+    assert_eq!(candidate.definition().unwrap().snapshot,next); assert_eq!(base.definition().unwrap().snapshot.head_revision,5);
+    let digest=o.attempt(&creation,base.statement).unwrap();
+    let mut changed=o.clone();changed.proposal=[91;32];assert_ne!(changed.attempt(&creation,base.statement).unwrap(),digest);
+    changed=o.clone();changed.predecessor_reports=[92;32];assert_ne!(changed.attempt(&creation,base.statement).unwrap(),digest);
+    changed=o.clone();changed.writer=creation.owner.clone();assert!(changed.attempt(&creation,base.statement).is_err());
+    changed=o;changed.journal_revision=changed.predecessor_published;assert!(changed.attempt(&creation,base.statement).is_err());
 }

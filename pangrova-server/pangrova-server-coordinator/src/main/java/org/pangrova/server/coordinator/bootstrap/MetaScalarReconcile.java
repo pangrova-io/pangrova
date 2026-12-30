@@ -85,6 +85,15 @@ final class MetaScalarReconcile implements AutoCloseable {
                     guard.requireHeld();
                     var end = MetaCallDeadline.absoluteAfter(BUDGET);
                     var call = MetaCallDeadline.start(end, BUDGET);
+                    var query=actor.client().textCommitSelection(actor.enrollment(),table,index,attempt,won.epoch());
+                    var text=r.tableMaintenance().textCommitHolder(table,index,query,end,call);
+                    if(text.isPresent()){
+                        var selected=text.orElseThrow();guard.requireHeld();var launch=declarations.planCommittedText(selected);
+                        guard.requireHeld();var fresh=MetaCallDeadline.absoluteAfter(BUDGET);
+                        if(!actor.client().launchCommittedText(actor.enrollment(),table,index,attempt,won.epoch(),selected,launch,
+                                fresh,MetaCallDeadline.start(fresh,BUDGET)).accepted())throw new IllegalStateException("Original BM25 commit CAS not accepted");
+                        continue;
+                    }
                     var receipt =
                             actor.client()
                                     .reconcileCommit(

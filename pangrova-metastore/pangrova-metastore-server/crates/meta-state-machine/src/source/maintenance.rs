@@ -177,6 +177,7 @@ pub fn read_table_maintenance(
         Query::NativeIndexSealedAudit(a)=>return native_retirement::audit(&mut selected,route,certificate,a,now),
         Query::NativeIndexRetirementDiscovery(search)=>return native_drop_discovery::page(&mut selected,route,certificate,search,now,provider).map(|v|v.map(Some)),
         Query::NativeIndexRetirement(lookup) => return native_retirement::read(&mut selected,route,certificate,lookup,now).map(|v|v.map(Some)),
+        Query::TextCommitHolder(table,i)=>return super::apply::index_text_commit::locate(&mut selected,route,certificate,*table,i,now),
         Query::IndexCommitHolder(intent) => return index_work::holder(&mut selected,route,certificate,intent,now).map(Some),
         Query::Expired(after, limit) => {
             return expired(&mut selected, *after, *limit, now).map(|v| Some(Some(v)))

@@ -177,6 +177,26 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         return new MetaScalarReconcile(catalogs::indexWorkRuntime,leases,this);
     }
 
+    IndexAuthorityClient.NativeLaunch planCommittedText(org.pangrova.metastore.client.IndexCommitWork.TextHolder cut) {
+        var held=cut.holder();var access=catalogs.committedIndexAccess(held);
+        var catalog=access.catalog(held.catalog()).filter(c->c.incarnationId().equals(held.incarnation())).orElseThrow(MetaIndexDeclarations::denied);
+        projection.requireCurrent(held.tenant(),List.of(catalog));var table=new QualifiedTableName(held.catalog(),held.schema(),held.table());
+        var scope=new IndexAuthorityClient.Scope(held.tenant(),held.principal(),access.revision(),held.catalog(),held.incarnation(),catalog.revision(),held.schema(),held.table());
+        var client=access.runtime().indexAuthority();var view=client.read(scope,access.deadline(),access.workflow());
+        if(!(view instanceof Directory directory)||!directory.tableUuid().equals(held.tableId()))throw denied();
+        var selected=new Selection(access,catalog,table,client,directory);
+        var old=directory.rows().stream().filter(r->r.id().equals(held.indexId())&&Math.incrementExact(r.generation())==held.generation()
+                &&r.definition().type()==2&&r.definition().snapshot().headRevision()<cut.snapshot().headRevision()).findFirst().orElseThrow(MetaIndexDeclarations::denied);
+        var source=source(selected);if(!source.wholeReadable()||!source.input().snapshot().equals(cut.snapshot())||
+                !source.input().signedRosterSha256().filter(cut.roster()::equals).isPresent())throw denied();
+        var d=old.definition();source.requireColumns(d.columns());
+        var def=new Definition(d.name(),d.type(),d.columns(),d.properties(),cut.snapshot());var now=Instant.now();
+        var metadata=projection.getCatalogDescriptor(table.catalog()).filter(catalog::matches).filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaIndexDeclarations::denied);
+        var sdk=MetaScalarOriginal.select(access,directory,metadata,table,secrets,source.selection(),source.input()).orElseThrow(MetaIndexDeclarations::denied);
+        var launch=MetaNativeIndexDdl.forAttempt(nativeOutput.orElseThrow(MetaIndexDeclarations::denied),cut.attempt(),table,held.principal(),
+                selected.descriptor(new Row(old.id(),held.generation(),def,old.created(),now,Optional.empty())),sdk,now);
+        access.requireLive();return launch;
+    }
     java.util.concurrent.CompletableFuture<?> submitCommitted(org.pangrova.metastore.client.IndexCommitWork.Holder held) {
         var access=catalogs.committedIndexAccess(held);
         var catalog=access.catalog(held.catalog()).filter(c -> c.incarnationId().equals(held.incarnation()))

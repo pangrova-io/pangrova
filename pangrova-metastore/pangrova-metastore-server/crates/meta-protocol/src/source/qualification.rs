@@ -14,6 +14,7 @@ use crate::{
     source::publication::{SourceHead, SourceIdentity},
     storage::{CodecError, Cursor},
 };
+pub mod scalar_btree;
 const MAX_ROLE_BODY: usize = 4096;
 const ORIGINAL_SIGNATURE_DOMAIN: &str = "pangrova-independent-role-acceptance-v1";
 const NATIVE_ROLE: &str = "LANCE_BLOB_EXTENT_PACK";
@@ -87,6 +88,11 @@ impl OriginalRoleAcceptance {
         Self::decode_expected(raw,false)
     }
     fn decode_expected(raw:&[u8],retirement:bool)->Result<Self,CodecError>{
+        Self::decode_role(raw, |role| if retirement {role=="NATIVE_INDEX_EXACT_RETIREMENT"} else {
+            matches!(role, NATIVE_ROLE | FRAME_ROLE | CONFIG_ROLE | JOURNAL_ROLE)
+        })
+    }
+    fn decode_role(raw:&[u8], expected:impl FnOnce(&str)->bool)->Result<Self,CodecError>{
         if raw.len() > MAX_ROLE_BODY {
             return Err(CodecError::Bounds);
         }
@@ -100,10 +106,7 @@ impl OriginalRoleAcceptance {
         let classifier = ascii(&mut r)?;
         let ci_run_id = ascii(&mut r)?;
         let ci_run_attempt = ascii(&mut r)?;
-        if (if retirement {role!="NATIVE_INDEX_EXACT_RETIREMENT"}else{!matches!(
-            role.as_str(),
-            NATIVE_ROLE | FRAME_ROLE | CONFIG_ROLE | JOURNAL_ROLE
-        )}) || source_commit.len() != 40
+        if !expected(&role) || source_commit.len() != 40
             || !source_commit
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

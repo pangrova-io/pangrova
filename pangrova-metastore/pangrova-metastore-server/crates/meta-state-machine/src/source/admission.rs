@@ -553,7 +553,9 @@ pub fn qualify_source_transport(
             auth
         }
         SourceIntent::IndexBuild(i) => {
-            if let meta_protocol::source::indexing::build::Action::Retire(v)=&i.action {
+            if let meta_protocol::source::indexing::build::Action::CommittedText(v)=&i.action {
+                let Some((auth,_,_))=apply::index_text_commit::authorize(&mut selected,target,i,v,now)? else{no!()};auth
+            }else if let meta_protocol::source::indexing::build::Action::Retire(v)=&i.action {
                 let Some((auth,_,_))=apply::index_retirement::authorize(&mut selected,target,i,v,now,provider)? else{no!()};
                 auth
             }else{

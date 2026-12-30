@@ -3,6 +3,7 @@
 //! This is a binding, not a second queue, an output or a READY declaration.
 pub mod vector;
 pub mod bm25;
+pub mod committed;
 use super::*;
 use crate::source::generation::Submission;
 
@@ -18,6 +19,11 @@ pub struct Launch {
 impl Launch {
     fn check(&self, i: &Intent) -> Result<(), CodecError> {
         let d = i.definition.as_ref().ok_or(CodecError::Inconsistent)?;
+        self.check_source(i,d,i.generation,&i.operation_id()?)
+    }
+    /// Validates an immutable job recipe. Caller proves either the actual Index DDL subject,
+    /// or the original admitted Iceberg commit plus the retained creating DDL; they are not interchangeable.
+    fn check_source(&self,i:&Intent,d:&Definition,generation:u32,attempt:&[u8])->Result<(),CodecError>{
         let s = &self.submission;
         let kind = match d.kind {
             11 => "VECTOR_INDEX",
@@ -26,11 +32,11 @@ impl Launch {
         };
         let name = publication::uuid(&i.index_id);
         let tenant = publication::hex(&Sha256::digest(i.target.tenant.as_bytes()));
-        let attempt = publication::hex(&i.operation_id()?);
+        let attempt = publication::hex(attempt);
         let job = format!(
             "index-build:tenant-{}:{name}:generation:{}:attempt:{attempt}",
             &tenant[..32],
-            i.generation
+            generation
         );
         let snapshot = publication::hex(&Sha256::digest(
             d.snapshot.snapshot_id.to_string().as_bytes(),
@@ -41,7 +47,7 @@ impl Launch {
             || s.tenant != i.target.tenant
             || s.principal != i.principal
             || s.artifact != name
-            || s.generation != i.generation.to_string()
+            || s.generation != generation.to_string()
             || s.job != job
             || s.idempotency != format!("{job}:snapshot:{snapshot}")
             || s.pages.is_empty()
@@ -84,6 +90,8 @@ pub struct Binding {
     pub job: String,
     pub digest: [u8; 32],
     pub statement: [u8; 32],
+    /// When present, declaration and statement remain the *original signed DDL*, never a synthesized ALTER.
+    pub committed: Option<Box<committed::Origin>>,
 }
 impl Binding {
     pub fn issued(i: &Intent, root: [u8; 32]) -> Result<Self, CodecError> {
@@ -99,6 +107,7 @@ impl Binding {
             job: l.submission.job.clone(),
             digest: Sha256::digest(l.submission.canonical()?).into(),
             statement: i.statement_sha256()?,
+            committed:None,
         })
     }
     pub fn key_for(
@@ -132,8 +141,14 @@ impl Binding {
             g,
             &self.declaration.target.tenant,
             &publication::uuid(&self.declaration.index_id),
-            &self.declaration.generation.to_string(),
+            &self.generation().to_string(),
         )
+    }
+    pub fn generation(&self)->u32{self.committed.as_ref().map_or(self.declaration.generation,|x|x.generation)}
+    pub fn definition(&self)->Option<Definition>{
+        let mut d=self.declaration.definition.clone()?;
+        if let Some(c)=&self.committed{d.snapshot=c.snapshot.clone();}
+        Some(d)
     }
     pub fn matches(&self, s: &Submission) -> Result<bool, CodecError> {
         if s.job != self.job
@@ -141,6 +156,12 @@ impl Binding {
             || self.digest != <[u8; 32]>::from(Sha256::digest(s.canonical()?))
         {
             return Ok(false);
+        }
+        if let Some(c)=&self.committed{
+            let Some(d)=self.definition() else{return Ok(false);};
+            let attempt=c.attempt(&self.declaration,self.statement)?;
+            return Ok(Launch{roster:self.roster,protected_until:self.protected_until,submission:s.clone()}
+                    .check_source(&self.declaration,&d,c.generation,&attempt).is_ok());
         }
         let mut i = self.declaration.clone();
         i.native = Some(Box::new(Launch {
@@ -167,7 +188,9 @@ impl Binding {
         }
         self.protected_until.validate()?;
         self.protected_until.append(p);
-        field(p, &self.job, 1024)
+        field(p, &self.job, 1024)?;
+        if let Some(c)=&self.committed{c.attempt(&self.declaration,self.statement)?;p.push(0x63);c.append(p)?;}
+        Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let out = Self {
@@ -178,6 +201,8 @@ impl Binding {
             statement: hash(r)?,
             protected_until: InstantValue::read(r)?,
             job: text(r, 1024)?,
+            committed:match r.u8(){Err(CodecError::Truncated)=>None,Ok(0x63)=>Some(Box::new(committed::Origin::read(r)?)),
+                Ok(_)=>return Err(CodecError::Kind),Err(e)=>return Err(e)},
         };
         out.append(&mut Vec::new())?;
         Ok(out)

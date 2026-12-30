@@ -32,6 +32,11 @@ final class MetaNativeIndexDdl {
             IndexDescriptor index,
             MetaScalarOriginal original,
             Instant created) {
+        return forAttempt(writer,IndexAuthorityClient.nativeAttempt(owner),table,principal,index,original,created);
+    }
+    static IndexAuthorityClient.NativeLaunch forAttempt(CoordinatorNativeIndexOutputDeployment writer,String authorizedAttempt,
+            QualifiedTableName table,String principal,IndexDescriptor index,MetaScalarOriginal original,Instant created){
+        if(authorizedAttempt==null||!authorizedAttempt.matches("[a-f0-9]{64}"))throw denied();
         var geometry = writer.geometry();
         writer.proof().requireNativeIndexOutput(geometry.sha256());
         if (!geometry.tenant().equals(index.tenantId()) || writer.enrolledWriters().isEmpty())
@@ -68,7 +73,7 @@ final class MetaNativeIndexDdl {
                         selected,
                         proof,
                         splits,
-                        IndexAuthorityClient.nativeAttempt(owner),
+                        authorizedAttempt,
                         principal,
                         layout,
                         (tenant, identity) -> {

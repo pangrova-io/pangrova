@@ -76,6 +76,25 @@ pub(super) fn page(
             {
                 continue;
             }
+            if row.definition.kind == 2 {
+                // The durable generation runner, not the scalar publisher, owns execution now.
+                // A missing/different sibling is corruption, not a completed rebuild.
+                let key=indexing::native::Binding::key_for(selected.generation,&work.target.tenant,
+                    &meta_protocol::source::compaction::uuid(&id.index),&row.identity.generation.to_string()).map_err(err)?;
+                let Some((issued,SourceCell::IndexNativeBinding(b)))=selected.table_cell::<SourceCell>(key)? else {
+                    return Err(err("missing committed Native generation"));
+                };
+                if b.generation()!=row.identity.generation || b.root!=work.directory_root || b.definition().as_ref()!=Some(&row.definition)
+                    || b.committed.as_ref().is_none_or(|o|o.journal_revision!=revision || o.proposal!=work.proposal ||
+                         o.commit_fingerprint!=work.commit_fingerprint || o.writer!=work.owner || o.snapshot.head_revision!=work.committed_head)
+                    || issued<=revision {return Err(err("wrong committed Native generation"));}
+                let key=meta_protocol::source::generation::row_key(selected.generation,&work.target.tenant,&b.job,0).map_err(err)?;
+                if !matches!(selected.table_cell::<SourceCell>(key)?,Some((at,SourceCell::Generation(c))) if issued==at &&
+                    c.binding.digest==b.digest && c.binding.tenant==work.target.tenant && c.binding.job==b.job &&
+                    matches!(c.record,meta_protocol::source::generation::Record::Part(0,_))){
+                    return Err(err("orphan committed Native generation"));}
+                continue;
+            }
             let k = indexing::publication::head_key(selected.generation, &id.index).map_err(err)?;
             let active = match selected.source(k)? {
                 Some(SourceCell::IndexHead(h)) if h.id.index == id.index => {

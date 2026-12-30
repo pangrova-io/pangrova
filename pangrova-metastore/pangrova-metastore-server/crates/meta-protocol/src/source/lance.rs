@@ -19,6 +19,7 @@ pub mod dataset_blob;
 pub mod namespace;
 pub mod retention;
 pub mod reader;
+pub mod official_btree;
 pub mod read_control;
 pub mod protected_task;
 pub mod preplan;

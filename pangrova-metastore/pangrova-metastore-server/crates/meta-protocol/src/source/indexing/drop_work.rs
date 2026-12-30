@@ -57,7 +57,7 @@ impl DropWork {
             && self.original == b.digest
             && self.job == b.job
             && i.index_id == n.index_id
-            && i.generation == n.generation
+            && i.generation == b.generation()
             && i.owner.execution_id != n.owner.execution_id
             && rebuild::Work::physical(&n.target, &i.target)
             && rebuild::Work::physical(&i.target, &d.target)
@@ -65,7 +65,7 @@ impl DropWork {
             && d.rows.iter().any(|r| {
                 r.identity == i.outcome()
                     && r.updated == self.at
-                    && n.definition
+                    && b.definition()
                         .as_ref()
                         .is_some_and(|v| matches!(v.kind, 2 | 11) && v == &r.definition)
             })

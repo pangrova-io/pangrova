@@ -737,6 +737,7 @@ name = "meta-protocol"
 version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
+ "base64",
  "meta-capability",
  "meta-common",
  "prost",

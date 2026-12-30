@@ -135,6 +135,19 @@ public final class IndexCommitWork {
         }
     }
 
+    /** Names are visible only after a real table lease and original commit/CREATE/publication are reselected by Meta. */
+    public record TextHolder(Holder holder,String attempt,String roster,IcebergInputReader.Snapshot snapshot){}
+    static TextHolder text(ByteString value,Table work,Index index){
+        try(var in=new DataInputStream(value.newInput())){
+            require(in.readUnsignedByte()==2);UUID t=id(in),i=id(in);int generation=in.readInt();
+            require(t.equals(work.id())&&i.equals(index.id())&&generation==Math.incrementExact(index.generation()));
+            var owner=new Holder(t,i,generation,text(in,256),text(in,256),text(in,256),text(in,256),text(in,256),text(in,1024));
+            byte[] a=new byte[32],r=new byte[32],h=new byte[32];in.readFully(a);in.readFully(r);long head=in.readLong(),snap=in.readLong();in.readFully(h);
+            var hex=java.util.HexFormat.of();for(byte[] raw:new byte[][]{a,r,h})SourceCatalogIntentCodec.digestBytes(hex.formatHex(raw));
+            require(in.read()==-1&&head>0&&snap>0);
+            return new TextHolder(owner,hex.formatHex(a),hex.formatHex(r),new IcebergInputReader.Snapshot(head,snap,hex.formatHex(h)));
+        }catch(IOException ex){throw new IllegalStateException("Invalid original full corpus holder",ex);}
+    }
     static Holder holder(ByteString value, Table work, Index index) {
         try (var in = new DataInputStream(value.newInput())) {
             require(in.readUnsignedByte() == 1);

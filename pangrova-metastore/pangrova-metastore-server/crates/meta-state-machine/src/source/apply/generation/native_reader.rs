@@ -152,9 +152,9 @@ fn observed(
         || b.protected_until <= now
         || b.declaration.target != *t
         || b.declaration.index_id != r.index
-        || b.declaration.generation != r.generation
+        || b.generation() != r.generation
         || b.declaration.catalog_revision != r.catalog_revision
-        || b.declaration.definition.as_ref() != Some(&row.definition)
+        || b.definition().as_ref() != Some(&row.definition)
         || issued > dir.revision
     {
         return Ok(None);

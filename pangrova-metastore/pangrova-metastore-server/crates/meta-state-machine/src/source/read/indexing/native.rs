@@ -37,8 +37,8 @@ pub(super) fn read(
         || i.principal != q.principal
         || i.catalog_revision != q.catalog_revision
         || i.index_id != row.identity.index_id
-        || i.generation != row.identity.generation
-        || i.definition.as_ref() != Some(&row.definition)
+        || b.generation() != row.identity.generation
+        || b.definition().as_ref() != Some(&row.definition)
         || now >= b.protected_until
         || issued > revision
     {
@@ -76,7 +76,7 @@ pub(super) fn read(
         native: Some(ResultPointer {
             id: indexing::build::Id {
                 index: i.index_id,
-                generation: i.generation,
+                generation: b.generation(),
             },
             job: b.job.clone(),
             original: b.digest,

@@ -429,6 +429,7 @@ impl Transition<'_> {
         i: &Intent,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
+        if let Action::CommittedText(v)=&i.action{return self.commit_native_text(selected,i,v);}
         if let Action::Retire(v)=&i.action {return self.retire_native_index(selected,i,v);}
         if !require_reference_writer(selected,i,&cmd.route,cmd.observed_at,self.provider)?{return Err(PlanError::Denied)}
         let Some((_, (mut build, successor))) = authorize(selected, i, &cmd.route, cmd.observed_at)? else {
@@ -440,6 +441,7 @@ impl Transition<'_> {
         let revision = self.applied.index;
         let mut changes = Vec::new();
         let accepted = match &i.action {
+            Action::CommittedText(_)=>return Err(PlanError::Denied),
             Action::ReconcileCommit(_) => {
                 let plan=successor.ok_or(PlanError::Denied)?;
                 changes.extend(plan.changes(selected.generation,revision)?);

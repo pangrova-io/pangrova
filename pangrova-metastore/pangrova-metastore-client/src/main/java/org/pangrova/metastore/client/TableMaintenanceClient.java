@@ -74,6 +74,10 @@ public final class TableMaintenanceClient {
         return IndexCommitWork.page(raw,after,limit);
     }
 
+    public Optional<IndexCommitWork.TextHolder> textCommitHolder(IndexCommitWork.Table table,IndexCommitWork.Index index,ByteString original,Instant end,MetaCallDeadline workflow){
+        if(!table.indices().contains(index)||original.isEmpty()||original.size()>4096)throw invalid("Invalid original text holder");
+        return read(ReadTableMaintenanceRequest.newBuilder().setIndexCommitHolder(original),end,workflow).map(v->IndexCommitWork.text(v,table,index));
+    }
     public Optional<IndexCommitWork.Holder> indexCommitHolder(IndexCommitWork.Table work, IndexCommitWork.Index index,
             IndexBuildClient.CommittedWork accepted, Instant deadline, MetaCallDeadline workflow) {
         if (!accepted.status().accepted() || !work.indices().contains(index)) return Optional.empty();

@@ -209,6 +209,7 @@ pub enum Action {
     SealObject(Mapping),
     ReconcileCommit(super::rebuild::Reconcile),
     Retire(Box<super::retire::command::Command>),
+    CommittedText(Box<super::native::committed::Request>),
     StartReference(Box<super::reference::Draft>),
     VerifyReference(Box<super::reference::observation::Witness>),
     AckReference { attach: bool, draft: Hash, started_at: u64, original: crate::object::ImmutableObjectRef },
@@ -238,6 +239,7 @@ impl Intent {
             Action::SealObject(_) => 13,
             Action::ReconcileCommit(_) => 14,
             Action::Retire(ref v)=>v.opcode(),
+            Action::CommittedText(_)=>21,
             Action::StartReference(_) => 15,
             Action::AckReference{..} => 16,
             Action::VerifyReference(_) => 17,
@@ -286,6 +288,7 @@ impl Intent {
                 p.push(u8::from(*attach));p.extend(draft);p.extend(started_at.to_be_bytes());
                 original.append(p,super::reference::MAX)?;
             }
+            Action::CommittedText(v)=>v.append(p)?,
             Action::ReconcileCommit(proof) => proof.append(p)?,
             Action::Retire(v)=>{if v.select.id!=self.id||v.select.owner!=self.owner{return Err(CodecError::Inconsistent);}v.append(p)?;},
             Action::Reserve(slot) => slot.append(p)?,
@@ -341,6 +344,7 @@ impl Intent {
             ),
             13 => Action::SealObject(Mapping::read(r)?),
             14 => Action::ReconcileCommit(super::rebuild::Reconcile::read(r)?),
+            21=>Action::CommittedText(Box::new(super::native::committed::Request::read(r)?)),
             n @ 18..=20 => Action::Retire(Box::new(super::retire::command::Command::read(r,n)?)),
             17 => Action::VerifyReference(Box::new(super::reference::observation::Witness::read(r)?)),
             15 => Action::StartReference(Box::new(super::reference::Draft::read(r)?)),
@@ -400,7 +404,7 @@ impl Outcome {
 pub fn receipt_shape(op:u8,accepted:bool,present:bool)->bool{
     match op{
         1|2|4..=13|15..=17=>present==accepted,
-        3|14|18..=20=>!present,
+        3|14|18..=21=>!present,
         _=>false,
     }
 }
@@ -409,9 +413,9 @@ mod original_receipt_tests{
     use super::receipt_shape;
     #[test]
     fn original_commit_and_exact_retirement_do_not_own_a_scalar_claim(){
-        for n in [3,14,18,19,20]{assert!(receipt_shape(n,true,false));assert!(!receipt_shape(n,true,true));}
+        for n in [3,14,18,19,20,21]{assert!(receipt_shape(n,true,false));assert!(!receipt_shape(n,true,true));}
         for n in [1,2,4,5,6,7,8,9,10,11,12,13,15,16,17]{assert!(receipt_shape(n,true,true));assert!(!receipt_shape(n,true,false));}
-        for n in 1..=20{assert!(receipt_shape(n,false,false));assert!(!receipt_shape(n,false,true));}
-        for n in [0,21,255]{assert!(!receipt_shape(n,true,false));}
+        for n in 1..=21{assert!(receipt_shape(n,false,false));assert!(!receipt_shape(n,false,true));}
+        for n in [0,22,255]{assert!(!receipt_shape(n,true,false));}
     }
 }

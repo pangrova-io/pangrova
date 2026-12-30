@@ -248,14 +248,13 @@ public final class IndexBuildClient {
         return mutateOriginal(enrollment,index,generation,owner,action,payload,deadline,budget).status();
     }
 
-    private CommittedWork mutateOriginal(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, String owner,
-            int action, byte[] payload, Instant deadline, MetaCallDeadline budget) {
+    private byte[] body(CurrentCoordinatorEnrollment enrollment,UUID index,int generation,String owner,int action,byte[] payload){
         if (!enrollment.hasIdentity() || !enrollment.getCertificateSha256().equals(certificate)
                 || enrollment.getEnrollmentRevision() <= 0 || generation < 0 || index.equals(new UUID(0, 0))) {
             throw invalid("Invalid index build authority");
         }
         var nonce = UUID.randomUUID();
-        var body = encode(out -> {
+        return encode(out -> {
             out.writeLong(index.getMostSignificantBits());
             out.writeLong(index.getLeastSignificantBits());
             out.writeInt(generation);
@@ -269,6 +268,30 @@ public final class IndexBuildClient {
             out.writeLong(nonce.getLeastSignificantBits());
             out.write(payload);
         });
+    }
+    private static byte[] proof(IndexCommitWork.Table table,UUID attempt,long epoch){
+        if(epoch<=0||attempt.equals(new UUID(0,0)))throw invalid("Missing original commit term");
+        return encode(out->{out.writeLong(table.revision());out.write(SourceCatalogIntentCodec.digestBytes(table.proposal()));
+            out.writeLong(attempt.getMostSignificantBits());out.writeLong(attempt.getLeastSignificantBits());out.writeLong(epoch);});
+    }
+    public ByteString textCommitSelection(CurrentCoordinatorEnrollment enrollment,IndexCommitWork.Table table,IndexCommitWork.Index index,UUID attempt,long epoch){
+        if(!table.indices().contains(index))throw invalid("Index not in original commit");
+        return ByteString.copyFrom(encode(out->{out.writeByte(0xff);out.write(ascii("TCH1"));out.writeLong(table.id().getMostSignificantBits());out.writeLong(table.id().getLeastSignificantBits());
+            out.write(body(enrollment,index.id(),index.generation(),attempt.toString(),14,proof(table,attempt,epoch)));}));
+    }
+    public Result launchCommittedText(CurrentCoordinatorEnrollment enrollment,IndexCommitWork.Table table,IndexCommitWork.Index previous,UUID attempt,long epoch,
+            IndexCommitWork.TextHolder scoped,IndexAuthorityClient.NativeLaunch launch,Instant end,MetaCallDeadline workflow){
+        if(!table.indices().contains(previous)||!table.id().equals(scoped.holder().tableId())||!previous.id().equals(scoped.holder().indexId())||
+                Math.incrementExact(previous.generation())!=scoped.holder().generation()||!scoped.roster().equals(launch.signedRosterSha256()))throw invalid("Foreign full corpus launch");
+        return mutate(enrollment,previous.id(),previous.generation(),attempt.toString(),21,encode(out->{
+            out.writeLong(table.id().getMostSignificantBits());out.writeLong(table.id().getLeastSignificantBits());out.write(proof(table,attempt,epoch));
+            out.write(SourceCatalogIntentCodec.digestBytes(scoped.attempt()));out.write(SourceCatalogIntentCodec.digestBytes(launch.signedRosterSha256()));
+            out.writeLong(launch.protectedThrough().getEpochSecond());out.writeInt(launch.protectedThrough().getNano());out.write(launch.original().canonical());}),end,workflow);
+    }
+
+    private CommittedWork mutateOriginal(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, String owner,
+            int action, byte[] payload, Instant deadline, MetaCallDeadline budget) {
+        var body=body(enrollment,index,generation,owner,action,payload);
         return submitOriginal(action, body, deadline, budget);
     }
 
@@ -291,7 +314,7 @@ public final class IndexBuildClient {
         SourceAuthorityChecks.requireReceipt(request, receipt);
         var result = receipt.getIndexBuild();
         if (!operation.equals(result.getOperationSha256())
-                || result.hasHeartbeat() != (result.getAccepted() && action != Action.RELEASE.code && action != 14 && (action < 18 || action > 20))) {
+                || result.hasHeartbeat() != (result.getAccepted() && action != Action.RELEASE.code && action != 14 && (action < 18 || action > 21))) {
             throw invalid("Index build receipt differs from the original operation");
         }
         return new CommittedWork(new Result(result.getAccepted(), result.hasHeartbeat()

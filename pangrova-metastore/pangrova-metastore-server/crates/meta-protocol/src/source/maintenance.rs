@@ -491,6 +491,7 @@ pub enum Query {
     Expired(Option<Id>, u32),
     IndexCommits(Option<Id>, u32),
     IndexCommitHolder(super::indexing::build::Intent),
+    TextCommitHolder([u8;16],super::indexing::build::Intent),
     NativeIndexRetirement(super::indexing::drop_work::Lookup),
     NativeIndexRetirementDiscovery(super::indexing::retire::discovery::Search),
     NativeIndexSealedAudit(super::indexing::retire::discovery::Audit),
