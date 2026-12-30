@@ -1,7 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.coordinator.indexing.ScalarSelectedSource;
-import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.metastore.client.IndexAuthorityClient;
 import org.pangrova.metastore.client.IndexBuildClient;
 import org.pangrova.metastore.client.IndexPublication;
@@ -27,7 +25,7 @@ import java.util.UUID;
 record MetaScalarIndex(CoordinatorMetaRuntime runtime) {
     ScalarIndexPublication publish(MetaIndexBuildClaims.Selected session, String attempt, IndexBuildClient.Result claim,
             IndexAuthorityClient.Directory directory, IndexPublicationRequest request,
-            List<IndexFileMapping> mappings, ScalarSelectedSource source, ConnectorAccessorResolver accessors,
+            List<IndexFileMapping> mappings, MetaScalarOriginal source,
             Instant deadline, MetaCallDeadline budget) {
         if (!claim.accepted() || claim.heartbeat().isEmpty() || claim.revision() <= 0) {
             throw new IllegalStateException("Missing original scalar build claim");
@@ -38,13 +36,13 @@ record MetaScalarIndex(CoordinatorMetaRuntime runtime) {
             throw new IllegalStateException("Superseded scalar index declaration");
         }
         var descriptor = staged(directory, row, id, row.definition().snapshot().snapshotId(), row.updated());
-        source.requireCurrent(descriptor, accessors);
+        source.requireCurrent();
         if (!request.sourceId().equals(source.selection().sourceIdentity())
-                || !request.scalarSourceOwnerIdentity().equals(source.physicalOwner().identity())) {
+                || !request.scalarSourceOwnerIdentity().equals(source.selection().physicalOwner().orElseThrow().identity())) {
             throw new IllegalStateException("Publication source differs from the selected physical owner");
         }
         var pending = ScalarIndexPublication.prepare(descriptor, request, mappings, claim.revision());
-        requireCoverage(accessors.selectedScalarFiles(descriptor.catalogName(), source.selection()), pending.files());
+        requireCoverage(source.files(), pending.files());
         var files = new TreeMap<>(pending.files()).values().stream().map(MetaScalarIndex::local).toList();
         var selected = new IndexPublication.Content(id.index(), id.generation(), request.sourceId(),
                 request.scalarSourceOwnerIdentity(), row.definition().snapshot(), row.definition().type(),

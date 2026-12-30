@@ -34,8 +34,19 @@ import java.util.OptionalLong;
 import java.util.UUID;
 
 /** The official SDK decodes one bounded primary object. This path owns no FileIO or catalog. */
-public final class IcebergManagedDeclaration implements ManagedIcebergDeclaration {
+public final class IcebergManagedDeclaration implements ManagedIcebergDeclaration,
+        org.pangrova.connector.api.metadata.ManagedScalarInput, org.pangrova.connector.api.index.LocalScalarOutput {
     private static final int MAX_FIELDS = 1024;
+
+    /** The host explicitly configures a separate absolute local index root. Never reuse this writer for table data. */
+    @Override
+    public Optional<org.pangrova.connector.api.index.FileSystemAccessor> createOnlyLocal(String configuredRoot) {
+        var conf = new org.apache.hadoop.conf.Configuration(false);
+        conf.set("fs.defaultFS", "file:///");
+        conf.set("fs.file.impl", org.apache.hadoop.fs.RawLocalFileSystem.class.getName());
+        return new org.pangrova.connector.iceberg.fs.IcebergFileSystemAccessor(
+                new org.apache.iceberg.hadoop.HadoopFileIO(conf)).createOnlyLocal(configuredRoot);
+    }
 
     @Override
     public RefreshDraft prepareRefresh(ConnectorReadSelection source, MetadataObject metadata,
@@ -183,6 +194,46 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
 
     @Override
     public ConnectorSplit planSingleFile(SourceCatalogDeclaration catalog, SelectedTableRead selected,
+            MetadataObject metadata, MetadataObject manifestList, MetadataObject manifest,
+            MetadataReceipt data) throws IOException {
+        return plan(catalog, selected, metadata, manifestList, manifest, data).split();
+    }
+
+    /** Scalar inventory and query split must be traversals of the identical SDK closure. */
+    @Override
+    public org.pangrova.connector.api.metadata.ManagedScalarInput.Selected selectScalar(SourceCatalogDeclaration catalog,
+            SelectedTableRead selected, ConnectorReadSelection declaration, MetadataObject metadata,
+            MetadataObject list, MetadataObject manifest, MetadataReceipt data) throws IOException {
+        if (!(declaration.handle() instanceof Declaration bound) || !bound.receipt().equals(metadata.receipt())
+                || !bound.identity().equals(selected.identity()) || data.revision().sizeBytes() > MAX_FILE_BYTES) {
+            throw new IllegalArgumentException("Missing bounded original managed scalar input");
+        }
+        var original = original(UUID.fromString(bound.identity().formatTableUuid()), bound.identity().location(), metadata);
+        if (declaration.snapshotId().orElseThrow() != selected.snapshot()
+                || !sourceIdentity(original, metadata.receipt()).equals(declaration.sourceIdentity())
+                || !IcebergReadBinder.identity(original, null).equals(declaration.physicalOwner().orElseThrow().identity())) {
+            throw new IllegalArgumentException("Original scalar declaration or physical table was substituted");
+        }
+        var inventory = plan(catalog, selected, metadata, list, manifest, data).file();
+        if (!inventory.path().equals(data.uri()) || !"parquet".equals(inventory.format())
+                || inventory.sizeBytes() != data.revision().sizeBytes()) {
+            throw new IllegalArgumentException("Managed scalar source must be one original complete Parquet file");
+        }
+        return new org.pangrova.connector.api.metadata.ManagedScalarInput.Selected() {
+            @Override public org.pangrova.connector.api.index.SnapshotDataFile file() { return inventory; }
+            @Override public org.pangrova.connector.api.index.ColumnValueReader.RowCursor open(
+                    byte[] bytes, List<String> columns) throws IOException {
+                if (bytes.length != inventory.sizeBytes() || !Sha256Digests.matchesSha256(bytes, data.sha256())
+                        || columns.isEmpty() || columns.stream().anyMatch(name -> original.schema().findField(name) == null)) {
+                    throw new IllegalArgumentException("Physical scalar input differs from its original file or fields");
+                }
+                return org.pangrova.connector.iceberg.fs.IcebergColumnProjection.read(
+                        new InMemoryInputFile(data.uri(), bytes), original.schema(), columns);
+            }
+        };
+    }
+
+    private static IcebergManagedSplit.Planned plan(SourceCatalogDeclaration catalog, SelectedTableRead selected,
             MetadataObject metadata, MetadataObject manifestList, MetadataObject manifest,
             MetadataReceipt data) throws IOException {
         if (!selected.deployment().equals(catalog.deployment()) || !selected.metadata().equals(metadata.receipt())

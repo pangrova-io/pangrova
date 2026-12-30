@@ -451,7 +451,8 @@ public final class CoordinatorBootstrap {
                 && metaDeployment.qualityResultProvider().isEmpty()) {
             throw new IllegalStateException("Scheduled governance requires a dedicated QualityResultProvider");
         }
-        if (config.indexingEnabled() && generation().flatMap(GenerationServices::indexes).isEmpty()
+        if (config.indexingEnabled() && !config.role().isMaintenance()
+                && generation().flatMap(GenerationServices::indexes).isEmpty()
                 || (config.ddlLeaderRoutingEnabled() && !config.role().isMaintenance())) {
             throw new IllegalStateException(
                     "Meta query serving excludes dedicated control and storage jobs");
@@ -500,6 +501,10 @@ public final class CoordinatorBootstrap {
         metaRuntime = openMetaRuntime(meta);
         ha = new HighAvailabilityBootstrap(config, executionAuthority, metaRuntime, observability.metricsProvider());
         startCatalogs(meta);
+        if (config.indexingEnabled() && config.role().isMaintenance()) {
+            moduleBootstrap.startMetaScalar(config, metadataBootstrap.catalogRegistry(), metaCatalogProjection,
+                    observability.metricsProvider());
+        }
         generation().ifPresent(generation -> {
             generation.indexes().ifPresent(stores -> startRoleIndexing(generation, stores));
         });

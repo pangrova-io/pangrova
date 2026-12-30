@@ -50,12 +50,35 @@ pub enum Phase {
     Drained,
 }
 
+/// A receipt for the complete signed native roster, not a bucket default or a new write.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Coverage {
+    pub roster: [u8; 32],
+    pub through: InstantValue,
+}
+impl Coverage {
+    pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
+        require_hash(&self.roster)?;
+        self.through.validate()?;
+        p.extend(self.roster);
+        self.through.append(p);
+        Ok(())
+    }
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        Ok(Self {
+            roster: hash(r)?,
+            through: InstantValue::read(r)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Pin {
     pub id: Id,
     pub owner: Owner,
     pub source: Source,
     pub phase: Phase,
+    pub coverage: Option<Coverage>,
 }
 impl Pin {
     pub fn key(&self, g: u64) -> Result<Vec<u8>> {
@@ -70,6 +93,12 @@ impl Pin {
             Phase::Held => 2,
             Phase::Drained => 3,
         });
+        if let Some(proof) = &self.coverage {
+            if self.phase == Phase::Reserved {
+                return Err(CodecError::Inconsistent);
+            }
+            proof.append(p)?;
+        }
         Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
@@ -82,6 +111,11 @@ impl Pin {
                 2 => Phase::Held,
                 3 => Phase::Drained,
                 _ => return Err(CodecError::Kind),
+            },
+            coverage: if r.rest.is_empty() {
+                None
+            } else {
+                Some(Coverage::read(r)?)
             },
         })
     }
@@ -122,6 +156,7 @@ mod tests {
                 directory_revision: 9,
             },
             phase: Phase::Reserved,
+            coverage: None,
         };
         let original = pin.key(7).unwrap();
         for phase in [Phase::Reserved, Phase::Held, Phase::Drained] {
@@ -135,6 +170,25 @@ mod tests {
             assert_eq!(*restored, pin);
             assert_eq!(restored.key(7).unwrap(), original);
         }
+        pin.coverage = Some(Coverage {
+            roster: [9; 32],
+            through: InstantValue {
+                epoch_second: 50,
+                nano: 22,
+            },
+        });
+        let bytes = SourceCell::IndexPin(Box::new(pin.clone()))
+            .encode(12)
+            .unwrap();
+        let (_, SourceCell::IndexPin(restored)) = SourceCell::decode(&bytes).unwrap() else {
+            panic!()
+        };
+        assert_eq!(*restored, pin);
+        pin.phase = Phase::Reserved;
+        assert!(SourceCell::IndexPin(Box::new(pin.clone()))
+            .encode(12)
+            .is_err());
+        pin.phase = Phase::Drained;
         pin.owner.attempt = "attempt-two".into();
         assert_ne!(pin.key(7).unwrap(), original);
         pin.source.authorization_revision = 0;

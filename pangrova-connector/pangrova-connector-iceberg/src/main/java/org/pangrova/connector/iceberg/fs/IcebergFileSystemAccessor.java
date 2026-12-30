@@ -51,7 +51,8 @@ public final class IcebergFileSystemAccessor implements FileSystemAccessor, org.
                 return java.util.Optional.empty();
             }
             var original = new Path(originalRoot).getFileSystem(hadoop.getConf());
-            if (!(original instanceof org.apache.hadoop.fs.LocalFileSystem)
+            if (!(original instanceof org.apache.hadoop.fs.LocalFileSystem
+                    || original instanceof org.apache.hadoop.fs.RawLocalFileSystem)
                     || !"file".equals(original.getUri().getScheme())) return java.util.Optional.empty();
             requireNoLinks(root);
             return java.util.Optional.of(new IcebergFileSystemAccessor(fileIO, root));
@@ -83,8 +84,35 @@ public final class IcebergFileSystemAccessor implements FileSystemAccessor, org.
 
     @Override
     public OutputStream openOutputStream(String path) throws IOException {
-        OutputFile outputFile = fileIO.newOutputFile(checked(path));
-        return createOnlyRoot == null ? outputFile.createOrOverwrite() : outputFile.create();
+        if (createOnlyRoot == null) {
+            OutputFile outputFile = fileIO.newOutputFile(path);
+            return outputFile.createOrOverwrite();
+        }
+        // The original filesystem was positively qualified as local. CREATE_NEW must be a single
+        // native creation, not Hadoop's existence check followed by opening a file for overwrite.
+        var file = java.nio.file.Path.of(java.net.URI.create(checked(path)));
+        var parent = file.getParent();
+        java.nio.file.Files.createDirectories(parent);
+        requireNoLinks(parent);
+        var channel = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.CREATE_NEW,
+                java.nio.file.StandardOpenOption.WRITE, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        return new java.io.FilterOutputStream(java.nio.channels.Channels.newOutputStream(channel)) {
+            private boolean settled;
+            @Override public void write(byte[] bytes, int offset, int length) throws IOException {
+                out.write(bytes, offset, length);
+            }
+            @Override public void close() throws IOException {
+                if (settled) return;
+                settled = true;
+                try (channel) { channel.force(true); }
+                for (var directory = parent; directory != null && directory.startsWith(createOnlyRoot);
+                        directory = directory.getParent()) {
+                    try (var entry = java.nio.channels.FileChannel.open(directory, java.nio.file.StandardOpenOption.READ)) {
+                        entry.force(true);
+                    }
+                }
+            }
+        };
     }
 
     @Override

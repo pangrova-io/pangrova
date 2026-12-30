@@ -90,6 +90,18 @@ public final class IndexBuildClient {
         return mutate(enrollment, index, generation, attempt.toString(), 8, new byte[0], deadline, budget);
     }
 
+    /** The exact signed input roster is protected through the minimum independently verified provider horizon. */
+    public Result confirmCoveredPin(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,
+            String signedRoster, Instant through, Instant deadline, MetaCallDeadline budget) {
+        if (through.isBefore(deadline)) throw invalid("Insufficient original source coverage");
+        var proof = encode(out -> {
+            out.write(SourceCatalogIntentCodec.digestBytes(signedRoster));
+            out.writeLong(through.getEpochSecond());
+            out.writeInt(through.getNano());
+        });
+        return mutate(enrollment, index, generation, attempt.toString(), 10, proof, deadline, budget);
+    }
+
     public Result drainPin(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,
             Instant deadline, MetaCallDeadline budget) {
         return mutate(enrollment, index, generation, attempt.toString(), 9, new byte[0], deadline, budget);

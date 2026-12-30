@@ -252,6 +252,44 @@ class IcebergManagedDeclarationTest {
             java.util.Set.of("tenant-a"), new IcebergConnectorFactory().storageContract());
 
     @Test
+    void scalarSourceReadsActualParquetRowsOnlyFromItsOriginalSignedObject() throws Exception {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+        try (var catalog = new InMemoryCatalog()) {
+            catalog.initialize("lake", Map.of("warehouse", "s3://bucket/lake"));
+            catalog.createNamespace(Namespace.of("sales"));
+            var table = (BaseTable) catalog.createTable(TableIdentifier.of("sales", "orders"), schema,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+            var file = appendStatisticsFile(table, "original", -7L, 9_007_199_254_740_993L);
+            var current = table.operations().current();
+            var metadata = read(table, current.metadataFileLocation());
+            var snap = table.currentSnapshot();
+            var binding = decoder.bind(TABLE, UUID.fromString(current.uuid()), table.location(), snap.snapshotId(), FIELDS, metadata);
+            var selected = new SelectedTableRead("tenant-a", "lake-owner", 1, CATALOG.deployment(),
+                    new QualifiedTableName("lake", "sales", "orders"), binding.schemaIdentity().orElseThrow().tableIdentity(),
+                    2, snap.snapshotId(), Sha256Digests.sha256Hex("head"), metadata.receipt());
+            var list = read(table, snap.manifestListLocation());
+            var manifest = read(table, snap.allManifests(table.io()).get(0).path());
+            var data = read(table, file.location());
+            var sdk = (org.pangrova.connector.api.metadata.ManagedScalarInput) decoder;
+            var scalar = sdk.selectScalar(CATALOG, selected, binding, metadata, list, manifest, data.receipt());
+            assertThat(scalar.file().rowCount()).isEqualTo(2);
+            var rows = scalar.open(data.bytes(), List.of("id"));
+            try (rows) {
+                assertThat(rows.next()).containsExactly(-7L);
+                assertThat(rows.next()).containsExactly(9_007_199_254_740_993L);
+                assertThat(rows.hasNext()).isFalse();
+            }
+            assertThat(rows.isDrained()).isTrue();
+            var bad = data.bytes();
+            bad[0] ^= 1;
+            assertThatThrownBy(() -> scalar.open(bad, List.of("id"))).isInstanceOf(IllegalArgumentException.class);
+            var replaced = object(metadata.receipt().uri(), "replaced", metadata.bytes());
+            assertThatThrownBy(() -> sdk.selectScalar(CATALOG, selected, binding, replaced, list, manifest, data.receipt()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void bindsOneCompleteParquetSplitAndRejectsMembershipSubstitution() throws Exception {
         var original = original();
         var selected = decoder.bind(TABLE, original.uuid(), original.root(), original.snapshot(), FIELDS,

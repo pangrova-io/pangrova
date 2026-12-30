@@ -19,14 +19,18 @@ import java.util.List;
 import java.util.NoSuchElementException;
 
 /** Shared scalar-file projection preserving the declared key order and stable field IDs. */
-final class IcebergColumnProjection {
+public final class IcebergColumnProjection {
     private IcebergColumnProjection() {}
 
     static RowCursor read(
             FileIO fileIO, Schema tableSchema, String dataFilePath, List<String> columnNames) throws IOException {
+        return read(fileIO.newInputFile(dataFilePath), tableSchema, columnNames);
+    }
+
+    /** Decode rows from the supplied immutable file; this method cannot reopen storage by name. */
+    public static RowCursor read(InputFile inputFile, Schema tableSchema, List<String> columnNames) throws IOException {
         Schema projectedSchema = tableSchema.select(columnNames);
         List<int[]> slots = columnNames.stream().map(name -> projectedSlots(projectedSchema, name)).toList();
-        InputFile inputFile = fileIO.newInputFile(dataFilePath);
 
         CloseableIterable<Record> records = Parquet.read(inputFile)
                 .project(projectedSchema)

@@ -26,7 +26,9 @@ import java.util.Map;
 final class IcebergManagedSplit {
     private IcebergManagedSplit() {}
 
-    static ConnectorSplit plan(SourceCatalogDeclaration catalog, SchemaTableName name, TableMetadata original,
+    record Planned(ConnectorSplit split, org.pangrova.connector.api.index.SnapshotDataFile file) {}
+
+    static Planned plan(SourceCatalogDeclaration catalog, SchemaTableName name, TableMetadata original,
             MetadataObject metadata, MetadataObject manifestList, MetadataObject manifest, MetadataReceipt data)
             throws IOException {
         var factory = new IcebergConnectorFactory();
@@ -82,7 +84,7 @@ final class IcebergManagedSplit {
         }
     }
 
-    private static ConnectorSplit planFile(SourceCatalogDeclaration catalog, BaseTable table, String qualified,
+    private static Planned planFile(SourceCatalogDeclaration catalog, BaseTable table, String qualified,
             MetadataReceipt data) throws IOException {
         long snapshot = table.currentSnapshot().snapshotId();
         if (table.schemas().size() != 1 || !IcebergRetainedFileScan.retainedMappings(table, table.schema()).isEmpty()) {
@@ -101,8 +103,11 @@ final class IcebergManagedSplit {
             var split = converter.convert(task, qualified, IcebergTableHandle.READ_MODE_FULL,
                     snapshot, 0, 0, table.schema(), List.of());
             var bound = split.toDataSplit().toBuilder().setCatalog(IcebergRetainedFileScan.retainedBinding(catalog));
-            return new IcebergRetainedFileScan.SelectedSplit(split, ExactSourceReadContract.attachIceberg(
+            var exact = new IcebergRetainedFileScan.SelectedSplit(split, ExactSourceReadContract.attachIceberg(
                     bound.build(), data.revision(), table.location()));
+            return new Planned(exact, new org.pangrova.connector.api.index.SnapshotDataFile(
+                    task.file().location(), task.file().recordCount(), task.file().fileSizeInBytes(),
+                    task.file().format().name().toLowerCase(java.util.Locale.ROOT)));
         }
     }
 }

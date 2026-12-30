@@ -70,12 +70,16 @@ pub(in crate::source) fn authorize(
             return Ok(None);
         }
         let pin = match &i.action {
-            Action::ReservePin(source) => Some(source.clone()),
-            Action::HoldPin | Action::Reserve(_) | Action::Seal(_) | Action::Heartbeat => {
+            Action::ReservePin(source) => Some((source.clone(), None)),
+            Action::HoldPin
+            | Action::CoverPin(_)
+            | Action::Reserve(_)
+            | Action::Seal(_)
+            | Action::Heartbeat => {
                 let key = indexing::pin::key(selected.generation, &i.id, &i.owner).map_err(err)?;
                 match selected.source(key)? {
                     Some(SourceCell::IndexPin(pin)) if pin.id == i.id && pin.owner == i.owner => {
-                        let phase = if i.action == Action::HoldPin {
+                        let phase = if matches!(&i.action, Action::HoldPin | Action::CoverPin(_)) {
                             indexing::pin::Phase::Reserved
                         } else {
                             indexing::pin::Phase::Held
@@ -83,7 +87,11 @@ pub(in crate::source) fn authorize(
                         if pin.phase != phase {
                             return Ok(None);
                         }
-                        Some(pin.source)
+                        let coverage = match &i.action {
+                            Action::CoverPin(proof) => Some(proof.clone()),
+                            _ => pin.coverage,
+                        };
+                        Some((pin.source, coverage))
                     }
                     None if i.action == Action::Heartbeat => None,
                     _ => return Ok(None),
@@ -91,7 +99,7 @@ pub(in crate::source) fn authorize(
             }
             _ => None,
         };
-        if let Some(source) = pin {
+        if let Some((source, coverage)) = pin {
             if directory.revision != source.directory_revision
                 || current.catalog_revision != source.catalog_revision
                 || !directory.rows.iter().any(|r| {
@@ -102,7 +110,7 @@ pub(in crate::source) fn authorize(
             {
                 return Ok(None);
             }
-            let Some(expires) = super::index_publication::authorized_source(
+            let Some((expires, roster)) = super::index_publication::authorized_source(
                 selected,
                 &build,
                 source.authorization_revision,
@@ -114,7 +122,17 @@ pub(in crate::source) fn authorize(
             else {
                 return Ok(None);
             };
+            if !matches!(&i.action, Action::ReservePin(_)) && roster.is_some() != coverage.is_some()
+            {
+                return Ok(None);
+            }
             valid_through = expires;
+            if let Some(proof) = coverage {
+                if Some(proof.roster) != roster || proof.through <= now {
+                    return Ok(None);
+                }
+                valid_through = valid_through.min(proof.through);
+            }
         }
     }
     Ok((!selected.exhausted).then_some((
@@ -239,11 +257,19 @@ fn pin(
             owner: i.owner.clone(),
             source: source.clone(),
             phase: Phase::Reserved,
+            coverage: None,
         },
         (Action::HoldPin, Some(SourceCell::IndexPin(mut row)))
             if row.id == i.id && row.owner == i.owner && row.phase == Phase::Reserved =>
         {
             row.phase = Phase::Held;
+            *row
+        }
+        (Action::CoverPin(proof), Some(SourceCell::IndexPin(mut row)))
+            if row.id == i.id && row.owner == i.owner && row.phase == Phase::Reserved =>
+        {
+            row.phase = Phase::Held;
+            row.coverage = Some(proof.clone());
             *row
         }
         (Action::DrainPin, Some(SourceCell::IndexPin(mut row)))
@@ -283,6 +309,7 @@ impl Transition<'_> {
             | Action::Seal(_)
             | Action::ReservePin(_)
             | Action::HoldPin
+            | Action::CoverPin(_)
             | Action::DrainPin => {
                 let write = if matches!(&i.action, Action::Reserve(_) | Action::Seal(_)) {
                     artifact(selected, &mut build, i, revision, cmd.observed_at)?

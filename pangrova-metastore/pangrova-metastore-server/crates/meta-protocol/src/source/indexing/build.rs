@@ -190,6 +190,7 @@ pub enum Action {
     Seal(Mapping),
     ReservePin(super::pin::Source),
     HoldPin,
+    CoverPin(super::pin::Coverage),
     DrainPin,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,6 +226,7 @@ impl Intent {
             Action::ReservePin(_) => 7,
             Action::HoldPin => 8,
             Action::DrainPin => 9,
+            Action::CoverPin(_) => 10,
         });
         if self.nonce == [0; 16] {
             return Err(CodecError::Bounds);
@@ -234,6 +236,7 @@ impl Intent {
             Action::Reserve(slot) => slot.append(p)?,
             Action::Seal(mapping) => mapping.append(p)?,
             Action::ReservePin(source) => source.append(p)?,
+            Action::CoverPin(proof) => proof.append(p)?,
             _ => (),
         }
         Ok(())
@@ -253,6 +256,7 @@ impl Intent {
             7 => Action::ReservePin(super::pin::Source::read(r)?),
             8 => Action::HoldPin,
             9 => Action::DrainPin,
+            10 => Action::CoverPin(super::pin::Coverage::read(r)?),
             _ => return Err(CodecError::Kind),
         };
         Ok(Self {

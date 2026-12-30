@@ -4,7 +4,6 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
-import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.indexing.ddl.ManagedIndexDeclarations;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
@@ -67,8 +66,9 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         var definition = new Definition(statement.indexName(), shape.type().getStableId(), shape.columns(),
                 shape.properties(), source.input().snapshot());
         UUID id = UUID.randomUUID();
+        var build = prepareScalar(selected, definition, source);
         commit(context, selected, id, 0, Optional.of(definition), source.input().expiresAt());
-        submitScalar(context, selected, id, 0, definition, source);
+        build.ifPresent(value -> submitScalar(selected, id, 0, definition, value));
         return selected.createResult(id, IndexState.BUILDING);
     }
 
@@ -86,16 +86,27 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         var next = new Definition(previous.name(), previous.type(), previous.columns(),
                 previous.properties(), source.input().snapshot());
         int generation = Math.incrementExact(row.generation());
+        var build = prepareScalar(selected, next, source);
         commit(context, selected, row.id(), generation, Optional.of(next), source.input().expiresAt());
-        submitScalar(context, selected, row.id(), generation, next, source);
+        build.ifPresent(value -> submitScalar(selected, row.id(), generation, next, value));
         return selected.createResult(row.id(), IndexState.BUILDING);
     }
 
-    private void submitScalar(StatementExecutionContext context, Selection selected, UUID id, int generation,
-            Definition definition, Source source) {
-        if (IndexType.fromStableId(definition.type()).requiresNativeArtifact()) return;
-        var buildersHere = builders.get();
-        if (buildersHere.isEmpty() || !source.wholeReadable()) return;
+    private record PreparedScalar(MetaScalarBuildService service, MetaScalarOriginal original,
+            org.pangrova.connector.api.index.FileSystemAccessor output) {}
+
+    /** Open no writer until all immutable metadata preflight has succeeded and CREATE actually committed. */
+    private Optional<PreparedScalar> prepareScalar(Selection selected, Definition definition, Source source) {
+        if (IndexType.fromStableId(definition.type()).requiresNativeArtifact() || !source.wholeReadable()) return Optional.empty();
+        return builders.get().flatMap(installed -> installed.output().flatMap(output -> {
+            var catalog = projection.getCatalogDescriptor(selected.table().catalog()).filter(selected.catalog()::matches)
+                    .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaIndexDeclarations::denied);
+            return MetaScalarOriginal.select(selected.access(), selected.directory(), catalog, selected.table(), secrets,
+                    source.selection(), source.input()).map(original -> new PreparedScalar(installed, original, output));
+        }));
+    }
+
+    private void submitScalar(Selection selected, UUID id, int generation, Definition definition, PreparedScalar prepared) {
         var access = selected.access();
         var view = selected.client().read(selected.directory().scope(), access.deadline(), access.workflow());
         if (view instanceof IndexAuthorityClient.Refused refusal) throw rejected(refusal.reason());
@@ -106,12 +117,9 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                 && r.definition().equals(definition)).findFirst().orElseThrow(() ->
                         new CatalogBackendException("Index generation superseded before build"));
         if (row.activeRevision().isPresent()) return;
-        var installed = buildersHere.orElseThrow();
-        var scoped = installed.accessors(SessionContextConverter.toConnectorSession(
-                context.session(), selected.table().catalog(), selected.table().schema()), selected.catalog());
         var snapshot = new Selection(access, selected.catalog(), selected.table(), selected.client(), current);
-        new MetaScalarBuild(access.runtime(), installed.builder(), installed.root()).submit(snapshot.descriptor(row),
-                current, source.selection(), scoped, access.deadline(), access.workflow());
+        new MetaScalarBuild(access.runtime(), prepared.service().builder()).submit(snapshot.descriptor(row), current,
+                prepared.original(), prepared.output(), access.deadline(), access.workflow());
     }
 
     private StatementResult drop(DropIndexStatement statement, StatementExecutionContext context) {

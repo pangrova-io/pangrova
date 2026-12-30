@@ -62,7 +62,7 @@ pub(in crate::source) fn authorize(
     {
         return Ok(None);
     }
-    let Some(expires) = authorized_source(
+    let Some((mut expires, roster)) = authorized_source(
         selected,
         &b,
         i.authorization_revision,
@@ -74,6 +74,19 @@ pub(in crate::source) fn authorize(
     else {
         return Ok(None);
     };
+    if let Some(SourceCell::IndexPin(pin)) =
+        selected.source(indexing::pin::key(g, &i.id, &i.owner).map_err(err)?)?
+    {
+        if pin.coverage.is_some() != roster.is_some() {
+            return Ok(None);
+        }
+        if let Some(proof) = pin.coverage {
+            if roster != Some(proof.roster) || proof.through <= now {
+                return Ok(None);
+            }
+            expires = expires.min(proof.through);
+        }
+    }
     Ok((!selected.exhausted).then_some((
         SourceAuthorization {
             expires_at: Some(expires),
@@ -90,7 +103,7 @@ pub(super) fn authorized_source(
     physical: &[u8; 32],
     until: InstantValue,
     now: InstantValue,
-) -> io::Result<Option<InstantValue>> {
+) -> io::Result<Option<(InstantValue, Option<[u8; 32]>)>> {
     let t = &b.target;
     let request = IcebergInputRequest {
         tenant: t.tenant.clone(),
@@ -137,7 +150,15 @@ pub(super) fn authorized_source(
     {
         return Ok(None);
     }
-    Ok((!selected.exhausted).then_some(until.min(input.valid_through)))
+    let roster = if input.provenance
+        == meta_protocol::managed::iceberg::IcebergInputProvenance::SignedMetadata
+        && !input.policy.members.is_empty()
+    {
+        Some(input.policy.roster_sha256().map_err(err)?)
+    } else {
+        None
+    };
+    Ok((!selected.exhausted).then_some((until.min(input.valid_through), roster)))
 }
 
 impl Transition<'_> {
