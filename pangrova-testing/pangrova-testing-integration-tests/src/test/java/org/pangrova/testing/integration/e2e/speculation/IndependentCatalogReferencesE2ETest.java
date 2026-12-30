@@ -1,8 +1,11 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryInputFile;
+import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
@@ -29,6 +32,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS;
@@ -199,13 +203,11 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
 
     @Test
     void independentReferenceDdlPreservesObservedAndLinkedIcebergHistory() throws Exception {
-        try (var processes = new IndependentLocalProcesses(); var sdk = new org.apache.iceberg.jdbc.JdbcCatalog()) {
+        try (var processes = new IndependentLocalProcesses(); var sdk = new JdbcCatalog()) {
             processes.enforceExternalOwnership();
             processes.startCoordinatorAndFirstWorker();
             processes.createSourceCatalog();
-            sdk.initialize("spec_catalog", java.util.Map.of("uri", processes.hostJdbcUrl(), "jdbc.user", "pangrova",
-                    "jdbc.password", "pangrova_test", "jdbc.schema-version", "V1",
-                    "warehouse", processes.warehouse().toString()));
+            initializeExternalCatalog(sdk, processes);
             var name = org.apache.iceberg.catalog.TableIdentifier.of("default", "foreign_history");
             var table = sdk.createTable(name, new org.apache.iceberg.Schema(
                     org.apache.iceberg.types.Types.NestedField.optional(1, "id",
@@ -259,20 +261,30 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
         }
     }
 
+    private static void initializeExternalCatalog(JdbcCatalog sdk, IndependentLocalProcesses processes) {
+        sdk.initialize("spec_catalog", Map.of("uri", processes.hostJdbcUrl(), "jdbc.user", "pangrova",
+                "jdbc.password", "pangrova_test", "jdbc.schema-version", "V1",
+                "warehouse", processes.warehouse().toString()));
+    }
+
     private static TableMetadata metadata(IndependentLocalProcesses processes) throws Exception {
-        try (var db = processes.metadataDataSource().getConnection();
-             var statement = db.createStatement();
-             var rows = statement.executeQuery("SELECT metadata_location FROM iceberg_tables "
-                     + "WHERE table_namespace='default' AND table_name='version_probe'")) {
-            assertThat(rows.next()).isTrue();
-            String location = rows.getString(1);
-            assertThat(rows.next()).isFalse();
+        // This fixture explicitly registers an external JDBC catalog. Its native SDK, not
+        // the internal MetaServer or a query against the catalog's private SQL tables, owns this pointer.
+        try (var sdk = new JdbcCatalog()) {
+            initializeExternalCatalog(sdk, processes);
+            var table = sdk.loadTable(TableIdentifier.of("default", "version_probe"));
+            var head = ((HasTableOperations) table).operations().current();
+            String location = head.metadataFileLocation();
             Path file = location.startsWith("file:") ? Path.of(URI.create(location)) : Path.of(location);
-            assertThat(file.toRealPath().startsWith(processes.warehouse().toRealPath())).isTrue();
-            byte[] bytes = Files.readAllBytes(file);
+            Path original = file.toRealPath();
+            assertThat(original.startsWith(processes.warehouse().toRealPath())).isTrue();
+            byte[] bytes = Files.readAllBytes(original);
             LoggerFactory.getLogger(IndependentCatalogReferencesE2ETest.class)
                     .info("Iceberg metadata sha256={}", Sha256Digests.sha256Hex(bytes));
-            return TableMetadataParser.read(new InMemoryInputFile(location, bytes));
+            var metadata = TableMetadataParser.read(new InMemoryInputFile(location, bytes));
+            assertThat(metadata.uuid()).isEqualTo(head.uuid());
+            assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(head.currentSnapshot().snapshotId());
+            return metadata;
         }
     }
 
