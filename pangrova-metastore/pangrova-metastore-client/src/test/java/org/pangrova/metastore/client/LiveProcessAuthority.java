@@ -688,7 +688,8 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     : journal.readQueryHistory(session, subject, id, actor, storage, objectReader, end, workflow);
             if (!(selected instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted)) {
                 replies.writeBoolean(false);
-                replies.writeUTF(selected.getClass().getSimpleName());
+                replies.writeUTF(write && selected instanceof QueryJournalAuthorityClient.RetainedCondition condition
+                        ? condition.condition().name() : selected.getClass().getSimpleName());
                 return;
             }
             var result = storage.redeemAcceptedFrame(accepted, objectReader, end, workflow);
@@ -703,8 +704,13 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 throw new IOException("Unexpected query journal identity");
             }
             if (write) {
-                if (audit || record.terminal().isEmpty()) throw new IOException("Expected retained write history");
-                var originals = frame.committedWriteOriginals(workflow).orElseThrow();
+                var committed = frame.committedWriteOriginals(workflow);
+                if (audit || record.terminal().isEmpty() || committed.isEmpty()) {
+                    replies.writeBoolean(false);
+                    replies.writeUTF("NO_COMMITTED_TERMINAL_RECEIPT");
+                    return;
+                }
+                var originals = committed.orElseThrow();
                 var policy = frame.observation().getProviderPolicy();
                 var original = originals.redo();
                 var ref = original.reference();
@@ -720,6 +726,11 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 replies.writeUTF(owner.coordinatorIncarnation());
                 replies.writeLong(owner.originalFence());
                 replies.writeUTF(originals.receipt().commitFingerprint());
+                var head = originals.receipt().committedSourceHead();
+                replies.writeInt(head.sourceKind().getNumber());
+                replies.writeUTF(head.table().toString());
+                replies.writeLong(head.expectedRevision());
+                replies.writeLong(head.committedRevision());
                 replies.writeInt(original.canonicalEvent().size());
                 original.canonicalEvent().writeTo(replies);
                 replies.writeUTF(version.provider().name());

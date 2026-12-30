@@ -29,6 +29,11 @@ record IndependentStageAuthority(IndependentLocalProcesses processes, ProcessMet
         return destination;
     }
 
+    java.util.Optional<ProcessMetaAuthority.OriginalWriteReceipt> originalWriteReceipt(String executionId)
+            throws IOException {
+        return meta.originalWriteReceipt(coordinator, executionId);
+    }
+
     void reviewerCatalog() throws SQLException {
         grant("ALL", "CATALOG spec_catalog", "spec_target_insert");
     }

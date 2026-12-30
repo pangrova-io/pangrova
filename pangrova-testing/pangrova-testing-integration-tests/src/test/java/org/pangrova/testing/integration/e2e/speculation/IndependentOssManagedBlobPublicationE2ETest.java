@@ -9,7 +9,6 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -85,7 +84,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 Files.delete(directory.resolve("genesis-definition-only"));
                 processes.enrollBlobExtentFixture(genesis.cohort(), workspace.resolve("original-oss-genesis.json"));
                 var first = readExtentContinuationReceipt(processes, directory);
-                verifyOriginal(processes.metadataDataSource(), first, wire, 1);
+                verifyOriginal(processes, processes.metadataDataSource(), first, wire, 1);
                 requireOssExtentProfile(processes.metadataDataSource(), first.fingerprint(), null);
                 IndependentLancePartitionDatasetE2ETest.requireDirectGenesisFixture(
                         processes.metadataDataSource(), first.fingerprint());
@@ -101,14 +100,14 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 processes.enrollOrdinaryWorkers();
                 var second = readExtentContinuationReceipt(processes, directory);
                 requireOssExtentRead(processes, wire, first.fingerprint(), 1, 0);
-                verifyOriginal(processes.metadataDataSource(), second, wire, 2);
+                verifyOriginal(processes, processes.metadataDataSource(), second, wire, 2);
                 requireOssExtentProfile(processes.metadataDataSource(), second.fingerprint(), first.fingerprint());
                 requireOssExtentRead(processes, wire, second.fingerprint(), 2, 0);
                 requireOssExtentRead(processes, wire, second.fingerprint(), 2, 1);
                 prepareExtentContinuation(directory, second.fingerprint(), 2, true);
                 processes.enrollOrdinaryWorkers();
                 var third = readExtentContinuationReceipt(processes, directory);
-                verifyOriginal(processes.metadataDataSource(), third, wire, 3);
+                verifyOriginal(processes, processes.metadataDataSource(), third, wire, 3);
                 requireOssExtentProfile(processes.metadataDataSource(), third.fingerprint(), second.fingerprint());
                 verifyHeldMedia(processes, processes.metadataDataSource(),
                         new ManagedBlobQualificationMain.OssHeldGenerations(first, second, third), wire);
@@ -614,11 +613,19 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 .mapToLong(OssVersionedObjectFixture.Request::bytes).sum());
     }
 
-    private static void verifyOriginal(DataSource db, ManagedBlobQualificationMain.InitialOss initial,
+    private static void verifyOriginal(IndependentLocalProcesses processes, DataSource db,
+            ManagedBlobQualificationMain.InitialOss initial,
             OssVersionedObjectFixture wire, long version) throws Exception {
-        var committed = new JdbcWriteCommitJournal(db).getReceipt(initial.executionId()).orElseThrow();
+        var original = OriginalBlobAdmissionEvidence.read(processes, initial.executionId());
+        var committed = original.receipt();
         assertThat(committed.state()).isEqualTo(WriteCommitState.COMMITTED);
-        assertThat(committed.publication().publishedVersion()).isEqualTo(version);
+        assertThat(committed.sourceKind())
+                .isEqualTo(org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT);
+        assertThat(committed.fingerprint()).isEqualTo(initial.fingerprint());
+        assertThat(committed.expectedHead()).isEqualTo(version);
+        assertThat(committed.committedHead()).isEqualTo(version + 1);
+        assertThat(original.base()).isEqualTo(version - 1);
+        assertThat(committed.table()).isEqualTo(processes.lance(CATALOG, "default", ManagedBlobQualificationMain.TABLE).table());
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT p.state,p.published_version,p.row_count,b.member_count,b.candidate_observation_bytes,
                     s.candidate_observation_sha256,producer.worker_endpoint AS producer,

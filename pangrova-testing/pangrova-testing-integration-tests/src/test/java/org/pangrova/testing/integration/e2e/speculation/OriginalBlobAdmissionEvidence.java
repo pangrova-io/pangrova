@@ -14,7 +14,7 @@ import java.util.concurrent.Executors;
 
 /** Reopen only the committed query's original admission under its current issuer and provider. */
 record OriginalBlobAdmissionEvidence(byte[] writeOutputBinding, byte[] authorizationScope,
-        String fingerprint, long base, String catalog, String table) {
+        String fingerprint, long base, String catalog, String table, ProcessMetaAuthority.OriginalWriteReceipt receipt) {
     static OriginalBlobAdmissionEvidence read(IndependentLocalProcesses processes, String id) throws IOException {
         var authority = processes.stageAuthority();
         return authority.meta().committed(authority.coordinator(), id);
@@ -27,6 +27,13 @@ record OriginalBlobAdmissionEvidence(byte[] writeOutputBinding, byte[] authoriza
         String incarnation = replies.readUTF();
         long fence = replies.readLong();
         String fingerprint = replies.readUTF();
+        var kind = org.pangrova.protocol.meta.v1.SourceIntentKind.forNumber(replies.readInt());
+        var table = java.util.UUID.fromString(replies.readUTF());
+        long expected = replies.readLong();
+        long committed = replies.readLong();
+        if (kind == null || expected <= 0 || committed <= 0) throw new IOException("Invalid original source CAS");
+        var receipt = new ProcessMetaAuthority.OriginalWriteReceipt(execution, fingerprint,
+                org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED, kind, table, expected, committed);
         int length = replies.readInt();
         if (length <= 0 || length > 1024 * 1024) throw new IOException("Invalid event length");
         byte[] header = replies.readNBytes(length);
@@ -53,7 +60,7 @@ record OriginalBlobAdmissionEvidence(byte[] writeOutputBinding, byte[] authoriza
                     || !ProcessSecurityAuthority.USER.equals(entry.principal())) throw new IOException("Wrong subject");
             return new OriginalBlobAdmissionEvidence(entry.writeOutputBinding(),
                     entry.authorizationReceipt().authorizationScope(), entry.commitFingerprint(),
-                    entry.baseSnapshotId(), entry.catalogName(), entry.tableName());
+                    entry.baseSnapshotId(), entry.catalogName(), entry.tableName(), receipt);
         } finally {
             cancellation.shutdownNow();
         }

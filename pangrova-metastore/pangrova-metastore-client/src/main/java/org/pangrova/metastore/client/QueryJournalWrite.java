@@ -135,6 +135,13 @@ public final class QueryJournalWrite {
         }
     }
 
+    /** Historical source CAS, as committed at this query's verified journal observation, not today's table head. */
+    public record Head(SourceIntentKind sourceKind, UUID table, long expectedRevision, long committedRevision) {}
+
+    public Head committedSourceHead() {
+        return new Head(kind, table, expectedHead, committedHead);
+    }
+
     public String commitFingerprint() {
         return fingerprint;
     }

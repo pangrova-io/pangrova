@@ -489,7 +489,22 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return new Shuffle(fence, event, evidence);
     }
 
+    record OriginalWriteReceipt(String executionId, String fingerprint,
+            org.pangrova.persistence.query.api.enums.WriteCommitState state,
+            org.pangrova.protocol.meta.v1.SourceIntentKind sourceKind, java.util.UUID table,
+            long expectedHead, long committedHead) {}
+
+    synchronized java.util.Optional<OriginalWriteReceipt> originalWriteReceipt(String coordinator, String id)
+            throws IOException {
+        return historicalWrite(coordinator, id).map(OriginalBlobAdmissionEvidence::receipt);
+    }
+
     synchronized OriginalBlobAdmissionEvidence committed(String coordinator, String id) throws IOException {
+        return historicalWrite(coordinator, id).orElseThrow(() -> new IOException("No original write for query " + id));
+    }
+
+    private java.util.Optional<OriginalBlobAdmissionEvidence> historicalWrite(String coordinator, String id)
+            throws IOException {
         commands.write(33);
         commands.writeUTF(coordinator);
         commands.writeUTF(ProcessSecurityAuthority.TENANT);
@@ -498,7 +513,11 @@ final class ProcessMetaAuthority implements AutoCloseable {
         commands.writeBoolean(false);
         commands.flush();
         response();
-        if (!replies.readBoolean()) throw new IOException("Write admission unavailable: " + replies.readUTF());
+        if (!replies.readBoolean()) {
+            var reason = replies.readUTF();
+            if (reason.equals("QUERY_JOURNAL_RETAINED_ABSENT")) return java.util.Optional.empty();
+            throw new IOException("Write admission unavailable: " + reason);
+        }
         OriginalBlobAdmissionEvidence original = null;
         try (var trust = objects.trustSdkInIsolatedJvm()) {
             original = OriginalBlobAdmissionEvidence.receive(queryJournal, id, replies);
@@ -508,7 +527,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
         }
         response();
         if (!replies.readBoolean()) throw new IOException("Write custody expired");
-        return original;
+        return java.util.Optional.of(original);
     }
 
     record Admission(String queryId, String coordinator, String incarnation, long fence, java.util.UUID event,

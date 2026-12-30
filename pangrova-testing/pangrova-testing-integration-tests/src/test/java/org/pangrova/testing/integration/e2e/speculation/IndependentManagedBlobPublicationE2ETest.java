@@ -9,7 +9,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain;
@@ -431,24 +430,30 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         assertThat(referenced.executionId()).isNotEqualTo(appended.executionId());
         assertThat(referenced.fingerprint()).isNotEqualTo(appended.fingerprint());
         verifyRead(db, referenced, 1);
-        long originalData = verifyPublication(db, initial, s3, workers, 1, 0, null);
-        long currentData = verifyPublication(db, appended, s3, workers, 2, originalData, initial.fingerprint());
+        long originalData = verifyPublication(processes, db, initial, s3, workers, 1, 0, null);
+        long currentData = verifyPublication(processes, db, appended, s3, workers, 2, originalData, initial.fingerprint());
         assertThat(currentData).isGreaterThan(originalData);
-        long copiedData = verifyPublication(db, referenced, s3, workers, 3, currentData, appended.fingerprint());
+        long copiedData = verifyPublication(processes, db, referenced, s3, workers, 3, currentData, appended.fingerprint());
         assertThat(copiedData).isGreaterThan(currentData);
         verifyInheritedMembers(db, initial.fingerprint(), appended.fingerprint(), originalData);
         verifyInheritedMembers(db, appended.fingerprint(), referenced.fingerprint(), currentData);
         PublishedLanceSchemaOracle.verifyOriginalMediaHold(processes, appended.fingerprint(), referenced.executionId());
     }
 
-    private static long verifyPublication(DataSource db, ManagedBlobQualificationMain.Receipt receipt, S3Client s3,
+    private static long verifyPublication(IndependentLocalProcesses processes, DataSource db,
+            ManagedBlobQualificationMain.Receipt receipt, S3Client s3,
             Map<String, WorkerExecutionIdentity> registeredWorkers, int version, long priorData, String inherited)
             throws Exception {
-        var entry = new JdbcWriteCommitJournal(db).getReceipt(receipt.executionId()).orElseThrow();
+        var admission = OriginalBlobAdmissionEvidence.read(processes, receipt.executionId());
+        var entry = admission.receipt();
         assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
-        assertThat(entry.commitFingerprint()).isEqualTo(receipt.fingerprint());
-        assertThat(entry.publication().publishedVersion()).isEqualTo(version);
-        assertThat(entry.baseSnapshotId()).isEqualTo(version - 1);
+        assertThat(entry.sourceKind())
+                .isEqualTo(org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT);
+        assertThat(entry.fingerprint()).isEqualTo(receipt.fingerprint());
+        assertThat(entry.expectedHead()).isEqualTo(version);
+        assertThat(entry.committedHead()).isEqualTo(version + 1L);
+        assertThat(admission.base()).isEqualTo(version - 1L);
+        assertThat(entry.table()).isEqualTo(processes.lance(CATALOG, "default", TABLE).table());
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT h.visible_version,h.row_count AS current_rows,p.state,p.published_version,p.row_count,
                        p.inherited_membership,b.member_count,b.candidate_observation_bytes,
