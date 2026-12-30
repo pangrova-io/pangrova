@@ -15,6 +15,15 @@ use meta_protocol::{
     },
 };
 use std::io;
+pub(in crate::source) mod private_dataset;
+pub(in crate::source) mod private_enrollment;
+pub(in crate::source) mod private_writer;
+
+struct PrivateCut {
+    uuid: [u8; 16],
+    historical: CatalogDescriptor,
+}
+
 
 /// The elected worker and final write gate must use the same authorization and
 /// the same declaration checks. No name binding alone is an append permission.
@@ -83,6 +92,20 @@ pub(in crate::source) fn authorized(
     subject: &meta_protocol::source::acl::DirectRoleAssignments,
     purpose: PaimonSchemaPurpose,
 ) -> io::Result<Option<ManagedPaimonSchemaRead>> {
+    authorized_at(selected, catalog, tenant, privileges, namespace, table, subject, purpose, None)
+}
+
+fn authorized_at(
+    selected: &mut Selected<'_, '_>,
+    catalog: &CatalogDescriptor,
+    tenant: &str,
+    privileges: &ScopePrivileges<'_>,
+    namespace: &str,
+    table: &str,
+    subject: &meta_protocol::source::acl::DirectRoleAssignments,
+    purpose: PaimonSchemaPurpose,
+    held: Option<&PrivateCut>,
+) -> io::Result<Option<ManagedPaimonSchemaRead>> {
     // Name-only grants cannot follow a different table UUID into a reused name.
     let required: &[&str] = match purpose {
         PaimonSchemaPurpose::Read | PaimonSchemaPurpose::Dataset(_) | PaimonSchemaPurpose::Describe | PaimonSchemaPurpose::Publication { .. } => &["SELECT"],
@@ -109,7 +132,7 @@ pub(in crate::source) fn authorized(
         schema: namespace.to_owned(),
         table: table.to_owned(),
     };
-    let Some(mut value) = resolve(selected, catalog, &target, revision)? else {
+    let Some(mut value) = resolve_at(selected, catalog, &target, revision, held)? else {
         return Ok(None);
     };
     if let PaimonSchemaPurpose::Publication {
@@ -184,6 +207,16 @@ pub(in crate::source) fn resolve(
     table: &TableIdentity,
     authorization_revision: u64,
 ) -> io::Result<Option<ManagedPaimonSchemaRead>> {
+    resolve_at(selected, catalog, table, authorization_revision, None)
+}
+
+fn resolve_at(
+    selected: &mut Selected<'_, '_>,
+    catalog: &CatalogDescriptor,
+    table: &TableIdentity,
+    authorization_revision: u64,
+    held: Option<&PrivateCut>,
+) -> io::Result<Option<ManagedPaimonSchemaRead>> {
     if table.catalog != catalog.name
         || table.schema == VisibleNames::RESERVED
         || VisibleNames::reserved_table(&table.table)
@@ -201,9 +234,11 @@ pub(in crate::source) fn resolve(
     };
     let identity = declaration.identity();
     if declaration.table != *table
-        || identity
-            .require_catalog_projection(ManagedFormat::Paimon, catalog)
-            .is_err()
+        || match held {
+            None => identity.require_catalog_projection(ManagedFormat::Paimon, catalog).is_err(),
+            Some(owner) => owner.uuid != declaration.uuid || identity
+                .require_private_paimon_projection(catalog, &owner.historical).is_err(),
+        }
     {
         return Ok(None);
     }

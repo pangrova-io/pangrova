@@ -670,10 +670,11 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException("Retained event history requires its durable original mTLS read owner");
             }
         }
+        var privatePaimonCreation = new MetaPaimonPrivateCreation();
         var paimonSourceAuthority = java.util.Optional
                 .<org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority>of(
                         new MetaPaimonDatasets(metaRuntime, metaCatalogProjection, secretResolver,
-                                config.core().pluginDirectory()));
+                                config.core().pluginDirectory(), privatePaimonCreation));
         var result = new QueryBootstrap(config,
                 observability.tracingProvider(), observability.metricsProvider(),
                 security.accessControl(),
@@ -682,7 +683,10 @@ public final class CoordinatorBootstrap {
                 ha.haService(),
                 secretResolver, dataCatalog.stores(), paimonSourceAuthority,
                 releasePolicies, metaRuntime);
-        result.bindMetaBlobGenesis(nativeDatasetControl);
+        result.configurePaimonPrivateCreation(privatePaimonCreation);
+        result.bindMetaBlobGenesis(nativeDatasetControl, () -> new MetaSourceObjects(
+                java.util.Objects.requireNonNull(metaSourceFrameLocation,"Missing registered source frame policy"),
+                java.util.Objects.requireNonNull(metaSourceFrameAccessor,"Missing registered source frame reader")));
         var blobRoles = snapshotBlobReadRoles();
         if (blobRoles.flight() != null) {
             if (dataCatalog.stores() == null || ha.haService() == null) {

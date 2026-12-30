@@ -54,8 +54,26 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         Optional<PaimonOriginalSdkWriteDeployment> paimonRole,
         java.util.function.Supplier<org.pangrova.coordinator.scheduler.placement.WorkerSelector> workers,
         java.util.function.Supplier<org.pangrova.coordinator.file.importing.StageImportWriteAdmission> stages,
-        java.util.function.Supplier<MetaBlobGenesis> blobGenesis)
+        java.util.function.Supplier<MetaBlobGenesis> blobGenesis, MetaPaimonPrivateCreation privatePaimon, Optional<MetaIcebergNativeMembership> nativeProofReader)
         implements ManagedInsertAuthority {
+
+    MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
+            SecretResolver secrets, Optional<Path> pluginDirectory, Optional<IcebergOriginalSdkWriteDeployment> privateRole,
+            Optional<PaimonOriginalSdkWriteDeployment> paimonRole,
+            java.util.function.Supplier<org.pangrova.coordinator.scheduler.placement.WorkerSelector> workers,
+            java.util.function.Supplier<org.pangrova.coordinator.file.importing.StageImportWriteAdmission> stages,
+            java.util.function.Supplier<MetaBlobGenesis> blobGenesis,MetaPaimonPrivateCreation privatePaimon) {
+        this(catalogs,projection,secrets,pluginDirectory,privateRole,paimonRole,workers,stages,blobGenesis,privatePaimon,Optional.empty());
+    }
+    MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
+            SecretResolver secrets, Optional<Path> pluginDirectory, Optional<IcebergOriginalSdkWriteDeployment> privateRole,
+            Optional<PaimonOriginalSdkWriteDeployment> paimonRole,
+            java.util.function.Supplier<org.pangrova.coordinator.scheduler.placement.WorkerSelector> workers,
+            java.util.function.Supplier<org.pangrova.coordinator.file.importing.StageImportWriteAdmission> stages,
+            java.util.function.Supplier<MetaBlobGenesis> blobGenesis) {
+        this(catalogs, projection, secrets, pluginDirectory, privateRole, paimonRole, workers, stages, blobGenesis, null);
+    }
+
 
     record Original(Target target, Input input, SqlSessionAdmission admission, WriteAuthorizationReceipt authorization,
             String writeOutputSha256, String authorizationSha256) {}
@@ -241,6 +259,17 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
 
     private StatementLease open(QuerySession session, StatementAuthorityBinding admission, ConnectorSession connector,
             QualifiedTableName name) {
+        if (admission instanceof SqlSessionAdmission foreground && privatePaimon != null) {
+            var enrolled = privatePaimon.writer(foreground);
+            if (enrolled.isPresent()) {
+                var original = enrolled.orElseThrow();
+                original.requireWriter(foreground, name);
+                var access = catalogs.read(foreground.foregroundProof().orElseThrow().identity());
+                var descriptor = projection.getCatalogDescriptor(name.catalog()).orElseThrow();
+                projection.requirePrivatePaimonNamespace(access.tenant(), descriptor);
+                return MetaPaimonInsert.open(this, foreground, connector, name, descriptor, access, original);
+            }
+        }
         var access = authorize(admission, name);
         var catalog = access.catalog(name.catalog()).orElseThrow();
         projection.requireCurrent(access.tenant(), List.of(catalog));

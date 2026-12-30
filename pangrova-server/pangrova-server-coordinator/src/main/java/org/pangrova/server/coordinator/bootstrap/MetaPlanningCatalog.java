@@ -172,6 +172,10 @@ final class MetaPlanningCatalog implements PlanningCatalog {
             return lance.map(lease -> authorized(access -> lease.declaration(session, table,
                     current(access, table.catalog()).orElseThrow(), access)));
         }
+        var enrolled = insert(table.catalog()).filter(MetaPaimonInsert::privateFirstWriter);
+        if (enrolled.isPresent()) {
+            return Optional.of(enrolled.orElseThrow().privateDeclaration(session, table));
+        }
         return insert(table.catalog()).map(lease -> authorized(access -> {
             var catalog = current(access, table.catalog()).orElseThrow(() ->
                     new AccessDeniedException("Missing unpublished INSERT catalog"));

@@ -1328,6 +1328,7 @@ message ManagedPaimonSchemaQuery {
   string private_dataset_owner = 9;
   // Exact authorized private producer query; no ordinary read authority.
   string private_issuer_query_id = 10;
+  string private_dataset_create_query_id = 11; // Original pre-enrolled CREATE DATASET owner only.
 }
 
 // Each continuation pins its original table, authorization and published reference.

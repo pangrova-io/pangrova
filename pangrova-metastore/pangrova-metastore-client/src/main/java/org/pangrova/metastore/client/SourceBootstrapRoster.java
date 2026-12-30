@@ -69,6 +69,8 @@ final class SourceBootstrapRoster {
     private static final int ACL_ICEBERG_READ_TAG = 7;
     private static final int ACL_GENERATED_WRITE_TAG = 11;
     private static final int ACL_ORDINARY_FIRST_WRITE_TAG = 13;
+    private static final int ACL_PAIMON_PRIVATE_CREATE_TAG = 14;
+    private static final int ACL_PAIMON_PRIVATE_CATALOG_TAG = 15;
     private static final int MAX_READ_COLUMNS = 1024;
     private static final int SESSION_ROSTER_FIELD_TAG = 4;
     private static final int ACL_TENANT_FIELD_TAG = 1;
@@ -174,6 +176,67 @@ final class SourceBootstrapRoster {
         payload.write(0);
         byte[] value = envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, payload.toByteArray());
         return new Row(key.toByteArray(), value, 1, false);
+    }
+
+    static Row aclPrivatePaimonCatalog(String tenant, String catalog, String incarnation, ReadSubject actor, String draft) {
+        if (ZERO_DIGEST.equals(draft)) throw new IllegalArgumentException("Missing original private catalog draft");
+        var body = new ByteArrayOutputStream();
+        body.write(ACL_PAIMON_PRIVATE_CATALOG_TAG);
+        for (var name : List.of(tenant, catalog, incarnation)) frame(body, policyName(name));
+        var key = new ByteArrayOutputStream();
+        key.writeBytes(new byte[] {ACL_TAG, 1});
+        frame(key, SOURCE_SCOPE.toByteArray());
+        frame(key, body.toByteArray());
+        frame(body, policyName(actor.principal()));
+        writeU64(body, actor.authorizationRevision());
+        texts(body, actor.directRoles());
+        body.writeBytes(SourceCatalogIntentCodec.digestBytes(draft));
+        return new Row(key.toByteArray(), envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, body.toByteArray()), 1, false);
+    }
+
+    static Row aclPrivatePaimonCreate(String tenant, String catalog, String schema, String table,
+            String incarnation, long catalogRevision, String rawRequest, String fingerprint, java.util.UUID writerId, String writeRequest, ReadSubject subject,
+            List<SourceBootstrapCodec.PrivatePaimonDataset> datasets) {
+        if (catalogRevision < 1 || ZERO_DIGEST.equals(rawRequest) || ZERO_DIGEST.equals(fingerprint)
+                || writerId == null || writerId.version() != 4 || writerId.variant() != 2
+                || ZERO_DIGEST.equals(writeRequest) || rawRequest.equals(writeRequest)) {
+            throw new IllegalArgumentException("Invalid private Paimon registration");
+        }
+        var body = new ByteArrayOutputStream();
+        body.write(ACL_PAIMON_PRIVATE_CREATE_TAG);
+        for (var name : List.of(tenant, catalog, schema, table, incarnation)) frame(body, policyName(name));
+        var key = new ByteArrayOutputStream();
+        key.writeBytes(new byte[] {ACL_TAG, 1});
+        frame(key, SOURCE_SCOPE.toByteArray());
+        frame(key, body.toByteArray());
+        writeU64(body, catalogRevision);
+        frame(body, utf8(subject.principal()));
+        writeU64(body, subject.authorizationRevision());
+        texts(body, subject.directRoles());
+        body.writeBytes(SourceCatalogIntentCodec.digestBytes(rawRequest));
+        body.writeBytes(SourceCatalogIntentCodec.digestBytes(fingerprint));
+        frame(body, utf8(writerId.toString()));
+        body.writeBytes(SourceCatalogIntentCodec.digestBytes(writeRequest));
+        datasets=List.copyOf(datasets);
+        if(datasets.size()>2 || datasets.stream().map(SourceBootstrapCodec.PrivatePaimonDataset::key).distinct().count()!=datasets.size()
+                || datasets.stream().map(SourceBootstrapCodec.PrivatePaimonDataset::owner).distinct().count()!=datasets.size()
+                || datasets.stream().map(SourceBootstrapCodec.PrivatePaimonDataset::query).distinct().count()!=datasets.size()
+                || datasets.stream().map(SourceBootstrapCodec.PrivatePaimonDataset::rawRequest).distinct().count()!=datasets.size()) {
+            throw new IllegalArgumentException("Distinct signed Dataset originals required");
+        }
+        body.write(datasets.size());
+        for (var dataset:datasets) {
+            if (!tenant.equals(dataset.key().tenant()) || dataset.query().equals(writerId)
+                    || List.of(ZERO_DIGEST,rawRequest,writeRequest).contains(dataset.rawRequest())) {
+                throw new IllegalArgumentException("Private Dataset scope differs from the enrolled source");
+            }
+            var k=dataset.key();
+            for(var name:List.of(k.tenant(),k.catalog(),k.schema(),k.dataset())) frame(body,policyName(name));
+            writeU64(body,k.version());frame(body,utf8(dataset.owner()));frame(body,utf8(dataset.query().toString()));
+            body.writeBytes(SourceCatalogIntentCodec.digestBytes(dataset.rawRequest()));writeU64(body,dataset.snapshot());
+        }
+        body.write(0); // Only the real CREATE apply may claim it.
+        return new Row(key.toByteArray(), envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, body.toByteArray()), 1, false);
     }
 
     static Row aclOrdinaryFirstWrite(String tenant, String catalog, String schema, String table,
@@ -467,11 +530,25 @@ final class SourceBootstrapRoster {
         try (var in = new DataInputStream(new ByteArrayInputStream(raw, start, length))) {
             int tag = in.readUnsignedByte();
             if (tag == ACL_ICEBERG_READ_TAG || tag == ACL_GENERATED_WRITE_TAG || tag == ACL_PAIMON_READ_TAG
-                    || tag == ACL_ORDINARY_FIRST_WRITE_TAG) {
+                    || tag == ACL_ORDINARY_FIRST_WRITE_TAG || tag == ACL_PAIMON_PRIVATE_CREATE_TAG) {
                 Row original = readTablePolicy(in, tag);
                 if (in.read() != -1 || !Arrays.equals(relative, original.relativeKey())
                         || !Arrays.equals(raw, original.value())) {
                     throw new IllegalArgumentException("Table read policy differs from original");
+                }
+                return;
+            }
+            if (tag == ACL_PAIMON_PRIVATE_CATALOG_TAG) {
+                String tenant = CatalogCellVerifier.text(in), name = CatalogCellVerifier.text(in), inc = CatalogCellVerifier.text(in);
+                String actor = CatalogCellVerifier.text(in); long revision = in.readLong();
+                int count = in.readUnsignedShort();
+                if (count == 0 || count > MAX_TEXT_ITEMS) throw new IllegalArgumentException("Invalid private catalog actor");
+                var roles = new ArrayList<String>(count);
+                for (int i = 0; i < count; i++) roles.add(CatalogCellVerifier.text(in));
+                String draft = java.util.HexFormat.of().formatHex(in.readNBytes(32));
+                var original = aclPrivatePaimonCatalog(tenant,name,inc,new ReadSubject(actor,revision,roles),draft);
+                if (in.read() != -1 || !Arrays.equals(relative,original.relativeKey()) || !Arrays.equals(raw,original.value())) {
+                    throw new IllegalArgumentException("Private catalog operator selection changed");
                 }
                 return;
             }
@@ -515,7 +592,8 @@ final class SourceBootstrapRoster {
     private static Row readTablePolicy(DataInputStream in, int tag) throws IOException {
         boolean write = tag == ACL_GENERATED_WRITE_TAG;
         boolean ordinary = tag == ACL_ORDINARY_FIRST_WRITE_TAG;
-        boolean paimon = tag == ACL_PAIMON_READ_TAG;
+        boolean privatePaimon = tag == ACL_PAIMON_PRIVATE_CREATE_TAG;
+        boolean paimon = tag == ACL_PAIMON_READ_TAG || privatePaimon;
         String tenant = CatalogCellVerifier.text(in);
         String catalog = CatalogCellVerifier.text(in);
         String schema = CatalogCellVerifier.text(in);
@@ -531,6 +609,25 @@ final class SourceBootstrapRoster {
         var roles = new ArrayList<String>(roleCount);
         for (int i = 0; i < roleCount; i++) roles.add(CatalogCellVerifier.text(in));
         var subject = new ReadSubject(principal, revision, roles);
+        if (privatePaimon) {
+            var hash = java.util.HexFormat.of();
+            String request = hash.formatHex(in.readNBytes(32)), fingerprint = hash.formatHex(in.readNBytes(32));
+            String id = CatalogCellVerifier.text(in), writeRequest = hash.formatHex(in.readNBytes(32));
+            var writerId = UUID.fromString(id);
+            int attached = in.readUnsignedByte();
+            var datasets=new java.util.ArrayList<SourceBootstrapCodec.PrivatePaimonDataset>();
+            if (attached>2) throw new IllegalArgumentException("Too many private Dataset originals");
+            for(int i=0;i<attached;i++){
+                var k = new TrainingDatasetClient.Key(CatalogCellVerifier.text(in),CatalogCellVerifier.text(in),
+                        CatalogCellVerifier.text(in),CatalogCellVerifier.text(in),in.readLong());
+                var owner=CatalogCellVerifier.text(in);var original=CatalogCellVerifier.text(in);
+                var query=UUID.fromString(original);
+                if (!query.toString().equals(original)) throw new IllegalArgumentException("Noncanonical private Dataset query");
+                datasets.add(new SourceBootstrapCodec.PrivatePaimonDataset(k,owner,query,hash.formatHex(in.readNBytes(32)),in.readLong()));
+            }
+            if (!writerId.toString().equals(id) || in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed private Paimon CREATE");
+            return aclPrivatePaimonCreate(tenant, catalog, schema, table, incarnation, catalogRevision, request, fingerprint, writerId, writeRequest, subject, datasets);
+        }
         if (paimon) {
             String fingerprint = java.util.HexFormat.of().formatHex(in.readNBytes(32));
             if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed Paimon read policy");

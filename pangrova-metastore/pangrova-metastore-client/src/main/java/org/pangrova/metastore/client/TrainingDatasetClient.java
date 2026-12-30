@@ -221,6 +221,13 @@ public final class TrainingDatasetClient {
             }
         }
 
+        /** Binds this exact immutable candidate, including source proof, output, authorization, retention and destination. */
+        public String privateCreateStatement() {
+            var digest=org.pangrova.common.crypto.Sha256Digests.sha256();
+            digest.update("PANGROVA-PRIVATE-DATASET-CREATE-V17\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            return java.util.HexFormat.of().formatHex(digest.digest(canonical()));
+        }
+
         byte[] canonical() {
             byte[] body = encode(out -> {
                 out.writeByte(1);

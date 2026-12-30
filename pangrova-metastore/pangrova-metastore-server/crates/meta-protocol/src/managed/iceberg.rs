@@ -317,6 +317,7 @@ pub enum ManagedIcebergCatalogQuery {
         table_uuid: [u8; 16],
     },
     PaimonPrivateWriter { namespace: String, table: String, query_id: String },
+    PaimonPrivateDatasetCreate { namespace:String, table:String, snapshot:u64, owner:String, query_id:String },
     PaimonPrivateDataset {
         namespace: String,
         table: String,

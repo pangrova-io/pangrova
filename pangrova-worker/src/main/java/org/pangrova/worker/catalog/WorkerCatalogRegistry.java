@@ -394,6 +394,29 @@ final class WorkerCatalogRegistry implements AutoCloseable {
                         binding.getCatalogName(),
                         binding.getCatalogIncarnationId(),
                         binding.getCatalogRevision());
+        return verifyDeclaration(binding, tenantId, deployment);
+    }
+
+    /** Already selected original private input. Generic CatalogDeploymentLookup is deliberately not called. */
+    DeclarationLease acquirePrivatePaimon(org.pangrova.protocol.catalog.PrivatePaimonWriterSource source,
+            org.pangrova.protocol.catalog.OriginalSdkWriteQualification role,
+            org.pangrova.protocol.v2.TaskRequest task, org.pangrova.protocol.catalog.PaimonWriteTaskContract.Target target,
+            java.util.function.Consumer<SourceCatalogDeclaration> requireAppliedOriginal) {
+        source.requireSigned(role);
+        source.requireTask(task, target);
+        enterPrivateDeclaration();
+        try {
+            var accepted = verifyDeclaration(source.binding(), source.tenant(), source.deployment());
+            requireAppliedOriginal.accept(accepted.declaration());
+            return new DeclarationLease(resolveDeclaration(accepted, source.tenant()));
+        } catch (RuntimeException | Error failure) {
+            releasePrivateDeclaration();
+            throw failure;
+        }
+    }
+
+    private VerifiedDeclaration verifyDeclaration(CatalogExecutionBinding binding, String tenantId,
+            CatalogDeploymentResponse deployment) {
         requireDeploymentIdentity(binding, deployment);
         validateTenant(deployment, tenantId);
         var factory = plugins.registry().find(deployment.connectorProvider()).orElseThrow(

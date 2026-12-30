@@ -39,24 +39,21 @@ impl Selected<'_, '_> {
         schema_revision: u64,
         now: InstantValue,
         valid_through: InstantValue,
+        issuer: Option<(&WriteQualityQuery, &MetaScopeRoute)>,
     ) -> io::Result<Option<QualityRead>> {
         if self.exhausted || valid_through <= now {
             return Ok(None);
         }
         let t = &scope.target;
-        let Some(row) = crate::source::table::declaration::append_parent(
-            self,
-            &t.tenant,
-            &scope.principal,
-            &t.catalog,
-            &t.catalog_incarnation,
-            scope.catalog_revision,
-            &t.schema,
-            &t.table,
-        )?
-        else {
-            return Ok(None);
+        use crate::source::table::declaration::{append_parent, private_writer};
+        let row = match issuer {
+            Some((query, route)) => private_writer::parent(self, &t.tenant, &scope.principal, &t.catalog,
+                &t.catalog_incarnation, scope.catalog_revision, &t.schema, &t.table, &query.owner.execution_id,
+                private_writer::Issuer::Accepted(&query.owner, query.acceptance_sha256), route, now)?,
+            None => append_parent(self, &t.tenant, &scope.principal, &t.catalog, &t.catalog_incarnation,
+                scope.catalog_revision, &t.schema, &t.table)?,
         };
+        let Some(row) = row else { return Ok(None); };
         if row.declaration.uuid != t.table_uuid
             || row.head_revision() != schema_revision
             || row.authorization_revision != scope.authorization_revision
@@ -152,7 +149,7 @@ impl Selected<'_, '_> {
         let Some(table) = binding(self, t, &scope.principal, true)? else {
             // Unpublished Paimon declarations have no native head. They are not
             // exposed as active tables by the general read or rule bindings.
-            return self.paimon_initial_roster(scope, query.expected_head_revision, now, expires);
+            return self.paimon_initial_roster(scope, query.expected_head_revision, now, expires, Some((query, target)));
         };
         if scope.catalog_revision != table.catalog_revision {
             return Ok(None);

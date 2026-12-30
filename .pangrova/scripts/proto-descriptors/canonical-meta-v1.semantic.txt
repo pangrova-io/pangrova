@@ -4034,6 +4034,7 @@ file {
     field { name: "query_reader" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonQueryReader" json_name: "queryReader" }
     field { name: "private_dataset_owner" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "privateDatasetOwner" }
     field { name: "private_issuer_query_id" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "privateIssuerQueryId" }
+    field { name: "private_dataset_create_query_id" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "privateDatasetCreateQueryId" }
   }
   message_type {
     name: "ManagedPaimonPageQuery"

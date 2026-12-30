@@ -750,20 +750,34 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         var schema = requests.readUTF();
         var table = requests.readUTF();
         long snapshot = requests.readLong();
-        if (snapshot < 0) throw new IOException("Invalid snapshot");
+        var privateOwner=requests.readUTF();
+        if (snapshot < 0 || !privateOwner.isEmpty() && snapshot!=1) throw new IOException("Invalid snapshot");
         try (var client = new MetaClient(coordinator)) {
             var budget = Duration.ofSeconds(15);
             var end = MetaCallDeadline.absoluteAfter(budget);
             var workflow = MetaCallDeadline.start(end, budget);
             var authority = client.paimonCatalog(source);
-            var visible = authority.read(tenant, actor, catalog, incarnation, revision, schema, table,
-                    PaimonCatalogClient.SchemaPurpose.DESCRIBE, end, workflow);
-            boolean historical = snapshot > 0 && visible.parentSnapshot() != snapshot;
-            var row = historical ? authority.dataset(tenant, actor, catalog, incarnation, revision, schema, table,
-                    snapshot, end, workflow) : visible;
-            var original = row.published().map(head -> historical
-                    ? authority.datasetOriginal(row, end, workflow) : authority.retained(row, end, workflow));
+            PaimonCatalogClient.Schema row;
+            boolean historical;
+            if(!privateOwner.isEmpty()) {
+                org.pangrova.common.connector.SnapshotPinTags.requireTrainingDatasetOwnerId(privateOwner);
+                try {
+                    row=authority.privateDataset(tenant,actor,catalog,incarnation,revision,schema,table,snapshot,privateOwner,end,workflow);
+                } catch(SecurityException refusal) {
+                    replies.writeBoolean(false);
+                    return;
+                }
+                historical=true;
+            } else {
+                var visible=authority.read(tenant,actor,catalog,incarnation,revision,schema,table,
+                        PaimonCatalogClient.SchemaPurpose.DESCRIBE,end,workflow);
+                historical=snapshot>0 && visible.parentSnapshot()!=snapshot;
+                row=historical?authority.dataset(tenant,actor,catalog,incarnation,revision,schema,table,snapshot,end,workflow):visible;
+            }
+            var original=row.published().map(head->!privateOwner.isEmpty()?authority.privateDatasetOriginal(row,privateOwner,end,workflow)
+                    :historical?authority.datasetOriginal(row,end,workflow):authority.retained(row,end,workflow));
             workflow.requireLive();
+            if (!privateOwner.isEmpty()) replies.writeBoolean(true);
             replies.writeUTF(row.uuid().toString());
             replies.writeUTF(row.root());
             replies.writeUTF(row.storageNamespaceSha256());

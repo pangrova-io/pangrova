@@ -65,7 +65,12 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
 
     static MetaPaimonInsert open(MetaManagedInsert authority, SqlSessionAdmission admission, ConnectorSession session,
             QualifiedTableName name, CatalogDescriptor descriptor, Access access) {
-        var target = new Target(authority, admission, session, name, descriptor);
+        return open(authority, admission, session, name, descriptor, access, null);
+    }
+
+    static MetaPaimonInsert open(MetaManagedInsert authority, SqlSessionAdmission admission, ConnectorSession session,
+            QualifiedTableName name, CatalogDescriptor descriptor, Access access, MetaPaimonPrivateCreation.Original privateWriter) {
+        var target = new Target(authority, admission, session, name, descriptor, privateWriter);
         var selected = target.select(access);
         var row = target.read(selected);
         var properties = new MetaPaimonTables(authority.catalogs(), authority.projection(),
@@ -129,19 +134,34 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
     }
 
     private record Target(MetaManagedInsert authority, SqlSessionAdmission admission, ConnectorSession session,
-            QualifiedTableName name, CatalogDescriptor descriptor) {
+            QualifiedTableName name, CatalogDescriptor descriptor, MetaPaimonPrivateCreation.Original privateWriter) {
+        Access current() {
+            if (privateWriter == null) return authority.authorize(admission, name);
+            privateWriter.requireWriter(admission, name);
+            return authority.catalogs().read(admission.foregroundProof().orElseThrow().identity());
+        }
+
         MetaPaimonTables.Selection select(Access access) {
             var scope = ConnectorMetadataScope.require(session.getQueryAuthority().orElseThrow());
             var projection = authority.projection();
-            var catalog = access.catalog(name.catalog()).filter(c -> c.matches(descriptor)).orElseThrow();
-            projection.requireCurrent(access.tenant(), List.of(catalog));
+            com.google.protobuf.ByteString namespace;
+            if (privateWriter == null) {
+                var catalog = access.catalog(name.catalog()).filter(c -> c.matches(descriptor)).orElseThrow();
+                projection.requireCurrent(access.tenant(), List.of(catalog));
+                namespace = projection.requirePaimonNamespace(descriptor);
+            } else {
+                privateWriter.requireWriter(admission, name);
+                if (!access.principal().equals(session.getUser())) throw new SecurityException("Private writer actor changed");
+                requireRole(access.tenant());
+                namespace = projection.requirePrivatePaimonNamespace(access.tenant(), descriptor);
+            }
             if (scope.isClosed() || !scope.queryId().equals(admission.queryId())
                     || !admission.foregroundProof().orElseThrow().identity().principal().equals(session.getUser())
                     || !access.tenant().equals(session.getProperties().get("tenant_id"))) {
                 throw new SecurityException("Paimon INSERT lost its original SQL admission");
             }
             return new MetaPaimonTables.Selection(access, session.getUser(), name, descriptor, projection,
-                    projection.requirePaimonNamespace(descriptor));
+                    namespace);
         }
 
         void requireRole(String tenant) {
@@ -152,12 +172,17 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
 
         Schema read(MetaPaimonTables.Selection selection) {
             var grant = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
-            return selection.read(SchemaPurpose.APPEND, selection.limit(grant));
+            return privateWriter == null ? selection.read(SchemaPurpose.APPEND, selection.limit(grant))
+                    : selection.readPrivateIssuer(admission.queryId(), selection.limit(grant));
         }
 
         void verify(Schema original) {
-            var row = read(select(authority.authorize(admission, name)));
-            if (row.authorizationRevision() != original.authorizationRevision()
+            requireParent(original, read(select(current())));
+        }
+
+        private static void requireParent(Schema original, Schema row) {
+            if (!java.util.Arrays.equals(original.schemaJson(), row.schemaJson())
+                    || row.authorizationRevision() != original.authorizationRevision()
                     || row.schemaRevision() != original.schemaRevision()
                     || !row.reference().equals(original.reference())
                     || !row.published().equals(original.published())
@@ -196,6 +221,16 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         }
         return metadata.describeNamedTable(target.session(), new SchemaTableName(table.schema(), table.table()))
                 .orElseThrow();
+    }
+
+    boolean privateFirstWriter() { return target.privateWriter() != null; }
+
+    /** Only the already-open INSERT owner may inspect its original write declaration; not a read handle. */
+    ConnectorTableMetadata privateDeclaration(ConnectorSession session, QualifiedTableName table) {
+        if (!privateFirstWriter() || !target.name().equals(table)) throw new SecurityException("Not the enrolled INSERT target");
+        context.requireSession(session);
+        verify(target.admission(), table);
+        return metadata.describeNamedTable(target.session(), new SchemaTableName(table.schema(), table.table())).orElseThrow();
     }
 
     @Override public ConnectorMetadata metadata() { return metadata; }
@@ -275,6 +310,21 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         @Override public ConnectorMetadata metadata() { return lease.metadata; }
         SqlSessionAdmission admission() { return lease.target.admission(); }
         Schema parent() { return lease.parent; }
+        boolean privateFirstWriter() { return lease.privateFirstWriter(); }
+
+        Access privateAccess() {
+            if (!privateFirstWriter()) throw new SecurityException("Missing exact private Paimon writer");
+            return lease.target.current();
+        }
+
+        CatalogDescriptor requirePrivateDeployment(Access access) {
+            if (!privateFirstWriter()) throw new SecurityException("Missing exact private Paimon writer");
+            var selection = lease.target.select(access);
+            var exact = lease.target.read(selection);
+            Target.requireParent(parent(), exact);
+            return selection.descriptor();
+        }
+
         @Override public long snapshotId() { return parent().parentSnapshot() == 0 ? -1 : parent().parentSnapshot(); }
         @Override public String tableUuid() { return lease.context.original().root().tableUuid().toString(); }
 

@@ -116,6 +116,14 @@ record MetaPaimonTables(CoordinatorMetaCatalogAuthority authority, MetaCatalogDe
             return requireRow(row);
         }
 
+        PaimonCatalogClient.Schema readPrivateIssuer(String originalQueryId, Instant deadline) {
+            var row = access.runtime().paimonCatalog().privateIssuer(access.tenant(), actor, target.catalog(),
+                    descriptor.incarnationId(), descriptor.revision(), target.schema(), target.table(),
+                    originalQueryId, deadline, access.workflow());
+            if (row.published().isPresent()) throw new SecurityException("Private first writer was already spent");
+            return requireRow(row);
+        }
+
         PaimonCatalogClient.Foreground foreground() {
             var cut = access.runtime().paimonCatalog().foreground(access.tenant(), actor, target.catalog(),
                     descriptor.incarnationId(), descriptor.revision(), target.schema(), target.table(),
@@ -124,7 +132,7 @@ record MetaPaimonTables(CoordinatorMetaCatalogAuthority authority, MetaCatalogDe
             return cut;
         }
 
-        private PaimonCatalogClient.Schema requireRow(PaimonCatalogClient.Schema row) {
+        PaimonCatalogClient.Schema requireRow(PaimonCatalogClient.Schema row) {
             if (!row.tenant().equals(access.tenant()) || !row.actor().equals(actor)
                     || !row.catalog().equals(target.catalog()) || !row.schema().equals(target.schema())
                     || !row.table().equals(target.table()) || !row.incarnation().equals(descriptor.incarnationId())
@@ -139,7 +147,9 @@ record MetaPaimonTables(CoordinatorMetaCatalogAuthority authority, MetaCatalogDe
         void requireCurrent() {
             access.requireLive();
             access.workflow().requireLive();
-            if (!namespace.equals(projection.requirePaimonNamespace(descriptor))) {
+            var current = descriptor.deploymentUse() == org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA
+                    ? projection.requirePrivatePaimonNamespace(access.tenant(), descriptor) : projection.requirePaimonNamespace(descriptor);
+            if (!namespace.equals(current)) {
                 throw new SecurityException("Paimon catalog changed during statement");
             }
         }

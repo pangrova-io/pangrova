@@ -584,7 +584,7 @@ pub fn qualify_source_transport(
             }
         }
         SourceIntent::TrainingDataset(i) => {
-            let Some(expires) = apply::training::authorize(&mut selected, i, target, now)? else {
+            let Some(expires) = apply::training::authorize(&mut selected, i, target, now, provider)? else {
                 no!()
             };
             SourceAuthorization {

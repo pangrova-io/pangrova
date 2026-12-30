@@ -29,13 +29,39 @@ pub(in crate::source) fn authorize(
     else {
         return Ok(None);
     };
-    if d.identity()
-        .require_catalog_projection(ManagedFormat::Paimon, &descriptor)
-        .is_err()
-    {
+    if descriptor.deployment_use == meta_protocol::source::catalog::DeploymentUse::PrivateRetainedMetadata {
+        if private_enrollment(selected, intent, &descriptor, current)?.is_none() { return Ok(None); }
+    } else if d.identity().require_catalog_projection(ManagedFormat::Paimon, &descriptor).is_err() {
         return Ok(None);
     }
     Ok(Some((auth, current)))
+}
+
+/// Valid only after the original foreground DDL issuer, current CREATE privilege and live query journal passed.
+fn private_enrollment(selected: &mut Selected<'_, '_>, intent: &CreateIntent,
+    descriptor: &meta_protocol::source::catalog::CatalogDescriptor, revision: u64)
+    -> io::Result<Option<meta_protocol::source::acl::PrivatePaimonEnrollment>> {
+    use meta_protocol::source::{acl::{AclCell, AclIdentity}, catalog::{catalog_revision_key, CatalogCell},
+        query::QueryOrigin};
+    let d = &intent.declaration;
+    let history = catalog_revision_key(selected.generation, &descriptor.name, &descriptor.incarnation,
+            descriptor.revision).map_err(err)?;
+    let Some(CatalogCell::Revision(historical)) = selected.catalog(history)? else { return Ok(None); };
+    if d.identity().require_private_paimon_projection(descriptor, &historical).is_err() { return Ok(None); }
+    let id = AclIdentity::PrivatePaimon(d.table.clone(), d.incarnation.clone());
+    let Some(AclCell::PrivatePaimon(slot)) = selected.acl(id)? else { return Ok(None); };
+    let Some(accepted) = selected.admission(intent.owner.execution_id.as_bytes())? else { return Ok(None); };
+    let Some(AclCell::DirectRoles(roles)) = selected.acl(AclIdentity::DirectRoles(intent.actor.principal.clone()))? else { return Ok(None); };
+    if !matches!(accepted.origin, QueryOrigin::Ordinary | QueryOrigin::Session { .. })
+        || accepted.owner != intent.actor || accepted.query_operation_id != intent.owner.execution_id.as_bytes()
+        || slot.table != d.table || slot.incarnation != d.incarnation || slot.catalog_revision != d.catalog_revision
+        || slot.principal != intent.actor.principal || slot.authorization_revision != revision
+        || slot.roles != roles.roles || roles.principal != slot.principal
+        || accepted.raw_request_fingerprint != slot.raw_request || slot.schema_fingerprint != d.fingerprint
+        || slot.claimed.is_some_and(|actual| actual != (d.uuid, d.schema_sha256, intent.acceptance_sha256))
+        || selected.exhausted
+    { return Ok(None); }
+    Ok(Some(*slot))
 }
 
 pub(in crate::source) fn authorize_add(
@@ -157,6 +183,19 @@ impl Transition<'_> {
         let mut changes = selected
             .plan_row(None, Some(&row), self.applied.index)?
             .ok_or(PlanError::Rejected(SourceAuthorityRejection::Conflict))?;
+        // Spend the private operator slot with the original declaration, not after native I/O or on descriptor lookup.
+        let catalog_key = meta_protocol::source::catalog::catalog_current_key(selected.generation, &d.table.catalog).map_err(err)?;
+        let Some(meta_protocol::source::catalog::CatalogCell::Current(descriptor)) = selected.catalog(catalog_key)? else {
+            return Err(PlanError::Denied);
+        };
+        if descriptor.deployment_use == meta_protocol::source::catalog::DeploymentUse::PrivateRetainedMetadata {
+            let Some(mut policy) = private_enrollment(selected, intent, &descriptor, current)? else { return Err(PlanError::Denied); };
+            if policy.claimed.is_some() { return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict)); }
+            let id = meta_protocol::source::acl::AclIdentity::PrivatePaimon(d.table.clone(), d.incarnation.clone());
+            policy.claimed = Some((d.uuid, d.schema_sha256, intent.acceptance_sha256));
+            changes.push(Change::Put(id.key(selected.generation).map_err(err)?,
+                    meta_protocol::source::acl::AclCell::PrivatePaimon(Box::new(policy)).encode(self.applied.index).map_err(err)?));
+        }
         // Even a different first occupant consumes this signed slot. Reusing the
         // name or changing the schema must not move an old raw read permission.
         use meta_protocol::source::acl::{AclCell, AclIdentity};

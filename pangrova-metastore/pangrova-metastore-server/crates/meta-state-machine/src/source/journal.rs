@@ -1188,6 +1188,12 @@ pub(super) fn ordinary_owner(
         && record.require_original_admission(&admission).is_ok())
 }
 
+/// Recover the active original of this pre-enrolled private query. No operation, subject or owner is minted here.
+pub(in crate::source) fn private_paimon_owner(selected: &mut Selected<'_, '_>, query: &str,
+    admission: &OriginalQueryAdmission) -> io::Result<Option<(published::DdlExecutionOwner, [u8;32])>> {
+    accepted_foreground_original(selected, query, admission)
+}
+
 pub(in crate::source) fn accepted_foreground_original(selected: &mut Selected<'_, '_>, query: &str,
     admission: &OriginalQueryAdmission) -> io::Result<Option<(published::DdlExecutionOwner, [u8;32])>> {
     let max = meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES;

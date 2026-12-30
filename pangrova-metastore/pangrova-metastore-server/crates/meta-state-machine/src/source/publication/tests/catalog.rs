@@ -88,6 +88,7 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
                 old: Option<&SourceAuthorityReceipt>| {
         let revoked = matches!(i.action, CatalogMutation::Ack { .. });
         let c = CurrentCatalogProof {
+            private_first: None,
             route: &route,
             observed_at: at(10),
             ddl_owner: (!revoked).then_some(CurrentDdlOwner {
@@ -423,6 +424,7 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
     let mut other = retained.clone();
     other.incarnation = "replacement".into();
     let mut proof = CurrentCatalogProof {
+            private_first: None,
         route: &route,
         observed_at: at(10),
         ddl_owner: Some(CurrentDdlOwner {

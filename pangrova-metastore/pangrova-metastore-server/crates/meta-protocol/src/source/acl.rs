@@ -18,6 +18,8 @@ mod lance_protected;
 pub use lance_protected::{BigintOperand, LanceProtectedPolicy};
 mod ordinary_write;
 pub use ordinary_write::OrdinaryFirstWritePolicy;
+mod private_paimon;
+pub use private_paimon::{PrivatePaimonCatalog, PrivatePaimonDatasetGrant, PrivatePaimonEnrollment};
 pub use read_members::{IcebergReadMember, IcebergReadRole};
 pub use scopes::ScopePrivileges;
 pub use table_read::{GeneratedWritePolicy, IcebergReadPolicy, PaimonReadPolicy, ReadColumn};
@@ -440,6 +442,8 @@ pub enum AclCell {
     GeneratedWrite(Box<GeneratedWritePolicy>),
     LanceProtectedRead(Box<LanceProtectedPolicy>),
     OrdinaryFirstWrite(Box<OrdinaryFirstWritePolicy>),
+    PrivatePaimon(Box<PrivatePaimonEnrollment>),
+    PrivatePaimonCatalog(Box<PrivatePaimonCatalog>),
 }
 impl AclCell {
     fn payload(&self) -> Result<Vec<u8>, CodecError> {
@@ -469,6 +473,8 @@ impl AclCell {
                 g.append(&mut p)?;
             }
             Self::LanceProtectedRead(policy) => { p.push(16); policy.append(&mut p)?; }
+            Self::PrivatePaimonCatalog(policy) => { p.push(15); policy.append(&mut p)?; }
+            Self::PrivatePaimon(policy) => { p.push(14); policy.append(&mut p)?; }
             Self::OrdinaryFirstWrite(policy) => { p.push(13); policy.append(&mut p)?; }
             Self::GeneratedWrite(policy) => {
                 p.push(11);
@@ -601,6 +607,8 @@ impl AclCell {
             },
             6 => Self::AuthorizationRevision(r.u64()?),
             16 => Self::LanceProtectedRead(Box::new(LanceProtectedPolicy::read(&mut r)?)),
+            15 => Self::PrivatePaimonCatalog(Box::new(PrivatePaimonCatalog::read(&mut r)?)),
+            14 => Self::PrivatePaimon(Box::new(PrivatePaimonEnrollment::read(&mut r)?)),
             13 => Self::OrdinaryFirstWrite(Box::new(OrdinaryFirstWritePolicy::read(&mut r)?)),
             12 => Self::PaimonRead(Box::new(PaimonReadPolicy::read(&mut r)?)),
             11 => Self::GeneratedWrite(Box::new(GeneratedWritePolicy::read(&mut r)?)),
@@ -642,6 +650,8 @@ impl AclCell {
             } => AclIdentity::PrivilegeRecord(tenant.clone(), principal.clone(), request.clone()),
             Self::AuthorizationRevision(_) => AclIdentity::AuthorizationRevision,
             Self::LanceProtectedRead(p) => p.identity(),
+            Self::PrivatePaimonCatalog(p) => AclIdentity::PrivatePaimonCatalog(p.tenant.clone(),p.catalog.clone(),p.incarnation.clone()),
+            Self::PrivatePaimon(policy) => AclIdentity::PrivatePaimon(policy.table.clone(), policy.incarnation.clone()),
             Self::OrdinaryFirstWrite(policy) => AclIdentity::OrdinaryFirstWrite(policy.table.clone(),policy.catalog_incarnation.clone()),
             Self::GeneratedWrite(policy) => AclIdentity::GeneratedWrite(
                 policy.table.clone(),
@@ -676,6 +686,8 @@ pub enum AclIdentity {
     GeneratedWrite(TableIdentity, String),
     LanceProtectedRead(TableIdentity, String),
     OrdinaryFirstWrite(TableIdentity, String),
+    PrivatePaimon(TableIdentity, String),
+    PrivatePaimonCatalog(String, String, String),
 }
 /// Shared exact prefix for every ACL cell in the selected source generation.
 /// No caller may scan another scope through this helper.
@@ -844,6 +856,12 @@ impl AclIdentity {
                 }
             }
             Self::AuthorizationRevision => identity.push(6),
+            Self::PrivatePaimonCatalog(tenant,name,inc) => {
+                identity.push(15); for s in [tenant,name,inc] { string(&mut identity,s)?; }
+            }
+            Self::PrivatePaimon(table, incarnation) => {
+                identity.push(14); table.append(&mut identity)?; string(&mut identity, incarnation)?;
+            }
             Self::LanceProtectedRead(table,incarnation) => {
                 identity.push(16); table.append(&mut identity)?; string(&mut identity,incarnation)?;
             }

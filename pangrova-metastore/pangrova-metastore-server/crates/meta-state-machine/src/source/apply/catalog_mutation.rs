@@ -82,7 +82,16 @@ impl Transition<'_> {
                     .map_err(err)?,
             )?;
             let absent = original.is_none();
+            let private_first = if i.action.draft().is_some_and(|d| d.projection.deployment_use == catalog::DeploymentUse::PrivateRetainedMetadata) {
+                let policy = selected.acl(AclIdentity::PrivatePaimonCatalog(i.tenant.clone(), name.to_owned(), incarnation.to_owned()))?;
+                let auth = selected.acl(AclIdentity::AuthorizationRevision)?;
+                match (policy, auth) {
+                    (Some(AclCell::PrivatePaimonCatalog(p)), Some(AclCell::AuthorizationRevision(rev))) => Some((p, rev)),
+                    _ => return Err(PlanError::Denied),
+                }
+            } else { None };
             let proof = CurrentCatalogProof {
+                private_first: private_first.as_ref().map(|(p,r)| (p.as_ref(),*r)),
                 route: route,
                 observed_at: clock,
                 ddl_owner: ddl.as_ref().map(OwnedDdl::current),

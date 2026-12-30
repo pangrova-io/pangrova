@@ -58,6 +58,8 @@ final class DatasetLedger {
     PublicationCheck publicationCheck;
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     String publicationIdentity;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt privatePaimonQualification;
 
 
     /** CAS claim over read-only output verification for one exact original. Never a publication. */

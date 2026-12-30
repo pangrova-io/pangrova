@@ -185,6 +185,10 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
         }
     }
 
+    static String privateCreateStatement(TrainingDatasetVersion version,Definition definition,List<DatasetSourceHold> holds) {
+        return new Document(version,definition,holds).initial().privateCreateStatement();
+    }
+
     static TrainingDatasetClient.Key wireKey(Key key) {
         var id = key.id();
         return new TrainingDatasetClient.Key(id.tenantId(), id.catalogName(), id.schemaName(),

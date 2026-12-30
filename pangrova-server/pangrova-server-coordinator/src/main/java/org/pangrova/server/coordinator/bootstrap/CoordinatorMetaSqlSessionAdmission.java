@@ -186,6 +186,13 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
     }
 
+    static void attestPrivateDataset(SqlSessionAdmission selection, SourceIssuerAuthorityClient client, String statement,
+            Instant expires, MetaCallDeadline workflow) {
+        var binding = initialQueryEvent(selection);
+        attestDdl(selection, client, binding.owner(), binding.subject().tenant(), binding.subject().principal(),
+                selection.queryId(), statement, expires, workflow);
+    }
+
     static void attestPaimon(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             org.pangrova.metastore.client.PaimonCatalogClient.Intent intent,
             Instant expires, MetaCallDeadline workflow) {

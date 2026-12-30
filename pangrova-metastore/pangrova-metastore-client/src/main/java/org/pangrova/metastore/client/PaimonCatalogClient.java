@@ -243,6 +243,26 @@ public final class PaimonCatalogClient {
                 deadline, workflow).schema();
     }
 
+    /** Private bootstrap is a single original INSERT, never a catalog discovery or retained read. */
+    public Schema privateIssuer(String tenant,String actor,String catalog,String incarnation,long catalogRevision,
+            String schema,String table,String query,Instant deadline,MetaCallDeadline workflow) {
+        var id=UUID.fromString(query);
+        if(!id.toString().equals(query)||id.version()!=4||id.variant()!=2)throw invalid("Missing enrolled original Paimon writer");
+        var result=observe(tenant,actor,catalog,incarnation,catalogRevision,schema,table,SchemaPurpose.APPEND,
+                0,null,null,query,deadline,workflow).schema();
+        if(result.published().isPresent() || result.parentSnapshot()!=0)throw invalid("Private writer no longer has its original empty root");
+        return result;
+    }
+
+    /** A private retained declaration has no public table read. The canonical Dataset member is reauthorized by Meta. */
+    public Schema privateDataset(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
+            String schema, String table, long snapshot, String owner, Instant deadline, MetaCallDeadline workflow) {
+        org.pangrova.common.connector.SnapshotPinTags.requireTrainingDatasetOwnerId(owner);
+        if (snapshot <= 0) throw invalid("Missing private Paimon source version");
+        return observe(tenant, actor, catalog, incarnation, catalogRevision, schema, table, SchemaPurpose.READ,
+                snapshot, null, owner, deadline, workflow).schema();
+    }
+
     public PaimonQueryReaderClient readers() { return new PaimonQueryReaderClient(channel, route); }
 
     public Schema foreground(PaimonQueryReaderClient.Pin pin, Instant deadline, MetaCallDeadline workflow) {
@@ -274,11 +294,42 @@ public final class PaimonCatalogClient {
     private Foreground observe(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
             String schema, String table, SchemaPurpose purpose, long snapshot, PaimonQueryReaderClient.Pin pin,
             Instant deadline, MetaCallDeadline workflow) {
+        return observe(tenant, actor, catalog, incarnation, catalogRevision, schema, table, purpose, snapshot, pin,
+                null, deadline, workflow);
+    }
+
+    private Foreground observe(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
+            String schema, String table, SchemaPurpose purpose, long snapshot, PaimonQueryReaderClient.Pin pin, String privateOwner,
+            Instant deadline, MetaCallDeadline workflow) {
+        return observe(tenant,actor,catalog,incarnation,catalogRevision,schema,table,purpose,snapshot,pin,privateOwner,null,deadline,workflow);
+    }
+
+    private Foreground observe(String tenant,String actor,String catalog,String incarnation,long catalogRevision,
+            String schema,String table,SchemaPurpose purpose,long snapshot,PaimonQueryReaderClient.Pin pin,String privateOwner,
+            String writer,Instant deadline,MetaCallDeadline workflow) {
+        return observe(tenant,actor,catalog,incarnation,catalogRevision,schema,table,purpose,snapshot,pin,privateOwner,writer,null,deadline,workflow);
+    }
+
+    public Schema privateDatasetCreate(String tenant,String actor,String catalog,String incarnation,long catalogRevision,
+            String schema,String table,long snapshot,String owner,String query,Instant deadline,MetaCallDeadline workflow) {
+        org.pangrova.common.connector.SnapshotPinTags.requireTrainingDatasetOwnerId(owner);
+        var id=UUID.fromString(query);
+        if(snapshot!=1 || !id.toString().equals(query) || id.version()!=4 || id.variant()!=2) throw invalid("Invalid original Dataset source");
+        return observe(tenant,actor,catalog,incarnation,catalogRevision,schema,table,SchemaPurpose.READ,snapshot,null,
+                owner,null,query,deadline,workflow).schema();
+    }
+
+    private Foreground observe(String tenant,String actor,String catalog,String incarnation,long catalogRevision,
+            String schema,String table,SchemaPurpose purpose,long snapshot,PaimonQueryReaderClient.Pin pin,String privateOwner,
+            String writer,String creator,Instant deadline,MetaCallDeadline workflow) {
         Objects.requireNonNull(purpose);
         workflow.limit(deadline);
         var selector = ManagedPaimonSchemaQuery.newBuilder().setNamespace(schema).setTable(table)
                 .setForAlter(purpose == SchemaPurpose.ALTER).setForRead(purpose == SchemaPurpose.READ)
                 .setForAppend(purpose == SchemaPurpose.APPEND);
+        if (privateOwner != null) selector.setPrivateDatasetOwner(privateOwner);
+        if (writer != null) selector.setPrivateIssuerQueryId(writer);
+        if (creator != null) selector.setPrivateDatasetCreateQueryId(creator);
         if (pin != null) selector.setQueryReader(pin.selector());
         else selector.setRetainedSnapshot(snapshot);
         var request = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
@@ -340,6 +391,13 @@ public final class PaimonCatalogClient {
 
     public PaimonPublicationReader.Original datasetOriginal(Schema schema, Instant deadline, MetaCallDeadline workflow) {
         return PaimonPublicationReader.read(channel, route, schema, true, deadline, workflow);
+    }
+
+    /** Every continuation carries the same owner. A retired owner cannot finish a cached page. */
+    public PaimonPublicationReader.Original privateDatasetOriginal(Schema schema, String owner, Instant deadline,
+            MetaCallDeadline workflow) {
+        org.pangrova.common.connector.SnapshotPinTags.requireTrainingDatasetOwnerId(owner);
+        return PaimonPublicationReader.read(channel, route, schema, true, null, owner, deadline, workflow);
     }
 
     public record AddColumn(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,

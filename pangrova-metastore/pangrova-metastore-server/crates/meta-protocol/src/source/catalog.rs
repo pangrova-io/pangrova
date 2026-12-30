@@ -1142,6 +1142,7 @@ pub struct CurrentCatalogProof<'a> {
     pub acl: Option<CurrentAcl<'a>>,
     pub subject: &'a SourceSubjectAttestation,
     pub issuer: Option<CurrentSubjectIssuer<'a>>,
+    pub private_first: Option<(&'a crate::source::acl::PrivatePaimonCatalog, u64)>,
     pub current: Option<&'a CatalogDescriptor>,
     pub transfer: Option<&'a CatalogConfigTransfer>,
     pub candidate_revision_absent: bool,
@@ -1255,7 +1256,28 @@ impl CatalogMutationIntent {
         }
         let draft = self.action.draft().ok_or(CodecError::Kind)?;
         if !matches!(self.action, CatalogMutation::Ack { .. }) {
-            draft.require_predecessor(current.current, self.expected_previous_sha256)?;
+            if draft.projection.deployment_use == DeploymentUse::PrivateRetainedMetadata {
+                // Never convert a serving binding. A historical config receipt cannot be fabricated:
+                // the exact original provider still has to reserve, write, reread its version and publish.
+                let (grant, revision) = current.private_first.ok_or(CodecError::Inconsistent)?;
+                let p = &draft.projection;
+                if current.current.is_some() || !current.candidate_revision_absent || self.expected_previous_sha256.is_some()
+                    || p.revision != 1 || p.state != CatalogState::Active || p.catalog_type != CatalogType::Connector
+                    || p.provider != "paimon" || p.allowed_tenants.as_slice() != [self.tenant.as_str()]
+                    || !matches!(p.native_format_owner, Some(crate::managed::format::ManagedNativeAuthority::InternalMetaManaged{..}))
+                    || p.storage.as_ref().is_none_or(|s| s.oss != RoutePolicy::RequireStandardBinding)
+                    || grant.tenant != self.tenant || grant.catalog != p.name || grant.incarnation != p.incarnation
+                    || grant.operator != self.actor_principal || grant.draft != draft.commitment()?
+                { return Err(CodecError::Inconsistent); }
+                if !matches!(self.action, CatalogMutation::Ack{..}) {
+                    let acl = current.acl.as_ref().ok_or(CodecError::Inconsistent)?;
+                    if revision != grant.auth_revision || acl.direct_roles.principal != grant.operator || acl.direct_roles.roles != grant.roles {
+                        return Err(CodecError::Inconsistent);
+                    }
+                }
+            } else {
+                draft.require_predecessor(current.current, self.expected_previous_sha256)?;
+            }
         }
         let provider_policy_sha256 = current.provider_policy.commitment()?;
         let r = draft.projection.revision;

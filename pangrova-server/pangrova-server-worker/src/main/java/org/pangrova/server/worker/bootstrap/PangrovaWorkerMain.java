@@ -67,9 +67,10 @@ public final class PangrovaWorkerMain {
             validateProductionConfig(config);
             var workerArtifact = VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class);
             var history = VerifiedRealtimeDeployment.workerHistory(args, workerArtifact);
-            var paimon = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.PAIMON_211, args, workerArtifact)
-                    .map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole(
-                            role.drafts(), 1024L * 1024 * 1024, role.qualification()));
+            var paimonRelease = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.PAIMON_211, args, workerArtifact);
+            var privateSource = PrivatePaimonWorkerDeployment.load(args, paimonRelease);
+            var paimon = paimonRelease.map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole(
+                    role.drafts(), 1024L * 1024 * 1024, role.qualification(), privateSource));
             var iceberg = readIcebergWriter(args, workerArtifact);
             var lancePlanner = LancePlanningReleaseDeployment.load(args);
             var lanceFinalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, pangrovaConfig);

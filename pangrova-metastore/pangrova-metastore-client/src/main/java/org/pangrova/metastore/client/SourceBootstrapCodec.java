@@ -448,6 +448,39 @@ public final class SourceBootstrapCodec {
                 catalogRevision, fingerprint, subject);
     }
 
+    /** A single explicitly private operator descriptor before provider I/O. A signed roster does not create the descriptor. */
+    public static Row aclPrivatePaimonCatalog(String tenant, SourceCatalogIntentCodec.CatalogDraft draft, ReadSubject operator) {
+        var p = draft.projection();
+        if (p.use() != CatalogCellVerifier.CatalogUse.PRIVATE_RETAINED_METADATA || !p.provider().equals("paimon")
+                || p.revision() != 1 || !p.tenants().equals(List.of(tenant)) || p.nativeFormatOwner().isEmpty()
+                || !p.nativeFormatOwner().orElseThrow().internalMetaManaged()) throw new IllegalArgumentException("Expected one private Paimon deployment");
+        return SourceBootstrapRoster.aclPrivatePaimonCatalog(tenant, p.name(), p.incarnation(), operator,
+                SourceCatalogIntentCodec.originalDraftDigest(draft));
+    }
+
+    /** Operator-sign one private Paimon first registration, not permission to read, append or publish. */
+    public static Row aclPrivatePaimonCreate(String tenant, String catalog, String schema, String table,
+            String incarnation, long catalogRevision, String rawRequest, String fingerprint, java.util.UUID writerId, String writeRequest, ReadSubject subject) {
+        return aclPrivatePaimonCreate(tenant, catalog, schema, table, incarnation, catalogRevision,
+                rawRequest, fingerprint, writerId, writeRequest, subject, List.of());
+    }
+
+    public record PrivatePaimonDataset(TrainingDatasetClient.Key key,String owner,java.util.UUID query,
+            String rawRequest,long snapshot) {
+        public PrivatePaimonDataset {
+            org.pangrova.common.connector.SnapshotPinTags.requireTrainingDatasetOwnerId(owner);
+            if (query.version()!=4 || query.variant()!=2 || snapshot!=1 || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(rawRequest)) {
+                throw new IllegalArgumentException("Expected the original Dataset CREATE bound to first publication");
+            }
+        }
+    }
+    public static Row aclPrivatePaimonCreate(String tenant,String catalog,String schema,String table,String incarnation,
+            long catalogRevision,String rawRequest,String fingerprint,java.util.UUID writerId,String writeRequest,
+            ReadSubject subject,List<PrivatePaimonDataset> datasets) {
+        return SourceBootstrapRoster.aclPrivatePaimonCreate(tenant,catalog,schema,table,incarnation,catalogRevision,
+                rawRequest,fingerprint,writerId,writeRequest,subject,datasets);
+    }
+
     /** Signed permission for the first UUID occupying one future generated table name. */
     public static Row aclGeneratedWrite(String tenant, String catalog, String schema, String table,
             String catalogIncarnation, long catalogRevision, String declarationSha256, ReadSubject subject,

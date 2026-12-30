@@ -341,6 +341,16 @@ final class QueryBootstrap {
     private QueryDispatcher queryDispatcher;
     private MetaManagedInsert managedInserts;
     private MetaMaterializationReaderOwners materializationReaderOwners;
+    private MetaPaimonPrivateCreation paimonPrivateCreation;
+
+    void configurePaimonPrivateCreation(MetaPaimonPrivateCreation original) {
+        if (paimonPrivateCreation != null || managedInserts != null || queryDispatcher != null) {
+            throw new IllegalStateException("Private Paimon owner must be configured once before dispatch");
+        }
+        paimonPrivateCreation = java.util.Objects.requireNonNull(original);
+    }
+
+    MetaPaimonPrivateCreation paimonPrivateCreation() { return paimonPrivateCreation; }
     private java.util.function.Supplier<MetaBlobGenesis> blobGenesis;
     synchronized void bindMetaBlobGenesis(NativeDatasetControlBootstrap controls) {
         if (blobGenesis != null || managedInserts != null) throw new IllegalStateException("Blob GENESIS already bound");
@@ -771,7 +781,8 @@ final class QueryBootstrap {
                 source, metaCatalogProjection, secretResolver, config.core().pluginDirectory(),
                 icebergWriteDeployment, paimonWriteDeployment, () -> queryDispatcher.workerSelector(),
                 () -> java.util.Objects.requireNonNull(stageImports, "No Stage authority").writeAdmission(),
-                () -> java.util.Objects.requireNonNull(blobGenesis, "No Meta Blob GENESIS authority").get());
+                () -> java.util.Objects.requireNonNull(blobGenesis, "No Meta Blob GENESIS authority").get(),
+                paimonPrivateCreation);
         writeCommitTracker = new NativeWriteCommitTracker(managedInserts);
         initializeQueryAuthorities(runtimeFactory, processIdentity);
         moduleBootstrap.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(metaRuntime));
@@ -990,6 +1001,7 @@ final class QueryBootstrap {
                 durableRecovery::resolveShuffleOwner, auditEmitter,
                 sqlSessions, fileServices, copySourceReads());
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
+        if (paimonPrivateCreation != null) queryExecutionBootstrap.configurePaimonPrivateCreation(paimonPrivateCreation);
         queryExecutionBootstrap.configureClusteringProofReader(nativeProofReader);
         if (nativeIndexOutput != null) {
             queryExecutionBootstrap.configureNativeIndexOutput(nativeIndexOutput);

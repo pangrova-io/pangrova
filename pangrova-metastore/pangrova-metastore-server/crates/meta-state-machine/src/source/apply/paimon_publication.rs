@@ -74,7 +74,8 @@ pub(in crate::source) fn authorize(
     } else if !journal::write::has_redo(selected, q)? {
         return Ok(None);
     }
-    let Some(parent) = crate::source::table::declaration::append_parent(
+    use crate::source::table::declaration::private_writer;
+    let Some(parent) = private_writer::parent(
         selected,
         &t.tenant,
         &scope.principal,
@@ -82,7 +83,7 @@ pub(in crate::source) fn authorize(
         &t.catalog_incarnation,
         scope.catalog_revision,
         &t.schema,
-        &t.table,
+        &t.table, &q.owner.execution_id, private_writer::Issuer::Accepted(&q.owner, q.acceptance_sha256), route, now,
     )?
     else {
         return Ok(None);

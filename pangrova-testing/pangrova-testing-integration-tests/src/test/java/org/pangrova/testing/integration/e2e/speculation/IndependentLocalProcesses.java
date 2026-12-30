@@ -929,7 +929,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var workerArgs = new ArrayList<String>();
         for (var sdk : formats) {
             var catalog = bindings.get(sdk);
-            var binding = sdk == SdkCompactionFixtureManifest.PAIMON
+            var privateSource = sdk == SdkCompactionFixtureManifest.PAIMON ? security.paimonFirstRead()
+                    .filter(seed -> seed.privateCreateRequest() != null && seed.catalog().name().equals(catalog.name()))
+                    .map(IndependentLocalProcesses::privatePaimonSource) : Optional.<org.pangrova.protocol.catalog.PrivatePaimonWriterSource>empty();
+            var binding = privateSource.isPresent() ? privateSource.orElseThrow().binding() : sdk == SdkCompactionFixtureManifest.PAIMON
                     ? catalogBinding(originalPaimonInput(catalog.name()).declaration()) : catalogBinding(catalog.name());
             declarations.put(sdk, binding);
             var cohort = org.pangrova.protocol.catalog.OriginalSdkWriteQualification.cohort(
@@ -943,9 +946,18 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 case PAIMON -> TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE;
             };
             var location = Files.createDirectory(root.resolve(sdk.format()));
-            var args = evidence.signedArguments(location, artifacts,
-                    LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
-                    Map.of(role, catalog.report()), inventory.toByteArray());
+            List<String> args;
+            if (privateSource.isPresent()) {
+                var source = privateSource.orElseThrow();
+                args = evidence.signedCohorts(evidence.prepare(location), artifacts, LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
+                        ignored -> java.util.Set.of(cohort, source.token()), Map.of(role, catalog.report()), inventory.toByteArray());
+                var raw = location.resolve("original-private-oss.json");
+                Files.write(raw, org.pangrova.common.json.JsonMapperFactory.writer().writeValueAsBytes(source));
+                workerArgs.addAll(List.of("--paimon-write-private-source", raw.toString()));
+            } else {
+                args = evidence.signedArguments(location, artifacts, LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
+                        Map.of(role, catalog.report()), inventory.toByteArray());
+            }
             var prefix = "--" + sdk.format() + "-write-";
             coordinatorArgs.addAll(args);
             var drafts = Files.createDirectory(location.resolve("drafts"));
@@ -2558,6 +2570,26 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     /** Contains no CREATE of its own: the bootstrap operator must already have committed this exact revision. */
+    void provisionPrivatePaimon(PaimonQualificationCatalog input, String create, String insert, UUID enrolled,
+            List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets) {
+        if (coordinator != null || ordinaryOssCompactionCa == null) {
+            throw new IllegalStateException("Install independent OSS trust and then provision the private source before startup");
+        }
+        security.provisionPaimon(PaimonFirstReadProvisioning.privateOss(input, create, insert, enrolled, Map.of(), datasets));
+    }
+
+    private static org.pangrova.protocol.catalog.PrivatePaimonWriterSource privatePaimonSource(PaimonFirstReadProvisioning seed) {
+        var catalog = seed.catalog();
+        if (seed.privateCreateRequest() == null || catalog.deploymentUse() !=
+                org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+            throw new IllegalStateException("Not an originally provisioned private producer");
+        }
+        return new org.pangrova.protocol.catalog.PrivatePaimonWriterSource(ProcessSecurityAuthority.TENANT,
+                ProcessSecurityAuthority.USER, seed.privateCreateRequest().writer().toString(), seed.schema(), seed.table(),
+                new org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse(catalog.name(), catalog.provider(),
+                        catalog.incarnationId(), catalog.revision(), catalog.properties(), catalog.allowedTenants(), catalog.storageContract()));
+    }
+
     void verifyProvisionedPaimon() throws IOException {
         var seed = security.paimonFirstRead().orElseThrow();
         var current = security.meta().catalog(coordinatorId(), seed.catalog().name());
@@ -2578,6 +2610,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     /** Before enrollment the ordinary Worker endpoint must not disclose this deployment. */
+    ProcessPaimonCatalog privatePaimonHolder(org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset holder) {
+        var source=security.paimonFirstRead().orElseThrow();
+        var enrollment=source.privateCreateRequest();
+        if(enrollment==null || !enrollment.datasets().contains(holder)) throw new SecurityException("Unknown private Dataset candidate");
+        return new ProcessPaimonCatalog(security.meta(),this::coordinatorId,source.catalog().sourceDeclaration(),holder.owner());
+    }
+
     ProcessPaimonCatalog originalPaimonInput(String name) throws IOException {
         var expected = java.util.Objects.requireNonNull(paimonInputs.get(name), "Missing original CREATE input");
         var current = security.meta().catalog(coordinatorId(), name);

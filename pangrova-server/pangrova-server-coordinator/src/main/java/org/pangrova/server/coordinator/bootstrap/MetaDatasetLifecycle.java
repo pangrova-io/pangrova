@@ -110,6 +110,16 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         return new MetaDatasetPhysicalStore(this, physicalObjects, Optional.empty());
     }
 
+    @Override public SnapshotQualificationReceipt recordSnapshotQualification(Key key, Intent intent, Instant now,
+            java.util.function.Function<SnapshotPlanningReceipt,String> inspect) {
+        return MetaPaimonDatasetQualification.record(this,key,intent,now,inspect);
+    }
+
+    @Override public <T>T inspectSnapshotPlanning(Key key, Intent intent, Instant now,
+            java.util.function.Function<SnapshotPlanningReceipt,T> inspect) {
+        return MetaPaimonDatasetQualification.inspect(this,key,intent,now,inspect);
+    }
+
     private Edit edit(Key key) {
         var call = operation();
         return Edit.of(call, call.require(key));

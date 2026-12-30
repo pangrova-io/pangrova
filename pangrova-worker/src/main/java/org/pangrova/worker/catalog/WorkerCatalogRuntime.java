@@ -101,8 +101,14 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     /** Explicit independent plugin role; no role is inferred from ordinary file transport. */
     @Internal
-    public record OriginalPaimonRole(Path drafts, long spoolLimit, OriginalSdkWriteQualification qualification) {
+    public record OriginalPaimonRole(Path drafts, long spoolLimit, OriginalSdkWriteQualification qualification,
+            Optional<org.pangrova.protocol.catalog.PrivatePaimonWriterSource> privateSource) {
+        public OriginalPaimonRole(Path drafts, long spoolLimit, OriginalSdkWriteQualification qualification) {
+            this(drafts, spoolLimit, qualification, Optional.empty());
+        }
         public OriginalPaimonRole {
+            privateSource = java.util.Objects.requireNonNull(privateSource);
+            privateSource.ifPresent(source -> source.requireSigned(qualification));
             if (qualification.writer() != OriginalSdkWriter.PAIMON_211) {
                 throw new IllegalArgumentException("Expected Paimon write qualification");
             }
@@ -664,7 +670,12 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                 && !configuredPaimon.orElseThrow().role().qualification().supports(catalog, tenant)) {
             throw new IllegalArgumentException("Paimon issued task is outside its accepted catalog and tenant");
         }
-        var lease = catalogs.acquirePrivateDeclaration(catalog, tenant);
+        var privateSource = configuredPaimon.flatMap(configured -> configured.role().privateSource())
+                .filter(input -> input.binding().equals(catalog));
+        var lease = privateSource.isPresent()
+                ? catalogs.acquirePrivatePaimon(privateSource.orElseThrow(), configuredPaimon.orElseThrow().role().qualification(),
+                        request, target, declaration -> issuedPaimon.orElseThrow().requirePrivateOriginal(request, declaration, target))
+                : catalogs.acquirePrivateDeclaration(catalog, tenant);
         boolean bound = false;
         try {
             var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(),

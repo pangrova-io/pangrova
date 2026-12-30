@@ -997,7 +997,7 @@ pub(crate) fn read(
             names: Vec::new(),
         });
     }
-    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDataset { .. } | ManagedIcebergCatalogQuery::PaimonPrivateWriter { .. }) {
+    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDataset { .. } | ManagedIcebergCatalogQuery::PaimonPrivateWriter { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDatasetCreate { .. }) {
         // Only the names-only SQL projection is common across formats.
         let Some(names) = read.visible_names.as_mut() else {
             return Ok(None);
@@ -1016,6 +1016,14 @@ pub(crate) fn read(
         return Ok(Some(read));
     }
     match query {
+        ManagedIcebergCatalogQuery::PaimonPrivateDatasetCreate {namespace,table,snapshot,owner,query_id}=>{
+            use super::table::declaration::private_enrollment::{original,active};
+            let Some(cut)=original(&mut selected,&descriptor,tenant,&privileges,namespace,table,
+                    &acl.direct_roles,*snapshot,owner)? else{return Ok(None)};
+            if !active(&mut selected,&cut,principal,query_id,owner,transport.certificate_sha256,transport.enrollment_revision,target,now)? {return Ok(None)}
+            if selected.table_cell::<SourceCell>(cut.grant.key.key(generation).map_err(err)?)?.is_some() || selected.exhausted {return Ok(None)}
+            read.paimon_schema=Some(cut.schema);read.present=true;
+        }
         ManagedIcebergCatalogQuery::PaimonPrivateWriter { namespace, table, query_id } => {
             use super::table::declaration::private_writer::{parent, Issuer};
             let Some(schema) = parent(&mut selected, tenant, principal, catalog, &descriptor.incarnation,

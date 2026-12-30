@@ -29,7 +29,10 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 /** Independent process oracle. Every read opens a fresh, authorized Meta view of the exact deployment. */
-record ProcessPaimonCatalog(ProcessMetaAuthority meta, Supplier<String> coordinator, SourceCatalogDeclaration declaration) {
+record ProcessPaimonCatalog(ProcessMetaAuthority meta, Supplier<String> coordinator, SourceCatalogDeclaration declaration, String privateOwner) {
+    ProcessPaimonCatalog(ProcessMetaAuthority meta,Supplier<String> coordinator,SourceCatalogDeclaration declaration) {
+        this(meta,coordinator,declaration,null);
+    }
     record Original(PaimonAcceptedRequest request, List<CatalogObjectMembership.Receipt> members) {
         Original {
             members = List.copyOf(members);
@@ -47,7 +50,7 @@ record ProcessPaimonCatalog(ProcessMetaAuthority meta, Supplier<String> coordina
     private Cut read(SourceTableKey key, long snapshot) {
         if (!key.tenant().equals(ProcessSecurityAuthority.TENANT)) throw new SecurityException("Unexpected tenant");
         try {
-            return meta.paimon(coordinator.get(), declaration, key, snapshot);
+            return meta.paimon(coordinator.get(), declaration, key, snapshot,privateOwner);
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }

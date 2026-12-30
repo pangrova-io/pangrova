@@ -172,6 +172,17 @@ public final class TrainingDatasetStatementService {
                 SourceCatalogDeployment deployment,
                 String tenant, String principal, String schema, String table, long snapshot);
 
+        default boolean privateCreate(QuerySession session) { return false; }
+
+        default PaimonRetainedPublication.ObservedMetadata privateMetadata(SourceCatalogDeployment deployment, QuerySession session,
+                String schema, String table, long snapshot, String owner) { throw new SecurityException("No private Paimon enrollment"); }
+
+        default PaimonRetainedPublication.ObservedMetadata heldPrivateMetadata(SourceCatalogDeployment deployment, String tenant,
+                String principal, String schema, String table, long snapshot, String owner) { throw new SecurityException("No private Dataset hold"); }
+
+        default void attestPrivateCreate(QuerySession session,TrainingDatasetVersion version,Definition definition,
+                List<DatasetSourceHold> members) { throw new SecurityException("No private Paimon enrollment"); }
+
         void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner);
 
         PaimonRetainedPublication restore(
@@ -508,7 +519,17 @@ public final class TrainingDatasetStatementService {
 
     /** Public creation admits only a qualified source/strategy. */
     public Version create(CreateTrainingDatasetStatement statement, QuerySession session) {
-        return create(statement, session, DatasetCreationMode.PUBLIC);
+        if (!retention.privatePaimonCreator(session)) return create(statement, session, DatasetCreationMode.PUBLIC);
+        // The explicitly pre-enrolled operation creates and qualifies one private hold under the same actual
+        // foreground admission. This neither publishes it nor issues a data-read lease.
+        var candidate=createQualificationCandidate(statement,session);
+        var key=candidate.definition().key();
+        if (!candidate.definition().privateSingletonQualification() || !retention.privatePaimonCreator(session)) throw denied();
+        var receipt=qualifyPublication(key,session);
+        var held=requireVersion(key);
+        if (receipt.memberCount()!=1 || held.state()!=TrainingDatasetState.PUBLISHING
+                || held.pinState()!=TrainingDatasetPinState.PINNED || held.readManifestSha256().isPresent()) throw denied();
+        return held;
     }
 
     /** Uses the same authenticated create path without opening multi-source publication or read admission. */
@@ -739,9 +760,15 @@ public final class TrainingDatasetStatementService {
             throw invalid("Training Dataset retention must be in the future");
         }
         QuerySession sourceSession = sourceSession(session, definition);
+        String versionOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
+        boolean privatePaimon = retention.privatePaimonCreator(session);
+        if(privatePaimon && (!mode.metadataQualification() || definition.sources().size()!=1)) {
+            throw invalid("Private Paimon enrollment is a single metadata source only");
+        }
         var contexts = definition.sources().stream()
                 .map(selector -> {
                     checkOwner.run();
+                    if(privatePaimon) return retention.capturePrivatePaimon(sourceSession,selector,versionOwner);
                     return retention.captureSourceContext(sourceSession, selector, mode.metadataQualification(),
                             definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
                                     && definition.sources().size() > 1);
@@ -749,7 +776,6 @@ public final class TrainingDatasetStatementService {
         boolean privateSingleton = mode.metadataQualification() && contexts.size() == 1;
         if (privateSingleton) requirePrivateSingleton(contexts);
         checkOwner.run();
-        String versionOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
         var originalOss = mode == DatasetCreationMode.PUBLIC && contexts.size() == 1
                 && definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
                 ? declarePublicOssEnrollment(definition, contexts.get(0), versionOwner)
@@ -831,6 +857,7 @@ public final class TrainingDatasetStatementService {
             throw invalid("Dataset enrollment lost its original query owner");
         }
         checkOwner.run();
+        if(privatePaimon) retention.attestPrivatePaimon(session,candidate,durable,members);
         return lifecycle.createWithSources(candidate, durable, members, statement.ifNotExists(),
                 clock.instant());
     }

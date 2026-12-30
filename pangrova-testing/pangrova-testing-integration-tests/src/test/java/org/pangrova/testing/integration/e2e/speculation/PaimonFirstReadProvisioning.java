@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit;
 /** Explicit operator-side first-occupant grant; never supplied to ordinary runtime CREATE CATALOG. */
 record PaimonFirstReadProvisioning(PaimonQualificationCatalog input, CatalogDescriptor catalog,
         String schema, String table, String nativeFingerprint, PrivateRequest privateCreateRequest, List<Extra> extra) {
-    record PrivateRequest(String createDigest, UUID writer, String writeDigest) {}
+    record PrivateRequest(String createDigest, UUID writer, String writeDigest, List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets) { PrivateRequest { datasets=List.copyOf(datasets); } }
     record Extra(String namespace, String table, String fingerprint) {}
     static PaimonFirstReadProvisioning forStatement(PaimonQualificationCatalog input, String createTable) {
         return statement(input, createTable, null);
@@ -53,12 +53,12 @@ record PaimonFirstReadProvisioning(PaimonQualificationCatalog input, CatalogDesc
 
     /** The operator declares a private OSS catalog; no public serving handle is opened. */
     static PaimonFirstReadProvisioning privateOss(PaimonQualificationCatalog input, String createTable,
-            String insert, UUID writer, java.util.Map<String, String> properties) {
+            String insert, UUID writer, java.util.Map<String, String> properties, List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets) {
         var createRequest = new org.pangrova.common.client.query.SubmitQueryRequest(createTable, properties);
         var writeRequest = new org.pangrova.common.client.query.SubmitQueryRequest(insert, properties);
         var request = new PrivateRequest(
                 org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.request(createRequest), writer,
-                org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.request(writeRequest));
+                org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.request(writeRequest), datasets);
         return statement(input, createTable, request);
     }
 
@@ -111,6 +111,13 @@ record PaimonFirstReadProvisioning(PaimonQualificationCatalog input, CatalogDesc
             if (privateCreateRequest != null) {
                 out.writeUTF(privateCreateRequest.createDigest()); out.writeUTF(privateCreateRequest.writer().toString());
                 out.writeUTF(privateCreateRequest.writeDigest());
+                var grants=privateCreateRequest.datasets(); out.writeByte(grants.size());
+                for (var ds:grants) {
+                    var key = ds.key();
+                    out.writeUTF(key.tenant()); out.writeUTF(key.catalog()); out.writeUTF(key.schema());
+                    out.writeUTF(key.dataset()); out.writeLong(key.version());
+                    out.writeUTF(ds.owner()); out.writeUTF(ds.query().toString()); out.writeUTF(ds.rawRequest()); out.writeLong(ds.snapshot());
+                }
             }
             out.writeInt(contract.revision());
             for (var route : List.of(WarehouseRoute.S3, WarehouseRoute.OSS, WarehouseRoute.OTHER)) {

@@ -69,6 +69,17 @@ final class PaimonIssuedTaskRuntime implements AutoCloseable {
 
     boolean recognizes(TaskRequest request) { return format.call(service -> service.isIssuedWorkerAppend(request)); }
 
+    /** Verify the signed Meta parent and original assigned Worker before resolving role-local credentials. */
+    void requirePrivateOriginal(TaskRequest task, org.pangrova.connector.api.metadata.SourceCatalogDeclaration source,
+            PaimonWriteTaskContract.Target target) {
+        format.call(service -> {
+            var admission = service.reopenWorkerAdmission(task, source);
+            target.requireOriginal(task, admission);
+            admission.requireOriginal(authority);
+            return null;
+        });
+    }
+
     CatalogResourceResolver.CatalogResources resources(TaskRequest request,
             WorkerCatalogRegistry.ResolvedDeclaration selected, ConnectorSession session,
             PaimonWriteTaskContract.Target target) {

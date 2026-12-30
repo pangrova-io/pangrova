@@ -64,7 +64,12 @@ final class TrainingDatasetSourceRetention {
 
     record SourceContext(SourceSelector selector, ConnectorSession connector,
             RetainedCatalogDeployment deployment, Optional<ObservedMetadata> paimon,
-            boolean materializedVector, Optional<HeldSelection> held) {
+            boolean materializedVector, Optional<HeldSelection> held,
+            Optional<java.util.function.Supplier<ObservedMetadata>> privateInitialCut) {
+        SourceContext(SourceSelector selector, ConnectorSession connector, RetainedCatalogDeployment deployment,
+                Optional<ObservedMetadata> paimon, boolean materializedVector, Optional<HeldSelection> held) {
+            this(selector, connector, deployment, paimon, materializedVector, held, Optional.empty());
+        }
         SourceContext(SourceSelector selector, ConnectorSession connector, RetainedCatalogDeployment deployment,
                 Optional<ObservedMetadata> paimon, boolean materializedVector) {
             this(selector, connector, deployment, paimon, materializedVector, Optional.empty());
@@ -378,6 +383,34 @@ final class TrainingDatasetSourceRetention {
         deployment.verifyCurrent();
     }
 
+    boolean privatePaimonCreator(QuerySession session) {
+        return paimonSourceAuthority.filter(authority->authority.privateCreate(session)).isPresent();
+    }
+
+    SourceContext capturePrivatePaimon(QuerySession session, SourceSelector selector, String owner) {
+        if (!privatePaimonCreator(session)) throw new SecurityException("Missing original private Dataset creator");
+        var name=selector.name();
+        var connector=SessionContextConverter.toConnectorSession(session,name.catalog(),name.schema());
+        var deployment=qualificationDeployment(name,connector);
+        var current=deployment.descriptor();
+        if (!"paimon".equals(current.provider()) || current.deploymentUse()!=
+                org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+            throw new SecurityException("Private Dataset origin is not its retained Paimon source");
+        }
+        var identity=new SourceCatalogDeployment(current.name(),current.incarnationId(),current.revision());
+        java.util.function.Supplier<ObservedMetadata> observe=()->{
+            deployment.verifyCurrent();
+            return requirePaimonAuthority().privateMetadata(identity,session,name.schema(),name.table(),
+                    Long.parseLong(selector.snapshot()),owner);
+        };
+        return new SourceContext(selector,connector,deployment,Optional.of(observe.get()),false,Optional.empty(),Optional.of(observe));
+    }
+
+    void attestPrivatePaimon(QuerySession session, org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion version,
+            org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition definition, java.util.List<DatasetSourceHold> members) {
+        requirePaimonAuthority().attestPrivateCreate(session,version,definition,members);
+    }
+
     SourceContext captureSourceContext(QuerySession session, SourceSelector selector, boolean qualification,
             boolean materializedVector) {
         requireSourceContextMode(qualification, materializedVector);
@@ -399,6 +432,17 @@ final class TrainingDatasetSourceRetention {
         var deployment = qualification
                 ? qualificationDeployment(name, connector).requireExpected(hold.catalogSha256())
                 : deployment(name, connector, hold.catalogSha256());
+        if (qualification && "paimon".equals(deployment.descriptor().provider()) && deployment.descriptor().deploymentUse()
+                == org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+            var current=deployment.descriptor();
+            var identity=new SourceCatalogDeployment(current.name(),current.incarnationId(),current.revision());
+            java.util.function.Supplier<ObservedMetadata> observe=()->{
+                deployment.verifyCurrent();
+                return requirePaimonAuthority().heldPrivateMetadata(identity,session.tenantId(),connector.getUser(),
+                        name.schema(),name.table(),Long.parseLong(selector.snapshot()),hold.owner());
+            };
+            return new SourceContext(selector,connector,deployment,Optional.of(observe.get()),false,Optional.empty(),Optional.of(observe));
+        }
         return sourceContext(selector, connector, deployment, qualification, materializedVector);
     }
 
@@ -546,7 +590,8 @@ final class TrainingDatasetSourceRetention {
     void verifySourceContext(SourceContext context) {
         context.deployment().verifyCurrent();
         if (context.paimon().isPresent() && !context.paimon().orElseThrow().equals(
-                observePaimon(context.selector(), context.connector(), context.deployment()))) {
+                context.privateInitialCut().map(java.util.function.Supplier::get).orElseGet(()->
+                        observePaimon(context.selector(), context.connector(), context.deployment())))) {
             throw new IllegalStateException("Paimon Dataset metadata changed during enrollment");
         }
     }

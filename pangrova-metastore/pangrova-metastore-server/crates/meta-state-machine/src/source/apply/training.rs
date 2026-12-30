@@ -185,6 +185,7 @@ pub(in crate::source) fn authorize(
     intent: &Command,
     target: &MetaScopeRoute,
     now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<InstantValue>> {
     let Some(until) = selected.coordinator_owner_purpose(
         intent.certificate,
@@ -260,7 +261,7 @@ pub(in crate::source) fn authorize(
     let maintenance = row.control.stage >= 5;
     if !maintenance
         && (row.expires <= now || !allowed(row, &grants) || !media_authorized(selected, row, &acl)?
-            || !lineage::sources(selected, row, &acl, &grants)?
+            || !lineage::sources_at(selected, row, &acl, &grants,Some((intent,target,now,provider)))?
             || !lineage::authorized(selected, row, &acl, now, publishing)?)
     {
         return Ok(None);
@@ -624,7 +625,7 @@ impl Transition<'_> {
         intent: &Command,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
-        if authorize(selected, intent, &cmd.route, cmd.observed_at)?.is_none() {
+        if authorize(selected, intent, &cmd.route, cmd.observed_at, self.provider)?.is_none() {
             return Err(PlanError::Denied);
         }
         if let Some(replay) = self.admit_ddl(selected)? {

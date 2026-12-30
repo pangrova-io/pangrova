@@ -9,11 +9,15 @@ pub(super) fn authorized(
     selected: &mut Selected<'_, '_>,
     approval: &ReadTaskApproval,
     target: &PaimonAppendTarget,
+    owner: &published::DdlExecutionOwner,
+    route: &MetaScopeRoute,
+    now: InstantValue,
 ) -> io::Result<bool> {
     if target.output_sha256 == [0; 32] || target.authorization_sha256 == [0; 32] {
         return Ok(false);
     }
-    let Some(row) = declaration::append_parent(
+    use declaration::private_writer;
+    let Some(row) = private_writer::parent(
         selected,
         &approval.tenant,
         &approval.principal,
@@ -21,7 +25,7 @@ pub(super) fn authorized(
         &target.incarnation,
         target.catalog_revision,
         &target.schema,
-        &target.table,
+        &target.table, &owner.execution_id, private_writer::Issuer::Accepted(owner, approval.acceptance_sha256), route, now,
     )?
     else {
         return Ok(false);

@@ -465,6 +465,12 @@ public interface TrainingDatasetLifecycleStore extends TrainingDatasetDefinition
     /** Returns the number of bounded published-manifest GC steps after reader/source release. */
     default int reclaimRetiredPhysicalManifests(int limit) { return 0; }
 
+    /** Metadata-only qualification port, not an execution/activation lease. An owner may expose it independently. */
+    default SnapshotQualificationReceipt recordSnapshotQualification(Key key, Intent intent, Instant now,
+            java.util.function.Function<SnapshotPlanningReceipt, String> inspect) {
+        return snapshotQualifications().recordQualification(key,intent,now,inspect);
+    }
+
     default SnapshotQualifications snapshotQualifications() {
         throw new UnsupportedOperationException("Dataset snapshot qualification unavailable");
     }

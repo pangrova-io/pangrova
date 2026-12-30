@@ -264,7 +264,14 @@ pub(super) async fn read_managed_iceberg(
                     _ => return Err(invalid("ambiguous Paimon schema purpose")),
                 }
             };
-            if !v.private_issuer_query_id.is_empty() {
+            if !v.private_dataset_create_query_id.is_empty() {
+                let Purpose::Dataset(snapshot) = purpose else {return Err(invalid("private Dataset CREATE requires original metadata"))};
+                if snapshot != 1 || v.private_dataset_create_query_id.len()!=36 || !v.private_issuer_query_id.is_empty()
+                    || !meta_protocol::source::acl::PrivatePaimonDatasetGrant::canonical_owner(&v.private_dataset_owner) {
+                    return Err(invalid("invalid private Dataset CREATE metadata cut"));
+                }
+                Q::PaimonPrivateDatasetCreate {namespace, table, snapshot, owner:v.private_dataset_owner, query_id:v.private_dataset_create_query_id}
+            } else if !v.private_issuer_query_id.is_empty() {
                 if !v.private_dataset_owner.is_empty() || v.private_issuer_query_id.len() != 36
                     || purpose != Purpose::Append { return Err(invalid("invalid private Paimon issuer")); }
                 Q::PaimonPrivateWriter { namespace, table, query_id: v.private_issuer_query_id }

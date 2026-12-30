@@ -190,6 +190,22 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
         return namespace;
     }
 
+    /** Private Dataset owner lookup only; neither this descriptor nor this namespace is a serving handle. */
+    public ByteString requirePrivatePaimonNamespace(String tenant, CatalogDescriptor descriptor) {
+        var installed = current.get();
+        var entry = installed.entries().get(descriptor.name());
+        var storage = descriptor.storageContract();
+        if (tenant == null || tenant.isBlank() || !installed.installed() || entry == null || !entry.descriptor().equals(descriptor)
+                || descriptor.deploymentUse() != CatalogDeploymentUse.PRIVATE_RETAINED_METADATA
+                || descriptor.type() != CatalogType.CONNECTOR || descriptor.state() != CatalogState.ACTIVE
+                || !"paimon".equals(descriptor.provider()) || descriptor.revision() <= 0 || storage == null
+                || !"paimon".equals(storage.provider()) || !CatalogDescriptorMaterializer.selectsMetaCatalogType("paimon", descriptor.properties())
+                || !descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)
+                || entry.nativeOwner().isEmpty() || !entry.nativeOwner().orElseThrow().internalMetaManaged()
+                || installed != current.get()) throw new CatalogBackendException("Private Paimon Dataset deployment unavailable");
+        return entry.nativeOwner().orElseThrow().namespaceId();
+    }
+
     /** Validate the entire authorized listing against a single acknowledged roster, never the archive. */
     @Override
     public void requireCurrent(String tenant, List<CatalogSnapshot> visible) {

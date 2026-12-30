@@ -79,6 +79,9 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
     public boolean managed(CatalogDescriptor descriptor) {
         return MetaCatalogDeploymentProjection.managedIceberg(descriptor)
                 || MetaCatalogDeploymentProjection.managedPaimon(descriptor)
+                // Route private Paimon to the enforcing gate, never to ungoverned generic commit.
+                || "paimon".equals(descriptor.provider()) && descriptor.deploymentUse()
+                        == org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA
                 || "lance".equals(descriptor.provider()) && MetaCatalogDeploymentProjection.supportsNameListing(descriptor);
     }
 
@@ -205,9 +208,21 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         var state = queries.get().getStateMachine(intent.queryId());
         var binding = requireParent(state, anchor, session, intent);
         if (!state.reserveJournalStatement()) throw new SecurityException("Writer lost its live work reservation");
-        var access = access(session, intent, table);
-        var catalog = access.catalog(intent.catalogName()).orElseThrow();
-        projection.requireCurrent(intent.tenantId(), List.of(catalog));
+        var privateWriter = approval instanceof MetaPaimonInsert.Selected elected && elected.privateFirstWriter()
+                ? elected : null;
+        var access = privateWriter == null ? access(session, intent, table) : privateWriter.privateAccess();
+        var catalog = privateWriter == null ? access.catalog(intent.catalogName()).orElseThrow() : null;
+        String incarnation;
+        long catalogRevision;
+        if (privateWriter == null) {
+            projection.requireCurrent(intent.tenantId(), List.of(catalog));
+            incarnation = catalog.incarnationId();
+            catalogRevision = catalog.revision();
+        } else {
+            var descriptor = privateWriter.requirePrivateDeployment(access);
+            incarnation = descriptor.incarnationId();
+            catalogRevision = descriptor.revision();
+        }
         var runtime = access.runtime();
         UUID uuid;
         long revision;
@@ -225,8 +240,8 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
             var parent = selected.requireCurrent().parent();
             if (selected.admission() != session || !parent.actor().equals(intent.principal())
                     || !parent.tenant().equals(intent.tenantId()) || !parent.catalog().equals(intent.catalogName())
-                    || !parent.incarnation().equals(catalog.incarnationId())
-                    || parent.catalogRevision() != catalog.revision()
+                    || !parent.incarnation().equals(incarnation)
+                    || parent.catalogRevision() != catalogRevision
                     || parent.authorizationRevision() != access.revision()
                     || !parent.schema().equals(table.schema()) || !parent.table().equals(table.table())
                     || !parent.uuid().toString().equals(selected.tableUuid())) {
@@ -250,21 +265,21 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
             revision = head.headRevision();
         }
         var scope = new Scope(intent.tenantId(), intent.principal(), access.revision(), intent.catalogName(),
-                catalog.incarnationId(), table.schema(), table.table(), uuid);
-        var original = new Original(binding.owner(), binding.acceptanceSha256(), scope, catalog.revision(),
+                incarnation, table.schema(), table.table(), uuid);
+        var original = new Original(binding.owner(), binding.acceptanceSha256(), scope, catalogRevision,
                 revision, intent.commitFingerprint());
         var issuer = session instanceof MetaScheduledMaterializationRun run
                 ? run.attestWriteQuality(runtime, original, access.deadline(), access.workflow())
                 : CoordinatorMetaSqlSessionAdmission.attestWriteQuality((SqlSessionAdmission) session, runtime,
                         original, access.deadline(), access.workflow());
-        var roster = read(original, access);
+        var roster = read(original, access, privateWriter);
         Supplier<CoordinatorMetaCatalogAuthority.Access> current = () -> {
             if (queries.get().getStateMachine(intent.queryId()) != state
                     || !binding.equals(requireParent(state, anchor, session, intent))) {
                 throw new SecurityException("Quality parent was replaced");
             }
-            var fresh = access(session, intent, table);
-            var actual = read(original, fresh);
+            var fresh = privateWriter == null ? access(session, intent, table) : privateWriter.privateAccess();
+            var actual = read(original, fresh, privateWriter);
             if (actual.revision() != roster.revision() || !actual.rules().equals(roster.rules())) {
                 throw new SecurityException("Quality rules changed during write evaluation");
             }
@@ -342,12 +357,36 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
     }
 
     private Roster read(Original original, CoordinatorMetaCatalogAuthority.Access access) {
+        return read(original, access, null);
+    }
+
+    private Roster read(Original original, CoordinatorMetaCatalogAuthority.Access access,
+            MetaPaimonInsert.Selected privateWriter) {
         access.requireLive();
-        var catalog = access.catalog(original.scope().catalog()).orElseThrow();
-        projection.requireCurrent(original.scope().tenant(), List.of(catalog));
-        if (catalog.revision() != original.catalogRevision()
-                || access.revision() != original.scope().authorizationRevision()
-                || !catalog.incarnationId().equals(original.scope().catalogIncarnation())) {
+        long revision;
+        String incarnation;
+        if (privateWriter == null) {
+            var catalog = access.catalog(original.scope().catalog()).orElseThrow();
+            projection.requireCurrent(original.scope().tenant(), List.of(catalog));
+            revision = catalog.revision();
+            incarnation = catalog.incarnationId();
+        } else {
+            var descriptor = privateWriter.requirePrivateDeployment(access);
+            var parent = privateWriter.parent();
+            if (!original.owner().anchor().executionId().equals(privateWriter.admission().queryId())
+                    || !original.scope().catalog().equals(parent.catalog())
+                    || !original.scope().principal().equals(parent.actor())
+                    || !original.scope().tenant().equals(parent.tenant())
+                    || !original.scope().schema().equals(parent.schema())
+                    || !original.scope().table().equals(parent.table())
+                    || !original.scope().tableUuid().equals(parent.uuid())) {
+                throw new SecurityException("Private quality selection differs from its original Paimon slot");
+            }
+            revision = descriptor.revision();
+            incarnation = descriptor.incarnationId();
+        }
+        if (revision != original.catalogRevision() || access.revision() != original.scope().authorizationRevision()
+                || !incarnation.equals(original.scope().catalogIncarnation())) {
             throw new SecurityException("Write quality deployment or authority was replaced");
         }
         var roster = access.runtime().qualityRuleAuthority().writeRules(original, access.deadline(), access.workflow());

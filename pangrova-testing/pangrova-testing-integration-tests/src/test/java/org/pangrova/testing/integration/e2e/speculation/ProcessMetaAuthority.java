@@ -175,7 +175,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
 
     synchronized ProcessPaimonCatalog.Cut paimon(String coordinator,
             org.pangrova.connector.api.metadata.SourceCatalogDeclaration declaration,
-            org.pangrova.connector.api.metadata.SourceTableKey key, long snapshot) throws IOException {
+            org.pangrova.connector.api.metadata.SourceTableKey key, long snapshot,String privateOwner) throws IOException {
         var deployment = declaration.deployment();
         commands.write(60);
         commands.writeUTF(coordinator);
@@ -187,8 +187,10 @@ final class ProcessMetaAuthority implements AutoCloseable {
         commands.writeUTF(key.table().schema());
         commands.writeUTF(key.table().table());
         commands.writeLong(snapshot);
+        commands.writeUTF(privateOwner==null ? "" : privateOwner);
         commands.flush();
         response();
+        if (privateOwner!=null && !replies.readBoolean()) throw new SecurityException("Private original holder denied by Meta");
         return ProcessPaimonCatalog.read(replies, declaration, key, snapshot);
     }
 

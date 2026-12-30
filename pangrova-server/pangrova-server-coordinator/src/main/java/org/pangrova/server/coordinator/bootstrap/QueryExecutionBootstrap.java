@@ -155,6 +155,13 @@ final class QueryExecutionBootstrap {
     }
     private WorkerManager workerManager;
     private MetaExternalRegistrationTask.Deployment externalRegistrations;
+    private MetaPaimonPrivateCreation paimonPrivateCreation;
+    void configurePaimonPrivateCreation(MetaPaimonPrivateCreation creation) {
+        if (metadataFactory != null || paimonPrivateCreation != null) {
+            throw new IllegalStateException("Private Paimon creation must be bound before SQL task registration");
+        }
+        paimonPrivateCreation = Objects.requireNonNull(creation);
+    }
     private Optional<CoordinatorNativeIndexOutputDeployment> nativeIndexOutput = Optional.empty();
 
     void configureNativeIndexOutput(CoordinatorNativeIndexOutputDeployment deployment) {
@@ -371,7 +378,8 @@ final class QueryExecutionBootstrap {
                             config.core().pluginDirectory(), new MetaPaimonCreateTask(paimon),
                             new MetaLanceCreation(metaCatalogProjection, config.core().pluginDirectory(),
                                     requireWorkerManager()::getActiveWorkers,
-                                    () -> new NativeDatasetControlClient(config.internalAuthSecret()))));
+                                    () -> new NativeDatasetControlClient(config.internalAuthSecret())),
+                            paimonPrivateCreation));
             authority.protectedLance().ifPresent(role -> role.bindManifestControl(
                     new org.pangrova.coordinator.metadata.OrdinaryPublicationStorage(metaSecrets),
                     () -> new NativeDatasetControlClient(config.internalAuthSecret())));

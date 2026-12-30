@@ -25,8 +25,8 @@ import java.util.Optional;
 
 /** Dispatch by the selected deployment. Only the original statement can open a publishing SDK handle. */
 record MetaCreateTableTask(CoordinatorMetaCatalogAuthority authority, MetaCatalogDeploymentProjection projection,
-        SecretResolver secrets, Optional<Path> pluginDirectory, MetadataTask<CreateTableStatement> paimon,
-        MetaLanceCreation lance)
+        SecretResolver secrets, Optional<Path> pluginDirectory, MetaPaimonCreateTask paimon,
+        MetaLanceCreation lance, MetaPaimonPrivateCreation privateCreation)
         implements MetadataTask<CreateTableStatement> {
     @Override
     public StatementResult execute(CreateTableStatement statement, StatementExecutionContext context) {
@@ -34,6 +34,10 @@ record MetaCreateTableTask(CoordinatorMetaCatalogAuthority authority, MetaCatalo
         var target = StatementTableTargets.resolve(statement, session);
         var selected = projection.getCatalogDescriptor(target.catalog()).orElseThrow();
         if (MetaCatalogDeploymentProjection.managedPaimon(selected)) return paimon.execute(statement, context);
+        if ("paimon".equals(selected.provider()) && selected.deploymentUse()
+                == org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+            return paimon.executePrivate(statement, context, privateCreation.claim(context), selected);
+        }
         boolean managedLance = "lance".equals(selected.provider())
                 && MetaCatalogDeploymentProjection.supportsNameListing(selected);
         if (!managedLance && !MetaCatalogDeploymentProjection.managedIceberg(selected)) {

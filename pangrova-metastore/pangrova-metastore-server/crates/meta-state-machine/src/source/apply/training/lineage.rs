@@ -109,8 +109,14 @@ pub(super) fn sources(
     acl: &CurrentAcl<'_>,
     grants: &meta_protocol::source::acl::ScopePrivileges<'_>,
 ) -> io::Result<bool> {
+    sources_at(selected,row,acl,grants,None)
+}
+
+/// Only a Dataset mutation can attach or retain a private member. Ordinary physical readers keep the original denial.
+pub(super) fn sources_at(selected:&mut Selected<'_,'_>,row:&Row,acl:&CurrentAcl<'_>,
+        grants:&meta_protocol::source::acl::ScopePrivileges<'_>,command:Option<(&Command,&MetaScopeRoute,InstantValue,&rustls::crypto::CryptoProvider)>)->io::Result<bool>{
     use meta_protocol::managed::iceberg::PaimonSchemaPurpose;
-    use meta_protocol::source::catalog::{catalog_current_key, CatalogCell};
+    use meta_protocol::source::catalog::{catalog_current_key, CatalogCell,DeploymentUse};
 
     for hold in &row.holds {
         let Some(original) = &hold.paimon else { continue };
@@ -124,6 +130,20 @@ pub(super) fn sources(
         let Some(CatalogCell::Current(catalog)) = selected.catalog(key)? else {
             return Ok(false);
         };
+        if catalog.deployment_use==DeploymentUse::PrivateRetainedMetadata {
+            use crate::source::table::declaration::private_enrollment as enrollment;
+            let Some((intent,route,now,provider))=command else{return Ok(false)};
+            let Some(cut)=enrollment::original(selected,&catalog,&row.id.tenant,grants,schema,table,acl.direct_roles,original.snapshot,&original.owner)?
+                else{return Ok(false)};
+            let Some(p)=cut.schema.publication.as_ref() else{return Ok(false)};
+            if row.holds.len()!=1 || row.id!=cut.grant.key || row.principal!=acl.direct_roles.principal
+                || cut.grant.owner!=original.owner || cut.schema.declaration.uuid!=original.table
+                || p.reference.0!=original.reference || p.fingerprint!=original.fingerprint {return Ok(false)}
+            if intent.revision==0 {
+                if row.control.stage!=0 || !enrollment::attested_row(selected,&cut,row,intent,route,now,provider)? {return Ok(false)}
+            } else if !enrollment::attached(selected,&cut,row)? {return Ok(false)}
+            continue;
+        }
         let Some(qualified) = crate::source::table::declaration::authorized(
             selected,
             &catalog,
