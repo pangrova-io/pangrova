@@ -419,8 +419,14 @@ public final class FileRegistryAuthorityClient {
         };
     }
 
+    /** Execute the registered file-space list on the original selected file registry. */
+    public ReadResult<List<FileSpaceSnapshot>> readList(MetadataFileSpaceListRequest request,
+            Instant deadline, MetaCallDeadline workflow) {
+        return Objects.requireNonNull(request).readOn(this, deadline, workflow);
+    }
+
     /** List one file-space type within optional catalog/schema filters. */
-    public ReadResult<List<FileSpaceSnapshot>> listFileSpaces(SpaceType type, String catalog,
+    ReadResult<List<FileSpaceSnapshot>> listFileSpaces(SpaceType type, String catalog,
             String schema, Instant deadline, MetaCallDeadline workflow) {
         var builder = ReadFileRegistryRequest.newBuilder()
                 .setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))

@@ -15,6 +15,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.api.MetadataReadSchema;
 import org.pangrova.metastore.api.MetadataWriteSchema;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Applied;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.FileSpaceSnapshot;
@@ -424,6 +425,22 @@ final class FileRegistryAuthorityClientTlsTest {
     }
 
     @Test
+    void registeredFileSpaceListPreservesAnEmptyCompleteObservation() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.fileRegistryAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(60);
+            var schema = new MetadataReadSchema("file-space", "definitions", 1);
+            var request = MetadataFileSpaceListRequest.definitions(schema, SpaceType.STAGE, null, null);
+            assertEquals(schema, request.schema());
+            f.service.listedSpaces = List.of();
+            var found = assertInstanceOf(Found.class, client.readList(request, deadline, workflow(deadline)));
+            assertEquals(List.of(), found.value());
+            assertThrows(IllegalArgumentException.class, () -> MetadataFileSpaceListRequest.definitions(
+                    new MetadataReadSchema("file-space", "definitions", 2), SpaceType.STAGE, null, null));
+        }
+    }
+
+    @Test
     void registryListsRejectDescendingDistinctKeys() throws Exception {
         try (var f = new Fixture()) {
             var client = f.client.fileRegistryAuthority(ROUTE);
@@ -507,7 +524,8 @@ final class FileRegistryAuthorityClientTlsTest {
             var byName = assertInstanceOf(Found.class, client.findFileSpaceByName(SpaceType.STAGE, "lake",
                     "raw", "events", deadline, workflow(deadline)));
             assertEquals(space, byName.value());
-            var listed = assertInstanceOf(Found.class, client.listFileSpaces(SpaceType.STAGE, "lake", "raw",
+            var listed = assertInstanceOf(Found.class, client.readList(MetadataFileSpaceListRequest.definitions(
+                    new MetadataReadSchema("file-space", "definitions", 1), SpaceType.STAGE, "lake", "raw"),
                     deadline, workflow(deadline)));
             assertEquals(List.of(space), listed.value());
             var missing = assertInstanceOf(Missing.class, client.findFileSpaceById(

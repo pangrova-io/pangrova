@@ -9,7 +9,7 @@ import org.pangrova.metastore.api.MetadataReadSchema;
  */
 @Internal
 public abstract sealed class MetadataBoundedListRequest<R, E extends Exception>
-        permits MetadataListRequest, MetadataCatalogListRequest {
+        permits MetadataListRequest, MetadataCatalogListRequest, MetadataFileSpaceListRequest {
     private final MetadataReadSchema schema;
 
     MetadataBoundedListRequest(MetadataReadSchema schema) {

@@ -11,6 +11,7 @@ import org.pangrova.metastore.client.FileRegistryAuthorityClient.FileSpaceSnapsh
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.MutationOutcome;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.ReadResult;
 import org.pangrova.metastore.client.MetadataConfirmedWriteRequest;
+import org.pangrova.metastore.client.MetadataFileSpaceListRequest;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.SpaceType;
 import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
@@ -97,8 +98,9 @@ final class MetaFileSpaceRegistry implements FileSpaceRegistry {
     public List<FileSpace> list(FileSpaceType type, String catalog, String schema) {
         Objects.requireNonNull(type, "type");
         var result = MetaFileRegistryCall.invoke(runtime, "list " + type,
-                (client, actor, deadline, workflow) -> client.listFileSpaces(
-                        type(type), catalog, schema, deadline, workflow));
+                (client, actor, deadline, workflow) -> client.readList(
+                        MetadataFileSpaceListRequest.definitions(FileSpaceRegistry.LIST_SCHEMA, type(type),
+                                catalog, schema), deadline, workflow));
         if (result instanceof FileRegistryAuthorityClient.Rejected<List<FileSpaceSnapshot>> rejected) {
             throw MetaFileRegistryCall.refused("list " + type, rejected.reason());
         }
