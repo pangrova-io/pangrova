@@ -183,7 +183,7 @@ public final class WorkerExecutionAuthorityClient {
         boolean refresh=org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval);
         boolean empty=approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER);
         boolean nativeInput=org.pangrova.protocol.catalog.MaterializationTaskContract.isNativeApproval(approval);
-        boolean paimonRead = approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX);
+        boolean paimonRead = SubmitTaskRequest.isPaimonRead(approval);
         boolean paimon = approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX);
         boolean cdc = approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX);
         boolean event = approval.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX);

@@ -211,6 +211,17 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception;
 
+    /** Foreground fixed-PK uses the SDK's complete logical bucket; protected physical inspection stays separate. */
+    default ConnectorReadSelection inspectForeground(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members,
+            java.util.function.Function<String, Optional<CatalogObjectMembership.Receipt>> member,
+            Map<String,String> properties, SourceCatalogDeclaration declaration, PaimonInitialSchema seed,
+            java.util.function.Predicate<PaimonOssLogicalReadSource> qualifiedOss,
+            Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
+        return inspectPaged(accepted,members,member,properties,declaration,owner,checkpoint,visitor);
+    }
+
     /** Complete immutable file scan; the caller's retained owner is checked by the actual SDK session. */
     void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
             Map<String, String> resolvedCatalog, Consumer<PaimonRetainedPublication> requireOwner,

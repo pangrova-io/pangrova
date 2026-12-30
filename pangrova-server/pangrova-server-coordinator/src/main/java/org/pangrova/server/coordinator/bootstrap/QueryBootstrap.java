@@ -357,6 +357,11 @@ final class QueryBootstrap {
         java.util.Objects.requireNonNull(controls);java.util.Objects.requireNonNull(sourceFrames);
         blobGenesis = () -> controls.metaBlobGenesis(sourceFrames);
     }
+    void bindPaimonLogicalQualification(NativeDatasetControlBootstrap controls) {
+        if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source) {
+            source.paimon().ifPresent(reader -> reader.bindLogicalQualification(controls::supportsPaimonOssLogicalRoot));
+        }
+    }
     MetaOriginalSqlBlobRead originalSqlBlob() {
         if(!(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source) || blobGenesis==null)throw new IllegalStateException("No current managed SQL Blob reader");
         return new MetaOriginalSqlBlobRead(source,metaCatalogProjection,blobGenesis,config.core().pluginDirectory());

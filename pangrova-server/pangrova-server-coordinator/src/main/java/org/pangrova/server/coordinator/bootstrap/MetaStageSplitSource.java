@@ -304,9 +304,11 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 var prepared = new java.util.ArrayList<QuerySplit>(originals.size());
                 for (var original : originals) {
                     var split = original.submissionSplit();
-                    roster.add(new MetaPaimonReadEvidence.Member(split, Math.toIntExact(original.candidate().ordinal())));
-                    prepared.add(QuerySplit.fromScanMetadata(split, List.of(original.member().uri()), original.member().bytes(),
-                            split.getFileDetail().getPhysicalFileScan().getPhysicalRows()));
+                    var ordinals=original.candidate().ordinals().stream().map(Math::toIntExact).toList();
+                    roster.add(new MetaPaimonReadEvidence.Member(split,ordinals));
+                    var bytes=original.members().stream().mapToLong(item->item.bytes()).reduce(0,Math::addExact);
+                    prepared.add(QuerySplit.fromScanMetadata(split,original.members().stream().map(item->item.uri()).toList(),
+                            bytes,split.getFileDetail().getPhysicalFileScan().getPhysicalRows()));
                 }
                 var issued = List.copyOf(roster);
                 return new SelectedSplit(prepared, raw -> {

@@ -398,7 +398,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         boolean protectedLance=org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(task);
         if(protectedLance!=approval.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX))
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Protected Lance requires its original signed query window");
-        if (PaimonReadTaskContract.isCandidate(task) != approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) {
+        if (PaimonReadTaskContract.isCandidate(task) != SubmitTaskRequest.isPaimonRead(approval)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Paimon reads need their exclusive Meta approval");
         }
@@ -540,12 +540,13 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = reads.verifyQuality(seal, approval);
-        } else if (approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) {
+        } else if (SubmitTaskRequest.isPaimonRead(approval)) {
             if (!(authority instanceof TaskAdmissionAuthority.PaimonRead reads) || request.copySourceRead() != null) {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                         "Paimon reads require the independent Meta read authority");
             }
-            var seal = PaimonReadTaskContract.require(task, approval);
+            var seal = approval.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)
+                    ? org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.require(task,approval) : PaimonReadTaskContract.require(task, approval);
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = reads.verifyPaimonRead(seal, approval);

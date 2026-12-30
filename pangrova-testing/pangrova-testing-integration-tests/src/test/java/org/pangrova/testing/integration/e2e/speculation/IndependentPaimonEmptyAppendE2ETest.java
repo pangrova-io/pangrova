@@ -31,9 +31,10 @@ class IndependentPaimonEmptyAppendE2ETest extends ContainerTestBase {
 
     @Test
     void emptyInsertKeepsOriginalNativeHeadBeforeAndAfterFirstPublication(@TempDir Path reports) throws Exception {
-        IndependentPaimonCompactionE2ETest.withVersionedCatalog(reports, (processes, objects) -> {
-            processes.command("CREATE TABLE " + NAME + " (id BIGINT) WITH ('file.format'='parquet',"
-                    + "'manifest.merge-min-count'='1000')", ResultProtocol.GRPC_TLS);
+        String create="CREATE TABLE " + NAME + " (id BIGINT) WITH ('file.format'='parquet',"
+                + "'manifest.merge-min-count'='1000')";
+        PaimonProcessCatalogs.withFirstReadCatalog(reports,create,(processes, objects) -> {
+            processes.command(create, ResultProtocol.GRPC_TLS);
             var catalog = processes.paimon("lake");
             var declaration = catalog.initial(KEY).orElseThrow();
             var root = URI.create(declaration.root().scope().tableRoot());

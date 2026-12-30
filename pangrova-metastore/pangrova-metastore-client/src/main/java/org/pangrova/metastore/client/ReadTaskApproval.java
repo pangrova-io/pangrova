@@ -428,7 +428,36 @@ public final class ReadTaskApproval {
     }
 
     public static ByteString paimonRead(PaimonCatalogClient.Schema row, TaskRequest task, java.util.List<Integer> ordinals) {
-        var prefix = org.pangrova.protocol.catalog.PaimonReadTaskContract.prefix(task);
+        return paimonReadBody(row, task, ordinals, org.pangrova.protocol.catalog.PaimonReadTaskContract.prefix(task));
+    }
+
+    public static ByteString paimonLogicalRead(PaimonCatalogClient.Schema row,TaskRequest task,java.util.List<java.util.List<Integer>> groups) {
+        var type=org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.prefix(task);
+        var splits=task.getSplitsList();
+        var head=row.published().orElseThrow();
+        var all=groups.stream().flatMap(java.util.List::stream).toList();
+        if(groups.size()!=splits.size() || new java.util.HashSet<>(all).size()!=all.size()
+                || all.stream().anyMatch(i->i<0 || i>=head.members())) throw new SecurityException("Wrong logical membership roster");
+        for(int i=0;i<groups.size();i++){
+            if(groups.get(i).size()!=org.pangrova.protocol.source.ExactSourceReadContract.memberRevisions(splits.get(i)).size())
+                throw new SecurityException("Changed native Paimon bucket members");
+        }
+        requirePaimonRow(row,task);
+        return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
+            type.writeTo(out);writePaimonRow(out,row);
+            out.writeShort(groups.size());
+            for(int i=0;i<groups.size();i++){
+                var members=org.pangrova.protocol.source.ExactSourceReadContract.memberRevisions(splits.get(i));
+                out.writeShort(members.size());
+                for(int j=0;j<members.size();j++){
+                    out.writeInt(groups.get(i).get(j));
+                    org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.memberDigest(members.get(j)).writeTo(out);
+                }
+            }
+        }));
+    }
+
+    private static void requirePaimonRow(PaimonCatalogClient.Schema row,TaskRequest task) {
         var head = row.published().orElseThrow();
         var split = task.getSplits(0);
         var deployment = split.getCatalog();
@@ -438,24 +467,37 @@ public final class ReadTaskApproval {
                 || !deployment.getCatalogIncarnationId().equals(row.incarnation())
                 || deployment.getCatalogRevision() != row.catalogRevision()
                 || !String.join(".", row.catalog(), row.schema(), row.table()).equals(split.getSourceId())
-                || head.snapshot() != split.getFileDetail().getPaimon().getSnapshotId()
-                || ordinals.size() != task.getSplitsCount() || ordinals.stream().anyMatch(i -> i < 0 || i >= head.members())
+                || head.snapshot() != split.getFileDetail().getPaimon().getSnapshotId()) {
+            throw new IllegalArgumentException("Changed Paimon deployment, subject or original");
+        }
+    }
+
+    private static void writePaimonRow(java.io.DataOutputStream out,PaimonCatalogClient.Schema row) throws java.io.IOException {
+        var head=row.published().orElseThrow();
+        out.writeLong(row.authorizationRevision());
+        text(out, row.catalog());
+        text(out, row.incarnation());
+        out.writeLong(row.catalogRevision());
+        text(out, row.schema());
+        text(out, row.table());
+        out.writeLong(row.uuid().getMostSignificantBits());
+        out.writeLong(row.uuid().getLeastSignificantBits());
+        out.writeLong(head.applied());
+        out.writeLong(head.snapshot());
+        out.write(HexFormat.of().parseHex(head.requestDigest()));
+    }
+
+    private static ByteString paimonReadBody(PaimonCatalogClient.Schema row, TaskRequest task,
+            java.util.List<Integer> ordinals, ByteString prefix) {
+        requirePaimonRow(row,task);
+        var head=row.published().orElseThrow();
+        if (ordinals.size() != task.getSplitsCount() || ordinals.stream().anyMatch(i -> i < 0 || i >= head.members())
                 || new java.util.HashSet<>(ordinals).size() != ordinals.size()) {
             throw new IllegalArgumentException("Changed Paimon read deployment, subject or original");
         }
         return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
             prefix.writeTo(out);
-            out.writeLong(row.authorizationRevision());
-            text(out, row.catalog());
-            text(out, row.incarnation());
-            out.writeLong(row.catalogRevision());
-            text(out, row.schema());
-            text(out, row.table());
-            out.writeLong(row.uuid().getMostSignificantBits());
-            out.writeLong(row.uuid().getLeastSignificantBits());
-            out.writeLong(head.applied());
-            out.writeLong(head.snapshot());
-            out.write(HexFormat.of().parseHex(head.requestDigest()));
+            writePaimonRow(out,row);
             if (ordinals.size() == 1) {
                 out.writeInt(ordinals.get(0));
             } else {
@@ -586,7 +628,7 @@ public final class ReadTaskApproval {
                         && !selection.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)
-                        && !selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)
+                        && !SubmitTaskRequest.isPaimonRead(selection)
                         && !selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
                         && !org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(selection)
                         && !selection.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)
@@ -670,6 +712,7 @@ public final class ReadTaskApproval {
         if (selection.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)) return "pangrova.lance-ordinary-task.v1";
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) return "pangrova.iceberg-cdc-task.v1";
         if (selection.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)) return "pangrova.realtime-event-task.v1";
+        if (selection.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)) return "pangrova.paimon-logical-read-task.v1";
         if (org.pangrova.protocol.catalog.PaimonReadTaskContract.isRoster(selection)) return "pangrova.paimon-read-roster.v2";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) return "pangrova.paimon-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v2";

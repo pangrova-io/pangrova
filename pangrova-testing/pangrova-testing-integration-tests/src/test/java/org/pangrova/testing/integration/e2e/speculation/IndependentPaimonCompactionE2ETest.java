@@ -36,6 +36,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Tag("native-runtime-owner")
 class IndependentPaimonCompactionE2ETest extends PaimonProcessCatalogs {
     private static final String TABLE = "lake.db.docs";
+    private static final String FIXED_APPEND = "CREATE TABLE " + TABLE + " (id BIGINT, payload BIGINT)"
+                + " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')";
+    private static String lookupCreate(){return create("lake", ",'write-only'='true','changelog-producer'='lookup',"
+                + "'deletion-vectors.enabled'='true','deletion-vectors.merge-on-read'='true'");}
+    private static String mowCreate(){return create("lake", ",'write-only'='true','deletion-vectors.enabled'='true',"
+                + "'deletion-vectors.merge-on-read'='false'");}
     private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
 
     @Test
@@ -76,13 +82,13 @@ class IndependentPaimonCompactionE2ETest extends PaimonProcessCatalogs {
     }
 
     private static void runLookup(Path reports, boolean compact) throws Exception {
-        withVersionedCatalog(reports, (processes, objects) -> verifyLookup(processes, objects, reports, compact));
+        withFirstReadCatalog(reports,lookupCreate(),(processes, objects) -> verifyLookup(processes, objects, reports, compact));
     }
 
     @Test
     void signedEmptyPrimaryKeyAdditionBindsTheFirstPublicationAndCompaction(
             @org.junit.jupiter.api.io.TempDir Path reports) throws Exception {
-        withVersionedCatalog(reports, (processes, objects) -> {
+        withFirstReadCatalog(reports,create("lake"),(processes, objects) -> {
             processes.command(create("lake"), FLIGHT);
             var serving = processes.paimon("lake");
             var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
@@ -160,7 +166,7 @@ class IndependentPaimonCompactionE2ETest extends PaimonProcessCatalogs {
     @Test
     void signedPublishedPrimaryKeyAdditionReopensBothSchemasAndCompacts(
             @org.junit.jupiter.api.io.TempDir Path reports) throws Exception {
-        withVersionedCatalog(reports, (processes, objects) -> {
+        withFirstReadCatalog(reports,create("lake"),(processes, objects) -> {
             processes.command(create("lake"), FLIGHT);
             var serving = processes.paimon("lake");
             var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
@@ -353,8 +359,7 @@ class IndependentPaimonCompactionE2ETest extends PaimonProcessCatalogs {
     private static void verifyLookup(IndependentLocalProcesses processes, S3Client objects, Path reports,
             boolean compact)
             throws Exception {
-        processes.command(create("lake", ",'write-only'='true','changelog-producer'='lookup',"
-                + "'deletion-vectors.enabled'='true','deletion-vectors.merge-on-read'='true'"), FLIGHT);
+        processes.command(lookupCreate(), FLIGHT);
         var serving = processes.paimon("lake");
         processes.command("INSERT INTO " + TABLE + " VALUES (1, 1111), (2, 2222)", FLIGHT);
         var first = head(serving);
@@ -565,14 +570,13 @@ class IndependentPaimonCompactionE2ETest extends PaimonProcessCatalogs {
     @Test
     void appendFilesPublishOriginalS3BtreeWithSdkCoverage(@org.junit.jupiter.api.io.TempDir Path reports)
             throws Exception {
-        withVersionedCatalog(reports, true, (processes, objects) -> {
+        withVersionedCatalog(reports,true,false,FIXED_APPEND,(processes, objects) -> {
             var serving = processes.paimon("lake");
             var config = serving.declaration().properties();
             var root = ObjectLocation.forRoot("scalar-index", StorageType.S3, INDEX_ROOT,
                     config.get("native.storage.s3.endpoint"), config.get("native.storage.s3.region"), Map.of(),
                     Map.of("path-style-access", config.get("native.storage.s3.path-style-access")));
-            processes.command("CREATE TABLE " + TABLE + " (id BIGINT, payload BIGINT)"
-                    + " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')", FLIGHT);
+            processes.command(FIXED_APPEND, FLIGHT);
             PaimonRetainedPublication initial;
             PaimonRetainedPublication selected;
             try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
@@ -633,7 +637,7 @@ class IndependentPaimonCompactionE2ETest extends PaimonProcessCatalogs {
     @Test
     void fixedAppendCompactsAdjacentFilesAcrossTwoBucketsWithinTheOriginalBudget(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path reports) throws Exception {
-        withVersionedCatalog(reports, (processes, objects) -> verifyFixedAppend(processes, objects, reports));
+        withFirstReadCatalog(reports,FIXED_APPEND,(processes, objects) -> verifyFixedAppend(processes, objects, reports));
     }
 
     @FunctionalInterface
@@ -647,10 +651,11 @@ class IndependentPaimonCompactionE2ETest extends PaimonProcessCatalogs {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
             try {
                 processes.allowCatalog("lake", "db");
-                processes.enablePaimonMinio();
+                processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake","warehouse",endpoint),
+                        fixedMow?mowCreate():create("lake"));
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
-                IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
+                processes.verifyProvisionedPaimon();
                 var report = unqualifiedCreate(processes, reports, "lake");
                 if (fixedMow) {
                     processes.enrollPaimonMow("lake", report);
@@ -668,8 +673,7 @@ class IndependentPaimonCompactionE2ETest extends PaimonProcessCatalogs {
 
     private static void verifyFixedAppend(IndependentLocalProcesses processes, S3Client objects,
             Path reports) throws Exception {
-        processes.command("CREATE TABLE " + TABLE + " (id BIGINT, payload BIGINT)"
-                + " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')", FLIGHT);
+        processes.command(FIXED_APPEND, FLIGHT);
         var serving = processes.paimon("lake");
         PaimonRetainedPublication before;
         Oracle initial;
@@ -796,8 +800,7 @@ class IndependentPaimonCompactionE2ETest extends PaimonProcessCatalogs {
     }
 
     private static void verifyMow(IndependentLocalProcesses processes) throws Exception {
-        processes.command(create("lake", ",'write-only'='true','deletion-vectors.enabled'='true',"
-                + "'deletion-vectors.merge-on-read'='false'"), FLIGHT);
+        processes.command(mowCreate(), FLIGHT);
         var serving = processes.paimon("lake");
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             var expected = new java.util.Random(161).longs(128, 1, Long.MAX_VALUE).toArray();

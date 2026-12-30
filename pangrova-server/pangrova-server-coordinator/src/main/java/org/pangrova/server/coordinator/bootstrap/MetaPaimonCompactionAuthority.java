@@ -39,7 +39,7 @@ record MetaPaimonCompactionAuthority(Admission admission, MetaPaimonParent paren
                 : new PaimonLookupMorPlacement(deployment.paimonLookupMor()).catalogPolicy();
     }
 
-    @Override public DynamicHashQualification paimonDynamicHashCompactionQualification() {
+    @Override public DynamicHashQualification paimonDynamicHashQualification() {
         return new PaimonDynamicHashPlacement(deployment.paimonDynamicHash()).catalogPolicy();
     }
 

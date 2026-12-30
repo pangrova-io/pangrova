@@ -688,6 +688,7 @@ public final class CoordinatorBootstrap {
                 secretResolver, dataCatalog.stores(), paimonSourceAuthority,
                 releasePolicies, metaRuntime);
         result.configurePaimonPrivateCreation(privatePaimonCreation);
+        result.bindPaimonLogicalQualification(nativeDatasetControl);
         result.bindMetaBlobGenesis(nativeDatasetControl, () -> new MetaSourceObjects(
                 java.util.Objects.requireNonNull(metaSourceFrameLocation,"Missing registered source frame policy"),
                 java.util.Objects.requireNonNull(metaSourceFrameAccessor,"Missing registered source frame reader")));

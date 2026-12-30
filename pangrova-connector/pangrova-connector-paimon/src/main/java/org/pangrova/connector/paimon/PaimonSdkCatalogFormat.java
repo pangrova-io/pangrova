@@ -116,7 +116,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             }
             cohort = PaimonRetainedCompactionCohort.LOOKUP_MOR;
         } else if (PaimonManifestClosure.supportsDynamicHash(table)) {
-            if (!provider.paimonDynamicHashCompactionQualification()
+            if (!provider.paimonDynamicHashQualification()
                     .qualifies(source.declaration(), source.publication())) {
                 throw new SecurityException("Unqualified Paimon dynamic maintenance");
             }
@@ -747,6 +747,20 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             checkpoint.run();
             return selection;
         }
+    }
+
+    @Override public ConnectorReadSelection inspectForeground(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members,
+            java.util.function.Function<String,Optional<CatalogObjectMembership.Receipt>> member,
+            Map<String,String> properties, SourceCatalogDeclaration declaration, PaimonInitialSchema seed,
+            java.util.function.Predicate<PaimonOssLogicalReadSource> qualifiedOss,
+            Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
+        if (!PaimonFixedPrimaryKeyCompaction.supports(TableSchema.fromJson(seed.json()))) {
+            return inspectPaged(accepted,members,member,properties,declaration,owner,checkpoint,visitor);
+        }
+        return inspectServing(accepted,members,properties,declaration,seed,ObjectStoreProviders::openExplicit,
+                qualifiedOss,owner,checkpoint,visitor);
     }
 
     /** Ordinary query serving only; protected physical-locator/export inspection remains unchanged. */

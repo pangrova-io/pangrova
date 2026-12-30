@@ -2,6 +2,7 @@
 //! Initial unpublished Paimon SDK schema. This reserves the name, UUID and
 //! physical root. It is not an externally committed snapshot or I/O permit.
 pub use super::publication::source_head_prefix as table_prefix;
+pub mod logical_reader;
 pub mod publication;
 pub mod reader;
 use super::{
@@ -28,6 +29,8 @@ pub const MAX_INITIAL_SCHEMA: usize = 48 * 1024;
 /// member independently of path ordering and the storage provider's current head.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaimonReadTarget {
+    /// Exact foreground logical bucket sizes, absent on physical reads.
+    pub logical_groups: Option<Vec<u16>>,
     pub authorization_revision: u64,
     pub catalog: String,
     pub incarnation: String,

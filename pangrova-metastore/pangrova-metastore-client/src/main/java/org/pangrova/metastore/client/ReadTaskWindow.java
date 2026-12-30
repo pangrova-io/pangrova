@@ -291,6 +291,10 @@ public final class ReadTaskWindow {
         }
 
         public static Source paimonRead(TaskRequest task) {
+            if (org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.candidate(task)) {
+                return new Source(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.WINDOW,
+                        org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.requireSplits(task));
+            }
             var splits = org.pangrova.protocol.catalog.PaimonReadTaskContract.requireSplits(task);
             if (splits.size() == 1) return new Source(splits.get(0), "paimon-read-output/v1");
             return new Source("paimon-read-roster/v2",splits);

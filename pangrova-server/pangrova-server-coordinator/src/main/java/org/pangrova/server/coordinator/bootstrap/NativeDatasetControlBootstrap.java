@@ -253,7 +253,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 && installed.inventoryMatches(worker.capabilityInventory());
     }
 
-    private synchronized boolean supportsPaimonOssLogicalRoot(
+    synchronized boolean supportsPaimonOssLogicalRoot(
             org.pangrova.protocol.catalog.PaimonOssLogicalReadSource source) {
         return !closed && paimonOssLogicalRead != null
                 && dependencies.workers().get().stream()

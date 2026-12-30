@@ -237,7 +237,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
 
     @Override
     public TaskAdmissionProof verifyPaimonRead(TaskAdmissionSealRequest seal, ByteString approval) {
-        if (approval == null || !approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) {
+        if (approval == null || !SubmitTaskRequest.isPaimonRead(approval)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Expected a Paimon managed read approval");
         }
@@ -292,7 +292,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     @Override
     public TaskAdmissionProof verifyTableFree(TaskAdmissionSealRequest seal, ByteString approval) {
         if (approval == null || approval.isEmpty() || SubmitTaskRequest.isIcebergRead(approval)
-                || approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)
+                || SubmitTaskRequest.isPaimonRead(approval)
                 || approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)

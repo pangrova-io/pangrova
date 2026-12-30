@@ -1,17 +1,24 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import com.aliyun.sdk.service.oss2.hash.CRC64;
 import com.aliyun.sdk.service.oss2.utils.Md5Utils;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.worker.function.NativeFunctionConfig;
 
+import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
+import java.util.Map;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -37,6 +44,8 @@ public final class PaimonOriginalWorkerOssHistory {
                     ca.root(), ca.issue("issued-paimon", "localhost", false)), bytes -> {
                         var crc = new CRC64(); crc.update(bytes, 0, bytes.length); return crc.getValue();
                     }, Md5Utils::md5AsBase64);
+            var replacementRole = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"),
+                    TestHttpsEndpoint.trustContext(ca.root()));
             var p = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var trust=root.resolve("issued-worker.jks");
             TestHttpsEndpoint.writeTrustStore(trust, ca.root(), "test-fixture".toCharArray());
@@ -79,6 +88,23 @@ public final class PaimonOriginalWorkerOssHistory {
             p.restartStageCoordinatorKeepingWorkers(()->{});
             assertThat(p.history(uncertain).state()).isEqualTo("FAILED");
             assertThat(host.select(TABLE,OptionalLong.empty()).orElseThrow().publication()).isEqualTo(first);
+            // Replace the mutable current key through a separate provider client, not through Meta or the Worker.
+            // Keep its byte length unchanged: the original bytes are recoverable only by their retained version.
+            var source = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, StorageType.OSS,
+                    first.root().scope().tableRoot(), wire.endpoint(), "cn-hangzhou",
+                    Map.of("access-key-id", "fixture", "secret-access-key", "fixture"), Map.of("path-style-access", "true"));
+            var prior = original.object().revision();
+            var relative = source.requireRevisionPath(StorageType.OSS, prior);
+            var dataPath = "/" + source.profile().bucket() + "/" + prior.objectKey();
+            assertThat(prior.sizeBytes()).isBetween(1L, 1_048_576L);
+            var corrupt = new byte[Math.toIntExact(prior.sizeBytes())];
+            var overwrite = replacementRole.accessor(source.profile()).put(source, relative,
+                    new ByteArrayInputStream(corrupt), corrupt.length, "application/octet-stream");
+            assertThat(overwrite.immutableVersionId()).isNotBlank().isNotEqualTo(prior.versionId());
+            var persisted = wire.historicalObject(dataPath, prior.versionId()).orElseThrow();
+            var changed = wire.historicalObject(dataPath, overwrite.immutableVersionId()).orElseThrow();
+            assertThat(changed.bytes()).isEqualTo(persisted.bytes());
+            assertThat(changed.sha256()).isNotEqualTo(persisted.sha256());
             var secondWrite=p.command("INSERT INTO lake.db.docs VALUES (202)",ResultProtocol.GRPC_TLS);
             var accepted=host.select(TABLE, OptionalLong.empty()).orElseThrow().publication();
             assertThat(accepted.root()).isEqualTo(first.root());assertThat(accepted.snapshot()).isEqualTo(2);
@@ -87,8 +113,12 @@ public final class PaimonOriginalWorkerOssHistory {
                     .equals(path.substring("/fixture-bucket".length())));
             assertThat(host.original(accepted).members()).anyMatch(r->r.uri().equals(second.object().uri())
                     && r.version().equals(second.object().revision().versionId()));
+            int readerMark = wire.requests().size();
             assertThat(read(p,"SELECT id FROM lake.db.docs FOR VERSION AS OF 1 ORDER BY id")).containsExactly(101L);
             assertThat(read(p,"SELECT id FROM lake.db.docs ORDER BY id")).containsExactly(101L,202L);
+            var oldReads = wire.requests().stream().skip(readerMark)
+                    .filter(r -> dataPath.equals(r.path()) && "GET".equals(r.method())).toList();
+            assertThat(oldReads).isNotEmpty().allSatisfy(r -> assertThat(r.query()).isEqualTo("versionId=" + prior.versionId()));
             assertThat(wire.requests().stream().skip(requestMark).filter(r->path.equals(r.path()) && "PUT".equals(r.method()))).hasSize(1);
             assertThat(wire.requests().stream().skip(requestMark)).noneMatch(r->"DELETE".equals(r.method()));
         }

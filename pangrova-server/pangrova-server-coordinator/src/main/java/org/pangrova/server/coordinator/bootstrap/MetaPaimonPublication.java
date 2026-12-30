@@ -253,6 +253,23 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
         prepared = proposal;
     }
 
+    private CommittedWrite verifiedFixedEffect() {
+        if (dataWorkers.size() != 1 || workers.size() != 1) {
+            throw new SecurityException("Fixed primary-key publication requires its one original elected writer");
+        }
+        var fixed = PaimonFixedWorkerWriteReceipt.decode(dataWorkers.get(0));
+        if (fixed.mode() == PaimonFixedWriteMode.APPEND || fixed.results().isEmpty()) {
+            throw new SecurityException("Missing original SDK primary-key write effects");
+        }
+        long written = 0;
+        for (var bucket : fixed.results()) {
+            var effect = bucket.primaryKeyEffect();
+            written = Math.addExact(written, effect.logicalRows());
+        }
+        return fixed.mode() == PaimonFixedWriteMode.PRIMARY_KEY_DELETE
+                ? new CommittedWrite(written, written) : CommittedWrite.rewrite(written);
+    }
+
     @Override public synchronized boolean publish(PaimonCatalogCommit request) {
         require(plan);
         boolean append = dataWorkers.stream().allMatch(worker -> !PaimonFixedWorkerWriteReceipt.isEnvelope(worker)
@@ -267,10 +284,14 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
                         || (plan.parentSnapshot() == 0 && !request.totalRows().equals(request.deltaRows()))))) {
             throw new SecurityException("Paimon SDK callback differs from the retained original");
         }
+        // appendIssued has already reopened the immutable SDK files and recomputed each primary-key
+        // effect (including its logical fingerprint). Count that original, not a snapshot delta:
+        // an upsert can write a row without adding a new key. Validate before the publication CAS.
+        var effect = append ? CommittedWrite.append(request.deltaRows()) : verifiedFixedEffect();
         entered = true;
         host.run(() -> client.publish(prepared, members, candidate));
         confirm.run();
-        committed = append ? CommittedWrite.append(request.deltaRows()) : CommittedWrite.unproven();
+        committed = effect;
         return true;
     }
 }

@@ -19,6 +19,7 @@ pub(super) enum Issued {
     Iceberg(u64),
     PaimonRead(u64),
     PaimonRoster(u64),
+    PaimonLogical(u64),
     ExternalLance(u64),
     ProtectedLance(u64),
     RealtimeEvent(u64),
@@ -73,6 +74,7 @@ impl Issued {
         if approval.native_ann.as_ref().is_some_and(|a|a.text.is_some()) {return Self::NativeText(revision);}
         if approval.native_ann.is_some() { return Self::NativeAnn(revision); }
         if let Some(read) = &approval.paimon_read {
+            if read.logical_groups.is_some() { return Self::PaimonLogical(revision); }
             if read.members.len() > 1 { return Self::PaimonRoster(revision); }
             return Self::PaimonRead(revision);
         }
@@ -103,6 +105,7 @@ impl Issued {
             Self::Insert(r) => (r, b"iceberg-insert-output/v1"),
             Self::PaimonRead(r) => (r, b"paimon-read-output/v1"),
             Self::PaimonRoster(r) => (r, b"paimon-read-roster/v2"),
+            Self::PaimonLogical(r) => (r, b"paimon-logical-read/v1"),
             Self::ProtectedLance(r) => (r,b"protected-lance-read-output/v1"),
             Self::ExternalLance(r) => (r, b"external-lance-read-output/v1"),
             Self::Projected(r) => (r,b"iceberg-projected-roster/v1"),

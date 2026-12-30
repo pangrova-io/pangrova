@@ -32,6 +32,11 @@ public final class SubmitTaskRequest {
     /** A reserved prefix outside the length range of a framed table-free tenant. */
     public static final ByteString PAIMON_READ_PREFIX =
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'P', 'R', 'D'});
+    public static boolean isPaimonRead(ByteString approval) {
+        return approval.startsWith(PAIMON_READ_PREFIX)
+                || approval.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER);
+    }
+
     public static final ByteString PROTECTED_LANCE_READ_PREFIX=org.pangrova.protocol.catalog.ProtectedLanceTaskContract.MARKER;
     public static final ByteString EXTERNAL_LANCE_READ_PREFIX =
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'L', 'X', 'R'});
@@ -110,7 +115,7 @@ public final class SubmitTaskRequest {
                 || approval.startsWith(ICEBERG_CDC_PREFIX)
                 || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval) || approval.startsWith(MATERIALIZATION_READER_PREFIX)
                 || approval.startsWith(REALTIME_EVENT_PREFIX)
-                || approval.startsWith(PAIMON_READ_PREFIX)
+                || isPaimonRead(approval)
                 || approval.startsWith(EMBEDDING_PREFIX) || approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
                 || isIcebergRead(approval) || approval.startsWith(QUALITY_READ_PREFIX)
                 || approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)) {
@@ -137,7 +142,9 @@ public final class SubmitTaskRequest {
         approval = exclusive(approval, envelope.getLanceOrdinaryApproval(), LANCE_ORDINARY_PREFIX);
         approval = exclusive(approval, envelope.getIcebergCdcApproval(), ICEBERG_CDC_PREFIX);
         approval = exclusive(approval, envelope.getRealtimeEventApproval(), REALTIME_EVENT_PREFIX);
-        approval = exclusive(approval, envelope.getPaimonReadApproval(), PAIMON_READ_PREFIX);
+        approval = exclusive(approval, envelope.getPaimonReadApproval(),
+                envelope.getPaimonReadApproval().startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)
+                        ? org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER : PAIMON_READ_PREFIX);
         approval = exclusive(approval, envelope.getPaimonWriteApproval(), PAIMON_WRITE_PREFIX);
         approval = exclusive(approval, envelope.getProtectedLanceReadApproval(), PROTECTED_LANCE_READ_PREFIX);
         if(envelope.hasTask() && org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(envelope.getTask())
@@ -264,7 +271,7 @@ public final class SubmitTaskRequest {
             }
             return;
         }
-        if (approval.startsWith(PAIMON_READ_PREFIX)
+        if (isPaimonRead(approval)
                 != org.pangrova.protocol.catalog.PaimonReadTaskContract.isCandidate(task)) {
             throw new IllegalArgumentException("Changed Paimon read approval purpose");
         }
@@ -306,7 +313,7 @@ public final class SubmitTaskRequest {
                 envelope.setRemoteShuffleApproval(approval);
             } else if (approval.startsWith(PAIMON_WRITE_PREFIX)) {
                 envelope.setPaimonWriteApproval(approval);
-            } else if (approval.startsWith(PAIMON_READ_PREFIX)) {
+            } else if (isPaimonRead(approval)) {
                 envelope.setPaimonReadApproval(approval);
             } else if (approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)) {
                 envelope.setExternalLanceReadApproval(approval);

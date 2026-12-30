@@ -39,6 +39,13 @@ final class MetaPaimonRead {
             new java.util.WeakHashMap<>();
     private volatile Function<String, QueryStateMachine> queryStates;
 
+    private volatile java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> logicalQualification;
+
+    synchronized void bindLogicalQualification(java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> original) {
+        if (logicalQualification!=null) throw new IllegalStateException("Paimon logical qualification already installed");
+        logicalQualification=java.util.Objects.requireNonNull(original);
+    }
+
     MetaPaimonRead(MetaCatalogDeploymentProjection projection, SecretResolver secrets, Optional<Path> plugins) {
         this.projection = projection; this.secrets = secrets; this.plugins = plugins;
     }
@@ -230,7 +237,8 @@ final class MetaPaimonRead {
             var descriptor = target.descriptor();
             var declaration = new SourceCatalogDeclaration(schema.root().deployment(), descriptor.provider(),
                     descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract());
-            return MetaPaimonForegroundMembers.inspect(format, parent, selected, declaration, properties, requireOriginal, checkpoint);
+            return MetaPaimonForegroundMembers.inspect(format,parent,selected,declaration,properties,schema.seed(),true,
+                    source->host.call(()->logicalQualification!=null && logicalQualification.test(source)),requireOriginal,checkpoint);
         });
         requireOriginal.run();
         return result;
