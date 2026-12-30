@@ -149,7 +149,8 @@ pub struct Submission {
 impl Submission {
     /// Only original append-scoped BUILD and the ordinary tabular EXPORT can recover from final Native receipts.
     pub fn recoverable_publication(&self)->bool {
-        self.execution_kind=="EXPORT" || self.execution_kind=="BUILD" && self.artifact_type=="GENERATED_COLUMN_VALUES"
+        self.execution_kind=="BUILD" && self.artifact_type=="VECTOR_INDEX" && self.idempotency.starts_with("index-build:tenant-")
+            || self.execution_kind=="EXPORT" || self.execution_kind=="BUILD" && self.artifact_type=="GENERATED_COLUMN_VALUES"
             && self.idempotency.starts_with(append::PREFIX)
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<()> {

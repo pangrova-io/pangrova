@@ -98,8 +98,37 @@ record LiveGeneratedAppend(MetaRoute registry, MetaRoute source, MetaRoute execu
                     var name = model.required("logicalName").textValue();
                     var signature = model.required("signature").textValue();
                     if (name.isBlank() || !names.add(name) || !Sha256Digests.isSha256Hex(signature)) throw invalid();
+                    var incarnation = model.required("incarnation").textValue();
+                    var version = model.required("configurationVersion");
+                    var deployment = model.required("deploymentVersion").textValue();
+                    if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue() < 0
+                            || deployment == null || deployment.isBlank() || incarnation == null) throw invalid();
+                    var authorized = client.embeddingAuthority(source).read(tenant, principal,
+                            java.util.Optional.of(name), false, end, budget).orElseThrow(LiveGeneratedAppend::invalid);
+                    if (authorized.size() != 1) throw invalid();
+                    var current = authorized.get(0);
+                    if (!current.getTenant().equals(tenant) || !current.getName().equals(name)
+                            || current.getIncarnation().size() != 16 || current.getDeploymentSignature().size() != 32) {
+                        throw invalid();
+                    }
+                    var id = current.getIncarnation().asReadOnlyByteBuffer();
+                    String selectedId = new java.util.UUID(id.getLong(), id.getLong()).toString();
+                    String selectedSignature = java.util.HexFormat.of().formatHex(current.getDeploymentSignature().toByteArray());
+                    if (!incarnation.equals(selectedId) || version.intValue() != current.getVersion()
+                            || !deployment.equals(current.getDeploymentVersion()) || !signature.equals(selectedSignature)) {
+                        throw invalid();
+                    }
+                    // Emit only public deployment identity, never provider endpoints or credential references.
                     body.writeUTF(name);
+                    body.writeUTF(incarnation);
+                    body.writeInt(version.intValue());
+                    body.writeUTF(deployment);
                     body.writeUTF(signature);
+                    body.writeUTF(current.getName());
+                    body.writeUTF(selectedId);
+                    body.writeInt(current.getVersion());
+                    body.writeUTF(current.getDeploymentVersion());
+                    body.writeUTF(selectedSignature);
                 }
                 var document = CanonicalJsonMapper.readTree(job.document().toStringUtf8());
                 body.writeUTF(document.required("stagingUri").textValue());

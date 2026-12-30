@@ -127,6 +127,23 @@ record ProcessPaimonCatalog(ProcessMetaAuthority meta, Supplier<String> coordina
             throw new IOException("Different or unsuccessful Paimon maintenance run");
         }
         long epoch = Long.parseLong(admission.details().get("lease_epoch"));
+        return settledPages(table, run, epoch);
+    }
+
+    List<ProcessCompactionPage> settledBeforePublication(PaimonRetainedPublication before, UUID run,
+            long epoch) throws IOException {
+        var table = before.root().tableUuid();
+        var admission = MetaMaintenanceObservation.compact(meta.maintenance(coordinator.get(), run, false), table, run);
+        if (!admission.isWorkerCompaction() || !admission.state().name().equals("RUNNING")
+                || Long.parseLong(admission.details().get("lease_epoch")) != epoch
+                || !admission.versionBefore().equals(org.pangrova.protocol.catalog.PaimonCompactionAuthority.version(before).token())) {
+            throw new IOException("No original in-flight Paimon compaction at this cut");
+        }
+        return settledPages(table, run, epoch);
+    }
+
+    private List<ProcessCompactionPage> settledPages(UUID table, UUID run, long epoch) throws IOException {
+        var member = coordinator.get();
         var pages = new ArrayList<ProcessCompactionPage>();
         long ordinal = 0;
         while (true) {

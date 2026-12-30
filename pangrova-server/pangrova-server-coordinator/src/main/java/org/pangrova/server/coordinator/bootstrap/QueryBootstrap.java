@@ -947,6 +947,9 @@ final class QueryBootstrap {
                 durableRecovery::resolveShuffleOwner, auditEmitter,
                 sqlSessions, fileServices, copySourceReads());
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
+        if (nativeIndexOutput != null) {
+            queryExecutionBootstrap.configureNativeIndexOutput(nativeIndexOutput);
+        }
         if (metaCatalogAuthority != null) {
             if (externalRegistrations != null) {
                 queryExecutionBootstrap.configureExternalRegistrations(externalRegistrations);

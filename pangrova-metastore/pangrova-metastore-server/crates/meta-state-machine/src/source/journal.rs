@@ -1064,6 +1064,7 @@ pub struct QueryJournalAcceptanceObservation {
     pub primary_revision: u64,
     pub acceptance: journal::QueryJournalAcceptance,
     pub write_commit: Option<journal::VerifiedWriteCommit>,
+    pub original_write_progress: Option<(u8, Option<[u8; 32]>)>,
     pub write_frames: Option<journal::WriteReferences>,
     pub maximum_event_bytes: u64,
     pub valid_through: meta_protocol::command::InstantValue,
@@ -1518,6 +1519,26 @@ pub fn read_query_journal_acceptance<'view, 'db>(
         }
         _ => None,
     };
+    // A query-ID lookup may identify the original custody phase, but absence
+    // is never a negative provider outcome and cannot authorize a retry.
+    let original_write_progress = if matches!(&intent.selector, QueryJournalAcceptanceSelector::QueryId(_)) {
+        let QueryJournalRecord::Accepted { custody, .. } = &record else {
+            return Ok(Unavailable);
+        };
+        let frames = custody.frames();
+        let phase = match (frames.len(), write_commit.is_some()) {
+            (0, false) => 1,
+            (1, false) if frames[0].committed_at.is_none() => 2,
+            (1, false) => 3,
+            (2, false) if frames[1].committed_at.is_none() => 4,
+            (2, false) => 5,
+            (2, true) => 6,
+            _ => return Err(err("inconsistent original write custody")),
+        };
+        Some((phase, frames.first().map(|f| f.draft.commit_fingerprint)))
+    } else {
+        None
+    };
     // The provider selection has always had its own bounded read allowance.
     // Start it empty on this same pin. Issuer reads cannot consume its budget
     // or pre-populate its independent provider and policy checks.
@@ -1528,6 +1549,7 @@ pub fn read_query_journal_acceptance<'view, 'db>(
             primary_revision: pr,
             acceptance: acceptance.clone(),
             write_commit,
+            original_write_progress,
             write_frames: if audit {
                 None
             } else {

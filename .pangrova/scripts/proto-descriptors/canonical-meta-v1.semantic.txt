@@ -3346,6 +3346,18 @@ file {
     field { name: "value" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "value" }
   }
   message_type {
+    name: "NativeIndexGenerationObservation"
+    field { name: "index_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "indexId" }
+    field { name: "generation" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "generation" }
+    field { name: "job_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "jobId" }
+    field { name: "original_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalSha256" }
+    field { name: "declaration_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "declarationRevision" }
+    field { name: "publication_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "publicationRevision" }
+    field { name: "manifest_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestSha256" }
+    field { name: "reports_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "reportsSha256" }
+    field { name: "published_at" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "publishedAt" }
+  }
+  message_type {
     name: "IndexDirectoryObservation"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
@@ -3363,6 +3375,7 @@ file {
     field { name: "directory_revision" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "directoryRevision" proto3_optional: true }
     field { name: "rows" number: 15 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IndexDefinitionObservation" json_name: "rows" }
     field { name: "publication" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IndexPublicationObservation" json_name: "publication" }
+    field { name: "native_generation" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.NativeIndexGenerationObservation" json_name: "nativeGeneration" }
     oneof_decl { name: "_directory_revision" }
   }
   message_type {
@@ -3910,11 +3923,13 @@ file {
     field { name: "signed_roster_sha256" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 3 json_name: "signedRosterSha256" proto3_optional: true }
     field { name: "members" number: 18 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergReadMember" json_name: "members" }
     field { name: "column_tag_revision" number: 19 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "columnTagRevision" proto3_optional: true }
+    field { name: "native_membership_evidence" number: 22 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 5 json_name: "nativeMembershipEvidence" proto3_optional: true }
     oneof_decl { name: "provenance" }
     oneof_decl { name: "_previous_metadata_location" }
     oneof_decl { name: "_row_filter" }
     oneof_decl { name: "_signed_roster_sha256" }
     oneof_decl { name: "_column_tag_revision" }
+    oneof_decl { name: "_native_membership_evidence" }
   }
   message_type {
     name: "ReadIcebergInputResponse"
@@ -6172,11 +6187,27 @@ file {
     field { name: "frame_claim" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.QueryJournalAcceptedFrameClaim" json_name: "frameClaim" }
     field { name: "execution_retired" number: 20 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 4 json_name: "executionRetired" proto3_optional: true }
     field { name: "write_commit" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.QueryJournalWriteCommit" json_name: "writeCommit" }
+    field { name: "original_write_progress" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.QueryJournalWriteProgress" json_name: "originalWriteProgress" }
     oneof_decl { name: "_primary_revision" }
     oneof_decl { name: "_maximum_event_bytes" }
     oneof_decl { name: "_original_retention_ms" }
     oneof_decl { name: "_explicit_key" }
     oneof_decl { name: "_execution_retired" }
+  }
+  message_type {
+    name: "QueryJournalWriteProgress"
+    field { name: "phase" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase" json_name: "phase" }
+    field { name: "original_commit_fingerprint" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalCommitFingerprint" }
+    enum_type {
+      name: "Phase"
+      value { name: "PHASE_UNSPECIFIED" number: 0 }
+      value { name: "NO_MANAGED_INTENT" number: 1 }
+      value { name: "REDO_CUSTODY_PENDING" number: 2 }
+      value { name: "REDO_CUSTODY_COMMITTED" number: 3 }
+      value { name: "PROPOSAL_CUSTODY_PENDING" number: 4 }
+      value { name: "PROPOSAL_CUSTODY_COMMITTED" number: 5 }
+      value { name: "SOURCE_COMMITTED" number: 6 }
+    }
   }
   message_type {
     name: "QueryJournalWriteCommit"

@@ -34,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Original worker receipts and persistent per-bucket order across two same-scope compaction pages. */
 @E2ETest
 @Tag("native-runtime-owner")
-class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
+public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
     private static final String TABLE = "lake.db.docs";
     private static final SourceTableKey KEY = new SourceTableKey(ProcessSecurityAuthority.TENANT,
             new SchemaTableName("db", "docs"));
@@ -116,6 +116,122 @@ class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
         });
     }
 
+    /** Executed by the original F15 test entry, not registered as a second copy of the same expensive scenario. */
+    public static void successorPublishesTwoSealedNonemptyPagesWithoutRestaging(Path directory) throws Exception {
+        IndependentPaimonCompactionE2ETest.withSealedSequenceCatalog(directory, (processes, store, gate) -> {
+            processes.command("CREATE TABLE " + TABLE + " (id BIGINT, batch BIGINT) WITH "
+                    + "('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')",
+                    ResultProtocol.GRPC_TLS);
+            var catalog = processes.paimon("lake");
+            for (int i = 0; i < 5; i++) append(processes, i);
+            var before = head(catalog);
+            var old = contents(directory, store, catalog, before);
+            assertThat(old.files()).hasSize(10);
+            assertThat(old.rowCount()).isEqualTo(320);
+            long predecessor = processes.coordinatorPid();
+            java.nio.file.Files.write(gate.resolve("target"), List.of(before.root().tableUuid().toString(),
+                    Long.toString(before.snapshot())));
+            java.nio.file.Files.createFile(gate.resolve("armed"));
+            var client = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var submitted = client.submit(() -> {
+                    try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                            var result = sql.executeQuery("COMPACT " + TABLE)) {
+                        return result.next();
+                    }
+                });
+                org.awaitility.Awaitility.await("original Paimon positive proposal held before publish")
+                        .atMost(java.time.Duration.ofSeconds(180))
+                        .until(() -> submitted.isDone() || java.nio.file.Files.isRegularFile(gate.resolve("held")));
+                if (submitted.isDone()) throw new AssertionError("Predecessor finished before handoff: " + submitted.get());
+                var original = PaimonSealedTakeoverFixtureMain.Cut.read(gate.resolve("held"));
+                assertThat(original.pid()).isEqualTo(predecessor);
+                assertThat(original.table()).isEqualTo(before.root().tableUuid());
+                assertThat(original.snapshot()).isEqualTo(before.snapshot());
+                assertThat(original.successorEpoch()).isZero();
+                assertThat(head(catalog)).isEqualTo(before);
+                var prepared = catalog.settledBeforePublication(before, original.run(), original.originalEpoch());
+                assertThat(prepared).hasSize(2);
+                var attempts = new HashSet<UUID>();
+                var tasks = new HashSet<String>();
+                for (var page : prepared) {
+                    assertThat(page.plan().cursor().plan().budget().maxGroupsPerPage()).isEqualTo(2);
+                    assertThat(page.groups()).hasSize(2);
+                    for (var completed : page.groups()) {
+                        assertThat(attempts.add(completed.receipt().identity().attemptId())).isTrue();
+                        assertThat(tasks.add(completed.task())).isTrue();
+                        assertThat(completed.receipt().outputFiles()).isEqualTo(1);
+                    }
+                }
+                for (var page : prepared) {
+                    long ordinal = page.plan().cursor().ordinal();
+                    for (int action : List.of(1, 3)) {
+                        var proof = gate.resolve("confirmed-" + original.run() + "-" + ordinal + "-" + action);
+                        org.awaitility.Awaitility.await("identical receipt for original, already confirmed page")
+                                .atMost(java.time.Duration.ofSeconds(15)).until(() -> java.nio.file.Files.isRegularFile(proof));
+                        var pair = java.nio.file.Files.readAllLines(proof);
+                        assertThat(pair).hasSize(4);
+                        assertThat(pair.get(0)).isEqualTo(original.table().toString());
+                        assertThat(Long.parseLong(pair.get(1))).isEqualTo(original.originalEpoch());
+                        assertThat(Long.parseLong(pair.get(2))).isPositive();
+                        assertThat(pair.get(3)).matches("[a-f0-9]{64}");
+                    }
+                }
+                var physical = versions(store, before);
+                processes.restartStageCoordinatorKeepingWorkers(() -> java.nio.file.Files.delete(gate.resolve("armed")));
+                assertThat(processes.coordinatorPid()).isNotEqualTo(predecessor);
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> submitted.get(30, java.util.concurrent.TimeUnit.SECONDS))
+                        .isInstanceOf(java.util.concurrent.ExecutionException.class).hasCauseInstanceOf(java.sql.SQLException.class);
+                org.awaitility.Awaitility.await("replacement Coordinator publishes the original positive seal")
+                        .atMost(java.time.Duration.ofSeconds(180))
+                        .until(() -> java.nio.file.Files.isRegularFile(gate.resolve("published")));
+                var successor = PaimonSealedTakeoverFixtureMain.Cut.read(gate.resolve("published"));
+                assertThat(successor.pid()).isEqualTo(processes.coordinatorPid());
+                assertThat(successor.incarnation()).isNotEqualTo(original.incarnation());
+                assertThat(successor.executionFence()).isGreaterThan(original.executionFence());
+                assertThat(successor.successorEpoch()).isGreaterThan(original.originalEpoch());
+                assertThat(successor.table()).isEqualTo(original.table());
+                assertThat(successor.run()).isEqualTo(original.run());
+                assertThat(successor.originalEpoch()).isEqualTo(original.originalEpoch());
+                assertThat(successor.originalFingerprint()).isEqualTo(original.originalFingerprint());
+                assertThat(successor.snapshot()).isEqualTo(original.snapshot());
+                assertThat(successor.preparedProof()).isEqualTo(original.preparedProof());
+                var after = head(catalog);
+                assertThat(after.snapshot()).isEqualTo(before.snapshot()+1);
+                assertThat(catalog.latestCompact(after)).isEqualTo(original.run());
+                org.awaitility.Awaitility.await("original maintenance run and both original settled pages")
+                        .atMost(java.time.Duration.ofSeconds(30)).untilAsserted(() -> {
+                            var reopened = catalog.pages(before, after, original.run());
+                            assertThat(reopened).hasSize(prepared.size());
+                            for (int i=0;i<prepared.size();i++) {
+                                assertThat(CompactionPlanPageCodec.toJson(reopened.get(i).plan()))
+                                        .isEqualTo(CompactionPlanPageCodec.toJson(prepared.get(i).plan()));
+                                assertThat(reopened.get(i).groups()).isEqualTo(prepared.get(i).groups());
+                            }
+                        });
+                var actual = contents(directory, store, catalog, after);
+                assertThat(actual.rows()).isEqualTo(old.rows());
+                assertThat(actual.files()).hasSize(6);
+                assertThat(contents(directory, store, catalog, before).rows()).isEqualTo(old.rows());
+                assertThat(actual.files().stream().filter(old.files()::contains).count()).isEqualTo(2);
+                assertThat(versions(store, after)).isEqualTo(physical);
+                append(processes, 5);
+                var continued = contents(directory, store, catalog, head(catalog));
+                assertThat(continued.rowCount()).isEqualTo(384);
+                old.rows().forEach((bucket, rows) ->
+                        assertThat(continued.rows().get(bucket).subList(0, rows.size())).isEqualTo(rows));
+                for (var retained : List.of(before, after)) {
+                    assertThat(catalog.select(KEY, OptionalLong.of(retained.snapshot())).orElseThrow().publication())
+                            .isEqualTo(retained);
+                    assertThat(contents(directory, store, catalog, retained).rows()).isEqualTo(old.rows());
+                }
+            } finally {
+                java.nio.file.Files.deleteIfExists(gate.resolve("armed"));
+                client.shutdownNow();
+            }
+        });
+    }
+
     private static void append(IndependentLocalProcesses processes, int batch) throws Exception {
         var values = new StringJoiner(",");
         for (int key = 0; key < 32; key++) {
@@ -140,6 +256,7 @@ class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
         try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
             var table = (FileStoreTable) catalog.getTable(Identifier.create("default", "docs"));
             assertThat(table.latestSnapshot().orElseThrow().id()).isEqualTo(publication.snapshot());
+            assertThat(table.coreOptions().writeOnly()).isTrue();
             var read = table.newReadBuilder();
             var ordered = new HashMap<Integer, List<Row>>();
             var files = new HashSet<String>();

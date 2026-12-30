@@ -127,6 +127,7 @@ impl SourceBootstrapCell {
                 | SourceCell::NativeOriginInspection(_)
                 | SourceCell::OrdinaryIcebergAppendSlot(_)
                 | SourceCell::OrdinaryIcebergAppendClaim(_)
+                | SourceCell::OrdinaryIcebergFirstHistory(_)
                 | SourceCell::EventDispatch(_)
                 | SourceCell::EventPublication(_)
                 | SourceCell::GeneratedPublication(_)
@@ -171,10 +172,10 @@ impl SourceBootstrapCell {
                 | SourceCell::IcebergUuid(_)
                 | SourceCell::ManagedIcebergTable(_),
             ) => return Err(CodecError::Inconsistent),
-            Self::Source(SourceCell::TaskPlan(v)) if v.source.lance().is_err() => {
+            Self::Source(SourceCell::TaskPlan(v)) if !matches!(v.source, crate::source::task::OriginalTaskSource::Lance(_)) => {
                 return Err(CodecError::Inconsistent)
             }
-            Self::Source(SourceCell::TaskFrame(v)) if v.owner.source.lance().is_err() => {
+            Self::Source(SourceCell::TaskFrame(v)) if !matches!(v.owner.source, crate::source::task::OriginalTaskSource::Lance(_)) => {
                 return Err(CodecError::Inconsistent)
             }
             Self::Source(v) => (v.key(generation)?, v.encode(revision)?),
@@ -1190,6 +1191,7 @@ impl PendingSourceImportProof {
                 | SourceCell::NativeOriginInspection(_)
                 | SourceCell::OrdinaryIcebergAppendSlot(_)
                 | SourceCell::OrdinaryIcebergAppendClaim(_)
+                | SourceCell::OrdinaryIcebergFirstHistory(_)
                         | SourceCell::GeneratedPublication(_)
                         | SourceCell::StageImport(_)
                         | SourceCell::StagePending(_)

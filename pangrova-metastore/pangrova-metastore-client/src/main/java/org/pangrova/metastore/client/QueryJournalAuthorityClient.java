@@ -440,6 +440,27 @@ public final class QueryJournalAuthorityClient {
             return write;
         }
 
+        /** Original managed journal custody only; not evidence that another provider did or did not commit. */
+        public Optional<org.pangrova.protocol.meta.v1.QueryJournalWriteProgress> originalWriteProgress(
+                MetaCallDeadline sameWorkflow) {
+            requireLive(sameWorkflow);
+            if (!observation.hasOriginalWriteProgress()) return Optional.empty();
+            var progress = observation.getOriginalWriteProgress();
+            var phase = progress.getPhase();
+            var fingerprint = progress.getOriginalCommitFingerprint();
+            boolean absent = phase == org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.NO_MANAGED_INTENT;
+            boolean committed = phase == org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED;
+            if (phase == org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.PHASE_UNSPECIFIED
+                    || phase == org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.UNRECOGNIZED
+                    || (absent ? !fingerprint.isEmpty() : fingerprint.size() != 32
+                            || fingerprint.equals(ByteString.copyFrom(new byte[32])))
+                    || committed != observation.hasWriteCommit()
+                    || committed && !fingerprint.equals(observation.getWriteCommit().getCommitFingerprint())) {
+                throw invalid();
+            }
+            return Optional.of(progress);
+        }
+
         /** Only an ID lookup can prove retirement. Missing evidence does not establish a drain. */
         public Optional<Boolean> executionRetired(MetaCallDeadline sameWorkflow) {
             requireLive(sameWorkflow);
@@ -594,7 +615,8 @@ public final class QueryJournalAuthorityClient {
                 || !value.getTenant().equals(request.getTenant())
                 || !value.getPrincipal().equals(request.getPrincipal())
                 || !matchesSelector(request, value)
-                || ((value.hasExecutionRetired() || value.hasWriteCommit()) && !request.hasQueryId())
+                || ((value.hasExecutionRetired() || value.hasWriteCommit() || value.hasOriginalWriteProgress())
+                        && !request.hasQueryId())
                 || (value.getExecutionRetired() && !value.hasTerminal())) {
             throw invalid();
         }

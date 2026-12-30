@@ -67,7 +67,7 @@ impl Transition<'_> {
                     }
                     Self::transfer_receipt_budget(selected)?;
                 }
-                match iceberg::plan(selected, i, revision)? {
+                match iceberg::plan_original(selected, i, cmd, self.applied, self.provider)? {
                     iceberg::PlanDecision::Conflict => {
                         return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
                     }

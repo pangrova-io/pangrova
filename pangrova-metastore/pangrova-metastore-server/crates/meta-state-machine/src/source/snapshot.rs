@@ -1453,6 +1453,13 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 else {
                     return Err(err("allocation lacks original elected journal"));
                 };
+                if a.base_version == 0 {
+                    use meta_protocol::source::lance::{self, Slot};
+                    let SourceCell::LanceDeclaration(slot)=self.source(lance::declaration_key(self.generation,a.source.table_uuid().map_err(err)?).map_err(err)?)?
+                        else {return Err(err("missing empty-source original"))};
+                    if !matches!(slot.as_ref(),Slot::Document(d) if d.source==a.source && d.schema_sha256==a.base_schema_sha256
+                        && d.declaration_sha256==a.base_root_sha256) {return Err(err("original genesis allocation is detached from its declaration"));}
+                }
                 if !same_source(&h.source, &a.source)
                     || j.source != a.source
                     || j.fingerprint != a.fingerprint
@@ -2096,6 +2103,26 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
             }
+            SourceRelativeValue::Source(SourceCell::IndexNativeBinding(b)) => {
+                use meta_protocol::source::{generation::{self,Record},indexing,subject::source_subject_key};
+                let i=&b.declaration;
+                let g=self.generation;
+                let k=source_subject_key(g,i.owner.execution_id.as_bytes()).map_err(err)?;
+                let signed=self.optional_record(k)?.ok_or_else(||err("missing original SQL subject for Native index"))?;
+                let header=self.optional_record(generation::row_key(g,&i.target.tenant,&b.job,0).map_err(err)?)?
+                    .ok_or_else(||err("missing original Native Generation job"))?;
+                if signed.revision>=record.revision || header.revision!=record.revision ||
+                    !matches!(&signed.value,SourceRelativeValue::Subject(s) if s.tenant==i.target.tenant && s.principal==i.principal && s.statement_sha256==b.statement
+                        && s.query_operation_id==i.owner.execution_id.as_bytes())
+                    || !matches!(&header.value,SourceRelativeValue::Source(SourceCell::Generation(c)) if c.binding.tenant==i.target.tenant
+                        && c.binding.job==b.job && c.binding.digest==b.digest && matches!(c.record,Record::Part(0,_))){
+                    return Err(err("Native index binding differs from original signed DDL or same-revision Generation")); }
+                let SourceCell::Index(d)=self.source(indexing::key(g,&i.target).map_err(err)?)? else{return Err(err("missing Native index declaration"));};
+                if d.root_sha256!=b.root || !indexing::rebuild::Work::physical(&d.target,&i.target) || d.revision<record.revision
+                    || !d.rows.iter().any(|r| r.identity.index_id==i.index_id && r.identity.generation>=i.generation &&
+                        (r.identity.generation!=i.generation || Some(&r.definition)==i.definition.as_ref())){
+                    return Err(err("original Native index no longer has its immutable declaration identity")); }
+            }
             SourceRelativeValue::Source(SourceCell::IndexRebuildWork(work)) => {
                 use meta_protocol::journal::{
                     acceptance::{query_acceptance_key, QueryJournalRecord},
@@ -2294,6 +2321,17 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 // never an installed native namespace, even after its read-only witness returns.
                 plan.verify(self.provider,marker.operator_signer_sha256,&policy,&who.root_route,&who.source_route).map_err(err)?;
                 origin.verify_signatures(plan,policy.maximum_records,self.provider,marker.operator_signer_sha256,policy.native_release_signer_sha256).map_err(err)?;
+            }
+            SourceRelativeValue::Source(SourceCell::OrdinaryIcebergFirstHistory(h)) => {
+                let SourceCell::OrdinaryIcebergAppendSlot(s)=self.source(h.next_slot.key(self.generation).map_err(err)?)?
+                    else{return Err(err("first Iceberg snapshot missing original SDK metadata slot"))};
+                let SourceCell::ManagedFormatJournal(j)=self.source(meta_protocol::source::publication::original_journal_key(
+                    self.generation,&h.next_slot.owner.write.owner.execution_id).map_err(err)?)?
+                    else{return Err(err("first Iceberg snapshot lacks its accepted native SDK journal"))};
+                if h.accepted_at.index!=record.revision || !h.accepted_at.at_or_before(self.applied_log){
+                    return Err(err("ordinary Iceberg initial history outside original acceptance"));
+                }
+                h.require_accepted(&j,&s).map_err(err)?;
             }
             SourceRelativeValue::Source(SourceCell::OrdinaryIcebergAppendSlot(slot)) => {
                 self.check_ordinary_append_slot(record.revision, slot)?;

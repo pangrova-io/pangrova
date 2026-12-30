@@ -834,9 +834,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
         enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.PAIMON, new SdkCatalog(catalog, report)));
     }
 
-    void enrollPaimonSequence(String catalog, Path report) throws Exception {
+    void enrollPaimonSequence(String catalog, Path report, boolean sealedOnly) throws Exception {
         enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.PAIMON, new SdkCatalog(catalog, report)),
-                false, null, List.of(), true);
+                false, null, List.of(), true, sealedOnly);
     }
 
     record SdkCatalog(String name, Path report) {}
@@ -863,12 +863,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private void enrollSdkCompaction(Map<SdkCompactionFixtureManifest, SdkCatalog> bindings, boolean fixedMow,
             org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup, List<String> coordinatorExtra)
             throws Exception {
-        enrollSdkCompaction(bindings, fixedMow, lookup, coordinatorExtra, false);
+        enrollSdkCompaction(bindings, fixedMow, lookup, coordinatorExtra, false, false);
     }
 
     private void enrollSdkCompaction(Map<SdkCompactionFixtureManifest, SdkCatalog> bindings, boolean fixedMow,
             org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup, List<String> coordinatorExtra,
-            boolean paimonSequence) throws Exception {
+            boolean paimonSequence, boolean sealedOnly) throws Exception {
         var formats = bindings.keySet().stream().sorted().toList();
         String format = formats.size() == 1 ? formats.get(0).format() : "mixed";
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
@@ -926,7 +926,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             peers.add(new SdkCompactionFixtureManifest.Peer(id, live.workerExecutionIdentity(), token));
         }
         var manifest = SdkCompactionFixtureManifest.write(root, port, coordinatorIdentity,
-                tls.root(), ProcessSecurityAuthority.TENANT, declarations, peers, fixedMow, lookup, paimonSequence);
+                tls.root(), ProcessSecurityAuthority.TENANT, declarations, peers, fixedMow, lookup, paimonSequence, sealedOnly);
         enrollOrdinaryWorkers(() -> {
             coordinatorArgs.addAll(coordinatorExtra);
             coordinatorReleaseArguments = List.copyOf(coordinatorArgs);

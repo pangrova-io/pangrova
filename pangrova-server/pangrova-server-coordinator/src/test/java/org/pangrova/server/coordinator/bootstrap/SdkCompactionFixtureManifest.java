@@ -61,6 +61,15 @@ public enum SdkCompactionFixtureManifest {
             String tenant, Map<SdkCompactionFixtureManifest, CatalogExecutionBinding> bindings,
             List<Peer> workers, boolean fixedMow,
             org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup, boolean paimonSequence) throws IOException {
+        return write(root, port, coordinator, ca, tenant, bindings, workers, fixedMow, lookup, paimonSequence, false);
+    }
+
+    public static Path write(Path root, int port, TestTlsAuthority.Identity coordinator, Path ca,
+            String tenant, Map<SdkCompactionFixtureManifest, CatalogExecutionBinding> bindings,
+            List<Peer> workers, boolean fixedMow,
+            org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup,
+            boolean paimonSequence, boolean sealedOnly) throws IOException {
+        if (sealedOnly && !paimonSequence) throw new IllegalArgumentException("Sealed-only recovery requires the two-page scenario");
         if (paimonSequence && (bindings.size() != 1 || !bindings.containsKey(PAIMON) || fixedMow || lookup != null)) {
             throw new IllegalArgumentException("Two-page sequence qualification requires one ordinary Paimon deployment");
         }
@@ -95,7 +104,8 @@ public enum SdkCompactionFixtureManifest {
                                 worker.identity().incarnationId())).toList()));
         var paimon = bindings.containsKey(PAIMON) ? new PaimonCompactionDeploymentFactory.Manifest(
                 1, listener, run, List.of(scope(bindings.get(PAIMON), tenant)), peers,
-                recovery, recovery, List.of(), reads, mow) : null;
+                sealedOnly ? List.of(scope(bindings.get(PAIMON), tenant)) : recovery,
+                recovery, List.of(), reads, mow) : null;
         Object manifest;
         if (iceberg != null && paimon != null) {
             manifest = new MixedCompactionDeploymentFactory.Manifest(1, iceberg, paimon);

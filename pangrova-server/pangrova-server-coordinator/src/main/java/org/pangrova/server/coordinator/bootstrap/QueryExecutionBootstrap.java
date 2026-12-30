@@ -148,6 +148,14 @@ final class QueryExecutionBootstrap {
     }
     private WorkerManager workerManager;
     private MetaExternalRegistrationTask.Deployment externalRegistrations;
+    private Optional<CoordinatorNativeIndexOutputDeployment> nativeIndexOutput = Optional.empty();
+
+    void configureNativeIndexOutput(CoordinatorNativeIndexOutputDeployment deployment) {
+        if (metadataFactory != null || nativeIndexOutput.isPresent()) {
+            throw new IllegalStateException("Native index output must be installed before task admission");
+        }
+        nativeIndexOutput = Optional.of(Objects.requireNonNull(deployment));
+    }
 
     void configureExternalRegistrations(MetaExternalRegistrationTask.Deployment deployment) {
         if (metadataFactory != null || externalRegistrations != null) {
@@ -704,7 +712,8 @@ final class QueryExecutionBootstrap {
         if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
             var indexDeclarations = new MetaIndexDeclarations(authority, metaCatalogProjection, metaSecrets,
                     () -> config.role().isMaintenance() ? Optional.ofNullable(moduleBootstrap)
-                            .map(ModuleIntegrationBootstrap::getMetaScalar) : Optional.empty());
+                            .map(ModuleIntegrationBootstrap::getMetaScalar) : Optional.empty(),
+                    nativeIndexOutput);
             indexDeclarations.register(metadataFactory);
             if (config.role().isMaintenance() && config.indexingEnabled() && moduleBootstrap != null
                     && moduleBootstrap.getMetaScalar() != null) {

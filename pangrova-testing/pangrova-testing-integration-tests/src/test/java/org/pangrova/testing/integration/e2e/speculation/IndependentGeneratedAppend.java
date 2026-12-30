@@ -5,6 +5,7 @@ import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.testing.integration.control.ai.SubmittedModelDeployment;
 import org.pangrova.testing.integration.e2e.ai.GeneratedSqlPublicationAssertions.PublicationReceipt;
 
 import java.io.ByteArrayInputStream;
@@ -49,8 +50,10 @@ record IndependentGeneratedAppend(PublicationReceipt receipt, String stagingUri,
         if (modelCount <= 0 || modelCount > 256) throw new IOException("Invalid original model roster");
         var models = new java.util.HashMap<String,String>();
         for (int i=0; i<modelCount; i++) {
-            String name = in.readUTF(), signature = in.readUTF();
-            if (models.putIfAbsent(name, signature) != null || !Sha256Digests.isSha256Hex(signature)) {
+            var original = SubmittedModelDeployment.read(in);
+            var independentlyAuthorized = SubmittedModelDeployment.read(in);
+            var signature = original.requireCurrent(independentlyAuthorized);
+            if (models.putIfAbsent(original.name(), signature) != null) {
                 throw new IOException("Invalid original dispatch model");
             }
         }

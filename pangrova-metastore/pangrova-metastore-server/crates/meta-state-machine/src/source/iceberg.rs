@@ -2,6 +2,7 @@
 //! metadata files, manifests, snapshots, statistics and data stay with the
 //! SDK/object store; Meta owns bounded catalog bindings, current pointers
 //! and the exclusive identity indexes.
+mod first;
 pub(super) mod identity;
 mod tags;
 pub(super) mod target;
@@ -327,6 +328,14 @@ pub(super) fn plan(
     intent: &ManagedIcebergCatalogIntent,
     revision: u64,
 ) -> io::Result<PlanDecision> {
+    plan_inner(selected,intent,revision,None)
+}
+pub(super) fn plan_original(selected:&mut Selected<'_,'_>,intent:&ManagedIcebergCatalogIntent,
+    command:&meta_protocol::source::publication::SourceAuthorityCommand,applied:PersistedLogId,
+    crypto:&rustls::crypto::CryptoProvider)->io::Result<PlanDecision>{
+    plan_inner(selected,intent,applied.index,Some(first::Context{command,applied,crypto}))
+}
+fn plan_inner(selected:&mut Selected<'_,'_>,intent:&ManagedIcebergCatalogIntent,revision:u64,first:Option<first::Context<'_>>)->io::Result<PlanDecision>{
     let g = selected.generation;
     match &intent.action {
         ManagedIcebergCatalogAction::ColumnTag { change, .. } => {
@@ -617,6 +626,20 @@ pub(super) fn plan(
             // Never erase a captured empty SDK root through a pointer-only or
             // unrelated write. Its first successor requires its own original parent proof.
             if existing.ordinary.is_some() {
+                let Some(context)=&first else{return Ok(PlanDecision::Conflict)};
+                return first::plan(selected,context,intent,&existing,&namespace_record);
+            }
+            // An ordinary positive proof cannot be ignored by an unrelated pointer-only route.
+            // The private refresh route admits its own original selected journal, never this fallback.
+            if super::apply::refresh::reserved(&existing.namespace, &existing.table) {
+                let Some(permit) = permit else { return Ok(PlanDecision::Conflict); };
+                let Some(context) = &first else { return Ok(PlanDecision::Conflict); };
+                if !super::apply::refresh::native::validate_private_commit(
+                    selected, intent, &existing, permit, &context.command.route, context.command.observed_at, context.crypto,
+                )? {
+                    return Ok(PlanDecision::Conflict);
+                }
+            } else if permit.as_ref().is_some_and(|p| p.native_preparation_sha256.is_some()) {
                 return Ok(PlanDecision::Conflict);
             }
             // Neither a generic quality receipt nor a CDC proof can replace a

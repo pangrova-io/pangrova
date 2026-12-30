@@ -114,6 +114,22 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
 
     private static void withVersionedCatalog(Path reports, boolean scalar, boolean sequence, String firstReadSql,
             CatalogScenario scenario) throws Exception {
+        withVersionedCatalog(reports, scalar, sequence, firstReadSql, null, scenario);
+    }
+
+    @FunctionalInterface
+    interface TakeoverScenario {
+        void run(IndependentLocalProcesses processes, S3Client objects, Path barrier) throws Exception;
+    }
+
+    static void withSealedSequenceCatalog(Path reports, TakeoverScenario scenario) throws Exception {
+        var barrier = new java.util.concurrent.atomic.AtomicReference<Path>();
+        withVersionedCatalog(reports, false, true, null, barrier::set,
+                (processes, objects) -> scenario.run(processes, objects, java.util.Objects.requireNonNull(barrier.get())));
+    }
+
+    private static void withVersionedCatalog(Path reports, boolean scalar, boolean sequence, String firstReadSql,
+            java.util.function.Consumer<Path> barrier, CatalogScenario scenario) throws Exception {
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
@@ -126,11 +142,14 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                         firstReadSql);
                 processes.enableOrdinaryWriteReceipts();
                 if (scalar) processes.configureScalarArtifacts(INDEX_ROOT);
+                if (barrier != null) barrier.accept(processes.enableCoordinatorQualification(
+                        PaimonSealedTakeoverFixtureMain.class, PaimonSealedTakeoverFixtureMain.DIRECTORY,
+                        "paimon-sealed-takeover", ProcessMutationFaults.class, PaimonConfirmedPageReplay.class));
                 processes.startCoordinatorAndFirstWorker();
                 if (firstReadSql == null) IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
                 else processes.verifyProvisionedPaimon();
                 var signedInput = unqualifiedCreate(processes, reports, "lake");
-                if (sequence) processes.enrollPaimonSequence("lake", signedInput);
+                if (sequence) processes.enrollPaimonSequence("lake", signedInput, barrier != null);
                 else processes.enrollPaimonCompaction("lake", signedInput);
                 scenario.run(processes, objects);
             } catch (Exception | Error failure) {

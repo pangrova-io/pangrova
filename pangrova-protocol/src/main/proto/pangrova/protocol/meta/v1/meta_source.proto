@@ -603,6 +603,18 @@ message IndexProperty {
 }
 
 // Only active build declarations are projected. A declaration never proves a usable index.
+message NativeIndexGenerationObservation {
+  bytes index_id = 1;
+  uint32 generation = 2;
+  string job_id = 3;
+  bytes original_sha256 = 4;
+  uint64 declaration_revision = 5;
+  uint64 publication_revision = 6;
+  bytes manifest_sha256 = 7;
+  bytes reports_sha256 = 8;
+  AnchorInstant published_at = 9;
+}
+
 message IndexDirectoryObservation {
   ReadRoute route = 1;
   RaftLogId applied = 2;
@@ -620,6 +632,7 @@ message IndexDirectoryObservation {
   optional uint64 directory_revision = 14;
   repeated IndexDefinitionObservation rows = 15;
   IndexPublicationObservation publication = 16;
+  NativeIndexGenerationObservation native_generation = 17;
 }
 
 message ReadIndexDirectoryResponse {
@@ -1208,6 +1221,8 @@ message IcebergInputObservation {
   repeated IcebergReadMember members = 18;
   // Zero identifies a table that has never accepted a tag mutation.
   optional uint64 column_tag_revision = 19;
+  // Exact canonical bound Native membership, only with the same authorized positive observation.
+  optional bytes native_membership_evidence = 22;
 }
 
 message ReadIcebergInputResponse {

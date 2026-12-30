@@ -269,10 +269,27 @@ message QueryJournalAcceptanceObservation {
   // Only a query_id read can return the original table publication. Absence
   // does not authorize another write or establish a negative outcome.
   QueryJournalWriteCommit write_commit = 21;
+  // Observational only: identifies the exact original managed-write custody phase.
+  // A missing phase or an absent managed intent does not decide external provider effects.
+  QueryJournalWriteProgress original_write_progress = 22;
 }
 
 // Same-cut projection of the guarded source CAS and its exact retained receipt.
 // A table name, current head or task report cannot substitute for this evidence.
+message QueryJournalWriteProgress {
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    NO_MANAGED_INTENT = 1;
+    REDO_CUSTODY_PENDING = 2;
+    REDO_CUSTODY_COMMITTED = 3;
+    PROPOSAL_CUSTODY_PENDING = 4;
+    PROPOSAL_CUSTODY_COMMITTED = 5;
+    SOURCE_COMMITTED = 6;
+  }
+  Phase phase = 1;
+  bytes original_commit_fingerprint = 2;
+}
+
 message QueryJournalWriteCommit {
   bytes operation_id = 1;
   bytes intent_sha256 = 2;

@@ -360,6 +360,11 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
                 original_replay_valid_through: v.original_replay_valid_through.map(wire_time),
                 frame_claim: Some(claim),
                 execution_retired,
+                original_write_progress: v.original_write_progress.map(|(phase, fingerprint)|
+                    wire::QueryJournalWriteProgress {
+                        phase: i32::from(phase),
+                        original_commit_fingerprint: fingerprint.map(Vec::from).unwrap_or_default(),
+                    }),
                 write_commit: v
                     .write_commit
                     .as_ref()

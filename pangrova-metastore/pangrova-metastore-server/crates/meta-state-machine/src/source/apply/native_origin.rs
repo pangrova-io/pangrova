@@ -286,3 +286,73 @@ pub fn read_native_origin_observation(
         valid_through: lease.min(row.valid_through),
     }))
 }
+
+/// A read-only inspection is never a substitute for this installed policy.
+/// Re-resolve both permanent coordinator processes, both pinned signers and
+/// the exact selected routes before using a previously prepared SDK journal.
+pub(in crate::source) fn current_installed(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    now: InstantValue,
+    crypto: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<meta_protocol::managed::policy::SignedNativeProofPolicy>> {
+    use meta_protocol::managed::policy::{native_proof_policy_key, SignedNativeProofPolicy};
+    let Some(bytes) = selected.get(native_proof_policy_key(selected.generation).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    let (rev, policy) = SignedNativeProofPolicy::decode(&bytes).map_err(err)?;
+    prior(rev, selected.previous)?;
+    let Some((root, _)) = selected.active_route(ROOT_DIRECTORY_SCOPE)? else {
+        return Ok(None);
+    };
+    let Some((registry, _)) = selected.active_route(coordinator::COORDINATOR_REGISTRY_SCOPE)?
+    else {
+        return Ok(None);
+    };
+    let Some((source, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
+        return Ok(None);
+    };
+    if source != *target {
+        return Ok(None);
+    }
+    let Some((scope, _)) = crate::source::selected_source_policy(selected, target, now, crypto)?
+    else {
+        return Ok(None);
+    };
+    let Some(marker) = selected.get_family(Family::HardState, ROOT_GENESIS_KEY.to_vec())? else {
+        return Ok(None);
+    };
+    let root_marker = RootGenesisCommitment::decode(&marker).map_err(err)?;
+    if root_marker
+        .retention_released
+        .as_ref()
+        .is_none_or(|r| !r.released_at.at_or_before(selected.applied))
+    {
+        return Ok(None);
+    }
+    let Some((writer, wp)) = raw_actor(selected, policy.body.writer.certificate_sha256)? else {
+        return Ok(None);
+    };
+    let Some((observer, op)) = raw_actor(selected, policy.body.observer.certificate_sha256)? else {
+        return Ok(None);
+    };
+    if policy
+        .verify(
+            crypto,
+            root_marker.operator_signer_sha256,
+            &scope,
+            &root,
+            target,
+        )
+        .is_err()
+        || policy
+            .body
+            .require_actors(&root, &registry, target, (&writer, &wp), (&observer, &op))
+            .is_err()
+        || selected.exhausted
+    {
+        return Ok(None);
+    }
+    Ok(Some(policy))
+}
