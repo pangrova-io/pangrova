@@ -42,6 +42,7 @@ import java.util.function.LongSupplier;
 
 /** Publishes one accepted or terminal binary event through its original immutable provider slot. */
 final class MetaQueryJournalTransfer {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(MetaQueryJournalTransfer.class);
     private static final String CONTENT_TYPE = "application/octet-stream";
 
     private final QueryJournalAuthorityClient coordinator;
@@ -181,8 +182,11 @@ final class MetaQueryJournalTransfer {
         long verified = committed("verify", provider.mutate(QueryJournalIntentCodec.verify(selector, actor, startSha,
                 target, original, selector.draftSha256(), terminal, expiry), workflow), acknowledged);
         requireLive.run();
-        committed("commit", coordinator.mutate(
+        long committedRevision = committed("commit", coordinator.mutate(
                 QueryJournalIntentCodec.commit(selector, event.owner(), terminal, expiry), workflow), verified);
+        LOG.info("event=meta_journal_committed queryHash={} revision={} terminal={}",
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(event.owner().anchor().executionId()),
+                committedRevision, terminal);
         return Math.toIntExact(observation.getProviderPolicy().getMaximumEventBytes());
     }
 

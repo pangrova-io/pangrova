@@ -836,6 +836,17 @@ All logs use a JSON structured format, making them easy to collect and query wit
 }
 ```
 
+The Coordinator emits `meta_journal_committed` after MetaServer confirms
+each accepted or terminal event. The `terminal` flag distinguishes those
+events. `meta_execution_retired` records a confirmed retirement, including
+one resolved through the original operation after a lost reply. Both events
+carry the applied revision. `meta_journal_history_read` records a read attempt
+and its purpose, even when the request fails.
+
+Correlate these events using `queryHash`, the SHA-256 digest of the UTF-8 query
+ID. A missing log entry does not establish that a write failed. Resolve an
+uncertain write through the original MetaServer receipt before proceeding.
+
 ### 7.2 Log Level Conventions
 
 | Level | Use Case | Example |

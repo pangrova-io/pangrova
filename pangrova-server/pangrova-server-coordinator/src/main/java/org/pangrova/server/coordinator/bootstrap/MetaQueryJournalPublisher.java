@@ -670,6 +670,8 @@ final class MetaQueryJournalPublisher {
 
     private <T> Optional<T> readHistory(String queryId, String principal, String claim,
             HistoryPurpose purpose, HistoryReader<T> reader) {
+        LOG.info("event=meta_journal_history_read queryHash={} purpose={}",
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(queryId), purpose);
         var selected = authorities.tenants().resolve(principal, claim, callTimeout);
         var workflow = selected.workflow();
         var deadline = selected.active().expiresAt();

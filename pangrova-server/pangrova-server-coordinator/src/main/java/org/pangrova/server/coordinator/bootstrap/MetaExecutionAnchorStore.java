@@ -400,6 +400,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                         "Meta execution release rejected: " + response.getRejected().getReason());
             }
             MetaExecutionGrants.requireReleased(response, persisted);
+            if (action.hasRetireOwner()) recordRetirement(response.getReceipt());
             coordinatorWork.exited(anchor);
             return true;
         });
@@ -460,6 +461,14 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             throw new IllegalStateException("Meta execution retirement exceeds local pending bound");
         }
         withheld.put(id, pending);
+    }
+
+    private static void recordRetirement(ExecutionOwnerMutationReceipt receipt) {
+        var owner = receipt.getAnchor();
+        if (!owner.getRetired()) throw new IllegalStateException("Retirement receipt retained a live owner");
+        LOG.info("event=meta_execution_retired queryHash={} revision={}",
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(owner.getAnchor().getExecutionId()),
+                receipt.getAppliedRevision());
     }
 
     private static ExecutionOwnerMutationRequest releaseAction(PersistedExecutionOwnership persisted, Release release) {
@@ -684,6 +693,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         if (operation.unresolved()) {
             throw new IllegalStateException("Original execution ownership remains unresolved");
         }
+        if (original.hasRetireOwner() && status.hasReceipt()) recordRetirement(status.getReceipt());
         synchronized (this) {
             if (original.hasRetireOwner() && status.hasReceipt()) {
                 var pending = withheld.get(original.getExecutionId());
@@ -802,6 +812,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         var action = releaseAction(observed, release);
         var response = submit(current.client().begin(action, absolute), absolute);
         MetaExecutionGrants.requireReleased(response, observed);
+        if (action.hasRetireOwner()) recordRetirement(response.getReceipt());
         if (release == Release.RETIRE) retired.add(renewed);
         synchronized (this) {
             withheld.remove(renewed.executionId(), next);
