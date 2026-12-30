@@ -93,10 +93,20 @@ public final class OrdinaryPublicationDispatch {
         var response = client.call(endpoint, WorkerNativeDatasetControl.command(
                 RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE,
                 original.toBuilder().setInvocationId(invocation.invocationId()).build()), original.getDeadlineEpochMs());
+        requireMarker(response, original.getCommitFingerprint(), invocation.invocationId());
+    }
+
+    /** Validate a returned marker without granting publication or sending a second SDK command. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void requireMarker(org.pangrova.protocol.v2.RuntimeCommandResponse response,
+            String originalFingerprint, String originalInvocation) {
+        if (!response.getSuccess() || response.hasError()) {
+            throw new IllegalArgumentException("Ordinary worker did not return a successful marker");
+        }
         try {
             var marker = response.getPayload().unpack(PrepareDistributedWriteResult.class);
-            if (!marker.getSdkJoined() || !marker.getCommitFingerprint().equals(original.getCommitFingerprint())
-                    || !marker.getInvocationId().equals(invocation.invocationId())
+            if (!marker.getSdkJoined() || !marker.getCommitFingerprint().equals(originalFingerprint)
+                    || !marker.getInvocationId().equals(originalInvocation)
                     || marker.getOutcome() != WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED
                     || marker.hasPublication() || marker.hasObjectPage() || !marker.getUnknownFields().asMap().isEmpty()) {
                 throw new IllegalArgumentException("Ordinary worker marker differs from its original preparation");

@@ -95,6 +95,14 @@ final class MetaWriteFrame {
 
     static void requireOriginals(AcceptedRecord record, QueryJournalWrite.Originals selected,
             byte[] redo, byte[] proposal) throws IOException {
+        validatedOriginal(record, selected, redo, proposal);
+    }
+
+    /** Return the elected redo only after verifying its subject and its exact committed source proposal. */
+    record ValidatedOriginal(WriteCommitEntry entry, Optional<QueryJournalWrite.LanceJoin> join) {}
+
+    static ValidatedOriginal validatedOriginal(AcceptedRecord record, QueryJournalWrite.Originals selected,
+            byte[] redo, byte[] proposal) throws IOException {
         var owner = record.owner();
         var frame = readRedo(selected.redo().canonicalEvent().toByteArray(), redo,
                 selected.receipt().commitFingerprint(), owner.queryId(), owner.coordinatorId(),
@@ -115,9 +123,10 @@ final class MetaWriteFrame {
             long seconds = in.readLong();
             int nanos = in.readInt();
             if (nanos < 0 || nanos >= NANOS_PER_SECOND) throw new IOException("Invalid write deadline");
-            selected.receipt().requireProposal(kind, operation, java.time.Instant.ofEpochSecond(seconds, nanos),
+            var join = selected.receipt().originalJoin(kind, operation, java.time.Instant.ofEpochSecond(seconds, nanos),
                     bytes(in));
             if (in.read() != -1) throw new IOException("Trailing bytes in selected proposal");
+            return new ValidatedOriginal(entry, join);
         }
     }
 

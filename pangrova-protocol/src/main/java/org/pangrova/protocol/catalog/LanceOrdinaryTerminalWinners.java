@@ -61,6 +61,33 @@ public final class LanceOrdinaryTerminalWinners {
         return lance.hasOrdinaryFile() && StorageObjectScope.remoteProvider(lance.getDatasetUri()).isPresent();
     }
 
+    /** A retained attestation, not a capability to read or delete the object. */
+    public record WinningSidecar(org.pangrova.protocol.v2.TaskAttemptId attempt, long rows, ExactReceipt object) {}
+
+    /** Read only the original Winner sidecars from an already verified complete ordinary INSERT redo. */
+    public static List<WinningSidecar> originalSidecars(Intent intent) {
+        var lance = binding(intent);
+        if (!ordinary(lance) || !"INSERT".equals(intent.writeMode())
+                || !LanceOrdinaryFilePlan.matchesMode(lance, intent.writeMode())
+                || lance.getExpectedReadVersion() != intent.baseSnapshotId()
+                || intent.fragments.isEmpty() || intent.fragments.size() > LanceOrdinaryPublication.MAX_WINNERS) {
+            throw new IllegalArgumentException("Expected a bounded original ordinary INSERT cohort");
+        }
+        var seen = new HashSet<String>();
+        var revisions = new HashSet<org.pangrova.common.file.ExactObjectRevision>();
+        var sidecars = new java.util.ArrayList<WinningSidecar>(intent.fragments.size());
+        for (var bytes : intent.fragments) {
+            var winner = parse(bytes);
+            requireFragment(intent, lance, winner);
+            var original = transaction(lance, winner);
+            if (!seen.add(winner.getTaskAttempt().getTaskId()) || !revisions.add(original.revision())) {
+                throw new IllegalArgumentException("Duplicate elected original winner or sidecar");
+            }
+            sidecars.add(new WinningSidecar(winner.getTaskAttempt(), winner.getRowsWritten(), original));
+        }
+        return List.copyOf(sidecars);
+    }
+
     /** Decode the complete bounded original terminal winner cohort. */
     public static List<Winner> require(Intent intent, SourcePublicationReservation reservation) {
         var lance = binding(intent);

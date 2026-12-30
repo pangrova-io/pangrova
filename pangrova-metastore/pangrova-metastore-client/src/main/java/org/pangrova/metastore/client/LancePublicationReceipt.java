@@ -18,14 +18,13 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 record LancePublicationReceipt(AcceptedRecord record, String fingerprint, UUID table, long head, String manifest) {
     private static final int SHA = 32;
     private static final int UUID_BYTES = 16;
-    private static final int WINNER_BYTES = 2 * SHA + Long.BYTES;
     private static final int MAX_WINNERS = 256;
     private static final int MAX_TEXT = 1024;
     private static final int FINAL = 5;
     private static final int PUBLISH = 7;
     private static final String MESSAGE = "Lance proposal differs from the historical commit";
 
-    void require(byte[] operation, byte[] body) {
+    QueryJournalWrite.LanceJoin require(byte[] operation, byte[] body) {
         try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
             if (!Arrays.equals(operation, LanceOrdinarySlotClient.operation(body))) throw invalid(MESSAGE);
             var owner = record.owner();
@@ -40,15 +39,20 @@ record LancePublicationReceipt(AcceptedRecord record, String fingerprint, UUID t
             byte[] commitment = in.readNBytes(SHA);
             if (in.readUnsignedByte() != FINAL) throw invalid(MESSAGE);
             int start = body.length - in.available();
-            requireQuery(in);
-            requireObjects(in, body, start, commitment);
+            var issued = requireQuery(in);
+            var objects = requireObjects(in, body, start, commitment);
             if (in.read() != -1) throw invalid(MESSAGE);
+            return new QueryJournalWrite.LanceJoin(issued.id(), issued.request(), issued.worker(), issued.endpoint(),
+                    issued.domain(), issued.incarnation(), issued.base(), issued.rows(), issued.winners(), issued.joined(),
+                    objects[0], objects[1]);
         } catch (IOException malformed) {
             throw new IllegalArgumentException(MESSAGE, malformed);
         }
     }
 
-    private void requireQuery(DataInputStream in) throws IOException {
+    private record Issued(String id, String request, String worker, String endpoint, String domain, String incarnation,
+            long base, long rows, java.util.List<QueryJournalWrite.LanceWinner> winners, String joined) {}
+    private Issued requireQuery(DataInputStream in) throws IOException {
         var owner = record.owner();
         expect(in, encode(out -> {
             SourceCatalogIntentCodec.writeOwner(out, owner.queryId(), owner.coordinatorId(),
@@ -68,15 +72,36 @@ record LancePublicationReceipt(AcceptedRecord record, String fingerprint, UUID t
         int proof = in.readUnsignedByte();
         if (proof > 1) throw invalid(MESSAGE);
         if (proof == 1) in.skipNBytes(3 * SHA + Long.BYTES);
-        in.skipNBytes(UUID_BYTES + SHA);
-        skipNames(in); // original worker, endpoint, domain, incarnation
-        in.skipNBytes(3 * Long.BYTES + SHA);
-        int count = in.readUnsignedShort();
-        if (count < 1 || count > MAX_WINNERS) throw invalid(MESSAGE);
-        in.skipNBytes((long) count * WINNER_BYTES + SHA);
+        String id = hex(in, UUID_BYTES), request = hex(in, SHA);
+        String worker = name(in), endpoint = name(in), domain = name(in), incarnation = name(in);
+        long timestamp = in.readLong(), base = in.readLong(), rows = in.readLong();
+        if (timestamp < 0 || base < 0 || rows < 0) throw invalid(MESSAGE);
+        in.skipNBytes(SHA); // original next source payload
+        var winners = readWinnerCohort(in);
+        return new Issued(id, request, worker, endpoint, domain, incarnation, base, rows, winners, hex(in, SHA));
     }
 
-    private void requireObjects(DataInputStream in, byte[] body, int start, byte[] commitment) throws IOException {
+    /** Read the complete elected cohort and, for frozen Stage appends only, its matching actual projection. */
+    static java.util.List<QueryJournalWrite.LanceWinner> readWinnerCohort(DataInputStream in) throws IOException {
+        int marker = in.readUnsignedShort();
+        int count = marker & 0x7fff;
+        if (count < 1 || count > MAX_WINNERS) throw invalid(MESSAGE);
+        var winners = new java.util.ArrayList<QueryJournalWrite.LanceWinner>(count);
+        for (int i = 0; i < count; i++) {
+            var admission = hex(in, SHA); long written = in.readLong();
+            if (written < 0) throw invalid(MESSAGE);
+            winners.add(new QueryJournalWrite.LanceWinner(admission, written, hex(in, SHA)));
+        }
+        if ((marker & 0x8000) != 0) {
+            // The frozen Stage projection and the one observed by the original elected SDK must agree.
+            var frozen = in.readNBytes(SHA);
+            if (frozen.length != SHA || Arrays.equals(frozen, new byte[SHA])) throw invalid(MESSAGE);
+            expect(in, frozen);
+        }
+        return java.util.List.copyOf(winners);
+    }
+
+    private TransferObject[] requireObjects(DataInputStream in, byte[] body, int start, byte[] commitment) throws IOException {
         long transactionBytes = in.readLong();
         byte[] transaction = in.readNBytes(SHA);
         long manifestBytes = in.readLong();
@@ -95,6 +120,22 @@ record LancePublicationReceipt(AcceptedRecord record, String fingerprint, UUID t
                 || !root.objectKey().endsWith("/_pangrova/prepared/" + fingerprint + ".manifest")) {
             throw invalid(MESSAGE);
         }
+        return new TransferObject[]{new TransferObject(tx, first.contentSha256()), new TransferObject(root, second.contentSha256())};
+    }
+
+    private static String hex(DataInputStream in, int size) throws IOException {
+        byte[] value=in.readNBytes(size);
+        if (value.length!=size) throw invalid(MESSAGE);
+        return java.util.HexFormat.of().formatHex(value);
+    }
+
+    private static String name(DataInputStream in) throws IOException {
+        int length=in.readUnsignedShort();
+        if (length < 1 || length > MAX_TEXT) throw invalid(MESSAGE);
+        var bytes=in.readNBytes(length); if (bytes.length!=length) throw invalid(MESSAGE);
+        var decoded=java.nio.charset.StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+        if (decoded.isBlank()) throw invalid(MESSAGE);
+        return decoded;
     }
 
     private static void expect(DataInputStream in, byte[] expected) throws IOException {

@@ -71,6 +71,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
@@ -87,12 +88,18 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
     private final Fleet fleet;
     private final CoordinatorBootstrap coordinator;
     private final boolean owner;
+    private final CoordinatorBootstrapConfig.TransportConfig transport;
 
     public static MetaOrdinaryFixture open(Path directory) throws Exception {
+        return open(directory, CoordinatorBootstrapConfig.TransportConfig.defaults());
+    }
+
+    /** A Native cohort configures its real private callback listener and signed roster before host startup. */
+    static MetaOrdinaryFixture open(Path directory, CoordinatorBootstrapConfig.TransportConfig transport) throws Exception {
         var fleet = new Fleet();
         try {
             fleet.start(directory);
-            return new MetaOrdinaryFixture(fleet, true);
+            return new MetaOrdinaryFixture(fleet, true, transport);
         } catch (Exception | Error failure) {
             try {
                 fleet.close();
@@ -104,19 +111,34 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
     }
 
     private MetaOrdinaryFixture(Fleet fleet, boolean owner) throws Exception {
+        this(fleet, owner, CoordinatorBootstrapConfig.TransportConfig.defaults());
+    }
+
+    private MetaOrdinaryFixture(Fleet fleet, boolean owner,
+            CoordinatorBootstrapConfig.TransportConfig transport) throws Exception {
+        this(fleet, owner, transport, 0);
+    }
+
+    private MetaOrdinaryFixture(Fleet fleet, boolean owner,
+            CoordinatorBootstrapConfig.TransportConfig transport, int httpPort) throws Exception {
         this.fleet = fleet;
         this.owner = owner;
+        this.transport = Objects.requireNonNull(transport, "transport");
         var id = "ordinary-" + UUID.randomUUID();
         var config = new CoordinatorBootstrapConfig(
-                new CoordinatorBootstrapConfig.CoreConfig(id, 0, 30_000, CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
+                new CoordinatorBootstrapConfig.CoreConfig(id, httpPort, 30_000, CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
                 new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, true, false),
-                CoordinatorBootstrapConfig.QueryConfig.defaults(), CoordinatorBootstrapConfig.TransportConfig.defaults(),
+                CoordinatorBootstrapConfig.QueryConfig.defaults(), transport,
                 CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
                 SignedOidcCoordinatorTestBase.oauth(fleet.issuer.uri(), "pangrova", fleet.peerKey), null);
         coordinator = fleet.authority.start(config);
     }
 
     CoordinatorBootstrap host() { return coordinator; }
+    Optional<OrdinaryFileDeployment.Roster> configuredRoster() {
+        return transport.fileCustodyPeerRoster().map(OrdinaryFileDeployment::readRoster);
+    }
+    int httpPort() { return coordinator.getHttpPort(); }
     CoordinatorMetaRuntime runtime() { return coordinator.metaRuntime(); }
     MetaWriteJournal managedJournal() { return coordinator.runningQuery().managedJournal(); }
 
@@ -194,7 +216,7 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
         var identity = proof.identity();
         var query = new QuerySession(id, Map.of(), identity, access.tenant(), Optional.empty(),
                 new OtelExecutionTraceContextFactory().capture(), new QuerySession.SourceSelection(Map.of(),
-                Map.of(), Map.of()), Map.of(), false, OptionalLong.empty(), Optional.empty(), Optional.empty());
+                Map.of(), Map.of()), Map.of(), false, OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         // Bind the complete typed input without copying catalog configuration into SQL, audit or diagnostics.
         var digest = CatalogDeploymentFingerprint.checksum(descriptor.sourceDeclaration()).getDigest();
         String command = "catalog.create/v1/" + HexFormat.of().formatHex(digest.toByteArray());
@@ -363,7 +385,7 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
     }
 
     public void enroll(WorkerRegistrationIdentity identity) {
-        register(identity, Optional.empty());
+        register(identity, Optional.empty(), Optional.empty());
     }
 
     public void replaceWorker(WorkerRegistrationIdentity previous) {
@@ -375,10 +397,66 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
         prior.close();
         fleet.workers.remove(previous.workerId());
         register(new WorkerRegistrationIdentity(previous.workerId(), previous.admissionDomainId(),
-                UUID.randomUUID().toString()), Optional.of(fence));
+                UUID.randomUUID().toString()), Optional.of(fence), Optional.empty());
     }
 
-    private void register(WorkerRegistrationIdentity identity, Optional<WorkerProcessFence> predecessor) {
+    MetaCoordinatorFixture.PreparedWorker prepareWorker(String workerId) throws IOException, InterruptedException {
+        if (fleet.workers.containsKey(workerId) || registry().getWorker(workerId).isPresent()) {
+            throw new SecurityException("Worker already owns a registration");
+        }
+        return fleet.authority.prepareWorker(workerId);
+    }
+
+    org.pangrova.config.MetaDeploymentSettings.WorkerIdentity confirmWorker(MetaCoordinatorFixture.PreparedWorker prepared,
+            Path publishedWorkerLedger) throws IOException, InterruptedException {
+        return fleet.authority.finishWorker(prepared, publishedWorkerLedger);
+    }
+
+    /** Same fleet, same real Worker identity, new Coordinator with the preconfigured private listener. */
+    MetaOrdinaryFixture replaceForNativeTransport(CoordinatorBootstrapConfig.TransportConfig selected) throws Exception {
+        if (selected.fileCustodyPeerRoster().isEmpty()) throw new IllegalArgumentException("Missing real custody roster");
+        int originalPort = httpPort();
+        if (originalPort <= 0) throw new IllegalStateException("Original Coordinator has no live HTTP port");
+        if (coordinator.isStarted()) coordinator.shutdown();
+        var replacement = new MetaOrdinaryFixture(fleet, false, selected, originalPort);
+        if (replacement.httpPort() != originalPort) {
+            replacement.close();
+            throw new IllegalStateException("Replacement did not bind the original Worker callback URL");
+        }
+        return replacement;
+    }
+
+    /** The actual Worker process owns registration and renewal; this fixture only issues its signed identity. */
+    org.pangrova.config.MetaDeploymentSettings.WorkerIdentity enrollUnregisteredWorker(WorkerProcessIdentity process)
+            throws IOException, InterruptedException {
+        if (fleet.workers.containsKey(process.getWorkerId()) || registry().getWorker(process.getWorkerId()).isPresent()) {
+            throw new IllegalStateException("Worker identity must not already own a registration");
+        }
+        return fleet.authority.enroll(process);
+    }
+
+    /** Enroll an already running SDK endpoint under its exact advertised process identity. */
+    void enrollEndpoint(org.pangrova.coordinator.worker.WorkerInfo endpoint) {
+        var process = Objects.requireNonNull(endpoint.workerExecutionIdentity(), "Worker process");
+        if (endpoint.host().endsWith(".invalid") || endpoint.httpPort() <= 0 || endpoint.transportPort() <= 0) {
+            throw new IllegalArgumentException("Native endpoint must be a real running Worker");
+        }
+        register(new WorkerRegistrationIdentity(endpoint.workerId(), process.admissionDomainId(),
+                process.incarnationId()), Optional.empty(), Optional.of(endpoint));
+    }
+
+    /** Short-lived existing fixture issuer credential for the real Alice SQL login. Never log it. */
+    String aliceBearer() throws Exception {
+        coordinator.runningQuery();
+        return fleet.issuer.token("pangrova", true, "alice");
+    }
+
+    String nativeControlSecret() {
+        return SignedOidcCoordinatorTestBase.oauth(fleet.issuer.uri(), "pangrova", fleet.peerKey).internalAuthSecret();
+    }
+
+    private void register(WorkerRegistrationIdentity identity, Optional<WorkerProcessFence> predecessor,
+            Optional<org.pangrova.coordinator.worker.WorkerInfo> endpoint) {
         if (fleet.workers.containsKey(identity.workerId())) {
             throw new IllegalArgumentException("A new registration needs its exact predecessor");
         }
@@ -400,6 +478,18 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
                         .setCdcIngestSupported(false).setShuffle(WorkerShuffleDeployment.newBuilder()
                                 .setMode(WorkerShuffleDeployment.Mode.NATIVE))
                         .setCapabilityInventory(TestWorkerInfoBuilder.canonicalInventory().toByteString()).build();
+                if (endpoint.isPresent()) {
+                    var actual = endpoint.orElseThrow();
+                    var shuffle = actual.shuffleDeployment();
+                    var deploymentConfig = WorkerShuffleDeployment.newBuilder()
+                            .setMode(WorkerShuffleDeployment.Mode.valueOf(shuffle.mode()));
+                    if (shuffle.provider() != null) deploymentConfig.setProvider(shuffle.provider());
+                    registration = registration.toBuilder().setHost(actual.host()).setHttpPort(actual.httpPort())
+                            .setTransportPort(actual.transportPort()).setResultPort(actual.resultServerPort())
+                            .setCopyTlsPort(actual.copyTaskTlsPort()).setProtocolVersion(actual.protocolVersion())
+                            .setCdcIngestSupported(actual.cdcIngestSupported()).setShuffle(deploymentConfig)
+                            .setCapabilityInventory(actual.capabilityInventory().toByteString()).build();
+                }
                 var session = client.workerMembership(MetaWireCodec.decodeRoute(route.wire()), registration, LEASE);
                 var membership = new WorkerHardMembership(session, LEASE, CALL, Duration.ofSeconds(8), fleet.renewal);
                 var worker = new Worker(identity, deployment, membership, new AtomicBoolean());

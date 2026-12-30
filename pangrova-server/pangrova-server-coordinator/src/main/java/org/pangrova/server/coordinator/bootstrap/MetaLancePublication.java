@@ -60,6 +60,12 @@ final class MetaLancePublication implements OrdinaryFileCustodyExchange.Publicat
         return selected != null && !selected.peers().isEmpty();
     }
 
+    /** Only compares the actual immutable roster installed on this running publication owner. */
+    boolean matchesRoster(OrdinaryFileDeployment.Roster expected) {
+        var selected = roster;
+        return selected != null && selected.equals(expected) && !selected.peers().isEmpty();
+    }
+
     synchronized void enroll(OrdinaryFileDeployment.Roster peers) {
         if (roster != null) throw new IllegalStateException("Private Lance enrollment cannot be replaced");
         roster = Objects.requireNonNull(peers);

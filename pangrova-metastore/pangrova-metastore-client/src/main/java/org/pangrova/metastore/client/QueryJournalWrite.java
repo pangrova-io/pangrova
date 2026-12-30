@@ -84,6 +84,7 @@ public final class QueryJournalWrite {
                     && write.getNamespaceRevision() > 0 && write.getPublicationSha256().isEmpty();
             case SOURCE_INTENT_KIND_EVENT_SLOT -> nativeProof && !write.getEmptyAppend()
                     && write.getCommittedHeadRevision() == write.getExpectedHeadRevision();
+            case SOURCE_INTENT_KIND_ACCEPT -> next && nativeProof && write.getExpectedHeadRevision() == 1;
             case SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT -> next && nativeProof;
             case SOURCE_INTENT_KIND_PAIMON_PUBLICATION -> nativeProof
                     && (write.getEmptyAppend()
@@ -123,6 +124,20 @@ public final class QueryJournalWrite {
 
     /** Recompute the retained command digest without an SDK or live coordinator identity. */
     public void requireProposal(int kind, byte[] operationId, Instant originalDeadline, byte[] body) {
+        originalJoin(kind, operationId, originalDeadline, body);
+    }
+
+    /** The SDK invocation, original winner order and both positive provider ACKs committed by this exact query. */
+    public record LanceJoin(String invocation, String requestSha256, String worker, String endpoint,
+            String domain, String incarnation, long baseVersion, long rows, java.util.List<LanceWinner> winners,
+            String joinedSha256, TransferObject transaction, TransferObject manifest) {
+        public LanceJoin { winners = java.util.List.copyOf(winners); }
+    }
+
+    public record LanceWinner(String admissionSha256, long rows, String transactionSha256) {}
+
+    /** Only a verified original ordinary slot can yield this positive; no current head or SDK replay is involved. */
+    public Optional<LanceJoin> originalJoin(int kind, byte[] operationId, Instant originalDeadline, byte[] body) {
         if (kind != this.kind.getNumber()
                 || !operation.equals(ByteString.copyFrom(operationId)) || !deadline.equals(originalDeadline)
                 || !intentDigest.equals(SourcePublicationIntentCodec.command(kind, operation, body, deadline)
@@ -130,9 +145,10 @@ public final class QueryJournalWrite {
             throw invalid("Write proposal differs from the committed original");
         }
         if (this.kind == SourceIntentKind.SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT) {
-            new LancePublicationReceipt(record, fingerprint, table, expectedHead, metadata)
-                    .require(operationId, body);
+            return Optional.of(new LancePublicationReceipt(record, fingerprint, table, expectedHead, metadata)
+                    .require(operationId, body));
         }
+        return Optional.empty();
     }
 
     /** Historical source CAS, as committed at this query's verified journal observation, not today's table head. */
@@ -140,6 +156,11 @@ public final class QueryJournalWrite {
 
     public Head committedSourceHead() {
         return new Head(kind, table, expectedHead, committedHead);
+    }
+
+    /** Exact digest carried by the committed original source receipt, not the current head. */
+    public String committedPublicationSha256() {
+        return metadata;
     }
 
     public String commitFingerprint() {

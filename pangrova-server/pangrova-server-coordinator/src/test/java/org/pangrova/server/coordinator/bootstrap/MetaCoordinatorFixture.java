@@ -41,6 +41,7 @@ public final class MetaCoordinatorFixture implements AutoCloseable {
     private final DataInputStream replies;
     private final DataOutputStream commands;
     private final List<CoordinatorBootstrap> hosts = new ArrayList<>();
+    private PreparedWorker pendingWorker;
     private final CoordinatorMetaRuntimeTlsTest.FrameObjectProvider journal;
     private final CoordinatorMetaRuntimeTlsTest.FrameObjectProvider frames;
     private final CoordinatorMetaRuntimeTlsTest.FrameObjectProvider catalog;
@@ -106,6 +107,7 @@ public final class MetaCoordinatorFixture implements AutoCloseable {
     }
 
     private Map<String, String> request(int role, String name) throws IOException, InterruptedException {
+        if (pendingWorker != null) throw new IllegalStateException("Complete the original Worker enrollment before another request");
         commands.write(role);
         if (storage != null) commands.writeUTF(name);
         commands.flush();
@@ -117,16 +119,55 @@ public final class MetaCoordinatorFixture implements AutoCloseable {
         return entries;
     }
 
-    MetaDeploymentSettings.WorkerIdentity enroll(WorkerProcessIdentity worker)
-            throws IOException, InterruptedException {
+    record PreparedWorker(String workerId, Map<String, String> entries,
+            MetaDeploymentSettings.WorkerIdentity identity, Path readyDirectory) {
+        PreparedWorker { entries = Map.copyOf(entries); }
+    }
+
+    /** Begin the original authority handshake; the worker's process identity does not exist yet. */
+    synchronized PreparedWorker prepareWorker(String workerId) throws IOException, InterruptedException {
         Objects.requireNonNull(storage, "Worker enrollment requires the process fleet");
-        var deployment = PangrovaConfiguration.fromYaml(request(2, worker.getWorkerId()));
-        var selected = MetaDeploymentSettings.selectWorker(deployment).orElseThrow();
-        worker.writeDelimitedTo(commands);
+        var entries = request(2, workerId);
+        var configuration = PangrovaConfiguration.fromYaml(entries);
+        var selected = MetaDeploymentSettings.selectWorker(configuration).orElseThrow();
+        var ready = Path.of(configuration.getString(org.pangrova.config.constants.MetaDeploymentOptions.WORKER_ENROLLMENT_READY_DIRECTORY))
+                .toAbsolutePath();
+        if (!Files.isDirectory(ready, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Worker enrollment directory not established by original authority");
+        }
+        pendingWorker = new PreparedWorker(workerId, entries, selected, ready);
+        return pendingWorker;
+    }
+
+    private synchronized MetaDeploymentSettings.WorkerIdentity finishWorker(PreparedWorker prepared,
+            WorkerProcessIdentity identity) throws IOException, InterruptedException {
+        if (pendingWorker != prepared || !prepared.workerId().equals(identity.getWorkerId())) {
+            throw new SecurityException("Worker enrollment differs from the originally prepared leaf");
+        }
+        identity.writeDelimitedTo(commands);
         commands.flush();
         response();
         if (!replies.readBoolean()) throw new IOException("Worker enrollment failed");
+        pendingWorker = null;
+        return prepared.identity();
+    }
+
+    /** Bind the exact published real Worker incarnation, then permit that same process to start membership. */
+    synchronized MetaDeploymentSettings.WorkerIdentity finishWorker(PreparedWorker prepared, Path workerLedger)
+            throws IOException, InterruptedException {
+        var actual = ProcessIncarnationStore.readPublishedIdentity(workerLedger);
+        var worker = WorkerProcessIdentity.newBuilder().setWorkerId(prepared.workerId())
+                .setAdmissionDomainId(actual.ownershipDomainId()).setIncarnationId(actual.incarnationId()).build();
+        var selected = finishWorker(prepared, worker);
+        Files.createFile(prepared.readyDirectory().resolve(actual.ownershipDomainId() + "." + actual.incarnationId()
+                + "." + selected.leafSha256() + ".ready"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
         return selected;
+    }
+
+    synchronized MetaDeploymentSettings.WorkerIdentity enroll(WorkerProcessIdentity worker)
+            throws IOException, InterruptedException {
+        return finishWorker(prepareWorker(worker.getWorkerId()), worker);
     }
 
     int historyReads() { return journal.reads.get(); }

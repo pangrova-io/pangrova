@@ -674,6 +674,95 @@ final class MetaQueryJournalPublisher {
         return entry.withState(org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED, entry.timestampMs());
     }
 
+    /** Never dispatch: recover the exact elected sidecars of the caller's SQL-committed ordinary INSERT. */
+    record HistoricalLance(org.pangrova.metastore.client.QueryJournalWrite.LanceJoin join,
+            java.util.List<org.pangrova.protocol.catalog.LanceOrdinaryTerminalWinners.WinningSidecar> winners) {
+        HistoricalLance { winners = java.util.List.copyOf(winners); }
+    }
+    Optional<HistoricalLance> historicalLanceSidecars(
+            CoordinatorMetaRuntime runtime, org.pangrova.metastore.client.LanceDeclarationClient.Name name,
+            org.pangrova.metastore.client.LanceDeclarationClient.Observed expected, String queryId) {
+        var fingerprint = expected.parent().orElseThrow().fingerprint();
+        return readHistory(queryId, name.principal(), name.tenant(), (accepted, actor, selected) -> {
+            var workflow = selected.workflow();
+            var deadline = selected.active().expiresAt();
+            var declarations = runtime.sourcePublicationAuthority().lanceDeclarations();
+            var sourceActor = runtime.sourceActor(deadline);
+            // The retained SQL receipt by itself cannot disclose objects after ACL revocation or policy installation.
+            var source = declarations.originalMembers(sourceActor, name, expected, deadline, workflow);
+            var frames = redeem(accepted, actor, selected);
+            var originals = frames.committedWriteOriginals(workflow);
+            if (originals.isEmpty()) return Optional.empty();
+            var original = originals.orElseThrow();
+            var head = original.receipt().committedSourceHead();
+            if (head.sourceKind() != org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT
+                    || !head.table().equals(expected.uuid()) || head.committedRevision() != expected.revision()
+                    || !fingerprint.equals(original.receipt().commitFingerprint())
+                    || !queryId.equals(frames.record().owner().queryId())) {
+                throw new SecurityException("Original ordinary Lance SQL commit differs");
+            }
+            var provider = authorities.providerJournal();
+            Runnable current = () -> {
+                selected.requireCurrent().run();
+                provider.requireProviderActor(actor, workflow);
+            };
+            var checked = MetaWriteFrame.validatedOriginal(frames.record(), original,
+                    transfer.readWrite(frames, original.redo(), workflow, current),
+                    transfer.readWrite(frames, original.proposal(), workflow, current));
+            var entry = checked.entry();
+            var join = checked.join().orElseThrow();
+            var intent = new org.pangrova.protocol.catalog.LanceOrdinaryTerminalWinners.Intent(
+                    entry.queryId(), entry.tenantId(), entry.catalogName(), entry.tableName(), entry.ownerId(),
+                    entry.ownerIncarnation(), entry.executionFencingToken(), entry.writeMode(), entry.baseSnapshotId(),
+                    entry.writeOutputBinding(), entry.fragments());
+            var sidecars = org.pangrova.protocol.catalog.LanceOrdinaryTerminalWinners.originalSidecars(intent);
+            if (join.baseVersion() != entry.baseSnapshotId() || join.rows() != expected.rows()
+                    || !join.manifest().revision().equals(expected.parent().orElseThrow().manifest().revision())
+                    || join.winners().size() != sidecars.size()
+                    || !join.manifest().contentSha256().equals(expected.parent().orElseThrow().manifest().sha256())) {
+                throw new SecurityException("Ordinary publication differs from its elected Native redo");
+            }
+            // The publication canonicalizes stage/partition order. Redo order alone is not a persisted ordering guarantee.
+            var ordered = sidecars.stream().sorted(java.util.Comparator
+                    .comparingInt((org.pangrova.protocol.catalog.LanceOrdinaryTerminalWinners.WinningSidecar w) -> w.attempt().getStageId())
+                    .thenComparingInt(w -> w.attempt().getPartitionId())).toList();
+            for (int i = 0; i < ordered.size(); i++) {
+                var w=ordered.get(i); var stored=join.winners().get(i);
+                if (w.rows()!=stored.rows() || !w.object().sha256().equals(stored.transactionSha256())) {
+                    throw new SecurityException("Lance winner differs from original joined SDK");
+                }
+            }
+            if (!source.equals(declarations.originalMembers(sourceActor, name, expected, deadline, workflow))) {
+                throw new SecurityException("Lance membership changed during historical observation");
+            }
+            frames.requireLive(workflow);
+            current.run();
+            return Optional.of(new HistoricalLance(join, ordered));
+        });
+    }
+
+    /** Retained write observation verifies both durable object frames and the original source CAS. */
+    Optional<QueryJournalWrite.Originals> historicalWriteOriginals(String queryId, String principal, String tenant,
+            String fingerprint) {
+        return readHistory(queryId, principal, tenant, (accepted, actor, selected) -> {
+            var workflow = selected.workflow();
+            var provider = authorities.providerJournal();
+            var frames = redeem(accepted, actor, selected);
+            Runnable current = () -> {
+                selected.requireCurrent().run();
+                provider.requireProviderActor(actor, workflow);
+            };
+            var verified = verifiedWrite(frames, workflow, current);
+            if (verified.isEmpty()) return Optional.empty();
+            var originals = frames.committedWriteOriginals(workflow).orElseThrow();
+            if (!fingerprint.equals(originals.receipt().commitFingerprint())
+                    || !fingerprint.equals(verified.orElseThrow().commitFingerprint())) {
+                throw new SecurityException("Historical write differs from the requested original fingerprint");
+            }
+            return Optional.of(originals);
+        });
+    }
+
     private Optional<QueryJournalWrite> verifiedWrite(QueryJournalAuthorityClient.VerifiedAcceptedFrame frames,
             MetaCallDeadline workflow, Runnable current) throws IOException {
         var write = frames.committedWriteOriginals(workflow);

@@ -404,6 +404,12 @@
         </dependency>
 
         <!-- Test dependencies -->
+        <!-- Independent Meta-backed native fixtures enable and verify exact S3 object versions. -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>s3</artifactId>
+            <scope>test</scope>
+        </dependency>
         <!-- Real Java SDK round-trip, scoped to coordinator integration tests. -->
         <dependency>
             <groupId>org.pangrova</groupId>
