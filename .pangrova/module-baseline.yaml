@@ -3942,7 +3942,6 @@ artifacts:
       pangrova-common: compile
       pangrova-connector-api: compile
       pangrova-metastore-security-api: compile
-      pangrova-metastore-security-postgresql: test
       pangrova-security-api: compile
       pangrova-security-auth-builtin: test
       pangrova-security-auth-ldap: test
@@ -3958,7 +3957,6 @@ artifacts:
       test:
         - pangrova-connector-api
         - pangrova-metastore-security-api
-        - pangrova-metastore-security-postgresql
         - pangrova-security-api
         - pangrova-security-auth-builtin
         - pangrova-security-auth-ldap

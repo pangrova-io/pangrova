@@ -48,6 +48,13 @@ The access module neither opens a database connection nor owns the lifetime
 of the supplied view. Its runtime classpath does not require the internal
 JDBC API.
 
+When a deferred operation restores a principal without the original group
+claims, it cannot assume that a group-specific restriction is absent. Both
+raw and transformed replay fail if policy applicability is unknown. A direct
+assignment can establish applicability for transformed replay only while
+the current policy matches the recorded transformation. Revoking that
+assignment requires a new authorization decision.
+
 `pangrova-metastore-security-postgresql` owns the extracted SQL readers, policy stores,
 audit writer, codecs and authorization gate. `pangrova-metastore-security-memory`
 contains the existing production Tenant implementation only. In-memory Role, static Grant

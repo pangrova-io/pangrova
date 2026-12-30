@@ -1,15 +1,9 @@
 package org.pangrova.security.authorization.deferred;
 
 import org.pangrova.security.api.enums.AuthorizedReadMode;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentGrantReader;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentPolicyReader;
-import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-
+import org.pangrova.testing.testkit.security.mask.InMemoryEnrichedColumnMaskStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.testing.testkit.security.policy.StaticGrantStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -25,12 +19,10 @@ import org.pangrova.security.api.mask.ColumnMask;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.rowfilter.RowPolicy;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.testing.testkit.ContainerTestBase;
 
-import javax.sql.DataSource;
+import java.util.ArrayList;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -40,31 +32,27 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Real PostgreSQL group-role policies cannot disappear when a persisted subject loses its group context. */
-class DeferredPolicyApplicabilityTest extends ContainerTestBase {
+/** Group-role policies cannot disappear when a persisted subject loses its group context. */
+class DeferredPolicyApplicabilityTest {
     private static final QualifiedTableName TABLE = new QualifiedTableName("lake", "default", "orders");
-    private DataSource source;
-    private JdbcRoleStore roles;
-    private JdbcRowPolicyStore rows;
-    private JdbcColumnMaskStore masks;
+    private final InMemoryRoleStore roles = new InMemoryRoleStore();
+    private final List<RowPolicy> rows = new ArrayList<>();
+    private final InMemoryEnrichedColumnMaskStore masks = new InMemoryEnrichedColumnMaskStore();
+    private final StaticGrantStore grants = new StaticGrantStore(List.of(Privilege.SELECT, Privilege.ALTER).stream()
+            .map(privilege -> PrivilegeGrant.of("reader", privilege, "TABLE", "lake", "default", "orders", null))
+            .toList());
     private DynamicRbacAccessControl access;
 
     @BeforeEach
-    void setup() throws Exception {
-        source = MigratedPostgres.create();
-        roles = new JdbcRoleStore(source);
-        var grants = new JdbcGrantStore(source);
-        rows = new JdbcRowPolicyStore(source);
-        masks = new JdbcColumnMaskStore(source);
+    void setup() {
         roles.createRole(Role.of("reader"));
         roles.createRole(Role.of("restricted"));
         roles.grantRoleToUser(UserRoleAssignment.of("alice", "reader"));
         roles.mapGroupToRole(GroupRoleMapping.of("private-group", "restricted"));
-        for (var privilege : List.of(Privilege.SELECT, Privilege.ALTER)) {
-            grants.addGrant(PrivilegeGrant.of("reader", privilege, "TABLE", "lake", "default", "orders", null));
-        }
         access = new DynamicRbacAccessControl(grants, roles,
-                new RowLevelSecurityFilter(rows), new ColumnMaskingProcessor(masks));
+                (user, effective, catalog, schema, table) ->
+                        RowLevelSecurityFilter.renderPolicies(user, effective, rows),
+                new ColumnMaskingProcessor(masks));
     }
 
     @ParameterizedTest
@@ -74,7 +62,7 @@ class DeferredPolicyApplicabilityTest extends ContainerTestBase {
         var raw = DeferredAuthorizationScope.raw(TABLE, Set.of("email"), TABLE);
         requireCurrent(raw);
         if (rowPolicy) {
-            rows.savePolicy(new RowPolicy(0, "private_rows", "lake", "default", "orders",
+            rows.add(new RowPolicy(0, "private_rows", "lake", "default", "orders",
                     "email IS NOT NULL", List.of("restricted"), true, 1, null));
         } else {
             masks.saveColumnMask(new ColumnMask(0, "private_email", "lake", "default", "orders", "email",
@@ -101,24 +89,25 @@ class DeferredPolicyApplicabilityTest extends ContainerTestBase {
         requireCurrent(transformed);
         assertThatThrownBy(() -> requireCurrent(raw)).isInstanceOf(AuthorizationDeniedException.class)
                 .hasMessageContaining("Raw artifact reads");
+        roles.revokeRoleFromUser("alice", "restricted");
+        assertThatThrownBy(() -> requireCurrent(transformed)).isInstanceOf(AuthorizationDeniedException.class)
+                .hasMessageContaining("role applicability");
     }
 
-    private void requireCurrent(DeferredAuthorizationScope scope) throws Exception {
-        try (var connection = source.getConnection()) {
-            connection.setAutoCommit(false);
-            try {
-                var policies = new JdbcCurrentPolicyReader();
-                new DeferredAuthorization<java.sql.Connection, java.sql.SQLException>(
-                        AuthorizationTransactionGate::lockPublication,
-                        new JdbcCurrentDirectRoleReader()::requireCurrentRoles,
-                        new JdbcCurrentGrantReader()::readRoleGrants)
-                        .requireCurrent(connection, "alice", scope, (view, principal, roles, permission) ->
-                                DeferredPolicyReader.render(principal, roles, permission,
-                                        () -> policies.readRows(view, permission),
-                                        () -> policies.readMasks(view, permission)));
-            } finally {
-                connection.rollback();
-            }
-        }
+    private record PolicyView(Set<String> direct, List<PrivilegeGrant> grants,
+                              List<RowPolicy> rows, List<ColumnMask> masks) {}
+
+    private void requireCurrent(DeferredAuthorizationScope scope) {
+        var direct = Set.copyOf(roles.rolesForUser("alice"));
+        var snapshot = new PolicyView(direct, grants.listGrantsForRoles(direct), List.copyOf(rows),
+                masks.getTableMasks("lake", "default", "orders"));
+        new DeferredAuthorization<PolicyView, RuntimeException>(
+                view -> assertThat(view).isSameAs(snapshot),
+                (view, principal) -> {
+                    assertThat(principal).isEqualTo("alice");
+                    return view.direct();
+                }, (view, current) -> view.grants())
+                .requireCurrent(snapshot, "alice", scope, (view, principal, current, permission) ->
+                        DeferredPolicyReader.render(principal, current, permission, view::rows, view::masks));
     }
 }
