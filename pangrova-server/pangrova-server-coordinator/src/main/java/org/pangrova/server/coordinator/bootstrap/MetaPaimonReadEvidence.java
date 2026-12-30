@@ -40,6 +40,11 @@ record MetaPaimonReadEvidence(CoordinatorMetaCatalogAuthority catalogs, Selected
         }
     }
 
+    Optional<org.pangrova.metastore.client.PaimonQualityReaderClient.Pin> qualityPin() {
+        var access=catalogs.read(selection.tenant(),selection.principal());
+        return catalogs.paimon().orElseThrow().qualityPin(access,selection);
+    }
+
     List<List<Integer>> currentDelete(MetaPaimonInsert.Selected writer,TaskRequest task) {
         var mutation=writer.lease().mutation().orElseThrow();
         var access=catalogs.read(selection.tenant(),selection.principal());
@@ -49,7 +54,7 @@ record MetaPaimonReadEvidence(CoordinatorMetaCatalogAuthority catalogs, Selected
                 || !mutation.pin().request().uuid().toString().equals(selection.identity().formatTableUuid())
                 || !selection.headSha256().equals(writer.parent().published().orElseThrow().requestDigest())
                 || !Sha256Digests.matchesSha256(task.getSubstraitPlan().toByteArray(),planSha256)
-                || !task.getSplitsList().equals(roster.stream().map(Member::split).toList())) {
+                || !task.getSplitsList().equals(roster.stream().map(Member::split).toList()) || qualityPin().isPresent()) {
             throw new SecurityException("Changed complete original Paimon DELETE input");
         }
         writer.lease().confirmDeletePlan(task.getSubstraitPlan(),false);
@@ -64,9 +69,12 @@ record MetaPaimonReadEvidence(CoordinatorMetaCatalogAuthority catalogs, Selected
         }
         var access = catalogs.read(selection.tenant(), selection.principal());
         var row = catalogs.paimon().orElseThrow().current(access, selection);
+        var pin=catalogs.paimon().orElseThrow().qualityPin(access,selection);
         if(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.candidate(task)){
+            if(pin.isPresent()) throw new SecurityException("Quality child is not a logical reader");
             return ReadTaskApproval.paimonLogicalRead(row,task,roster.stream().map(Member::ordinals).toList());
         }
-        return ReadTaskApproval.paimonRead(row, task, physicalOrdinals());
+        return pin.isPresent() ? ReadTaskApproval.paimonQualityRead(row,task,physicalOrdinals(),pin.orElseThrow())
+                : ReadTaskApproval.paimonRead(row, task, physicalOrdinals());
     }
 }

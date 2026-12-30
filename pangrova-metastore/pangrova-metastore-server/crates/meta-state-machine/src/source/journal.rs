@@ -26,6 +26,7 @@ mod read_task;
 pub(super) mod write;
 pub(super) mod stage;
 pub(super) use read_task::quality_expiry;
+pub(super) use read_task::{original_child_expiry, write_source_expiry, OriginalQualityChild, WriteSourceQualityCut};
 pub use read_task::{read_accepted_task_authority, ReadTaskApproval};
 
 fn owner_and_subject(

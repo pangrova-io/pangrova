@@ -35,6 +35,15 @@ public final class PaimonReadTaskContract {
     public static boolean isRoster(ByteString approval) { return approval.startsWith(ROSTER); }
 
     public static List<DataSplit> requireSplits(TaskRequest task) {
+        return requireSplits(task, 0, null);
+    }
+
+    static List<DataSplit> requireQualitySplits(TaskRequest task, int purpose, String expressionSha256) {
+        if (purpose != 1 && purpose != 2) throw denied();
+        return requireSplits(task, purpose, expressionSha256);
+    }
+
+    private static List<DataSplit> requireSplits(TaskRequest task, int purpose, String expressionSha256) {
         var splits = ManagedReadPlan.requireEnvelope(task, MAX_ROSTER);
         var first = splits.get(0);
         var ids = new HashSet<String>();
@@ -51,7 +60,9 @@ public final class PaimonReadTaskContract {
                     || !ids.add(split.getSplitId()) || !objects.add(split.getOpaqueLocation())) throw denied();
             ExactSourceReadContract.require(split);
         }
-        PaimonForegroundPlan.require(task.getSubstraitPlan(), first.getSourceId());
+        if (purpose == 0) PaimonForegroundPlan.require(task.getSubstraitPlan(), first.getSourceId());
+        else IcebergQualityPlan.require(ManagedReadPlan.parse(task.getSubstraitPlan()), first.getSourceId(),
+                purpose, expressionSha256);
         return List.copyOf(splits);
     }
 
@@ -78,7 +89,14 @@ public final class PaimonReadTaskContract {
 
     /** Both verifier and issuer bind every original in its issued order, never just split zero. */
     public static ByteString prefix(TaskRequest task) {
-        var splits = requireSplits(task);
+        return prefix(task, requireSplits(task));
+    }
+
+    static ByteString qualityPrefix(TaskRequest task, int purpose, String expressionSha256) {
+        return prefix(task, requireQualitySplits(task, purpose, expressionSha256));
+    }
+
+    private static ByteString prefix(TaskRequest task, List<DataSplit> splits) {
         var originals = splits.stream().map(split -> ByteString.copyFrom(Sha256Digests.sha256().digest(split.toByteArray()))).toList();
         var members = splits.stream().map(PaimonReadTaskContract::memberDigest).toList();
         var plan = task.getSubstraitPlanChecksum().getDigest();

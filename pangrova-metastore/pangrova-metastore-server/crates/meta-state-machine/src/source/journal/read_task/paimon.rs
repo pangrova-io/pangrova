@@ -44,11 +44,12 @@ pub(super) fn authorized(
 /// current table must agree in the same read cut as this actor's actual SELECT/ALTER/DELETE rights.
 pub(super) fn matched_delete(
     selected:&mut Selected<'_,'_>,approval:&ReadTaskApproval,target:&PaimonAppendTarget,
-    owner:&published::DdlExecutionOwner,
+    owner:&published::DdlExecutionOwner,task:&WorkerExecutionProofIntent,route:&MetaScopeRoute,
+    now:InstantValue,provider:&rustls::crypto::CryptoProvider
 )->io::Result<bool>{
     let Some(input)=target.mutation_read.as_deref() else {return Ok(false);};
     if target.cohort.is_some() || target.parent_snapshot==0 || target.output_sha256==[0;32] || target.authorization_sha256==[0;32]
-        || input.logical_groups.is_none() || input.snapshot!=target.parent_snapshot
+        || input.logical_groups.is_none() || input.quality.is_some() || input.snapshot!=target.parent_snapshot
         || input.catalog!=target.catalog || input.incarnation!=target.incarnation || input.catalog_revision!=target.catalog_revision
         || input.schema!=target.schema || input.table!=target.table || input.uuid!=target.uuid
         || input.authorization_revision!=target.authorization_revision {return Ok(false);}
@@ -63,7 +64,7 @@ pub(super) fn matched_delete(
         || target.declaration_sha256!=row.declaration_sha256 || target.reference_revision!=row.current_reference()
         || target.parent_snapshot!=row.parent_snapshot() || target.schema_id!=row.schema_id || target.schema_sha256!=row.schema_sha256
         || !row.publication.as_ref().is_some_and(|h|h.applied==input.head_revision && h.request_sha256==input.request_sha256) {return Ok(false);}
-    read_allowed(selected,approval,input,owner)
+    read_allowed(selected,approval,input,owner,task,route,now,provider)
 }
 
 /// Reconstruct the exact physical member selected by the Worker. A newer
@@ -73,6 +74,10 @@ pub(super) fn read_allowed(
     approval: &ReadTaskApproval,
     target: &meta_protocol::source::paimon::PaimonReadTarget,
     owner: &meta_protocol::source::publication::DdlExecutionOwner,
+    task: &WorkerExecutionProofIntent,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<bool> {
     use meta_protocol::{
         managed::iceberg::PaimonSchemaPurpose,
@@ -83,15 +88,30 @@ pub(super) fn read_allowed(
     use meta_protocol::source::{acl::TableIdentity, paimon::reader};
     let table = TableIdentity { tenant: approval.tenant.clone(), catalog: target.catalog.clone(),
         schema: target.schema.clone(), table: target.table.clone() };
-    let key = reader::owner_key(selected.generation, &owner.execution_id, &table, target.snapshot).map_err(err)?;
-    let Some(SourceCell::PaimonReader(raw)) = selected.source(key)? else { return Ok(false); };
-    let reader::Cell::Owner(pin) = *raw else { return Err(err("wrong Paimon reader primary kind")); };
+    let pin = if let Some(quality)=&target.quality {
+        let i=&quality.intent;
+        if i.original.owner!=*owner || i.original.acceptance!=approval.acceptance_sha256
+            || i.child_execution!=task.execution || i.child_token!=task.fencing_token {
+            return Ok(false);
+        }
+        let Some(pin)=crate::source::apply::paimon_quality_reader::current_for_worker(selected,quality,route,now,provider)? else {
+            return Ok(false);
+        };
+        pin.source
+    } else {
+        let key = reader::owner_key(selected.generation, &owner.execution_id, &table, target.snapshot).map_err(err)?;
+        let Some(SourceCell::PaimonReader(raw)) = selected.source(key)? else { return Ok(false); };
+        let reader::Cell::Owner(pin) = *raw else { return Err(err("wrong Paimon reader primary kind")); };
+        if crate::source::apply::paimon_reader::current(selected, &pin.intent)?.is_none() {return Ok(false);}
+        pin
+    };
     if pin.intent.owner != *owner || pin.intent.acceptance != approval.acceptance_sha256
         || pin.intent.actor.principal != approval.principal || pin.intent.actor.tenant != approval.tenant
         || pin.intent.table != table || pin.intent.uuid != target.uuid || pin.intent.incarnation != target.incarnation
         || pin.intent.authorization_revision != target.authorization_revision || pin.intent.catalog_revision != target.catalog_revision
-        || pin.intent.snapshot != target.snapshot || pin.head_revision != target.head_revision || pin.request_sha256 != target.request_sha256
-        || crate::source::apply::paimon_reader::current(selected, &pin.intent)?.is_none() { return Ok(false); }
+        || pin.intent.snapshot != target.snapshot || pin.head_revision != target.head_revision || pin.request_sha256 != target.request_sha256 {
+        return Ok(false);
+    }
     let Some(row) = declaration::current_parent(
         selected,
         &approval.tenant,

@@ -440,6 +440,44 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             return issued;
         }
 
+        void bindRejectedCleanup(org.pangrova.query.lifecycle.QueryStateMachine state,
+                org.pangrova.metastore.client.WriteQualityRules.Original original, WriteCommitEntry entry,
+                java.util.function.Supplier<ExecutionAnchor> grant, java.util.function.Supplier<Access> current) {
+            var owner=original.owner().anchor();
+            var issued=requireCurrent().requireJournal(entry);
+            if(!owner.equals(state.journalGrant()) || !owner.executionId().equals(entry.queryId())
+                    || !entry.commitFingerprint().equals(original.commitFingerprint())
+                    || !receipt.equals(entry.authorizationReceipt()) || !tableUuid().equals(original.scope().tableUuid().toString())) {
+                throw new SecurityException("Rejected Paimon receipt differs from original writer");
+            }
+            var access=current.get();
+            var resolved=new MetaPaimonTables(lease.target.authority().catalogs(),lease.target.authority().projection(),
+                    lease.target.authority().secrets(),lease.target.authority().pluginDirectory()).resolved(lease.target.select(access));
+            var fragments=entry.fragments().stream().map(byte[]::clone).toList();
+            new Readback(this,current).verify(entry); // physical original before installing a terminal cleanup
+            Runnable checkpoint=()->{
+                access.requireLive();
+                var active=grant.get();
+                if(!MetaExecutionGrants.sameOrRenewed(owner,active) || !active.expiresAt().isAfter(java.time.Instant.now()))
+                    throw new SecurityException("Rejected Paimon writer lost its original live retirement owner");
+            };
+            state.bindRejectedWriteCleanup(owner,()->{
+                checkpoint.run();
+                try(var service=lease.factory.acquireService(catalog().getDescriptor().provider(),PaimonCatalogFormat.class).orElseThrow()) {
+                    var host=ConnectorServiceLease.hostCallback(checkpoint);
+                    service.call(format->{
+                        try {
+                            for(int j=0;j<issued.size();j++) {
+                                host.run();
+                                format.reclaimRejectedIssuedAppend(issued.get(j),fragments.get(j),resolved,host);
+                            }
+                        } catch(java.io.IOException e) {throw new java.io.UncheckedIOException("Original rejected Paimon version retirement unconfirmed",e);}
+                        return null;
+                    });
+                }
+            });
+        }
+
         Optional<MetaPaimonParent> verifiedParent(OriginalSdkWriteAdmission.PaimonAppend admission) {
             var selection = admission.selection();
             var original = lease.context.original();

@@ -66,7 +66,7 @@ public final class NativeDatasetReadPlanCodec {
             DatasetPlanPartitionReadRequest request, NativeDatasetReadMode mode) {
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasManifestPartition()
                 || !request.getManifestPartition().getProtectedLanceSqlPin().isEmpty() || !request.getManifestPartition().getOrdinaryLanceScalarPin().isEmpty()
-                || request.getManifestPartition().hasProtectedLanceScalarRead() || request.getManifestPartition().hasOrdinaryLanceScalarRead()
+                || request.getManifestPartition().hasProtectedLanceScalarRead() || request.getManifestPartition().hasOrdinaryLanceScalarRead() || request.getManifestPartition().hasLanceQualityRead() || !request.getManifestPartition().getLanceQualityPin().isEmpty()
                 || request.getDeadlineEpochMs() <= 0 || request.getMetadataBudgetBytes() <= 0
                 || request.getMetadataBudgetBytes() > MAX_METADATA_BYTES) {
             throw new IllegalArgumentException("Invalid bounded retained partition planning request");

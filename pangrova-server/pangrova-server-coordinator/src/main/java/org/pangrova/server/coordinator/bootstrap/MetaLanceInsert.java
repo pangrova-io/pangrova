@@ -386,6 +386,33 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
         return issued.lease();
     }
 
+    static void bindRejectedOrdinary(CoordinatorMetaRuntime runtime,ManagedInsertAuthority.LanceApproval approval,
+            org.pangrova.query.lifecycle.QueryStateMachine state,org.pangrova.metastore.client.WriteQualityRules.Original original,
+            org.pangrova.persistence.query.api.commit.WriteCommitEntry entry,
+            java.util.function.Supplier<org.pangrova.execution.api.ownership.ExecutionAnchor> grant,
+            java.util.function.Supplier<Access> current) {
+        var lease=accepted(approval);
+        if(!(approval instanceof Foreground) || lease.blobGenesis || lease.parent.blobParent().isPresent())
+            throw new SecurityException("Rejected ordinary writer cannot borrow a retained Blob cleanup");
+        var owner=original.owner().anchor();
+        if(!owner.equals(state.journalGrant()) || !owner.executionId().equals(entry.queryId())
+                || !entry.commitFingerprint().equals(original.commitFingerprint()) || !entry.authorizationReceipt().equals(approval.receipt())
+                || !stableId(approval).equals(original.scope().tableUuid()))throw new SecurityException("Rejected Lance winner changed");
+        var verified=MetaLanceWinners.require(runtime,approval,entry);
+        var access=current.get();var descriptor=approval.catalog().getDescriptor();
+        var deployment=new org.pangrova.connector.api.metadata.SourceCatalogDeployment(descriptor.name(),descriptor.incarnationId(),descriptor.revision());
+        var storage=new org.pangrova.coordinator.metadata.OrdinaryPublicationStorage(lease.target.authority().secrets());
+        Runnable terminalOwner=()->{
+            access.requireLive();var active=grant.get();
+            if(!MetaExecutionGrants.sameOrRenewed(owner,active) || !active.expiresAt().isAfter(java.time.Instant.now()))
+                throw new SecurityException("Original rejected Lance writer lost its live retirement owner");
+        };
+        state.bindRejectedWriteCleanup(owner,()->{
+            try{storage.reclaimRejectedOrdinary(descriptor,verified.publication(),deployment,terminalOwner);}
+            catch(java.io.IOException failure){throw new java.io.UncheckedIOException("Original rejected Lance retirement is unconfirmed",failure);}
+        });
+    }
+
     static UUID stableId(ManagedInsertAuthority.LanceApproval selected) {
         return accepted(selected).parent.uuid();
     }

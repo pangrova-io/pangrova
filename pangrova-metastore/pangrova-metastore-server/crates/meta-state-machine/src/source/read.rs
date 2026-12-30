@@ -1172,10 +1172,11 @@ pub fn read_managed_iceberg_catalog(
     now: meta_protocol::command::InstantValue,
     membership: meta_protocol::storage::PersistedStoredMembership,
     limits: crate::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<meta_protocol::managed::iceberg::ManagedIcebergCatalogRead>> {
     iceberg::read(
         view, g, applied, target, tenant, principal, catalog, query, transport, now, membership,
-        limits,
+        limits, provider,
     )
 }
 /// Original keyed OPEN lookup. The caller supplies no candidate session UUID

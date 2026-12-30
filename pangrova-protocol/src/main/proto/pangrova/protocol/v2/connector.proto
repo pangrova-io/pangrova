@@ -315,6 +315,8 @@ message ScanPartitionDetail {
   ProtectedLanceScalarRead protected_lance_scalar_read = 10;
   bytes ordinary_lance_scalar_pin = 11; // No raw IO; stage authority must be selected before physical execution.
   OrdinaryLanceScalarRead ordinary_lance_scalar_read = 12; // Worker-local only, rejected from any network ingress.
+  bytes lance_quality_pin = 13; // Original borrowed child only.
+  OrdinaryLanceScalarRead lance_quality_read = 14; // Exact local projection only; invalid on network ingress.
 }
 
 // Scalar physical projection for this exact authorized SQL task and enrolled Worker.

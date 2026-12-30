@@ -25,6 +25,48 @@ pub(in crate::source) fn quality_expiry(
     else {
         return Ok(None);
     };
+    let write = if let Some(fingerprint) = write_commit_fingerprint {
+        let (Some(uuid), Some(snapshot)) = (request.table_uuid, &request.snapshot) else { return Ok(None); };
+        Some(WriteSourceQualityCut {
+            target: meta_protocol::source::quality::QualityTarget {
+                tenant: request.tenant.clone(), catalog: request.catalog.clone(),
+                catalog_incarnation: request.catalog_incarnation.clone(), schema: request.schema.clone(),
+                table: request.table.clone(), table_uuid: uuid,
+            },
+            authorization_revision: request.authorization_revision,
+            catalog_revision: request.catalog_revision, head_revision: snapshot.head_revision,
+            parent: parent.clone(), acceptance: *acceptance_sha256, fingerprint: *fingerprint,
+            rule_id: *rule_id, rule_revision: *rule_revision, rule_principal: request.principal.clone(),
+        })
+    } else { None };
+    original_child_expiry(selected, context, &OriginalQualityChild {
+        parent, child_execution_id, child_token: *child_token, acceptance: *acceptance_sha256,
+        tenant: &request.tenant, principal: &request.principal, authorization_revision: request.authorization_revision,
+        rule_id: *rule_id, rule_revision: *rule_revision, write,
+    })
+}
+
+/// The original borrowed child may consume only the existing quality parent's
+/// live single tenant charge. Format-specific physical proof is separate.
+pub(in crate::source) struct OriginalQualityChild<'a> {
+    pub parent: &'a published::DdlExecutionOwner,
+    pub child_execution_id: &'a str,
+    pub child_token: i64,
+    pub acceptance: [u8; 32],
+    pub tenant: &'a str,
+    pub principal: &'a str,
+    pub authorization_revision: u64,
+    pub rule_id: u64,
+    pub rule_revision: u64,
+    pub write: Option<WriteSourceQualityCut>,
+}
+
+pub(in crate::source) fn original_child_expiry(
+    selected: &mut Selected<'_, '_>,
+    context: &IcebergInputContext<'_>,
+    cut: &OriginalQualityChild<'_>,
+) -> io::Result<Option<InstantValue>> {
+    let parent = cut.parent;
     let now = context.now;
     if context.transport.certificate_sha256 != parent.coordinator_certificate_sha256
         || context.transport.enrollment_revision != parent.coordinator_enrollment_revision
@@ -34,81 +76,49 @@ pub(in crate::source) fn quality_expiry(
     let Some(owner) = selected.ddl_owner(parent, context.source_route, now)? else {
         return Ok(None);
     };
-    if !live_work(&owner.anchor, &request.tenant, now) {
+    if !live_work(&owner.anchor, cut.tenant, now) {
         return Ok(None);
     }
     let route = &owner.execution_route;
     let Some(floor) = selected_floor_deadline(selected, route, now, selected.applied)? else {
         return Ok(None);
     };
-    let Some(child) = borrowed(
-        selected,
-        &owner.anchor,
-        child_execution_id,
-        *child_token,
-        now,
-    )?
-    else {
+    let Some(child) = borrowed(selected, &owner.anchor, cut.child_execution_id, cut.child_token, now)? else {
         return Ok(None);
     };
-    if write_commit_fingerprint.is_some() {
+    if let Some(write) = &cut.write {
+        if write.parent != *parent || write.acceptance != cut.acceptance
+            || write.target.tenant != cut.tenant || write.authorization_revision != cut.authorization_revision
+            || write.rule_id != cut.rule_id || write.rule_revision != cut.rule_revision
+            || write.rule_principal != cut.principal {
+            return Ok(None);
+        }
         let deadline = floor.min(child.anchor.expires_at);
-        return Ok(write_expiry(
-            selected,
-            request,
-            context.source_route,
-            now,
-            context.provider,
-        )?
-        .map(|until| until.min(deadline))
-        .filter(|until| *until > now));
+        return Ok(write_source_expiry(selected, context.source_route, now, context.provider, write)?
+            .map(|until| until.min(deadline)).filter(|until| *until > now));
     }
-    let subject = sql::SqlOwner {
-        tenant: request.tenant.clone(),
-        principal: request.principal.clone(),
-    };
-    let Some(admission) = current_admission(
-        selected,
-        route,
-        &parent.execution_id,
-        &subject,
-        now,
-        context.provider,
-    )?
-    else {
+    let subject = sql::SqlOwner { tenant: cut.tenant.to_owned(), principal: cut.principal.to_owned() };
+    let Some(admission) = current_admission(selected, route, &parent.execution_id, &subject, now, context.provider)? else {
         return Ok(None);
     };
     let until = match admission.origin {
         QueryOrigin::ScheduledQuality { .. } | QueryOrigin::ScheduledCdc(_) => return Ok(None),
         QueryOrigin::ScheduledRun(run) => {
-            if run.rule_id != *rule_id
-                || run.rule_revision != *rule_revision
-                || run.authorization_revision != request.authorization_revision
-            {
+            if run.rule_id != cut.rule_id || run.rule_revision != cut.rule_revision
+                || run.authorization_revision != cut.authorization_revision {
                 return Ok(None);
             }
-            let Some(until) =
-                selected.scheduled_run_until(run, &admission.owner, Some(parent), now)?
-            else {
+            let Some(until) = selected.scheduled_run_until(run, &admission.owner, Some(parent), now)? else {
                 return Ok(None);
             };
             until.min(floor)
         }
         _ => floor,
     };
-    if !permits_active_statement(
-        selected,
-        parent,
-        *acceptance_sha256,
-        &admission,
-        now,
-        context.provider,
-    )? {
+    if !permits_active_statement(selected, parent, cut.acceptance, &admission, now, context.provider)? {
         return Ok(None);
     }
-    let expiry = owner_expiry(&owner, Some(&admission))
-        .min(child.anchor.expires_at)
-        .min(until);
+    let expiry = owner_expiry(&owner, Some(&admission)).min(child.anchor.expires_at).min(until);
     Ok((!selected.exhausted && expiry > now).then_some(expiry))
 }
 
@@ -203,7 +213,7 @@ pub(super) fn write_expiry(
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<InstantValue>> {
-    use meta_protocol::source::quality::{QualityScope, QualityTarget, WriteQualityQuery};
+    use meta_protocol::source::quality::QualityTarget;
     let IcebergReadPurpose::Quality {
         parent,
         acceptance_sha256,
@@ -218,35 +228,58 @@ pub(super) fn write_expiry(
     let (Some(table_uuid), Some(snapshot)) = (request.table_uuid, &request.snapshot) else {
         return Ok(None);
     };
-    let Some(subject) = selected.subject(parent.execution_id.as_bytes())? else {
-        return Ok(None);
+    let target = QualityTarget {
+        tenant: request.tenant.clone(), catalog: request.catalog.clone(),
+        catalog_incarnation: request.catalog_incarnation.clone(), schema: request.schema.clone(),
+        table: request.table.clone(), table_uuid,
     };
+    write_source_expiry(selected, route, now, provider, &WriteSourceQualityCut {
+        target, authorization_revision: request.authorization_revision,
+        catalog_revision: request.catalog_revision, head_revision: snapshot.head_revision,
+        parent: parent.clone(), acceptance: *acceptance_sha256,
+        fingerprint: *fp, rule_id: *rule_id, rule_revision: *rule_revision,
+        rule_principal: request.principal.clone(),
+    })
+}
+
+/// Native-format-independent original writer proof. This binds the exact
+/// rule owner's child to the writer's existing committed parent and roster;
+/// it does not itself grant a physical read or authorize a new writer.
+pub(in crate::source) struct WriteSourceQualityCut {
+    pub target: meta_protocol::source::quality::QualityTarget,
+    pub authorization_revision: u64,
+    pub catalog_revision: u64,
+    pub head_revision: u64,
+    pub parent: published::DdlExecutionOwner,
+    pub acceptance: [u8; 32],
+    pub fingerprint: [u8; 32],
+    pub rule_id: u64,
+    pub rule_revision: u64,
+    pub rule_principal: String,
+}
+
+pub(in crate::source) fn write_source_expiry(
+    selected: &mut Selected<'_, '_>,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+    cut: &WriteSourceQualityCut,
+) -> io::Result<Option<InstantValue>> {
+    use meta_protocol::source::quality::{QualityScope, WriteQualityQuery};
+    let Some(subject) = selected.subject(cut.parent.execution_id.as_bytes())? else { return Ok(None) };
     let query = WriteQualityQuery {
         scope: QualityScope {
-            target: QualityTarget {
-                tenant: request.tenant.clone(),
-                catalog: request.catalog.clone(),
-                catalog_incarnation: request.catalog_incarnation.clone(),
-                schema: request.schema.clone(),
-                table: request.table.clone(),
-                table_uuid,
-            },
-            principal: subject.principal,
-            authorization_revision: request.authorization_revision,
-            catalog_revision: request.catalog_revision,
+            target: cut.target.clone(), principal: subject.principal,
+            authorization_revision: cut.authorization_revision,
+            catalog_revision: cut.catalog_revision,
         },
-        owner: parent.clone(),
-        acceptance_sha256: *acceptance_sha256,
-        expected_head_revision: snapshot.head_revision,
-        commit_fingerprint: *fp,
+        owner: cut.parent.clone(), acceptance_sha256: cut.acceptance,
+        expected_head_revision: cut.head_revision, commit_fingerprint: cut.fingerprint,
     };
     let Some(page) = selected.write_quality_rules(route, &query, now, provider)? else {
         return Ok(None);
     };
-    Ok((page.rule_revision == *rule_revision
-        && page
-            .rows
-            .iter()
-            .any(|rule| rule.owner.rule_id == *rule_id && rule.principal == request.principal))
-    .then_some(page.valid_through))
+    Ok((page.rule_revision == cut.rule_revision
+        && page.rows.iter().any(|rule| rule.owner.rule_id == cut.rule_id && rule.principal == cut.rule_principal))
+        .then_some(page.valid_through))
 }

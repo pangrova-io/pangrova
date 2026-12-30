@@ -108,6 +108,17 @@ public final class PaimonPublicationReader {
     }
     static Original read(Channel channel, ReadRoute route, Schema schema, boolean retained, PaimonQueryReaderClient.Pin pin,
             String privateOwner,String writer,Instant deadline,MetaCallDeadline workflow) {
+        return read(channel,route,schema,retained,pin,privateOwner,writer,null,deadline,workflow);
+    }
+
+    static Original readQuality(Channel channel, ReadRoute route, Schema schema, PaimonQualityReaderClient.Pin pin,
+            Instant deadline, MetaCallDeadline workflow) {
+        return read(channel,route,schema,true,null,null,null,pin,deadline,workflow);
+    }
+
+    private static Original read(Channel channel, ReadRoute route, Schema schema, boolean retained, PaimonQueryReaderClient.Pin pin,
+            String privateOwner,String writer,PaimonQualityReaderClient.Pin qualityPin,Instant deadline,MetaCallDeadline workflow) {
+        if (qualityPin != null && (pin != null || privateOwner != null || writer != null || !retained)) throw invalid("Ambiguous Paimon quality original");
         if(writer!=null && (pin!=null || privateOwner!=null || retained || schema.parentSnapshot()!=1)) throw invalid("Ambiguous Paimon original");
         var head = schema.published().orElseThrow();
         var members = new ArrayList<Receipt>(head.members());
@@ -123,7 +134,8 @@ public final class PaimonPublicationReader {
                     .setForRead(retained).setPublication(cursor.setOrdinal(n));
             if (privateOwner != null) query.setPrivateDatasetOwner(privateOwner);
             if (writer != null) query.setPrivateIssuerQueryId(writer);
-            if (pin != null) query.setQueryReader(pin.selector());
+            if (qualityPin != null) query.setQualityReader(qualityPin.selector());
+            else if (pin != null) query.setQueryReader(pin.selector());
             else query.setRetainedSnapshot(retained ? head.snapshot() : 0);
             var request = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
                     .setTenant(schema.tenant()).setPrincipal(schema.actor()).setCatalog(schema.catalog())

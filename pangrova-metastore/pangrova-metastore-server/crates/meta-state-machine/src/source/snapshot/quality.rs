@@ -32,6 +32,20 @@ impl SourceSnapshotContext<'_, '_> {
             {
                 return Err(err("Lance quality source generation or root changed"));
             }
+        } else if let Some(source) = &owner.paimon {
+            use meta_protocol::{managed::format::ManagedFormat, source::paimon::{PaimonCell, schema_key}};
+            self.managed_identity(source, ManagedFormat::Paimon)?;
+            let SourceCell::Paimon(schema) = self.source(schema_key(g, owner.table_uuid).map_err(err)?)? else {
+                return Err(err("missing original Paimon quality schema witness"));
+            };
+            let PaimonCell::Schema(declaration, _, _) = schema.as_ref() else {
+                return Err(err("invalid original Paimon quality schema witness"));
+            };
+            if declaration.identity() != **source
+                || source.stable_identity(ManagedFormat::Paimon).map_err(err)? != owner.root_sha256
+            {
+                return Err(err("Paimon quality owner differs from original native storage identity"));
+            }
         } else {
             self.iceberg_catalog(
                 owner.rule_id,
@@ -90,8 +104,8 @@ impl SourceSnapshotContext<'_, '_> {
             }
             QualityCell::Rule(rule) => {
                 self.quality_owner(revision, &rule.owner)?;
-                if rule.owner.lance.is_some() && rule.definition.schedule.is_some() {
-                    return Err(err("unsupported Lance quality schedule"));
+                if (rule.owner.lance.is_some() || rule.owner.paimon.is_some()) && rule.definition.schedule.is_some() {
+                    return Err(err("unsupported non-Iceberg quality schedule"));
                 }
                 if rule.created_at > self.clock
                     || self

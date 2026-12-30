@@ -116,7 +116,7 @@ pub(super) fn original(
         declaration: d,
         head,
         valid_through: horizon.min(auth.expires_at.unwrap_or(horizon)),
-        scalar: None,
+        scalar: None,quality:None,
         blob_audit: None,
         custody_counts: None,
         sql_release: None,

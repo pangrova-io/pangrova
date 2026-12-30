@@ -369,6 +369,7 @@ public final class WorkerHttpBootstrap {
         if (refs.metaMembership() != null) {
             control.installProtectedManifestVerifier(refs.metaMembership()::verifyProtectedManifest);
             control.installOrdinaryScalarManifestVerifier(refs.metaMembership()::verifyOrdinaryScalarManifest);
+            control.installQualityManifestVerifier(refs.metaMembership()::verifyQualityManifest);
             control.installBlobReadWitness(refs.metaMembership()::advanceOriginalBlobReadControl);
         }
         return control;

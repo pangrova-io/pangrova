@@ -49,6 +49,8 @@ pub(super) mod dependency_seed;
 pub(super) mod lance_protected;
 pub(in crate::source) mod protected_lance_task;
 pub(super) mod paimon_reader;
+pub(super) mod paimon_quality_reader;
+pub(in crate::source) mod lance_quality_reader;
 pub(in crate::source) mod lance_blob_reader;
 pub(in crate::source) mod lance_official_btree;
 pub(in crate::source) mod lance_read_control;
@@ -245,6 +247,8 @@ impl Transition<'_> {
             SourceIntent::LanceOfficialBtree(i) => self.lance_official_btree(selected, i),
             SourceIntent::LanceBlobReadControl(i) => self.lance_read_control(selected,i),
             SourceIntent::PaimonReader(i) => self.paimon_reader(selected, i),
+            SourceIntent::PaimonQualityReader(i) => self.paimon_quality_reader(selected, i),
+            SourceIntent::LanceQualityReader(i) => self.lance_quality_reader(selected, i),
             SourceIntent::MaterializationIntervalPreparation(i)=>self.materialization_interval_preparation(selected,i),
             SourceIntent::MaterializationModeChange(i)=>self.materialization_mode_change(selected,i),
             SourceIntent::MaterializationReader(i) => {

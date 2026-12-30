@@ -566,6 +566,28 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         PaimonAppendReadback.verify(winner, receipt, resolvedCatalog, checkpoint);
     }
 
+    @Override public void reclaimRejectedIssuedAppend(org.pangrova.protocol.catalog.OriginalSdkWriteIssuance winner,
+            byte[] wire, Map<String,String> resolvedCatalog, Runnable checkpoint) throws java.io.IOException {
+        var bound=PaimonAppendReadback.inventory(winner,wire);
+        if(bound.isEmpty())return;
+        var scope=winner.scope();
+        var location=PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,scope.tableRoot());
+        PaimonCatalogAppendSession.requireRetainedRoute(scope,location);
+        try(var providers=ObjectStoreProviders.openExplicit(location.profile())) {
+            var accessor=providers.accessor(location.profile());
+            for(var receipt:bound) {
+                checkpoint.run();
+                if(!winner.uris().contains(receipt.uri()))
+                    throw new SecurityException("Rejected object not in original writer allocation");
+                location.requireRevisionPath(winner.provider(), receipt.revision());
+                var verified=accessor.reclaimRevisionWithEvidence(location,receipt.revision(),receipt.sha256(),checkpoint);
+                if(!verified.revision().equals(receipt.revision()) || !verified.checksumSha256().equals(receipt.sha256()))
+                    throw new java.io.IOException("Rejected Paimon exact object retirement changed");
+            }
+        }
+        checkpoint.run();
+    }
+
     @Override public void appendIssued(PaimonStagedObject.Plan plan, PaimonInitialSchema seed,
             PaimonAppendAuthority authority, Map<String, String> resolvedCatalog, Path drafts, Publisher publisher)
             throws Exception {

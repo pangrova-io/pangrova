@@ -20,6 +20,7 @@ fn fixture() -> (QualityScope, VerifiedTableRoot, InstantValue) {
     };
     let table = VerifiedTableRoot {
         lance: None,
+        paimon: None,
         catalog_revision: 2,
         root_sha256: [8; 32],
     };
@@ -41,6 +42,7 @@ fn definition(
     QualityRule {
         owner: QualityOwner {
             lance: None,
+            paimon: None,
             rule_id: id,
             tenant: t.tenant.clone(),
             catalog: t.catalog.clone(),

@@ -281,6 +281,32 @@ pub(super) async fn read_managed_iceberg(
             }
             Q::TableById { table_uuid }
         }
+        Query::PaimonSchema(v) if v.quality_reader.is_some() => {
+            if v.query_reader.is_some() || !v.private_dataset_owner.is_empty()
+                || !v.private_issuer_query_id.is_empty() || !v.private_dataset_create_query_id.is_empty() {
+                return Err(invalid("ambiguous Paimon quality owner"));
+            }
+            let raw = v.quality_reader.ok_or_else(|| invalid("missing original Paimon quality reader"))?;
+            if !v.for_read || v.for_append || v.for_alter || v.retained_snapshot != 0
+                || raw.pin_revision == 0 || raw.pin_revision > i64::MAX as u64 {
+                return Err(invalid("ambiguous Paimon quality observation"));
+            }
+            let request = meta_protocol::source::paimon::quality_reader::Intent::decode(&raw.canonical_intent)
+                .map_err(|_| invalid("invalid Paimon original quality child"))?;
+            let original = &request.original;
+            let pin: [u8;32] = raw.pin_sha256.try_into().map_err(|_| invalid("invalid quality pin digest"))?;
+            if pin == [0;32] || original.table.schema != namespace(v.namespace)?
+                || original.table.table != namespace(v.table)? { return Err(invalid("wrong Paimon original quality table")); }
+            let purpose = if let Some(p) = v.publication {
+                if p.table_uuid.as_slice() != original.uuid || p.authorization_revision != original.authorization_revision {
+                    return Err(invalid("wrong Paimon quality continuation"));
+                }
+                Purpose::Publication { retained: Some(original.snapshot), ordinal: p.ordinal, table_uuid: original.uuid,
+                    authorization_revision: p.authorization_revision, reference: p.published_reference.try_into()
+                        .map_err(|_| invalid("Paimon quality published reference"))? }
+            } else { Purpose::Dataset(original.snapshot) };
+            Q::PaimonQualityReader { request: Box::new(request), revision: raw.pin_revision, pin, purpose }
+        }
         Query::PaimonSchema(v) if v.query_reader.is_some() => {
             if !v.private_dataset_owner.is_empty() || !v.private_issuer_query_id.is_empty() { return Err(invalid("ambiguous Paimon owner")); }
             let raw = v.query_reader.ok_or_else(|| invalid("missing Paimon foreground reader"))?;

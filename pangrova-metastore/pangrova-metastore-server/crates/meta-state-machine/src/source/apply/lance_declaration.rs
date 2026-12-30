@@ -372,9 +372,16 @@ pub(in crate::source::apply) fn read_selected(
         return Ok(None);
     }
     if q.official_btree.as_ref().is_some_and(|bt| bt.by_name()!=q.by_name() || !bt.by_name() && (q.table_uuid==[0;16] || q.physical_id.is_empty() || q.dataset_uri.is_empty())
-        || q.scalar.is_some() || q.protected.is_some() || q.reader.is_some() || q.append.is_some()
+        || q.quality.is_some() || q.scalar.is_some() || q.protected.is_some() || q.reader.is_some() || q.append.is_some()
         || q.original.is_some() || q.maintenance.is_some() || q.dataset.is_some() || q.custody_counts || q.blob_audit.is_some()) {
         return Ok(None);
+    }
+    if let Some(quality)=&q.quality {
+        if q.scalar.is_some() || q.protected.is_some() || q.reader.is_some() || q.append.is_some() || q.original.is_some()
+            || q.maintenance.is_some() || q.dataset.is_some() || q.custody_counts || q.blob_audit.is_some(){
+            return Ok(None);
+        }
+        return super::lance_quality_reader::read(&mut selected,q,quality,target,transport,valid_through,now,provider);
     }
     if (q.custody_counts || q.blob_audit.is_some()) && (q.custody_counts && q.blob_audit.is_some() || q.by_name() || q.table_uuid == [0;16] || q.reader.is_some()
         || q.maintenance.is_some() || q.protected.is_some() || q.append.is_some() || q.original.is_some()
@@ -491,10 +498,10 @@ pub(in crate::source::apply) fn read_selected(
         if let Some(request)=&q.blob_audit {
             if c.allocated!=c.accepted {return Ok(None);}
             let Some(audit)=physical_audit::select(&mut selected,&head,&declaration,request,&q.principal,target,now)? else {return Ok(None);};
-            return Ok(Some(Observation{sql_release:None, blob_audit:Some(audit),custody_counts:None,scalar:None, protected_policy:None,positive_blob:None,
+            return Ok(Some(Observation{ sql_release:None, blob_audit:Some(audit),custody_counts:None,scalar:None,quality:None, protected_policy:None,positive_blob:None,
                 data:Vec::new(),head,declaration,valid_through}));
         }
-        return Ok(Some(Observation{sql_release:None, blob_audit:None,custody_counts:Some([born,c.allocated,c.accepted]),scalar:None, protected_policy:None,
+        return Ok(Some(Observation{ sql_release:None, blob_audit:None,custody_counts:Some([born,c.allocated,c.accepted]),scalar:None,quality:None, protected_policy:None,
             positive_blob:None,data:Vec::new(),head,declaration,valid_through}));
     }
     let restricted=selected.acl(AclIdentity::LanceProtectedRead(q.table.clone(),q.catalog_incarnation.clone()))?;
@@ -543,7 +550,7 @@ pub(in crate::source::apply) fn read_selected(
         let sealed=policy.canonical().map_err(err)?;
         evidence.extend(u16::try_from(sealed.len()).map_err(err)?.to_be_bytes());evidence.extend(sealed);
         evidence.extend(fingerprint);evidence.extend(native_manifest);
-        return Ok(Some(Observation{sql_release:None, blob_audit:None, custody_counts: None, scalar:None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
+        return Ok(Some(Observation{ sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
             declaration,valid_through:valid_through.min(admitted.expires_at).min(lease.member_expires_at).min(lease.anchor.anchor.expires_at)}));
     }
     if q.protected.is_some() || restricted.is_some() {return Ok(None);}
@@ -630,7 +637,7 @@ pub(in crate::source::apply) fn read_selected(
         Vec::new()
     };
     Ok(Some(Observation {
-        sql_release:None, blob_audit:None, custody_counts: None, scalar:None, protected_policy:None,
+         sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:None,
         positive_blob,
         data,
         valid_through,

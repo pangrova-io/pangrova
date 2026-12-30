@@ -381,6 +381,23 @@ public final class ReadTaskWindow {
             return managed(split, "materialization-reader-output/v1");
         }
 
+        public static Source paimonQuality(TaskRequest task,int purpose,String expressionSha256) {
+            var splits = org.pangrova.protocol.catalog.PaimonQualityTaskContract.requireSplits(task,purpose,expressionSha256);
+            String window = switch(purpose) {
+                case 1 -> "quality-counts-output/v1";
+                case 2 -> "quality-samples-output/v1";
+                default -> throw new IllegalArgumentException("Unrecognized quality read purpose");
+            };
+            return splits.size()==1 ? new Source(splits.get(0),window) : new Source(window,splits);
+        }
+
+        public static Source lanceQuality(TaskRequest task,int purpose,String expressionSha256) {
+            var splits=org.pangrova.protocol.catalog.LanceQualityTaskContract.requireRoster(task,purpose,expressionSha256);
+            String window=switch(purpose){case 1->"quality-counts-output/v1";case 2->"quality-samples-output/v1";
+                default->throw new IllegalArgumentException("Unrecognized Lance quality purpose");};
+            return splits.size()==1?new Source(splits.get(0),window):new Source(window,splits);
+        }
+
         public static Source paimonRead(TaskRequest task) {
             if (org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.candidate(task)) {
                 return new Source(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.WINDOW,

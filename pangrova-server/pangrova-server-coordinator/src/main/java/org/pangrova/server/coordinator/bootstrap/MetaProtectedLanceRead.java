@@ -47,6 +47,7 @@ final class MetaProtectedLanceRead {
     record Control(OrdinaryPublicationStorage store,java.util.function.Supplier<org.pangrova.coordinator.metadata.NativeDatasetControlClient> clients){}
     private volatile Control control;
     final MetaOrdinaryLanceRead ordinary;
+    final MetaQualityLanceRead quality;
     Control control(){if(control==null)throw denied();return control;}
     synchronized void bindManifestControl(OrdinaryPublicationStorage store,java.util.function.Supplier<org.pangrova.coordinator.metadata.NativeDatasetControlClient> clients) {
         if(control!=null)throw new IllegalStateException("Protected manifest control already installed");
@@ -54,7 +55,7 @@ final class MetaProtectedLanceRead {
     }
 
     MetaProtectedLanceRead(MetaCatalogDeploymentProjection projection,Optional<Path> plugins){
-        this.projection=java.util.Objects.requireNonNull(projection);this.plugins=plugins;this.ordinary=new MetaOrdinaryLanceRead(this,projection,plugins);
+        this.projection=java.util.Objects.requireNonNull(projection);this.plugins=plugins;this.ordinary=new MetaOrdinaryLanceRead(this,projection,plugins);this.quality=new MetaQualityLanceRead(this,projection,plugins);
     }
     synchronized void bindQueryStates(Function<String,QueryStateMachine> selected){
         if(states!=null)throw new IllegalStateException("Protected Lance issuer already installed");
@@ -77,8 +78,15 @@ final class MetaProtectedLanceRead {
                 || !state.isOwnedBy(access.principal()) || !access.tenant().equals(state.getTenantId()))throw denied();
         return state.journalAcceptanceSha256(state.journalEvent(QueryState.QUEUED,()->{throw denied();}));
     }
+    Optional<org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.ManualSelection> quality(ConnectorQueryAuthority owner){
+        var lookup=states;var child=lookup==null?null:lookup.apply(owner.queryId());
+        if(child==null || owner.isClosed() || child.connectorAuthority()!=owner)throw denied();
+        return MetaQualityRead.current(child,lookup);
+    }
     Selection select(Access access,QualifiedTableName key,OptionalLong version,CatalogSnapshot catalog,ConnectorQueryAuthority issuer){
         if(version.isPresent() && version.getAsLong()<=0)throw denied();
+        var manual=quality(issuer);
+        if(manual.isPresent())return quality.select(access,key,catalog,issuer,version,manual.orElseThrow());
         var acceptance=acceptance(access,issuer);
         var decision=ordinary.decision(access,key,version.orElse(0),catalog,issuer,acceptance);
         if(decision instanceof org.pangrova.metastore.client.LanceScalarRead.Ordinary plain)

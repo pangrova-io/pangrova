@@ -2215,6 +2215,7 @@ pub(crate) async fn read_managed_iceberg_catalog(
                 observed,
                 membership,
                 inner.apply_limits,
+                inner.crypto_provider()?,
             )
         },
     )

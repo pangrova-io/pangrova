@@ -85,6 +85,8 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::LanceOfficialBtree(v) => (Kind::LanceOfficialBtree, v),
             Action::LanceBlobReadControl(v) => (Kind::LanceBlobReadControl,v),
             Action::PaimonReader(v) => (Kind::PaimonReader, v),
+            Action::PaimonQualityReader(v) => (Kind::PaimonQualityReader, v),
+            Action::LanceQualityReader(v) => (Kind::LanceQualityReader, v),
             Action::MaterializationReader(v) => (Kind::MaterializationReader, v),
             Action::MaterializationIntervalPreparation(v)=>(Kind::MaterializationIntervalPreparation,v),
             Action::MaterializationModeChange(v)=>(Kind::MaterializationModeChange,v),

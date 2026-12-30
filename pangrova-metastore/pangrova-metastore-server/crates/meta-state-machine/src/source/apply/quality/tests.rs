@@ -87,6 +87,7 @@ fn concurrent_names_are_unique_per_tenant_and_stale_drop_cannot_delete_a_replace
     };
     let binding = VerifiedTableRoot {
         lance: None,
+        paimon: None,
         catalog_revision: 1,
         root_sha256: [6; 32],
     };

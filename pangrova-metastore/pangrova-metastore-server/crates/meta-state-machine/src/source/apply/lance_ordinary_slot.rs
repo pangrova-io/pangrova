@@ -216,13 +216,17 @@ pub(in crate::source) fn current(
     {
         return Ok(false);
     }
+    // This is the exact admitted attempt's staging/head check, not a publication
+    // grant. Ordinary workers must be able to produce their original isolated
+    // candidate even when a rule is active, so the elected write can measure the
+    // committed version. All finalization effects except ACK of an already
+    // existing custody claim independently require permits_quality_commit.
     if head.source != *source
         || head.head_revision != plan.revision
         || head.version != plan.base_version
         || head.schema_sha256 != plan.schema
         || head.ordinary.as_ref().map(|h| &h.manifest) != plan.manifest.as_ref()
         || head.accepted.is_some()
-        || !selected.lance_rules_absent(source)?
         || selected.exhausted
     {
         return Ok(false);

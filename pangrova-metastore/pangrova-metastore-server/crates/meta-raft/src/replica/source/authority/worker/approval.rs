@@ -68,6 +68,8 @@ impl SignedReadTaskApproval {
 
     const INSERT: &[u8] = b"\xffIWR";
 
+    const QUALITY_LANCE: &[u8] = b"\xffLQR";
+    pub fn is_lance_quality(&self)->bool{self.raw.starts_with(Self::QUALITY_LANCE)}
     const SCALAR_LANCE: &[u8] = b"\xffLSR";
     pub fn is_ordinary_scalar(&self)->bool{self.raw.starts_with(Self::SCALAR_LANCE)}
     pub fn is_dataset_flight(&self) -> bool {
@@ -93,12 +95,13 @@ impl SignedReadTaskApproval {
     }
 
     pub fn is_paimon_read(&self) -> bool {
-        self.raw.starts_with(Self::PAIMON_READ) || self.raw.starts_with(Self::PAIMON_LOGICAL)
+        self.raw.starts_with(Self::PAIMON_READ) || self.raw.starts_with(Self::PAIMON_QUALITY) || self.raw.starts_with(Self::PAIMON_LOGICAL)
     }
 
     const PAIMON_LOGICAL: &[u8] = b"\xffPLR";
     const PAIMON_READ: &[u8] = b"\xffPRD";
     const PAIMON_MERGE: &[u8] = b"\xffPMM";
+    const PAIMON_QUALITY: &[u8] = b"\xffPQR";
     const PAIMON_MUTATION: &[u8] = b"\xffPMW";
     const PAIMON: &[u8] = b"\xffPWR";
 
@@ -148,6 +151,7 @@ impl SignedReadTaskApproval {
         let mut materialization_reader = None;
         let mut insert = None;
         let mut indexed = None;
+        let mut lance_quality=None;
         let mut protected_lance = None;
         let mut ordinary_scalar=None;
         let mut dataset_flight = None;
@@ -166,6 +170,21 @@ impl SignedReadTaskApproval {
             let port = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?);
             remote_shuffle = Some((partition, port));
             (Some(Box::new(iceberg_selection(&mut input, false)?)), None)
+        } else if self.is_lance_quality(){
+            use meta_protocol::{source::lance::quality_read,task::window::QualityReadStage,managed::iceberg::QualityTaskApproval};
+            input=input.strip_prefix(Self::QUALITY_LANCE)?;
+            let stage=match input.split_off(..1)?[0]{1=>QualityReadStage::Counts,2=>QualityReadStage::Samples,_=>return None};
+            let expression=digest(&mut input)?;
+            let original=quality_read::Intent::decode(frame(&mut input)?).ok()?;
+            let pin_revision=number(&mut input)?;let pin=digest(&mut input)?;let plan=digest(&mut input)?;let roster=digest(&mut input)?;
+            if original.stage!=stage || original.expression_sha256!=expression
+                || original.child_execution!=intent.execution || original.child_token!=intent.fencing_token || pin_revision==0 || pin==[0;32] {return None;}
+            let q=QualityTaskApproval{parent:original.parent.execution_id.clone(),parent_token:original.parent.fence,
+                rule_id:original.rule_id,rule_revision:original.rule_revision,stage,expression_sha256:expression,
+                write_commit_fingerprint:original.write_commit_fingerprint};
+            let task=quality_read::Task{intent:original,pin_revision,pin,plan,roster};
+            task.canonical().ok()?;lance_quality=Some(task);
+            (None,Some(q))
         } else if self.is_ordinary_scalar() {
             input=input.strip_prefix(Self::SCALAR_LANCE)?;
             ordinary_scalar=Some(meta_protocol::source::lance::scalar_read::Task::decode(frame(&mut input)?).ok()?);
@@ -198,7 +217,21 @@ impl SignedReadTaskApproval {
             realtime_event = Some(i64::try_from(number(&mut input)?).ok()?);
             (None, None)
         } else if self.is_paimon_read() {
-            let logical = input.starts_with(Self::PAIMON_LOGICAL);
+            let original_quality = if input.starts_with(Self::PAIMON_QUALITY) {
+                use meta_protocol::{source::paimon::quality_reader, task::window::QualityReadStage};
+                input = input.strip_prefix(Self::PAIMON_QUALITY)?;
+                let stage = match input.split_off(..1)?[0] { 1=>QualityReadStage::Counts, 2=>QualityReadStage::Samples, _=>return None };
+                let expression = digest(&mut input)?;
+                let data = frame(&mut input)?;
+                if data.is_empty() || data.len()>2048 {return None;}
+                let original=quality_reader::Intent::decode(data).ok()?;
+                let revision=number(&mut input)?;
+                let pin=digest(&mut input)?;
+                if revision==0 || pin==[0;32] || original.stage!=stage || original.expression_sha256!=expression
+                    || original.child_execution!=intent.execution || original.child_token!=intent.fencing_token {return None;}
+                Some(Box::new(quality_reader::Task{intent:original,pin_revision:revision,pin_sha256:pin}))
+            } else {None};
+            let logical = original_quality.is_none() && input.starts_with(Self::PAIMON_LOGICAL);
             input = input.strip_prefix(if logical {Self::PAIMON_LOGICAL} else {Self::PAIMON_READ})?;
             let roster = !logical && input.starts_with(&[0u8; 32]);
             if roster {
@@ -210,6 +243,7 @@ impl SignedReadTaskApproval {
             let binding = digest(&mut input)?;
             let mut selection = meta_protocol::source::paimon::PaimonReadTarget {
                 logical_groups: None,
+                quality: original_quality,
                 authorization_revision: number(&mut input)?,
                 catalog: text(&mut input)?,
                 incarnation: text(&mut input)?,
@@ -460,6 +494,8 @@ impl SignedReadTaskApproval {
             b"pangrova.embedding-task.v1\0".to_vec()
         } else if remote_shuffle.is_some() {
             b"pangrova.remote-shuffle-task.v1\0".to_vec()
+        } else if lance_quality.is_some(){
+            b"pangrova.lance-quality-task.v1\0".to_vec()
         } else if ordinary_scalar.is_some(){
             b"pangrova.lance-ordinary-scalar-task.v1\0".to_vec()
         } else if dataset_flight.is_some() {
@@ -474,6 +510,8 @@ impl SignedReadTaskApproval {
             b"pangrova.realtime-event-task.v1\0".to_vec()
         } else if paimon_read.as_ref().is_some_and(|r|r.logical_groups.is_some()) {
             b"pangrova.paimon-logical-read-task.v1\0".to_vec()
+        } else if paimon_read.as_ref().is_some_and(|r|r.quality.is_some()) {
+            b"pangrova.paimon-quality-task.v1\0".to_vec()
         } else if paimon_read.as_ref().is_some_and(|r| r.members.len() > 1) {
             b"pangrova.paimon-read-roster.v2\0".to_vec()
         } else if paimon_read.is_some() {
@@ -540,9 +578,7 @@ impl SignedReadTaskApproval {
             indexed,
             remote_shuffle,
             lance_ordinary,
-            protected_lance,
-            ordinary_scalar,
-            dataset_flight,
+            ordinary_scalar,protected_lance,lance_quality,dataset_flight,
             realtime_event,
             iceberg_cdc,
             external_lance,
@@ -682,7 +718,7 @@ fn paimon_writer_mode(input:&mut &[u8], mode:u8)->Option<meta_protocol::source::
         let request_sha256=digest(input)?;
         let (groups,members)=meta_protocol::source::paimon::logical_reader::decode(input,&binding)?;
         target.mutation_read=Some(Box::new(meta_protocol::source::paimon::PaimonReadTarget {
-            logical_groups:Some(groups),authorization_revision:target.authorization_revision,
+            quality:None,logical_groups:Some(groups),authorization_revision:target.authorization_revision,
             catalog:target.catalog.clone(),incarnation:target.incarnation.clone(),catalog_revision:target.catalog_revision,
             schema:target.schema.clone(),table:target.table.clone(),uuid:target.uuid,head_revision,
             snapshot:target.parent_snapshot,request_sha256,members

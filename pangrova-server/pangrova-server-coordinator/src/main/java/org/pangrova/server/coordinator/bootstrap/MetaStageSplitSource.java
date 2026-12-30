@@ -258,6 +258,18 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 return admitted.state().selection();
             });
             var manual = MetaQualityRead.current(state, states);
+            var qualityLance=catalogs.protectedLance().filter(role->role.quality.owns(selected));
+            if(qualityLance.isPresent()){
+                var proof=manual.orElseThrow(()->new SecurityException("Quality Lance read has no original borrowed owner"));
+                var access=catalogs.read(selected.tenant(),selected.principal());
+                var candidates=qualityLance.orElseThrow().quality.require(access,selected).splits();
+                return new SelectedSplit(candidates.stream().map(f->new QuerySplit(f,List.of())).toList(),raw->{
+                    if(states.apply(session.queryId())!=state || owner.isClosed() || raw.length==0
+                            || !MetaQualityRead.current(state,states).orElseThrow().equals(proof))
+                        throw new SecurityException("Original Lance quality child lost its plan");
+                    state.bindSelectedReadPlan(owner,new MetaQualityLanceEvidence(catalogs,selected,candidates,Sha256Digests.sha256Hex(raw),proof));
+                });
+            }
             var ordinaryLance=catalogs.protectedLance().filter(role->role.ordinary.owns(selected));
             if(ordinaryLance.isPresent()) {
                 String key=PlanningSnapshotSelectors.tableKey(selected.name().catalog(),selected.name().schema(),selected.name().table());
@@ -334,7 +346,11 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                     throw new SecurityException("Paimon requires its complete selected foreground read");
                 }
                 var access = catalogs.read(selected.tenant(), selected.principal());
-                catalogs.paimon().orElseThrow().requireOwner(access, selected, owner);
+                var paimon=catalogs.paimon().orElseThrow();
+                paimon.requireOwner(access, selected, owner);
+                if(paimon.qualityPin(access,selected).isPresent()!=manual.isPresent()) {
+                    throw new SecurityException("Changed exact Paimon quality purpose");
+                }
                 var originals = catalogs.paimon().orElseThrow().prepare(catalogs, access,
                         new org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection(binding, selected));
                 var roster = new java.util.ArrayList<MetaPaimonReadEvidence.Member>(originals.size());

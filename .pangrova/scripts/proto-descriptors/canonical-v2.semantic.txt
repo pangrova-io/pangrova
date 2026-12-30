@@ -2412,6 +2412,8 @@ file {
     field { name: "protected_lance_scalar_read" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ProtectedLanceScalarRead" json_name: "protectedLanceScalarRead" }
     field { name: "ordinary_lance_scalar_pin" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "ordinaryLanceScalarPin" }
     field { name: "ordinary_lance_scalar_read" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryLanceScalarRead" json_name: "ordinaryLanceScalarRead" }
+    field { name: "lance_quality_pin" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "lanceQualityPin" }
+    field { name: "lance_quality_read" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryLanceScalarRead" json_name: "lanceQualityRead" }
     oneof_decl { name: "_visible_rows" }
   }
   message_type {
@@ -5552,8 +5554,17 @@ file {
     field { name: "delete_selection" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceDeleteSelection" json_name: "deleteSelection" }
     field { name: "original_oss_blob_location" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobLocationRequest" json_name: "originalOssBlobLocation" }
     field { name: "original_schema_authorization_scope" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalSchemaAuthorizationScope" }
+    field { name: "quality_manifest" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceQualityManifestInput" json_name: "qualityManifest" }
     field { name: "ordinary_scalar_manifest" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarManifestInput" json_name: "ordinaryScalarManifest" }
     field { name: "protected_manifest_input" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceProtectedManifestInput" json_name: "protectedManifestInput" }
+  }
+  message_type {
+    name: "LanceQualityManifestInput"
+    field { name: "original_child_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "originalChildId" }
+    field { name: "original_parent_acceptance_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalParentAcceptanceSha256" }
+    field { name: "original_quality_pin" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalQualityPin" }
+    field { name: "manifest_document" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestDocument" }
+    field { name: "coordinator_approval" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "coordinatorApproval" }
   }
   message_type {
     name: "LanceScalarManifestInput"

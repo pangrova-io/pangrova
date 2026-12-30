@@ -77,6 +77,47 @@ public final class OrdinaryPublicationStorage {
         }
     }
 
+    /**
+     * Reclaim only the complete elected ordinary write cohort of a confirmed
+     * rejected statement. The caller must supply its joined, still-live terminal
+     * owner; neither a list of objects nor a raw path grants this operation.
+     */
+    public void reclaimRejectedOrdinary(CatalogDescriptor catalog,
+            LanceOrdinaryPublication original,org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
+            Runnable terminalOwner) throws IOException {
+        var route=location(catalog,original,deployment);
+        var receipts=new ArrayList<ExactReceipt>();
+        var distinct=new java.util.HashSet<String>();
+        var uri=original.reservation().base().datasetUri();
+        for(var w:original.winners()){
+            var files=new ArrayList<ExactReceipt>(w.data());
+            files.add(w.transaction());
+            for(var receipt:files){
+                if(!receipt.uri().startsWith(uri+"/") || !distinct.add(receipt.uri())
+                        || !route.revisionScopeSha256().equals(receipt.revision().scopeSha256()))
+                    throw new SecurityException("Rejected ordinary writer differs from its elected immutable cohort");
+                String relative=receipt.uri().substring(uri.length()+1);
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.requireRelativePath(relative);
+                if(!route.exactRevision(relative,receipt.revision().versionId(),receipt.revision().sizeBytes()).equals(receipt.revision()))
+                    throw new SecurityException("Rejected ordinary file escaped the original provider");
+                receipts.add(receipt);
+            }
+        }
+        terminalOwner.run();
+        try(var provider=Objects.requireNonNull(providers.apply(route.profile().type()))) {
+            if(provider.storageType()!=route.profile().type())throw new SecurityException("Different rejected ordinary provider");
+            var accessor=provider.accessor(route.profile());
+            if(!accessor.supportsExactVersionReads())throw new SecurityException("Rejected ordinary retire requires exact immutable versions");
+            for(var receipt:receipts){
+                terminalOwner.run();
+                var evidence=accessor.reclaimRevisionWithEvidence(route,receipt.revision(),receipt.sha256(),terminalOwner);
+                if(!evidence.revision().equals(receipt.revision()) || !evidence.checksumSha256().equals(receipt.sha256()))
+                    throw new SecurityException("Rejected ordinary file reclamation differs from original version");
+            }
+            terminalOwner.run();
+        }
+    }
+
     /** Reopen both existing immutable versions, never issue a new write. The original joined bytes are checked. */
     public org.pangrova.connector.api.metadata.PreparedSourcePublication recover(CatalogDescriptor catalog,
             LanceOrdinaryFinalObjects.RecoverySession session) throws IOException {

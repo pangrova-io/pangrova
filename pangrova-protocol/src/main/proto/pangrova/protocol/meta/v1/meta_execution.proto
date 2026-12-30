@@ -86,6 +86,7 @@ message ReadWorkerExecutionAuthorityRequest {
   bytes protected_lance_read_approval = 28;
   bytes ordinary_lance_scalar_approval = 29; // Exclusive admitted foreground ordinary SQL; never a borrowed quality child.
   bytes dataset_blob_flight_approval = 30;
+  bytes lance_quality_approval = 31;
 }
 
 // Canonical reference to the selected metadata object. Only a Worker admitted
@@ -140,6 +141,8 @@ message WorkerExecutionAuthorityObservation {
   bytes ordinary_lance_scalar_approval_sha256 = 38;
   bytes ordinary_lance_scalar_input = 39; // Worker-only actual native scalar DATA closure, no Blob.
   bytes dataset_blob_flight_approval_sha256 = 40;
+  bytes lance_quality_approval_sha256 = 41;
+  bytes lance_quality_input = 42; // Admitted borrowed child exact DATA roster only.
   bytes protected_lance_input = 37; // Exact original protected SQL policy and admitted native input.
 }
 

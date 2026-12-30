@@ -6,6 +6,7 @@ fn rule() -> QualityRule {
     QualityRule {
         owner: QualityOwner {
             lance: None,
+            paimon: None,
             rule_id: 27,
             tenant: "tenant".into(),
             catalog: "lake".into(),
@@ -99,4 +100,34 @@ fn definition_caps_preserve_utf16_and_original_clock_precision() {
     v.created_at.nano = 0;
     v.owner.table_uuid = [0; 16];
     assert!(encoded(&v).is_err());
+}
+
+
+#[test]
+fn paimon_rule_ownership_round_trips_with_original_managed_identity() {
+    use crate::source::acl::TableIdentity;
+    let mut v = rule();
+    let mut source = ManagedFormatIdentity {
+        table: TableIdentity {
+            tenant: v.owner.tenant.clone(), catalog: v.owner.catalog.clone(),
+            schema: "default".into(), table: "scores".into(),
+        },
+        deployment_incarnation: v.owner.catalog_incarnation.clone(),
+        deployment_revision: v.owner.catalog_revision,
+        table_uuid: v.owner.table_uuid,
+        table_root: "s3://lake-bucket/warehouse/quality-scores".into(),
+        storage_namespace_sha256: [4; 32],
+        native_catalog_namespace_id: b"original-namespace".to_vec(),
+    };
+    v.definition.schedule = None;
+    v.owner.root_sha256 = source.stable_identity(ManagedFormat::Paimon).unwrap();
+    v.owner.paimon = Some(Box::new(source.clone()));
+    for (at, cell) in [(27, QualityCell::Rule(Box::new(v.clone()))), (29, QualityCell::Retired(v.owner.clone()))] {
+        let bytes = cell.encode(at).unwrap();
+        assert_eq!(QualityCell::decode(&bytes).unwrap(), (at, cell.clone()));
+        assert!(validate_source_relative_record(false, &cell.key(3).unwrap()[9..], &bytes).is_ok());
+    }
+    source.storage_namespace_sha256 = [5; 32];
+    v.owner.paimon = Some(Box::new(source));
+    assert!(QualityCell::Rule(Box::new(v)).encode(27).is_err());
 }

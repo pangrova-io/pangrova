@@ -49,5 +49,5 @@ pub(in crate::source) fn read(s:&mut Selected<'_, '_>,q:&Query,held:&DatasetOrig
         || root.schema_sha256!=source.schema || head.version!=held.version || s.exhausted {return Ok(None);}
     let expires=expires.min(original.expires).min(row.expires);
     if let Some((v,exact))=&req.exact {return super::append::exact(s,head,declaration,*v,exact,expires,now);}
-    Ok(Some(Observation{sql_release:None, blob_audit:None, custody_counts: None, scalar:None, protected_policy:None,positive_blob:Some(origin),data:Vec::new(),declaration,head,valid_through:expires}))
+    Ok(Some(Observation{sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:None,positive_blob:Some(origin),data:Vec::new(),declaration,head,valid_through:expires}))
 }

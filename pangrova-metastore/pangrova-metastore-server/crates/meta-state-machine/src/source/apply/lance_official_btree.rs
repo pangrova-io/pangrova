@@ -90,7 +90,7 @@ fn select(
         original: None,
         dataset: None,
         protected: None,
-        scalar: None,
+        scalar: None,quality:None,
         maintenance: None,
         coordinator: c.owner.owner_id.clone(),
         incarnation: c.owner.owner_incarnation.clone(),

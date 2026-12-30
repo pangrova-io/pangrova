@@ -25,9 +25,10 @@ fn hash(bytes: &[u8]) -> Checksum {
 /// Invoked exclusively after the Worker admission verifies the coordinator proof.
 /// Neither pin nor metadata confers a row-read capability. Return no object paths.
 pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
-    let (query, acceptance, approval, document, pin, scalar) = match (q.protected_manifest_input.take(),q.ordinary_scalar_manifest.take()) {
-        (Some(p),None)=>(p.original_query_id,p.original_acceptance_sha256,p.coordinator_approval,p.manifest_document,p.original_policy_pin,false),
-        (None,Some(p))=>(p.original_query_id,p.original_acceptance_sha256,p.coordinator_approval,p.manifest_document,p.original_scalar_pin,true),
+    let (query, acceptance, approval, document, pin, mode) = match (q.protected_manifest_input.take(),q.ordinary_scalar_manifest.take(),q.quality_manifest.take()) {
+        (Some(p),None,None)=>(p.original_query_id,p.original_acceptance_sha256,p.coordinator_approval,p.manifest_document,p.original_policy_pin,0),
+        (None,Some(p),None)=>(p.original_query_id,p.original_acceptance_sha256,p.coordinator_approval,p.manifest_document,p.original_scalar_pin,1),
+        (None,None,Some(p))=>(p.original_child_id,p.original_parent_acceptance_sha256,p.coordinator_approval,p.manifest_document,p.original_quality_pin,2),
         _=>return Err("Expected exactly one signed manifest-only purpose".into()),
     };
     let s = q
@@ -70,8 +71,9 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
         || acceptance.iter().all(|x| *x == 0)
         || !(65..=3072).contains(&approval.len())
         || pin.len() != 125
-        || (scalar && (&pin[..4]!=b"LSN1" || pin[4]!=3))
-        || (!scalar && (&pin[..4]!=b"LPN1" || !matches!(pin[4],1|2)))
+        || (mode==1 && (&pin[..4]!=b"LSN1" || pin[4]!=3))
+        || (mode==2 && (&pin[..4]!=b"LQN1" || pin[4]!=4))
+        || (mode==0 && (&pin[..4]!=b"LPN1" || !matches!(pin[4],1|2)))
     {
         return Err("Invalid bounded protected SQL metadata request".into());
     }
@@ -90,7 +92,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
         || pin[29..61].iter().all(|x| *x == 0)
         || pin[61..93].iter().all(|x| *x == 0)
         || pin[93..125] != digest[..]
-        || (scalar || pin[4] == 1) && uri.scheme() != "s3"
+        || (mode!=0 || pin[4] == 1) && uri.scheme() != "s3"
         || r.provider != provider as i32
         || r.scope_sha256.len() != 32
         || r.scope_sha256.iter().all(|x| *x == 0)
@@ -128,7 +130,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
     crate::read::row_lineage::require_readable_fragments(&manifest).map_err(|e| e.to_string())?;
     manifest.schema.validate().map_err(|e| e.to_string())?;
     let schema = arrow_schema::Schema::from(&manifest.schema);
-    if scalar && !crate::read::physical_file::ordinary_sql_scalar_schema(&schema) { return Err("Ordinary scalar SQL requires an entirely primitive physical schema".into()); }
+    if mode!=0 && !crate::read::physical_file::ordinary_sql_scalar_schema(&schema) { return Err("Ordinary scalar SQL requires an entirely primitive physical schema".into()); }
     let shape =
         crate::read::physical_file::physical_shape_digest(&schema).map_err(|e| e.to_string())?;
     if q.physical_schema_sha256.as_ref() != Some(&hash(&shape))
@@ -176,8 +178,9 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
             visible_rows: visible,
             manifest_sha256: Some(hash(&digest)),
             physical_schema_sha256: Some(hash(&shape)),
-            protected_lance_sql_pin: if scalar {vec![]} else {pin.clone()},
-            ordinary_lance_scalar_pin: if scalar {pin.clone()} else {vec![]},
+            protected_lance_sql_pin: if mode==0 {pin.clone()} else {vec![]},
+            ordinary_lance_scalar_pin: if mode==1 {pin.clone()} else {vec![]},
+            lance_quality_pin: if mode==2 {pin.clone()} else {vec![]},
             ..Default::default()
         });
     }

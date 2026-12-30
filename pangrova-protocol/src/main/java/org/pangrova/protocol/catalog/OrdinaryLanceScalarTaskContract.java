@@ -24,7 +24,7 @@ public final class OrdinaryLanceScalarTaskContract {
                 || !source.startsWith(catalog.getCatalogName()+".") || source.split("\\.",-1).length!=3
                 || !java.util.UUID.fromString(physicalId).toString().equals(physicalId)
                 || !uri.startsWith("s3://") || !uri.endsWith("/"+physicalId+".lance")
-                || !fragment.getProtectedLanceSqlPin().isEmpty() || fragment.hasProtectedLanceScalarRead() || fragment.hasOrdinaryLanceScalarRead() || fragment.hasAcceptedSnapshot() || fragment.hasExactReadReceipts() || fragment.hasExternalLance()
+                || !fragment.getProtectedLanceSqlPin().isEmpty() || fragment.hasProtectedLanceScalarRead() || fragment.hasOrdinaryLanceScalarRead() || fragment.hasLanceQualityRead() || !fragment.getLanceQualityPin().isEmpty() || fragment.hasAcceptedSnapshot() || fragment.hasExactReadReceipts() || fragment.hasExternalLance()
                 || !fragment.getUnknownFields().asMap().isEmpty() || fragment.getPartitionId()<0 || fragment.getPartitionId()>=0xffff_ffffL
                 || fragment.getPhysicalRows()<0 || fragment.hasVisibleRows() && (fragment.getVisibleRows()<0 || fragment.getVisibleRows()>fragment.getPhysicalRows())
                 || fragment.getManifestSha256().getAlgorithm()!=org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256

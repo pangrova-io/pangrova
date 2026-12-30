@@ -175,6 +175,12 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
     void verifyIssuedAppend(OriginalSdkWriteIssuance winner, byte[] receipt, Map<String, String> resolvedCatalog,
             Runnable checkpoint) throws java.io.IOException;
 
+    /** Reclaim only the exact independently elected rejected INSERT object versions after original owner drain. */
+    default void reclaimRejectedIssuedAppend(OriginalSdkWriteIssuance winner, byte[] receipt,
+            Map<String,String> resolvedCatalog, Runnable checkpoint) throws java.io.IOException {
+        throw new UnsupportedOperationException("Original rejected Paimon object retirement is not installed");
+    }
+
     void appendIssued(PaimonStagedObject.Plan plan, PaimonInitialSchema seed, PaimonAppendAuthority authority,
             Map<String, String> resolvedCatalog, Path drafts, Publisher publisher) throws Exception;
 

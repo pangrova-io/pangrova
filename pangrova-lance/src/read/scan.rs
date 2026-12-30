@@ -45,7 +45,7 @@ fn require_checksum(value: Option<&CanonicalChecksum>, expected: &[u8]) -> Resul
 pub(crate) async fn enumerate(storage: &StorageContext, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let request =
         Request::decode(bytes).map_err(|_| "Malformed canonical dataset partition request")?;
-    if request.protected_manifest_input.is_some() || request.ordinary_scalar_manifest.is_some() {
+    if request.protected_manifest_input.is_some() || request.ordinary_scalar_manifest.is_some() || request.quality_manifest.is_some() {
         return Err("Protected manifest observation cannot borrow a storage authority".into());
     }
     if request.original_oss_blob_owner.is_some() || request.original_oss_selected_owner.is_some() {

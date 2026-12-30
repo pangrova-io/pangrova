@@ -73,6 +73,14 @@ public final class WorkerMetaSession implements AutoCloseable {
     }
 
     /** The existing Worker mTLS session, not a coordinator or component-wide reader. */
+    public java.util.Map<String,Integer> verifyProtectedManifest(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+        var before=membership.currentReadyLease().getFence();
+        var deadline=Instant.ofEpochMilli(request.getDeadlineEpochMs());
+        var cut=org.pangrova.metastore.client.MetaCallDeadline.start(deadline,Duration.ofSeconds(5));
+        var fields=org.pangrova.metastore.client.LanceProtectedPreplan.verify(deployment.client(),deployment.route(),before,request,cut);
+        if(!before.equals(membership.currentReadyLease().getFence()))throw new SecurityException("Protected manifest Worker changed");
+        return fields;
+    }
     public com.google.protobuf.ByteString verifyOrdinaryScalarManifest(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
         var before=membership.currentReadyLease().getFence();
         var deadline=Instant.ofEpochMilli(request.getDeadlineEpochMs());
@@ -82,13 +90,14 @@ public final class WorkerMetaSession implements AutoCloseable {
         return fields;
     }
 
-    public java.util.Map<String,Integer> verifyProtectedManifest(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+
+    public com.google.protobuf.ByteString verifyQualityManifest(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
         var before=membership.currentReadyLease().getFence();
         var deadline=Instant.ofEpochMilli(request.getDeadlineEpochMs());
         var cut=org.pangrova.metastore.client.MetaCallDeadline.start(deadline,Duration.ofSeconds(5));
-        var fields=org.pangrova.metastore.client.LanceProtectedPreplan.verify(deployment.client(),deployment.route(),before,request,cut);
-        if(!before.equals(membership.currentReadyLease().getFence()))throw new SecurityException("Protected manifest Worker changed");
-        return fields;
+        var pin=org.pangrova.metastore.client.LanceQualityPreplan.verify(deployment.client(),deployment.route(),before,request,cut);
+        if(!before.equals(membership.currentReadyLease().getFence()))throw new SecurityException("Lance quality manifest Worker changed");
+        return pin;
     }
 
     /** Return the current Ready lease or reject admission. */
@@ -121,6 +130,7 @@ public final class WorkerMetaSession implements AutoCloseable {
         }
         public Optional<ByteString> materializationNativeInput() { return selected.materializationNativeInput(); }
         public Optional<ByteString> ordinaryScalarInput() { return selected.ordinaryScalarInput(); }
+        public Optional<ByteString> lanceQualityInput() { return selected.lanceQualityInput(); }
         public Optional<ByteString> protectedLanceInput() { return selected.protectedLanceInput(); }
     }
 

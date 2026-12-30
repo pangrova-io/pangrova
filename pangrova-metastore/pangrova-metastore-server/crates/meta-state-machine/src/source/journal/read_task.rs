@@ -20,6 +20,7 @@ mod projected;
 mod quality;
 mod window;
 pub(in crate::source) use quality::quality_expiry;
+pub(in crate::source) use quality::{original_child_expiry, write_source_expiry, OriginalQualityChild, WriteSourceQualityCut};
 
 /// Additional signed fields. The same signature must cover every field of
 /// WorkerExecutionProofIntent and the selected purpose, including all three digests.
@@ -43,7 +44,8 @@ pub struct ReadTaskApproval {
     pub worker_id: String,
     pub expires_at: InstantValue,
     pub ordinary_scalar: Option<meta_protocol::source::lance::scalar_read::Task>,
-    pub dataset_flight: Option<Box<meta_protocol::source::lance::dataset_flight::Selection>>,
+    pub lance_quality:Option<meta_protocol::source::lance::quality_read::Task>,
+    pub dataset_flight:Option<Box<meta_protocol::source::lance::dataset_flight::Selection>>,
     pub protected_lance: Option<meta_protocol::source::lance::protected_task::Selection>,
     pub external_lance: Option<meta_protocol::source::external::TaskSelection>,
     pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
@@ -79,6 +81,20 @@ impl ReadTaskApproval {
         intent: &WorkerExecutionProofIntent,
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
+        if let Some(p)=&self.lance_quality{
+            let i=&p.intent;
+            if p.canonical().is_err() || i.actor.tenant!=self.tenant || i.actor.principal!=self.principal
+                || i.acceptance!=self.acceptance_sha256 || i.child_execution!=intent.execution || i.child_token!=intent.fencing_token
+                || !self.quality.as_ref().is_some_and(|q|q.parent==i.parent.execution_id && q.parent_token==i.parent.fence
+                    && q.rule_id==i.rule_id && q.rule_revision==i.rule_revision && q.stage==i.stage && q.expression_sha256==i.expression_sha256
+                    && q.write_commit_fingerprint==i.write_commit_fingerprint)
+                || self.dataset_flight.is_some() || self.ordinary_scalar.is_some() || self.protected_lance.is_some() || self.iceberg.is_some()
+                || self.projected.is_some() || self.indexed.is_some() || self.native_ann.is_some() || self.remote_shuffle.is_some()
+                || self.paimon.is_some() || self.paimon_read.is_some() || self.external_lance.is_some() || self.embedding.is_some()
+                || self.realtime_event.is_some() || self.iceberg_cdc || self.lance_ordinary.is_some() || self.insert.is_some()
+                || self.materialization.is_some() || self.materialization_empty.is_some() || self.materialization_native
+                || self.materialization_reader.is_some() {return false;}
+        }
         if let Some(p)=&self.ordinary_scalar {
             if self.dataset_flight.is_some() || self.protected_lance.is_some() || p.canonical().is_err() || p.source.table.tenant!=self.tenant || self.iceberg.is_some() || self.quality.is_some()
                 || self.projected.is_some() || self.indexed.is_some() || self.native_ann.is_some() || self.remote_shuffle.is_some()
@@ -167,7 +183,7 @@ impl ReadTaskApproval {
                 || self.iceberg_cdc
                 || self.realtime_event.is_some()
                 || self.lance_ordinary.is_some()
-                || self.quality.is_some()
+                || self.quality.is_some() != self.paimon_read.as_ref().is_some_and(|r|r.quality.is_some())
                 || self.paimon.is_some()
                 || self.external_lance.is_some()
                 || self.embedding.is_some()
@@ -250,7 +266,7 @@ impl ReadTaskApproval {
         let valid_execution = match &self.quality {
             None => owner.execution_id == intent.execution && owner.fence == intent.fencing_token,
             Some(q) => {
-                self.iceberg.is_some()
+                (self.iceberg.is_some() || self.lance_quality.is_some() || self.paimon_read.as_ref().is_some_and(|r|r.quality.is_some()))
                     && owner.execution_id == q.parent
                     && owner.fence == q.parent_token
                     && q.parent != intent.execution
@@ -579,7 +595,7 @@ pub fn read_accepted_task_authority(
         return Ok(Some(SelectedWorkerExecutionProof {
             original_frame_policy: None,
             write_head: None,
-            ordinary_scalar_input:None,protected_lance_input:None,
+            ordinary_scalar_input:None,protected_lance_input:None,lance_quality_input:None,
             materialization_reader: None,
             materialization_empty_declaration:None,
             materialization_native_input:None,
@@ -782,7 +798,7 @@ pub fn read_accepted_task_authority(
         expires_at = expires_at.min(selection.until);
     } else if !foreground_origin(
         admission.origin,
-        approval.ordinary_scalar.is_some() || approval.protected_lance.is_some() || approval.iceberg.is_some() || approval.native_ann.is_some() || approval.materialization_empty.is_some()
+        approval.dataset_flight.is_some() || approval.ordinary_scalar.is_some() || approval.lance_quality.is_some() || approval.protected_lance.is_some() || approval.iceberg.is_some() || approval.native_ann.is_some() || approval.materialization_empty.is_some()
             || approval.materialization_reader.is_some()
             || approval.paimon_read.is_some()
             || approval.external_lance.is_some()
@@ -854,8 +870,8 @@ pub fn read_accepted_task_authority(
         // member/version/metadata-schema gate before any physical I/O.
     }
     if let Some(target) = &approval.paimon_read {
-        if accepted.original_owner.execution_id != intent.execution
-            || !paimon::read_allowed(&mut selected, approval, target, &accepted.original_owner)? {
+        if target.quality.is_none() && accepted.original_owner.execution_id != intent.execution
+            || !paimon::read_allowed(&mut selected, approval, target, &accepted.original_owner, intent, source_route, now, provider)? {
             return Ok(None);
         }
     }
@@ -872,7 +888,7 @@ pub fn read_accepted_task_authority(
     if let Some(target) = &approval.paimon {
         let allowed=if target.mutation_read.is_some() {
             accepted.original_owner.execution_id==intent.execution &&
-                paimon::matched_delete(&mut selected,approval,target,&accepted.original_owner)?
+                paimon::matched_delete(&mut selected,approval,target,&accepted.original_owner,intent,source_route,now,provider)?
         } else {paimon::authorized(&mut selected, approval, target, &accepted.original_owner, source_route, now)?};
         if !allowed {
             return Ok(None);
@@ -888,6 +904,10 @@ pub fn read_accepted_task_authority(
         let Some(value)=crate::source::apply::lance_declaration::scalar_read::worker(&mut selected,p,&accepted.original_owner,&admission,
             &approval.principal,approval.acceptance_sha256,source_route,now,provider)? else{return Ok(None);};
         Some(value)
+    }else{None};
+    let lance_quality_input=if let Some(p)=&approval.lance_quality{
+        let Some(evidence)=crate::source::apply::lance_quality_reader::worker(&mut selected,p,source_route,now,provider)? else{return Ok(None);};
+        Some(evidence)
     }else{None};
     let protected_lance_input=if let Some(p)=&approval.protected_lance {
         let Some(evidence)=crate::source::apply::protected_lance_task::select(&mut selected,p,
@@ -945,7 +965,7 @@ pub fn read_accepted_task_authority(
     Ok(Some(SelectedWorkerExecutionProof {
             original_frame_policy: None,
         write_head,
-        ordinary_scalar_input,protected_lance_input,
+        ordinary_scalar_input,protected_lance_input,lance_quality_input,
         materialization_reader,
         materialization_empty_declaration,
         materialization_native_input,

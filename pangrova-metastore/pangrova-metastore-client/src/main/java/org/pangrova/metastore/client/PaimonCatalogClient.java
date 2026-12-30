@@ -58,10 +58,10 @@ public final class PaimonCatalogClient {
     /** An authorized first append carries its original execution and one workflow deadline. */
     public PaimonPublicationClient publication(Schema parent, WriteQualityRules.Permit permit, Instant deadline,
             MetaCallDeadline workflow) {
-        if (!certificate.equals(permit.original().owner().coordinatorCertificate()) || permit.proof().isPresent()
+        if (!certificate.equals(permit.original().owner().coordinatorCertificate()) || permit.proof().isPresent() && parent.parentSnapshot() <= 0
                 || parent.headRevision()!=permit.original().expectedHeadRevision()
                 || !parent.uuid().equals(permit.original().scope().tableUuid())) {
-            throw new SecurityException("Paimon publication does not match the admitted writer and empty roster");
+            throw new SecurityException("Paimon publication does not match the admitted writer and original quality scope");
         }
         return new PaimonPublicationClient(channel, route, parent, permit, deadline, workflow);
     }
@@ -271,6 +271,29 @@ public final class PaimonCatalogClient {
     }
 
     public PaimonQueryReaderClient readers() { return new PaimonQueryReaderClient(channel, route); }
+    public PaimonQualityReaderClient qualityReaders() { return new PaimonQualityReaderClient(channel, route); }
+
+    public Schema qualityForeground(PaimonQualityReaderClient.Pin pin, Instant deadline, MetaCallDeadline workflow) {
+        var original = pin.request().original();
+        var row = observe(original.tenant(), original.actor(), original.catalog(), original.incarnation(),
+                original.catalogRevision(), original.schema(), original.table(), SchemaPurpose.READ, original.snapshot(),
+                null, null, null, null, pin, deadline, workflow).schema();
+        if (!row.uuid().equals(original.uuid()) || row.authorizationRevision() != original.authorizationRevision()
+                || row.published().isEmpty() || row.parentSnapshot() != original.snapshot()) throw invalid("Wrong original quality pin");
+        return row;
+    }
+
+    public PaimonPublicationReader.Original qualityForegroundOriginal(PaimonQualityReaderClient.Pin pin, Schema schema,
+            Instant deadline, MetaCallDeadline workflow) {
+        var original = pin.request().original();
+        if (!original.uuid().equals(schema.uuid()) || original.snapshot() != schema.parentSnapshot()
+                || original.authorizationRevision() != schema.authorizationRevision()
+                || !original.actor().equals(schema.actor()) || !original.tenant().equals(schema.tenant())) {
+            throw invalid("Paimon schema does not match original quality pin");
+        }
+        return PaimonPublicationReader.readQuality(channel, route, schema, pin, deadline, workflow);
+    }
+
 
     public Schema foreground(PaimonQueryReaderClient.Pin pin, Instant deadline, MetaCallDeadline workflow) {
         var original = pin.request();
@@ -329,6 +352,16 @@ public final class PaimonCatalogClient {
     private Foreground observe(String tenant,String actor,String catalog,String incarnation,long catalogRevision,
             String schema,String table,SchemaPurpose purpose,long snapshot,PaimonQueryReaderClient.Pin pin,String privateOwner,
             String writer,String creator,Instant deadline,MetaCallDeadline workflow) {
+        return observe(tenant,actor,catalog,incarnation,catalogRevision,schema,table,purpose,snapshot,pin,privateOwner,
+                writer,creator,null,deadline,workflow);
+    }
+
+    private Foreground observe(String tenant,String actor,String catalog,String incarnation,long catalogRevision,
+            String schema,String table,SchemaPurpose purpose,long snapshot,PaimonQueryReaderClient.Pin pin,String privateOwner,
+            String writer,String creator,PaimonQualityReaderClient.Pin qualityPin,Instant deadline,MetaCallDeadline workflow) {
+        if (qualityPin != null && (pin != null || privateOwner != null || writer != null || creator != null || purpose != SchemaPurpose.READ)) {
+            throw invalid("Ambiguous original Paimon quality owner");
+        }
         Objects.requireNonNull(purpose);
         workflow.limit(deadline);
         var selector = ManagedPaimonSchemaQuery.newBuilder().setNamespace(schema).setTable(table)
@@ -337,7 +370,8 @@ public final class PaimonCatalogClient {
         if (privateOwner != null) selector.setPrivateDatasetOwner(privateOwner);
         if (writer != null) selector.setPrivateIssuerQueryId(writer);
         if (creator != null) selector.setPrivateDatasetCreateQueryId(creator);
-        if (pin != null) selector.setQueryReader(pin.selector());
+        if (qualityPin != null) selector.setQualityReader(qualityPin.selector());
+        else if (pin != null) selector.setQueryReader(pin.selector());
         else selector.setRetainedSnapshot(snapshot);
         var request = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
                 .setTenant(tenant).setPrincipal(actor).setCatalog(catalog)

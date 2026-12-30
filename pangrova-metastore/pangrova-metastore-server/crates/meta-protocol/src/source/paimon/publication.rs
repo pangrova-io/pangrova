@@ -140,6 +140,7 @@ pub struct Intent {
     pub query: WriteQualityQuery,
     pub rule_revision: u64,
     pub parent_snapshot: u64,
+    pub quality: Option<crate::source::quality::WriteQualityProof>,
     pub mutation_fragment: Option<Hash>,
     pub action: Action,
 }
@@ -188,6 +189,18 @@ impl Intent {
             return Err(CodecError::Bounds);
         }
         p.extend(self.parent_snapshot.to_be_bytes());
+        if let Some(proof) = &self.quality {
+            if self.parent_snapshot == 0 { return Err(CodecError::Inconsistent); }
+            p.push(0);
+            require_hash(&proof.event_sha256)?;
+            revision(proof.applied_revision)?;
+            require_hash(&proof.content_sha256)?;
+            require_hash(&proof.source_sha256)?;
+            p.extend(proof.event_sha256);
+            p.extend(proof.applied_revision.to_be_bytes());
+            p.extend(proof.content_sha256);
+            p.extend(proof.source_sha256);
+        }
         if let Some(fragment)=self.mutation_fragment{
             require_hash(&fragment)?;
             if self.parent_snapshot==0{return Err(CodecError::Inconsistent)}
@@ -253,6 +266,13 @@ impl Intent {
             commit_fingerprint,
         };
         let mut tag=r.u8()?;
+        let quality=if tag==0 {
+            let proof=crate::source::quality::WriteQualityProof{
+                event_sha256:hash(r)?,applied_revision:r.u64()?,content_sha256:hash(r)?,source_sha256:hash(r)?,
+            };
+            tag=r.u8()?;
+            Some(proof)
+        } else {None};
         let mutation_fragment=if tag==0xff {let fragment=hash(r)?;tag=r.u8()?;Some(fragment)}else{None};
         let action = match tag {
             tag @ (1..=4) => {
@@ -283,6 +303,7 @@ impl Intent {
             query,
             rule_revision,
             parent_snapshot,
+            quality,
             mutation_fragment,
             action,
         };

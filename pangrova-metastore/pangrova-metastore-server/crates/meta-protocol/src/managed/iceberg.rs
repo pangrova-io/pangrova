@@ -330,6 +330,12 @@ pub enum ManagedIcebergCatalogQuery {
         pin: [u8; 32],
         purpose: PaimonSchemaPurpose,
     },
+    PaimonQualityReader {
+        request: Box<crate::source::paimon::quality_reader::Intent>,
+        revision: u64,
+        pin: [u8; 32],
+        purpose: PaimonSchemaPurpose,
+    },
     PaimonSchema {
         namespace: String,
         table: String,

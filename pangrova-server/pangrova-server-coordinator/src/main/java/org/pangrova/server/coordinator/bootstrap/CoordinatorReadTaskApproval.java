@@ -318,9 +318,30 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                     ReadTaskWindow.Source.TABLE_FREE);
         }
         if (state.requireSelectedReadPlan() instanceof MetaPaimonReadEvidence paimon) {
+            var pin=paimon.qualityPin();
+            if(pin.isPresent()) {
+                MetaReadAdmission.requireIssued(state,tasks,request);
+                var original=pin.orElseThrow().request();
+                var manual=MetaQualityRead.current(state,states).orElseThrow();
+                if(!manual.child().executionId().equals(original.childExecution())
+                        || !manual.acceptanceSha256().equals(original.original().acceptance())
+                        || manual.request().ruleId()!=original.ruleId() || manual.ruleRevision()!=original.ruleRevision())
+                    throw new SecurityException("Changed original Paimon quality child");
+                int purpose=original.stage()==org.pangrova.metastore.client.PaimonQualityReaderClient.Stage.COUNTS?1:2;
+                return new Selection(manual.acceptanceSha256(),paimon.approve(task,seal),
+                        ReadTaskWindow.Source.paimonQuality(task,purpose,original.expressionSha256()));
+            }
             var admission = MetaReadAdmission.require(state, tasks, request);
             return new Selection(state.journalAcceptanceSha256(admission),
                     paimon.approve(task, seal), ReadTaskWindow.Source.paimonRead(task));
+        }
+        if(state.requireSelectedReadPlan() instanceof MetaQualityLanceEvidence quality){
+            MetaReadAdmission.requireIssued(state,tasks,request);
+            var proof=MetaQualityRead.current(state,states).orElseThrow();
+            if(!proof.equals(quality.manual()))throw new SecurityException("Changed original Lance quality child");
+            var i=quality.pin().request();
+            int purpose=i.stage()==org.pangrova.metastore.client.LanceQualityReaderClient.Stage.COUNTS?1:2;
+            return new Selection(proof.acceptanceSha256(),quality.approve(task,seal),ReadTaskWindow.Source.lanceQuality(task,purpose,i.expressionSha256()));
         }
         if(state.requireSelectedReadPlan() instanceof MetaOrdinaryLanceEvidence ordinary){
             var admission=MetaReadAdmission.require(state,tasks,request);

@@ -39,7 +39,8 @@ public final class SubmitTaskRequest {
 
     public static boolean isPaimonRead(ByteString approval) {
         return approval.startsWith(PAIMON_READ_PREFIX)
-                || approval.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER);
+                || approval.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)
+                || approval.startsWith(org.pangrova.protocol.catalog.PaimonQualityTaskContract.MARKER);
     }
 
     public static final ByteString ORDINARY_LANCE_SCALAR_PREFIX=org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.MARKER;
@@ -92,7 +93,7 @@ public final class SubmitTaskRequest {
             CopySourceReadHttp.RedeemRequest copySourceRead, ByteString approval) {
         this.taskApproval = approval;
         this.taskRequest = Objects.requireNonNull(taskRequest, "taskRequest must not be null");
-        if (taskRequest.getSplitsList().stream().anyMatch(s -> s.getFileDetail().getScanPartition().hasProtectedLanceScalarRead() || s.getFileDetail().getScanPartition().hasOrdinaryLanceScalarRead())) {
+        if (taskRequest.getSplitsList().stream().anyMatch(s -> s.getFileDetail().getScanPartition().hasProtectedLanceScalarRead() || s.getFileDetail().getScanPartition().hasOrdinaryLanceScalarRead() || s.getFileDetail().getScanPartition().hasLanceQualityRead())) {
             throw new SecurityException("Protected Lance physical sources are private to the selected Worker");
         }
         if (taskRequest.getSerializedSize() == 0) {
@@ -118,7 +119,8 @@ public final class SubmitTaskRequest {
             throw new IllegalArgumentException("Unexpected fields in task submission");
         }
         var approval = envelope.getTableFreeApproval();
-        if (approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX) || approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX) || approval.startsWith(PROTECTED_LANCE_READ_PREFIX) || approval.startsWith(LANCE_ORDINARY_PREFIX) || approval.startsWith(REMOTE_SHUFFLE_PREFIX)
+        if (approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX) || approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)
+                || approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER) || approval.startsWith(PROTECTED_LANCE_READ_PREFIX) || approval.startsWith(LANCE_ORDINARY_PREFIX) || approval.startsWith(REMOTE_SHUFFLE_PREFIX)
                 || approval.startsWith(ICEBERG_CDC_PREFIX)
                 || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval) || approval.startsWith(MATERIALIZATION_READER_PREFIX)
                 || approval.startsWith(REALTIME_EVENT_PREFIX)
@@ -150,12 +152,15 @@ public final class SubmitTaskRequest {
         approval = exclusive(approval, envelope.getIcebergCdcApproval(), ICEBERG_CDC_PREFIX);
         approval = exclusive(approval, envelope.getRealtimeEventApproval(), REALTIME_EVENT_PREFIX);
         approval = exclusive(approval, envelope.getPaimonReadApproval(),
-                envelope.getPaimonReadApproval().startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)
-                        ? org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER : PAIMON_READ_PREFIX);
+                envelope.getPaimonReadApproval().startsWith(org.pangrova.protocol.catalog.PaimonQualityTaskContract.MARKER)
+                        ? org.pangrova.protocol.catalog.PaimonQualityTaskContract.MARKER
+                        : envelope.getPaimonReadApproval().startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)
+                            ? org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER : PAIMON_READ_PREFIX);
         approval = exclusive(approval, envelope.getPaimonWriteApproval(), envelope.getPaimonWriteApproval().startsWith(
                 org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER)
                 ? org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER : envelope.getPaimonWriteApproval().startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MERGE_MARKER)
                     ? org.pangrova.protocol.catalog.PaimonMutationTaskContract.MERGE_MARKER : PAIMON_WRITE_PREFIX);
+        approval = exclusive(approval, envelope.getLanceQualityApproval(), org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER);
         approval = exclusive(approval, envelope.getOrdinaryLanceScalarApproval(), ORDINARY_LANCE_SCALAR_PREFIX);
         if(envelope.hasTask() && org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(envelope.getTask())
                 && !approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX))throw new IllegalArgumentException("Original scalar SQL approval is required");
@@ -246,6 +251,12 @@ public final class SubmitTaskRequest {
     }
 
     private static void requireApprovalPurpose(TaskRequest task, ByteString approval) {
+        if(approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER)
+                !=org.pangrova.protocol.catalog.LanceQualityTaskContract.candidate(task))throw new IllegalArgumentException("Lance quality purpose mismatch");
+        if(approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER)){
+            org.pangrova.protocol.catalog.LanceQualityTaskContract.require(task,approval);return;
+        }
+
         if(approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX)!=org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(task))
             throw new IllegalArgumentException("Ordinary Lance scalar purpose mismatch");
         if(approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX)){org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(task,approval);return;}
@@ -321,6 +332,8 @@ public final class SubmitTaskRequest {
             requireApprovalPurpose(taskRequest, approval);
             if (approval.startsWith(ICEBERG_WRITE_PREFIX)) {
                 envelope.setIcebergWriteApproval(approval);
+            } else if(approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER)){
+                envelope.setLanceQualityApproval(approval);
             } else if (approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX)) {
                 envelope.setOrdinaryLanceScalarApproval(approval);
             } else if (approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)) {

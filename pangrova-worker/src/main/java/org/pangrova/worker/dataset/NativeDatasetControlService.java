@@ -97,6 +97,11 @@ public final class NativeDatasetControlService implements AutoCloseable {
     public synchronized void installOrdinaryScalarManifestVerifier(java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,com.google.protobuf.ByteString> value){
         if(scalarVerifier!=null)throw new IllegalStateException("Ordinary scalar manifest verifier already installed");scalarVerifier=Objects.requireNonNull(value);
     }
+    private volatile java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,com.google.protobuf.ByteString> qualityVerifier;
+    public synchronized void installQualityManifestVerifier(java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,com.google.protobuf.ByteString> value){
+        if(qualityVerifier!=null)throw new IllegalStateException("Quality manifest verifier already installed");
+        qualityVerifier=Objects.requireNonNull(value);
+    }
     @FunctionalInterface public interface BlobReadWitness{
         void advance(org.pangrova.protocol.catalog.OriginalBlobReadControlCommand actual,com.google.protobuf.ByteString ticket,com.google.protobuf.ByteString joined);
     }
@@ -344,7 +349,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
             }
             if (command.getCommandType()==RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS) {
                 var scan=command.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class);
-                if(scan.hasProtectedManifestInput() || scan.hasOrdinaryScalarManifest()){
+                if(scan.hasProtectedManifestInput() || scan.hasOrdinaryScalarManifest() || scan.hasQualityManifest()){
                     requireMetadataEnvelope(command);
                     return protectedManifest(command,scan);
                 }
@@ -654,12 +659,16 @@ public final class NativeDatasetControlService implements AutoCloseable {
             throws InvalidProtocolBufferException {
         var verifier=protectedManifestVerifier;
         boolean scalar=q.hasOrdinaryScalarManifest();
-        if(scalar)org.pangrova.protocol.catalog.LanceScalarManifestContract.require(q,true);
+        boolean quality=q.hasQualityManifest();
+        if(quality)org.pangrova.protocol.catalog.LanceQualityManifestContract.require(q,true);
+        else if(scalar)org.pangrova.protocol.catalog.LanceScalarManifestContract.require(q,true);
         else org.pangrova.protocol.catalog.ProtectedLanceManifestContract.require(q,true);
-        if((scalar?scalarVerifier==null:verifier==null) || nativeAllocationListener==null || nativeDrainUnconfirmed.get())
+        if((quality?qualityVerifier==null:scalar?scalarVerifier==null:verifier==null) || nativeAllocationListener==null || nativeDrainUnconfirmed.get())
             throw new SecurityException("Protected metadata requires the enrolled Worker and original Native memory owner");
-        var fields=scalar?null:verifier.apply(q);
+        var fields=(quality||scalar)?null:verifier.apply(q);
         var scalarPin=scalar?scalarVerifier.apply(q):null;
+        var qualityPin=quality?qualityVerifier.apply(q):null;
+        if(quality && !q.getQualityManifest().getOriginalQualityPin().equals(qualityPin))throw new SecurityException("Foreign original quality metadata authority");
         if(scalar && !q.getOrdinaryScalarManifest().getOriginalScalarPin().equals(scalarPin))throw new SecurityException("Foreign scalar SQL metadata authority");
         long requested=Math.addExact(Math.multiplyExact(4L,q.getMetadataBudgetBytes()),1024L*1024L);
         long granted=nativeAllocationListener.reserve(requested);boolean release=true;
@@ -672,7 +681,10 @@ public final class NativeDatasetControlService implements AutoCloseable {
             if(!response.getSuccess() || !response.getPayload().is(org.pangrova.protocol.v2.DatasetScanPartitionsResult.class))
                 throw new IllegalStateException("Original protected metadata parser refused this source");
             var page=response.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsResult.class);
-            if(scalar){
+            if(quality){
+                org.pangrova.protocol.catalog.LanceQualityManifestContract.fields(q,page);
+                if(!qualityPin.equals(qualityVerifier.apply(q)))throw new SecurityException("Original quality source changed before settlement");
+            }else if(scalar){
                 org.pangrova.protocol.catalog.LanceScalarManifestContract.fields(q,page);
                 if(!scalarPin.equals(scalarVerifier.apply(q)))throw new SecurityException("Scalar source changed before Worker settlement");
             }else{

@@ -5366,6 +5366,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         org.pangrova.protocol.catalog.LanceScalarManifestContract.require(request,true);
         return manifestOnlyPage(client,worker,request);
     }
+    public static org.pangrova.protocol.v2.DatasetScanPartitionsResult qualityManifestPage(NativeDatasetControlClient client,
+            WorkerInfo worker,org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+        org.pangrova.protocol.catalog.LanceQualityManifestContract.require(request,true);
+        return manifestOnlyPage(client,worker,request);
+    }
     private static org.pangrova.protocol.v2.DatasetScanPartitionsResult manifestOnlyPage(NativeDatasetControlClient client,
             WorkerInfo worker,org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
         var response=client.call(workerEndpoint(worker),command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS,request),

@@ -18,7 +18,7 @@ final class LancePrivateManifestPage {
         String path="_pangrova/prepared/"+fingerprint+".manifest";
         var uri=java.net.URI.create(q.getDatasetUri());
         String scheme=v.provider().name().toLowerCase(java.util.Locale.ROOT);
-        if (q.hasProtectedManifestInput()==q.hasOrdinaryScalarManifest() || q.hasAcceptedSnapshot() || q.hasOriginalOssSelectedOwner()
+        if ((q.hasProtectedManifestInput()?1:0)+(q.hasOrdinaryScalarManifest()?1:0)+(q.hasQualityManifest()?1:0)!=1 || q.hasAcceptedSnapshot() || q.hasOriginalOssSelectedOwner()
                 || q.hasOriginalOssBlobOwner() || q.hasOriginalOssBlobLocation() || q.hasDeleteSelection()
                 || q.getIncludeOriginalFields() || !q.getOriginalSchemaAuthorizationScope().isEmpty()
                 || !q.getUnknownFields().asMap().isEmpty() || !unknown.asMap().isEmpty()
@@ -59,11 +59,14 @@ final class LancePrivateManifestPage {
         for(var part:page.getPartitionsList()){
             if(part.getPartitionId()<=prev || part.getPartitionId()>=0xffff_ffffL || part.getPhysicalRows()<0
                     || part.hasVisibleRows() && (part.getVisibleRows()<0 || part.getVisibleRows()>part.getPhysicalRows())
-                    || !part.getUnknownFields().asMap().isEmpty() || part.hasProtectedLanceScalarRead() || part.hasOrdinaryLanceScalarRead() || part.hasAcceptedSnapshot() || part.hasExactReadReceipts()
+                    || !part.getUnknownFields().asMap().isEmpty() || part.hasProtectedLanceScalarRead() || part.hasOrdinaryLanceScalarRead() || part.hasLanceQualityRead() || part.hasAcceptedSnapshot() || part.hasExactReadReceipts()
                     || part.hasExternalLance() || !part.getManifestSha256().equals(page.getManifestSha256())
                     || !part.getPhysicalSchemaSha256().equals(page.getPhysicalSchemaSha256())
-                    || !(ordinary ? part.getProtectedLanceSqlPin().isEmpty() && part.getOrdinaryLanceScalarPin().equals(q.getOrdinaryScalarManifest().getOriginalScalarPin())
-                        : part.getOrdinaryLanceScalarPin().isEmpty() && part.getProtectedLanceSqlPin().equals(q.getProtectedManifestInput().getOriginalPolicyPin())))throw denied();
+                    || !(q.hasQualityManifest() ? part.getProtectedLanceSqlPin().isEmpty() && part.getOrdinaryLanceScalarPin().isEmpty()
+                            && part.getLanceQualityPin().equals(q.getQualityManifest().getOriginalQualityPin())
+                        : part.getLanceQualityPin().isEmpty() && (ordinary ? part.getProtectedLanceSqlPin().isEmpty()
+                            && part.getOrdinaryLanceScalarPin().equals(q.getOrdinaryScalarManifest().getOriginalScalarPin())
+                        : part.getOrdinaryLanceScalarPin().isEmpty() && part.getProtectedLanceSqlPin().equals(q.getProtectedManifestInput().getOriginalPolicyPin()))))throw denied();
             prev=part.getPartitionId();
         }
         if(page.getHasMore() && page.getNextPartitionId()!=prev)throw denied();

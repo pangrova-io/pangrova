@@ -516,11 +516,15 @@ pub(crate) fn plan_reader_retirement(
     let had_controls=!controls.is_empty();rows.extend(controls);
     let (paimon_rows, paimon_intents) = super::paimon_reader::retire(view, generation, applied, original)?;
     rows.extend(paimon_rows);
+    let (paimon_quality_rows, paimon_quality_intents) = super::paimon_quality_reader::retire(view, generation, applied, original)?;
+    rows.extend(paimon_quality_rows);
+    let (lance_quality_rows, lance_quality_intents) = super::lance_quality_reader::retire(view,generation,applied,original)?;
+    rows.extend(lance_quality_rows);
     let (generated_rows, generated_intents) = super::generation::reader::retire(view, generation, applied, original)?;
     rows.extend(generated_rows);
     let (index_rows,index_intents)=super::generation::native_reader::retire(view,generation,applied,original)?;
     rows.extend(index_rows);
-    let terminal_preimage = if !had_controls && intents.is_empty() && blob_intents.is_empty() && paimon_intents.is_empty() && generated_intents.is_empty() && index_intents.is_empty() {
+    let terminal_preimage = if !had_controls && intents.is_empty() && blob_intents.is_empty() && paimon_intents.is_empty() && paimon_quality_intents.is_empty() && lance_quality_intents.is_empty() && generated_intents.is_empty() && index_intents.is_empty() {
         None
     } else {
         let Some((_, journal)) = journal::execution_journal(
@@ -545,6 +549,13 @@ pub(crate) fn plan_reader_retirement(
             || blob_intents.iter().any(|i| i.owner!=accepted.original_owner || i.actor!=accepted.subject || i.acceptance!=accepted.accepted.acceptance_sha256)
             || paimon_intents.iter().any(|intent| intent.owner != accepted.original_owner
                 || intent.actor != accepted.subject || intent.acceptance != accepted.accepted.acceptance_sha256)
+            || paimon_quality_intents.iter().any(|intent| intent.original.owner != accepted.original_owner
+                || intent.original.actor.tenant != accepted.subject.tenant
+                || intent.original.acceptance != accepted.accepted.acceptance_sha256
+                || intent.write_commit_fingerprint.is_none() && intent.original.actor.principal != accepted.subject.principal)
+            || lance_quality_intents.iter().any(|i| i.parent != accepted.original_owner
+                || i.actor.tenant != accepted.subject.tenant || i.acceptance != accepted.accepted.acceptance_sha256
+                || i.write_commit_fingerprint.is_none() && i.actor.principal != accepted.subject.principal)
             || intents.iter().any(|intent| {
                 intent.owner != accepted.original_owner
                     || intent.subject != accepted.subject

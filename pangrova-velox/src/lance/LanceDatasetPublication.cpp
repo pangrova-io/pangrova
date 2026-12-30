@@ -689,13 +689,15 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanProtectedManifes
   validateSecurity(request.security());
   validateDeadline(request.deadline_epoch_ms());
   const bool scalar=request.has_ordinary_scalar_manifest();
+  const bool quality=request.has_quality_manifest();
   const auto& protectedMode=request.protected_manifest_input();
   const auto& ordinary=request.ordinary_scalar_manifest();
-  const auto& pin=scalar ? ordinary.original_scalar_pin() : protectedMode.original_policy_pin();
-  const auto& proof=scalar ? ordinary.coordinator_approval() : protectedMode.coordinator_approval();
-  const auto& acceptance=scalar ? ordinary.original_acceptance_sha256() : protectedMode.original_acceptance_sha256();
-  const auto& document=scalar ? ordinary.manifest_document() : protectedMode.manifest_document();
-  require(request.has_protected_manifest_input() != scalar && !request.has_accepted_snapshot() &&
+  const auto& qualityMode=request.quality_manifest();
+  const auto& pin=quality ? qualityMode.original_quality_pin() : scalar ? ordinary.original_scalar_pin() : protectedMode.original_policy_pin();
+  const auto& proof=quality ? qualityMode.coordinator_approval() : scalar ? ordinary.coordinator_approval() : protectedMode.coordinator_approval();
+  const auto& acceptance=quality ? qualityMode.original_parent_acceptance_sha256() : scalar ? ordinary.original_acceptance_sha256() : protectedMode.original_acceptance_sha256();
+  const auto& document=quality ? qualityMode.manifest_document() : scalar ? ordinary.manifest_document() : protectedMode.manifest_document();
+  require(static_cast<int>(request.has_protected_manifest_input())+static_cast<int>(scalar)+static_cast<int>(quality)==1 && !request.has_accepted_snapshot() &&
               request.has_retained_manifest() && request.has_physical_schema_sha256() &&
               !request.has_delete_selection() && !request.include_original_fields() &&
               !request.has_original_oss_blob_owner() && !request.has_original_oss_blob_location() &&
@@ -729,8 +731,10 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanProtectedManifes
               !result.has_original_oss_blob_location() && result.original_fields_size() > 0,
           "Invalid protected manifest SDK observation");
   for (const auto& partition : result.partitions()) {
-    require((scalar ? partition.ordinary_lance_scalar_pin()==pin && partition.protected_lance_sql_pin().empty()
-                    : partition.protected_lance_sql_pin()==pin && partition.ordinary_lance_scalar_pin().empty()) &&
+    require((quality ? partition.lance_quality_pin()==pin && partition.ordinary_lance_scalar_pin().empty() && partition.protected_lance_sql_pin().empty()
+                    : partition.lance_quality_pin().empty() && (scalar ? partition.ordinary_lance_scalar_pin()==pin && partition.protected_lance_sql_pin().empty()
+                    : partition.protected_lance_sql_pin()==pin && partition.ordinary_lance_scalar_pin().empty())) &&
+                !partition.has_lance_quality_read() &&
                 !partition.has_ordinary_lance_scalar_read() && !partition.has_protected_lance_scalar_read() &&
                 !partition.has_exact_read_receipts() && !partition.has_accepted_snapshot() &&
                 !partition.has_external_lance(), "Protected fragment page cannot issue an object read");
@@ -748,7 +752,7 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   require(text(request.dataset_uri(), 8192) && request.version() > 0 &&
       request.page_size() > 0 && request.page_size() <= 256 && checksum(request.physical_schema_sha256()),
       "Dataset scan requires a bounded immutable manifest partition request");
-  require(!request.has_protected_manifest_input() && !request.has_ordinary_scalar_manifest(), "SQL metadata cannot borrow a storage binding");
+  require(!request.has_protected_manifest_input() && !request.has_ordinary_scalar_manifest() && !request.has_quality_manifest(), "SQL metadata cannot borrow a storage binding");
   const auto& accepted = request.accepted_snapshot();
   require(pangrova::lance::closure_profile::legacy(accepted), "Extent-pack snapshot requires a qualified original reader");
   require(request.has_accepted_snapshot() && canonical(accepted.catalog()) == canonical(request.catalog()) &&

@@ -137,6 +137,66 @@ public final class LanceDeclarationClient {
         return receipt.getAppliedRevision();
     }
 
+    /** One authoritative mode decision. Never turn an unavailable policy or missing head into unrestricted access. */
+    /** A distinct source mutation binds this borrowed quality child to its original native version. */
+    /** Acquire the original immutable qualification only; no Native or provider side effect. */
+    public LanceOfficialBtreeClaim.Receipt qualifyOriginalOssBtree(LanceOfficialBtreeClaim.Request original,
+            Instant deadline, MetaCallDeadline workflow) {
+        return LanceOfficialBtreeClaim.acquire(channel,route,original,deadline,workflow);
+    }
+
+    public LanceQualityReaderClient.Pin acquireQuality(LanceQualityReaderClient.Request original,
+            Instant deadline, MetaCallDeadline workflow) {
+        return new LanceQualityReaderClient(channel, route).acquire(original, deadline, workflow);
+    }
+
+    public LanceQualityReaderClient.Pin acquireQuality(SourceCoordinatorActor actor, LanceQualityReaderClient.Seed seed,
+            Instant deadline, MetaCallDeadline workflow) {
+        var name=new Name(seed.tenant(),seed.principal(),seed.authorizationRevision(),seed.catalog(),seed.incarnation(),
+                seed.catalogRevision(),seed.schema(),seed.table());
+        var query=request(actor,name,deadline).setQualitySelection(seed.selector()).build();
+        var original=read(query,deadline,workflow);
+        if (!original.uuid().equals(seed.uuid()) || original.version()<=0 || original.blobParent().isPresent() || original.parent().isEmpty())
+            throw invalid("Original Lance quality preflight did not return the rule's native publication");
+        var physical=new SourcePublicationIntentCodec.SourceIdentity(seed.tenant(),seed.catalog(),seed.schema(),seed.table(),
+                original.physicalId(),original.uri(),seed.incarnation(),original.generation(),seed.catalogRevision(),original.storageScope());
+        return acquireQuality(seed.bind(physical,original.version()),deadline,workflow);
+    }
+
+    public ReadLanceDeclarationRequest qualityPreplanRequest(SourceCoordinatorActor actor,LanceQualityReaderClient.Pin pin,
+            UUID tableUuid,Instant deadline) {
+        var i=pin.request();var src=i.source();
+        var name=new Name(src.tenant(),i.principal(),i.authorizationRevision(),src.catalog(),src.deploymentIncarnation(),
+                src.deploymentRevision(),src.schema(),src.table());
+        return request(actor,name,deadline).setTableUuid(id(tableUuid)).setPhysicalId(src.tableId())
+                .setDatasetUri(src.datasetUri()).setQualitySelection(pin.selector()).build();
+    }
+
+    Observed qualityObservation(ReadLanceDeclarationRequest request,Instant deadline,MetaCallDeadline workflow) {
+        if(!request.hasQualitySelection() || !request.getQualitySelection().getOriginalPreflight().isEmpty()
+                || request.getQualitySelection().getPinSha256().size()!=32)throw invalid(ERROR);
+        return read(request,deadline,workflow);
+    }
+
+    public Observed qualityInput(SourceCoordinatorActor actor, LanceQualityReaderClient.Pin pin,
+            UUID tableUuid, Instant deadline, MetaCallDeadline workflow) {
+        var i = pin.request();
+        var src = i.source();
+        var name = new Name(src.tenant(), i.principal(), i.authorizationRevision(), src.catalog(),
+                src.deploymentIncarnation(), src.deploymentRevision(), src.schema(), src.table());
+        var request = request(actor,name,deadline).setTableUuid(id(tableUuid))
+                .setPhysicalId(src.tableId()).setDatasetUri(src.datasetUri())
+                .setQualitySelection(pin.selector()).build();
+        var value = read(request,deadline,workflow);
+        if (value.version()!=i.version() || value.generation()!=src.generation()
+                || !value.uuid().equals(tableUuid) || !value.physicalId().equals(src.tableId())
+                || !value.uri().equals(src.datasetUri()) || !value.storageScope().equals(src.exactStorageScopeSha256())
+                || value.parent().isEmpty() || value.blobParent().isPresent()) {
+            throw invalid("Original Lance quality root changed");
+        }
+        return value;
+    }
+
     public LanceScalarRead.Decision scalarPlanning(SourceCoordinatorActor actor, Name name, String queryId,
             String acceptance, long version, Instant deadline, MetaCallDeadline workflow) {
         if(queryId==null || queryId.isBlank() || queryId.length()>128 || version<0)throw invalid(ERROR);
@@ -727,11 +787,6 @@ public final class LanceDeclarationClient {
         return new Source(head, members);
     }
 
-    /** Acquire the original immutable qualification only; no Native or provider side effect. */
-    public LanceOfficialBtreeClaim.Receipt qualifyOriginalOssBtree(LanceOfficialBtreeClaim.Request original,
-            Instant deadline, MetaCallDeadline workflow) {
-        return LanceOfficialBtreeClaim.acquire(channel,route,original,deadline,workflow);
-    }
 
     /** Resolve only the signed logical CREATE, never return object receipts or an SDK credential. */
     public LanceOfficialBtreeSource locateOriginalOssBtree(SourceCoordinatorActor actor,LanceOfficialBtreeSource.Logical original,
@@ -974,7 +1029,10 @@ public final class LanceDeclarationClient {
         var row = response.getObservation();
         if (!response.hasObservation() || !row.getSelection().equals(request)
                 || request.hasOriginalOssBtreeDdl() != (row.getOriginalOssBtreeDataSha256().size()==32)
-                || !request.hasOriginalOssBtreeDdl() && !row.getOriginalOssBtreeDataSha256().isEmpty() || row.hasOrdinaryScalarPlan() || row.hasBlobCustodyCounts() || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField() || row.hasOriginalBlobVersionAudit() || row.hasProtectedPolicy()
+                || !request.hasOriginalOssBtreeDdl() && !row.getOriginalOssBtreeDataSha256().isEmpty()
+                || (request.hasQualitySelection() ? !row.getOriginalQualityPinSha256().equals(request.getQualitySelection().getPinSha256())
+                    : !row.getOriginalQualityPinSha256().isEmpty())
+                || row.hasOrdinaryScalarPlan() || row.hasBlobCustodyCounts() || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField() || row.hasOriginalBlobVersionAudit() || row.hasProtectedPolicy()
                 || row.hasOriginalExtentReceiptFrame() != (request.hasOriginalAppend() && request.getOriginalAppend().hasMember() || request.hasOriginalBlobReader() && request.getOriginalBlobReader().hasMember()
                     || request.hasDatasetOriginal() && request.getDatasetOriginal().hasOriginalBlobRead() && request.getDatasetOriginal().getOriginalBlobRead().hasMember())
                 || row.getDeclaration().isEmpty() || row.getDeclaration().size() > MAX_DOCUMENT

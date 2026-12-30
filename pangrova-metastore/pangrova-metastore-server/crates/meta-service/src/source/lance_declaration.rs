@@ -247,12 +247,29 @@ fn selection(
             return Err(invalid("Scalar SQL selection must be one exclusive admitted original")); }
         Ok(owner)
     }).transpose()?;
+    let quality=request.quality_selection.as_ref().map(|input|{
+        use meta_protocol::source::lance::quality_read;
+        if schema_only || maintenance.is_some()
+            || request.ordinary_scalar_selection.is_some() || request.protected_selection.is_some()
+            || request.dataset_original.is_some() || request.original_blob_reader.is_some()
+            || request.original_append.is_some() || request.original_blob_custody_counts || request.original_blob_version_audit.is_some()
+            || original_members(request)?.is_some(){return Err(invalid("Quality selection is not exclusive"));}
+        if !input.original_preflight.is_empty(){
+            if !input.canonical_intent.is_empty() || input.pin_revision!=0 || !input.pin_sha256.is_empty() || input.worker_preplan.is_some(){return Err(invalid("Mixed Lance quality preflight and pin"));}
+            let seed=quality_read::Seed::decode(&input.original_preflight).map_err(|_|invalid("Invalid original quality preflight"))?;
+            return Ok(quality_read::Selection::Preflight(seed));
+        }
+        let i=quality_read::Intent::decode(&input.canonical_intent).map_err(|_|invalid("Invalid original quality child"))?;
+        let digest=input.pin_sha256.as_slice().try_into().map_err(|_|invalid("Invalid quality digest"))?;
+        if digest==[0;32] || input.pin_revision==0 {return Err(invalid("Missing quality pin"));}
+        Ok(quality_read::Selection::Pinned{intent:i,revision:input.pin_revision,digest})
+    }).transpose()?;
     let official_btree=request.original_oss_btree_ddl.as_deref().map(|raw|{
         use meta_protocol::source::lance::official_btree::logical::Selection;
         let v=Selection::decode(raw).map_err(|_|invalid("Invalid original OSS B-tree selector"))?;
         if schema_only || maintenance.is_some() || v.by_name()!=(selection_id(request)?==[0;16])
             || request.original_append.is_some() || request.dataset_original.is_some() || request.original_blob_reader.is_some()
-            || request.protected_selection.is_some() || request.ordinary_scalar_selection.is_some()
+            || request.protected_selection.is_some() || request.ordinary_scalar_selection.is_some() || request.quality_selection.is_some()
             || request.original_blob_custody_counts || request.original_blob_version_audit.is_some() || original_members(request)?.is_some() {
             return Err(invalid("Original OSS B-tree capture must be exclusive and physically known"));
         }
@@ -260,7 +277,7 @@ fn selection(
     }).transpose()?;
     let query = Query {
         official_btree,
-        scalar,blob_audit:audit, custody_counts:request.original_blob_custody_counts, reader,append,
+        scalar,quality,blob_audit:audit, custody_counts:request.original_blob_custody_counts, reader,append,
         original: original_members(request)?,
         dataset: dataset_original(request)?,
         protected: request.protected_selection.as_ref().map(|v| {
@@ -309,7 +326,7 @@ pub(super) async fn namespace(
         4 => Purpose::CreateTable,
         _ => return Err(invalid("unknown Lance namespace purpose")),
     };
-    if original.original_blob_reader.is_some() || original.protected_selection.is_some() || original.original_blob_version_audit.is_some() { return Err(invalid("protected SQL is not a namespace authority")); }
+    if original.quality_selection.is_some() || original.ordinary_scalar_selection.is_some() || original.original_blob_reader.is_some() || original.protected_selection.is_some() || original.original_blob_version_audit.is_some() { return Err(invalid("protected SQL is not a namespace authority")); }
     let (target, absolute, selected) = selection(original, None, change != Purpose::DropTable)?;
     if !selected.by_name() { return Err(invalid("expected a Lance name lookup")); }
     let result = async {
@@ -347,7 +364,7 @@ pub(super) async fn accepted(
     use meta_protocol::source::lance::{BlobOriginal, BlobQuery};
 
     let selected = request.selection.as_ref().ok_or_else(|| invalid("missing Lance selection"))?;
-    if selected.original_blob_version_audit.is_some() || selected.original_blob_custody_counts || selected.protected_selection.is_some() { return Err(invalid("Not a Blob acceptance authority")); }
+    if selected.quality_selection.is_some() || selected.ordinary_scalar_selection.is_some() || selected.original_blob_version_audit.is_some() || selected.original_blob_custody_counts || selected.protected_selection.is_some() { return Err(invalid("Not a Blob acceptance authority")); }
     let (target, absolute, query) = selection(selected, None, false)?;
     if query.append.is_some() || !query.by_name() || (request.version == 0) != matches!(request.original, Some(Original::AcceptedCurrent(true))) || request.version > i64::MAX as u64 {
         return Err(invalid("invalid Lance Blob acceptance selection"));
@@ -422,12 +439,15 @@ fn worker_preplan(request: &wire::ReadLanceDeclarationRequest)
     -> Result<Option<meta_protocol::source::lance::preplan::Worker>, Status> {
     use prost::Message;
     use meta_protocol::worker::{WorkerFence,WorkerIdentity};
-    let (version,fence,pin,command,signature,mode)=match (&request.ordinary_scalar_selection,&request.protected_selection){
-        (Some(v),None)=>{let Some(p)=&v.worker_preplan else{return Ok(None);};
+    let (version,fence,pin,command,signature,mode)=match (&request.ordinary_scalar_selection,&request.protected_selection,&request.quality_selection){
+        (Some(v),None,None)=>{let Some(p)=&v.worker_preplan else{return Ok(None);};
             (v.source_version,&p.selected_worker,&p.original_scalar_pin,&p.unsigned_command_sha256,&p.coordinator_approval,1)}
-        (None,Some(v))=>{let Some(p)=&v.worker_preplan else{return Ok(None);};
+        (None,Some(v),None)=>{let Some(p)=&v.worker_preplan else{return Ok(None);};
             (v.source_version,&p.selected_worker,&p.original_policy_pin,&p.unsigned_command_sha256,&p.coordinator_approval,0)}
-        (None,None)=>return Ok(None),_=>return Err(invalid("Mixed private Lance manifest purposes")),
+        (None,None,Some(v))=>{let Some(p)=&v.worker_preplan else{return Ok(None);};
+            let i=meta_protocol::source::lance::quality_read::Intent::decode(&v.canonical_intent).map_err(|_|invalid("No original quality child"))?;
+            (i.version,&p.selected_worker,&p.original_scalar_pin,&p.unsigned_command_sha256,&p.coordinator_approval,2)}
+        (None,None,None)=>return Ok(None),_=>return Err(invalid("Mixed private Lance manifest purposes")),
     };
     if version==0 || selection_id(request)?==[0;16] || request.original_blob_reader.is_some()
         || request.original_append.is_some() || request.dataset_original.is_some() || request.original_version!=0
@@ -440,7 +460,7 @@ fn worker_preplan(request: &wire::ReadLanceDeclarationRequest)
         incarnation_id:id.incarnation_id.clone()},generation:required(fence.generation,"Worker generation")?,
         token:required(fence.fencing_token,"Worker fence")?};
     let mut base=request.clone();
-    match mode{1=>base.ordinary_scalar_selection.as_mut().unwrap().worker_preplan=None,_=>base.protected_selection.as_mut().unwrap().worker_preplan=None}
+    match mode{1=>base.ordinary_scalar_selection.as_mut().unwrap().worker_preplan=None,2=>base.quality_selection.as_mut().unwrap().worker_preplan=None,_=>base.protected_selection.as_mut().unwrap().worker_preplan=None}
     let authorized=meta_protocol::source::lance::preplan::Worker{fence:worker,wire_query:base.encode_to_vec(),wire_fence:fence.encode_to_vec(),
         pin:pin.clone(),command:command.as_slice().try_into()
           .map_err(|_|invalid("Missing protected metadata command digest"))?,approval:signature.clone()};
@@ -530,6 +550,12 @@ pub(super) async fn read(
         use meta_protocol::source::lance::scalar_read::Decision;
         use wire::lance_scalar_planning_evidence::Decision as ResultKind;
         if v.value.scalar.is_some()!=request.ordinary_scalar_selection.is_some() {return Err(ReadFailure::Unavailable);}
+        let original_quality_pin_sha256=match (v.value.quality,request.quality_selection.as_ref()){
+            (Some(d),Some(q)) if d.as_slice()==q.pin_sha256.as_slice() && v.value.data.is_empty() => d.to_vec(),
+            (None,Some(q)) if !q.original_preflight.is_empty() && v.value.data.is_empty()=>Vec::new(),
+            (None,None)=>Vec::new(),
+            _=>return Err(ReadFailure::Unavailable),
+        };
         let ordinary_scalar_plan=match v.value.scalar {
             Some(Decision::Protected(hash))=>{
                 if hash==[0;32] || !v.value.data.is_empty() || v.value.protected_policy.is_some() {return Err(ReadFailure::Unavailable);}
@@ -612,7 +638,7 @@ pub(super) async fn read(
                 sha256: file.content_sha256.to_vec(),
             }).collect(),
             original_sql_blob_release:None,original_sql_blob_field:None, original_extent_receipt_frame:frame,
-            original_blob_version_audit:None, blob_custody_counts:None, ordinary_scalar_plan, protected_policy:v.value.protected_policy,
+            original_blob_version_audit:None, blob_custody_counts:None, ordinary_scalar_plan,original_quality_pin_sha256,protected_policy:v.value.protected_policy,
             blob_head,
             manifest,
             commit_fingerprint,

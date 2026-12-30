@@ -29,13 +29,27 @@ import java.util.function.Supplier;
 record MetaWriteQualityResults(WriteQualityRules.Original original, WriteQualityRules.Roster roster,
         MetaSourceObjects objects, Supplier<CoordinatorMetaCatalogAuthority.Access> current) {
 
+    static byte[] electedRoster(List<byte[]> fragments) {
+        if(fragments.isEmpty()||fragments.size()>128)throw new IllegalArgumentException("Missing original elected quality receipts");
+        try(var buffer=new java.io.ByteArrayOutputStream();var out=new java.io.DataOutputStream(buffer)) {
+            out.writeBytes("PQR1");
+            out.writeInt(fragments.size());
+            for(var fragment:fragments) {
+                if(fragment.length==0 || fragment.length>QualityMeasurementPayload.MAX_BYTES-buffer.size()-4)
+                    throw new IllegalArgumentException("Original rejected elected roster exceeds bound");
+                out.writeInt(fragment.length);out.write(fragment);
+            }
+            return buffer.toByteArray();
+        } catch(IOException impossible){throw new java.io.UncheckedIOException(impossible);}
+    }
+
     private record Row(byte[] committed, boolean includesAppend, WriteQualityRules.Measurement counts) {}
 
     private record Body(String format, String execution, String statementSha256, String commitFingerprint,
             String sourceSha256, long ruleRevision, List<Row> measurements, byte[] rejectedWorkerReceipt) {}
 
     WriteQualityRules.Proof evaluate(Issuer issuer, SqlSessionAdmission session, Supplier<List<TypedRow>> input,
-            CoordinatorQualityQueryRunner.Manual runner, byte[] workerReceipt,
+            CoordinatorQualityQueryRunner.Manual runner, byte[] workerReceipt, boolean requireMeasuredAppend,
             java.util.function.Consumer<WriteQualityRules.Proof> rejected) throws IOException {
         var execution = original.owner().anchor().executionId();
         var rules = roster.rules().stream().map(this::rule).sorted(Comparator.comparingLong(DataQualityRule::ruleId))
@@ -61,6 +75,11 @@ record MetaWriteQualityResults(WriteQualityRules.Original original, WriteQuality
             source = verified.sourceSha256();
             committedTotal = result.totalRows();
             var measured = new InsertQualityRuleExecutor(ignored -> result, input, execution).execute(rule);
+            if(requireMeasuredAppend && rule.severity()==Severity.ERROR && result.passed()
+                    && (measured.measurement()==null || !measured.measurement().includesAppend())) {
+                // A passing committed snapshot alone cannot authorize new unmeasured native rows.
+                throw new SecurityException("Original native INSERT candidate quality was not measured");
+            }
             blocked |= rule.severity() == Severity.ERROR && !measured.passed();
             rows.add(new Row(bytes, measured.measurement().includesAppend(),
                     new WriteQualityRules.Measurement(measured.totalRows(), measured.failedRows())));

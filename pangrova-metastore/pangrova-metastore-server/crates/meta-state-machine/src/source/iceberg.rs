@@ -914,6 +914,7 @@ pub(crate) fn read(
     now: InstantValue,
     membership: meta_protocol::storage::PersistedStoredMembership,
     limits: crate::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<ManagedIcebergCatalogRead>> {
     let mut selected = Selected {
         view,
@@ -998,7 +999,7 @@ pub(crate) fn read(
             names: Vec::new(),
         });
     }
-    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDataset { .. } | ManagedIcebergCatalogQuery::PaimonPrivateWriter { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDatasetCreate { .. }) {
+    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. } | ManagedIcebergCatalogQuery::PaimonQualityReader { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDataset { .. } | ManagedIcebergCatalogQuery::PaimonPrivateWriter { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDatasetCreate { .. }) {
         // Only the names-only SQL projection is common across formats.
         let Some(names) = read.visible_names.as_mut() else {
             return Ok(None);
@@ -1038,6 +1039,25 @@ pub(crate) fn read(
                 &mut selected, &descriptor, tenant, &privileges, namespace, table, &acl.direct_roles,
                 *purpose, owner, now,
             )? else { return Ok(None); };
+            read.paimon_schema = Some(schema);
+            read.present = true;
+        }
+        ManagedIcebergCatalogQuery::PaimonQualityReader { request, revision, pin, purpose } => {
+            let intent = &request.original;
+            if intent.table.catalog != catalog || intent.table.tenant != tenant || intent.actor.principal != principal
+                || intent.incarnation != descriptor.incarnation || intent.catalog_revision != descriptor.revision {
+                return Ok(None);
+            }
+            let Some((at, original)) = super::apply::paimon_quality_reader::current(
+                    &mut selected, request, target, transport, now, provider)? else { return Ok(None); };
+            if at != *revision || original.digest().map_err(err)? != *pin { return Ok(None); }
+            let Some(schema) = super::table::declaration::authorized(&mut selected, &descriptor, tenant, &privileges,
+                &intent.table.schema, &intent.table.table, &acl.direct_roles, *purpose)? else { return Ok(None); };
+            let original = original.source;
+            if !schema.raw_read || schema.declaration.uuid != intent.uuid || schema.schema_sha256 != original.schema_sha256
+                || !schema.publication.as_ref().is_some_and(|p| p.snapshot == intent.snapshot && p.applied == original.head_revision
+                    && p.reference == original.reference && p.request_sha256 == original.request_sha256
+                    && p.membership == original.membership_sha256) { return Ok(None); }
             read.paimon_schema = Some(schema);
             read.present = true;
         }

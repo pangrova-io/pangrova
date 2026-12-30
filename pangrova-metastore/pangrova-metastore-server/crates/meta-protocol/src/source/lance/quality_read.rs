@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A borrowed quality child owns one immutable ordinary Lance version. It
+//! never inherits an ordinary SQL, protected-row, or original Blob read grant.
+use super::*;
+use crate::task::window::QualityReadStage;
+
+pub const MAX_PER_PARENT:usize=128;
+const OWNER:u8=10;
+const VERSION:u8=11;
+
+fn positive(n:u64)->Result<(),CodecError>{
+    if n==0 || n>i64::MAX as u64 {Err(CodecError::Bounds)}else{Ok(())}
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct Intent {
+    pub parent:DdlExecutionOwner,
+    pub acceptance:Hash,
+    pub actor:SqlOwner,
+    pub authorization_revision:u64,
+    pub source:SourceIdentity,
+    pub version:u64,
+    pub child_execution:String,
+    pub child_token:i64,
+    pub rule_id:u64,
+    pub rule_revision:u64,
+    pub stage:QualityReadStage,
+    pub expression_sha256:Hash,
+    pub write_commit_fingerprint:Option<Hash>,
+}
+impl Intent {
+    fn stage_tag(&self)->u8{match self.stage{QualityReadStage::Counts=>1,QualityReadStage::Samples=>2}}
+    pub fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        self.parent.append(p)?;
+        require_hash(&self.acceptance)?;p.extend(self.acceptance);
+        self.actor.append(p)?;positive(self.authorization_revision)?;p.extend(self.authorization_revision.to_be_bytes());
+        self.source.append(p)?;positive(self.version)?;p.extend(self.version.to_be_bytes());
+        if self.actor.tenant!=self.source.table.tenant
+            || self.child_execution==self.parent.execution_id || self.child_token<=0
+            || crate::state::execution_owner_scope(&self.child_execution)?!=crate::root::directory::EXECUTION_OWNER_SCOPE
+            || self.rule_id==0 || self.rule_id>self.rule_revision {
+            return Err(CodecError::Inconsistent);
+        }
+        positive(self.rule_revision)?;opaque(self.child_execution.as_bytes())?;
+        framed(p,self.child_execution.as_bytes())?;p.extend(self.child_token.to_be_bytes());
+        p.extend(self.rule_id.to_be_bytes());p.extend(self.rule_revision.to_be_bytes());p.push(self.stage_tag());
+        require_hash(&self.expression_sha256)?;p.extend(self.expression_sha256);
+        if let Some(f)=self.write_commit_fingerprint{require_hash(&f)?;p.push(1);p.extend(f);}else{p.push(0);}
+        Ok(())
+    }
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        let i=Self{
+            parent:DdlExecutionOwner::read(r)?,acceptance:hash(r)?,actor:SqlOwner::read(r)?,
+            authorization_revision:r.u64()?,source:SourceIdentity::read(r)?,version:r.u64()?,
+            child_execution:String::from_utf8(read_frame(r,crate::command::MAX_ID_BYTES)?).map_err(|_|CodecError::NonCanonical)?,
+            child_token:i64::try_from(r.u64()?).map_err(|_|CodecError::Bounds)?,
+            rule_id:r.u64()?,rule_revision:r.u64()?,
+            stage:match r.u8()?{1=>QualityReadStage::Counts,2=>QualityReadStage::Samples,_=>return Err(CodecError::NonCanonical)},
+            expression_sha256:hash(r)?,
+            write_commit_fingerprint:match r.u8()?{0=>None,1=>Some(hash(r)?),_=>return Err(CodecError::NonCanonical)},
+        };
+        i.append(&mut Vec::new())?;Ok(i)
+    }
+    pub fn decode(raw:&[u8])->Result<Self,CodecError>{
+        let mut r=Cursor::new(raw);let i=Self::read(&mut r)?;r.finish()?;Ok(i)
+    }
+    pub fn digest(&self)->Result<Hash,CodecError>{
+        let mut p=b"PANGROVA-META-LANCE-QUALITY-INPUT-V1\0".to_vec();self.append(&mut p)?;Ok(Sha256::digest(p).into())
+    }
+    pub fn operation_id(&self)->Result<Vec<u8>,CodecError>{
+        self.append(&mut Vec::new())?;
+        let mut p=b"PANGROVA-META-LANCE-QUALITY-INPUT-OP-V1\0".to_vec();
+        framed(&mut p,self.parent.execution_id.as_bytes())?;
+        p.extend(self.rule_id.to_be_bytes());p.push(self.stage_tag());Ok(Sha256::digest(p).to_vec())
+    }
+    pub fn owner_key(&self,g:u64)->Result<Vec<u8>,CodecError>{
+        self.append(&mut Vec::new())?;
+        let mut p=owner_prefix(g,&self.parent.execution_id)?;p.extend(self.rule_id.to_be_bytes());p.push(self.stage_tag());Ok(p)
+    }
+    pub fn version_key(&self,g:u64)->Result<Vec<u8>,CodecError>{
+        self.append(&mut Vec::new())?;
+        let mut p=version_prefix(g,self.source.table_uuid()?,self.version)?;p.extend(self.operation_id()?);Ok(p)
+    }
+    pub fn transport_subject(&self)->(RootActorRole,Hash,Option<u64>){
+        (RootActorRole::Coordinator,self.parent.coordinator_certificate_sha256,Some(self.parent.coordinator_enrollment_revision))
+    }
+}
+pub fn owner_prefix(g:u64,id:&str)->Result<Vec<u8>,CodecError>{
+    if crate::state::execution_owner_scope(id)?!=crate::root::directory::EXECUTION_OWNER_SCOPE{return Err(CodecError::Inconsistent);}
+    let mut p=generation_prefix(g)?;p.extend([super::retention::TAG,OWNER]);framed(&mut p,SECURITY_SOURCE_PUBLICATION_SCOPE)?;framed(&mut p,id.as_bytes())?;Ok(p)
+}
+pub fn version_prefix(g:u64,id:[u8;16],version:u64)->Result<Vec<u8>,CodecError>{
+    positive(version)?;if id==[0;16]{return Err(CodecError::Inconsistent);}
+    let mut p=generation_prefix(g)?;p.extend([super::retention::TAG,VERSION]);framed(&mut p,SECURITY_SOURCE_PUBLICATION_SCOPE)?;p.extend(id);p.extend(version.to_be_bytes());Ok(p)
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct Task{pub intent:Intent,pub pin_revision:u64,pub pin:Hash,pub plan:Hash,pub roster:Hash}
+impl Task {
+    pub fn canonical(&self)->Result<Vec<u8>,CodecError>{
+        if self.pin_revision==0 || self.pin_revision>i64::MAX as u64{return Err(CodecError::Bounds);}
+        let mut b=Vec::new();b.push(self.intent.stage_tag());b.extend(self.intent.expression_sha256);
+        let mut i=Vec::new();self.intent.append(&mut i)?;if i.len()>2048{return Err(CodecError::Bounds);}
+        framed(&mut b,&i)?;b.extend(self.pin_revision.to_be_bytes());
+        for h in [self.pin,self.plan,self.roster]{require_hash(&h)?;b.extend(h);}Ok(b)
+    }
+    pub fn worker(&self,head:&SourceHead,files:&[crate::object::ImmutableObjectRef])->Result<Vec<u8>,CodecError>{
+        let o=head.ordinary.as_ref().ok_or(CodecError::Inconsistent)?;
+        if self.intent.source!=head.source || self.intent.version!=head.version || head.accepted.is_some()
+            || (files.is_empty() && head.rows!=0) || files.len()>256{return Err(CodecError::Inconsistent);}
+        let mut out=b"LQW2".to_vec();framed(&mut out,&self.canonical()?)?;out.extend(head.rows.to_be_bytes());
+        o.manifest.append(&mut out,8*1024*1024)?;out.extend((files.len() as u16).to_be_bytes());
+        let prefix=head.source.source_object_key("data")?+"/";let mut seen=std::collections::BTreeSet::new();
+        for f in files{
+            let tail=f.object_key.strip_prefix(&prefix).ok_or(CodecError::Inconsistent)?;
+            if !tail.ends_with(".lance") || head.source.source_object_key(&format!("data/{tail}"))?!=f.object_key
+                || f.scope_sha256!=head.source.exact_storage_scope_sha256 || f.provider!=head.source.provider()
+                || !seen.insert(&f.object_key){return Err(CodecError::Inconsistent);}
+            f.append(&mut out,64*1024*1024)?;if out.len()>96*1024{return Err(CodecError::Bounds);}
+        }
+        Ok(out)
+    }
+}
+
+/// Selected exact native object identity. The caller cannot author any of
+/// these fields; only the checked original publication's source head can.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct Original {
+    pub head_revision:u64,
+    pub rows:u64,
+    pub declaration:Hash,
+    pub schema:Hash,
+    pub fingerprint:Hash,
+    pub manifest:crate::object::ImmutableObjectRef,
+    pub transaction:crate::object::ImmutableObjectRef,
+    pub payload:Hash,
+}
+impl Original {
+    pub fn selected(i:&Intent,d:&Declaration,h:&SourceHead)->Result<Self,CodecError>{
+        let root=h.ordinary.as_ref().ok_or(CodecError::Inconsistent)?;
+        if i.source!=h.source || d.source!=h.source || d.schema_sha256!=h.schema_sha256
+            || h.accepted.is_some() || i.version!=h.version || h.version.checked_add(1)!=Some(h.head_revision)
+            || h.source.provider()!=root.manifest.provider || h.source.provider()!=root.transaction.provider
+            || root.manifest.scope_sha256!=h.source.exact_storage_scope_sha256
+            || root.transaction.scope_sha256!=h.source.exact_storage_scope_sha256
+            || root.manifest.object_key!=h.source.source_object_key(&format!("_pangrova/prepared/{}.manifest",crate::source::publication::hex(&root.fingerprint)))?{
+            return Err(CodecError::Inconsistent);
+        }
+        let v=Self{head_revision:h.head_revision,rows:h.rows,declaration:d.declaration_sha256,
+            schema:h.schema_sha256,fingerprint:root.fingerprint,manifest:root.manifest.clone(),transaction:root.transaction.clone(),payload:root.payload_sha256};
+        v.append(&mut Vec::new())?;Ok(v)
+    }
+    fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        positive(self.head_revision)?;p.extend(self.head_revision.to_be_bytes());
+        if self.rows>i64::MAX as u64{return Err(CodecError::Bounds);}
+        p.extend(self.rows.to_be_bytes());
+        for h in [self.declaration,self.schema,self.fingerprint,self.payload]{require_hash(&h)?;p.extend(h);}
+        self.manifest.append(p,8*1024*1024)?;self.transaction.append(p,8*1024*1024)?;
+        Ok(())
+    }
+    fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        let v=Self{head_revision:r.u64()?,rows:r.u64()?,declaration:hash(r)?,schema:hash(r)?,
+            fingerprint:hash(r)?,payload:hash(r)?,manifest:crate::object::ImmutableObjectRef::read(r,8*1024*1024)?,transaction:crate::object::ImmutableObjectRef::read(r,8*1024*1024)?};v.append(&mut Vec::new())?;Ok(v)
+    }
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct Pin{pub intent:Intent,pub original:Original}
+impl Pin {
+    pub fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        if self.intent.version.checked_add(1)!=Some(self.original.head_revision){return Err(CodecError::Inconsistent);}
+        self.intent.append(p)?;self.original.append(p)
+    }
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        let v=Self{intent:Intent::read(r)?,original:Original::read(r)?};v.append(&mut Vec::new())?;Ok(v)
+    }
+    pub fn digest(&self)->Result<Hash,CodecError>{
+        let mut p=b"PANGROVA-META-LANCE-QUALITY-INPUT-PIN-V1\0".to_vec();self.append(&mut p)?;Ok(Sha256::digest(p).into())
+    }
+}
+/// A metadata-only initial discovery. The source identity cannot be supplied or
+/// guessed by a caller; the selected cut reconstructs it from the rule's table.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct Seed {
+    pub parent:DdlExecutionOwner,pub acceptance:Hash,pub actor:SqlOwner,pub authorization_revision:u64,
+    pub table:TableIdentity,pub incarnation:String,pub catalog_revision:u64,pub uuid:[u8;16],
+    pub child_execution:String,pub child_token:i64,pub rule_id:u64,pub rule_revision:u64,pub stage:QualityReadStage,
+    pub expression_sha256:Hash,pub write_commit_fingerprint:Option<Hash>,
+}
+impl Seed {
+    pub fn decode(raw:&[u8])->Result<Self,CodecError>{
+        let mut r=Cursor::new(raw);
+        let v=Self{parent:DdlExecutionOwner::read(&mut r)?,acceptance:hash(&mut r)?,actor:SqlOwner::read(&mut r)?,
+            authorization_revision:r.u64()?,table:TableIdentity::read(&mut r)?,
+            incarnation:String::from_utf8(read_frame(&mut r,128)?).map_err(|_|CodecError::NonCanonical)?,
+            catalog_revision:r.u64()?,uuid:r.take(16)?.try_into().map_err(|_|CodecError::Truncated)?,
+            child_execution:String::from_utf8(read_frame(&mut r,crate::command::MAX_ID_BYTES)?).map_err(|_|CodecError::NonCanonical)?,
+            child_token:i64::try_from(r.u64()?).map_err(|_|CodecError::Bounds)?,
+            rule_id:r.u64()?,rule_revision:r.u64()?,
+            stage:match r.u8()?{1=>QualityReadStage::Counts,2=>QualityReadStage::Samples,_=>return Err(CodecError::NonCanonical)},
+            expression_sha256:hash(&mut r)?,
+            write_commit_fingerprint:match r.u8()?{0=>None,1=>Some(hash(&mut r)?),_=>return Err(CodecError::NonCanonical)}};
+        r.finish()?;
+        if v.uuid==[0;16] || v.actor.tenant!=v.table.tenant || v.catalog_revision==0 || v.authorization_revision==0
+            || v.rule_id==0 || v.rule_id>v.rule_revision || v.child_token<=0 || v.child_execution==v.parent.execution_id
+            || v.incarnation.is_empty() || crate::state::execution_owner_scope(&v.child_execution)?!=crate::root::directory::EXECUTION_OWNER_SCOPE{
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(v)
+    }
+    pub fn bind(&self,source:SourceIdentity,version:u64)->Result<Intent,CodecError>{
+        if self.table!=source.table || self.uuid!=source.table_uuid()? || self.incarnation!=source.deployment_incarnation
+            || self.catalog_revision!=source.deployment_revision{return Err(CodecError::Inconsistent);}
+        let i=Intent{parent:self.parent.clone(),acceptance:self.acceptance,actor:self.actor.clone(),
+            authorization_revision:self.authorization_revision,source,version,child_execution:self.child_execution.clone(),
+            child_token:self.child_token,rule_id:self.rule_id,rule_revision:self.rule_revision,stage:self.stage,
+            expression_sha256:self.expression_sha256,write_commit_fingerprint:self.write_commit_fingerprint};
+        i.append(&mut Vec::new())?;Ok(i)
+    }
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum Selection{Pinned{intent:Intent,revision:u64,digest:Hash},Preflight(Seed)}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum Cell{Owner(Pin),Version(Pin)}
+impl Cell {
+    pub fn key(&self,g:u64)->Result<Vec<u8>,CodecError>{
+        match self{Self::Owner(p)=>p.intent.owner_key(g),Self::Version(p)=>p.intent.version_key(g)}
+    }
+    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        match self{Self::Owner(v)=>{p.push(1);v.append(p)},Self::Version(v)=>{p.push(2);v.append(p)}}
+    }
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        match r.u8()?{1=>Ok(Self::Owner(Pin::read(r)?)),2=>Ok(Self::Version(Pin::read(r)?)),_=>Err(CodecError::Kind)}
+    }
+}

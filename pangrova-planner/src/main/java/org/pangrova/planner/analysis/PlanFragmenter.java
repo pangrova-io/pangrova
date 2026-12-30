@@ -230,7 +230,7 @@ final class PlanFragmenter {
                     && terminalPurpose == StageTerminalPurpose.QUERY_RESULT;
             // A selected COUNT or quality read owns one complete scan. Split preparation proves
             // the exact whole object before this sole output can be dispatched.
-            boolean selectedReadOutput = liveRead && selectedIcebergOutput(root);
+            boolean selectedReadOutput = liveRead && selectedOriginalOutput(root);
             if (!correlatedExecution && !selectedReadOutput) {
                 root = isolateMutationReads(enforceGlobalOperators(root, true));
             }
@@ -251,7 +251,7 @@ final class PlanFragmenter {
             return build();
         }
 
-        private static boolean selectedIcebergOutput(RelNode root) {
+        private static boolean selectedOriginalOutput(RelNode root) {
             TableScan scan;
             if (root instanceof LogicalAggregate aggregate && aggregate.getGroupSet().isEmpty()
                     && aggregate.getGroupSets().size() == 1 && !aggregate.getAggCallList().isEmpty()) {
@@ -283,7 +283,10 @@ final class PlanFragmenter {
             } else return false;
             var table = PlanTable.require(scan).unwrap(MetadataResolvedTable.class);
             return table != null && table.relationAuthority().flatMap(a -> a.selected())
-                    .filter(read -> ConnectorFormat.ICEBERG.formatName().equals(read.identity().format()))
+                    .filter(read -> ConnectorFormat.ICEBERG.formatName().equals(read.identity().format())
+                            || (ConnectorFormat.PAIMON.formatName().equals(read.identity().format())
+                                    || ConnectorFormat.LANCE.formatName().equals(read.identity().format()))
+                                    && read.queryPin().orElse(null) instanceof org.pangrova.connector.api.metadata.SelectedTableRead.QualityQueryPin)
                     .isPresent();
         }
 

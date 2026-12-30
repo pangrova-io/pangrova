@@ -109,7 +109,7 @@ impl Selected<'_, '_> {
             let Some(table) = binding(self, &scope.target, &scope.principal, true)? else {
                 return Ok(None);
             };
-            if table.catalog_revision != scope.catalog_revision || table.lance.is_some() {
+            if table.catalog_revision != scope.catalog_revision || table.lance.is_some() || table.paimon.is_some() {
                 return Ok(None);
             }
             return Ok(select_roster(self, scope, &table, now, until)?
@@ -165,6 +165,8 @@ impl Selected<'_, '_> {
                     && self.cdc_writer_deadline(query, target, now)?.is_some() => head.version(),
                 _ => return Ok(None),
             }
+        } else if let Some(parent) = &table.paimon {
+            parent.head_revision()
         } else {
             let Some(head) = iceberg::identity::resolve(
                 self,
@@ -298,7 +300,14 @@ impl Selected<'_, '_> {
                 .iter()
                 .map(|r| r.owner.rule_id)
                 .eq(request.rule_ids.iter().copied());
-        Ok(valid.then_some(roster))
+        if !valid { return Ok(None); }
+        if roster.rows.iter().any(|row|row.owner.paimon.is_some())
+            && !crate::source::apply::paimon_quality_reader::result_holds(self,request,now)? {
+            return Ok(None);
+        }
+        if roster.rows.iter().any(|row|row.owner.lance.is_some())
+            && !crate::source::apply::lance_quality_reader::result_holds(self,request,now)? {return Ok(None);}
+        Ok(Some(roster))
     }
 
     pub(in crate::source) fn permits_quality_commit(

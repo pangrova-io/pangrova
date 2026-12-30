@@ -45,7 +45,7 @@ pub fn read_quality_rules(
             {
                 return Ok(None);
             }
-            let Some((uuid, binding)) = crate::source::table::identity::resolve(
+            let Some((uuid, binding)) = crate::source::quality::resolve(
                 &mut selected,
                 name,
                 incarnation,

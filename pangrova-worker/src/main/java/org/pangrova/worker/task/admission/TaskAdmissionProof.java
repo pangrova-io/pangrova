@@ -15,7 +15,13 @@ public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, j
         java.util.Optional<com.google.protobuf.ByteString> materializationEmptyDeclaration,
         java.util.Optional<com.google.protobuf.ByteString> materializationNativeInput,
         java.util.Optional<com.google.protobuf.ByteString> protectedLance,
-        java.util.Optional<com.google.protobuf.ByteString> ordinaryScalar) {
+        java.util.Optional<com.google.protobuf.ByteString> ordinaryScalar,
+        java.util.Optional<com.google.protobuf.ByteString> lanceQuality) {
+    public TaskAdmissionProof(long epoch,Instant end,java.util.Optional<Head> head,java.util.Optional<MaterializationReaderEvidence> reader,
+            java.util.Optional<com.google.protobuf.ByteString> empty,java.util.Optional<com.google.protobuf.ByteString> nativeInput,
+            java.util.Optional<com.google.protobuf.ByteString> protectedLance,java.util.Optional<com.google.protobuf.ByteString> ordinaryScalar){
+        this(epoch,end,head,reader,empty,nativeInput,protectedLance,ordinaryScalar,java.util.Optional.empty());
+    }
     public TaskAdmissionProof(long epoch,Instant end,java.util.Optional<Head> head,java.util.Optional<MaterializationReaderEvidence> reader,
             java.util.Optional<com.google.protobuf.ByteString> empty,java.util.Optional<com.google.protobuf.ByteString> nativeInput,
             java.util.Optional<com.google.protobuf.ByteString> protectedLance){
@@ -56,6 +62,11 @@ public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, j
     }
 
     public TaskAdmissionProof {
+        Objects.requireNonNull(lanceQuality,"lanceQuality");
+        if(lanceQuality.filter(v->v.isEmpty()||v.size()>96*1024).isPresent() || lanceQuality.isPresent()
+                && (ordinaryScalar.isPresent()||protectedLance.isPresent()||writeHead.isPresent()||materializationReader.isPresent()
+                    ||materializationEmptyDeclaration.isPresent()||materializationNativeInput.isPresent()))
+            throw new IllegalArgumentException("Original quality Lance cannot share a purpose");
         Objects.requireNonNull(ordinaryScalar,"ordinaryScalar");
         if(ordinaryScalar.filter(v->v.isEmpty()||v.size()>96*1024).isPresent()
                 || ordinaryScalar.isPresent() && (writeHead.isPresent()||materializationReader.isPresent()||protectedLance.isPresent()

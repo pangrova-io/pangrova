@@ -27,7 +27,7 @@ import java.util.concurrent.ScheduledExecutorService;
 final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAuthority.TableFree,
         TaskAdmissionAuthority.Embedding, TaskAdmissionAuthority.IcebergCdc,
         TaskAdmissionAuthority.PaimonRead,
-        TaskAdmissionAuthority.DatasetBlobFlight, TaskAdmissionAuthority.OrdinaryLance, TaskAdmissionAuthority.ProtectedLance, TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
+        TaskAdmissionAuthority.DatasetBlobFlight,TaskAdmissionAuthority.OrdinaryLance,TaskAdmissionAuthority.LanceQuality, TaskAdmissionAuthority.ProtectedLance, TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
         TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite,
         TaskAdmissionAuthority.Materialization, TaskAdmissionAuthority.MaterializationReader,
         TaskAdmissionAuthority.RealtimeEvent,
@@ -168,8 +168,49 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     }
 
     @Override
-    public java.util.Map<String,Integer> verifyProtectedManifest(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
-        return membership.verifyProtectedManifest(request);
+    public com.google.protobuf.ByteString verifyQualityManifest(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+        return membership.verifyQualityManifest(request);
+    }
+
+    @Override
+    public org.pangrova.worker.task.admission.LanceQualityOriginal originalLanceQuality(SubmitTaskRequest request){
+        var task=request.taskRequest();var approval=request.taskApproval();
+        org.pangrova.protocol.catalog.LanceQualityTaskContract.require(task,approval);
+        if(request.copySourceRead()!=null)throw new SecurityException("Different protected task purpose");
+        var seal=org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(task);
+        var lease=membership.currentReadyLease();var selected=verifyLanceQuality(seal,approval);
+        var raw=selected.lanceQuality().orElseThrow();selected.requireFresh();
+        var original=org.pangrova.metastore.client.LanceQualityTask.evidence(task,approval,raw);
+        Runnable live=()->{
+            membership.requireSameMembership(lease);
+            if(task.getDeadlineEpochMs()<=System.currentTimeMillis())throw new SecurityException("Protected SQL task expired");
+            var current=verifyLanceQuality(seal,approval);current.requireFresh();
+            if(current.originalControlEpoch()!=selected.originalControlEpoch() || !current.lanceQuality().filter(raw::equals).isPresent())
+                throw new SecurityException("Original protected task, policy or source was replaced");
+        };
+        live.run();
+        String prefix=java.net.URI.create(task.getSplits(0).getOpaqueLocation()).getRawPath().substring(1)+"/";
+        java.util.function.Function<org.pangrova.metastore.api.ImmutableRootRef.ObjectRef,org.pangrova.protocol.v2.LanceReadObjectReceipt> toReceipt=ref->{
+            String key=ref.revision().objectKey();
+            if(!key.startsWith(prefix))throw new SecurityException("Different original physical namespace");
+            return org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder().setRelativePath(key.substring(prefix.length()))
+                    .setRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(ref.revision()))
+                    .setContentSha256(org.pangrova.protocol.v2.Checksum.newBuilder().setAlgorithm(
+                            org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256).setDigest(ByteString.copyFrom(
+                                java.util.HexFormat.of().parseHex(ref.contentSha256())))).build();
+        };
+        live.run();
+        return new org.pangrova.worker.task.admission.LanceQualityOriginal(original.generation(),ByteString.copyFrom(
+                java.util.HexFormat.of().parseHex(original.scope())),original.projected(),
+                org.pangrova.protocol.checksum.ProtocolChecksums.sha256(raw).getDigest(),toReceipt.apply(original.manifest()),
+                original.data().stream().map(toReceipt).toList(),live);
+    }
+
+    @Override
+    public TaskAdmissionProof verifyLanceQuality(TaskAdmissionSealRequest seal,ByteString approval) {
+        if(approval==null || !approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing protected Lance task approval");
+        return readSelection(seal,approval);
     }
 
     @Override
@@ -368,7 +409,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
             return new TaskAdmissionProof(selected.originalControlEpoch(), selected.expiresAt(), selected.writeHead(),
                     selected.materializationReader().map(original -> new TaskAdmissionProof.MaterializationReaderEvidence(
                             original.canonicalMembership(), original.canonicalGeneration())),
-                    selected.materializationEmptyDeclaration(),selected.materializationNativeInput(),selected.protectedLanceInput(),selected.ordinaryScalarInput());
+                    selected.materializationEmptyDeclaration(),selected.materializationNativeInput(),selected.protectedLanceInput(),selected.ordinaryScalarInput(),selected.lanceQualityInput());
         } catch (io.grpc.StatusRuntimeException failure) {
             throw authorityFailure(failure);
         } catch (IllegalStateException unavailable) {

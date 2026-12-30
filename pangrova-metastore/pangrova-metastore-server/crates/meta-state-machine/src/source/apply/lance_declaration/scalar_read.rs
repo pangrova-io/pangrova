@@ -79,7 +79,7 @@ pub(super) fn planning(s:&mut Selected<'_, '_>,q:&Query,owner:&Owner,head:publis
         }
     };
     if s.exhausted{return Ok(None);}
-    Ok(Some(Observation{scalar:Some(decision),sql_release:None,blob_audit:None,custody_counts:None,protected_policy:None,
+    Ok(Some(Observation{scalar:Some(decision),quality:None,sql_release:None,blob_audit:None,custody_counts:None,protected_policy:None,
         positive_blob:None,data:vec![],declaration:decl,head:selected,valid_through:expiry}))
 }
 
@@ -107,4 +107,16 @@ pub(in crate::source) fn worker(s:&mut Selected<'_, '_>, task:&meta_protocol::so
     if meta_common::digest::sha256(&raw)!=task.pin {return Ok(None);}
     let Some(files)=lance_ordinary_slot::accepted_scalar_members(s,&ScalarCut(&h))? else{return Ok(None);};
     if s.exhausted {return Ok(None);}Ok(task.worker(&h,&files).ok())
+}
+
+
+/// For a separately verified borrowed rule pin only. Reuses the identical native
+/// publication/immutable member checks, never the ordinary foreground expiry.
+pub(in crate::source::apply) fn quality_members(s:&mut Selected<'_, '_>,
+    pin:&meta_protocol::source::lance::quality_read::Pin,d:&Declaration,h:&published::SourceHead)
+    ->io::Result<Option<Vec<meta_protocol::object::ImmutableObjectRef>>>{
+    if meta_protocol::source::lance::quality_read::Original::selected(&pin.intent,d,h).ok().as_ref()!=Some(&pin.original){
+        return Ok(None);
+    }
+    lance_ordinary_slot::accepted_scalar_members(s,&ScalarCut(h))
 }

@@ -678,6 +678,8 @@ pub enum SourceCell {
     LanceOfficialBtree(Box<crate::source::lance::official_btree::claim::Original>),
     LanceBlobReadControl(Box<crate::source::lance::read_control::Cell>),
     PaimonReader(Box<crate::source::paimon::reader::Cell>),
+    PaimonQualityReader(Box<crate::source::paimon::quality_reader::Cell>),
+    LanceQualityReader(Box<crate::source::lance::quality_read::Cell>),
     Paimon(Box<crate::source::paimon::PaimonCell>),
     SecurityAudit(Box<crate::source::security_audit::AuditCell>),
     IndexBuild(Box<crate::source::indexing::build::Build>),
@@ -1001,6 +1003,8 @@ impl SourceCell {
                 p.push(106);
                 v.append(&mut p)?;
             }
+            Self::PaimonQualityReader(v) => { p.push(132); v.append(&mut p)?; }
+            Self::LanceQualityReader(v) => { p.push(136); v.append(&mut p)?; }
             Self::Paimon(v) => {
                 p.push(32);
                 v.append(&mut p)?;
@@ -1223,6 +1227,8 @@ impl SourceCell {
             137 => Self::LanceOfficialBtree(Box::new(crate::source::lance::official_btree::claim::Original::read(&mut r)?)),
             127 => Self::LanceBlobReadControl(Box::new(crate::source::lance::read_control::Cell::read(&mut r)?)),
             106 => Self::PaimonReader(Box::new(crate::source::paimon::reader::Cell::read(&mut r)?)),
+            132 => Self::PaimonQualityReader(Box::new(crate::source::paimon::quality_reader::Cell::read(&mut r)?)),
+            136 => Self::LanceQualityReader(Box::new(crate::source::lance::quality_read::Cell::read(&mut r)?)),
             32 => Self::Paimon(Box::new(crate::source::paimon::PaimonCell::read(&mut r)?)),
             25 => Self::StorageProfileCurrent(Box::new(
                 crate::source::file::StorageProfileCurrentIndex::read(&mut r)?,
@@ -1565,6 +1571,8 @@ impl SourceCell {
             Self::LanceOfficialBtree(v) => v.key(generation),
             Self::LanceBlobReadControl(v) => v.key(generation),
             Self::PaimonReader(v) => v.key(generation),
+            Self::PaimonQualityReader(v) => v.key(generation),
+            Self::LanceQualityReader(v) => v.key(generation),
             Self::Paimon(v) => v.key(generation),
             Self::StorageProfile(v) => crate::source::file::storage_profile_key(
                 generation,
@@ -1895,6 +1903,8 @@ pub enum SourceIntent {
     LanceOfficialBtree(Box<crate::source::lance::official_btree::claim::Intent>),
     LanceBlobReadControl(Box<crate::source::lance::read_control::Intent>),
     PaimonReader(Box<crate::source::paimon::reader::ReaderIntent>),
+    PaimonQualityReader(Box<crate::source::paimon::quality_reader::Intent>),
+    LanceQualityReader(Box<crate::source::lance::quality_read::Intent>),
     MaterializationReader(Box<crate::source::materialization::ReaderIntent>),
     MaterializationIntervalPreparation(Box<crate::source::materialization::IntervalPreparationIntent>),
     MaterializationModeChange(Box<crate::source::materialization::ModeChangeIntent>),
@@ -1983,6 +1993,8 @@ impl SourceIntent {
             | Self::LanceOfficialBtree(_)
             | Self::LanceBlobReadControl(_)
             | Self::PaimonReader(_)
+            | Self::PaimonQualityReader(_)
+            | Self::LanceQualityReader(_)
             | Self::MaterializationReader(_)
             | Self::MaterializationIntervalPreparation(_)
             | Self::MaterializationModeChange(_)
@@ -2047,6 +2059,8 @@ impl SourceIntent {
             SourceIntent::LanceOfficialBtree(_) => 107,
             SourceIntent::LanceBlobReadControl(_) => 102,
             SourceIntent::PaimonReader(_) => 99,
+            SourceIntent::PaimonQualityReader(_) => 105,
+            SourceIntent::LanceQualityReader(_) => 106,
             SourceIntent::MaterializationReader(_) => 96,
             SourceIntent::MaterializationIntervalPreparation(_) => 103,
             SourceIntent::MaterializationModeChange(_) => 104,
@@ -2146,6 +2160,8 @@ impl SourceIntent {
             SourceIntent::LanceOfficialBtree(i) => i.append(p)?,
             SourceIntent::LanceBlobReadControl(i) => i.append(p)?,
             SourceIntent::PaimonReader(i) => i.append(p)?,
+            SourceIntent::PaimonQualityReader(i) => i.append(p)?,
+            SourceIntent::LanceQualityReader(i) => i.append(p)?,
             SourceIntent::MaterializationReader(i) => i.append(p)?,
             SourceIntent::MaterializationIntervalPreparation(i)=>i.append(p)?,
             SourceIntent::MaterializationModeChange(i)=>i.append(p)?,
@@ -2236,6 +2252,8 @@ impl SourceIntent {
             107 => SourceIntent::LanceOfficialBtree(Box::new(crate::source::lance::official_btree::claim::Intent::read(r)?)),
             102 => SourceIntent::LanceBlobReadControl(Box::new(crate::source::lance::read_control::Intent::read(r)?)),
             99 => SourceIntent::PaimonReader(Box::new(crate::source::paimon::reader::ReaderIntent::read(r)?)),
+            105 => SourceIntent::PaimonQualityReader(Box::new(crate::source::paimon::quality_reader::Intent::read(r)?)),
+            106 => SourceIntent::LanceQualityReader(Box::new(crate::source::lance::quality_read::Intent::read(r)?)),
             103=>SourceIntent::MaterializationIntervalPreparation(Box::new(crate::source::materialization::IntervalPreparationIntent::read(r)?)),
             104=>SourceIntent::MaterializationModeChange(Box::new(crate::source::materialization::ModeChangeIntent::read(r)?)),
             96 => SourceIntent::MaterializationReader(Box::new(
@@ -2496,6 +2514,8 @@ impl SourceIntent {
             (Self::LanceOfficialBtree(i), SourceOutcome::LanceOfficialBtree(o)) => i.digest()? == o.0 && o.1 != [0; 32],
             (Self::LanceBlobReadControl(i),SourceOutcome::LanceBlobReadControl(o)) => i.digest()?==o.0 && i.ticket.digest()?==o.1,
             (Self::PaimonReader(i), SourceOutcome::PaimonReader(o)) => i.digest()? == o.0 && o.1 != [0; 32],
+            (Self::PaimonQualityReader(i), SourceOutcome::PaimonQualityReader(o)) => i.digest()? == o.0 && o.1 != [0; 32],
+            (Self::LanceQualityReader(i), SourceOutcome::LanceQualityReader(o)) => i.digest()? == o.0 && o.1 != [0; 32],
             (Self::MaterializationIntervalPreparation(i),SourceOutcome::MaterializationIntervalPreparation(o))=>i.digest()?==*o,
             (Self::MaterializationModeChange(i),SourceOutcome::MaterializationModeChange(o))=>i.original.matches_outcome(o),
             (Self::MaterializationReader(i), SourceOutcome::MaterializationReaderSelected(o)) => {
@@ -2704,6 +2724,8 @@ impl SourceIntent {
             Self::LanceOfficialBtree(i) => i.transport_subject(),
             Self::LanceBlobReadControl(i) => i.transport_subject(),
             Self::PaimonReader(i) => i.transport_subject(),
+            Self::PaimonQualityReader(i) => i.transport_subject(),
+            Self::LanceQualityReader(i) => i.transport_subject(),
             Self::MaterializationReader(i) => i.transport_subject(),
             Self::MaterializationIntervalPreparation(i)=>i.transport_subject(),
             Self::MaterializationModeChange(i)=>i.transport_subject(),
@@ -2858,6 +2880,8 @@ impl SourceAuthorityCommand {
             SourceIntent::LanceOfficialBtree(i) => Some(i.operation_id()?),
             SourceIntent::LanceBlobReadControl(i) => Some(i.operation_id()?),
             SourceIntent::PaimonReader(i) => Some(i.operation_id()?),
+            SourceIntent::PaimonQualityReader(i) => Some(i.operation_id()?),
+            SourceIntent::LanceQualityReader(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationReader(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationIntervalPreparation(i)=>Some(i.operation_id()?),
             SourceIntent::MaterializationModeChange(i)=>Some(i.operation_id()?),
@@ -3105,6 +3129,8 @@ pub enum SourceOutcome {
     LanceOfficialBtree(([u8; 32], [u8; 32])),
     LanceBlobReadControl((Hash,Hash)),
     PaimonReader(([u8; 32], [u8; 32])),
+    PaimonQualityReader(([u8; 32], [u8; 32])),
+    LanceQualityReader(([u8; 32], [u8; 32])),
     MaterializationReader([u8; 32]),
     MaterializationReaderSelected(crate::source::materialization::ReaderAcquisition),
     MaterializationIntervalPreparation([u8;32]),
@@ -3479,6 +3505,8 @@ impl SourceAuthorityReceipt {
             SourceOutcome::NativeOriginInspection(d) => { p.push(92); crate::source::session::require_hash(&d)?; p.extend(d); }
             SourceOutcome::OrdinaryIcebergAppend(d) => { p.push(90); crate::source::session::require_hash(&d)?; p.extend(d); }
             SourceOutcome::LanceBlobReader(d) => {p.push(94);crate::source::session::require_hash(&d.0)?;crate::source::session::require_hash(&d.1)?;p.extend(d.0);p.extend(d.1);}
+            SourceOutcome::PaimonQualityReader(d) => { p.push(98); crate::source::session::require_hash(&d.0)?; crate::source::session::require_hash(&d.1)?; p.extend(d.0); p.extend(d.1); }
+            SourceOutcome::LanceQualityReader(d) => { p.push(99); crate::source::session::require_hash(&d.0)?; crate::source::session::require_hash(&d.1)?; p.extend(d.0); p.extend(d.1); }
             SourceOutcome::LanceOfficialBtree(d) => { p.push(100); crate::source::session::require_hash(&d.0)?; crate::source::session::require_hash(&d.1)?; p.extend(d.0); p.extend(d.1); }
             SourceOutcome::LanceBlobReadControl(d) => {p.push(95);crate::source::session::require_hash(&d.0)?;crate::source::session::require_hash(&d.1)?;p.extend(d.0);p.extend(d.1);}
             SourceOutcome::PaimonReader(d) => {
@@ -3831,6 +3859,8 @@ impl SourceAuthorityReceipt {
             100 => SourceOutcome::LanceOfficialBtree((hash(&mut r)?, hash(&mut r)?)),
             95 => SourceOutcome::LanceBlobReadControl((hash(&mut r)?,hash(&mut r)?)),
             91 => SourceOutcome::PaimonReader((hash(&mut r)?, hash(&mut r)?)),
+            98 => SourceOutcome::PaimonQualityReader((hash(&mut r)?, hash(&mut r)?)),
+            99 => SourceOutcome::LanceQualityReader((hash(&mut r)?, hash(&mut r)?)),
             88 => {let digest=hash(&mut r)?;if r.rest.is_empty(){SourceOutcome::MaterializationReader(digest)}
                 else{SourceOutcome::MaterializationReaderSelected(crate::source::materialization::ReaderAcquisition::read_extension(&mut r,digest)?)}},
             96=>SourceOutcome::MaterializationIntervalPreparation(hash(&mut r)?),

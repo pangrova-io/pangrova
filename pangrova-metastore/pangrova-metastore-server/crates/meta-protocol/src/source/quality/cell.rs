@@ -5,6 +5,7 @@ use super::{identifier, positive, rule_name, string, QualityDefinition, QualityT
 use crate::{
     command::{framed, InstantValue},
     index::Hash,
+    managed::format::{ManagedFormat, ManagedFormatIdentity},
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
     source::{
         acl::FEATURE_SOURCE_PUBLICATION,
@@ -24,6 +25,8 @@ const RESULT: u8 = 6;
 const EXECUTION: u8 = 7;
 const LANCE_RULE: u8 = 8;
 const LANCE_RETIRED: u8 = 9;
+const PAIMON_RULE: u8 = 10;
+const PAIMON_RETIRED: u8 = 11;
 pub(super) const MAX_CELL: usize = 16 * 1024;
 pub fn quality_result_key(generation: u64, event: &Hash) -> Result<Vec<u8>, CodecError> {
     require_hash(event)?;
@@ -127,6 +130,8 @@ pub struct QualityOwner {
     /// Lance uses an opaque native identity. Retain its original generation and root separately
     /// from the stable SQL UUID, including after a DROP has released the public rule name.
     pub lance: Option<Box<SourceIdentity>>,
+    /// Original managed Paimon identity, independent of later native snapshot versions.
+    pub paimon: Option<Box<ManagedFormatIdentity>>,
     pub rule_id: u64,
     pub tenant: String,
     pub catalog: String,
@@ -156,6 +161,9 @@ impl QualityOwner {
         p.extend(self.catalog_revision.to_be_bytes());
         require_hash(&self.root_sha256)?;
         p.extend(self.root_sha256);
+        if self.lance.is_some() && self.paimon.is_some() {
+            return Err(CodecError::Inconsistent);
+        }
         if let Some(source) = &self.lance {
             if source.table.tenant != self.tenant
                 || source.table.catalog != self.catalog
@@ -168,10 +176,22 @@ impl QualityOwner {
             }
             source.append(p)?;
         }
+        if let Some(source) = &self.paimon {
+            if source.table.tenant != self.tenant
+                || source.table.catalog != self.catalog
+                || source.deployment_incarnation != self.catalog_incarnation
+                || source.deployment_revision != self.catalog_revision
+                || source.table_uuid != self.table_uuid
+                || source.stable_identity(ManagedFormat::Paimon)? != self.root_sha256
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            source.append(p)?;
+        }
         Ok(())
     }
 
-    fn read(r: &mut Cursor<'_>, lance: bool) -> Result<Self, CodecError> {
+    fn read(r: &mut Cursor<'_>, lance: bool, paimon: bool) -> Result<Self, CodecError> {
         Ok(Self {
             rule_id: r.u64()?,
             tenant: string(r, 256)?,
@@ -182,6 +202,11 @@ impl QualityOwner {
             root_sha256: hash(r)?,
             lance: if lance {
                 Some(Box::new(SourceIdentity::read(r)?))
+            } else {
+                None
+            },
+            paimon: if paimon {
+                Some(Box::new(ManagedFormatIdentity::read(r)?))
             } else {
                 None
             },
@@ -288,6 +313,8 @@ impl QualityCell {
                 }
                 p.push(if v.owner.lance.is_some() {
                     LANCE_RULE
+                } else if v.owner.paimon.is_some() {
+                    PAIMON_RULE
                 } else {
                     RULE
                 });
@@ -326,6 +353,8 @@ impl QualityCell {
                 }
                 p.push(if v.lance.is_some() {
                     LANCE_RETIRED
+                } else if v.paimon.is_some() {
+                    PAIMON_RETIRED
                 } else {
                     RETIRED
                 });
@@ -358,8 +387,8 @@ impl QualityCell {
                 execution_id: string(&mut r, crate::command::MAX_ID_BYTES)?,
                 event_sha256: hash(&mut r)?,
             },
-            kind @ (RULE | LANCE_RULE) => Self::Rule(Box::new(QualityRule {
-                owner: QualityOwner::read(&mut r, kind == LANCE_RULE)?,
+            kind @ (RULE | LANCE_RULE | PAIMON_RULE) => Self::Rule(Box::new(QualityRule {
+                owner: QualityOwner::read(&mut r, kind == LANCE_RULE, kind == PAIMON_RULE)?,
                 principal: string(&mut r, 1536)?,
                 definition: QualityDefinition::read(&mut r)?,
                 created_at: InstantValue::read(&mut r)?,
@@ -380,8 +409,8 @@ impl QualityCell {
                 table_uuid: id(&mut r)?,
                 rule_id: r.u64()?,
             }),
-            kind @ (RETIRED | LANCE_RETIRED) => {
-                Self::Retired(QualityOwner::read(&mut r, kind == LANCE_RETIRED)?)
+            kind @ (RETIRED | LANCE_RETIRED | PAIMON_RETIRED) => {
+                Self::Retired(QualityOwner::read(&mut r, kind == LANCE_RETIRED, kind == PAIMON_RETIRED)?)
             }
             _ => return Err(CodecError::Kind),
         };

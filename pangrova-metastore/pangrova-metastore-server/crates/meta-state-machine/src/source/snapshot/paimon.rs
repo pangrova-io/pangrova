@@ -45,6 +45,28 @@ impl SourceSnapshotContext<'_, '_> {
         if linked.revision != at || !matches!(linked.value, SourceRelativeValue::Source(other) if other == reverse) {
             return Err(err("Paimon reader forward/reverse revision mismatch"));
         }
+        self.check_paimon_pin_membership(at, pin)?;
+        let i = &pin.intent;
+        let owner = &i.owner;
+        let (ar, live) = AnchorState::decode(&self.raw(&authoritative_anchor_key(g, &owner.execution_id).map_err(err)?)?).map_err(err)?;
+        if ar > self.applied || live.retired || live.query_tenant.as_deref() != Some(i.actor.tenant.as_str())
+            || live.anchor.execution_id != owner.execution_id || live.anchor.owner_id != owner.owner_id
+            || live.anchor.owner_incarnation != owner.owner_incarnation || live.anchor.fencing_token != owner.fence {
+            return Err(err("Paimon reader belongs to a replaced or retired execution"));
+        }
+        let (_, journal) = QueryJournalRecord::decode(&self.raw(&query_acceptance_key(g, &owner.execution_id).map_err(err)?)?,
+            MAX_JOURNAL_EVENT_BYTES).map_err(err)?;
+        journal.require_at(self.applied_log).map_err(err)?;
+        let a = journal.accepted().ok_or_else(|| err("Paimon reader requires originally accepted SQL"))?;
+        if a.original_owner != *owner || a.subject != i.actor || a.accepted.acceptance_sha256 != i.acceptance {
+            return Err(err("Paimon reader belongs to another accepted statement"));
+        }
+        Ok(())
+    }
+
+    fn check_paimon_pin_membership(&mut self, at: u64, pin: &meta_protocol::source::paimon::reader::Pin) -> io::Result<()> {
+        use meta_protocol::source::paimon::publication as native;
+        let g = self.generation;
         let i = &pin.intent;
         let version = self.optional_record(native::version_key(g, &i.uuid, i.snapshot).map_err(err)?)?
             .ok_or_else(|| err("missing held Paimon version"))?;
@@ -65,6 +87,28 @@ impl SourceSnapshotContext<'_, '_> {
             e.require_parent(&d).map_err(err)?;
             if e.schema_sha256 != pin.schema_sha256 { return Err(err("wrong held Paimon schema")); }
         }
+        Ok(())
+    }
+
+    pub(super) fn check_paimon_quality_reader(&mut self, at: u64, cell: &meta_protocol::source::paimon::quality_reader::Cell) -> io::Result<()> {
+        use meta_protocol::{
+            journal::{acceptance::{query_acceptance_key, QueryJournalRecord}, provider::MAX_JOURNAL_EVENT_BYTES},
+            source::paimon::quality_reader::Cell,
+            state::{authoritative_anchor_key, AnchorState},
+        };
+        let (pin, peer) = match cell {
+            Cell::Owner(pin) => (pin, Cell::Version(pin.clone())),
+            Cell::Version(pin) => (pin, Cell::Owner(pin.clone())),
+        };
+        if pin.intent.original != pin.source.intent { return Err(err("Paimon quality pin has another physical identity")); }
+        let g = self.generation;
+        let reverse = SourceCell::PaimonQualityReader(Box::new(peer));
+        let linked = self.optional_record(reverse.key(g).map_err(err)?)?.ok_or_else(|| err("missing Paimon quality reverse hold"))?;
+        if linked.revision != at || !matches!(linked.value, SourceRelativeValue::Source(other) if other == reverse) {
+            return Err(err("Paimon quality owner/reverse mismatch"));
+        }
+        self.check_paimon_pin_membership(at, &pin.source)?;
+        let i = &pin.intent.original;
         let owner = &i.owner;
         let (ar, live) = AnchorState::decode(&self.raw(&authoritative_anchor_key(g, &owner.execution_id).map_err(err)?)?).map_err(err)?;
         if ar > self.applied || live.retired || live.query_tenant.as_deref() != Some(i.actor.tenant.as_str())

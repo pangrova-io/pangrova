@@ -30,6 +30,10 @@ public interface TaskAdmissionAuthority {
     }
 
     /** Original external Lance read under an active independently qualified registration. */
+    interface LanceQuality extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyLanceQuality(TaskAdmissionSealRequest seal,ByteString approval);
+        LanceQualityOriginal originalLanceQuality(org.pangrova.protocol.rest.task.SubmitTaskRequest request);
+    }
     interface OrdinaryLance extends TaskAdmissionAuthority {
         TaskAdmissionProof verifyOrdinaryLance(TaskAdmissionSealRequest seal,ByteString approval);
         OrdinaryLanceOriginal originalOrdinaryLance(org.pangrova.protocol.rest.task.SubmitTaskRequest request);

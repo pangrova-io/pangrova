@@ -15,6 +15,7 @@ mod iceberg_seed;
 mod ordinary_native;
 mod private_materialization_native;
 mod paimon;
+mod lance_quality;
 mod lance_blob_reader;
 mod lance_official_btree;
 mod lance_read_control;
@@ -487,6 +488,10 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
         match &record.value {
             SourceRelativeValue::Source(SourceCell::LanceBlobReadControl(v))=>self.check_lance_read_control(record.revision,v)?,
             SourceRelativeValue::Source(SourceCell::LanceBlobReader(cell))=>{self.check_lance_blob_reader(record.revision,cell)?}
+            SourceRelativeValue::Source(SourceCell::LanceQualityReader(cell)) => self.check_lance_quality_reader(record.revision,cell)?,
+            SourceRelativeValue::Source(SourceCell::PaimonQualityReader(cell)) => {
+                self.check_paimon_quality_reader(record.revision, cell)?
+            }
             SourceRelativeValue::Source(SourceCell::LanceOfficialBtree(cell)) => self.check_lance_official_btree(record.revision,cell)?,
             SourceRelativeValue::Source(SourceCell::PaimonReader(cell)) => {
                 self.check_paimon_reader(record.revision, cell)?

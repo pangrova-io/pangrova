@@ -17,6 +17,9 @@ public record SelectedTableRead(String tenant, String principal, long authorizat
     /** Only the issuing host can revalidate such a selection against its original admitted query. */
     public interface QueryPin { String queryId(); }
 
+    /** A typed planning hint for an admitted, exact quality child, not a data grant. */
+    public interface QualityQueryPin extends QueryPin {}
+
     public SelectedTableRead(String tenant, String principal, long authorizationRevision, SourceCatalogDeployment deployment,
             QualifiedTableName name, TableIdentity identity, long headRevision, long snapshot, String headSha256,
             MetadataReceipt metadata) {

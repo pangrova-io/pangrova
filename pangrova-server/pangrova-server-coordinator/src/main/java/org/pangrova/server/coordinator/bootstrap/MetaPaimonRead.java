@@ -38,7 +38,6 @@ final class MetaPaimonRead {
     private final Map<ConnectorQueryAuthority, Map<PaimonQueryReaderClient.Request, PaimonQueryReaderClient.Pin>> pins =
             new java.util.WeakHashMap<>();
     private volatile Function<String, QueryStateMachine> queryStates;
-
     private volatile java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> logicalQualification;
 
     synchronized void bindLogicalQualification(java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> original) {
@@ -55,8 +54,59 @@ final class MetaPaimonRead {
         queryStates = java.util.Objects.requireNonNull(states);
     }
 
-    private record Issued(ConnectorQueryAuthority owner, PaimonQueryReaderClient.Pin pin, boolean currentMutation) implements SelectedTableRead.QueryPin {
-        @Override public String queryId() { return owner.queryId(); }
+    private sealed interface Held extends SelectedTableRead.QueryPin permits Issued, QualityIssued {
+        ConnectorQueryAuthority owner();
+        @Override default String queryId() { return owner().queryId(); }
+    }
+
+    private record Issued(ConnectorQueryAuthority owner, PaimonQueryReaderClient.Pin pin, boolean currentMutation) implements Held {}
+
+    private record QualityIssued(ConnectorQueryAuthority owner,
+            org.pangrova.metastore.client.PaimonQualityReaderClient.Pin pin,
+            org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.ManualSelection proof) implements Held, SelectedTableRead.QualityQueryPin {}
+
+    private Optional<org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.ManualSelection> quality(
+            ConnectorQueryAuthority owner) {
+        var states = queryStates;
+        var child = states == null ? null : states.apply(owner.queryId());
+        if (child == null || child.connectorAuthority() != owner || owner.isClosed()) throw denied();
+        return MetaQualityRead.current(child, states);
+    }
+
+    private QualityIssued issueQuality(MetaPaimonTables.Selection target, ConnectorQueryAuthority owner, Schema row,
+            long version, org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.ManualSelection proof) {
+        var access = target.access();
+        var rule = proof.request();
+        if (!proof.child().executionId().equals(owner.queryId()) || version <= 0
+                || !rule.tableId().equals(row.uuid()) || !rule.catalog().equals(row.catalog())
+                || !rule.schema().equals(row.schema()) || !rule.table().equals(row.table())) throw denied();
+        var actor = MetaQueryOwner.from(access.runtime()).requireOwner(proof.parent(), proof.parent().executionId(), access.deadline());
+        var original = new PaimonQueryReaderClient.Request(actor, proof.acceptanceSha256(), access.principal(), access.tenant(),
+                access.revision(), row.catalog(), row.incarnation(), row.catalogRevision(), row.schema(), row.table(), row.uuid(), version);
+        var request = new org.pangrova.metastore.client.PaimonQualityReaderClient.Request(original, owner.queryId(),
+                proof.child().fencingToken(), rule.ruleId(), proof.ruleRevision(),
+                rule.type() == org.pangrova.governance.api.enums.QualityQueryType.COUNTS
+                    ? org.pangrova.metastore.client.PaimonQualityReaderClient.Stage.COUNTS
+                    : org.pangrova.metastore.client.PaimonQualityReaderClient.Stage.SAMPLES,
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(rule.expression()), proof.writeCommitFingerprint());
+        var pin = access.runtime().paimonCatalog().qualityReaders().acquire(request, access.deadline(), access.workflow());
+        if (!quality(owner).orElseThrow(MetaPaimonRead::denied).equals(proof)) throw denied();
+        return new QualityIssued(owner, pin, proof);
+    }
+
+    private static Schema foreground(Access access, Held held) {
+        var client=access.runtime().paimonCatalog();
+        return held instanceof QualityIssued quality
+                ? client.qualityForeground(quality.pin(),access.deadline(),access.workflow())
+                : client.foreground(((Issued) held).pin(),access.deadline(),access.workflow());
+    }
+
+    private static org.pangrova.metastore.client.PaimonPublicationReader.Original original(
+            Access access, Held held, Schema row) {
+        var client=access.runtime().paimonCatalog();
+        return held instanceof QualityIssued quality
+                ? client.qualityForegroundOriginal(quality.pin(),row,access.deadline(),access.workflow())
+                : client.foregroundOriginal(((Issued) held).pin(),row,access.deadline(),access.workflow());
     }
 
     private QueryStateMachine state(Access access, ConnectorQueryAuthority owner) {
@@ -88,8 +138,16 @@ final class MetaPaimonRead {
         return new Issued(owner, pin, currentMutation);
     }
 
-    private Issued issued(Access access, SelectedTableRead selection) {
+    private Held issued(Access access, SelectedTableRead selection) {
         var opaque = selection.queryPin().orElseThrow(MetaPaimonRead::denied);
+        if (opaque instanceof QualityIssued held) {
+            var proof = quality(held.owner()).orElseThrow(MetaPaimonRead::denied);
+            var request = held.pin().request().original();
+            if (!proof.equals(held.proof()) || !proof.acceptanceSha256().equals(request.acceptance())
+                    || !request.actor().equals(access.principal()) || !request.tenant().equals(access.tenant())
+                    || request.authorizationRevision() != access.revision() || request.snapshot() != selection.snapshot()) throw denied();
+            return held;
+        }
         if (!(opaque instanceof Issued original)) throw denied();
         var state = state(access, original.owner());
         var request = original.pin().request();
@@ -98,6 +156,11 @@ final class MetaPaimonRead {
                 || !request.actor().equals(access.principal()) || !request.tenant().equals(access.tenant())
                 || request.authorizationRevision() != access.revision() || request.snapshot() != selection.snapshot()) throw denied();
         return original;
+    }
+
+    Optional<org.pangrova.metastore.client.PaimonQualityReaderClient.Pin> qualityPin(Access access, SelectedTableRead selection) {
+        var held = issued(access, selection);
+        return held instanceof QualityIssued quality ? Optional.of(quality.pin()) : Optional.empty();
     }
 
     /** A write may borrow only a positive pin already obtained by its own foreground planning operation. */
@@ -145,7 +208,7 @@ final class MetaPaimonRead {
         var access = target.access();
         if (!access.tenant().equals(expected.tenant()) || !access.principal().equals(expected.principal())
                 || access.revision() != expected.authorizationRevision()) throw denied();
-        var row = access.runtime().paimonCatalog().foreground(issued(access, expected).pin(), access.deadline(), access.workflow());
+        var row = foreground(access, issued(access, expected));
         target.requireCurrent();
         if (!expected.deployment().incarnation().equals(row.incarnation())
                 || expected.deployment().revision() != row.catalogRevision()
@@ -199,9 +262,11 @@ final class MetaPaimonRead {
         long version = snapshot.orElse(row.parentSnapshot());
         if (version <= 0 || version > row.parentSnapshot()) throw new SecurityException("No exact accepted Paimon snapshot");
         var lifetime = owner.orElseThrow();
-        var held = issue(target,lifetime,row,version,snapshot.isEmpty()
-                && MetaPaimonMutationPolicy.currentTarget(state(access,lifetime).getSql(),key,access,session.orElseThrow()));
-        var pinned = access.runtime().paimonCatalog().foreground(held.pin(), access.deadline(), access.workflow());
+        var manual = quality(lifetime);
+        Held held = manual.isPresent() ? issueQuality(target, lifetime, row, version, manual.orElseThrow())
+                : issue(target, lifetime, row, version, snapshot.isEmpty()
+                        && MetaPaimonMutationPolicy.currentTarget(state(access,lifetime).getSql(),key,access,session.orElseThrow()));
+        var pinned = foreground(access, held);
         return bind(catalogs, target, pinned, held);
     }
 
@@ -230,14 +295,15 @@ final class MetaPaimonRead {
         return bind(catalogs, target, current(target, expected), issued(access, expected));
     }
 
-    private Selection bind(CoordinatorMetaCatalogAuthority catalogs, MetaPaimonTables.Selection target, Schema row, Issued held) {
+    private Selection bind(CoordinatorMetaCatalogAuthority catalogs, MetaPaimonTables.Selection target, Schema row, Held held) {
         var access = target.access();
         var key = target.target();
         var properties = new MetaPaimonTables(catalogs, projection, secrets, plugins).resolved(target);
         var schema = PaimonSchema.installed(plugins, format -> PaimonSchema.restore(format, properties, row));
         var parent = parent(target, schema, row, held);
         var binding = PaimonSchema.installed(plugins, format ->
-                held.currentMutation() ? format.mutationMetadata(parent.publication(),schema.seed())
+                held instanceof Issued original && original.currentMutation()
+                        ? format.mutationMetadata(parent.publication(),schema.seed())
                         : format.metadataSelection(parent.publication(), schema.seed()));
         var observation = new PaimonRetainedPublication.ObservedMetadata(parent.publication(), binding);
         var metadata = schemaReceipt(parent, schema, row);
@@ -257,9 +323,9 @@ final class MetaPaimonRead {
         }
     }
 
-    private static MetaPaimonParent parent(MetaPaimonTables.Selection target, PaimonSchema schema, Schema row, Issued held) {
+    private static MetaPaimonParent parent(MetaPaimonTables.Selection target, PaimonSchema schema, Schema row, Held held) {
         var access = target.access();
-        var original = access.runtime().paimonCatalog().foregroundOriginal(held.pin(), row, access.deadline(), access.workflow());
+        var original = original(access, held, row);
         return new MetaPaimonParent(original.bind(row.published().orElseThrow().bind(schema.root())),
                 original.members());
     }
@@ -275,7 +341,8 @@ final class MetaPaimonRead {
         var row = current(target, expected);
         var properties = new MetaPaimonTables(catalogs, projection, secrets, plugins).resolved(target);
         // The Meta RPC and its callbacks belong to the host, never the SDK plugin class loader.
-        var original = access.runtime().paimonCatalog().foregroundOriginal(issued(access, expected).pin(), row, access.deadline(), access.workflow());
+        var held=issued(access,expected);
+        var original = original(access, held, row);
         var host = ConnectorServiceLease.captureHostContext();
         var requireOriginal = host.callback(() -> current(target, expected));
         var checkpoint = host.callback(target::requireCurrent);
@@ -287,7 +354,7 @@ final class MetaPaimonRead {
             var descriptor = target.descriptor();
             var declaration = new SourceCatalogDeclaration(schema.root().deployment(), descriptor.provider(),
                     descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract());
-            return MetaPaimonForegroundMembers.inspect(format,parent,selected,declaration,properties,schema.seed(),true,
+            return MetaPaimonForegroundMembers.inspect(format,parent,selected,declaration,properties,schema.seed(),held instanceof Issued,
                     source->host.call(()->logicalQualification!=null && logicalQualification.test(source)),requireOriginal,checkpoint);
         });
         requireOriginal.run();

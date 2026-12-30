@@ -273,6 +273,8 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_PAIMON_READER = 99;
   SOURCE_INTENT_KIND_LANCE_PROTECTED_READ = 100;
   SOURCE_INTENT_KIND_LANCE_BLOB_READER = 101;
+  SOURCE_INTENT_KIND_PAIMON_QUALITY_READER = 105;
+  SOURCE_INTENT_KIND_LANCE_QUALITY_READER = 106;
   SOURCE_INTENT_KIND_LANCE_OFFICIAL_BTREE = 107;
   SOURCE_INTENT_KIND_LANCE_BLOB_READ_CONTROL = 102;
   SOURCE_INTENT_KIND_MATERIALIZATION_INTERVAL_PREPARATION = 103;
@@ -343,6 +345,8 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope paimon_reader = 79;
     IntentEnvelope lance_protected_read = 80;
     IntentEnvelope lance_blob_reader = 81;
+    IntentEnvelope paimon_quality_reader = 85;
+    IntentEnvelope lance_quality_reader = 86;
     IntentEnvelope lance_official_btree = 87;
     IntentEnvelope lance_blob_read_control = 82;
     IntentEnvelope materialization_interval_preparation = 83;
@@ -757,6 +761,8 @@ message SourceAuthorityMutationReceipt {
     bytes native_origin_observation_sha256 = 82;
     bytes lance_protected_read_sha256 = 83;
     bytes lance_blob_reader_sha256 = 84;
+    bytes paimon_quality_reader_sha256 = 88;
+    bytes lance_quality_reader_sha256 = 89;
     bytes lance_official_btree_sha256 = 90;
     bytes lance_blob_read_control_sha256 = 85;
     bytes materialization_interval_preparation_sha256 = 86;
@@ -1395,6 +1401,7 @@ message ManagedPaimonSchemaQuery {
   // Exact authorized private producer query; no ordinary read authority.
   string private_issuer_query_id = 10;
   string private_dataset_create_query_id = 11; // Original pre-enrolled CREATE DATASET owner only.
+  ManagedPaimonQueryReader quality_reader = 12; // Original borrowed quality child pin, never an ordinary read.
 }
 
 // Each continuation pins its original table, authorization and published reference.
@@ -3164,6 +3171,14 @@ message ReadLanceDeclarationRequest {
   LanceBlobVersionAuditQuery original_blob_version_audit = 23;
   LanceScalarPlanSelection ordinary_scalar_selection = 24;
   optional bytes original_oss_btree_ddl = 25; // Exact signed original CREATE, current source version, table and fingerprint only.
+  LanceQualitySelection quality_selection = 26;
+}
+message LanceQualitySelection {
+  bytes canonical_intent = 1;
+  uint64 pin_revision = 2;
+  bytes pin_sha256 = 3;
+  bytes original_preflight = 4;
+  LanceScalarPreplanWorker worker_preplan = 5;
 }
 message LanceScalarPlanSelection {
   string query_id = 1;
@@ -3336,6 +3351,7 @@ message LanceDeclarationObservation {
   LanceScalarPlanningEvidence ordinary_scalar_plan = 28;
   LanceBlobCustodyCounts blob_custody_counts = 24; // Exclusive business projection: no object receipts or declaration.
   bytes original_oss_btree_data_sha256 = 30; // Original full immutable DATA membership, not an index publication.
+  bytes original_quality_pin_sha256 = 31;
 }
 message LanceBlobCustodyCounts {
   uint64 declared_revision = 1;

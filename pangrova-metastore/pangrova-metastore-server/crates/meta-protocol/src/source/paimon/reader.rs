@@ -148,7 +148,7 @@ impl Pin {
         Ok(())
     }
 
-    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let value = Self {
             intent: ReaderIntent::read(r)?, head_revision: r.u64()?,
             reference: PaimonReferenceRevision(r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?),

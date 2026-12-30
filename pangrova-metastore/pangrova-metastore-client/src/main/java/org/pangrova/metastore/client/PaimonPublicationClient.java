@@ -192,6 +192,14 @@ public final class PaimonPublicationClient {
             out.write(digestBytes(source.commitFingerprint()));
             out.writeLong(permit.ruleRevision());
             out.writeLong(parent.parentSnapshot());
+            if(permit.proof().isPresent()) {
+                var proof=permit.proof().orElseThrow();
+                out.writeByte(0); // distinct optional measured original gate, legacy bytes unchanged
+                out.write(digestBytes(proof.eventSha256()));
+                out.writeLong(proof.appliedRevision());
+                out.write(digestBytes(proof.contentSha256()));
+                out.write(digestBytes(proof.sourceSha256()));
+            }
             if (mutationFragment!=null) {out.writeByte(0xff);mutationFragment.writeTo(out);}
             out.writeByte(action);
             fields.write(out);

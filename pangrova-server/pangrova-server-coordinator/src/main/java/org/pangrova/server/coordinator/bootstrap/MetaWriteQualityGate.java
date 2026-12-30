@@ -306,15 +306,40 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
             if (session instanceof MetaScheduledMaterializationRun) {
                 throw new SecurityException("Scheduled refresh cannot bypass an active original quality rule");
             }
-            if (approval instanceof MetaPaimonInsert.Selected) {
-                throw new SecurityException("Paimon INSERT cannot cross an active quality rule");
+            if (privateWriter != null) {
+                throw new SecurityException("Private first writer cannot borrow a published quality rule");
             }
             var measured = new MetaWriteQualityResults(original, roster, objects.orElseThrow(), current);
             try {
-                if (intent.fragments().size() != 1) throw new SecurityException("Missing elected INSERT receipt");
+                byte[] rejectedOriginal;
+                if (approval instanceof MetaPaimonInsert.Selected selected) {
+                    selected.requireJournal(intent);
+                    rejectedOriginal = MetaWriteQualityResults.electedRoster(intent.fragments());
+                } else if (approval instanceof LanceApproval) {
+                    rejectedOriginal = MetaWriteQualityResults.electedRoster(intent.fragments());
+                } else {
+                    if (intent.fragments().size() != 1) throw new SecurityException("Missing elected INSERT receipt");
+                    rejectedOriginal=intent.fragments().get(0);
+                }
+                boolean needsAppendMeasurement = approval instanceof MetaPaimonInsert.Selected
+                        && intent.fragments().stream().anyMatch(fragment -> !org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.isEnvelope(fragment));
+                if (approval instanceof LanceApproval selected) {
+                    // The verified ordinary roster supplies the actual number of new rows.
+                    // A zero-output attempt does not need a synthetic input measurement.
+                    needsAppendMeasurement=MetaLanceWinners.require(runtime,selected,intent).publication().winners().stream()
+                            .anyMatch(w->w.rows()>0);
+                }
                 proof = Optional.of(measured.evaluate(issuer, (SqlSessionAdmission) session, input, requireRunner(runner),
-                        intent.fragments().get(0), rejected -> MetaRejectedInsert.bind(state, original,
-                                intent, approval, currentGrant, rejected)));
+                        rejectedOriginal, needsAppendMeasurement,
+                        rejected -> {
+                            if (approval instanceof MetaPaimonInsert.Selected selected) {
+                                selected.bindRejectedCleanup(state,original,intent,currentGrant,current);
+                            } else if (approval instanceof LanceApproval selected) {
+                                MetaLanceInsert.bindRejectedOrdinary(runtime,selected,state,original,intent,currentGrant,current);
+                            } else {
+                                MetaRejectedInsert.bind(state, original,intent,approval,currentGrant,rejected);
+                            }
+                        }));
             } catch (IOException failure) {
                 throw new UncheckedIOException("Write measurement publication not confirmed", failure);
             }

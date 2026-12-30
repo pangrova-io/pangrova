@@ -60,6 +60,7 @@ pub(in crate::source) fn verified_target(
     Ok((!selected.exhausted).then_some(VerifiedTableRoot {
         catalog_revision: c.revision,
         lance: None,
+        paimon: None,
         root_sha256,
     }))
 }

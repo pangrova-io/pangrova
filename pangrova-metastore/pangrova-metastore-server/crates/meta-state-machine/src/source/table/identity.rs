@@ -10,6 +10,7 @@ pub(in crate::source) struct VerifiedTableRoot {
     pub catalog_revision: u64,
     pub root_sha256: [u8; 32],
     pub lance: Option<Box<published::SourceIdentity>>,
+    pub paimon: Option<Box<meta_protocol::managed::iceberg::ManagedPaimonSchemaRead>>,
 }
 
 pub(in crate::source) fn binding(
@@ -146,6 +147,7 @@ fn lookup(
             catalog_revision,
             root_sha256,
             lance,
+            paimon: None,
         },
     )))
 }

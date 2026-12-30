@@ -457,6 +457,19 @@ public final class ReadTaskApproval {
         }));
     }
 
+    public static ByteString paimonQualityRead(PaimonCatalogClient.Schema row, TaskRequest task,
+            java.util.List<Integer> ordinals, PaimonQualityReaderClient.Pin pin) {
+        var original=pin.request().original();
+        if(!row.uuid().equals(original.uuid()) || row.parentSnapshot()!=original.snapshot()
+                || !row.actor().equals(original.actor()) || !row.tenant().equals(original.tenant())
+                || !task.getAttempt().getQueryOrJobId().equals(pin.request().childExecution())) {
+            throw new SecurityException("Wrong original Paimon quality task");
+        }
+        var prefix=org.pangrova.protocol.catalog.PaimonQualityTaskContract.prefix(task,pin.request().stageTag(),
+                pin.request().expressionSha256(),ByteString.copyFrom(pin.request().body()),pin.revision(),pin.sha256());
+        return paimonReadBody(row,task,ordinals,prefix);
+    }
+
     private static void requirePaimonRow(PaimonCatalogClient.Schema row,TaskRequest task) {
         var head = row.published().orElseThrow();
         var split = task.getSplits(0);
@@ -652,6 +665,7 @@ public final class ReadTaskApproval {
                         && !selection.startsWith(SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.DATASET_BLOB_FLIGHT_PREFIX)
+                        && !selection.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER)
                         && !selection.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
@@ -729,6 +743,7 @@ public final class ReadTaskApproval {
     }
 
     private static String domain(ByteString selection) {
+        if(selection.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER))return "pangrova.lance-quality-task.v1";
         if(selection.startsWith(SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX))return "pangrova.lance-ordinary-scalar-task.v1";
         if(selection.startsWith(SubmitTaskRequest.DATASET_BLOB_FLIGHT_PREFIX))return "pangrova.dataset-blob-flight-task.v1";
         if(selection.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX))return "pangrova.protected-lance-read-task.v1";
@@ -746,6 +761,7 @@ public final class ReadTaskApproval {
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) return "pangrova.iceberg-cdc-task.v1";
         if (selection.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)) return "pangrova.realtime-event-task.v1";
         if (selection.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)) return "pangrova.paimon-logical-read-task.v1";
+        if (selection.startsWith(org.pangrova.protocol.catalog.PaimonQualityTaskContract.MARKER)) return "pangrova.paimon-quality-task.v1";
         if (org.pangrova.protocol.catalog.PaimonReadTaskContract.isRoster(selection)) return "pangrova.paimon-read-roster.v2";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) return "pangrova.paimon-read-task.v1";
         if (selection.startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MERGE_MARKER)) return "pangrova.paimon-ordered-merge.v1";

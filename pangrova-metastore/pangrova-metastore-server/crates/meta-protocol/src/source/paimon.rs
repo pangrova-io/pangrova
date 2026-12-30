@@ -6,6 +6,7 @@ pub mod logical_reader;
 pub mod mutation;
 pub mod publication;
 pub mod reader;
+pub mod quality_reader;
 use super::{
     acl::TableIdentity,
     publication::{native_name_index_key, source_head_identity_key, DdlExecutionOwner},
@@ -32,6 +33,7 @@ pub const MAX_INITIAL_SCHEMA: usize = 48 * 1024;
 pub struct PaimonReadTarget {
     /// Exact foreground logical bucket sizes, absent on physical reads.
     pub logical_groups: Option<Vec<u16>>,
+    pub quality: Option<Box<quality_reader::Task>>,
     pub authorization_revision: u64,
     pub catalog: String,
     pub incarnation: String,

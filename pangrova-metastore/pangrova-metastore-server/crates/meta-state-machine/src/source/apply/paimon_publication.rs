@@ -86,7 +86,7 @@ pub(in crate::source) fn authorize(
         || parent.authorization_revision != scope.authorization_revision
         || parent.declaration.uuid != t.table_uuid
         || roster.rule_revision != intent.rule_revision
-        || !roster.rows.is_empty()
+        || !selected.permits_quality_commit(route,q,intent.rule_revision,intent.quality.as_ref(),now,provider)?
         || selected.exhausted
     {
         return Ok(None);
@@ -141,7 +141,7 @@ pub(in crate::source) fn closure(
         return Ok(false);
     };
     let same = |v: &Cell| {
-        v.original.query == intent.query && v.original.rule_revision == intent.rule_revision
+        v.original.query == intent.query && v.original.rule_revision == intent.rule_revision && v.original.quality == intent.quality
             && v.original.mutation_fragment==intent.mutation_fragment
     };
     let mut digest = Sha256::new();
