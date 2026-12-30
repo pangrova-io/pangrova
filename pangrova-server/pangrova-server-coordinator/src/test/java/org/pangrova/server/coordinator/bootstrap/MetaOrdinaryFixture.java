@@ -121,6 +121,12 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
 
     private MetaOrdinaryFixture(Fleet fleet, boolean owner,
             CoordinatorBootstrapConfig.TransportConfig transport, int httpPort) throws Exception {
+        this(fleet, owner, transport, httpPort, ignored -> {});
+    }
+
+    private MetaOrdinaryFixture(Fleet fleet, boolean owner,
+            CoordinatorBootstrapConfig.TransportConfig transport, int httpPort,
+            java.util.function.Consumer<CoordinatorBootstrap> preStart) throws Exception {
         this.fleet = fleet;
         this.owner = owner;
         this.transport = Objects.requireNonNull(transport, "transport");
@@ -131,7 +137,7 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
                 CoordinatorBootstrapConfig.QueryConfig.defaults(), transport,
                 CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
                 SignedOidcCoordinatorTestBase.oauth(fleet.issuer.uri(), "pangrova", fleet.peerKey), null);
-        coordinator = fleet.authority.start(config);
+        coordinator = fleet.authority.start(config, ignored -> {}, preStart);
     }
 
     CoordinatorBootstrap host() { return coordinator; }
@@ -414,11 +420,16 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
 
     /** Same fleet, same real Worker identity, new Coordinator with the preconfigured private listener. */
     MetaOrdinaryFixture replaceForNativeTransport(CoordinatorBootstrapConfig.TransportConfig selected) throws Exception {
+        return replaceForNativeTransport(selected, ignored -> {});
+    }
+
+    MetaOrdinaryFixture replaceForNativeTransport(CoordinatorBootstrapConfig.TransportConfig selected,
+            java.util.function.Consumer<CoordinatorBootstrap> preStart) throws Exception {
         if (selected.fileCustodyPeerRoster().isEmpty()) throw new IllegalArgumentException("Missing real custody roster");
         int originalPort = httpPort();
         if (originalPort <= 0) throw new IllegalStateException("Original Coordinator has no live HTTP port");
         if (coordinator.isStarted()) coordinator.shutdown();
-        var replacement = new MetaOrdinaryFixture(fleet, false, selected, originalPort);
+        var replacement = new MetaOrdinaryFixture(fleet, false, selected, originalPort, preStart);
         if (replacement.httpPort() != originalPort) {
             replacement.close();
             throw new IllegalStateException("Replacement did not bind the original Worker callback URL");

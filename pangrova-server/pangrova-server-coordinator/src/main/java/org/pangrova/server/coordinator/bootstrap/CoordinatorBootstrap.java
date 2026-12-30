@@ -269,6 +269,16 @@ public final class CoordinatorBootstrap {
         nativeProofReadLocation = java.util.Objects.requireNonNull(location);
     }
 
+    private MetaLancePublication.PrepareTransport nativePrepareTransport;
+
+    /** Package-local embedding seam; never a runtime configuration or authorization override. */
+    void configureNativePrepareTransport(MetaLancePublication.PrepareTransport transport) {
+        if (!lifecycle.canConfigureStartup() || nativePrepareTransport != null) {
+            throw new IllegalStateException("Original Native transport must be selected once before startup");
+        }
+        nativePrepareTransport = java.util.Objects.requireNonNull(transport);
+    }
+
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config) {
         this(config, null);
     }
@@ -584,8 +594,11 @@ public final class CoordinatorBootstrap {
         if (compactionDeployment != null) {
             query.prepareQualifiedCompactionRecovery();
         }
-        metaRuntime.attachLancePublication(new MetaLancePublication(metaRuntime, query.workerManager(),
-                () -> new org.pangrova.coordinator.metadata.NativeDatasetControlClient(config.internalAuthSecret())));
+        java.util.function.Supplier<org.pangrova.coordinator.metadata.NativeDatasetControlClient> nativeControls =
+                () -> new org.pangrova.coordinator.metadata.NativeDatasetControlClient(config.internalAuthSecret());
+        metaRuntime.attachLancePublication(nativePrepareTransport == null
+                ? new MetaLancePublication(metaRuntime, query.workerManager(), nativeControls)
+                : new MetaLancePublication(metaRuntime, query.workerManager(), nativeControls, nativePrepareTransport));
         http = buildHttpBootstrap();
         int boundPort = http.bind();
         metaRuntime.attachWorkerManager(query.workerManager());

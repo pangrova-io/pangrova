@@ -45,11 +45,23 @@ final class MetaLancePublication implements OrdinaryFileCustodyExchange.Publicat
     private final CoordinatorMetaRuntime runtime;
     private final WorkerManager workers;
     private volatile OrdinaryFileDeployment.Roster roster;
+    @FunctionalInterface
+    interface PrepareTransport {
+        void send(OrdinaryPublicationDispatch dispatch, NativeDatasetControlClient client);
+    }
+
     private final Supplier<NativeDatasetControlClient> controls;
+    private final PrepareTransport prepareTransport;
     private final ConcurrentMap<String, Pending> active = new ConcurrentHashMap<>();
 
     MetaLancePublication(CoordinatorMetaRuntime runtime, WorkerManager workers,
             Supplier<NativeDatasetControlClient> controls) {
+        this(runtime, workers, controls, OrdinaryPublicationDispatch::send);
+    }
+
+    MetaLancePublication(CoordinatorMetaRuntime runtime, WorkerManager workers,
+            Supplier<NativeDatasetControlClient> controls, PrepareTransport prepareTransport) {
+        this.prepareTransport = Objects.requireNonNull(prepareTransport);
         this.runtime = Objects.requireNonNull(runtime);
         this.workers = Objects.requireNonNull(workers);
         this.controls = Objects.requireNonNull(controls);
@@ -104,7 +116,7 @@ final class MetaLancePublication implements OrdinaryFileCustodyExchange.Publicat
         try (var client = controls.get()) {
             pending.requireCurrent();
             try {
-                dispatch.send(client);
+                prepareTransport.send(dispatch, client);
             } catch (NativeDatasetControlRpcException uncertain) {
                 // A lost marker cannot revoke the sealed pair. Never issue a second Native command.
                 if (pending.sealed == null) throw uncertain;

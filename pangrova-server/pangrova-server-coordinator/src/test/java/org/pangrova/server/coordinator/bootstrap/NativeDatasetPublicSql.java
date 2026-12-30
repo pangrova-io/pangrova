@@ -87,6 +87,14 @@ final class NativeDatasetPublicSql implements AutoCloseable {
     }
 
     String command(String sql, String key) throws Exception {
+        return command(sql, key, false);
+    }
+
+    String expectFailed(String sql, String key) throws Exception {
+        return command(sql, key, true);
+    }
+
+    private String command(String sql, String key, boolean expectFailure) throws Exception {
         var result =
                 post(
                         "/v1/query/submit",
@@ -104,8 +112,12 @@ final class NativeDatasetPublicSql implements AutoCloseable {
                             QueryStatusResponse.class);
             if (!id.equals(next.queryId())) throw new IOException("Query owner changed");
             var state = QueryLifecycleState.require(next.state());
-            if (state == QueryLifecycleState.FINISHED && Boolean.TRUE.equals(next.drained()))
+            if (state == QueryLifecycleState.FAILED && expectFailure) return id;
+            if (state == QueryLifecycleState.FINISHED && Boolean.TRUE.equals(next.drained())) {
+                if (expectFailure)
+                    throw new AssertionError("Unsealed Native PREPARE unexpectedly published");
                 return id;
+            }
             if (state.unsuccessful())
                 throw new IOException("Original SQL " + id + " ended " + state);
             TimeUnit.MILLISECONDS.sleep(80);

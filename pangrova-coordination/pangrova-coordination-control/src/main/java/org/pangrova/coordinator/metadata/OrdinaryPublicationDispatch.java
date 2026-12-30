@@ -81,6 +81,9 @@ public final class OrdinaryPublicationDispatch {
                 .setOrdinaryTargetWorkerId(worker.workerId());
     }
 
+    // Immutable, package-only view; no invocation creation or change of target.
+    PrepareDistributedWriteRequest issuedRequest() { return request; }
+
     public SourcePrepareInvocation invocation() { return invocation; }
 
     /** Send only after durable issuance of this exact request. The Worker returns a receipt-only marker. */

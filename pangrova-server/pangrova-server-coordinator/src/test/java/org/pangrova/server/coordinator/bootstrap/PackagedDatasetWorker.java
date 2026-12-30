@@ -49,7 +49,8 @@ final class PackagedDatasetWorker implements AutoCloseable {
         this.first = first;
     }
 
-    static PackagedDatasetWorker start(Path parent) throws Exception {
+    static PackagedDatasetWorker start(Path parent, MetaLancePublication.PrepareTransport prepare)
+            throws Exception {
         // Reject absent or mismatched packaged jars/JNI before creating any enrollment.
         var artifacts = PackagedRuntimeArtifacts.fromRequiredProperties();
         var dir =
@@ -69,7 +70,7 @@ final class PackagedDatasetWorker implements AutoCloseable {
         }
         var result = new PackagedDatasetWorker(dir, tls, first);
         try {
-            result.launch(artifacts);
+            result.launch(artifacts, prepare);
             return result;
         } catch (Exception | Error failure) {
             try {
@@ -81,7 +82,9 @@ final class PackagedDatasetWorker implements AutoCloseable {
         }
     }
 
-    private void launch(PackagedRuntimeArtifacts artifacts) throws Exception {
+    private void launch(
+            PackagedRuntimeArtifacts artifacts, MetaLancePublication.PrepareTransport prepare)
+            throws Exception {
         if (first.runtime().ordinaryLanceEnrolled() || first.configuredRoster().isPresent()) {
             throw new IllegalStateException(
                     "Native writes were available before any real worker enrollment");
@@ -233,7 +236,9 @@ final class PackagedDatasetWorker implements AutoCloseable {
                                 address.getHostAddress()),
                         Optional.of(rosterPath));
         int http = first.httpPort();
-        live = first.replaceForNativeTransport(transport);
+        live =
+                first.replaceForNativeTransport(
+                        transport, host -> host.configureNativePrepareTransport(prepare));
         if (live.httpPort() != http)
             throw new IOException("Worker callback address changed across handoff");
         worker =

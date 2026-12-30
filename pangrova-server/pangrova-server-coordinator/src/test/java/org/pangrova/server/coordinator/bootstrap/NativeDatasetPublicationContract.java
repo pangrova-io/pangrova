@@ -128,6 +128,7 @@ public final class NativeDatasetPublicationContract {
             var endpoint =
                     URI.create("http://" + server.getHost() + ":" + server.getMappedPort(9000));
             var bucket = "dataset-" + UUID.randomUUID();
+            var transport = new CheckedPrepareTransport();
             try (var store =
                             S3Client.builder()
                                     .endpointOverride(endpoint)
@@ -140,7 +141,7 @@ public final class NativeDatasetPublicationContract {
                                                     .pathStyleAccessEnabled(true)
                                                     .build())
                                     .build();
-                    var original = PackagedDatasetWorker.start(dir);
+                    var original = PackagedDatasetWorker.start(dir, transport);
                     var meta =
                             NativeCatalogFixtures.open(
                                     dir.resolve("native"),
@@ -192,6 +193,7 @@ public final class NativeDatasetPublicationContract {
                 assertThat(declaration.observed().schema().toByteArray())
                         .containsExactly(NativeDatasetMetaSchemaCheck.fingerprint(dir));
                 assertThat(inventory(store, bucket)).isEmpty();
+                transport.storage = () -> inventory(store, bucket);
                 var first =
                         write(
                                 original,
@@ -220,6 +222,31 @@ public final class NativeDatasetPublicationContract {
                     assertThat(next.data()).containsAll(first.data());
                     first.verifyOriginals(store, bucket);
                 }
+                assertThat(transport.missingOwners.get())
+                        .isEqualTo(args[1].equals("append") ? 2 : 1);
+                assertThat(transport.sent.size()).isEqualTo(transport.missingOwners.get());
+                var originalHead = read(original.live(), descriptor);
+                // New idempotency key: the issued request cannot inherit a prior valid publication.
+                transport.malformed.set(true);
+                var failed =
+                        sql.expectFailed(
+                                "INSERT INTO lake.db.docs VALUES (71)",
+                                UUID.randomUUID().toString());
+                assertThat(transport.rejectedExecution.get()).isEqualTo(failed);
+                assertThat(transport.sent).doesNotContainKey(failed);
+                assertThat(transport.duplicateIssues.get()).isZero();
+                assertThat(transport.issued.size()).isEqualTo(transport.sent.size() + 1);
+                assertThat(read(original.live(), descriptor)).isEqualTo(originalHead);
+                assertThat(
+                                meta.host()
+                                        .runningQuery()
+                                        .originalPublisher()
+                                        .historicalLanceSidecars(
+                                                meta.runtime(),
+                                                originalHead.name(),
+                                                originalHead.observed(),
+                                                failed))
+                        .isEmpty();
                 var lastInventory = inventory(store, bucket);
                 sql.close();
                 meta.close();
@@ -228,6 +255,58 @@ public final class NativeDatasetPublicationContract {
                 first.verifyOriginals(store, bucket);
                 assertThat(inventory(store, bucket)).isEqualTo(lastInventory);
             }
+        }
+    }
+
+    /**
+     * The fixture selects only its transport, not the issued request, endpoint, original
+     * publication permit, Worker, credentials, or immutable object provider.
+     */
+    private static final class CheckedPrepareTransport
+            implements MetaLancePublication.PrepareTransport {
+        final java.util.concurrent.ConcurrentMap<String, String> issued =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        final java.util.concurrent.ConcurrentMap<String, String> sent =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        final java.util.concurrent.atomic.AtomicInteger duplicateIssues =
+                new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger missingOwners =
+                new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean malformed =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.concurrent.atomic.AtomicReference<String> rejectedExecution =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        volatile java.util.function.Supplier<Set<String>> storage;
+
+        @Override
+        public void send(
+                org.pangrova.coordinator.metadata.OrdinaryPublicationDispatch dispatch,
+                NativeDatasetControlClient client) {
+            var issue = dispatch.invocation();
+            if (issued.putIfAbsent(issue.executionId(), issue.invocationId()) != null) {
+                duplicateIssues.incrementAndGet();
+                throw new AssertionError("Original physical PREPARE cannot be reissued");
+            }
+            var before = storage.get();
+            if (malformed.get()) {
+                if (!rejectedExecution.compareAndSet(null, issue.executionId()))
+                    throw new AssertionError("Repeated failed issuance");
+                try {
+                    org.pangrova.coordinator.metadata.IssuedDatasetPrepareFault
+                            .unsealedMalformedReply(dispatch);
+                    throw new AssertionError("Malformed Native marker was accepted");
+                } catch (IllegalArgumentException invalid) {
+                    assertThat(invalid).hasMessage("Ordinary worker marker is malformed");
+                    assertThat(storage.get()).isEqualTo(before);
+                    throw invalid;
+                }
+            }
+            org.pangrova.coordinator.metadata.IssuedDatasetPrepareFault.rejectMissingOwner(
+                    dispatch, client);
+            assertThat(storage.get()).isEqualTo(before);
+            missingOwners.incrementAndGet();
+            assertThat(sent.putIfAbsent(issue.executionId(), issue.invocationId())).isNull();
+            dispatch.send(client);
         }
     }
 

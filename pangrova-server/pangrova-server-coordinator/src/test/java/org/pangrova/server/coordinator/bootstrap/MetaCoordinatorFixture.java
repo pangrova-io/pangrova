@@ -191,6 +191,11 @@ public final class MetaCoordinatorFixture implements AutoCloseable {
 
     CoordinatorBootstrap start(CoordinatorBootstrapConfig config, java.util.function.Consumer<Map<String, String>> edit)
             throws Exception {
+        return start(config, edit, ignored -> {});
+    }
+
+    CoordinatorBootstrap start(CoordinatorBootstrapConfig config, java.util.function.Consumer<Map<String, String>> edit,
+            java.util.function.Consumer<CoordinatorBootstrap> preStart) throws Exception {
         if (hosts.size() >= 3) throw new IllegalStateException("No unused enrollment");
         var entries = request(1, config.coordinatorId());
         edit.accept(entries);
@@ -208,6 +213,7 @@ public final class MetaCoordinatorFixture implements AutoCloseable {
         } else {
             storage.configure(host);
         }
+        Objects.requireNonNull(preStart).accept(host);
         var starter = ManagedExecutorFactory.newSingleThreadExecutor("query-meta-launch");
         try {
             var started = starter.submit(host::start);
