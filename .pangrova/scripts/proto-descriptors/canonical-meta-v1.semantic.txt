@@ -5228,6 +5228,7 @@ file {
     field { name: "worker_run_id" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "workerRunId" }
     field { name: "after_index_commit" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "afterIndexCommit" }
     field { name: "index_commit_holder" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "indexCommitHolder" }
+    field { name: "native_index_retirement" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "nativeIndexRetirement" }
     field { name: "limit" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "limit" proto3_optional: true }
     oneof_decl { name: "lookup" }
     oneof_decl { name: "_limit" }
@@ -5239,7 +5240,9 @@ file {
     field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
     field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
     field { name: "original" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "original" proto3_optional: true }
+    field { name: "native_index_retirement" number: 21 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "nativeIndexRetirement" proto3_optional: true }
     oneof_decl { name: "_original" }
+    oneof_decl { name: "_native_index_retirement" }
   }
   message_type {
     name: "ReadTableMaintenanceResponse"

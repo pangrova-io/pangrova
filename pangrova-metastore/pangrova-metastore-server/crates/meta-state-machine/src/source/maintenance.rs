@@ -3,6 +3,7 @@
 //! the selected execution must both belong to that process at the apply cut.
 mod status;
 mod index_work;
+mod native_retirement;
 use super::*;
 use meta_protocol::{
     command::InstantValue,
@@ -171,6 +172,7 @@ pub fn read_table_maintenance(
         Query::Policy(id) => model::policy_key(generation, id),
         Query::Summary(id) => model::summary_key(generation, id),
         Query::IndexCommits(after, limit) => return index_work::page(&mut selected,*after,*limit).map(|v|Some(Some(v))),
+        Query::NativeIndexRetirement(lookup) => return native_retirement::read(&mut selected,route,certificate,lookup,now).map(|v|v.map(Some)),
         Query::IndexCommitHolder(intent) => return index_work::holder(&mut selected,route,certificate,intent,now).map(Some),
         Query::Expired(after, limit) => {
             return expired(&mut selected, *after, *limit, now).map(|v| Some(Some(v)))

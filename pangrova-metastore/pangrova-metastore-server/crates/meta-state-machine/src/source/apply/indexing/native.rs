@@ -118,3 +118,21 @@ pub(super) fn create(
     changes.push(Change::Put(key, b));
     Ok(changes)
 }
+
+/// A successful DROP can retire an old declaration even when no Native job was
+/// ever issued. Do not invent a cleanup owner for that case.
+pub(super) fn drop_work(selected: &mut Selected<'_, '_>, i: &Intent, directory: &Directory,
+    revision: u64, at: InstantValue) -> Result<Option<Change>, PlanError> {
+    let g=selected.generation;
+    let key=indexing::drop_work::DropWork::binding_key(g,i).map_err(err)?;
+    let binding=selected.table_cell::<SourceCell>(key)?;
+    if selected.exhausted{return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));}
+    let Some((issued, source))=binding else{return Ok(None);};
+    let SourceCell::IndexNativeBinding(b)=source else{return Err(PlanError::Denied);};
+    let work=indexing::drop_work::DropWork::from_drop(i,issued,&b,directory,revision,at)
+        .map_err(|_|PlanError::Denied)?;
+    let k=work.key(g).map_err(err)?;
+    if selected.source(k.clone())?.is_some(){return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));}
+    if selected.exhausted{return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));}
+    Ok(Some(Change::Put(k,SourceCell::IndexNativeDrop(Box::new(work)).encode(revision).map_err(err)?)))
+}

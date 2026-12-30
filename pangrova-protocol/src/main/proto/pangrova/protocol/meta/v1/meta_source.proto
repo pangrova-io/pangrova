@@ -2469,6 +2469,8 @@ message ReadTableMaintenanceRequest {
     bytes after_index_commit = 9;
     // Exact current table maintenance holder and original commit work locator.
     bytes index_commit_holder = 10;
+    // One exact dropped Native index, an authenticated live table holder, and an original rank.
+    bytes native_index_retirement = 16;
   }
   optional uint32 limit = 7;
 }
@@ -2478,6 +2480,8 @@ message TableMaintenanceObservation {
   AnchorInstant observed_at = 3;
   AnchorInstant observation_expires_at = 4;
   optional bytes original = 5;
+  // Original committed Native publication/report; never a storage deletion grant.
+  optional bytes native_index_retirement = 21;
 }
 message ReadTableMaintenanceResponse {
   oneof result {

@@ -680,6 +680,7 @@ pub enum SourceCell {
     IndexReference(Box<super::indexing::reference::Transfer>),
     IndexReferenceAnchor(Box<super::indexing::reference::pointer::Anchor>),
     IndexNativeBinding(Box<super::indexing::native::Binding>),
+    IndexNativeDrop(Box<super::indexing::drop_work::DropWork>),
     IndexPin(Box<crate::source::indexing::pin::Pin>),
     IndexHistory(Box<crate::source::indexing::publication::Published>),
     IndexHead(crate::source::indexing::publication::Head),
@@ -1013,6 +1014,7 @@ impl SourceCell {
             }
             Self::IndexRebuildWork(work) => { p.push(118); work.append(&mut p)?; }
             Self::IndexNativeBinding(row) => {p.push(122);row.append(&mut p)?;}
+            Self::IndexNativeDrop(row) => {if row.dropped!=revision{return Err(CodecError::Inconsistent);}p.push(129);row.append(&mut p)?;}
             Self::IndexReference(row) => {p.push(124);row.append(&mut p)?;}
             Self::IndexReferenceAnchor(row)=>{p.push(126);row.append(&mut p)?;}
             Self::IndexPin(v) => { p.push(97); v.append(&mut p)?; }
@@ -1171,6 +1173,7 @@ impl SourceCell {
             )?)),
             118 => Self::IndexRebuildWork(Box::new(super::indexing::rebuild::Work::read(&mut r)?)),
             122 => Self::IndexNativeBinding(Box::new(super::indexing::native::Binding::read(&mut r)?)),
+            129 => Self::IndexNativeDrop(Box::new(super::indexing::drop_work::DropWork::read(&mut r)?)),
             124 => Self::IndexReference(Box::new(super::indexing::reference::Transfer::read(&mut r)?)),
             126 => Self::IndexReferenceAnchor(Box::new(super::indexing::reference::pointer::Anchor::read(&mut r)?)),
             97 => Self::IndexPin(Box::new(crate::source::indexing::pin::Pin::read(&mut r)?)),
@@ -1503,6 +1506,7 @@ impl SourceCell {
             Self::IndexArtifact(v) => v.key(generation),
             Self::IndexRebuildWork(work) => work.key(generation),
             Self::IndexNativeBinding(row) => row.key(generation),
+            Self::IndexNativeDrop(row) => row.key(generation),
             Self::IndexReference(row) => row.key(generation),
             Self::IndexReferenceAnchor(row)=>row.key(generation),
             Self::IndexPin(v) => v.key(generation),

@@ -24,6 +24,8 @@ pub(super) async fn read(
         Lookup::WorkerRunId(v) if request.limit.is_none() => Query::WorkerStatus(id(v)?),
         Lookup::PolicyTableId(v) if request.limit.is_none() => Query::Policy(id(v)?),
         Lookup::SummaryTableId(v) if request.limit.is_none() => Query::Summary(id(v)?),
+        Lookup::NativeIndexRetirement(v) if request.limit.is_none() => Query::NativeIndexRetirement(
+            meta_protocol::source::indexing::drop_work::Lookup::decode(&v).map_err(|_|invalid("original Native retirement holder"))?),
         Lookup::AfterIndexCommit(v) => Query::IndexCommits(
             if v.is_empty() {None} else {Some(id(v)?)},
             request.limit.filter(|n|(1..=8).contains(n)).ok_or_else(|| invalid("index commit page"))?,
@@ -41,6 +43,7 @@ pub(super) async fn read(
         ),
         _ => return Err(invalid("maintenance lookup")),
     };
+    let retirement=matches!(&query,Query::NativeIndexRetirement(_));
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
         let v = service
@@ -52,7 +55,8 @@ pub(super) async fn read(
             applied: Some(wire_log(v.applied)),
             observed_at: Some(wire_time(v.observed)),
             observation_expires_at: Some(wire_time(v.expires_at)),
-            original: v.value,
+            native_index_retirement: if retirement{v.value.clone()}else{None},
+            original: if retirement{None}else{v.value},
         };
         v.publication.check(service.clock.as_ref())?;
         Ok(R::Observation(page))

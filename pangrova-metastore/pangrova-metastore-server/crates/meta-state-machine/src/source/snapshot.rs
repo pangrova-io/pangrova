@@ -2194,6 +2194,29 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
             }
+            SourceRelativeValue::Source(SourceCell::IndexNativeDrop(w)) => {
+                use meta_protocol::{journal::{acceptance::{query_acceptance_key,QueryJournalRecord},provider::MAX_JOURNAL_EVENT_BYTES},
+                    source::{indexing,query::{admission_key,OriginalQueryAdmission},subject::source_subject_key}};
+                let g=self.generation;
+                let i=&w.drop;
+                let query=&i.owner.execution_id;
+                let key=indexing::drop_work::DropWork::binding_key(g,i).map_err(err)?;
+                let a=self.optional_record(key)?.ok_or_else(||err("missing original Native issuance for DROP"))?;
+                let subject=self.optional_record(source_subject_key(g,query.as_bytes()).map_err(err)?)?
+                    .ok_or_else(||err("missing signed Native DROP statement"))?;
+                let SourceCell::Index(d)=self.source(indexing::key(g,&i.target).map_err(err)?)? else{return Err(err("missing dropped Native directory"));};
+                let (_,original)=OriginalQueryAdmission::decode(&self.raw(&admission_key(g,query.as_bytes()).map_err(err)?)?).map_err(err)?;
+                let (_,j)=QueryJournalRecord::decode(&self.raw(&query_acceptance_key(g,query).map_err(err)?)?,MAX_JOURNAL_EVENT_BYTES).map_err(err)?;
+                j.require_at(self.applied_log).map_err(err)?;
+                j.require_original_admission(&original).map_err(err)?;
+                if w.dropped!=record.revision || a.revision!=w.issued || subject.revision>=w.dropped
+                    || !matches!(a.value,SourceRelativeValue::Source(SourceCell::IndexNativeBinding(b)) if w.matches(&b,&d))
+                    || !matches!(subject.value,SourceRelativeValue::Subject(s) if s.tenant==i.target.tenant && s.principal==i.principal
+                        && s.query_operation_id==query.as_bytes() && i.statement_sha256().ok()==Some(s.statement_sha256))
+                    || !j.accepted().is_some_and(|x|x.accepted.acceptance_sha256==i.acceptance_sha256) {
+                    return Err(err("Native DROP differs from original accepted statement, issuance or directory"));
+                }
+            }
             SourceRelativeValue::Source(SourceCell::IndexNativeBinding(b)) => {
                 use meta_protocol::source::{generation::{self,Record},indexing,subject::source_subject_key};
                 let i=&b.declaration;

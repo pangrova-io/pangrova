@@ -196,10 +196,15 @@ impl Transition<'_> {
         let revision = self.applied.index;
         let next =
             transition(current, i, cmd.observed_at, revision).map_err(PlanError::Rejected)?;
+        let retirement = if i.definition.is_none() && next.rows.iter().any(|row|
+            row.identity==i.outcome() && matches!(row.definition.kind,2|11)) {
+            native::drop_work(selected,i,&next,revision,cmd.observed_at)?
+        }else{None};
         let value = SourceCell::Index(Box::new(next))
             .encode(revision)
             .map_err(|_| PlanError::Rejected(SourceAuthorityRejection::Capacity))?;
         let mut changes = vec![Change::Put(key, value)];
+        changes.extend(retirement);
         if i.native.is_some(){changes.extend(native::create(selected,i,root,revision)?);}
         if let Some(build) = indexing::build::Build::issued(i, root) {
             let key = build.id.key(selected.generation).map_err(err)?;

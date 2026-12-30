@@ -13,6 +13,7 @@ use crate::{
 };
 pub mod build;
 pub mod custody;
+pub mod drop_work;
 pub mod pin;
 pub mod publication;
 pub mod remote;

@@ -113,3 +113,30 @@ fn index_directory_binds_java_statement_and_table_identity() {
     i.target.table_uuid = [1; 16];
     assert_ne!(indexing::key(1, &i.target), Ok(key));
 }
+
+#[test]
+fn native_drop_work_requires_the_exact_signed_generation_and_does_not_authorize_cleanup() {
+    use indexing::{drop_work::DropWork,native::Binding};
+    let mut i=create();
+    i.definition.as_mut().unwrap().kind=2;
+    let d=first(&i);
+    let b=Binding{declaration:i.clone(),root:d.root_sha256,roster:[0x31;32],protected_until:NOW,
+        job:"native-index-job".into(),digest:[0x32;32],statement:[0x33;32]};
+    let mut drop=i.clone();
+    drop.owner.execution_id="actual-drop".into();
+    drop.definition=None;drop.expected_revision=d.revision;
+    let after=transition(d.clone(),&drop,NOW,8).unwrap();
+    let w=DropWork::from_drop(&drop,4,&b,&after,8,NOW).unwrap();
+    let cell=SourceCell::IndexNativeDrop(Box::new(w.clone()));
+    assert_eq!(SourceCell::decode(&cell.encode(8).unwrap()).unwrap(),(8,cell.clone()));
+    assert!(cell.encode(9).is_err());
+    assert!(DropWork::from_drop(&drop,4,&b,&d,8,NOW).is_err());
+    let mut foreign=b.clone();foreign.declaration.target.table_uuid=[0x51;16];
+    assert!(!w.matches(&foreign,&after));
+    let mut wrong=drop.clone();wrong.owner.execution_id=i.owner.execution_id.clone();
+    assert!(DropWork::from_drop(&wrong,4,&b,&after,8,NOW).is_err());
+    let mut generation=drop.clone();generation.generation+=1;
+    assert!(DropWork::from_drop(&generation,4,&b,&after,8,NOW).is_err());
+    let mut wrong=drop.clone();wrong.definition=i.definition.clone();
+    assert!(DropWork::from_drop(&wrong,4,&b,&after,8,NOW).is_err());
+}
