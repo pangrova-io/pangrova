@@ -97,6 +97,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
     }
 
     @ResourceLock("pangrova-shuffle-acceptance-aws-properties")
+    @org.junit.jupiter.api.Tag("native-runtime-owner")
     @Test
     void threeFormatGroupedMaterializationUsesRetainedShuffleProducers() throws Exception {
         qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Scenario.COMPUTE);

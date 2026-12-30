@@ -1320,69 +1320,6 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     @Test
-    void ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows(
-            @org.junit.jupiter.api.io.TempDir Path evidence) throws Exception {
-        try (var objects = MinioContainer.create().withExposedPorts(9000)
-                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
-                .withCommand("server", "/data");
-             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
-            var endpoint = versionedBucket(objects);
-            try {
-                processes.allowCatalog(CATALOG, "default");
-                processes.enableOrdinaryWriteReceipts();
-                processes.enableBlobExtentFixtureWorkers();
-                processes.useHistoricalBlobRuntime();
-                processes.startCoordinatorAndFirstWorker();
-                processes.startSecondWorker();
-                processes.enrollOrdinaryWorkers();
-                createLanceCatalog(processes, endpoint);
-                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
-                        + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", FLIGHT);
-                var insert = "INSERT INTO " + SOURCE + " SELECT ";
-                processes.command(insert + "CAST(101 AS BIGINT), ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))",
-                        FLIGHT);
-                var db = processes.metadataDataSource();
-                var legacy = extentFixtureSnapshot(db, 1);
-                assertThat(acceptedVersion(db)).isOne();
-                requireKeys(processes, "", 101L);
-                try (var s3 = client(endpoint)) {
-                    requireExactExtentFixtureObjects(db, legacy.membershipId(), s3, false);
-                    // Original P1 was truly published by its prior packaged runtime. Only now
-                    // replace both Workers and Coordinator, preserving PG and provider bytes.
-                    processes.upgradeHistoricalBlobRuntime();
-                    assertThat(extentFixtureSnapshot(db, 1)).isEqualTo(legacy);
-                    requireKeys(processes, "", 101L);
-                    var report = evidence.resolve("legacy-parent.json");
-                    JsonMapperFactory.shared().writeValue(report.toFile(), Map.of("testOnly", true,
-                            "legacyMembership", legacy.membershipId(), "legacyVersion", legacy.version(),
-                            "scope", org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(legacy),
-                            "note", "Legacy prefix verified; permits test of a future extent append, not production proof"));
-                    processes.enrollBlobExtentFixture(
-                            org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(legacy), report);
-                    var media = new byte[96 * 1024];
-                    new java.util.Random(5963L).nextBytes(media);
-                    processes.command(insert + "CAST(205 AS BIGINT), ROW(data => X'"
-                            + java.util.HexFormat.of().formatHex(media) + "', uri => CAST(NULL AS VARCHAR))", FLIGHT);
-                    var extent = extentFixtureSnapshot(db, 2);
-                    assertThat(acceptedVersion(db)).isEqualTo(2);
-                    assertThat(org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(extent))
-                            .isEqualTo(org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(legacy));
-                    requireExactExtentFixtureObjects(db, extent.membershipId(), s3, true);
-                    requireExtentIndependentObservation(db, extent.membershipId());
-                    processes.enrollOrdinaryWorkers();
-                    requireKeys(processes, " FOR VERSION AS OF 1", 101L);
-                    requireExtentFixtureHistoricalReads(processes, media);
-                    assertThat(processes.reports().forwardingFailures()).isEmpty();
-                }
-            } catch (Exception | Error failure) {
-                failure.addSuppressed(new IllegalStateException(
-                        "Extent fixture diagnostics retained at " + processes.retainDiagnostics()));
-                throw failure;
-            }
-        }
-    }
-
-    @Test
     void ordinaryBlobExtentSuccessorCrossesLegacyCapacityWithAlignedAndPartialTail(
             @org.junit.jupiter.api.io.TempDir Path evidence) throws Exception {
         try (var objects = MinioContainer.create().withExposedPorts(9000)
@@ -1842,59 +1779,6 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Lance Blob diagnostics retained at "
                         + processes.retainDiagnostics()));
-                throw failure;
-            }
-        }
-    }
-
-    @Test
-    void expireRetainedBlobThroughJdbcKeepsTheInheritedExternalWindow() throws Exception {
-        try (var objects = MinioContainer.create().withExposedPorts(9000)
-                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
-                .withCommand("server", "/data");
-             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
-            var endpoint = versionedBucket(objects);
-            try (var s3 = client(endpoint)) {
-                processes.allowCatalog(CATALOG, "default");
-                processes.enableOrdinaryWriteReceipts();
-                processes.useHistoricalBlobRuntime();
-                processes.startCoordinatorAndFirstWorker();
-                processes.startSecondWorker();
-                processes.enrollOrdinaryWorkers();
-                createLanceCatalog(processes, endpoint);
-                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
-                        + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", FLIGHT);
-                var db = processes.metadataDataSource();
-                var insert = "INSERT INTO " + SOURCE + " SELECT ";
-                var packed = "41ff00".repeat(32 * 1024);
-                try (var clock = ManagedBlobRetentionOracle.firstPublicationClock(db)) {
-                    processes.command(insert + "CAST(1 AS BIGINT), ROW(data => X'" + packed
-                            + "', uri => CAST(NULL AS VARCHAR))", FLIGHT);
-                    assertThat(acceptedVersion(db)).isOne();
-                }
-                processes.command(insert + "CAST(2 AS BIGINT), BLOB_SLICE('payload', 1, 0, 23, 70001, 'external')",
-                        FLIGHT);
-                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-                    for (int i = 3; i <= 11; i++) {
-                        sql.execute(insert + "CAST(" + i + " AS BIGINT), ROW(data => X'ff', uri => CAST(NULL AS VARCHAR))");
-                    }
-                }
-                assertThat(acceptedVersion(db)).isEqualTo(11);
-                var original = extentFixtureSnapshot(db, 1);
-                var current = extentFixtureSnapshot(db, 11);
-                requireExactExtentFixtureObjects(db, original.membershipId(), s3, false);
-                requireExactExtentFixtureObjects(db, current.membershipId(), s3, false);
-                processes.upgradeHistoricalBlobRuntime();
-                assertThat(extentFixtureSnapshot(db, 1)).isEqualTo(original);
-                assertThat(extentFixtureSnapshot(db, 11)).isEqualTo(current);
-                var reopened = processes.query("SELECT id FROM " + SOURCE + " ORDER BY id", FLIGHT);
-                assertThat(IndependentLocalProcesses.outputRows(reopened.output())).containsExactly(
-                        List.of("1"), List.of("2"), List.of("3"), List.of("4"), List.of("5"), List.of("6"),
-                        List.of("7"), List.of("8"), List.of("9"), List.of("10"), List.of("11"));
-                ManagedBlobRetentionOracle.requireExpired(processes, CATALOG, s3, java.util.HexFormat.of().parseHex(packed));
-                assertThat(processes.reports().forwardingFailures()).isEmpty();
-            } catch (Exception | Error failure) {
-                failure.addSuppressed(new IllegalStateException("Blob expiry diagnostics at " + processes.retainDiagnostics()));
                 throw failure;
             }
         }

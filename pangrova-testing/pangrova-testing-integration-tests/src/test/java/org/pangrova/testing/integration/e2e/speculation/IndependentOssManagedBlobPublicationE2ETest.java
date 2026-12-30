@@ -35,97 +35,17 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
     private static final String CATALOG = ManagedBlobQualificationMain.CATALOG;
 
     @Test
-    void privateInitialOssBlobActualNativeProducerObserverAndOriginalCas(@TempDir Path workspace) throws Exception {
-        qualifyCurrentExtent(workspace, false, false);
-    }
-
-    @Test
-    void privateOriginalOssAppendActualNativeProducerObserverAndRetainedHistory(@TempDir Path workspace)
-            throws Exception {
-        qualifyCurrentExtent(workspace, true, false);
-    }
-
-    @Test
     void privateOriginalOssHeldMediaUsesOriginalReadOwnerAndPublishesThirdGeneration(@TempDir Path workspace)
             throws Exception {
-        qualifyCurrentExtent(workspace, true, true);
+        qualifyCurrentExtent(workspace, false);
     }
 
     @Test
     void publishedHistoricalDatasetUsesExactOssOnPublicRestAndFlight(@TempDir Path workspace) throws Exception {
-        qualify(workspace, true, true, true);
+        qualifyCurrentExtent(workspace, true);
     }
 
-    @Test
-    void privateOriginalOssExtentMigrationAndSuccessorUseExactProviderVersions(@TempDir Path workspace) throws Exception {
-        try (var ca = new TestTlsAuthority(workspace);
-             var wire = OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
-                     ca.root(), ca.issue("original-blob", "localhost", false)), bytes -> {
-                         var checksum = new CRC64();
-                         checksum.update(bytes, 0, bytes.length);
-                         return checksum.getValue();
-                     }, Md5Utils::md5AsBase64);
-             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
-            processes.useHistoricalBlobRuntime();
-            processes.allowCatalog(CATALOG, "default");
-            processes.enableOrdinaryWriteReceipts();
-            processes.enableBlobExtentFixtureWorkers();
-            var directory = processes.enableOriginalOssBlobQualification(ca.root());
-            try {
-                processes.startCoordinatorAndFirstWorker();
-                processes.startSecondWorker();
-                processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"
-                        + "'warehouse'='oss://" + BUCKET + "/warehouse','native.storage.oss.endpoint'='"
-                        + wire.endpoint() + "','native.storage.oss.region'='cn-hangzhou',"
-                        + "'native.storage.oss.path-style-access'='true','native.storage.oss.tls-enabled'='true',"
-                        + "'native.storage.oss.access-key'='fixture-access',"
-                        + "'native.storage.oss.secret-key'='fixture-secret',"
-                        + "'native.storage.oss.sse-type'='AES256')", ResultProtocol.GRPC_TLS);
-                processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
-                OriginalBlobAdmissionEvidence.install(processes.metadataDataSource());
-                var input = new ManagedBlobQualificationMain.Input(processes.authenticatedFixtureActor(),
-                        ProcessSecurityAuthority.TENANT, true);
-                var staged = directory.resolve("input.staging");
-                JsonMapperFactory.shared().writeValue(staged.toFile(), input);
-                Files.move(staged, directory.resolve("input.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                var legacy = readExtentContinuationReceipt(processes, directory);
-                verifyOriginal(processes.metadataDataSource(), legacy, wire, 1);
-                var source = originalExtentFixtureSnapshot(processes.metadataDataSource(), legacy.fingerprint());
-                requireOssExtentProfile(processes.metadataDataSource(), legacy.fingerprint(), null, false);
-                String cohort = org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(source);
-                Path report = workspace.resolve("legacy-oss-extent-parent.json");
-                JsonMapperFactory.shared().writeValue(report.toFile(), java.util.Map.of("testOnly", true,
-                        "legacyMembership", legacy.fingerprint(), "scope", cohort));
-                processes.upgradeHistoricalOssBlobRuntime();
-                prepareExtentContinuation(directory, legacy.fingerprint(), 1);
-                processes.resumeHistoricalOssExtentFixture(cohort, report);
-                var migrated = readExtentContinuationReceipt(processes, directory);
-                verifyOriginal(processes.metadataDataSource(), migrated, wire, 2);
-                requireOssExtentProfile(processes.metadataDataSource(), migrated.fingerprint(), legacy.fingerprint(), true);
-                prepareExtentContinuation(directory, migrated.fingerprint(), 2);
-                processes.enrollExtentOssReadFixture(extentReadEvidence(workspace, migrated, 2));
-                var successor = readExtentContinuationReceipt(processes, directory);
-                verifyOriginal(processes.metadataDataSource(), successor, wire, 3);
-                requireOssExtentProfile(processes.metadataDataSource(), successor.fingerprint(),
-                        migrated.fingerprint(), true);
-                requireOssExtentRead(processes, wire, legacy.fingerprint(), 1, 0);
-                requireOssExtentRead(processes, wire, migrated.fingerprint(), 2, 0);
-                requireOssExtentRead(processes, wire, migrated.fingerprint(), 2, 1);
-                requireOssExtentRead(processes, wire, successor.fingerprint(), 3, 2);
-                // Current packaged CLI verifies the same admitted table after the prior runtime is drained.
-                var currentCatalog = processes.query("SHOW TABLES FROM " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
-                assertThat(IndependentLocalProcesses.outputRows(currentCatalog.output())).singleElement()
-                        .satisfies(row -> assertThat(row).contains(ManagedBlobQualificationMain.TABLE));
-                assertThat(processes.reports().forwardingFailures()).isEmpty();
-            } catch (Exception | Error failure) {
-                failure.addSuppressed(new IllegalStateException(
-                        "Original OSS extent diagnostics retained at " + processes.retainDiagnostics()));
-                throw failure;
-            }
-        }
-    }
-
-    private static void qualifyCurrentExtent(Path workspace, boolean append, boolean held) throws Exception {
+    private static void qualifyCurrentExtent(Path workspace, boolean publicDataset) throws Exception {
         try (var ca = new TestTlsAuthority(workspace);
                 var wire = OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("original-blob", "localhost", false)), bytes -> {
@@ -167,41 +87,47 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 processes.enrollBlobExtentFixture(genesis.cohort(), workspace.resolve("original-oss-genesis.json"));
                 var first = readExtentContinuationReceipt(processes, directory);
                 verifyOriginal(processes.metadataDataSource(), first, wire, 1);
-                requireOssExtentProfile(processes.metadataDataSource(), first.fingerprint(), null, true);
+                requireOssExtentProfile(processes.metadataDataSource(), first.fingerprint(), null);
                 IndependentLancePartitionDatasetE2ETest.requireDirectGenesisFixture(
                         processes.metadataDataSource(), first.fingerprint());
                 assertThat(org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(
                         originalExtentFixtureSnapshot(processes.metadataDataSource(), first.fingerprint())))
                         .isEqualTo(genesis.cohort());
-                if (append) {
-                    prepareExtentContinuation(directory, first.fingerprint(), 1);
-                } else {
-                    Files.writeString(directory.resolve("extent-read-only"), "read only");
-                }
+                // Exercise the original head before any append, then read the same version after publication.
+                Files.writeString(directory.resolve("extent-read-only"), "read only");
                 processes.enrollExtentOssReadFixture(extentReadEvidence(workspace, first, 1));
-                if (!append) {
-                    requireOssExtentRead(processes, wire, first.fingerprint(), 1, 0);
-                } else {
-                    var second = readExtentContinuationReceipt(processes, directory);
-                    requireOssExtentRead(processes, wire, first.fingerprint(), 1, 0);
-                    verifyOriginal(processes.metadataDataSource(), second, wire, 2);
-                    requireOssExtentProfile(processes.metadataDataSource(), second.fingerprint(), first.fingerprint(), true);
-                    requireOssExtentRead(processes, wire, second.fingerprint(), 2, 0);
-                    requireOssExtentRead(processes, wire, second.fingerprint(), 2, 1);
-                    if (held) {
-                        prepareExtentContinuation(directory, second.fingerprint(), 2, true);
-                        processes.enrollOrdinaryWorkers();
-                        var third = readExtentContinuationReceipt(processes, directory);
-                        verifyOriginal(processes.metadataDataSource(), third, wire, 3);
-                        requireOssExtentProfile(processes.metadataDataSource(), third.fingerprint(), second.fingerprint(), true);
-                        verifyHeldMedia(processes.metadataDataSource(),
-                                new ManagedBlobQualificationMain.OssHeldGenerations(first, second, third), wire);
-                        byte[] copied = java.util.Arrays.copyOfRange(ManagedBlobQualificationMain.mediaBytes(0),
-                                Math.toIntExact(ManagedBlobQualificationMain.HELD_OSS_OFFSET),
-                                Math.toIntExact(ManagedBlobQualificationMain.HELD_OSS_OFFSET
-                                        + ManagedBlobQualificationMain.HELD_OSS_BYTES));
-                        requireOssExtentRead(processes, wire, third.fingerprint(), 3, 2, copied);
-                    }
+                requireOssExtentRead(processes, wire, first.fingerprint(), 1, 0);
+                prepareExtentContinuation(directory, first.fingerprint(), 1);
+                Files.delete(directory.resolve("extent-read-only"));
+                processes.enrollOrdinaryWorkers();
+                var second = readExtentContinuationReceipt(processes, directory);
+                requireOssExtentRead(processes, wire, first.fingerprint(), 1, 0);
+                verifyOriginal(processes.metadataDataSource(), second, wire, 2);
+                requireOssExtentProfile(processes.metadataDataSource(), second.fingerprint(), first.fingerprint());
+                requireOssExtentRead(processes, wire, second.fingerprint(), 2, 0);
+                requireOssExtentRead(processes, wire, second.fingerprint(), 2, 1);
+                prepareExtentContinuation(directory, second.fingerprint(), 2, true);
+                processes.enrollOrdinaryWorkers();
+                var third = readExtentContinuationReceipt(processes, directory);
+                verifyOriginal(processes.metadataDataSource(), third, wire, 3);
+                requireOssExtentProfile(processes.metadataDataSource(), third.fingerprint(), second.fingerprint());
+                verifyHeldMedia(processes.metadataDataSource(),
+                        new ManagedBlobQualificationMain.OssHeldGenerations(first, second, third), wire);
+                byte[] copied = java.util.Arrays.copyOfRange(ManagedBlobQualificationMain.mediaBytes(0),
+                        Math.toIntExact(ManagedBlobQualificationMain.HELD_OSS_OFFSET),
+                        Math.toIntExact(ManagedBlobQualificationMain.HELD_OSS_OFFSET
+                                + ManagedBlobQualificationMain.HELD_OSS_BYTES));
+                requireOssExtentRead(processes, wire, third.fingerprint(), 3, 2, copied);
+                if (publicDataset) {
+                    verifyPublicWindows(processes, workspace, third, wire);
+                    verifyHistoricalWindows(processes, Files.createDirectory(workspace.resolve("retained")),
+                            second, wire);
+                    var observations = Files.createDirectory(directory.resolve("pre-admission"));
+                    var retained = observeHistoricalWindow(processes, second, observations, wire);
+                    var gates = assertPublicDatasetBlobUnavailable(processes, wire, observations);
+                    gates.put(org.pangrova.server.bootstrap.enums.TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
+                            retained);
+                    verifyPublicHistoricalDataset(processes, directory, second, wire, gates);
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
@@ -371,7 +297,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void requireOssExtentProfile(DataSource db, String fingerprint, String parent, boolean extent)
+    private static void requireOssExtentProfile(DataSource db, String fingerprint, String parent)
             throws Exception {
         try (var c = db.getConnection(); var query = c.prepareStatement("""
                 SELECT p.inherited_membership,i.protocol,
@@ -386,107 +312,10 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
             try (var row = query.executeQuery()) {
                 assertThat(row.next()).isTrue();
                 assertThat(row.getString("inherited_membership")).isEqualTo(parent);
-                assertThat(row.getInt("protocol")).isEqualTo(extent ? 2 : 1);
-                assertThat(row.getLong("packs")).isEqualTo(extent ? 1L : 0L);
-                if (extent) assertThat(row.getLong("normalized_members")).isZero();
+                assertThat(row.getInt("protocol")).isEqualTo(2);
+                assertThat(row.getLong("packs")).isEqualTo(1L);
+                assertThat(row.getLong("normalized_members")).isZero();
                 assertThat(row.next()).isFalse();
-            }
-        }
-    }
-
-    private static void qualify(Path workspace, boolean append, boolean held) throws Exception {
-        qualify(workspace, append, held, false);
-    }
-
-    private static void qualify(Path workspace, boolean append, boolean held, boolean stagePublicOss)
-            throws Exception {
-        try (var ca = new TestTlsAuthority(workspace);
-                var wire = OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
-                        ca.root(), ca.issue("original-blob", "localhost", false)), bytes -> {
-                            var checksum = new CRC64();
-                            checksum.update(bytes, 0, bytes.length);
-                            return checksum.getValue();
-                        }, Md5Utils::md5AsBase64);
-                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
-            processes.useHistoricalBlobRuntime();
-            processes.allowCatalog(CATALOG, "default");
-            var directory = held ? processes.enableOriginalOssBlobHeldQualification(ca.root())
-                    : processes.enableOriginalOssBlobQualification(ca.root());
-            try {
-                processes.startCoordinatorAndFirstWorker();
-                processes.startSecondWorker();
-                processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"
-                        + "'warehouse'='oss://" + BUCKET + "/warehouse','native.storage.oss.endpoint'='"
-                        + wire.endpoint() + "','native.storage.oss.region'='cn-hangzhou',"
-                        + "'native.storage.oss.path-style-access'='true','native.storage.oss.tls-enabled'='true',"
-                        + "'native.storage.oss.access-key'='fixture-access',"
-                        + "'native.storage.oss.secret-key'='fixture-secret',"
-                        + "'native.storage.oss.sse-type'='AES256')", ResultProtocol.GRPC_TLS);
-                processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
-                var input = new ManagedBlobQualificationMain.Input(processes.authenticatedFixtureActor(),
-                        ProcessSecurityAuthority.TENANT, true, append,
-                        held ? processes.originalOssHeldRead() : null, stagePublicOss);
-                OriginalBlobAdmissionEvidence.install(processes.metadataDataSource());
-                var staging = directory.resolve("input.staging");
-                JsonMapperFactory.shared().writeValue(staging.toFile(), input);
-                Files.move(staging, directory.resolve("input.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                var receipt = directory.resolve("receipt.json");
-                await("original OSS Blob Native producer, independent observation and original CAS")
-                        .atMost(Duration.ofMinutes(9)).until(() -> processes.coordinatorReceiptReady(receipt));
-                if (held) {
-                    var generations = JsonMapperFactory.shared().readValue(receipt.toFile(),
-                            ManagedBlobQualificationMain.OssHeldGenerations.class);
-                    verifyOriginal(processes.metadataDataSource(), generations.initial(), wire, 1);
-                    verifyOriginal(processes.metadataDataSource(), generations.appended(), wire, 2);
-                    verifyOriginal(processes.metadataDataSource(), generations.referenced(), wire, 3);
-                    verifyInherited(processes.metadataDataSource(), new ManagedBlobQualificationMain.OssGenerations(
-                            generations.initial(), generations.appended()));
-                    verifyInherited(processes.metadataDataSource(), new ManagedBlobQualificationMain.OssGenerations(
-                            generations.appended(), generations.referenced()));
-                    verifyHeldMedia(processes.metadataDataSource(), generations, wire);
-                    verifyPublicWindows(processes, workspace, generations.referenced(), wire);
-                    verifyHistoricalWindows(processes, Files.createDirectory(workspace.resolve("historical")),
-                            generations.appended(), wire);
-                    if (stagePublicOss) {
-                        var priorEvidence = Files.createDirectory(directory.resolve("prior-read"));
-                        var prior = observeHistoricalWindow(processes, generations.appended(), priorEvidence, wire);
-                        processes.upgradeHistoricalOssPublicReadRuntime(prior);
-                        verifyPublicWindows(processes, Files.createDirectory(workspace.resolve("current-history")),
-                                generations.referenced(), wire);
-                        verifyHistoricalWindows(processes, Files.createDirectory(workspace.resolve("current-v2")),
-                                generations.appended(), wire);
-                        var observations = Files.createDirectory(directory.resolve("pre-admission"));
-                        var retained = observeHistoricalWindow(processes, generations.appended(), observations, wire);
-                        var publicGates = assertPublicDatasetBlobUnavailable(processes, wire, observations);
-                        var roles = org.pangrova.server.bootstrap.enums.TrustedReleaseRole.OSS_RETAINED_BLOB_READ;
-                        publicGates.put(roles, retained);
-                        verifyPublicHistoricalDataset(processes, directory, generations.appended(), wire, publicGates);
-                    } else {
-                        assertPublicDatasetBlobUnavailable(processes, wire, null);
-                        processes.restartWithRetainedBlobAcceptance(receipt);
-                        assertPublicDatasetBlobUnavailable(processes, wire, null);
-                        verifyPublicWindows(processes, Files.createDirectory(workspace.resolve("signed")),
-                                generations.referenced(), wire);
-                        verifyHistoricalWindows(processes,
-                                Files.createDirectory(workspace.resolve("signed-historical")),
-                                generations.appended(), wire);
-                    }
-                } else if (append) {
-                    var generations = JsonMapperFactory.shared().readValue(receipt.toFile(),
-                            ManagedBlobQualificationMain.OssGenerations.class);
-                    verifyOriginal(processes.metadataDataSource(), generations.initial(), wire, 1);
-                    verifyOriginal(processes.metadataDataSource(), generations.appended(), wire, 2);
-                    verifyInherited(processes.metadataDataSource(), generations);
-                } else {
-                    var initial = JsonMapperFactory.shared().readValue(receipt.toFile(),
-                            ManagedBlobQualificationMain.InitialOss.class);
-                    verifyOriginal(processes.metadataDataSource(), initial, wire, 1);
-                }
-                assertThat(processes.reports().forwardingFailures()).isEmpty();
-            } catch (Exception | Error failure) {
-                failure.addSuppressed(new IllegalStateException(
-                        "Original OSS Blob diagnostics retained at " + processes.retainDiagnostics()));
-                throw failure;
             }
         }
     }
@@ -508,15 +337,13 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
         assertThat(wire.requests()).hasSize(before);
         var reports = new java.util.EnumMap<org.pangrova.server.bootstrap.enums.TrustedReleaseRole, Path>(
                 org.pangrova.server.bootstrap.enums.TrustedReleaseRole.class);
-        if (reportDirectory != null) {
-            // These are observed pre-admission denials, not successful REST/Flight or production acceptance.
-            reports.put(org.pangrova.server.bootstrap.enums.TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ,
-                    Files.writeString(reportDirectory.resolve("rest-denial.txt"),
-                            rest.statusCode() + ":" + rest.body()));
-            reports.put(org.pangrova.server.bootstrap.enums.TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
-                    Files.writeString(reportDirectory.resolve("flight-denial.txt"),
-                            flight.statusCode() + ":" + flight.body()));
-        }
+        // These are observed pre-admission denials, not successful REST/Flight or production acceptance.
+        reports.put(org.pangrova.server.bootstrap.enums.TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ,
+                Files.writeString(reportDirectory.resolve("rest-denial.txt"),
+                        rest.statusCode() + ":" + rest.body()));
+        reports.put(org.pangrova.server.bootstrap.enums.TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
+                Files.writeString(reportDirectory.resolve("flight-denial.txt"),
+                        flight.statusCode() + ":" + flight.body()));
         return reports;
     }
 
@@ -873,32 +700,6 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
         assertThat(wire.requests().stream().filter(call -> call.path().equals(path)
                 && call.method().equals("GET") && ("versionId=" + version).equals(call.query())
                 && call.bytes() > 0).count()).isGreaterThanOrEqualTo(2);
-    }
-
-    private static void verifyInherited(DataSource db, ManagedBlobQualificationMain.OssGenerations generations)
-            throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT p.inherited_membership,s.data_count,
-                       (SELECT count(*) FROM managed_source_exact_closure_members old
-                        JOIN managed_source_exact_closure_members current
-                            ON current.fingerprint=p.fingerprint AND current.relative_path=old.relative_path
-                            AND current.receipt_fingerprint=old.receipt_fingerprint
-                        WHERE old.fingerprint=p.inherited_membership) AS inherited,
-                       (SELECT count(*) FROM managed_source_exact_closure_members old
-                        WHERE old.fingerprint=p.inherited_membership) AS original
-                FROM managed_source_publications p JOIN managed_source_exact_closure_seals s USING(fingerprint)
-                WHERE p.fingerprint=? AND p.state='ACCEPTED'
-                """)) {
-            query.setString(1, generations.appended().fingerprint());
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getString("inherited_membership")).isEqualTo(generations.initial().fingerprint());
-                assertThat(row.getLong("original")).isPositive();
-                assertThat(row.getLong("inherited")).isEqualTo(row.getLong("original"));
-                assertThat(row.getLong("data_count")).isGreaterThan(row.getLong("original"));
-                assertThat(row.next()).isFalse();
-            }
-        }
     }
 
     private static int verifyMembers(

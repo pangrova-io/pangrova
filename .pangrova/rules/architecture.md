@@ -33,9 +33,10 @@ authorization and version before disclosing candidates. Caches and telemetry
 cannot confer authority. Distinguish absence, denial and unavailable state.
 
 At apply, check the expected identity, generation, revision, owner, lease and
-permission basis as applicable. Atomically update records, required indexes,
-receipts and applied progress within the group. Keep recovery and replay
-deterministic. Cross-group operations need their own consistency proof.
+permission basis as applicable. Check uniqueness and derive index changes from
+the old and new rows. Persist rows, indexes, receipts, full applied LogId and
+any membership change in the same group batch. Restore a consistent snapshot
+before replay. Coordinate cross-group changes through explicit durable steps.
 
 Persist intent before external effects. Resolve uncertain outcomes by original
 operation ID and digest. Never infer failure from a missing acknowledgement.

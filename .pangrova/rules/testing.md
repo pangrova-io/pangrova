@@ -21,9 +21,10 @@ with multiple identities demonstrates routing only. Test the actual packaged
 JNI revision and immutable model fixture when required.
 
 Daily Java tests exclude `native-required`, `routing-integration`, `performance`
-and `e2e`. Full CI includes correctness cases in these groups. Run
-`native-runtime-owner` separately and reserve `latency-baseline` for manual measurements. Keep owner tags and selections aligned. No matching
-tests means no evidence.
+and `e2e`. Full CI covers their correctness cases. Run `worker-capability-capture`
+once before the reactor and `native-runtime-owner` in isolated forks grouped by
+runtime and backend. Keep `latency-baseline` manual. Check every requested class
+and method against the current attempt's reports, including skips and failures.
 
 Retire tests of removed implementation details. Combine duplicates while
 preserving independent business behaviors, failure cases and qualification

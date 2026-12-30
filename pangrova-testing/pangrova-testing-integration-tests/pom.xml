@@ -15,6 +15,7 @@
     <description>End-to-end, smoke-activation and chaos suites in one test-only artifact; suite selection is preserved through JUnit tags and Maven properties</description>
 
     <properties>
+        <pangrova.e2e.reuseForks>true</pangrova.e2e.reuseForks>
         <module.name>org.pangrova.testing.integration</module.name>
     </properties>
 
@@ -624,7 +625,7 @@
                     <systemPropertyVariables>
                         <HADOOP_USER_NAME>pangrova</HADOOP_USER_NAME>
                     </systemPropertyVariables>
-                    <reuseForks>true</reuseForks>
+                    <reuseForks>${pangrova.e2e.reuseForks}</reuseForks>
                     <forkCount>1</forkCount>
                     <!-- Docker Engine 29.x requires API >= 1.44; docker-java defaults to 1.32 -->
                     <environmentVariables>

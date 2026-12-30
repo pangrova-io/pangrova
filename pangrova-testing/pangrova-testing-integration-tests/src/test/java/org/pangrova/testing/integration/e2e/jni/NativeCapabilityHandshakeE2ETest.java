@@ -21,6 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Packaged-library verification of the canonical JVM/Native handshake. */
 @Tag("e2e")
+@Tag("worker-capability-capture")
 class NativeCapabilityHandshakeE2ETest extends SqlE2ETestBase {
 
     @Override

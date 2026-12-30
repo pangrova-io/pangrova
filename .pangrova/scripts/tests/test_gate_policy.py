@@ -198,7 +198,7 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertLess(steps.index(java), steps.index(tests))
 
     def test_metastore_interop_requires_both_suites_to_execute(self):
-        workflow = (WORKFLOWS / 'metastore-s08-actual-storage-qualification.yml').read_text()
+        workflow = (WORKFLOWS / 'metastore-qualification.yml').read_text()
         step = workflow.split('Run Java client interop', 1)[1]
         program = textwrap.dedent(step.split("python3 - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
         with tempfile.TemporaryDirectory() as directory:
@@ -252,7 +252,7 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertNotIn('  static-analysis:', workflow)
         self.assertNotIn('checkstyle:check', workflow)
         self.assertNotIn('verify -Pspotbugs-analysis', workflow)
-        self.assertIn('-Dpangrova.e2e.excludedGroups=native-runtime-owner,latency-baseline', workflow)
+        self.assertIn('-Dpangrova.e2e.excludedGroups=native-runtime-owner,latency-baseline,worker-capability-capture', workflow)
         pom = ET.parse(ROOT / 'pom.xml')
         namespace = {'m': 'http://maven.apache.org/POM/4.0.0'}
         self.assertEqual(pom.find('m:properties/m:maven.compiler.source', namespace).text, '17')
@@ -563,7 +563,7 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn("needs.change-scope.outputs.native == 'true'", jobs['native-build'])
         self.assertIn('needs: [change-scope, linux-native, iceberg-sdk]', jobs['java-build'])
         regression = jobs['production-regression']
-        self.assertIn('needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk, historical-production-image, historical-oss-linked]', regression)
+        self.assertIn('needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk]', regression)
         self.assertIn("needs.linux-native.result == 'success'", regression)
         self.assertNotIn('needs.native-sanitizers', regression)
         self.assertIn("'native-build', 'native-sanitizers'", jobs['validation'])
@@ -587,11 +587,11 @@ class StructuralPolicyTest(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         production = workflow.split('  production-regression:\n', 1)[1].split(
             '\n  tpc-contracts:', 1)[0]
-        owners = production.split('for suite in ', 1)[1].split('\n          done', 1)[0]
-        self.assertIn('LocalGovernedFileSqlE2ETest; do', owners)
-        self.assertIn('file_backend=s3', owners)
-        self.assertIn('if [[ "$suite" == LocalGovernedFileSqlE2ETest ]]; '
-                      'then file_backend=local; fi', owners)
+        owners = production.split('          suites=(', 1)[1].split('      - name: Record owner', 1)[0]
+        self.assertIn('for file_backend in s3 local', owners)
+        self.assertIn('if [[ "$entry" == LocalGovernedFileSqlE2ETest ]]', owners)
+        self.assertIn('-Dpangrova.e2e.reuseForks=false', owners)
+        self.assertIn('verify-surefire-selection.py', owners)
         self.assertIn('-Dpangrova.e2e.file.backend="$file_backend"', owners)
         self.assertIn('-Dpangrova.e2e.excludedGroups=none -Dtest="$suite"', owners)
 
@@ -1297,7 +1297,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         jobs = {name: {'result': 'success'} for name in
                 ['change-scope', 'lint', 'website', 'lance-sdk',
                  'iceberg-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
-                 'production-image', 'production-regression', 'historical-production-image', 'historical-oss-linked',
+                 'production-image', 'production-regression',
                  'tpc-contracts', 'python-sdk']}
         jobs['change-scope']['outputs'] = {'runtime': runtime, 'tpc': tpc, 'website': website,
                                          'tooling': str(not pr).lower() if tooling is None else tooling,
@@ -1346,28 +1346,11 @@ class WorkflowPolicyTest(unittest.TestCase):
                 self.assertNotEqual(self.result(runtime='true', pr=False,
                                                 overrides={'production-regression': result}).returncode, 0)
 
-    def test_historical_upgrade_requires_exact_prior_artifacts_and_runtime(self):
-        prior = 'c45fc83a43efd22dd7f4dcdeb48ade33f9196d55'
-        production = self.workflow.split('  production-regression:\n', 1)[1].split('  tpc-contracts:', 1)[0]
-        for job in ('historical-production-image', 'historical-oss-linked'):
-            self.assertIn(f"needs.{job}.result == 'success'", production)
-            self.assertIn(f'artifact-ids: ${{{{ needs.{job}.outputs.artifact-id }}}}', production)
-            self.assertNotEqual(self.result(runtime='true', absent=(job,)).returncode, 0)
-            self.assertNotEqual(self.result(runtime='true', overrides={job: 'skipped'}).returncode, 0)
-            self.assertEqual(self.result(overrides={job: 'skipped'}).returncode, 0)
-        self.assertIn('ref: ' + prior, production)
-        for label in ('Run full regression', 'Run isolated Native runtime owner E2E'):
-            actual = production.split('      - name: ' + label, 1)[1].split('      - name:', 1)[0]
-            for prop in ('lib-dir', 'native-lib', 'jar-manifest', 'image-provenance', 'image-id', 'source-commit'):
-                self.assertIn('-Dpangrova.e2e.historical.' + prop + '=', actual)
-        linked = (ROOT / '.pangrova/scripts/run-oss-materialized-qualification.sh').read_text()
-        for prop in ('linked-lib-dir', 'linked-native-lib', 'linked-jar-manifest', 'isolated-connector-candidate', 'oss.fixture-dir'):
-            self.assertIn('-Dpangrova.e2e.historical.' + prop + '=', linked)
-        self.assertIn('"${historical[@]}"', linked)
-        self.assertIn('stage-historical-production-runtime.sh', production)
-        self.assertIn('stage-historical-linked-runtime.sh', production)
-        self.assertIn('compile-historical-oss-fixture.sh', production)
-        self.assertIn('digest-mismatch: error', production)
+    def test_current_image_is_built_once_and_reused_for_qualification(self):
+        self.assertEqual(self.workflow.count("docker buildx bake --load"), 1)
+        self.assertNotIn("historical-", self.workflow)
+        for text in (self.workflow, (SCRIPTS / "run-oss-materialized-qualification.sh").read_text()):
+            self.assertNotIn("pangrova.e2e.historical.", text)
 
     def test_ci_runs_protocol_and_tooling_tests_without_review_policy(self):
         lint = self.workflow.split('  lint:\n', 1)[1].split('  lance-sdk:\n', 1)[0]
@@ -1383,8 +1366,7 @@ class WorkflowPolicyTest(unittest.TestCase):
     def test_draft_feedback_is_distinct_from_review_and_release_validation(self):
         ready = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
         for name, job in [('ci', 'change-scope'), ('python-ecosystem-wheel', 'scope'),
-                          ('metastore-r0-rust-qualification', 'select'),
-                          ('metastore-s08-actual-storage-qualification', 'select')]:
+                          ('metastore-qualification', 'select')]:
             workflow = (WORKFLOWS / (name + '.yml')).read_text()
             events = workflow.split('  pull_request:', 1)[1].split('\n  ', 1)[1].splitlines()[0]
             for action in ('opened', 'reopened', 'synchronize', 'ready_for_review', 'converted_to_draft'):
@@ -1396,7 +1378,8 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn('Check draft tooling\n        if: github.event.pull_request.draft', aggregate)
 
     def test_metastore_uses_one_fresh_target_for_qualification_and_interop(self):
-        workflow = (WORKFLOWS / 'metastore-s08-actual-storage-qualification.yml').read_text()
+        workflow = (WORKFLOWS / 'metastore-qualification.yml').read_text()
+        workflow = workflow.split('  storage:\n', 1)[1].split('  platform:\n', 1)[0]
         self.assertEqual(workflow.count('rustup toolchain install'), 1)
         self.assertEqual(workflow.count('cargo build --manifest-path'), 1)
         self.assertIn('test ! -e "$CARGO_TARGET_DIR"', workflow)
@@ -1433,8 +1416,7 @@ class WorkflowPolicyTest(unittest.TestCase):
     def test_docs_can_skip_only_unselected_checks(self):
         result = self.result(overrides={'iceberg-sdk': 'skipped', 'linux-native': 'skipped', 'native-build': 'skipped',
                                        'java-build': 'skipped', 'production-image': 'skipped',
-                                       'production-regression': 'skipped', 'historical-production-image': 'skipped',
-                                       'historical-oss-linked': 'skipped'})
+                                       'production-regression': 'skipped'})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.result(overrides={'lint': 'skipped'}).returncode, 0)
         self.assertNotEqual(self.result(tooling='true', overrides={'lint': 'skipped'}).returncode, 0)
@@ -1445,7 +1427,7 @@ class WorkflowPolicyTest(unittest.TestCase):
 
     def test_selected_checks_cannot_fail_cancel_or_disappear(self):
         for name in ['iceberg-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
-                     'production-image', 'production-regression', 'historical-production-image', 'historical-oss-linked']:
+                     'production-image', 'production-regression']:
             for outcome in ['failure', 'cancelled', 'skipped']:
                 with self.subTest(name=name, outcome=outcome):
                     self.assertNotEqual(self.result(runtime='true', overrides={name: outcome}).returncode, 0)

@@ -5,22 +5,20 @@ SpotBugs, JDK 21 for Checkstyle, Maven 3.9+, Python 3.11+, Docker for
 container suites, and the pinned Rust and C++20 toolchains for Native work.
 Match `JAVA_HOME` with `PATH`. Use only the commands relevant to the change.
 
-## Repository and Java
+## Choose one Java check for the question
 
-```bash
-bash .pangrova/setup.sh --check
-bash .pangrova/scripts/check-module-manifest.sh
-python3 -B -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
-module=pangrova-testing/pangrova-testing-kit
-mvn -pl "$module" -am test-compile
-mvn -pl "$module" -Dtest=RegressionSelectionTest -DfailIfNoTests=true test
-mvn -pl "$module" -am test
-mvn -pl "$module" -am checkstyle:check
-mvn -pl "$module" -am verify -Pspotbugs-analysis -DskipTests
-```
+Set `module=pangrova-testing/pangrova-testing-kit` for these examples.
 
-Use `-am` when upstream artifacts have changed. Compilation and static
-analysis cover different risks from test execution.
+| Need | Command |
+|---|---|
+| Compile only, including changed dependencies | `mvn -pl "$module" -am test-compile` |
+| One test with current upstream artifacts installed | `mvn -pl "$module" -Dtest=RegressionSelectionTest -Dsurefire.failIfNoSpecifiedTests=true test` |
+| Module and upstream tests | `mvn -pl "$module" -am test` |
+| Style review (JDK 21) | `mvn -pl "$module" checkstyle:check` |
+| Static analysis (JDK 17) | `mvn -pl "$module" -am verify -Pspotbugs-analysis -DskipTests` |
+
+Maven test already compiles the selected reactor. For repository tools see
+[local diagnostics](development.md).
 
 ## Native
 

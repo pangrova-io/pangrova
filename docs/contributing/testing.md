@@ -60,9 +60,9 @@ dependency cohorts. See [ASan preparation](developer-guide.md#13-matching-addres
 
 Batch related changes locally across contributors. During implementation,
 use compilation and focused checks when they can inform the next edit.
-Before the final commit, one contributor collects the remaining selections
-for the entire candidate, prepares the matching runtime and runs E2E and
-smoke together. Push the verified batch together.
+At integration, collect the remaining selections for the assembled candidate,
+prepare the matching runtime and run E2E and smoke together. Reuse a result
+only when the tested inputs, selection and environment still match.
 
 Use one Maven invocation for compatible ordinary classes that share the same
 fixtures, backend and runtime. Surefire reuses one fork in the integration
@@ -77,8 +77,11 @@ mvn -B -Pnative-runtime,full-regression \
 ```
 
 Daily tests exclude native-required, routing-integration, performance and E2E.
-Full regression includes them but excludes native-runtime-owner selections,
-which run separately in isolated JVMs. For broad changes use the complete
+Production CI captures the Worker capability inventory once and excludes that
+capture, manual latency measurements and isolated runtime owners from the main
+reactor. The owner suites share one Maven invocation per runtime and file
+backend. Each class runs in a fresh JVM with `-Dpangrova.e2e.reuseForks=false`.
+CI checks the current attempt's Surefire reports for each requested selection. For broad changes use the complete
 [build sequence](https://github.com/pangrova-io/pangrova/blob/main/.pangrova/rules/build-pipeline.md#full-chain)
 in place of overlapping focused runs. The reactor includes activation smoke.
 Check the reports for every requested class and method, counts and skips. A
@@ -112,6 +115,10 @@ image ID and `-Dpangrova.e2e.excludedGroups=` as the other E2E suites do. The
 consumer re-verifies the frozen JAR manifest, the ordered role classpaths and
 that every staged JNI entry matches the Release library byte for byte, so a
 stale stage fails instead of testing old code.
+
+CI builds one production image from the candidate. The consumer verifies its
+revision and digest before testing. Retained-data reads, cancellation and
+recovery use the current runtime. No previous release image is required.
 
 Published images and tagged archives use role-local plugins. Production regression
 freezes the Coordinator, Worker and Standalone classpaths and the three private

@@ -28,7 +28,9 @@ Reuse evidence when source, dependencies, configuration, environment and
 selection match. On failure, keep the first relevant error and reproduce the
 smallest failing path. Rerun affected checks after the fix. Avoid polling CI
 or rebuilding an unchanged candidate. Keep the [final checks](ci-gates.md)
-bound to the revision being accepted.
+bound to the revision being accepted. Report business cutover, removal of
+obsolete code and dependencies, and production acceptance separately. Verify
+real callers and runtime dependencies before declaring a backend retired.
 
 Use the publication manifest and sidebar for new public pages. Keep temporary
 records outside `docs/`. Clean only artifacts you own after writers finish.
