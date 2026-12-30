@@ -101,21 +101,19 @@ pub(super) fn plan(
     if i.coordinator_certificate_sha256 != c.owner.certificate || !c.attach {
         return conflict();
     }
-    let Some(installed) = crate::source::apply::native_origin::current_installed(
-        s,
-        &ctx.command.route,
-        now,
-        ctx.crypto,
-    )?
-    else {
-        return conflict();
-    };
     let key = reference::key(g, &c.id, &c.owner, c.attach).map_err(err)?;
     let Some((verified, SourceCell::IndexReference(mut transfer))) =
         s.table_cell::<SourceCell>(key.clone())?
     else {
         return conflict();
     };
+    let Some((build_cut, SourceCell::IndexBuild(build))) =
+        s.table_cell::<SourceCell>(c.id.key(g).map_err(err)?)?
+    else {
+        return conflict();
+    };
+    let Some(installed)=crate::source::apply::native_origin::current_for_reference(s,&ctx.command.route,now,ctx.crypto,
+        &build.target,&build.principal,transfer.draft.authorization_revision,transfer.draft.catalog_revision)? else{return conflict();};
     if verified != c.verified
         || !c.matches(&transfer).map_err(err)?
         || transfer.published.is_some()
@@ -126,11 +124,6 @@ pub(super) fn plan(
     {
         return conflict();
     }
-    let Some((build_cut, SourceCell::IndexBuild(build))) =
-        s.table_cell::<SourceCell>(c.id.key(g).map_err(err)?)?
-    else {
-        return conflict();
-    };
     let owner = &c.owner;
     let d = &transfer.draft;
     let target = ManagedTableTarget {

@@ -593,6 +593,8 @@ message ReadNativeOriginObservationRequest {
   bytes reserved_observation_sha256 = 2;
   uint64 reservation_revision = 3;
   AnchorInstant absolute_deadline = 4;
+  // Recover the same observer's exact prior byte read; never a fresh permission or a lease extension.
+  optional uint64 physical_witness_revision = 5;
 }
 message NativeOriginObservation {
   ReadRoute route = 1;

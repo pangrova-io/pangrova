@@ -240,11 +240,18 @@ public final class ManagedFormatIntentCodec {
         }
     }
 
-    public sealed interface PolicyAction permits InitialPolicy, RefreshPolicy, ReserveOriginalObservation, WitnessOriginalBytes {}
+    public sealed interface PolicyAction permits InitialPolicy, RefreshPolicy, ReserveOriginalObservation, WitnessOriginalBytes, WitnessFreshAllocation {}
 
     public record InitialPolicy(SignedArtifact originalOrigin) implements PolicyAction {}
     /** An original read-only inspection request. Neither action is installation. */
     public record ReserveOriginalObservation(SignedArtifact originalOrigin) implements PolicyAction {}
+    /** A value to submit on the separate authenticated observer channel; not an admission. */
+    public record WitnessFreshAllocation(String reservationSha256,long physicalRevision,ByteString originalOwners) implements PolicyAction {
+        public WitnessFreshAllocation {
+            digestBytes(reservationSha256);
+            if(physicalRevision<=0 || originalOwners==null || originalOwners.isEmpty() || originalOwners.size()>32*1024) throw invalid();
+        }
+    }
     public record WitnessOriginalBytes(String reservationSha256, long reservationRevision, String physicalSha256)
             implements PolicyAction {
         public WitnessOriginalBytes {
@@ -285,7 +292,7 @@ public final class ManagedFormatIntentCodec {
     }
 
     static boolean inspection(PolicyInstall policy) {
-        return policy.action() instanceof ReserveOriginalObservation || policy.action() instanceof WitnessOriginalBytes;
+        return policy.action() instanceof ReserveOriginalObservation || policy.action() instanceof WitnessOriginalBytes || policy.action() instanceof WitnessFreshAllocation;
     }
 
     /** The identical stable namespace operation consumed by Rust command 31/subtype 3. */
@@ -293,6 +300,11 @@ public final class ManagedFormatIntentCodec {
         if (!inspection(policy)) throw invalid();
         return ByteString.copyFrom(SourceCatalogIntentCodec.hash(
                 ascii("PANGROVA-META-NATIVE-ORIGIN-INSPECTION-V17\0"), policyBody(policy)));
+    }
+
+    public static ByteString freshInstallOperation(PolicyInstall policy){
+        if (!(policy.action() instanceof InitialPolicy)) throw invalid();
+        return ByteString.copyFrom(SourceCatalogIntentCodec.hash(ascii("PANGROVA-NATIVE-FRESH-INITIAL-INSTALL-V17\0"),policyBody(policy)));
     }
 
     static byte[] policyBody(PolicyInstall policy) {
@@ -318,6 +330,12 @@ public final class ManagedFormatIntentCodec {
                 out.write(digestBytes(witness.reservationSha256()));
                 out.writeLong(witness.reservationRevision());
                 out.write(digestBytes(witness.physicalSha256()));
+            } else if(policy.action() instanceof WitnessFreshAllocation fresh){
+                out.writeByte(5);
+                out.write(digestBytes(fresh.reservationSha256()));
+                out.writeLong(fresh.physicalRevision());
+                out.writeShort(fresh.originalOwners().size());
+                fresh.originalOwners().writeTo(out);
             } else {
                 throw invalid();
             }

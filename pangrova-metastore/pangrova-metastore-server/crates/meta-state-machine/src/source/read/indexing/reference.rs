@@ -19,7 +19,7 @@ pub(super) fn read(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<Observation>> {
     let Some(policy) =
-        crate::source::apply::native_origin::current_installed(s, route, now, provider)?
+        crate::source::apply::native_origin::current_for_reference(s, route, now, provider,t,&q.principal,q.authorization_revision,q.catalog_revision)?
     else {
         return Ok(None);
     };
@@ -129,7 +129,7 @@ pub(super) fn base(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<Observation>> {
     let Some(policy) =
-        crate::source::apply::native_origin::current_installed(s, route, now, provider)?
+        crate::source::apply::native_origin::current_for_reference(s, route, now, provider,t,&q.principal,q.authorization_revision,q.catalog_revision)?
     else {
         return Ok(None);
     };

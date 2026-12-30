@@ -59,7 +59,7 @@ fn select(
         return Ok(None);
     };
     let Some(policy) =
-        crate::source::apply::native_origin::current_installed(selected, route, now, provider)?
+        crate::source::apply::native_origin::current_for_identity(selected, route, now, provider,&write.identity)?
     else {
         return Ok(None);
     };

@@ -26,15 +26,20 @@ public final class VerifiedSdkWriteDeployment {
 
     private final OriginalSdkWriteQualification qualification;
     private final Path drafts;
+    private final String acceptanceSha256;
 
     private VerifiedSdkWriteDeployment(OriginalSdkWriter writer,
             TrustedReleaseEvidence.VerifiedRole proof, Path drafts) {
         this.qualification = new OriginalSdkWriteQualification(writer, proof.acceptance().cohorts(),
                 proof.observedArtifacts().inventorySha256());
         this.drafts = drafts;
+        this.acceptanceSha256 = proof.acceptance().acceptanceSha256();
     }
 
     public OriginalSdkWriteQualification qualification() { return qualification; }
+
+    /** SHA-256 of the independently verified original SDK release acceptance report. */
+    public String acceptanceSha256() { return acceptanceSha256; }
 
     public Path drafts() { return drafts; }
 

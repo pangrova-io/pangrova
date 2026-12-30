@@ -806,8 +806,8 @@ pub fn read_accepted_task_authority(
         let exact = meta_protocol::managed::iceberg::IcebergInputProvenance::selected_native(&head, true).map_err(err)?;
         let meta_protocol::managed::iceberg::IcebergInputProvenance::NativeMembershipEvidence { digest, canonical, namespace } = exact
             else { return Ok(None); };
-        let Some(policy) = crate::source::apply::native_origin::current_installed(
-            &mut selected, source_route, now, provider,
+        let Some(policy) = crate::source::apply::native_origin::current_for_identity(
+            &mut selected, source_route, now, provider,&head.identity,
         )? else { return Ok(None); };
         if policy.body.namespace(policy.original.clone()).map_err(err)? != *namespace {
             return Ok(None);

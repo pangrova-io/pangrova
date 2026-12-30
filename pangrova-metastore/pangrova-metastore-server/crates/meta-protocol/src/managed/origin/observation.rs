@@ -19,13 +19,20 @@ impl InstallNativeProofPolicy {
     pub fn inspection_operation(&self) -> Result<Option<Hash>, CodecError> {
         match self.action {
             NativeProofPolicyInstallAction::ReserveOriginalObservation { .. }
-            | NativeProofPolicyInstallAction::WitnessOriginalBytes { .. } => {
+            | NativeProofPolicyInstallAction::WitnessOriginalBytes { .. }
+            | NativeProofPolicyInstallAction::WitnessFreshAllocation(_) => {
                 let mut b = OBSERVATION_DOMAIN.to_vec();
                 b.extend(self.inspection_wire()?);
                 Ok(Some(sha(&b)))
             }
             _ => Ok(None),
         }
+    }
+    /// Stable id of the administrative install, different from both observer receipts.
+    pub fn fresh_install_operation(&self) -> Result<Option<Hash>,CodecError>{
+        let NativeProofPolicyInstallAction::Initial{origin}=&self.action else{return Ok(None);};
+        if !super::fresh::has_fresh_commitments(origin,&self.qualification.body)?{return Ok(None);}
+        let mut b=b"PANGROVA-NATIVE-FRESH-INITIAL-INSTALL-V17\0".to_vec();b.extend(self.inspection_wire()?);Ok(Some(sha(&b)))
     }
     pub fn read_original_plan(&self) -> Option<&SignedNativeOriginalNamespaceProof> {
         match &self.action {
@@ -152,6 +159,7 @@ impl NativeOriginInspection {
 pub struct ObservationQuery {
     pub reservation: Hash,
     pub revision: u64,
+    pub physical_witness_revision: Option<u64>,
 }
 /// Exact original signed plan, not authority to issue or alter an object.
 pub struct OriginalObservation {

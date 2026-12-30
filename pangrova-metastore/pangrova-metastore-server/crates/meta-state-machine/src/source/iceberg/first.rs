@@ -38,11 +38,11 @@ pub(super) fn plan(
     }
     let g = s.generation;
     let op = cmd.command;
-    let Some(policy) = crate::source::apply::native_origin::current_installed(
+    let Some(policy) = crate::source::apply::native_origin::current_for_table(
         s,
         &op.route,
         op.observed_at,
-        cmd.crypto,
+        cmd.crypto,before,
     )?
     else {
         return Ok(PlanDecision::Conflict);

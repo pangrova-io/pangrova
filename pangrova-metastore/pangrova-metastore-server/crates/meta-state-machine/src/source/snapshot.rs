@@ -467,9 +467,8 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
         if record.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE || record.revision > self.applied {
             return Err(err("source snapshot scope/revision mismatch"));
         }
-        // No actual original native external provider qualification has been
-        // installed in this source-only batch. A checksum-valid isolated head,
-        // journal or derived index must not bypass the denied global custody row.
+        // A fresh enrollment can restore its original empty custody head. It cannot by itself
+        // restore a published native table, journal or index without its complete issuance chain.
         if matches!(
             &record.value,
             SourceRelativeValue::Source(
@@ -477,7 +476,6 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     | SourceCell::PaimonHead(_)
                     | SourceCell::NativeNameIndex(_)
                     | SourceCell::ManagedFormatJournal(_)
-                    | SourceCell::NativeNameCustody(_)
             )
         ) {
             return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
@@ -1112,10 +1110,21 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 let h = self.managed_head(&i.identity, format)?;
                 i.require_head(h.identity(), h.format()).map_err(err)?;
             }
-            SourceRelativeValue::Source(SourceCell::NativeNameCustody(_)) => {
-                return Err(err(
-                    "native global name custody requires qualified original provider closure",
-                ))
+            SourceRelativeValue::Source(SourceCell::NativeNameCustody(c)) => {
+                use meta_protocol::source::publication as pubn;
+                let g=self.generation;
+                let (r,p)=meta_protocol::managed::policy::SignedNativeProofPolicy::decode(&self.raw(
+                    &meta_protocol::managed::policy::native_proof_policy_key(g).map_err(err)?)?).map_err(err)?;
+                let SourceCell::NativeFreshOrigin(f)=self.source(pubn::native_fresh_origin_key(g).map_err(err)?)? else{return Err(err("missing original fresh witness"));};
+                let SourceCell::NativeOriginInspection(o)=self.source(pubn::native_origin_inspection_key(g).map_err(err)?)? else{return Err(err("missing original physical witness"));};
+                f.require_install(&o,&p,r,c,self.applied_log).map_err(err)?;
+                if c.changed_at.index!=record.revision || c.changed_at.index!=r || c.active.is_some()
+                    || c.published!=meta_protocol::managed::names::NativeNameRoot::empty(){
+                    return Err(err("noninitial native custody requires its original name/slot transition closure"));
+                }
+                self.historical_actor(RootActorRole::Administrator,o.original.administrator_certificate_sha256,o.original.administrator_enrollment_revision,c.changed_at)?;
+                self.native_historical_actor(&p.body.writer,c.changed_at)?;
+                self.native_historical_actor(&p.body.observer,c.changed_at)?;
             }
             SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j)) => {
                 let w = &j.write;
@@ -2485,6 +2494,23 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 }
                 custody.require_journal(&journal).map_err(err)?;
                 self.native_slot_actor_history(&custody.write, &custody.slot)?;
+            }
+            SourceRelativeValue::Source(SourceCell::NativeFreshOrigin(row)) => {
+                let SourceCell::NativeOriginInspection(origin) = self.source(meta_protocol::source::publication::native_origin_inspection_key(self.generation).map_err(err)?)? else {
+                    return Err(err("native provider ownership lacks original observer reservation"));
+                };
+                if row.at.index != record.revision || !row.at.at_or_before(self.applied_log)
+                    || origin.witnessed_at.is_none_or(|at|at.index>=row.at.index || !at.at_or_before(row.at)){
+                    return Err(err("native provider ownership is outside its original byte read and semantic witness"));
+                }
+                row.witness.require_observation(&origin).map_err(err)?;
+                for owner in &row.witness.sources.owners {
+                    let key = meta_protocol::source::catalog::catalog_revision_key(self.generation,&owner.catalog,&owner.incarnation,owner.revision).map_err(err)?;
+                    let Some(d) = self.optional_record(key)? else {return Err(err("missing original native allocation catalog"));};
+                    if d.revision>row.at.index || !matches!(d.value,SourceRelativeValue::Catalog(CatalogCell::Revision(c)) if owner.matches_catalog(&c)){
+                        return Err(err("original native allocation catalog differs"));
+                    }
+                }
             }
             SourceRelativeValue::Source(SourceCell::NativeOriginInspection(row)) => {
                 let origin=row.original.read_original_plan().ok_or_else(||err("not an original reservation"))?;

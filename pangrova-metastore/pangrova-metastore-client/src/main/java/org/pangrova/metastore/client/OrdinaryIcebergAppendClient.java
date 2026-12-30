@@ -56,8 +56,7 @@ public final class OrdinaryIcebergAppendClient extends SourceObjectTransfer<Ordi
         }
         byte[] body() {
             return SourceCatalogIntentCodec.encode(out -> {
-                QualityRuleIntentCodec.writeScope(out,write.owner(),write.acceptanceSha256(),write.scope());
-                out.writeLong(write.catalogRevision()); out.writeLong(1); out.write(digestBytes(write.commitFingerprint()));
+                write.writeOriginal(out);
                 out.write(digestBytes(policy));out.write(digestBytes(parentSha256));text(out,tableRoot,4096);text(out,baseUri,4096);base.encodeTo(out);
             });
         }

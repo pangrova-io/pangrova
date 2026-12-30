@@ -130,7 +130,7 @@ fn verify_reserved(
     Ok(!selected.exhausted)
 }
 
-fn stored(s: &mut Selected<'_, '_>) -> io::Result<Option<NativeOriginInspection>> {
+pub(super) fn stored(s: &mut Selected<'_, '_>) -> io::Result<Option<NativeOriginInspection>> {
     let key = published::native_origin_inspection_key(s.generation).map_err(err)?;
     match s.table_cell::<SourceCell>(key)? {
         Some((revision, SourceCell::NativeOriginInspection(v)))
@@ -175,6 +175,17 @@ pub(in crate::source) fn authorize(
                 expires_at: Some(row.valid_through),
             })
         }
+        Action::WitnessFreshAllocation(w) => {
+            let Some(row) = stored(s)? else {return Ok(None);};
+            if now >= row.valid_through || i.administrator_certificate_sha256 != row.original.administrator_certificate_sha256
+                || i.administrator_enrollment_revision != row.original.administrator_enrollment_revision
+                || i.qualification != row.original.qualification || w.require_observation(&row).is_err()
+                || !verify_reserved(s,&row.original,target,now,crypto)? || !fresh::current_owners(s,&w.sources)? {
+                return Ok(None);
+            }
+            Some(SourceAuthorization{expires_at:Some(row.valid_through)})
+        }
+        Action::Initial{..} => fresh::authorize_install(s,i,target,now,crypto)?,
         _ => None,
     };
     Ok(grant)
@@ -194,6 +205,17 @@ impl Transition<'_> {
             return Ok(replay);
         }
         let conflict = || PlanError::Rejected(SourceAuthorityRejection::Conflict);
+        if let Action::WitnessFreshAllocation(w) = &i.action {
+            return self.witness_fresh_native(s,i,w);
+        }
+        let fresh_key=published::native_fresh_origin_key(s.generation).map_err(err)?;
+        let mut changes=Vec::new();
+        if matches!(i.action,Action::ReserveOriginalObservation{..}){
+            // An installed origin remains available for recovery. Only an expired,
+            // uninstalled reservation may be superseded, deleting its witness atomically.
+            if s.get(meta_protocol::managed::policy::native_proof_policy_key(s.generation).map_err(err)?)?.is_some(){return Err(conflict());}
+            if s.get(fresh_key.clone())?.is_some(){changes.push(Change::Delete(fresh_key));}
+        }
         let value = match &i.action {
             Action::ReserveOriginalObservation { .. } => {
                 let now = cmd.observed_at;
@@ -226,11 +248,9 @@ impl Transition<'_> {
             return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
         }
         let cell = SourceCell::NativeOriginInspection(Box::new(value));
+        changes.push(Change::Put(cell.key(s.generation).map_err(err)?,cell.encode(self.applied.index).map_err(err)?));
         Ok(Mutation {
-            changes: vec![Change::Put(
-                cell.key(s.generation).map_err(err)?,
-                cell.encode(self.applied.index).map_err(err)?,
-            )],
+            changes,
             entered_now: false,
             receipt: SourceAuthorityReceipt {
                 operation_id: cmd.operation_id.clone(),
@@ -273,7 +293,9 @@ pub fn read_native_origin_observation(
         || transport.enrollment_revision != actor.enrollment_revision
         || transport.permanent_process_sha256 != actor.permanent_process_sha256
         || now >= row.valid_through
-        || row.witnessed_at.is_some()
+        || row.witnessed_at.map(|c|c.index)!=query.physical_witness_revision
+        || query.physical_witness_revision.is_some() && (s.get(meta_protocol::managed::policy::native_proof_policy_key(g).map_err(err)?)?.is_some()
+            || s.get(published::native_global_name_custody_key(g).map_err(err)?)?.is_some())
         || row.reserved_at.index != query.revision
         || row.original.inspection_operation().map_err(err)? != Some(query.reservation)
         || !verify_reserved(&mut s, &row.original, target, now, crypto)?
@@ -290,12 +312,12 @@ pub fn read_native_origin_observation(
 /// A read-only inspection is never a substitute for this installed policy.
 /// Re-resolve both permanent coordinator processes, both pinned signers and
 /// the exact selected routes before using a previously prepared SDK journal.
-pub(in crate::source) fn current_installed(
+fn active_policy(
     selected: &mut Selected<'_, '_>,
     target: &MetaScopeRoute,
     now: InstantValue,
     crypto: &rustls::crypto::CryptoProvider,
-) -> io::Result<Option<meta_protocol::managed::policy::SignedNativeProofPolicy>> {
+) -> io::Result<Option<(u64,meta_protocol::managed::policy::SignedNativeProofPolicy)>> {
     use meta_protocol::managed::policy::{native_proof_policy_key, SignedNativeProofPolicy};
     let Some(bytes) = selected.get(native_proof_policy_key(selected.generation).map_err(err)?)?
     else {
@@ -354,5 +376,59 @@ pub(in crate::source) fn current_installed(
     {
         return Ok(None);
     }
+    Ok(Some((rev,policy)))
+}
+
+mod fresh;
+
+type NativePolicy=meta_protocol::managed::policy::SignedNativeProofPolicy;
+use meta_protocol::managed::{format::ManagedFormatIdentity,iceberg::ManagedIcebergTable};
+/// Resolve the actual Meta-issued index base and its original positive storage scope;
+/// a naked target or table UUID is not an enclave grant.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::source) fn current_for_reference(s:&mut Selected<'_,'_>,route:&MetaScopeRoute,now:InstantValue,p:&rustls::crypto::CryptoProvider,
+    target:&meta_protocol::managed::iceberg::ManagedTableTarget,principal:&str,acl:u64,revision:u64)->io::Result<Option<NativePolicy>>{
+    let Some((t,grant))=crate::source::iceberg::index_reference::physical_base(s,target,principal,acl,revision)? else{return Ok(None);};
+    scoped(s,route,now,p,&t.tenant,&t.catalog,&t.catalog_incarnation,t.catalog_revision,&t.location,grant.metadata.scope_sha256,None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scoped(s:&mut Selected<'_,'_>,route:&MetaScopeRoute,now:InstantValue,p:&rustls::crypto::CryptoProvider,
+    tenant:&str,catalog:&str,incarnation:&str,revision:u64,root:&str,scope:[u8;32],native_namespace:Option<&[u8]>)->io::Result<Option<NativePolicy>>{
+    use meta_protocol::source::catalog as cat;
+    let Some((installed_rev,policy))=active_policy(s,route,now,p)? else{return Ok(None);};
+    let g=s.generation;
+    let Some((_,SourceCell::NativeFreshOrigin(f)))=s.table_cell::<SourceCell>(published::native_fresh_origin_key(g).map_err(err)?)? else{return Ok(None);};
+    let Some((_,SourceCell::NativeNameCustody(c)))=s.table_cell::<SourceCell>(published::native_global_name_custody_key(g).map_err(err)?)? else{return Ok(None);};
+    let Some(original)=stored(s)? else{return Ok(None);};
+    if f.require_install(&original,&policy,installed_rev,&c,s.applied).is_err(){return Ok(None);}
+    let Some(owner)=f.witness.sources.owners.iter().find(|o|o.tenant==tenant && o.catalog==catalog && o.incarnation==incarnation
+        && o.revision==revision && o.storage.scope==scope && native_namespace.is_none_or(|n|n==o.namespace)
+        && root.strip_prefix(&o.storage.root).is_some_and(|suffix|suffix.starts_with('/')&&suffix.len()>1)) else{return Ok(None);};
+    let Some(cat::CatalogCell::Current(current))=s.catalog(cat::catalog_current_key(g,catalog).map_err(err)?)? else{return Ok(None);};
+    if !owner.matches_catalog(&current) || s.catalog(cat::catalog_revision_key(g,catalog,incarnation,revision).map_err(err)?)?!=Some(cat::CatalogCell::Revision(current)) || s.exhausted {return Ok(None);}
     Ok(Some(policy))
+}
+pub(in crate::source) fn current_for_identity(s:&mut Selected<'_,'_>,route:&MetaScopeRoute,now:InstantValue,p:&rustls::crypto::CryptoProvider,
+    t:&ManagedFormatIdentity)->io::Result<Option<NativePolicy>>{
+    scoped(s,route,now,p,&t.table.tenant,&t.table.catalog,&t.deployment_incarnation,t.deployment_revision,
+        &t.table_root,t.storage_namespace_sha256,Some(&t.native_catalog_namespace_id))
+}
+pub(in crate::source) fn current_for_table(s:&mut Selected<'_,'_>,route:&MetaScopeRoute,now:InstantValue,p:&rustls::crypto::CryptoProvider,
+    t:&ManagedIcebergTable)->io::Result<Option<NativePolicy>>{
+    if let Some(i)=&t.ordinary {
+        return scoped(s,route,now,p,&t.tenant,&t.catalog,&t.catalog_incarnation,t.catalog_revision,&t.location,i.metadata.scope_sha256,None);
+    }
+    let k=published::source_head_identity_key(s.generation,&t.table_identity(),&t.catalog_incarnation).map_err(err)?;
+    let Some(SourceCell::IcebergHead(h))=s.source(k)? else{return Ok(None);};
+    if h.identity.table!=t.table_identity() || h.identity.table_uuid!=t.table_uuid || h.identity.deployment_incarnation!=t.catalog_incarnation
+         || h.identity.deployment_revision!=t.catalog_revision || h.identity.table_root!=t.location {return Ok(None);}
+    // Only extract the physical identity. The caller still verifies exact original snapshot/hold.
+    current_for_identity(s,route,now,p,&h.identity)
+}
+pub(in crate::source) fn current_for_retained(s:&mut Selected<'_,'_>,route:&MetaScopeRoute,now:InstantValue,p:&rustls::crypto::CryptoProvider,
+    t:&meta_protocol::source::materialization::RetainedSourceUse)->io::Result<Option<NativePolicy>>{
+    // No lookup of today's head: previous snapshots remain authorized only by the caller's
+    // exact original retained source + reverse hold + current read rights.
+    scoped(s,route,now,p,&t.source.tenant,&t.source.catalog,&t.source.catalog_incarnation,t.catalog_revision,&t.root,t.metadata.scope_sha256,None)
 }

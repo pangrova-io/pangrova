@@ -280,18 +280,24 @@ impl<'a, 'b> SourceGeneration<'a, 'b> {
             }
             baseline_through = r.admitted.index;
         }
-        // New native policy is structurally recognized, but no portable/current
-        // source generation can claim original SDK proof before its actual
-        // provider+root admission/physical closure are implemented.
-        if read(
-            view,
-            meta_protocol::managed::policy::native_proof_policy_key(g).map_err(err)?,
-        )?
-        .is_some()
-        {
-            return Err(err(
-                "native proof policy requires actual qualified original provider closure",
-            ));
+        // The fixed policy is not itself a grant or a recoverable installation. Both
+        // witness rows and the disjoint global custody record must name the *same*
+        // original post-activation cut. The source scanner checks their historical
+        // actor enrollments, signatures and immutable catalog projections separately.
+        use meta_protocol::source::publication::{self as published,SourceCell};
+        let nk=meta_protocol::managed::policy::native_proof_policy_key(g).map_err(err)?;
+        let ck=published::native_global_name_custody_key(g).map_err(err)?;
+        match (read(view,nk)?,read(view,ck)?){
+            (None,None)=>{}
+            (Some(raw),Some(custody)) if complete && pending.is_none()=>{
+                let (nr,np)=meta_protocol::managed::policy::SignedNativeProofPolicy::decode(&raw).map_err(err)?;
+                let (cr,SourceCell::NativeNameCustody(c))=SourceCell::decode(&custody).map_err(err)? else{return Err(err("invalid native global custody kind"));};
+                let (or,SourceCell::NativeOriginInspection(o))=SourceCell::decode(&need(view,published::native_origin_inspection_key(g).map_err(err)?)?).map_err(err)? else{return Err(err("missing native original reservation"));};
+                let (fr,SourceCell::NativeFreshOrigin(f))=SourceCell::decode(&need(view,published::native_fresh_origin_key(g).map_err(err)?)?).map_err(err)? else{return Err(err("missing independently reconciled fresh allocation"));};
+                if nr<=baseline_through || o.reserved_at.index<=baseline_through || or!=o.current_revision() || fr!=f.at.index || cr!=c.changed_at.index{return Err(err("native enrollments must follow actual source bootstrap"));}
+                f.require_install(&o,&np,nr,&c,id).map_err(err)?;
+            }
+            _=>return Err(err("partial or pre-activation native policy/custody installation")),
         }
         let config = read(
             view,

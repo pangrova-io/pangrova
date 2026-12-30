@@ -97,14 +97,14 @@ pub fn read_iceberg_input(
 
 fn retained_native_route(s:&mut Selected<'_,'_>, ctx:&IcebergInputContext<'_>,result:Option<IcebergInput>)
     ->io::Result<Option<IcebergInput>>{
-    if matches!(&result,Some(IcebergInput{provenance:IcebergInputProvenance::OrdinaryFirstWrite(_),..})) {
+    if let Some(IcebergInput{provenance:IcebergInputProvenance::OrdinaryFirstWrite(_)|IcebergInputProvenance::OrdinaryPositiveWrite{..},table,..})=&result {
         // Fail before issuing the first Worker task or creating orphan objects when the native producer is unqualified.
-        let Some(policy)=crate::source::apply::native_origin::current_installed(s,ctx.source_route,ctx.now,ctx.provider)? else{return Ok(None);};
+        let Some(policy)=crate::source::apply::native_origin::current_for_table(s,ctx.source_route,ctx.now,ctx.provider,table)? else{return Ok(None);};
         if s.exhausted || policy.body.writer.certificate_sha256!=ctx.transport.certificate_sha256
                 || policy.body.writer.enrollment_revision!=ctx.transport.enrollment_revision {return Ok(None);}
     }
-    if let Some(IcebergInput{provenance:IcebergInputProvenance::NativeMembershipEvidence{namespace,..},..})=&result {
-        let Some(current)=crate::source::apply::native_origin::current_installed(s,ctx.source_route,ctx.now,ctx.provider)? else{return Ok(None)};
+    if let Some(IcebergInput{provenance:IcebergInputProvenance::NativeMembershipEvidence{namespace,..},table,..})=&result {
+        let Some(current)=crate::source::apply::native_origin::current_for_table(s,ctx.source_route,ctx.now,ctx.provider,table)? else{return Ok(None)};
         // This new private physical route never substitutes a latest proof or ignores a
         // rotated/different allocation. Digest-only public/signed reads remain unchanged.
         if current.body.namespace(current.original.clone()).map_err(err)?!=**namespace || s.exhausted {return Ok(None)}

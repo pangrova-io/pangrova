@@ -865,7 +865,7 @@ pub fn qualify_source_transport(
                 expires_at: Some(expires),
             }
         }
-        SourceIntent::QualifyNativeProofPolicy(i) if i.inspection_operation().is_ok_and(|v|v.is_some()) => {
+        SourceIntent::QualifyNativeProofPolicy(i) if i.inspection_operation().is_ok_and(|v|v.is_some()) || i.fresh_install_operation().is_ok_and(|v|v.is_some()) => {
             let Some(auth)=apply::native_origin::authorize(&mut selected,i,target,now,provider)? else {no!()}; auth
         }
         SourceIntent::QualifyCatalogConfig(_)

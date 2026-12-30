@@ -42,18 +42,6 @@ pub(in crate::source) fn authorize(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
     owner.validate().map_err(err)?;
-    // SDK originals are durable effects: do not start a slot when this node is not
-    // the producer of an actually installed and currently admitted independent proof namespace.
-    let Some(native) = super::native_origin::current_installed(selected, target, now, provider)?
-    else {
-        return Ok(None);
-    };
-    if native.body.writer.certificate_sha256 != owner.write.owner.coordinator_certificate_sha256
-        || native.body.writer.enrollment_revision
-            != owner.write.owner.coordinator_enrollment_revision
-    {
-        return Ok(None);
-    }
     let q = &owner.write;
     let s = &q.scope;
     let t = &s.target;
@@ -102,6 +90,18 @@ pub(in crate::source) fn authorize(
     else {
         return Ok(None);
     };
+    // SDK originals are durable effects: do not start a slot when this node is not
+    // the producer of an actually installed and currently admitted independent proof namespace.
+    let Some(native) = super::native_origin::current_for_table(selected, target, now, provider,&input.table)?
+    else {
+        return Ok(None);
+    };
+    if native.body.writer.certificate_sha256 != owner.write.owner.coordinator_certificate_sha256
+        || native.body.writer.enrollment_revision
+            != owner.write.owner.coordinator_enrollment_revision
+    {
+        return Ok(None);
+    }
     let valid=match input.provenance {
         IcebergInputProvenance::OrdinaryFirstWrite(policy)=>policy==owner.policy && owner.matches(&input.table,policy),
         IcebergInputProvenance::OrdinaryPositiveWrite{policy,..} if policy==owner.policy =>{
@@ -353,11 +353,6 @@ pub fn read_ordinary_iceberg_preparation(
     };
     use meta_protocol::source::publication as published;
     use sha2::{Digest, Sha256};
-    let Some(policy) =
-        super::native_origin::current_installed(&mut selected, target, now, provider)?
-    else {
-        return Ok(None);
-    };
     let key = published::original_journal_key(g, &q.execution_id).map_err(err)?;
     let Some((rev, SourceCell::ManagedFormatJournal(journal))) =
         selected.table_cell::<SourceCell>(key)?
@@ -365,6 +360,11 @@ pub fn read_ordinary_iceberg_preparation(
         return Ok(None);
     };
     let w = &journal.write;
+    let Some(policy) =
+        super::native_origin::current_for_identity(&mut selected, target, now, provider,&w.identity)?
+    else {
+        return Ok(None);
+    };
     let Some(admission) = selected.admission(q.execution_id.as_bytes())? else {
         return Ok(None);
     };

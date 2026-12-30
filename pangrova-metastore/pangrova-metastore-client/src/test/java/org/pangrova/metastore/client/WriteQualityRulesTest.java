@@ -30,6 +30,27 @@ class WriteQualityRulesTest {
             OWNER, "21".repeat(32), SCOPE, 11, 3, "22".repeat(32));
 
     @Test
+    void nativeAppendOwnerDoesNotResetPositiveParentRevisionToOne() throws java.io.IOException {
+        var key="warehouse/orders/metadata/original.json";
+        var revision=new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
+                "35".repeat(32),key,"v1",11);
+        for (long head : new long[]{1,2,257}) {
+            var write=new WriteQualityRules.Original(OWNER,ORIGINAL.acceptanceSha256(),SCOPE,11,head,ORIGINAL.commitFingerprint());
+            byte[] actual=new OrdinaryIcebergAppendClient.Owner(write,"36".repeat(32),"37".repeat(32),
+                    "s3://bucket/warehouse/orders","s3://bucket/"+key,new TransferObject(revision,"38".repeat(32))).body();
+            byte[] prefix=SourceCatalogIntentCodec.encode(out->QualityRuleIntentCodec.writeScope(out,OWNER,ORIGINAL.acceptanceSha256(),SCOPE));
+            var in=new java.io.DataInputStream(new java.io.ByteArrayInputStream(actual));
+            org.junit.jupiter.api.Assertions.assertArrayEquals(prefix,in.readNBytes(prefix.length));
+            assertEquals(11,in.readLong());
+            assertEquals(head,in.readLong());
+            org.junit.jupiter.api.Assertions.assertArrayEquals(java.util.HexFormat.of().parseHex(ORIGINAL.commitFingerprint()),in.readNBytes(32));
+            assertEquals(write.statementSha256(),java.util.HexFormat.of().formatHex(SourceCatalogIntentCodec.hash(
+                    SourceCatalogIntentCodec.ascii("PANGROVA-META-WRITE-QUALITY-GATE-V17\0"),
+                    java.util.Arrays.copyOf(actual,prefix.length+48))));
+        }
+    }
+
+    @Test
     void writerStatementMatchesRustAndEmptyRosterStillRequiresRevision() {
         assertEquals("171ad321057cd24ab5af71d80170018d1eca5f0f74ff7e84d6520a79ad58ae5e",
                 ORIGINAL.statementSha256());

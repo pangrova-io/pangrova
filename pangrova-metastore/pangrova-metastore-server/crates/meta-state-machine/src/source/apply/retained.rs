@@ -111,7 +111,7 @@ fn input_request(
     match &input.provenance {
         IcebergInputProvenance::NativeMembershipEvidence { namespace, .. } => {
             let Some(current) =
-                super::native_origin::current_installed(selected, route, now, provider)?
+                super::native_origin::current_for_table(selected, route, now, provider,&input.table)?
             else {
                 return Ok(None);
             };
@@ -186,7 +186,7 @@ fn dependency_target(
     else {
         return Ok(None);
     };
-    let Some(policy) = super::native_origin::current_installed(selected, route, now, provider)?
+    let Some(policy) = super::native_origin::current_for_identity(selected, route, now, provider,&head.identity)?
     else {
         return Ok(None);
     };
@@ -464,7 +464,7 @@ pub(super) fn interval_roles(
     else {
         return Err(PlanError::Denied);
     };
-    let Some(policy) = super::native_origin::current_installed(selected, route, now, provider)?
+    let Some(policy) = super::native_origin::current_for_identity(selected, route, now, provider,&head.identity)?
     else {
         return Err(PlanError::Denied);
     };

@@ -7,6 +7,7 @@
 #[cfg(feature = "bootstrap-signature")]
 pub mod physical;
 pub mod observation;
+pub mod fresh;
 use crate::{
     command::{framed, read_frame},
     index::pages::{DomainLeaf, MAX_PAGE_BYTES},
@@ -341,6 +342,7 @@ pub enum NativeProofPolicyInstallAction {
     /// Freeze actual signed inputs for read-only observation; no policy is installed.
     ReserveOriginalObservation { origin: SignedNativeOriginalNamespaceProof },
     WitnessOriginalBytes { reservation_sha256: Hash, reservation_revision: u64, physical_sha256: Hash },
+    WitnessFreshAllocation(fresh::FreshWitness),
     Initial {
         origin: SignedNativeOriginalNamespaceProof,
     },
@@ -379,6 +381,7 @@ impl InstallNativeProofPolicy {
                 p.extend(reservation_revision.to_be_bytes());
                 p.extend(physical_sha256);
             }
+            NativeProofPolicyInstallAction::WitnessFreshAllocation(w) => {p.push(5); w.append(p)?;}
             NativeProofPolicyInstallAction::Initial { origin } => {
                 p.push(1);
                 origin.append(p)?;
@@ -403,6 +406,7 @@ impl InstallNativeProofPolicy {
         let action = match r.u8()? {
             3 => NativeProofPolicyInstallAction::ReserveOriginalObservation { origin: SignedNativeOriginalNamespaceProof::read(r)? },
             4 => NativeProofPolicyInstallAction::WitnessOriginalBytes { reservation_sha256: hash(r)?, reservation_revision: r.u64()?, physical_sha256: hash(r)? },
+            5 => NativeProofPolicyInstallAction::WitnessFreshAllocation(fresh::FreshWitness::read(r)?),
             1 => NativeProofPolicyInstallAction::Initial {
                 origin: SignedNativeOriginalNamespaceProof::read(r)?,
             },

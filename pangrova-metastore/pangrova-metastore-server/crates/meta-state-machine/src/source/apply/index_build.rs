@@ -14,7 +14,11 @@ use meta_protocol::{
 pub(in crate::source) fn require_reference_writer(selected:&mut Selected<'_,'_>,i:&Intent,
     route:&MetaScopeRoute,now:InstantValue,provider:&rustls::crypto::CryptoProvider)->io::Result<bool>{
     if !matches!(i.action,Action::StartReference(_)|Action::AckReference{..}|Action::VerifyReference(_)) {return Ok(true)}
-    let Some(policy)=super::native_origin::current_installed(selected,route,now,provider)? else{return Ok(false)};
+    let g=selected.generation;
+    let Some((_,SourceCell::IndexBuild(b)))=selected.table_cell::<SourceCell>(i.id.key(g).map_err(err)?)? else{return Ok(false);};
+    let Some((_,SourceCell::IndexPin(pin)))=selected.table_cell::<SourceCell>(meta_protocol::source::indexing::pin::key(g,&i.id,&i.owner).map_err(err)?)? else{return Ok(false);};
+    if b.id!=i.id || pin.id!=i.id || pin.owner!=i.owner || pin.phase!=meta_protocol::source::indexing::pin::Phase::Held{return Ok(false);}
+    let Some(policy)=super::native_origin::current_for_reference(selected,route,now,provider,&b.target,&b.principal,pin.source.authorization_revision,pin.source.catalog_revision)? else{return Ok(false);};
     Ok(policy.body.writer.certificate_sha256==i.owner.certificate && policy.body.writer.enrollment_revision==i.owner.enrollment
        && !matches!(&i.action,Action::VerifyReference(w) if !w.selected(&policy)) && !selected.exhausted)
 }

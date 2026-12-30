@@ -18,7 +18,7 @@ pub(super) async fn read(
         .reserved_observation_sha256
         .try_into()
         .map_err(|_| invalid("reserved original observation"))?;
-    if reservation == [0; 32] || w.reservation_revision == 0 {
+    if reservation == [0; 32] || w.reservation_revision == 0 || w.physical_witness_revision.is_some_and(|r|r<=w.reservation_revision) {
         return Err(invalid("full original reservation and revision"));
     }
     let revision = w.reservation_revision;
@@ -31,6 +31,7 @@ pub(super) async fn read(
                 ObservationQuery {
                     reservation,
                     revision,
+                    physical_witness_revision:w.physical_witness_revision,
                 },
                 certificate,
                 d,

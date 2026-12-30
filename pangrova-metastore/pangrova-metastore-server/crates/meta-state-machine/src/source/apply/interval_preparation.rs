@@ -77,9 +77,11 @@ fn roles(selected:&mut Selected<'_, '_>,intent:&IntervalPreparationIntent,declar
     let prepared=IntervalPreparation{original:intent.clone(),held_at:applied,
         roster_sha256:retained_interval_roster(&target,&before,&base).map_err(err)?,consumed_at:None};
     prepared.require_roles(&target,&before,&base).map_err(err)?;
-    let Some(policy)=super::native_origin::current_installed(selected,route,now,provider)? else{return Err(PlanError::Denied)};
-    let expected=policy.body.namespace(policy.original.clone()).map_err(err)?;
-    if prepared.require_namespace([&target,&before,&base],&expected).is_err(){return Err(PlanError::Denied)}
+    for row in [&target,&before,&base]{
+        let Some(policy)=super::native_origin::current_for_retained(selected,route,now,provider,row)? else{return Err(PlanError::Denied);};
+        let expected=policy.body.namespace(policy.original.clone()).map_err(err)?;
+        if IntervalPreparation::require_role_namespace(row,&expected).is_err(){return Err(PlanError::Denied);}
+    }
     Ok((prepared,target,before,base))
 }
 

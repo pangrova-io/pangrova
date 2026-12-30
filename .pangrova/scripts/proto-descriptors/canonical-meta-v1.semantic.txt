@@ -3328,6 +3328,8 @@ file {
     field { name: "reserved_observation_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "reservedObservationSha256" }
     field { name: "reservation_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "reservationRevision" }
     field { name: "absolute_deadline" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "physical_witness_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "physicalWitnessRevision" proto3_optional: true }
+    oneof_decl { name: "_physical_witness_revision" }
   }
   message_type {
     name: "NativeOriginObservation"

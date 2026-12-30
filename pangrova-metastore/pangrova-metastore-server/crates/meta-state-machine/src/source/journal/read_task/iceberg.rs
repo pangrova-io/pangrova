@@ -78,7 +78,7 @@ pub(super) fn authorized(
         let native_input=if approval.materialization_native {
             use meta_protocol::managed::iceberg::IcebergInputProvenance;
             let IcebergInputProvenance::NativeMembershipEvidence{namespace,..}=&actual.provenance else{return Ok(None);};
-            let Some(policy)=crate::source::apply::native_origin::current_installed(selected,route,now,provider)? else{return Ok(None);};
+            let Some(policy)=crate::source::apply::native_origin::current_for_table(selected,route,now,provider,&actual.table)? else{return Ok(None);};
             if policy.body.namespace(policy.original.clone()).map_err(err)?!=**namespace {return Ok(None);}
             // The current Native root is only returned to the original Worker.
             // Its actual provider archive and official SDK must prove that file.

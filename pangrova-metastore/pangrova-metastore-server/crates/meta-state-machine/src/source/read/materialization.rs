@@ -212,7 +212,7 @@ fn physical(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePri
     }
     let IcebergInputProvenance::NativeMembershipEvidence{canonical,namespace,digest}
         =IcebergInputProvenance::selected_native(&head,true).map_err(err)? else {return Ok(None);};
-    let Some(policy)=crate::source::apply::native_origin::current_installed(selected,target,now,provider)?
+    let Some(policy)=crate::source::apply::native_origin::current_for_identity(selected,target,now,provider,&head.identity)?
         else {return Ok(None);};
     if policy.body.namespace(policy.original.clone()).map_err(err)?!=*namespace {return Ok(None);}
     let attempt=Attempt::selected_origin(&capture.refresh,capture.accepted_at,Some(capture.published_at),

@@ -686,6 +686,10 @@ pub(crate) fn stage_source_authority(
         if after.is_none() && before.is_none() {
             return Err(err("source mutation deletes absent canonical row"));
         }
+        // Native proof policy occupies an existing pre-reserved SourceScope slot, not a
+        // SourceAuthority business row. Keep preimage/command byte checks above for this fixed key.
+        if matches!(&cmd.intent,SourceIntent::QualifyNativeProofPolicy(i) if i.fresh_install_operation().is_ok_and(|v|v.is_some()))
+            && key==&meta_protocol::managed::policy::native_proof_policy_key(g).map_err(err)? {continue;}
         let size = |len: usize| -> io::Result<u64> {
             u64::try_from(
                 key.len()

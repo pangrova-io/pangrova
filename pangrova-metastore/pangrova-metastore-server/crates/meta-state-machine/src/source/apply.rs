@@ -257,6 +257,8 @@ impl Transition<'_> {
             SourceIntent::ManagedIcebergCatalog(i) => self.managed_iceberg_catalog(selected, i),
             SourceIntent::QualifyNativeProofPolicy(i) if i.inspection_operation().is_ok_and(|v|v.is_some()) =>
                 self.inspect_native_origin(selected,i),
+            SourceIntent::QualifyNativeProofPolicy(i) if i.fresh_install_operation().is_ok_and(|v|v.is_some()) =>
+                self.install_fresh_native(selected,i),
             SourceIntent::ManagedFormat(_)
             | SourceIntent::QualifyCatalogConfig(_)
             | SourceIntent::QualifyNativeProofPolicy(_) => {

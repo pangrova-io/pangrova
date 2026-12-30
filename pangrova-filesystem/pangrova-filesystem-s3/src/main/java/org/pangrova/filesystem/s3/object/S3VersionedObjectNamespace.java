@@ -81,6 +81,11 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
     }
 
     @Override
+    public void observeFreshAllocation(FreshAllocation expected, List<org.pangrova.common.file.ExactObjectRevision> originals, Runnable requireCurrent) {
+        S3FreshAllocation.observe(client, location, expected, originals, requireCurrent);
+    }
+
+    @Override
     public ObjectNamespaceCreateOutcome create(String key, Supplier<InputStream> data, long sizeBytes,
             byte[] sha256, Map<String, String> tags) {
         if (sizeBytes < 0 || sha256 == null || sha256.length != SHA256_BYTES) {

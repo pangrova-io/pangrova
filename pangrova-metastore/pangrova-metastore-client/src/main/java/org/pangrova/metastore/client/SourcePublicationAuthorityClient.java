@@ -341,13 +341,20 @@ public final class SourcePublicationAuthorityClient {
     /** The service only reveals this original plan to its current, independently enrolled observer. */
     public NativeOriginReadPlan readNativeOrigin(ManagedFormatIntentCodec.PolicyInstall original, long revision,
             Instant deadline, MetaCallDeadline workflow) throws IOException {
+        return readNativeOrigin(original,revision,java.util.OptionalLong.empty(),deadline,workflow);
+    }
+    public NativeOriginReadPlan readNativeOrigin(ManagedFormatIntentCodec.PolicyInstall original,long revision,
+            java.util.OptionalLong previouslyObserved,Instant deadline,MetaCallDeadline workflow)throws IOException{
+        if(previouslyObserved.isPresent()&&previouslyObserved.getAsLong()<=revision)throw invalid("Original physical witness must follow the reservation");
         if (!(original.action() instanceof ManagedFormatIntentCodec.ReserveOriginalObservation) || revision <= 0) {
             throw invalid("Expected the original administrator reservation");
         }
         var key = ManagedFormatIntentCodec.inspectionOperation(original);
-        var request = org.pangrova.protocol.meta.v1.ReadNativeOriginObservationRequest.newBuilder().setRoute(route)
+        var builder = org.pangrova.protocol.meta.v1.ReadNativeOriginObservationRequest.newBuilder().setRoute(route)
                 .setReservedObservationSha256(key).setReservationRevision(revision)
-                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
+        previouslyObserved.ifPresent(builder::setPhysicalWitnessRevision);
+        var request=builder.build();
         workflow.limit(deadline);
         var response = MetaClient.unary(channel, MetaWireCodec.boundedResponse(
                 SourceAuthorityServiceGrpc.getReadNativeOriginObservationMethod(),
@@ -357,7 +364,7 @@ public final class SourcePublicationAuthorityClient {
         var value = response.getObservation();
         if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt() || !value.hasValidThrough()
                 || !key.equals(value.getReservedObservationSha256()) || value.getReservationRevision() != revision
-                || Long.compareUnsigned(value.getApplied().getIndex(), revision) < 0
+                || Long.compareUnsigned(value.getApplied().getIndex(), previouslyObserved.orElse(revision)) < 0
                 || !ByteString.copyFrom(ManagedFormatIntentCodec.policyBody(original)).equals(value.getCanonicalInitialQualification())) {
             throw invalid("Wrong signed original inspection or source cut");
         }

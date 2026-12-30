@@ -53,12 +53,15 @@ public final class WriteQualityRules {
 
         /** Binds the original submission to the immutable table head and commit fingerprint. */
         public String statementSha256() {
-            return HexFormat.of().formatHex(hash(DOMAIN, encode(out -> {
-                QualityRuleIntentCodec.writeScope(out, owner, acceptanceSha256, scope);
-                out.writeLong(catalogRevision);
-                out.writeLong(expectedHeadRevision);
-                out.write(digestBytes(commitFingerprint));
-            })));
+            return HexFormat.of().formatHex(hash(DOMAIN, encode(this::writeOriginal)));
+        }
+
+        /** Exact same statement body for the quality gate and every ordinary APPEND owner. */
+        void writeOriginal(java.io.DataOutputStream out) throws java.io.IOException {
+            QualityRuleIntentCodec.writeScope(out, owner, acceptanceSha256, scope);
+            out.writeLong(catalogRevision);
+            out.writeLong(expectedHeadRevision);
+            out.write(digestBytes(commitFingerprint));
         }
 
         ReadWriteQualityRulesRequest request(ReadRoute route, Instant deadline) {

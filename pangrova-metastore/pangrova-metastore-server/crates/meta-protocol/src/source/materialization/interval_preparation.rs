@@ -117,13 +117,13 @@ impl IntervalPreparation{
     /// An old retained archive is not an authorization if the original
     /// exclusive proof namespace or installed policy has changed.
     pub fn require_namespace(&self,rows:[&RetainedSourceUse;3],expected:&crate::managed::format::NativeProofNamespace)->Result<(),CodecError>{
-        for row in rows{
-            let OriginalSourceProof::Native{canonical,..}=&row.proof else{return Err(CodecError::Inconsistent)};
-            let mut reader=Cursor::new(canonical);
-            if crate::managed::format::NativeProofNamespace::read(&mut reader)?!=*expected {
-                return Err(CodecError::Inconsistent)
-            }
-        }
+        for row in rows{Self::require_role_namespace(row,expected)?;}
+        Ok(())
+    }
+    pub fn require_role_namespace(row:&RetainedSourceUse,expected:&crate::managed::format::NativeProofNamespace)->Result<(),CodecError>{
+        let OriginalSourceProof::Native{canonical,..}=&row.proof else{return Err(CodecError::Inconsistent)};
+        let mut reader=Cursor::new(canonical);
+        if crate::managed::format::NativeProofNamespace::read(&mut reader)?!=*expected {return Err(CodecError::Inconsistent)}
         Ok(())
     }
     pub fn require_roles(&self,target:&RetainedSourceUse,before:&RetainedSourceUse,base:&RetainedSourceUse)->Result<(),CodecError>{
