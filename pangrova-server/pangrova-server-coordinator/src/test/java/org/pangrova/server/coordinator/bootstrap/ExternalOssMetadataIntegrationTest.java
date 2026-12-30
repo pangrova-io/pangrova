@@ -1,4 +1,4 @@
-package org.pangrova.testing.integration.catalog;
+package org.pangrova.server.coordinator.bootstrap;
 
 import com.aliyun.sdk.service.oss2.hash.CRC64;
 import org.junit.jupiter.api.Test;
@@ -10,34 +10,24 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.ConnectorCatalogProperties;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
-import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import javax.net.ssl.SSLContext;
-import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,8 +37,9 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Confirms the real original OSS provider and PostgreSQL owner, separately from each SDK's format decoder tests. */
+/** Exact OSS wire reads and Meta registration evidence. The process suites exercise server admission. */
 @Isolated
 class ExternalOssMetadataIntegrationTest {
     private static final String TENANT = "observer";
@@ -60,11 +51,11 @@ class ExternalOssMetadataIntegrationTest {
 
     @Test
     @Timeout(180)
-    void observesReopensAndRetiresEachOriginalOssMetadataShape() throws Exception {
-        exercise(MigratedPostgres.create(), temporary);
+    void reopensEachOriginalOssMetadataShapeFromItsMetaReceipt() throws Exception {
+        exercise(temporary);
     }
 
-    static void exercise(DataSource db, Path directory) throws Exception {
+    static void exercise(Path directory) throws Exception {
         try (var ca = new TestTlsAuthority(directory);
                 var wire = OssVersionedObjectFixture.metadataDiscovery(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("oss-observed-metadata", "localhost", false)), bytes -> {
@@ -83,8 +74,8 @@ class ExternalOssMetadataIntegrationTest {
                 System.setProperty(TRUST_PASSWORD, "test-fixture");
                 System.setProperty(TRUST_TYPE, "JKS");
                 SSLContext.setDefault(tls);
-                verify(db, wire, "iceberg", List.of("events/metadata/observed.metadata.json"));
-                verify(db, wire, "paimon", List.of("events/snapshot/snapshot-7", "events/schema/schema-0"));
+                verify(wire, "iceberg", List.of("events/metadata/observed.metadata.json"));
+                verify(wire, "paimon", List.of("events/snapshot/snapshot-7", "events/schema/schema-0"));
             } finally {
                 SSLContext.setDefault(previous);
                 for (int index = 0; index < properties.size(); index++) {
@@ -95,18 +86,14 @@ class ExternalOssMetadataIntegrationTest {
         }
     }
 
-    private static void verify(DataSource db, OssVersionedObjectFixture wire, String format,
+    private static void verify(OssVersionedObjectFixture wire, String format,
             List<String> paths) throws Exception {
         String root = BUCKET_ROOT + "/external-" + format;
         var descriptor = new CatalogDescriptor("external_oss_" + format, CatalogType.CONNECTOR, format,
                 CatalogState.ACTIVE, properties(root, wire.endpoint(), format), "", Set.of(TENANT));
-        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
-        var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
-                descriptor.revision());
-        var registry = registry(db, deployment);
-        assertThat(registry.schemaExists(TENANT, "db")).isFalse();
+        var deployment = MetaExternalMetadata.deployment(descriptor);
         var route = CatalogStorageRoutingContract.externalOssMetadataRoute(descriptor.properties());
-        var location = ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, root,
+        var location = ObjectLocation.forRoot(ExternalTableMetadataFormat.OBSERVATION_PROFILE, StorageType.OSS, root,
                 route.endpoint(), route.region(), Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
                 route.options());
         var exactVersions = new LinkedHashMap<String, String>();
@@ -119,17 +106,35 @@ class ExternalOssMetadataIntegrationTest {
                 exactVersions.put(path, created.immutableVersionId());
             }
             wire.clearRequests();
-            var anchors = new JdbcExecutionAnchorStore(db);
-            var anchor = anchors.tryAcquire(UUID.randomUUID().toString(), "fixture-host", "fixture-incarnation",
-                    Duration.ofMinutes(2)).orElseThrow();
-            var owner = new JdbcExternalTableMetadata.Owner(anchor, () -> {}, () -> {});
+            var now = Instant.now();
+            var anchor = new ExecutionAnchor(UUID.randomUUID().toString(), "fixture-host", "fixture-incarnation",
+                    1L, now, now.plusSeconds(120));
+            var owner = new ExternalMetadataObservation.Owner(anchor, () ->
+                    assertThat(Instant.now()).isBefore(anchor.expiresAt()), () ->
+                    assertThat(Instant.now()).isBefore(anchor.expiresAt()));
             var key = new SourceTableKey(TENANT, new SchemaTableName("db", "events"));
             long budget = 2L * paths.stream().mapToInt(path -> content(format, path).length).sum();
-            var intent = new JdbcExternalTableMetadata.Intent(key, UUID.randomUUID().toString(), format, root,
+            var intent = new ExternalMetadataObservation.Intent(key, UUID.randomUUID().toString(), format, root,
                     root + "/" + paths.get(0), 7, location, budget, System.currentTimeMillis() + 30_000);
-            var selected = registry.externalTableMetadata().observeAndRegister(intent, formatShape(format, paths),
-                    owner);
-            assertThat(registry.schemaExists(TENANT, "db")).isTrue();
+            var writes = new ArrayList<org.pangrova.metastore.client.ExternalRegistrationClient.Registration>();
+            var actions = new ArrayList<Boolean>();
+            ExternalMetadataObservation.Publication capture = (row, register, execution, current) -> {
+                current.run();
+                assertThat(execution).isEqualTo(anchor);
+                actions.add(register);
+                writes.add(MetaExternalMetadata.encode(descriptor, row));
+            };
+            var first = new ExternalMetadataObservation(deployment, ignored -> Optional.empty(), Optional.of(capture));
+            var selected = first.observeAndRegister(intent, formatShape(format, paths), owner);
+            assertThat(actions).containsExactly(true);
+            var receipt = writes.get(0);
+            assertThat(receipt.snapshot().registrationProvider()).isEqualTo(format);
+            var restored = MetaExternalMetadata.decode(descriptor, key, receipt);
+            assertThat(restored.sameRegistration(selected)).isTrue();
+            var replay = new ExternalMetadataObservation(deployment, requested -> {
+                assertThat(requested).isEqualTo(key);
+                return Optional.of(restored);
+            }, Optional.of(capture));
             assertThat(selected.datasetUri()).isEqualTo(root + "/events");
             assertThat(selected.version()).isEqualTo(7);
             assertInitialReads(wire, exactVersions);
@@ -142,8 +147,7 @@ class ExternalOssMetadataIntegrationTest {
                 assertThat(next.immutableVersionId()).isNotEqualTo(exactVersions.get(path));
             }
             wire.clearRequests();
-            var reopened = registry.externalTableMetadata().observeAndRegister(intent, formatShape(format, paths),
-                    owner);
+            var reopened = replay.observeAndRegister(intent, formatShape(format, paths), owner);
             assertThat(reopened.sameRegistration(selected)).isTrue();
             assertThat(wire.requests()).hasSize(paths.size() * 4);
             assertThat(wire.requests()).allSatisfy(request -> {
@@ -154,12 +158,14 @@ class ExternalOssMetadataIntegrationTest {
                     assertThat(request.query()).isEqualTo("versionId=" + version);
                 });
             });
-            assertThat(registry.loadExternal(key)).isPresent();
             wire.clearRequests();
-            registry.externalTableMetadata().requireRetirement(reopened, format);
-            registry.unregisterExternal(reopened, anchor, () -> {});
-            assertThat(registry.loadExternal(key)).isEmpty();
-            assertThat(anchors.release(anchor)).isTrue();
+            var wrong = new SourceTableKey("other", key.table());
+            assertThatThrownBy(() -> MetaExternalMetadata.decode(descriptor, wrong, receipt))
+                    .isInstanceOf(SecurityException.class);
+            ExternalMetadataObservation.requireRetirement(reopened, format, deployment);
+            replay.unregisterExternal(reopened, anchor, owner.requireLocal());
+            assertThat(actions).containsExactly(true, true, false);
+            assertThat(writes).containsExactly(receipt, receipt, receipt);
             assertThat(wire.requests()).isEmpty();
         }
     }
@@ -201,18 +207,5 @@ class ExternalOssMetadataIntegrationTest {
                 "native.storage.oss.path-style-access", "true", "native.storage.oss.tls-enabled", "true",
                 prefix + "endpoint", endpoint, prefix + "region", "cn-hangzhou",
                 prefix + "path-style-access", "true", prefix + "tls-enabled", "true");
-    }
-
-    private static JdbcManagedSourceCatalog registry(DataSource db, SourceCatalogDeployment deployment) {
-        return new JdbcManagedSourceCatalog(db, deployment, ignored -> { throw new AssertionError(); },
-                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
-                    @Override public List<ModelSnapshot> observe(Connection c, String user, Set<String> names) {
-                        throw new AssertionError();
-                    }
-
-                    @Override public void requireCurrent(Connection c, String user, List<ModelSnapshot> expected) {
-                        throw new AssertionError();
-                    }
-                }, (c, user, scope) -> { throw new AssertionError(); });
     }
 }
