@@ -119,6 +119,57 @@ public interface ManagedIcebergDeclaration {
         throw new UnsupportedOperationException("Original Native complete data roster verifier is not installed");
     }
 
+    /** Two independently retained original SDK publications, never a current catalog lookup. */
+    record IntervalEndpoint(long snapshot,MetadataObject primary,NativeReadMembers original){
+        public IntervalEndpoint {if(snapshot<=0||primary==null||original==null)throw new IllegalArgumentException("Missing original interval endpoint");}
+    }
+
+    /** Exact delta and replacement roster; these receipts are evidence, not Worker grants. */
+    record MaterializationInterval(org.pangrova.connector.api.enums.ChangeSetMode mode,long before,long target,
+            List<MetadataReceipt> beforeFiles,List<MetadataReceipt> targetFiles,List<MetadataReceipt> added,
+            List<MetadataReceipt> removed,List<org.pangrova.connector.api.materialization.PartitionChange> changedPartitions,
+            List<MetadataReceipt> replacementFiles,String fingerprint){
+        public MaterializationInterval {
+            beforeFiles=List.copyOf(beforeFiles);targetFiles=List.copyOf(targetFiles);added=List.copyOf(added);removed=List.copyOf(removed);
+            changedPartitions=List.copyOf(changedPartitions);replacementFiles=List.copyOf(replacementFiles);
+            if(before<=0||target<=0||before==target||!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(fingerprint))throw new IllegalArgumentException("Invalid exact interval evidence");
+        }
+    }
+
+    default MaterializationInterval planMaterializationInterval(UUID tableUuid,String tableRoot,
+            org.pangrova.connector.api.materialization.SourceRef source,IntervalEndpoint before,IntervalEndpoint target,
+            org.pangrova.connector.api.enums.ChangeSetMode mode)throws IOException{
+        throw new UnsupportedOperationException("Original native Iceberg interval planning is not installed");
+    }
+
+    /** Original clustering declaration only: no provider I/O or catalog mutation is implied. */
+    record ClusteringOrderDraft(String metadataUri, byte[] bytes, UUID tableUuid, long snapshot) {
+        public ClusteringOrderDraft {
+            if (metadataUri == null || metadataUri.isBlank() || bytes.length == 0 || bytes.length > 1024 * 1024
+                    || tableUuid.equals(new UUID(0,0)) || snapshot <= 0) {
+                throw new IllegalArgumentException("Incomplete original clustering declaration candidate");
+            }
+            bytes = bytes.clone();
+        }
+        @Override public byte[] bytes() { return bytes.clone(); }
+    }
+
+    default ClusteringOrderDraft prepareClusteringOrder(UUID tableUuid, String root, MetadataObject original,
+            List<String> columns, org.pangrova.connector.api.enums.ClusteringMode mode, UUID operation) {
+        throw new UnsupportedOperationException("Original managed clustering declaration is not installed");
+    }
+
+    default void verifyClusteringOrder(UUID tableUuid, String root, MetadataObject original, MetadataObject candidate,
+            List<String> columns, org.pangrova.connector.api.enums.ClusteringMode mode, UUID operation) {
+        throw new UnsupportedOperationException("Original managed clustering declaration verifier is not installed");
+    }
+
+    /** Original native clustering coverage from the authenticated whole metadata closure, not a data read. */
+    default org.pangrova.connector.api.clustering.ClusteringMaintenance.Status clusteringStatus(UUID tableUuid,
+            String root, long snapshot, MetadataObject original, NativeReadMembers members) throws IOException {
+        throw new UnsupportedOperationException("Original managed clustering status is not installed");
+    }
+
     ConnectorSplit planSingleFile(SourceCatalogDeclaration catalog, SelectedTableRead selected,
             MetadataObject metadata, MetadataObject manifestList, MetadataObject manifest,
             MetadataReceipt data) throws IOException;

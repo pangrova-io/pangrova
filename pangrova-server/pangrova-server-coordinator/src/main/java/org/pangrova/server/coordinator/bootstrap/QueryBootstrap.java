@@ -990,6 +990,7 @@ final class QueryBootstrap {
                 durableRecovery::resolveShuffleOwner, auditEmitter,
                 sqlSessions, fileServices, copySourceReads());
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
+        queryExecutionBootstrap.configureClusteringProofReader(nativeProofReader);
         if (nativeIndexOutput != null) {
             queryExecutionBootstrap.configureNativeIndexOutput(nativeIndexOutput);
         }

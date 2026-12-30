@@ -38,6 +38,56 @@ import java.util.UUID;
 public final class IcebergManagedDeclaration implements ManagedIcebergDeclaration, org.pangrova.connector.api.metadata.ManagedIndexSnapshotRefs,
         org.pangrova.connector.api.metadata.ManagedScalarInput, org.pangrova.connector.api.index.LocalScalarOutput {
     private static final int MAX_FIELDS = 1024;
+    @Override public org.pangrova.connector.api.clustering.ClusteringMaintenance.Status clusteringStatus(UUID uuid,
+            String root,long snapshot,MetadataObject original,NativeReadMembers members)throws IOException {
+        var metadata=IcebergOriginalMetadata.read(uuid,root,original);
+        if(snapshot<=0||metadata.currentSnapshot()==null||metadata.currentSnapshot().snapshotId()!=snapshot) {
+            throw new IllegalArgumentException("Changed original clustering status snapshot");
+        }
+        var declaration=IcebergClusteringDefinition.read(metadata.schema(),metadata.properties(),metadata.sortOrder());
+        var mode=declaration.map(IcebergClusteringDefinition.Declaration::mode).orElse(null);
+        var sequences=new java.util.HashSet<Long>();
+        if(mode==org.pangrova.connector.api.enums.ClusteringMode.INTERLEAVE) {
+            var generation=declaration.orElseThrow().generation();
+            for(var version=metadata.currentSnapshot();version!=null;){
+                if(generation.equals(version.summary().get(IcebergClusteringDefinition.RECLUSTER_GENERATION)))sequences.add(version.sequenceNumber());
+                var parent=version.parentId();version=parent==null?null:metadata.snapshot(parent);
+            }
+        }
+        var counts=new int[2];
+        try(var io=new IcebergArchiveClosureFileIO(root,original,members)) {
+            var selected=new IcebergRetainedSnapshotClosure.Selection(metadata.uuid(),root,original.receipt().uri(),
+                    snapshot,metadata.currentSnapshot().sequenceNumber());
+            var proof=IcebergRetainedSnapshotClosure.verify(selected,io,required->{
+                if(io.selected(required.uri()).revision().sizeBytes()!=required.expectedBytes())throw new IllegalArgumentException("Clustering member size changed");
+            },ignored->{},file->{
+                if(file instanceof org.apache.iceberg.DataFile data){
+                    counts[0]=Math.addExact(counts[0],1);
+                    if(mode==org.pangrova.connector.api.enums.ClusteringMode.LINEAR
+                            && java.util.Objects.equals(data.sortOrderId(),metadata.sortOrder().orderId())
+                            || mode==org.pangrova.connector.api.enums.ClusteringMode.INTERLEAVE
+                            && data.fileSequenceNumber()!=null&&sequences.contains(data.fileSequenceNumber())) {
+                        counts[1]=Math.addExact(counts[1],1);
+                    }
+                }
+            });
+            io.requireComplete();
+            if(proof.deleteFiles()!=0 || proof.dataFiles()!=counts[0])throw new IllegalArgumentException("Unqualified clustering metadata closure");
+        }catch(java.io.UncheckedIOException failure){throw failure.getCause();}
+        return new org.pangrova.connector.api.clustering.ClusteringMaintenance.Status(declaration.map(d->d.fields().stream()
+                .map(org.apache.iceberg.types.Types.NestedField::name).toList()).orElse(List.of()),mode,counts[0],counts[1]);
+    }
+
+    @Override public ClusteringOrderDraft prepareClusteringOrder(UUID tableUuid,String root,MetadataObject original,
+            List<String> columns,org.pangrova.connector.api.enums.ClusteringMode mode,UUID operation) {
+        return IcebergNativeClusteringOrder.prepare(tableUuid,root,original,columns,mode,operation);
+    }
+
+    @Override public void verifyClusteringOrder(UUID tableUuid,String root,MetadataObject original,MetadataObject candidate,
+            List<String> columns,org.pangrova.connector.api.enums.ClusteringMode mode,UUID operation) {
+        IcebergNativeClusteringOrder.verify(tableUuid,root,original,candidate,columns,mode,operation);
+    }
+
     @Override public Optional<Candidate> prepareIndexRef(Owner owner,MetadataObject previous,boolean attach,UUID operation){
         return IcebergIndexSnapshotRefs.prepare(owner,previous,attach,operation);
     }
@@ -295,6 +345,13 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
             throw new IllegalArgumentException("Private write did not retain the entire original Native snapshot roster");
         }
         return exactSnapshotFields(uuid,root,snapshotId,primary);
+    }
+
+    @Override
+    public MaterializationInterval planMaterializationInterval(UUID tableUuid,String tableRoot,
+            org.pangrova.connector.api.materialization.SourceRef source,IntervalEndpoint before,IntervalEndpoint target,
+            org.pangrova.connector.api.enums.ChangeSetMode mode)throws IOException{
+        return IcebergNativeMaterializationInterval.plan(tableUuid,tableRoot,source,before,target,mode);
     }
 
     private record NativeClosure(MetadataObject manifestList, List<MetadataObject> manifests,

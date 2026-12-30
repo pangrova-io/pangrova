@@ -146,6 +146,13 @@ final class QueryExecutionBootstrap {
         metaCatalogProjection = Objects.requireNonNull(projection, "projection");
         metaCatalogAuthority = Objects.requireNonNull(authority, "authority");
     }
+    private Optional<MetaIcebergNativeMembership> clusteringProofReader = Optional.empty();
+    void configureClusteringProofReader(Optional<MetaIcebergNativeMembership> reader) {
+        if (metadataFactory != null || clusteringProofReader.isPresent()) {
+            throw new IllegalStateException("Original clustering proof reader must be selected before task registration");
+        }
+        clusteringProofReader = Objects.requireNonNull(reader);
+    }
     private WorkerManager workerManager;
     private MetaExternalRegistrationTask.Deployment externalRegistrations;
     private Optional<CoordinatorNativeIndexOutputDeployment> nativeIndexOutput = Optional.empty();
@@ -530,6 +537,10 @@ final class QueryExecutionBootstrap {
                                 catalogRegistry)));
         org.pangrova.coordinator.query.execution.dispatch.task.ClusteringStatementTasks.register(
                 tasks, controlledMaintenance);
+        if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+            tasks.put(org.pangrova.parser.api.ast.statement.ShowClusteringStatusStatement.class,
+                    new MetaClusteringStatusTask(authority, metaCatalogProjection, metaSecrets, clusteringProofReader));
+        }
         // CALL procedure
         tasks.put(org.pangrova.parser.api.ast.statement.maintenance.CallStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CallProcedureTask(
