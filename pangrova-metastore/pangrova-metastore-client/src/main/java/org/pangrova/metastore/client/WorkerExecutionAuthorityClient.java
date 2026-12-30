@@ -31,6 +31,8 @@ import java.util.concurrent.TimeUnit;
  */
 public final class WorkerExecutionAuthorityClient {
     private static final int MAX_BYTES = 4096;
+    private static final int MRD_REQUEST_BYTES = 24 * 1024;
+    private static final int MRD_RESPONSE_BYTES = 128 * 1024;
     private static final ByteString SOURCE =
             ByteString.copyFromUtf8("system/security-source-publication/v1");
     private static final ByteString EXECUTION =
@@ -42,6 +44,10 @@ public final class WorkerExecutionAuthorityClient {
                             ExecutionOwnerServiceGrpc.getReadWorkerExecutionAuthorityMethod(),
                             ReadWorkerExecutionAuthorityResponse.parser(),
                             MAX_BYTES);
+    private static final MethodDescriptor<ReadWorkerExecutionAuthorityRequest, ReadWorkerExecutionAuthorityResponse>
+            READ_MRD = MetaWireCodec.boundedResponse(
+                    ExecutionOwnerServiceGrpc.getReadWorkerExecutionAuthorityMethod(),
+                    ReadWorkerExecutionAuthorityResponse.parser(), MRD_RESPONSE_BYTES);
     private final Channel channel;
     private final MetaRoute root;
     private final MetaRoute registry;
@@ -52,13 +58,24 @@ public final class WorkerExecutionAuthorityClient {
         this.registry = Objects.requireNonNull(registry);
     }
 
+    public record MaterializationReaderEvidence(ByteString canonicalMembership, ByteString canonicalGeneration) {
+        public MaterializationReaderEvidence {
+            Objects.requireNonNull(canonicalMembership);
+            Objects.requireNonNull(canonicalGeneration);
+            if (canonicalMembership.isEmpty() || canonicalGeneration.isEmpty()
+                    || canonicalMembership.size() > 64 * 1024 || canonicalGeneration.size() > 64 * 1024) throw denied();
+        }
+    }
+
     public static final class SelectedTask {
+        private final ByteString originalFramePolicy;
         private final MetaRoute sourceRoute;
         private final MetaRoute executionRoute;
         private final long originalControlEpoch;
         private final Instant expiresAt;
         private final MetaCallDeadline originalProof;
         private final IcebergWriteTaskContract.Head writeHead;
+        private final MaterializationReaderEvidence materializationReader;
 
         private SelectedTask(
                 MetaRoute sourceRoute,
@@ -66,18 +83,26 @@ public final class WorkerExecutionAuthorityClient {
                 long originalControlEpoch,
                 Instant expiresAt,
                 MetaCallDeadline originalProof,
-                IcebergWriteTaskContract.Head writeHead) {
+                IcebergWriteTaskContract.Head writeHead, MaterializationReaderEvidence materializationReader, ByteString originalFramePolicy) {
+            this.originalFramePolicy=originalFramePolicy;
             this.sourceRoute = sourceRoute;
             this.executionRoute = executionRoute;
             this.originalControlEpoch = originalControlEpoch;
             this.expiresAt = expiresAt;
             this.originalProof = originalProof;
             this.writeHead = writeHead;
+            this.materializationReader = materializationReader;
         }
 
         public java.util.Optional<IcebergWriteTaskContract.Head> writeHead() {
             return java.util.Optional.ofNullable(writeHead);
         }
+
+        public java.util.Optional<MaterializationReaderEvidence> materializationReader() {
+            return java.util.Optional.ofNullable(materializationReader);
+        }
+
+        public ByteString originalFramePolicy() { return originalFramePolicy; }
 
         public MetaRoute sourceRoute() {
             return sourceRoute;
@@ -218,11 +243,11 @@ public final class WorkerExecutionAuthorityClient {
                         .setStatusDeadline(
                                 MetaWireCodec.encodeInstant(statusDeadline))
                         .build();
-        if (original.getSerializedSize() > MAX_BYTES) throw denied();
+        if (original.getSerializedSize() > (reader ? MRD_REQUEST_BYTES : MAX_BYTES)) throw denied();
         var response =
                 ClientCalls.blockingUnaryCall(
                         channel,
-                        READ,
+                        reader ? READ_MRD : READ,
                         CallOptions.DEFAULT.withDeadlineAfter(
                                 workflow.remainingNanos(), TimeUnit.NANOSECONDS),
                         original);
@@ -313,7 +338,15 @@ public final class WorkerExecutionAuthorityClient {
                 throw denied();
             }
         }
-        return new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow, head);
+        var membership = v.getMaterializationReaderOriginalMembership();
+        var generation = v.getMaterializationReaderGeneration();
+        if (reader && (membership.isEmpty() || generation.isEmpty())
+                || !reader && (!membership.isEmpty() || !generation.isEmpty())) throw denied();
+        var materializationReader = reader ? new MaterializationReaderEvidence(membership, generation) : null;
+        ByteString policy = v.getOriginalSourceFramePolicySha256();
+        if (v.hasOriginalSourceFramePolicySha256() && (policy.size() != 32 || !approval.isEmpty()
+                || policy.equals(ByteString.copyFrom(new byte[32])))) throw denied();
+        return new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow, head, materializationReader, policy);
     }
 
     private MetaRoute selected(ReadRoute actual, ByteString scope) {

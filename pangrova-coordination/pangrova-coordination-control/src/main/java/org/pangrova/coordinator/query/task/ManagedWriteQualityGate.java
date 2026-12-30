@@ -26,6 +26,15 @@ public interface ManagedWriteQualityGate {
                 org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.StageApproval child);
     }
 
+    /** A scheduled private refresh proves its original maintenance occurrence, never a fake SQL session. */
+    interface Materialization {
+        Publication authorizeScheduledMaterialization(ExecutionAnchor anchor,
+                org.pangrova.query.api.session.StatementAuthorityBinding statement, WriteCommitEntry intent,
+                SchemaTableName table, Supplier<List<TypedRow>> input,
+                org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval approval,
+                Supplier<ExecutionAnchor> currentGrant);
+    }
+
     boolean managed(CatalogDescriptor descriptor);
 
     Publication authorize(ExecutionAnchor anchor, SqlSessionAdmission session, WriteCommitEntry intent,

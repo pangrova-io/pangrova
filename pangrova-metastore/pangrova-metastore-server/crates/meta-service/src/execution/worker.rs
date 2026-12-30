@@ -92,7 +92,9 @@ impl ExecutionOwnerService {
         use wire::read_worker_execution_authority_response::Result as W;
         let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
-        if w.encoded_len() > transport::WORKER_PROOF_BYTES {
+        let materialization_reader = !w.materialization_reader_approval.is_empty();
+        let request_limit = if materialization_reader { transport::WORKER_MRD_REQUEST_BYTES } else { transport::WORKER_PROOF_BYTES };
+        if w.encoded_len() > request_limit {
             return Err(invalid("original Worker task proof request bound"));
         }
         let root = route(required(w.root_route, "original Worker root route")?)?;
@@ -178,6 +180,7 @@ impl ExecutionOwnerService {
                 )
                 .await?;
             let observation = wire::WorkerExecutionAuthorityObservation {
+                original_source_frame_policy_sha256: v.selected.original_frame_policy.map(|v| v.to_vec()),
                 root_route: Some(wire_route(v.root)),
                 worker_registry_route: Some(wire_route(v.worker_registry)),
                 selected_source_route: Some(wire_route(v.source)),
@@ -207,6 +210,10 @@ impl ExecutionOwnerService {
                 iceberg_cdc_approval_sha256,
                 paimon_read_approval_sha256,
                 materialization_reader_approval_sha256,
+                materialization_reader_original_membership: v.selected.materialization_reader.as_ref()
+                    .map_or_else(Vec::new, |proof| proof.canonical_membership.clone()),
+                materialization_reader_generation: v.selected.materialization_reader.as_ref()
+                    .map_or_else(Vec::new, |proof| proof.canonical_generation.clone()),
                 iceberg_write_head: v.selected.write_head.map(|h| wire::IcebergWriteHead {
                     canonical_metadata_ref: h.canonical_metadata_ref,
                     table_location: h.table_location,
@@ -214,7 +221,8 @@ impl ExecutionOwnerService {
                     format_version: h.format_version.into(),
                 }),
             };
-            if observation.encoded_len() > transport::WORKER_PROOF_BYTES {
+            let response_limit = if materialization_reader { transport::WORKER_MRD_PROOF_BYTES } else { transport::WORKER_PROOF_BYTES };
+            if observation.encoded_len() > response_limit {
                 return Err(ReadFailure::Unavailable);
             }
             v.publication.check(self.clock.as_ref())?;

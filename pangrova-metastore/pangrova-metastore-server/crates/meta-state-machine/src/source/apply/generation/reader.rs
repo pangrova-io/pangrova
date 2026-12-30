@@ -59,7 +59,7 @@ pub(in crate::source) fn access(
     )
 }
 
-type AuthorizedSource = (
+pub(in crate::source) type AuthorizedSource = (
     meta_protocol::managed::iceberg::GeneratedColumns,
     Box<meta_protocol::managed::iceberg::GeneratedWork>,
     [u8; 32],
@@ -101,10 +101,40 @@ fn grant_shape(
     meta_common::digest::sha256(&p)
 }
 
-fn authorized_original(
+/// The same exact source is used by two distinct owners. This carries no authority on its own.
+pub(in crate::source) struct SourceSelection {
+    pub subject: meta_protocol::source::session::SqlOwner,
+    pub table: meta_protocol::source::acl::TableIdentity,
+    pub authorization_revision: u64,
+    pub incarnation: String,
+    pub catalog_revision: u64,
+    pub uuid: [u8; 16],
+    pub snapshot: u64,
+    pub declaration: [u8; 32],
+}
+impl From<&Request> for SourceSelection {
+    fn from(r: &Request) -> Self {
+        Self {
+            subject: r.subject.clone(),
+            table: r.table.clone(),
+            authorization_revision: r.authorization_revision,
+            incarnation: r.incarnation.clone(),
+            catalog_revision: r.catalog_revision,
+            uuid: r.uuid,
+            snapshot: r.snapshot,
+            declaration: r.declaration,
+        }
+    }
+}
+pub(in crate::source) struct PriorSource<'a> {
+    pub work: &'a meta_protocol::managed::iceberg::GeneratedWork,
+    pub metadata: [u8; 32],
+    pub grant_shape: Option<[u8; 32]>,
+}
+pub(in crate::source) fn authorized_original(
     selected: &mut Selected<'_, '_>,
-    r: &Request,
-    held: Option<&Hold>,
+    r: &SourceSelection,
+    held: Option<&PriorSource<'_>>,
 ) -> io::Result<Option<AuthorizedSource>> {
     let g = selected.generation;
     let t = &r.table;
@@ -173,7 +203,7 @@ fn authorized_original(
         return Ok(None);
     }
     let shape = grant_shape(&policy, table.column_tags.revision);
-    if held.is_some_and(|h| h.request != *r || h.grant_shape.is_some_and(|v| v != shape)) {
+    if held.is_some_and(|h| h.grant_shape.is_some_and(|v| v != shape)) {
         return Ok(None);
     }
     for model in &head.models {
@@ -228,8 +258,7 @@ fn authorized_original(
         || before.snapshot.map(|s| s.0) != Some(r.snapshot)
         || before.declaration != r.declaration
         || before.models != head.models
-        || held
-            .is_some_and(|h| h.work != *work || before.metadata.content_sha256 != h.source_metadata)
+        || held.is_some_and(|h| h.work != &*work || before.metadata.content_sha256 != h.metadata)
     {
         return Ok(None);
     }
@@ -252,9 +281,47 @@ fn observed(
     r: &Request,
     retained: Option<&Hold>,
 ) -> io::Result<Option<(Binding, Hold)>> {
-    let Some((head, work, shape)) = authorized_original(selected, r, retained)? else {
+    if retained.is_some_and(|h| h.request != *r) {
+        return Ok(None);
+    }
+    let prior = retained.map(|h| PriorSource {
+        work: &h.work,
+        metadata: h.source_metadata,
+        grant_shape: h.grant_shape,
+    });
+    let Some((head, work, shape)) =
+        authorized_original(selected, &SourceSelection::from(r), prior.as_ref())?
+    else {
         return Ok(None);
     };
+    let Some((b, p)) = publication(selected, &SourceSelection::from(r), &r.target, head, work)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        b,
+        Hold {
+            grant_shape: retained.map_or(Some(shape), |h| h.grant_shape),
+            request: r.clone(),
+            work: p.work,
+            source_metadata: p.metadata,
+            generation_owner: p.owner,
+            native_manifest: p.native,
+            reports: p.reports,
+            source_publication_revision: p.source_at,
+            native_publication_revision: p.native_at,
+            native_published_at: p.at,
+            manifest: p.object,
+        },
+    )))
+}
+pub(in crate::source) fn publication(
+    selected: &mut Selected<'_, '_>,
+    r: &SourceSelection,
+    target: &str,
+    head: meta_protocol::managed::iceberg::GeneratedColumns,
+    work: Box<meta_protocol::managed::iceberg::GeneratedWork>,
+) -> io::Result<Option<(Binding, gen::dataset::Publication)>> {
     let g = selected.generation;
     let tenant = &r.subject.tenant;
     let Some((at, SourceCell::GeneratedPublication(source))) =
@@ -285,7 +352,7 @@ fn observed(
     let origin = gen::append::Origin {
         query: work.owner.execution_id.clone(),
         proposal: work.proposal_sha256,
-        target: r.target.clone(),
+        target: target.to_owned(),
     };
     let slot = origin.slot().map_err(err)?;
     let Some(SourceCell::Generation(index)) =
@@ -328,18 +395,16 @@ fn observed(
     }
     Ok(Some((
         b,
-        Hold {
-            grant_shape: retained.map_or(Some(shape), |h| h.grant_shape),
-            request: r.clone(),
+        gen::dataset::Publication {
             work: *work,
-            source_metadata: p.metadata,
-            generation_owner: p.owner,
-            native_manifest: proof.manifest,
+            metadata: p.metadata,
+            owner: p.owner,
+            native: proof.manifest,
             reports: proof.reports,
-            source_publication_revision: at,
-            native_publication_revision: native_at,
-            native_published_at: proof.at,
-            manifest: revision.clone(),
+            source_at: at,
+            native_at,
+            at: proof.at,
+            object: revision.clone(),
         },
     )))
 }
@@ -423,43 +488,51 @@ pub(in crate::source) fn current(
         return Ok(None);
     }
     if let Some(rank) = rank {
-        let input = b.decode(&original).map_err(err)?;
-        if usize::from(rank) >= input.initial_pages().len() {
-            return Ok(None);
-        }
-        let Some(SourceCell::Generation(e)) = selected.source(
-            gen::evidence::evidence_key(selected.generation, &b.tenant, &b.job, rank)
-                .map_err(err)?,
-        )?
-        else {
-            return Ok(None);
-        };
-        let Some(SourceCell::Generation(l)) = selected.source(
-            gen::lease::lease_key(selected.generation, &b.tenant, &b.job, rank).map_err(err)?,
-        )?
-        else {
-            return Ok(None);
-        };
-        if e.binding != b || l.binding != b {
-            return Err(err("foreign reader Native proof"));
-        }
-        let (Record::Evidence(proof), Record::Leased(lease)) = (e.record, l.record) else {
-            return Err(err("invalid reader Native receipt kind"));
-        };
-        if proof.completed.is_none() || lease.position != rank || selected.exhausted {
-            return Ok(None);
-        }
-        proof.verify(&lease, &input).map_err(err)?;
-        return Ok(Some(gen::Observation {
-            completion: Some((*lease, *proof)),
-            ..Default::default()
-        }));
+        return native_receipt(selected, &b, &original, rank);
     }
     Ok(Some(gen::Observation {
         generated_publication: Some(h.canonical().map_err(err)?),
         original: Some(original),
         ..Default::default()
     }))
+}
+
+pub(in crate::source) fn native_receipt(
+    selected: &mut Selected<'_, '_>,
+    b: &Binding,
+    original: &[u8],
+    rank: u16,
+) -> io::Result<Option<gen::Observation>> {
+    let input = b.decode(original).map_err(err)?;
+    if usize::from(rank) >= input.initial_pages().len() {
+        return Ok(None);
+    }
+    let Some(SourceCell::Generation(e)) = selected.source(
+        gen::evidence::evidence_key(selected.generation, &b.tenant, &b.job, rank).map_err(err)?,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(SourceCell::Generation(l)) = selected.source(
+        gen::lease::lease_key(selected.generation, &b.tenant, &b.job, rank).map_err(err)?,
+    )?
+    else {
+        return Ok(None);
+    };
+    if &e.binding != b || &l.binding != b {
+        return Err(err("foreign reader Native proof"));
+    }
+    let (Record::Evidence(proof), Record::Leased(lease)) = (e.record, l.record) else {
+        return Err(err("invalid reader Native receipt kind"));
+    };
+    if proof.completed.is_none() || lease.position != rank || selected.exhausted {
+        return Ok(None);
+    }
+    proof.verify(&lease, &input).map_err(err)?;
+    return Ok(Some(gen::Observation {
+        completion: Some((*lease, *proof)),
+        ..Default::default()
+    }));
 }
 
 /// Stage the two exact preimages only in the shared, positively drained original execution retirement.
@@ -553,7 +626,9 @@ pub(in crate::source) fn select(
             {
                 return Ok(None);
             }
-            let Some((head, work, _)) = authorized_original(selected, request, None)? else {
+            let Some((head, work, _)) =
+                authorized_original(selected, &SourceSelection::from(request), None)?
+            else {
                 return Ok(None);
             };
             if !gen::append::roster(definitions, &head)

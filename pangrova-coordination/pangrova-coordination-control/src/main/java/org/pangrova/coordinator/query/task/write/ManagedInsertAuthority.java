@@ -99,6 +99,13 @@ public interface ManagedInsertAuthority {
         org.pangrova.connector.api.metadata.SourceTableState source();
     }
 
+    /** The actual empty-source approval, never an ordinary file or an inherited snapshot. */
+    interface BlobGenesisApproval extends LanceApproval {
+        /** Real terminal from the original worker, after its source authority acknowledgement. */
+        void requireReleased(org.pangrova.protocol.v2.TaskRequest task,
+                org.pangrova.protocol.rest.task.TaskStatusReport report, byte[] fragment);
+    }
+
     /** Only a revalidated original Stage import may authorize a sessionless FILE append. */
     interface StageApproval extends LanceApproval {
         org.pangrova.query.api.session.StageImportWritePermit permit();
@@ -112,6 +119,13 @@ public interface ManagedInsertAuthority {
 
     /** A live binding to the exact table, catalog, writer, declaration and source revision. */
     interface Approval {
+        /** Only the original signed, no-snapshot Iceberg seed may enter the ordinary first APPEND branch. */
+        default boolean ordinaryFirstIceberg() { return false; }
+        /** The only non-foreground statement binding allowed for a private refresh writer. */
+        default Optional<org.pangrova.query.api.session.StatementAuthorityBinding> maintenanceStatementAuthority() {
+            return Optional.empty();
+        }
+
         ConnectorCatalogHandle catalog();
         ConnectorMetadata metadata();
         WriteAuthorizationReceipt receipt();

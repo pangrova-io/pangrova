@@ -76,6 +76,13 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         if (generatedValueWrite != null) throw new IllegalStateException("Generated value writer already installed");
         generatedValueWrite = java.util.Objects.requireNonNull(qualification);
     }
+    private volatile java.util.function.Consumer<SubmitTaskRequest> materializationReadAdmission;
+
+    public synchronized void installMaterializationReadAdmission(java.util.function.Consumer<SubmitTaskRequest> verifier) {
+        if (materializationReadAdmission != null) throw new IllegalStateException("Materialization Native read role installed twice");
+        materializationReadAdmission = java.util.Objects.requireNonNull(verifier);
+    }
+
     private volatile org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner managedReadOwner;
 
     /** Borrow the same live execution fences as the task manager that admits this Worker. */
@@ -353,6 +360,17 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private TaskRequest prepareOriginalLocalStorage(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
         var approval = admission.submission().taskApproval();
+        if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(request)
+                != approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            throw new SecurityException("Private materialization split lacks its original independent reader approval");
+        }
+        if (approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            var verifier = materializationReadAdmission;
+            if (verifier == null) throw new SecurityException("Missing original Native materialization reader");
+            verifier.accept(admission.submission());
+            return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedIceberg(
+                    admission.submission(), catalogRuntime, managedReadOwner);
+        }
         if (org.pangrova.protocol.rest.task.SubmitTaskRequest.isIcebergRead(approval)
                 || approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_PREFIX)
                 || approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.QUALITY_READ_PREFIX)) {

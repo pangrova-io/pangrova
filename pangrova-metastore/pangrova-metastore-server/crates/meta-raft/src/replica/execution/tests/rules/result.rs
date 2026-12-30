@@ -59,6 +59,7 @@ impl Committed {
         meta_protocol::managed::iceberg::IcebergWritePermit {
             generated: None,
             stream: None,
+            native_preparation_sha256: None,
             owner: req.owner.clone(),
             acceptance_sha256: req.acceptance_sha256,
             authorization_revision: req.authorization_revision,

@@ -17,6 +17,8 @@ pub(super) async fn read(
     use meta_protocol::source::generation::Position;
     use wire::read_generation_request::Selector;
     let query = match required(request.selector.clone(), "generation selection")? {
+        Selector::NativeIndexReader(bytes)=>Query::NativeIndexReader(Box::new(meta_protocol::source::generation::native_reader::Selection::decode(&bytes).map_err(|_|invalid("invalid Native index reader"))?)),
+        Selector::DatasetReader(bytes)=>Query::Dataset(Box::new(meta_protocol::source::generation::dataset::Selection::decode(&bytes).map_err(|_|invalid("invalid retained Dataset source"))?)),
         Selector::GeneratedReader(bytes) => Query::Reader(Box::new(meta_protocol::source::generation::reader::Selection::decode(&bytes)
             .map_err(|_| invalid("invalid foreground generated reader"))?)),
         Selector::AppendTarget(a) => Query::AppendTarget {
@@ -115,6 +117,8 @@ pub(super) async fn read(
             original: v.value.original,
             generated_source_hold: v.value.generated_hold,
             generated_publication: v.value.generated_publication,
+            dataset_publication: v.value.dataset_publication,
+            native_index_reader:v.value.native_index_reader.unwrap_or_default(),
             multipart: v.value.multipart.map(|(state, reserved_bytes, etags)| {
                 wire::GenerationMultipartReceipts {
                     state,

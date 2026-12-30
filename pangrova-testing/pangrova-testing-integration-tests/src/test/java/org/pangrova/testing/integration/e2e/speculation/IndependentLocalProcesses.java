@@ -2470,6 +2470,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return org.pangrova.server.coordinator.bootstrap.MetaMaintenanceObservation.compact(encoded, run);
     }
 
+    org.pangrova.table.api.maintenance.TableMaintenanceRun originalRecluster(java.util.UUID run)
+            throws IOException {
+        return org.pangrova.server.coordinator.bootstrap.MetaMaintenanceObservation.recluster(
+                security.meta().maintenance(coordinatorId(), run, false), run);
+    }
+
     java.util.Optional<org.pangrova.server.coordinator.bootstrap.MetaExternalReadFixture> externalRegistration(
             String catalog, String schema, String table) throws IOException {
         return security.meta().originalRegistration(coordinatorId(), catalog, schema, table);
@@ -3648,6 +3654,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private record RegisteredWorker(
             WorkerRegistrationRequest request, long registrationRevision, long receivedNanos) { }
+
+    org.pangrova.ai.control.feature.DatasetPhysicalManifest.Header datasetPhysicalHeader(
+            String dataset, long version, String source, String manifest) throws IOException {
+        return security.meta().datasetPhysicalHeader(coordinatorId(), dataset, version, source, manifest);
+    }
 
     ProcessMetaAuthority.DatasetEvidence datasetEvidence(String dataset, long version,
             String source, String readId) throws IOException {

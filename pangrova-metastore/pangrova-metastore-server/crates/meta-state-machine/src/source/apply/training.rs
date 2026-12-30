@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Dataset declaration, publication intent and each hold share one revision.
 mod lineage;
+pub(in crate::source) mod generated;
 mod retention;
 use super::*;
 use crate::source::table::LogicalRow;
@@ -594,7 +595,7 @@ fn advance(previous: Option<&(u64, Row)>, cmd: &Command) -> Option<bool> {
     }
     let mut entered = None;
     for (a, b) in old.holds.iter().zip(&row.holds) {
-        if a.source != b.source || a.identity != b.identity || a.paimon != b.paimon {
+        if a.source != b.source || a.identity != b.identity || a.paimon != b.paimon || a.iceberg != b.iceberg {
             return None;
         }
         if reserve {
@@ -666,7 +667,14 @@ impl Transition<'_> {
                 revision,
             )?
             .ok_or_else(conflict)?;
+        if old.is_none() {
+            let originals=generated::capture(selected,&intent.next)?;
+            for original in originals {
+                changes.extend(selected.plan_row(None,Some(&Reservation(Cell::IcebergOriginal(Box::new(original)))),revision)?.ok_or_else(conflict)?);
+            }
+        }
         if let Some((_, before)) = &old {
+            changes.extend(generated::transitions(selected,before,&intent.next,revision)?);
             for id in &intent.next.control.reservations {
                 if before.control.reservations.binary_search(id).is_ok() {
                     continue;

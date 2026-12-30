@@ -181,7 +181,8 @@ final class LeafStageDispatcher {
                 throw new IllegalStateException("artifact retrieval plan has no durable metadata resolver");
             }
             artifactBindingResolver.retainSnapshotPinsForExecution(
-                    input.session().tenantId(), input.execution().executionId(), templates);
+                    input.session().tenantId(), input.execution().executionId(), templates,
+                    input.execution() instanceof StageExecutionContext.Live l ? l.queryAnchor().map(a->new PublishedGenerationBindingResolver.LiveRead(a,l.principal())):Optional.empty());
         }
         for (int first = 0; first < prepared.taskCount();) {
             int last = first + Math.min(QueryStateJournal.MAX_TASK_ISSUANCE_BATCH, prepared.taskCount() - first);

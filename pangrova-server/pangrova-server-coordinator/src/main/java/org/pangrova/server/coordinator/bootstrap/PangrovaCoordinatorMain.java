@@ -338,6 +338,10 @@ public final class PangrovaCoordinatorMain {
                 sourceFrameRoute ? java.util.Optional.of(
                         MetaPrivateObjectRouteSettings.read(configuration, Purpose.SOURCE_FRAME_PROVIDER))
                         : java.util.Optional.empty());
+        if (keys.stream().anyMatch(key -> key.startsWith("meta.native-proof-reader.storage."))) {
+            bootstrap.configureNativeProofReader(
+                    MetaPrivateObjectRouteSettings.read(configuration, Purpose.NATIVE_PROOF_READER));
+        }
         LOG.info("event=coordinator_membership_selected type=MetaServer catalogConfigRoute={} sourceFrameRoute={}",
                 catalogConfigRoute, sourceFrameRoute);
     }

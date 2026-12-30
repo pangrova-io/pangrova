@@ -3,6 +3,7 @@
 //! bind a separate authenticated SQL acceptance. No queue is written early.
 pub(in crate::source) mod append;
 pub(in crate::source) mod reader;
+pub(in crate::source) mod native_reader;
 mod control;
 mod evidence;
 pub(in crate::source) mod grant;
@@ -122,6 +123,7 @@ pub(in crate::source) fn authorize(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
     let intent = match intent {
+        Intent::NativeIndexReader(x)=>return native_reader::access(selected,x,route,now,provider),
         Intent::GeneratedReader(x) => return reader::access(selected,x,route,now,provider),
         Intent::Control(request) => return control::authorize(selected, request, route, now),
         Intent::PrepareAppend(x) => {
@@ -204,7 +206,7 @@ impl Transition<'_> {
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let page = match intent {
-            Intent::GeneratedReader(_)
+            Intent::NativeIndexReader(_) | Intent::GeneratedReader(_)
             | Intent::PrepareAppend(_)
             | Intent::AppendHold(_)
             | Intent::GeneratedAppend(_)
@@ -228,6 +230,7 @@ impl Transition<'_> {
         }
         let revision = self.applied.index;
         let changes = match (intent, page) {
+            (Intent::NativeIndexReader(x),None)=>native_reader::acquire(selected,x,revision,cmd.observed_at)?,
             (Intent::GeneratedReader(x),None)=>reader::acquire(selected,x,revision)?,
             (Intent::Control(request), None) => {
                 control::plan(selected, request, cmd.observed_at, revision)?

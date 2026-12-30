@@ -111,6 +111,47 @@ public final class MaterializationReaderTaskContract {
         return CanonicalTaskAdmissionSeals.create(task);
     }
 
+    /** Decode only after the exact task and detached MRD envelope have been validated. */
+    public record OriginalSelection(ByteString intent, long publicationRevision, long pinRevision,
+            String nativeHeadSha256, String metadataSha256, String rosterSha256, String membershipSha256) {}
+
+    public static OriginalSelection selected(TaskRequest task, ByteString approval) {
+        require(task, approval);
+        var body = approval.substring(PREFIX_BYTES).asReadOnlyByteBuffer();
+        int size = Short.toUnsignedInt(body.getShort());
+        byte[] intent = new byte[size];
+        body.get(intent);
+        var original = ByteBuffer.wrap(intent);
+        frame(original); frame(original); frame(original);
+        original.position(original.position() + Long.BYTES + 32 + Long.BYTES + 32);
+        frame(original); frame(original);
+        original.getLong();
+        long publication = original.getLong();
+        long pin = body.getLong();
+        return new OriginalSelection(ByteString.copyFrom(intent), publication, pin,
+                digest(body), digest(body), digest(body), digest(body));
+    }
+
+    private static String digest(ByteBuffer bytes) {
+        byte[] raw = new byte[32];
+        bytes.get(raw);
+        return HexFormat.of().formatHex(raw);
+    }
+
+    /** The task must address the exact ordered SDK table fields, not a caller-chosen base schema. */
+    public static void requireOutputFields(TaskRequest task, java.util.List<String> original) {
+        prefix(task);
+        try {
+            var plan = io.substrait.proto.Plan.parseFrom(task.getSubstraitPlan());
+            var rel = plan.getRelations(0).getRoot().getInput();
+            if (rel.hasProject()) rel = rel.getProject().getInput();
+            if (rel.hasFilter()) rel = rel.getFilter().getInput();
+            if (!rel.hasRead() || !rel.getRead().getBaseSchema().getNamesList().equals(original)) throw denied();
+        } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
+            throw denied();
+        }
+    }
+
     private static String frame(ByteBuffer bytes) {
         if (bytes.remaining() < 2) throw denied();
         int length = Short.toUnsignedInt(bytes.getShort());

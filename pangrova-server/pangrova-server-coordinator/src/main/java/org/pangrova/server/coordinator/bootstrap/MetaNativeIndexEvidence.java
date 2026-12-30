@@ -67,18 +67,30 @@ final class MetaNativeIndexEvidence {
                 || !s.generation().equals(Integer.toString(row.generation()))
                 || !Sha256Digests.matchesSha256(s.canonical(), p.originalSha256()))
             throw new IllegalStateException("Foreign Native original");
+        return replayWindow(s,p.publication(),source,Long.toString(row.definition().snapshot().snapshotId()),receipts);
+    }
+
+    /** Only the reader-scoped Meta receipt can enter this replay; it never impersonates the SQL build author. */
+    static Verified replayHeld(org.pangrova.metastore.client.NativeIndexReader.Held held,
+            IntFunction<Optional<GenerationClient.Completion>> receipts) {
+        var r=held.request();var scope=r.scope();
+        return replayWindow(held.original(),held.publication(),String.join(".",scope.catalog(),scope.schema(),scope.table()),
+                Long.toString(r.snapshot().snapshotId()),receipts);
+    }
+    private static Verified replayWindow(GenerationClient.Submission s,GenerationClient.Publication publication,
+            String source,String expectedSnapshot,IntFunction<Optional<GenerationClient.Completion>> receipts){
         var original = MetaGenerationJobs.restore(s);
         var job = original.job();
         if (!job.sourceId().equals(source)
                 || !job.sourceSnapshot()
-                        .equals(Long.toString(row.definition().snapshot().snapshotId()))
+                        .equals(expectedSnapshot)
                 || job.dependencySet().nativeSourceIdentity(source, job.sourceSnapshot()).isEmpty()
                         && job.dependencySet()
                                 .nativeGeneratedVectorIdentity(source, job.sourceSnapshot())
                                 .isEmpty())
             throw new IllegalStateException(
                     "Native index source incarnation differs from its declaration");
-        var accepted = MetaGenerationReceipts.nativeIndex(s, p.publication(), receipts).selected();
+        var accepted = MetaGenerationReceipts.nativeIndex(s, publication, receipts).selected();
         var splits =
                 original.pages().stream()
                         .flatMap(page -> page.splits().stream())

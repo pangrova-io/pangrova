@@ -141,6 +141,32 @@ public final class GenerationClient {
         };
     }
 
+    public boolean nativeIndexPublished(NativeIndexReader.Request request,Instant end,MetaCallDeadline workflow) {
+        var probe=ByteString.copyFrom(encode(out->{out.write(request.body());out.writeByte(2);}));
+        var page=read(ReadGenerationRequest.newBuilder().setNativeIndexReader(probe),end,workflow);
+        if(page.hasOriginal()||page.hasCompletion()||page.hasGrant()||page.getNativeIndexReader().size()!=1||page.hasNext()||page.hasNextPage()||page.getCandidatesCount()!=0)
+            throw invalid("Foreign Native index discovery");
+        return switch(page.getNativeIndexReader().byteAt(0)){case 0->false;case 1->true;default->throw invalid("Unrecognized Native index state");};
+    }
+    /** An original foreground SQL reader, not the builder or a generated-column overlay. */
+    public NativeIndexReader.Held retainNativeIndex(NativeIndexReader.Request request,Instant end,MetaCallDeadline workflow) throws IOException {
+        if (!certificate.equals(ByteString.copyFrom(digestBytes(request.owner().coordinatorCertificate())))) throw invalid("Foreign index reader certificate");
+        long at=mutate(encode(out->{out.writeByte(12);out.write(request.body());}),end,workflow);
+        var page=read(ReadGenerationRequest.newBuilder().setNativeIndexReader(request.selection(-1)),end,workflow);
+        if (page.getNativeIndexReader().isEmpty()||!page.hasOriginal()||page.hasCompletion()||page.hasGrant()||page.hasNext()||page.hasNextPage()
+                || page.getCandidatesCount()!=0||page.getApplied().getIndex()<at) throw invalid("Original index retention is unavailable");
+        return NativeIndexReader.decode(request,Submission.decode(page.getOriginal().toByteArray()),page.getNativeIndexReader(),page.getApplied().getIndex());
+    }
+
+    /** Exactly one originally registered and completed rank, under the same frozen SELECT and pair of pins. */
+    public Completion nativeIndexReceipt(NativeIndexReader.Held held,int rank,Instant end,MetaCallDeadline workflow) {
+        if (rank<0||rank>=Work.firstStage(held.original()).size()) throw invalid("Foreign Native index rank");
+        var page=read(ReadGenerationRequest.newBuilder().setNativeIndexReader(held.request().selection(rank)),end,workflow);
+        if(page.hasOriginal()||!page.hasCompletion()||!held.originalHolding().equals(page.getNativeIndexReader())
+                ||page.hasNext()||page.hasNextPage()||page.getCandidatesCount()!=0) throw invalid("Foreign Native index rank evidence");
+        return completion(page).orElseThrow();
+    }
+
     /** Atomic source and output retention under this SELECT's actual accepted owner. */
     public GeneratedOverlayReader.Held retainOverlay(GeneratedOverlayReader.Request r, Instant end,
             MetaCallDeadline wf) throws IOException {
@@ -173,6 +199,23 @@ public final class GenerationClient {
         var page=read(ReadGenerationRequest.newBuilder().setGeneratedReader(held.request().selection(rank)),end,wf);
         if (page.hasOriginal() || page.hasGeneratedPublication() || !page.hasCompletion() || page.hasNextPage()
                 || page.hasNext() || page.getCandidatesCount()!=0) throw invalid("Expected one held Native receipt");
+        return completion(page).orElseThrow();
+    }
+
+    /** Dataset pinning happened atomically in TrainingDatasetClient; this operation cannot acquire an alternate holder. */
+    public GeneratedDatasetReader.Held heldDataset(GeneratedDatasetReader.Request r, Instant end,MetaCallDeadline wf) throws IOException {
+        if(!certificate.equals(ByteString.copyFrom(r.actor().certificateSha256())))throw invalid("Foreign Dataset actor");
+        var page=read(ReadGenerationRequest.newBuilder().setDatasetReader(r.select(-1)),end,wf);
+        if(!page.hasOriginal() || !page.hasDatasetPublication() || page.hasGeneratedPublication() || page.hasGrant()
+                || page.hasCompletion() || page.hasNext() || page.hasNextPage() || page.getCandidatesCount()!=0)throw invalid("Expected original held Dataset publication");
+        return GeneratedDatasetReader.decode(r,Submission.decode(page.getOriginal().toByteArray()),page.getDatasetPublication(),page.getApplied().getIndex());
+    }
+    public Completion datasetReceipt(GeneratedDatasetReader.Held held,int rank,Instant end,MetaCallDeadline wf) {
+        if(rank<0 || rank>=Work.firstStage(held.publication().original()).size()
+                || !certificate.equals(ByteString.copyFrom(held.request().actor().certificateSha256())))throw invalid("Foreign Dataset receipt");
+        var page=read(ReadGenerationRequest.newBuilder().setDatasetReader(held.request().select(rank)),end,wf);
+        if(page.hasOriginal() || page.hasDatasetPublication() || page.hasGeneratedPublication() || page.hasGrant() || !page.hasCompletion()
+                || page.hasNext() || page.hasNextPage() || page.getCandidatesCount()!=0 || page.getApplied().getIndex()<held.request().version().revision())throw invalid("Expected exact Dataset Native receipt");
         return completion(page).orElseThrow();
     }
 
@@ -581,7 +624,8 @@ public final class GenerationClient {
         if ((page.hasGeneratedSourceHold() || page.hasCancelledAt() || page.hasGrant()) && (!(request.hasIdentity() || request.hasAppendTarget()) || !page.hasOriginal())
                 || page.hasMultipart() && !request.hasMultipart()
                 || page.hasGeneratedPublication() && !request.hasGeneratedReader()
-                || page.hasCompletion() && !request.hasCompletion() && !request.hasGeneratedReader()
+                || !page.getNativeIndexReader().isEmpty() && !request.hasNativeIndexReader()
+                || page.hasCompletion() && !request.hasCompletion() && !request.hasGeneratedReader() && !request.hasNativeIndexReader()
                 || page.hasPublication() && (!(request.hasIdentity() || request.hasAppendTarget()) || !page.hasOriginal())
                 || !request.equals(page.getSelection()) || !page.hasApplied() || !page.hasObservedAt()
                 || !page.hasObservationExpiresAt()) {

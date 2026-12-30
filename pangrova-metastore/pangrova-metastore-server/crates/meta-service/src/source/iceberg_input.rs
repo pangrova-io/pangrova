@@ -146,6 +146,10 @@ pub(super) async fn read(
                 })
             })
             .collect::<Result<Vec<_>, ReadFailure>>()?;
+        let native_membership_evidence = match &value.provenance {
+            IcebergInputProvenance::NativeMembershipEvidence{canonical,..} => Some(canonical.clone()),
+            _=>None,
+        };
         let response = wire::ReadIcebergInputResponse {
             result: Some(Reply::Observation(wire::IcebergInputObservation {
                 route: Some(wire_route(read.route)),
@@ -175,10 +179,11 @@ pub(super) async fn read(
                     IcebergInputProvenance::SignedMetadata => Provenance::SignedMetadataSha256(
                         value.policy.metadata.content_sha256.to_vec(),
                     ),
-                    IcebergInputProvenance::NativeMembership(digest) => {
+                    IcebergInputProvenance::NativeMembership(digest) | IcebergInputProvenance::NativeMembershipEvidence{digest,..} => {
                         Provenance::MembershipSha256(digest.to_vec())
                     }
                 }),
+                native_membership_evidence,
                 column_tag_revision: Some(value.table.column_tags.revision),
                 row_filter: value.policy.row_filter,
                 columns: value

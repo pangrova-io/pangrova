@@ -50,6 +50,9 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
         this.physicalObjects = Objects.requireNonNull(physicalObjects);
     }
 
+    boolean canReadGeneratedObjects() {return physicalObjects.get()!=null;}
+    MetaSourceObjects generatedObjects() {return Objects.requireNonNull(physicalObjects.get(),"Exact generated source object route is unavailable");}
+
     @Override public org.pangrova.file.api.profile.CurrentStorageProfile profiles() {
         return new MetaStorageProfileRegistry(runtime.get());
     }
@@ -116,7 +119,7 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
             var key = new Key(logical.id(), logical.version());
             return new Row(wireKey(key), logical.ownerPrincipal(),
                     definition == null ? Instant.MAX : definition.retentionUntil(), bytes(this),
-                    holds.stream().map(hold -> new Hold(hold.source().id(), digest(hold), Phase.ABSENT, paimon(hold))).toList(),
+                    holds.stream().map(hold -> new Hold(hold.source().id(), digest(hold), Phase.ABSENT, paimon(hold), iceberg(hold))).toList(),
                     ByteString.EMPTY);
         }
 
@@ -129,6 +132,14 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
             return Optional.of(new TrainingDatasetClient.PaimonHold(hold.owner(), java.util.UUID.fromString(source.uuid()),
                     Long.parseLong(source.snapshot()), identity.revision(),
                     ByteString.copyFrom(java.util.HexFormat.of().parseHex(identity.fingerprint()))));
+        }
+
+        private static Optional<TrainingDatasetClient.IcebergHold> iceberg(DatasetSourceHold hold) {
+            return Optional.ofNullable(hold.generatedIceberg()).map(capture -> new TrainingDatasetClient.IcebergHold(hold.owner(),
+                    java.util.UUID.fromString(hold.source().uuid()), Long.parseLong(hold.source().snapshot()),
+                    capture.incarnation(), capture.revision(), ByteString.copyFrom(java.util.HexFormat.of().parseHex(capture.declarationSha256())),
+                    ByteString.copyFrom(java.util.HexFormat.of().parseHex(hold.catalogSha256())),
+                    ByteString.copyFrom(Sha256Digests.sha256().digest(hold.readIdentity().getBytes(StandardCharsets.UTF_8))),capture.targets()));
         }
 
         private static ByteString digest(DatasetSourceHold hold) {

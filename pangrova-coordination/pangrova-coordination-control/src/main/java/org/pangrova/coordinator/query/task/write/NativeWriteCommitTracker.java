@@ -5,6 +5,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.session.SqlSessionAdmission;
+import org.pangrova.query.api.session.StatementAuthorityBinding;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
@@ -85,21 +86,34 @@ public class NativeWriteCommitTracker {
     /** Elects one allocator without performing SDK I/O under a map or monitor lock. */
     public WriteReservation reserveWriteContext(String queryId, Optional<SqlSessionAdmission> session,
             ManagedInsertAuthority.Approval approval) {
+        return reserveWriteContext(queryId, session, Optional.empty(), approval);
+    }
+
+    public WriteReservation reserveWriteContext(String queryId, Optional<SqlSessionAdmission> session,
+            Optional<StatementAuthorityBinding> maintenance, ManagedInsertAuthority.Approval approval) {
         checkNotNull(queryId, "queryId must not be null");
         var candidate = new ReservationEntry();
         if (session.isPresent() && !queryId.equals(session.orElseThrow().queryId())) {
             throw new SecurityException("Write reservation belongs to another SQL session");
         }
+        if (maintenance.isPresent() && (session.isPresent()
+                || !queryId.equals(maintenance.orElseThrow().queryId())
+                || approval == null || approval.maintenanceStatementAuthority().orElse(null) != maintenance.orElseThrow())
+                || maintenance.isEmpty() && approval != null && approval.maintenanceStatementAuthority().isPresent()) {
+            throw new SecurityException("Write reservation lost its original scheduled materialization");
+        }
         if (inserts.isPresent() != (approval != null)
-                || approval != null && session.isEmpty() != (approval instanceof ManagedInsertAuthority.StageApproval)
+                || approval != null && (session.isEmpty() && maintenance.isEmpty()) != (approval instanceof ManagedInsertAuthority.StageApproval)
                 || approval instanceof ManagedInsertAuthority.StageApproval stage
                         && !queryId.equals(stage.permit().childExecutionId())) {
             throw new SecurityException("Write reservation does not match its original authority");
         }
         candidate.approval = approval;
         candidate.admission = session;
+        candidate.maintenance = maintenance;
         var existing = reservations.putIfAbsent(queryId, candidate);
         if (existing != null && (existing.admission.orElse(null) != session.orElse(null)
+                || existing.maintenance.orElse(null) != maintenance.orElse(null)
                 || !java.util.Objects.equals(existing.approval, approval))) {
             throw new SecurityException("Write allocation has a different original admission");
         }
@@ -291,9 +305,19 @@ public class NativeWriteCommitTracker {
         return entry.admission.orElseThrow(() -> new SecurityException("Missing SQL admission for managed write"));
     }
 
+    public StatementAuthorityBinding requireStatementAuthority(String queryId, WriteCommitState state) {
+        var entry = reservations.get(queryId);
+        if (entry == null || entry.cancelled || completedState(entry) != state) {
+            throw new SecurityException("Write reservation changed before original statement selection");
+        }
+        return entry.admission.<StatementAuthorityBinding>map(value -> value).or(() -> entry.maintenance)
+                .orElseThrow(() -> new SecurityException("Managed write has no original statement authority"));
+    }
+
     private static final class ReservationEntry {
         ManagedInsertAuthority.Approval approval;
         Optional<SqlSessionAdmission> admission = Optional.empty();
+        Optional<StatementAuthorityBinding> maintenance = Optional.empty();
         final CompletableFuture<WriteCommitState> result = new CompletableFuture<>();
         final long createdAtMs = System.currentTimeMillis();
         volatile boolean allocationStarted;

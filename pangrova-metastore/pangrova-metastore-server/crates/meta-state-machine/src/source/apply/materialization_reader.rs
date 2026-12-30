@@ -485,7 +485,9 @@ pub(crate) fn plan_reader_retirement(
     rows.extend(paimon_rows);
     let (generated_rows, generated_intents) = super::generation::reader::retire(view, generation, applied, original)?;
     rows.extend(generated_rows);
-    let terminal_preimage = if intents.is_empty() && paimon_intents.is_empty() && generated_intents.is_empty() {
+    let (index_rows,index_intents)=super::generation::native_reader::retire(view,generation,applied,original)?;
+    rows.extend(index_rows);
+    let terminal_preimage = if intents.is_empty() && paimon_intents.is_empty() && generated_intents.is_empty() && index_intents.is_empty() {
         None
     } else {
         let Some((_, journal)) = journal::execution_journal(
@@ -503,6 +505,8 @@ pub(crate) fn plan_reader_retirement(
             return Err(err("materialization reader journal is not accepted"));
         };
         if accepted.terminal.is_none()
+            || index_intents.iter().any(|r| r.owner!=accepted.original_owner || r.subject!=accepted.subject
+                || r.acceptance!=accepted.accepted.acceptance_sha256)
             || generated_intents.iter().any(|r| r.owner != accepted.original_owner
                 || r.subject != accepted.subject || r.acceptance != accepted.accepted.acceptance_sha256)
             || paimon_intents.iter().any(|intent| intent.owner != accepted.original_owner

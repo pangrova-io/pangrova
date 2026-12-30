@@ -101,9 +101,22 @@ final class DurableTabularExportPlanner {
     private final long retainedComputeSourceReadBytesPerTask;
     private final Optional<GeneratedExportAdmission> generatedExports;
 
-    record GeneratedExportAdmission(GeneratedValueGenerationBindingResolver resolver, WorkerSelector workers) {
+    private interface OpenGenerated {
+        org.pangrova.coordinator.generation.read.DurableGeneratedReads open(ExportDefinition definition,String principal);
+    }
+    record GeneratedExportAdmission(OpenGenerated source, WorkerSelector workers) {
+        GeneratedExportAdmission(GeneratedValueGenerationBindingResolver fixed,WorkerSelector workers) {
+            this((definition,principal)->Objects.requireNonNull(fixed),workers);
+        }
+        static GeneratedExportAdmission dataset(TrainingDatasetStatementService.GeneratedInputs inputs,WorkerSelector workers) {
+            return new GeneratedExportAdmission((d,principal)->{
+                if(d.kind()!=CatalogExportKind.TRAINING_DATASET)throw validation("Expected original Dataset export version");
+                var id=new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId(d.tenantId(),d.catalog(),d.schema(),d.name());
+                return inputs.open(new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key(id,d.version()),principal);
+            },workers);
+        }
         GeneratedExportAdmission {
-            Objects.requireNonNull(resolver);
+            Objects.requireNonNull(source);
             Objects.requireNonNull(workers);
         }
     }
@@ -344,7 +357,7 @@ final class DurableTabularExportPlanner {
                 ? java.util.Optional.of(FeatureExportStageGraph.fixedAllocation(compiled.stageGraph(),
                         splits, generatedExport))
                 : java.util.Optional.<FeatureExportStageGraph.FixedAllocation>empty();
-        var generatedPreparation = prepareGeneratedExport(feature.tenantId(), compiled, splits,
+        var generatedPreparation = prepareGeneratedExport(feature, requestedBy, compiled, splits,
                 fixedAllocation, allocation, generatedExport);
         var generatedRelational = generatedPreparation.map(GeneratedPreparation::relational);
         String allocationDigest = fixedAllocation.map(FeatureExportStageGraph.FixedAllocation::sha256)
@@ -475,9 +488,9 @@ final class DurableTabularExportPlanner {
         return Map.copyOf(result);
     }
 
-    private record GeneratedPreparation(BoundExecutionPlan relational, GeneratedExportPartitionBudget.Maxima budget) {}
+    private record GeneratedPreparation(BoundExecutionPlan relational, GeneratedExportPartitionBudget.Maxima budget, org.pangrova.coordinator.generation.read.DurableGeneratedReads reads) {}
 
-    private Optional<GeneratedPreparation> prepareGeneratedExport(String tenant, AuthorizedRelation compiled,
+    private Optional<GeneratedPreparation> prepareGeneratedExport(ExportDefinition definition,String principal, AuthorizedRelation compiled,
             Map<String, List<GenerationSplit>> splits, Optional<FeatureExportStageGraph.FixedAllocation> fixed,
             Optional<TrainingExportPartitionPlanner.Allocation> independent, boolean generatedExport) {
         if (!FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph())) return Optional.empty();
@@ -502,12 +515,13 @@ final class DurableTabularExportPlanner {
             }
         }
         var budget = new GeneratedExportPartitionBudget(pages);
+        var reads=admission.source().open(definition,principal);
         var prepared = FeatureExportStageGraph.prepareQualifiedGeneratedRelational(graph.stages().get(0),
-                tenant, Map.of(selected.getKey(), List.copyOf(decoded)), admission.resolver(), budget::observe);
+                definition.tenantId(), Map.of(selected.getKey(), List.copyOf(decoded)), reads, budget::observe);
         if (prepared.operatorBindings().isEmpty()) {
             throw validation("Generated export has no qualified original publication binding");
         }
-        return Optional.of(new GeneratedPreparation(prepared, budget.finish(prepared.operatorBindings())));
+        return Optional.of(new GeneratedPreparation(prepared, budget.finish(prepared.operatorBindings()),reads));
     }
 
     /** No current-key path or unrelated format may stand in for its exact OSS source receipt. */
@@ -545,13 +559,13 @@ final class DurableTabularExportPlanner {
         java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> admissible = worker ->
                 worker != null && worker.workerExecutionIdentity() != null && requiredBytes > 0
                         && (typedOssWorkers.isEmpty() || typedOssWorkers.contains(worker.workerId()))
-                        && (!ossSource || generatedExports.orElseThrow().resolver()
+                        && (!ossSource || generated.reads()
                                 .supportsOriginalIcebergOssWorker(worker))
                         && worker.capabilityInventory().getImmutableArtifactCacheCapacityBytes() >= requiredBytes
                         && typedInventory.map(digest -> Sha256Digests.matchesSha256(
                                 worker.capabilityInventory().toByteArray(), digest)).orElse(true)
                         && WorkerCapabilityMatcher.supports(worker.capabilityInventory(), bindings)
-                        && generatedExports.orElseThrow().resolver().supportsDurableWorker(tenant, bindings, worker,
+                        && generated.reads().supportsDurableWorker(tenant, bindings, worker,
                                 generated.budget().maximumRemoteBytes());
         var selected = generatedExports.orElseThrow().workers().selectMatching(tenant, admissible);
         if (!admissible.test(selected)) {

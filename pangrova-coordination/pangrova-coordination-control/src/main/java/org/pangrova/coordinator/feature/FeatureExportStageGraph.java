@@ -287,19 +287,19 @@ final class FeatureExportStageGraph {
      */
     static BoundExecutionPlan prepareUnsignedGeneratedStage(AuthorizedStageGraph.SerializedStage stage,
             OperatorBinding sink, String tenant, Map<String, List<DataSplit>> sourceSplits,
-            GeneratedValueGenerationBindingResolver resolver) {
+            org.pangrova.coordinator.generation.read.DurableGeneratedReads resolver) {
         return exportStagePlan(stage, sink, prepareQualifiedGeneratedRelational(stage, tenant, sourceSplits, resolver));
     }
 
     static BoundExecutionPlan prepareQualifiedGeneratedRelational(AuthorizedStageGraph.SerializedStage stage,
             String tenant, Map<String, List<DataSplit>> sourceSplits,
-            GeneratedValueGenerationBindingResolver resolver) {
+            org.pangrova.coordinator.generation.read.DurableGeneratedReads resolver) {
         return prepareQualifiedGeneratedRelational(stage, tenant, sourceSplits, resolver,
                 artifact -> (source, bytes) -> {});
     }
 
     static BoundExecutionPlan prepareQualifiedGeneratedRelational(AuthorizedStageGraph.SerializedStage stage,
-            String tenant, Map<String, List<DataSplit>> sourceSplits, GeneratedValueGenerationBindingResolver resolver,
+            String tenant, Map<String, List<DataSplit>> sourceSplits, org.pangrova.coordinator.generation.read.DurableGeneratedReads resolver,
             java.util.function.Function<org.pangrova.protocol.v2.ArtifactBinding,
                     java.util.function.BiConsumer<String, Long>> budget) {
         var sources = selectedGeneratedSources(stage);
@@ -333,7 +333,7 @@ final class FeatureExportStageGraph {
     }
 
     private static List<ReadOverlay> selectGeneratedStageOverlays(int stageId, String tenant,
-            Map<String, List<DataSplit>> sourceSplits, GeneratedValueGenerationBindingResolver resolver,
+            Map<String, List<DataSplit>> sourceSplits, org.pangrova.coordinator.generation.read.DurableGeneratedReads resolver,
             Map<List<String>, org.pangrova.planner.analysis.SplitSourceDescriptor> sources,
             List<GeneratedValuesOverlayPlanBinder.ReadSite> reads,
             java.util.function.Function<org.pangrova.protocol.v2.ArtifactBinding,
@@ -372,7 +372,7 @@ final class FeatureExportStageGraph {
 
     private static GeneratedValueGenerationBindingResolver.ResolvedRead resolveGeneratedStageInput(
             String tenant, GeneratedStageInput key, org.pangrova.planner.analysis.SplitSourceDescriptor source,
-            Map<String, List<DataSplit>> sourceSplits, GeneratedValueGenerationBindingResolver resolver,
+            Map<String, List<DataSplit>> sourceSplits, org.pangrova.coordinator.generation.read.DurableGeneratedReads resolver,
             java.util.function.Function<org.pangrova.protocol.v2.ArtifactBinding,
                     java.util.function.BiConsumer<String, Long>> budget) {
         var splits = sourceSplits.get(key.source());
@@ -488,6 +488,12 @@ final class FeatureExportStageGraph {
     }
 
     static boolean consumesGeneratedInputs(AuthorizedStageGraph graph) {
+        return !consumedGeneratedColumns(graph).isEmpty();
+    }
+
+    /** Only a generated column actually consumed by the original compiled relation may receive a Dataset pin. */
+    static Map<List<String>, Set<String>> consumedGeneratedColumns(AuthorizedStageGraph graph) {
+        var result = new java.util.HashMap<List<String>, Set<String>>();
         for (var stage : graph.stages()) {
             var deferred = new java.util.HashMap<List<String>, Set<String>>();
             for (var source : stage.sources()) {
@@ -508,20 +514,22 @@ final class FeatureExportStageGraph {
             if (deferred.values().stream().allMatch(Set::isEmpty)) continue;
             try {
                 var plan = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(stage.serializedPlan().planBytes());
-                var consumed = new java.util.concurrent.atomic.AtomicBoolean();
                 org.pangrova.protocol.substrait.GeneratedValuesOverlayPlanBinder.resolve(plan, reads -> {
-                    consumed.set(reads.stream().anyMatch(site -> {
-                        var columns = deferred.get(site.read().getNamedTable().getNamesList());
-                        return columns != null && columns.stream().anyMatch(site::usesColumn);
-                    }));
+                    for (var site : reads) {
+                        var name=List.copyOf(site.read().getNamedTable().getNamesList());
+                        var columns=deferred.get(name);
+                        if (columns != null) for (var column : columns) {
+                            if (site.usesColumn(column)) result.computeIfAbsent(name,ignored->new java.util.TreeSet<>()).add(column);
+                        }
+                    }
                     return List.of();
                 });
-                if (consumed.get()) return true;
             } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
                 throw new IllegalArgumentException("Durable export has invalid generated-column scan plan", malformed);
             }
         }
-        return false;
+        result.replaceAll((name,columns)->Set.copyOf(columns));
+        return Map.copyOf(result);
     }
 
     static void requireAdmitted(AuthorizedStageGraph graph, String sourceId) {

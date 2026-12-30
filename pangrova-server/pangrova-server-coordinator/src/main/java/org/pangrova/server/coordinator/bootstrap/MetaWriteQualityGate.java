@@ -16,6 +16,7 @@ import org.pangrova.metastore.client.WriteQualityRules.Roster;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.SqlSessionAdmission;
+import org.pangrova.query.api.session.StatementAuthorityBinding;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
@@ -33,14 +34,19 @@ import java.util.function.Supplier;
 /** Internal, synchronous bridge from the elected writer to the managed head CAS. */
 record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         Optional<MetaSourceObjects> objects, Supplier<CoordinatorQualityQueryRunner.Manual> runner,
-        Supplier<QueryManager> queries) implements ManagedWriteQualityGate, ManagedWriteQualityGate.Stage {
+        Supplier<QueryManager> queries) implements ManagedWriteQualityGate, ManagedWriteQualityGate.Stage, ManagedWriteQualityGate.Materialization {
 
     record LanceWrite(LanceApproval selected, CoordinatorMetaRuntime runtime) {}
 
     record Authorization(Permit permit, Optional<java.util.function.Function<String,
             org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedAppend>> generated,
-            Optional<MetaPaimonInsert.Readback> paimon, Optional<LanceWrite> lance)
+            Optional<MetaPaimonInsert.Readback> paimon, Optional<LanceWrite> lance, Optional<MetaOrdinaryIcebergCommit> ordinary)
             implements Publication {
+        Authorization(Permit permit, Optional<java.util.function.Function<String,
+                org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedAppend>> generated,
+                Optional<MetaPaimonInsert.Readback> paimon, Optional<LanceWrite> lance) {
+            this(permit, generated, paimon, lance, Optional.empty());
+        }
         Authorization(Permit permit) { this(permit, Optional.empty(), Optional.empty(), Optional.empty()); }
 
         Authorization {
@@ -48,6 +54,9 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
             Objects.requireNonNull(generated);
             Objects.requireNonNull(paimon);
             Objects.requireNonNull(lance);
+            if (ordinary.isPresent() && (generated.isPresent() || paimon.isPresent() || lance.isPresent())) {
+                throw new SecurityException("Ordinary first APPEND cannot borrow another publication");
+            }
             if (generated.isPresent() && paimon.isPresent()
                     || lance.isPresent() && (paimon.isPresent() || generated.isPresent())) {
                 throw new SecurityException("Conflicting managed write authorities");
@@ -173,6 +182,26 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
             SchemaTableName table, Supplier<List<TypedRow>> input,
             org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval approval,
             Supplier<ExecutionAnchor> currentGrant) {
+        return authorizeStatement(anchor, session, intent, table, input, approval, currentGrant);
+    }
+
+    @Override
+    public Authorization authorizeScheduledMaterialization(ExecutionAnchor anchor, StatementAuthorityBinding statement,
+            WriteCommitEntry intent, SchemaTableName table, Supplier<List<TypedRow>> input,
+            org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval approval,
+            Supplier<ExecutionAnchor> currentGrant) {
+        if (!(statement instanceof MetaScheduledMaterializationRun run)
+                || !(approval instanceof MetaManagedInsert.RefreshSelected)
+                || approval.maintenanceStatementAuthority().orElse(null) != run) {
+            throw new SecurityException("Scheduled quality gate lacks the exact refresh writer");
+        }
+        return authorizeStatement(anchor, statement, intent, table, input, approval, currentGrant);
+    }
+
+    private Authorization authorizeStatement(ExecutionAnchor anchor, StatementAuthorityBinding session,
+            WriteCommitEntry intent, SchemaTableName table, Supplier<List<TypedRow>> input,
+            org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval approval,
+            Supplier<ExecutionAnchor> currentGrant) {
         var state = queries.get().getStateMachine(intent.queryId());
         var binding = requireParent(state, anchor, session, intent);
         if (!state.reserveJournalStatement()) throw new SecurityException("Writer lost its live work reservation");
@@ -224,8 +253,10 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                 catalog.incarnationId(), table.schema(), table.table(), uuid);
         var original = new Original(binding.owner(), binding.acceptanceSha256(), scope, catalog.revision(),
                 revision, intent.commitFingerprint());
-        var issuer = CoordinatorMetaSqlSessionAdmission.attestWriteQuality(session, runtime,
-                original, access.deadline(), access.workflow());
+        var issuer = session instanceof MetaScheduledMaterializationRun run
+                ? run.attestWriteQuality(runtime, original, access.deadline(), access.workflow())
+                : CoordinatorMetaSqlSessionAdmission.attestWriteQuality((SqlSessionAdmission) session, runtime,
+                        original, access.deadline(), access.workflow());
         var roster = read(original, access);
         Supplier<CoordinatorMetaCatalogAuthority.Access> current = () -> {
             if (queries.get().getStateMachine(intent.queryId()) != state
@@ -241,13 +272,16 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         };
         Optional<WriteQualityRules.Proof> proof = Optional.empty();
         if (!roster.rules().isEmpty()) {
+            if (session instanceof MetaScheduledMaterializationRun) {
+                throw new SecurityException("Scheduled refresh cannot bypass an active original quality rule");
+            }
             if (approval instanceof MetaPaimonInsert.Selected) {
                 throw new SecurityException("Paimon INSERT cannot cross an active quality rule");
             }
             var measured = new MetaWriteQualityResults(original, roster, objects.orElseThrow(), current);
             try {
                 if (intent.fragments().size() != 1) throw new SecurityException("Missing elected INSERT receipt");
-                proof = Optional.of(measured.evaluate(issuer, session, input, requireRunner(runner),
+                proof = Optional.of(measured.evaluate(issuer, (SqlSessionAdmission) session, input, requireRunner(runner),
                         intent.fragments().get(0), rejected -> MetaRejectedInsert.bind(state, original,
                                 intent, approval, currentGrant, rejected)));
             } catch (IOException failure) {
@@ -258,7 +292,8 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                 MetaManagedInsert.generatedCommit(approval, intent),
                 approval instanceof MetaPaimonInsert.Selected selected
                         ? Optional.of(new MetaPaimonInsert.Readback(selected, current)) : Optional.empty(),
-                approval instanceof LanceApproval lance ? Optional.of(new LanceWrite(lance, runtime)) : Optional.empty());
+                approval instanceof LanceApproval lance ? Optional.of(new LanceWrite(lance, runtime)) : Optional.empty(),
+                MetaManagedInsert.ordinaryCommit(approval,current));
         authorization.requireCommit(intent.commitContext());
         return authorization;
     }
@@ -270,8 +305,13 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
     }
 
     private static MetaQueryJournalPublisher.InitialQueryEvent requireParent(QueryStateMachine state,
-            ExecutionAnchor anchor, SqlSessionAdmission session, WriteCommitEntry intent) {
-        var parent = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session);
+            ExecutionAnchor anchor, StatementAuthorityBinding session, WriteCommitEntry intent) {
+        var parent = session instanceof MetaScheduledMaterializationRun run
+                ? run.binding() : CoordinatorMetaSqlSessionAdmission.initialQueryEvent((SqlSessionAdmission) session);
+        if (session instanceof MetaScheduledMaterializationRun run
+                && (state == null || state.scheduledMaterializationRefresh().orElse(null) != run)) {
+            throw new SecurityException("Scheduled write parent changed");
+        }
         if (state == null || state.isTerminal() || !state.hasJournalOwnership() || !state.hasJournalPublisher()
                 || !MetaExecutionGrants.sameOrRenewed(parent.owner().anchor(), anchor)
                 || !parent.owner().anchor().equals(state.journalGrant())
@@ -293,9 +333,10 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         return parent;
     }
 
-    private CoordinatorMetaCatalogAuthority.Access access(SqlSessionAdmission session,
+    private CoordinatorMetaCatalogAuthority.Access access(StatementAuthorityBinding session,
             WriteCommitEntry intent, SchemaTableName table) {
-        var writer = session.foregroundProof().orElseThrow().identity();
+        var writer = session instanceof MetaScheduledMaterializationRun run ? run.user()
+                : ((SqlSessionAdmission) session).foregroundProof().orElseThrow().identity();
         if (!writer.principal().equals(intent.principal())) throw new SecurityException("Write principal changed");
         return catalogs.qualityAccess(writer, intent.tenantId(), intent.catalogName(), table.schema(), true);
     }

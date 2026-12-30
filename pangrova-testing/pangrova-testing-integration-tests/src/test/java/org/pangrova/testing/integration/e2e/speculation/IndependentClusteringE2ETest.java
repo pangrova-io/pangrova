@@ -62,12 +62,13 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
                 return (initial ? first : second).port();
             });
             try {
+                var gate = installReclusterGate(processes);
                 prepareTable(processes);
                 await("the setup SQL releases its tenant slots").atMost(Duration.ofSeconds(45))
                         .until(() -> processes.activeTenantReservations() == 0);
                 processes.startSecondWorker();
                 assertUnauthenticatedStagingIsRejected(first);
-                verifyStagingFailure(processes, first, second);
+                verifyStagingFailure(processes, first, second, gate);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Worker recluster diagnostics retained at " + processes.retainDiagnostics()));
@@ -100,22 +101,23 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
     void scopedSqlRecoversAfterCoordinatorRestartAndPreservesOtherPartitions() throws Exception {
         try (var processes = new IndependentLocalProcesses(false)) {
             try {
+                var gate = installReclusterGate(processes);
                 prepareScopedTable(processes);
-                rejectCompletion(processes);
+                armRecluster(gate, true);
                 var failed = processes.executeSql("RECLUSTER TABLE " + TABLE
                         + " WHERE payload = 'blue'", FLIGHT);
                 assertThat(failed.exitCode()).isNotZero();
-                var pending = latestRun(processes);
+                var pending = originalRun(processes, gate);
                 assertThat(pending.state()).isEqualTo("RUNNING");
                 var published = replacementSnapshot(processes);
                 assertThat(published).isNotEqualTo(pending.base());
                 verifyScopedWinnerFiles(processes);
 
-                dropCompletionRejection(processes);
+                releaseRecluster(gate);
                 processes.restartQueryCoordinator();
                 assertThat(processes.query("SHOW CLUSTERING STATUS FOR TABLE " + TABLE, FLIGHT).output())
                         .contains("CLUSTERED", "SUCCEEDED");
-                var recovered = latestRun(processes);
+                var recovered = originalRun(processes, gate);
                 assertThat(recovered.id()).isEqualTo(pending.id());
                 assertThat(recovered.state()).isEqualTo("SUCCEEDED");
                 assertThat(recovered.snapshot()).isEqualTo(published);
@@ -143,7 +145,8 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
     }
 
     private static void verifyStagingFailure(IndependentLocalProcesses processes,
-            ProcessWorkerHttpRelay first, ProcessWorkerHttpRelay second) throws Exception {
+            ProcessWorkerHttpRelay first, ProcessWorkerHttpRelay second, java.nio.file.Path gate) throws Exception {
+        armRecluster(gate, false);
         var dropped = new AtomicReference<InterruptedStage>();
         var workerExited = new CountDownLatch(1);
         first.disconnectAfterDelivery(transfer -> holdStagingReceipt("local-worker-1", transfer, dropped, workerExited));
@@ -156,7 +159,7 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
             var interrupted = dropped.get();
             var lost = receipt(interrupted.transfer());
             assertThat(lost.files()).isNotEmpty();
-            var running = latestRun(processes);
+            var running = originalRun(processes, gate);
             assertThat(running.state()).isEqualTo("RUNNING");
             assertThat(publishedRewrites(processes)).isZero();
             processes.crashWorker(interrupted.workerId());
@@ -169,7 +172,7 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
             assertThat(winning.attemptId()).isNotEqualTo(lost.attemptId());
             assertThat(winning.files()).isNotEmpty();
             assertThat(publishedRewrites(processes)).isEqualTo(1);
-            assertThat(latestRun(processes).id()).isEqualTo(running.id());
+            assertThat(originalRun(processes, gate).id()).isEqualTo(running.id());
             verifyWinnerFiles(processes, lost, winning);
         } finally {
             workerExited.countDown();
@@ -280,20 +283,21 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
     }
 
     private static void verifyRecovery(IndependentLocalProcesses processes) throws Exception {
+        var gate = installReclusterGate(processes);
         prepareTable(processes);
-        rejectCompletion(processes);
+        armRecluster(gate, true);
         var failed = processes.executeSql("RECLUSTER TABLE " + TABLE, FLIGHT);
         assertThat(failed.exitCode()).isNotZero();
-        var pending = latestRun(processes);
+        var pending = originalRun(processes, gate);
         assertThat(pending.state()).isEqualTo("RUNNING");
         var published = replacementSnapshot(processes);
         assertThat(published).isNotEqualTo(pending.base());
-        dropCompletionRejection(processes);
+        releaseRecluster(gate);
 
         processes.restartQueryCoordinator();
         assertThat(processes.query("SHOW CLUSTERING STATUS FOR TABLE " + TABLE, FLIGHT).output())
                 .contains("CLUSTERED", "SUCCEEDED");
-        var recovered = latestRun(processes);
+        var recovered = originalRun(processes, gate);
         assertThat(recovered.id()).isEqualTo(pending.id());
         assertThat(recovered.state()).isEqualTo("SUCCEEDED");
         assertThat(recovered.snapshot()).isEqualTo(published);
@@ -308,46 +312,32 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
                 .contains("first", "second", "third", "3 rows");
     }
 
-    private static void rejectCompletion(IndependentLocalProcesses processes) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("""
-                    CREATE FUNCTION reject_recluster_completion() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                        IF NEW.operation = 'RECLUSTER' AND NEW.state = 'SUCCEEDED' THEN
-                            RAISE EXCEPTION 'injected maintenance journal failure';
-                        END IF;
-                        RETURN NEW;
-                    END;
-                    $$
-                    """);
-            statement.execute("""
-                    CREATE TRIGGER reject_recluster_completion BEFORE UPDATE ON table_control_maintenance_run
-                    FOR EACH ROW EXECUTE FUNCTION reject_recluster_completion()
-                    """);
-        }
+    private static java.nio.file.Path installReclusterGate(IndependentLocalProcesses processes)
+            throws java.io.IOException {
+        return processes.enableCoordinatorQualification(ReclusterTerminalFixtureMain.class,
+                ReclusterTerminalFixtureMain.DIRECTORY_PROPERTY, "recluster-terminal", ReclusterTerminalGate.class,
+                ProcessMutationFaults.class);
     }
 
-    private static void dropCompletionRejection(IndependentLocalProcesses processes) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("DROP TRIGGER reject_recluster_completion ON table_control_maintenance_run");
-        }
+    private static void armRecluster(java.nio.file.Path gate, boolean hold) throws java.io.IOException {
+        java.nio.file.Files.writeString(gate.resolve("record-recluster"), "armed",
+                java.nio.file.StandardOpenOption.CREATE_NEW);
+        if (hold) java.nio.file.Files.writeString(gate.resolve("hold-recluster"), "armed",
+                java.nio.file.StandardOpenOption.CREATE_NEW);
     }
 
-    private static Run latestRun(IndependentLocalProcesses processes) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement();
-                var rows = statement.executeQuery("""
-                        SELECT run_id, state, version_before, version_after
-                        FROM table_control_maintenance_run WHERE operation = 'RECLUSTER'
-                        ORDER BY started_at DESC
-                        """)) {
-            assertThat(rows.next()).isTrue();
-            var run = new Run(rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4));
-            assertThat(rows.next()).isFalse();
-            return run;
-        }
+    private static void releaseRecluster(java.nio.file.Path gate) throws java.io.IOException {
+        String run = java.nio.file.Files.readString(gate.resolve("original-recluster"));
+        assertThat(java.nio.file.Files.isRegularFile(gate.resolve("rejected-" + run))).isTrue();
+        java.nio.file.Files.delete(gate.resolve("hold-recluster"));
+        java.nio.file.Files.delete(gate.resolve("record-recluster"));
+    }
+
+    private static Run originalRun(IndependentLocalProcesses processes, java.nio.file.Path gate) throws java.io.IOException {
+        var id = java.util.UUID.fromString(java.nio.file.Files.readString(gate.resolve("original-recluster")));
+        var original = processes.originalRecluster(id);
+        return new Run(original.runId().toString(), original.state().name(),
+                original.versionBefore(), original.versionAfter());
     }
 
     private static String replacementSnapshot(IndependentLocalProcesses processes) throws SQLException {

@@ -3,7 +3,6 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.protocol.v2.GeneratedColumnSet;
@@ -11,9 +10,7 @@ import org.pangrova.protocol.v2.GeneratedColumnSet;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.UUID;
 
@@ -88,28 +85,9 @@ public final class GeneratedOverlayReader {
         }
 
         public void verifyLeaf(byte[] bytes, java.util.Optional<GeneratedColumnSet> expectedDefinitions) throws IOException {
-            if (bytes.length != manifest.sizeBytes() || bytes.length > 1024 * 1024
-                    || !Sha256Digests.sha256Hex(bytes).equals(manifestSha256)) throw invalid();
-            try (var in = new DataInputStream(new java.io.ByteArrayInputStream(bytes))) {
-                byte[] magic = "PANGROVA-GENERATED-APPEND-MANIFEST-V17\0".getBytes(StandardCharsets.US_ASCII);
-                if (!Arrays.equals(magic, in.readNBytes(magic.length)) || !word(in,128).equals(writeQuery)
-                        || !hash(in).equals(proposal) || !uuid(in).equals(request.tableId()) || in.readLong()!=sourceHead
-                        || in.readLong()!=request.snapshot() || !hash(in).equals(sourceMetadata)
-                        || !hash(in).equals(request.definitionsSha256())) throw invalid();
-                int count = in.readUnsignedShort();
-                if (count < 1 || count > 256 || expectedDefinitions.isPresent() && count != expectedDefinitions.orElseThrow().getDefinitionsCount()) throw invalid();
-                var seen = new HashSet<String>();
-                var jobs = new HashSet<String>();
-                for (int n = 0; n < count; n++) {
-                    String column = word(in,1024); String job = word(in,1024);
-                    String seed = hash(in); String proof = hash(in); String cohort = hash(in);
-                    if (!seen.add(column) || !jobs.add(job) || expectedDefinitions.isPresent() && !column.equals(expectedDefinitions.orElseThrow().getDefinitions(n).getTargetColumn())) throw invalid();
-                    if (column.equals(request.target()) && (!job.equals(original.job())
-                            || !seed.equals(Sha256Digests.sha256Hex(original.canonical()))
-                            || !proof.equals(publication.manifest()) || !cohort.equals(publication.reports()))) throw invalid();
-                }
-                if (!seen.contains(request.target()) || in.read()!=-1) throw invalid();
-            }
+            new GeneratedNativePublication(original,writeQuery,proposal,sourceHead,sourceMetadata,owner,publication,
+                    sourcePublicationRevision,manifest,manifestSha256).verifyLeaf(bytes,request.tableId(),request.snapshot(),request.target(),
+                            request.definitionsSha256(),expectedDefinitions);
         }
     }
 
@@ -117,28 +95,10 @@ public final class GeneratedOverlayReader {
         if (bytes.isEmpty() || bytes.size()>64*1024) throw invalid();
         try (var in = new DataInputStream(bytes.newInput())) {
             byte[] expected = request.body();
-            if (!Arrays.equals(expected,in.readNBytes(expected.length)) || !word(in,1024).equals(request.tenant())
-                    || !uuid(in).equals(request.tableId())) throw invalid();
-            long head = in.readLong();
-            String write = word(in,128);
-            word(in,1024); word(in,1024);
-            if (in.readLong()<=0) throw invalid();
-            hash(in);
-            if (in.readLong()<=0) throw invalid();
-            String proposal = hash(in); String metadata = hash(in); String owner = hash(in);
-            String nativeManifest = hash(in); String reports = hash(in);
-            long sourceAt = in.readLong(); long nativeAt = in.readLong(); long sec=in.readLong(); int nano=in.readInt();
-            if (nano<0 || nano>=1_000_000_000 || sourceAt>at || sourceAt<=nativeAt || nativeAt<=0 || head<2
-                    || !request.tenant().equals(job.tenant())
-                    || !GeneratedAppendAdmission.slot(write,proposal,request.target()).equals(job.idempotency())) throw invalid();
-            StorageType provider = switch (in.readUnsignedByte()) {
-                case 1 -> StorageType.S3; case 2 -> StorageType.OSS; default -> throw invalid();
-            };
-            var ref = new ExactObjectRevision(provider, hash(in), word(in,4096), word(in,4096), in.readLong());
-            String digest = hash(in);
-            if (in.read()!=-1 || ref.sizeBytes()>1024*1024) throw invalid();
-            return new Held(request,job,write,proposal,head,metadata,owner,new GenerationClient.Publication(
-                    nativeManifest,reports,Instant.ofEpochSecond(sec,nano),nativeAt),sourceAt,ref,digest);
+            if (!Arrays.equals(expected,in.readNBytes(expected.length))) throw invalid();
+            var p=GeneratedNativePublication.read(in,job,at,request.tenant(),request.tableId(),request.target());
+            return new Held(request,p.original(),p.writeQuery(),p.proposal(),p.sourceHead(),p.sourceMetadata(),p.owner(),p.publication(),
+                    p.sourcePublicationRevision(),p.manifest(),p.manifestSha256());
         }
     }
 

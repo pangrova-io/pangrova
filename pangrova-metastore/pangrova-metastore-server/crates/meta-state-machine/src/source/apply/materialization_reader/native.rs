@@ -109,9 +109,9 @@ pub(in crate::source) fn select_native(
     let Some(SourceCell::IcebergHead(head)) = selected.source(native_key)? else {
         return Ok(None);
     };
-    let Some(accepted) = &head.accepted else {
+    if head.accepted.is_none() {
         return Ok(None);
-    };
+    }
     if ReaderGeneration::select(&capture, &table, &head).map_err(err)? != *generation.as_ref()
         || table.column_tags.requires_mask()
         || table.column_tags.bindings.keys().any(|(id, _)| {
@@ -148,14 +148,11 @@ pub(in crate::source) fn select_native(
     };
     // The Native membership proof binds the output's exact file roster,
     // not copied from the source or a later head.
-    let membership = accepted
-        .membership
-        .commitment(&head.identity, ManagedFormat::Iceberg, accepted.fingerprint)
-        .map_err(err)?;
+    let provenance = IcebergInputProvenance::selected_native(&head, true).map_err(err)?;
     Ok(Some(IcebergInput {
         table: *table,
         snapshot,
-        provenance: IcebergInputProvenance::NativeMembership(membership),
+        provenance,
         policy,
         valid_through,
     }))

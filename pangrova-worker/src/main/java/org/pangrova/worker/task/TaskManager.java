@@ -126,6 +126,14 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
 
     volatile TaskStatusReporter autoFinishReporter;
 
+    private volatile org.pangrova.worker.task.admission.MaterializationReadVerifier materializationReadVerifier;
+
+    public synchronized void installMaterializationReadVerifier(
+            org.pangrova.worker.task.admission.MaterializationReadVerifier verifier) {
+        if (materializationReadVerifier != null) throw new IllegalStateException("Materialization reader role already installed");
+        materializationReadVerifier = java.util.Objects.requireNonNull(verifier);
+    }
+
     volatile org.pangrova.worker.cache.RecentFileAccessTracker recentFileAccessTracker;
 
     final TaskDrainExecutor drainExecutor;
@@ -539,6 +547,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = readers.verifyMaterializationReader(seal, approval);
+            verifyMaterializationOriginal(task, approval, seal, readers, proof);
         } else if (SubmitTaskRequest.isIcebergRead(approval)) {
             if (!(authority instanceof TaskAdmissionAuthority.Iceberg reads) || request.copySourceRead() != null) {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
@@ -559,6 +568,11 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = reads.verifyTableFree(seal, approval);
         }
+        if (proof != null && proof.materializationReader().isPresent()
+                != approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Materialization original membership is private to its selected reader");
+        }
         if (proof != null && proof.writeHead().isPresent()
                 != (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
                     || approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)
@@ -578,6 +592,10 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         if (org.pangrova.protocol.catalog.LanceOrdinaryAdmission.isOrdinary(task)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Ordinary Lance files require the original signed Meta approval");
+        }
+        if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Private materialization reads require their original signed Meta approval");
         }
         if (PaimonReadTaskContract.isCandidate(task)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
@@ -672,6 +690,9 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         checkNotNull(authority, "authority");
         if (metaTaskAdmissionAuthority != null) {
             throw new IllegalStateException("Meta task admission authority already configured");
+        }
+        if (statusCollector != null && authority instanceof OriginalSourceTerminal original) {
+            statusCollector.installOriginalSourceTerminal(original);
         }
         metaTaskAdmissionAuthority = authority;
         admissionFences.requireHandshake();
@@ -911,6 +932,51 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
      * coordinator. Set during worker bootstrap; null in tests that do not
      * exercise the heartbeat path.
      */
+    /** Re-select and independently verify the original MRD again at the actual Native dispatch boundary. */
+    public void requireOriginalMaterializationRead(SubmitTaskRequest request) {
+        var task = request.taskRequest();
+        var approval = request.taskApproval();
+        if (!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.MaterializationReader readers)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Missing original materialization read authority");
+        }
+        var seal = org.pangrova.protocol.catalog.MaterializationReaderTaskContract.require(task, approval);
+        verifyWorkerExecutionIdentity(task.getAttempt());
+        verifyAdmissionDeadline(task.getDeadlineEpochMs());
+        var proof = readers.verifyMaterializationReader(seal, approval);
+        verifyMaterializationOriginal(task, approval, seal, readers, proof);
+    }
+
+    private void verifyMaterializationOriginal(TaskRequest task, com.google.protobuf.ByteString approval,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,
+            TaskAdmissionAuthority.MaterializationReader readers, TaskAdmissionProof proof) {
+        var verifier = materializationReadVerifier;
+        if (verifier == null || proof == null || proof.materializationReader().isEmpty()) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Original provider materialization reader is not qualified");
+        }
+        var evidence = proof.materializationReader().orElseThrow();
+        Runnable current = () -> {
+            proof.requireFresh();
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            var live = readers.verifyMaterializationReader(seal, approval);
+            live.requireFresh();
+            if (!live.materializationReader().filter(evidence::equals).isPresent()
+                    || live.originalControlEpoch() != proof.originalControlEpoch()) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Original materialization membership changed during provider verification");
+            }
+        };
+        try {
+            current.run();
+            verifier.verify(task, approval, evidence, current);
+            current.run();
+        } catch (java.io.IOException failure) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Cannot verify the original materialization provider membership", failure);
+        }
+    }
+
     public void setRecentFileAccessTracker(org.pangrova.worker.cache.RecentFileAccessTracker tracker) {
         this.recentFileAccessTracker = tracker;
     }

@@ -31,15 +31,23 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
         TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite,
         TaskAdmissionAuthority.Materialization, TaskAdmissionAuthority.MaterializationReader,
         TaskAdmissionAuthority.RealtimeEvent,
-        TaskAdmissionAuthority.LanceOrdinary, TaskAdmissionAuthority.RemoteShuffle {
+        TaskAdmissionAuthority.LanceOrdinary, TaskAdmissionAuthority.RemoteShuffle,
+        org.pangrova.worker.task.OriginalSourceTerminal {
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration CALL_CAP = Duration.ofSeconds(5);
     static final Duration RENEWAL = Duration.ofSeconds(10);
 
     private final ScheduledExecutorService scheduler;
     private final WorkerMetaSession membership;
+    private final org.pangrova.filesystem.api.object.ObjectLocation originalFrameLocation;
 
     WorkerMetaMembership(MetaDeploymentSettings.WorkerIdentity selected, ProcessIncarnationStore process) {
+        this(selected, process, null);
+    }
+
+    WorkerMetaMembership(MetaDeploymentSettings.WorkerIdentity selected, ProcessIncarnationStore process,
+            org.pangrova.filesystem.api.object.ObjectLocation originalFrameLocation) {
+        this.originalFrameLocation = originalFrameLocation;
         scheduler = ManagedExecutorFactory.newSingleThreadScheduledExecutor("worker-meta-membership");
         try {
             membership = new WorkerMetaSession(selected, process, LEASE, CALL_CAP, RENEWAL, scheduler);
@@ -47,6 +55,12 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
             scheduler.shutdownNow();
             throw failure;
         }
+    }
+
+    @Override
+    public Runnable retain(org.pangrova.protocol.v2.TaskRequest issued, org.pangrova.protocol.rest.task.TaskStatusReport report) {
+        if (originalFrameLocation == null) throw new IllegalStateException("Original Worker source frame provider is not configured");
+        return new WorkerOriginalSourceTerminal(membership, originalFrameLocation, issued, report);
     }
 
     @Override
@@ -224,7 +238,9 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
         Objects.requireNonNull(seal, "seal");
         try {
             var selected = membership.readSelection(seal, approval);
-            return new TaskAdmissionProof(selected.originalControlEpoch(), selected.expiresAt(), selected.writeHead());
+            return new TaskAdmissionProof(selected.originalControlEpoch(), selected.expiresAt(), selected.writeHead(),
+                    selected.materializationReader().map(original -> new TaskAdmissionProof.MaterializationReaderEvidence(
+                            original.canonicalMembership(), original.canonicalGeneration())));
         } catch (io.grpc.StatusRuntimeException failure) {
             throw authorityFailure(failure);
         } catch (IllegalStateException unavailable) {

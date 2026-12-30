@@ -10,13 +10,33 @@ import java.util.Objects;
 
 /** Exact original control epoch and freshness bound returned by a verified task selection. */
 @Internal
-public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, java.util.Optional<Head> writeHead) {
+public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, java.util.Optional<Head> writeHead,
+        java.util.Optional<MaterializationReaderEvidence> materializationReader) {
+    public record MaterializationReaderEvidence(com.google.protobuf.ByteString canonicalMembership,
+            com.google.protobuf.ByteString canonicalGeneration) {
+        public MaterializationReaderEvidence {
+            Objects.requireNonNull(canonicalMembership);
+            Objects.requireNonNull(canonicalGeneration);
+            if (canonicalMembership.isEmpty() || canonicalGeneration.isEmpty()
+                    || canonicalMembership.size() > 64 * 1024 || canonicalGeneration.size() > 64 * 1024) {
+                throw new IllegalArgumentException("Invalid original materialization membership proof");
+            }
+        }
+    }
+
+    public TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, java.util.Optional<Head> writeHead) {
+        this(originalControlEpoch, expiresAt, writeHead, java.util.Optional.empty());
+    }
     public TaskAdmissionProof(long originalControlEpoch, Instant expiresAt) {
         this(originalControlEpoch, expiresAt, java.util.Optional.empty());
     }
 
     public TaskAdmissionProof {
         Objects.requireNonNull(writeHead, "writeHead");
+        Objects.requireNonNull(materializationReader, "materializationReader");
+        if (writeHead.isPresent() && materializationReader.isPresent()) {
+            throw new IllegalArgumentException("A materialization reader cannot have a write grant");
+        }
         if (originalControlEpoch <= 0) {
             throw new IllegalArgumentException("Task admission proof requires a positive original control epoch");
         }

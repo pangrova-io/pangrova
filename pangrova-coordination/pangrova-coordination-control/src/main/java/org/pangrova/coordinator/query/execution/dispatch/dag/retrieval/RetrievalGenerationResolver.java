@@ -183,7 +183,7 @@ public final class RetrievalGenerationResolver {
                         intent.sourceId(), intent.sourceSnapshot(), intent.sourceProof())));
         var binding = generated ? live.flatMap(reader -> bindingResolver.resolveGeneratedAnn(
                 request, sourceSplits, reader, intent.sourceProof(), intent.generatedVectorColumn().orElseThrow()))
-                : bindingResolver.resolveTemplate(request, sourceSplits);
+                : bindingResolver.resolvePhysicalIndex(request, sourceSplits, live);
         return binding
                 // A graph produced before the connectivity proof is optional.
                 // Reject its format before dispatch, preserving ordinary exact SQL.

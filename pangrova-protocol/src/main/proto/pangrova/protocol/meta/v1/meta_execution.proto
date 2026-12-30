@@ -128,6 +128,8 @@ message WorkerExecutionAuthorityObservation {
   // Exact accepted originals, exclusively in the materialization reader branch.
   bytes materialization_reader_original_membership = 31;
   bytes materialization_reader_generation = 32;
+  // Only the original selected Blob Worker receives its exact source-frame policy commitment.
+  optional bytes original_source_frame_policy_sha256 = 33;
 }
 
 message ReadWorkerExecutionAuthorityResponse {

@@ -34,6 +34,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @E2ETest
 class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     private static IndependentLocalProcesses processes;
+    private static java.nio.file.Path qualityGate;
     private static String orders;
     private static String customers;
     private static String regions;
@@ -43,6 +44,9 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
         processes = new IndependentLocalProcesses();
         try {
             processes.enableSecondTenant();
+            qualityGate = processes.enableCoordinatorQualification(QualityChildFixtureMain.class,
+                    QualityChildFixtureMain.DIRECTORY_PROPERTY, "quality-child-gate", QualityChildHold.class,
+                    ProcessMutationFaults.class);
             processes.startCoordinatorAndFirstWorker();
             String suffix = UUID.randomUUID().toString().replace("-", "");
             orders = "spec_catalog.default.local_orders_" + suffix;
@@ -225,46 +229,34 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     }
 
     private static String interleaveQualityRead(String table) throws Exception {
-        // Pause only the second child grant, after the count has drained but before samples are planned.
-        try (var connection = processes.metadataDataSource().getConnection();
-                var gate = connection.createStatement()) {
-            gate.execute("""
-                    CREATE SEQUENCE quality_read_ordinal;
-                    CREATE FUNCTION pause_quality_samples() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                        IF nextval('quality_read_ordinal') = 2 THEN
-                            PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 735);
-                        END IF;
-                        RETURN NEW;
-                    END;
-                    $$;
-                    CREATE TRIGGER pause_quality_samples AFTER INSERT ON execution_anchor
-                    FOR EACH ROW WHEN (NEW.quality_parent_id IS NOT NULL) EXECUTE FUNCTION pause_quality_samples();
-                    SELECT pg_advisory_lock(hashtext(current_schema()), 735)
-                    """);
-            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        // Hold only the second child of the same actual admitted quality parent; never block an external DB.
+        String token = UUID.randomUUID().toString();
+        var armed = qualityGate.resolve("quality-arm");
+        java.nio.file.Files.writeString(armed, token, java.nio.file.StandardOpenOption.CREATE_NEW);
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var check = executor.submit(() -> runPinnedQualityRead(table));
+            java.nio.file.Path second = qualityGate.resolve("second-" + token);
             try {
-                var check = executor.submit(() -> runPinnedQualityRead(table));
-                try {
-                    Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
-                        if (check.isDone()) {
-                            throw new AssertionError("Quality read finished before the sample barrier: " + check.get());
-                        }
-                        try (var blocked = gate.executeQuery("SELECT EXISTS (SELECT FROM pg_stat_activity "
-                                + "WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))")) {
-                            return blocked.next() && blocked.getBoolean(1);
-                        }
-                    });
-                    processes.command("INSERT INTO " + table + " VALUES (-2)", ResultProtocol.GRPC_TLS);
-                } finally {
-                    gate.execute("SELECT pg_advisory_unlock(hashtext(current_schema()), 735)");
-                }
-                return check.get(30, java.util.concurrent.TimeUnit.SECONDS);
+                Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
+                    if (check.isDone()) {
+                        throw new AssertionError("Quality read finished before the original sample grant: " + check.get());
+                    }
+                    return java.nio.file.Files.isRegularFile(second);
+                });
+                processes.command("INSERT INTO " + table + " VALUES (-2)", ResultProtocol.GRPC_TLS);
             } finally {
-                executor.shutdownNow();
-                gate.execute("DROP TRIGGER pause_quality_samples ON execution_anchor; "
-                        + "DROP FUNCTION pause_quality_samples(); DROP SEQUENCE quality_read_ordinal");
+                java.nio.file.Files.deleteIfExists(armed);
             }
+            String query = check.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            var original = java.nio.file.Files.readAllLines(second);
+            assertThat(original).hasSize(3);
+            assertThat(original.get(0)).isEqualTo(query);
+            assertThat(original.get(1)).isNotEqualTo(original.get(2));
+            return query;
+        } finally {
+            java.nio.file.Files.deleteIfExists(armed);
+            executor.shutdownNow();
         }
     }
 

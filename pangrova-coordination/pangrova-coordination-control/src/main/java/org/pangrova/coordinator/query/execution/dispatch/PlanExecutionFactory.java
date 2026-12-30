@@ -201,15 +201,20 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
             Statement statement, StatementExecutionContext ctx) {
         if (prepareRefresh == null || ctx.session() == null || ctx.stateMachine() == null) throw deniedRefresh();
         var session = ctx.session();
-        var admission = session.sqlSessionAdmission().orElseThrow(PlanExecutionFactory::deniedRefresh);
+        var authority = session.originalStatementAuthority().orElseThrow(PlanExecutionFactory::deniedRefresh);
         var state = ctx.stateMachine();
         var owner = state.journalGrant();
-        var original = admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh);
-        if (!ctx.queryId().equals(admission.queryId()) || !ctx.queryId().equals(session.queryId())
+        var foreground = session.sqlSessionAdmission();
+        var original = foreground.map(admission ->
+                admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh));
+        if (!ctx.queryId().equals(authority.queryId()) || !ctx.queryId().equals(session.queryId())
                 || owner == null || !owner.executionId().equals(ctx.queryId()) || state.isTerminal()
-                || !session.tenantId().equals(admission.state().owner().tenantId())
-                || !admission.foregroundProof().orElseThrow(PlanExecutionFactory::deniedRefresh)
-                        .identity().equals(session.userIdentity())
+                || !state.hasJournalOwnership() || !state.hasJournalPublisher()
+                || !session.tenantId().equals(authority.tenantId())
+                || session.userIdentity() == null || !session.userIdentity().principal().equals(authority.principal())
+                || foreground.isPresent() && !foreground.orElseThrow().foregroundProof()
+                        .orElseThrow(PlanExecutionFactory::deniedRefresh).identity().equals(session.userIdentity())
+                || foreground.isEmpty() && state.scheduledMaterializationRefresh().orElse(null) != authority
                 || session.stageImportWrite().isPresent() || session.internalMaterializationExecution()
                 || state.getSql() == null || !statement.equals(new AntlrSqlParser().parse(state.getSql()))) {
             throw deniedRefresh();
@@ -217,7 +222,9 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         var target = RefreshTarget.from(statement);
         var logical = SessionTableNames.resolveTableRef(target.name().parts(), session);
         var insert = prepareRefresh.apply(target, ctx);
-        if (admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh) != original
+        if (foreground.isPresent() && foreground.orElseThrow().acceptedQuery()
+                        .orElseThrow(PlanExecutionFactory::deniedRefresh) != original.orElseThrow()
+                || foreground.isEmpty() && state.scheduledMaterializationRefresh().orElse(null) != authority
                 || !owner.equals(state.journalGrant()) || state.isTerminal()) {
             throw deniedRefresh();
         }

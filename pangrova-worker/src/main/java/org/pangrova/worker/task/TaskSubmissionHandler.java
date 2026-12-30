@@ -85,7 +85,12 @@ final class TaskSubmissionHandler {
             owner.verifyControlEpochForAdmission(request.getAttempt().getControlEpoch());
             owner.verifyExecutionOwnerForAdmission(admission.submission());
             var head = proof == null ? null : proof.writeHead().orElse(null);
-            if (head != null) proof.requireFresh();
+            boolean privateReader = admission.submission().taskApproval().startsWith(
+                    org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_READER_PREFIX);
+            if (privateReader && (proof == null || proof.materializationReader().isEmpty())) {
+                throw new SecurityException("Missing original independently verified materialization reader");
+            }
+            if (head != null || privateReader) proof.requireFresh();
             entered = true;
             var outputReady = request.getExecutionOptions().getDirectResultOutput() && owner.lifecycleManager != null
                     ? new CompletableFuture<Void>() : null;

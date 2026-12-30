@@ -67,7 +67,7 @@ public final class IcebergMembershipStream {
             }
         }
 
-        void requireDisjoint(CatalogObjectMembership.Scope scope) {
+        public void requireDisjoint(CatalogObjectMembership.Scope scope) {
             var root = java.net.URI.create(rootUri);
             var data = java.net.URI.create(scope.tableRoot());
             boolean sameRoute = root.getScheme().equals(data.getScheme())
@@ -84,15 +84,40 @@ public final class IcebergMembershipStream {
     /** Selected only by the proof namespace owner. The data and proof object roots are not interchangeable. */
     public record Original(Header header, Namespace namespace, ExactObjectRevision proofObject, String objectSha256) {
         public Original {
-            namespace.requireDisjoint(header.scope());
-            String uri = namespace.rootUri() + "/native-membership/" + header.stableTableSha256()
-                    + "/" + header.fingerprint() + ".bin";
-            if (!Sha256Digests.isSha256Hex(objectSha256) || proofObject.sizeBytes() <= 0
-                    || proofObject.sizeBytes() > 64L * 1024 * 1024 * 1024
-                    || !proofObject.scopeSha256().equals(namespace.providerScopeSha256())
-                    || !proofObject.matchesLocation(uri, proofObject.sizeBytes())) {
-                throw new IllegalArgumentException("Invalid original native membership version or namespace");
+            requireArchive(header.scope(), header.stableTableSha256(), header.fingerprint(),
+                    namespace, proofObject, objectSha256);
+        }
+    }
+
+    /** Same immutable source cut as Original when the actual SDK sequence is first learned from the verified archive. */
+    public record SnapshotArchive(CatalogObjectMembership.Scope scope, String stableTableSha256, String fingerprint,
+            long snapshot, String membershipSha256, long count, Namespace namespace, ExactObjectRevision proofObject,
+            String objectSha256) {
+        public SnapshotArchive {
+            if (snapshot <= 0 || count <= 0 || count > IcebergCatalogPublication.MAX_MEMBERS
+                    || !Sha256Digests.isSha256Hex(membershipSha256)) {
+                throw new IllegalArgumentException("Invalid native snapshot membership selection");
             }
+            requireArchive(scope, stableTableSha256, fingerprint, namespace, proofObject, objectSha256);
+        }
+
+        private boolean matches(Header actual) {
+            return scope.equals(actual.scope()) && stableTableSha256.equals(actual.stableTableSha256())
+                    && fingerprint.equals(actual.fingerprint()) && snapshot == actual.snapshot()
+                    && membershipSha256.equals(actual.membershipSha256()) && count == actual.count();
+        }
+    }
+
+    private static void requireArchive(CatalogObjectMembership.Scope scope, String stable, String fingerprint,
+            Namespace namespace, ExactObjectRevision proofObject, String objectSha256) {
+        namespace.requireDisjoint(scope);
+        String uri = namespace.rootUri() + "/native-membership/" + stable + "/" + fingerprint + ".bin";
+        if (!Sha256Digests.isSha256Hex(stable) || !Sha256Digests.isSha256Hex(fingerprint)
+                || !Sha256Digests.isSha256Hex(objectSha256) || proofObject.sizeBytes() <= 0
+                || proofObject.sizeBytes() > 64L * 1024 * 1024 * 1024
+                || !proofObject.scopeSha256().equals(namespace.providerScopeSha256())
+                || !proofObject.matchesLocation(uri, proofObject.sizeBytes())) {
+            throw new IllegalArgumentException("Invalid original native membership version or namespace");
         }
     }
 
@@ -116,12 +141,26 @@ public final class IcebergMembershipStream {
      * The caller must use the authorized provider's original revision, and must check that its policy is still live. */
     public static Optional<CatalogObjectMembership.Receipt> find(Original expected,ExactObjectRevision opened,
             String uri, InputStream source,Runnable requireCurrent) throws IOException {
-        if (!expected.proofObject().equals(opened)) throw new SecurityException("Incorrect native proof version or route");
+        return find(expected.proofObject(), expected.objectSha256(), expected.header()::equals,
+                opened, uri, source, requireCurrent);
+    }
+
+    /** The original SDK sequence is accepted only after authenticating the entire exact-version archive. */
+    public static Optional<CatalogObjectMembership.Receipt> find(SnapshotArchive expected, ExactObjectRevision opened,
+            String uri, InputStream source, Runnable requireCurrent) throws IOException {
+        return find(expected.proofObject(), expected.objectSha256(), expected::matches,
+                opened, uri, source, requireCurrent);
+    }
+
+    private static Optional<CatalogObjectMembership.Receipt> find(ExactObjectRevision expectedRevision,
+            String expectedSha, java.util.function.Predicate<Header> expectedHeader, ExactObjectRevision opened,
+            String uri, InputStream source, Runnable requireCurrent) throws IOException {
+        if (!expectedRevision.equals(opened)) throw new SecurityException("Incorrect native proof version or route");
         var hash=Sha256Digests.sha256();
         var limit=new Bounded(source,opened.sizeBytes());var in=new DataInputStream(new DigestInputStream(limit,hash));
         requireCurrent.run();
         final Header h=Header.read(in);
-        if(!h.equals(expected.header())) throw new SecurityException("Different table, snapshot, or write identity");
+        if(!expectedHeader.test(h)) throw new SecurityException("Different table, snapshot, or write identity");
         var cursor=new Iterator<CatalogObjectMembership.Receipt>() {
             long n;CatalogObjectMembership.Receipt found;
             public boolean hasNext(){return n<h.count();}
@@ -138,7 +177,7 @@ public final class IcebergMembershipStream {
         try {verified=CatalogObjectMembership.retained(h.scope(),cursor);} catch(UncheckedIOException bad){throw bad.getCause();}
         if(limit.remaining!=0||source.read()!=-1 || verified.objectCount(h.scope())!=h.count()
                 || !Sha256Digests.equalSha256(verified.digest(h.scope()),h.membershipSha256())
-                || !Sha256Digests.equalSha256(HexFormat.of().formatHex(hash.digest()),expected.objectSha256())) {
+                || !Sha256Digests.equalSha256(HexFormat.of().formatHex(hash.digest()),expectedSha)) {
             throw new IOException("Incomplete or altered original Iceberg proof stream");
         }
         requireCurrent.run();return Optional.ofNullable(cursor.found);

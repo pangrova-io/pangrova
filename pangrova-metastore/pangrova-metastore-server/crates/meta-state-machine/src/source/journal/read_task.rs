@@ -486,7 +486,9 @@ pub fn read_accepted_task_authority(
             return Ok(None);
         }
         return Ok(Some(SelectedWorkerExecutionProof {
+            original_frame_policy: None,
             write_head: None,
+            materialization_reader: None,
             expires_at,
             task_revision: dispatch.revision,
             worker_enrollment_revision: transport.enrollment_revision,
@@ -696,6 +698,7 @@ pub fn read_accepted_task_authority(
     {
         return Ok(None);
     }
+    let mut materialization_reader = None;
     if let Some(reader) = &approval.materialization_reader {
         let publication = selected.original_publication_revision(&reader.intent.owner)?;
         if crate::source::apply::materialization_reader::authorize(
@@ -706,7 +709,7 @@ pub fn read_accepted_task_authority(
         let Some((revision, row)) = crate::source::apply::materialization_reader::current(
             &mut selected, &reader.intent, now,
         )? else { return Ok(None); };
-        let meta_protocol::source::materialization::ReaderSelection::Pinned(generation) = row.selection
+        let meta_protocol::source::materialization::ReaderSelection::Pinned(generation) = &row.selection
             else { return Ok(None); };
         if revision != reader.pin_revision || generation.native_snapshot != reader.snapshot
             || generation.native_head_sha256 != reader.native_head_sha256
@@ -714,10 +717,37 @@ pub fn read_accepted_task_authority(
         {
             return Ok(None);
         }
-        // FormatMembership is an external exact-receipt stream. No resolved,
-        // verified member version proof has reached this admission yet.
-        // Never substitute a matching root/scope digest or an ordinary approval.
-        return Ok(None);
+        let logical = &reader.intent.logical;
+        let physical = meta_protocol::source::acl::TableIdentity {
+            tenant: logical.tenant.clone(), catalog: logical.catalog.clone(),
+            schema: meta_protocol::source::materialization::CANDIDATE_SCHEMA.into(),
+            table: generation.physical.clone(),
+        };
+        let key = published::source_head_identity_key(selected.generation, &physical, &generation.catalog_incarnation)
+            .map_err(err)?;
+        let Some(SourceCell::IcebergHead(head)) = selected.source(key)? else { return Ok(None); };
+        // The exact original native head is selected by the same persisted
+        // query pin above. Return the independent external proof root, never
+        // infer a member from the request's path or membership commitment.
+        let exact = meta_protocol::managed::iceberg::IcebergInputProvenance::selected_native(&head, true).map_err(err)?;
+        let meta_protocol::managed::iceberg::IcebergInputProvenance::NativeMembershipEvidence { digest, canonical, namespace } = exact
+            else { return Ok(None); };
+        let Some(policy) = crate::source::apply::native_origin::current_installed(
+            &mut selected, source_route, now, provider,
+        )? else { return Ok(None); };
+        if policy.body.namespace(policy.original.clone()).map_err(err)? != *namespace {
+            return Ok(None);
+        }
+        if digest != reader.membership_sha256 || head.commitment().map_err(err)? != generation.native_head_sha256
+            || selected.exhausted { return Ok(None); }
+        expires_at = expires_at.min(row.valid_through);
+        materialization_reader = Some(crate::source::worker::MaterializationReaderProof {
+            canonical_membership: canonical,
+            canonical_generation: row.wire_bytes().map_err(err)?,
+        });
+        // This is only the original root/row observation. The accepting
+        // Worker's independent verified provider-stream check is the final
+        // member/version/metadata-schema gate before any physical I/O.
     }
     if let Some(target) = &approval.paimon_read {
         if accepted.original_owner.execution_id != intent.execution
@@ -772,12 +802,14 @@ pub fn read_accepted_task_authority(
     }
     if write_head.is_some()
         != (approval.insert.is_some() || approval.materialization.is_some() || approval.iceberg_cdc)
-        || expires_at <= now
+        || expires_at <= now || selected.exhausted
     {
         return Ok(None);
     }
     Ok(Some(SelectedWorkerExecutionProof {
+            original_frame_policy: None,
         write_head,
+        materialization_reader,
         expires_at,
         task_revision: dispatch.revision,
         worker_enrollment_revision: transport.enrollment_revision,

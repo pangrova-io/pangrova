@@ -35,7 +35,7 @@ pub struct Key {
     pub version: u64,
 }
 impl Key {
-    fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+    pub(crate) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         for value in [&self.tenant, &self.catalog, &self.schema, &self.dataset] {
             text(out, value)?;
         }
@@ -45,7 +45,7 @@ impl Key {
         out.extend(self.version.to_be_bytes());
         Ok(())
     }
-    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         Ok(Self {
             tenant: string(r)?,
             catalog: string(r)?,
@@ -73,11 +73,17 @@ pub struct PaimonHold {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IcebergHold {
+    pub owner:String, pub table:[u8;16], pub snapshot:u64, pub incarnation:String,
+    pub catalog_revision:u64, pub declaration:Hash, pub catalog:Hash, pub read:Hash, pub targets:Vec<String>,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hold {
     pub source: String,
     pub identity: Hash,
     pub phase: u8,
     pub paimon: Option<PaimonHold>,
+    pub iceberg: Option<IcebergHold>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
@@ -130,7 +136,8 @@ impl Row {
             text(out, &h.source)?;
             require_hash(&h.identity)?;
             out.extend(h.identity);
-            out.push(h.phase | if h.paimon.is_some() { 0x80 } else { 0 });
+            if h.paimon.is_some() && h.iceberg.is_some() {return Err(CodecError::Inconsistent);}
+            out.push(h.phase | if h.paimon.is_some() { 0x80 } else if let Some(id)=&h.iceberg {if id.targets.is_empty(){0x40}else{0x60}} else { 0 });
             if let Some(id) = &h.paimon {
                 if id.table == [0; 16] || id.snapshot == 0 || id.snapshot > i64::MAX as u64
                     || id.reference == [0; 16] || !owners.insert(&id.owner)
@@ -143,6 +150,19 @@ impl Row {
                 out.extend(id.snapshot.to_be_bytes());
                 out.extend(id.reference);
                 out.extend(id.fingerprint);
+            }
+            if let Some(id) = &h.iceberg {
+                if id.table == [0;16] || id.snapshot == 0 || id.snapshot > i64::MAX as u64
+                    || id.catalog_revision == 0 || id.catalog_revision > i64::MAX as u64 || !owners.insert(&id.owner) {
+                    return Err(CodecError::Inconsistent);
+                }
+                text(out,&id.owner)?;out.extend(id.table);out.extend(id.snapshot.to_be_bytes());
+                text(out,&id.incarnation)?;out.extend(id.catalog_revision.to_be_bytes());
+                for d in [id.declaration,id.catalog,id.read] {require_hash(&d)?;out.extend(d);}
+                if !id.targets.is_empty(){
+                    if id.targets.len()>256 || id.targets.windows(2).any(|w|w[0]>=w[1]) {return Err(CodecError::Bounds)}
+                    out.extend((id.targets.len() as u16).to_be_bytes());for name in &id.targets {text(out,name)?;}
+                }
             }
         }
         framed(out, &self.intent)?;
@@ -186,6 +206,7 @@ impl Row {
             let source = string(r)?;
             let identity = hash(r)?;
             let tag = r.u8()?;
+            if tag & 0x20 != 0 && tag & 0x40==0 {return Err(CodecError::Inconsistent);}
             let paimon = if tag & 0x80 == 0 {
                 None
             } else {
@@ -197,7 +218,13 @@ impl Row {
                     fingerprint: hash(r)?,
                 })
             };
-            holds.push(Hold { source, identity, phase: tag & 0x7f, paimon });
+            let iceberg=if tag & 0x40 == 0 {None} else {Some(IcebergHold{
+                owner:string(r)?,table:r.take(16)?.try_into().map_err(|_|CodecError::Bounds)?,
+                snapshot:r.u64()?,incarnation:string(r)?,catalog_revision:r.u64()?,
+                declaration:hash(r)?,catalog:hash(r)?,read:hash(r)?,
+                targets:if tag & 0x20==0 {Vec::new()}else{let n=r.u16()?;if n==0||n>256{return Err(CodecError::Bounds)}
+                  (0..n).map(|_|string(r)).collect::<Result<Vec<_>,_>>()?}})};
+            holds.push(Hold { source, identity, phase: tag & 0x1f, paimon, iceberg });
         }
         let intent = read_frame(r, MAX_INTENT)?;
         let row = Self {
@@ -642,9 +669,32 @@ impl Selection {
     }
 }
 
+/// Frozen by the server from the actual committed append during Dataset CREATE.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IcebergOriginal {
+    pub dataset:Key,pub source:String,pub hold:Hash,pub work:crate::managed::iceberg::GeneratedWork,
+    pub metadata:Hash,pub grant_shape:Hash,pub authorization_revision:u64,
+}
+impl IcebergOriginal {
+    pub fn key_for(g:u64,dataset:&Key,source:&str)->Result<Vec<u8>,CodecError>{
+        let mut key=prefix(g,7)?;dataset.append(&mut key)?;text(&mut key,source)?;Ok(key)
+    }
+    fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        if self.dataset.tenant!=self.work.tenant || self.authorization_revision==0
+            || self.authorization_revision>i64::MAX as u64{return Err(CodecError::Inconsistent)}
+        self.dataset.append(p)?;text(p,&self.source)?;require_hash(&self.hold)?;p.extend(self.hold);
+        self.work.append(p)?;require_hash(&self.metadata)?;require_hash(&self.grant_shape)?;
+        p.extend(self.metadata);p.extend(self.grant_shape);p.extend(self.authorization_revision.to_be_bytes());Ok(())
+    }
+    fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        Ok(Self{dataset:Key::read(r)?,source:string(r)?,hold:hash(r)?,work:crate::managed::iceberg::GeneratedWork::read(r)?,
+            metadata:hash(r)?,grant_shape:hash(r)?,authorization_revision:r.u64()?})
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Cell {
     Version(Row),
+    IcebergOriginal(Box<IcebergOriginal>),
     Job(Key, String),
     Read(Key, String),
     PaimonOwner(Key, String),
@@ -706,6 +756,7 @@ impl Cell {
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
             Self::Version(row) => row.key(generation),
+            Self::IcebergOriginal(v)=>IcebergOriginal::key_for(generation,&v.dataset,&v.source),
             Self::Job(k, j) => Selection::Job(k.tenant.clone(), j.clone()).key(generation),
             Self::PaimonOwner(_, id) => Selection::PaimonOwner(id.clone()).key(generation),
             Self::Read(_, id) => Selection::Read(id.clone()).key(generation),
@@ -719,6 +770,7 @@ impl Cell {
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
+            Self::IcebergOriginal(v)=>{p.push(7);v.append(p)},
             Self::Version(row) => {
                 p.push(1);
                 row.append(p)
@@ -750,7 +802,41 @@ impl Cell {
             4 => Ok(Self::Pin(Key::read(r)?, hash(r)?)),
             5 => Ok(Self::Reservation(Key::read(r)?, hash(r)?)),
             6 => Ok(Self::PaimonOwner(Key::read(r)?, string(r)?)),
+            7 => Ok(Self::IcebergOriginal(Box::new(IcebergOriginal::read(r)?))),
             _ => Err(CodecError::Kind),
         }
+    }
+}
+
+#[cfg(test)]
+mod iceberg_hold_tests {
+    use super::*;
+
+    #[test]
+    fn dataset_generated_source_matches_java_and_can_never_alias_a_paimon_source() {
+        let original=IcebergHold{owner:"dataset-source-owner".into(),table:[3;16],snapshot:902,
+            incarnation:"catalog-instance".into(),catalog_revision:7,declaration:[5;32],catalog:[6;32],read:[8;32],targets:vec![]};
+        let mut row=Row {id:Key{tenant:"team".into(),catalog:"lab".into(),schema:"measurements".into(),dataset:"samples".into(),version:1},
+            principal:"owner".into(),expires:InstantValue{epoch_second:100,nano:0},document:vec![1],
+            holds:vec![Hold{source:"raw.lab.files".into(),identity:[2;32],phase:0,paimon:None,iceberg:Some(original)}],intent:vec![],control:Control::default()};
+        let bytes=row.canonical().unwrap();
+        assert_eq!(meta_common::digest::sha256(&bytes).iter().map(|v|format!("{v:02x}")).collect::<String>(),
+            "c35bb00219a8fea057105b6300b73aa16b20495b0fa87d006b0a98b95e1bba68");
+        let mut r=Cursor::new(&bytes);
+        assert_eq!(Row::read(&mut r).unwrap(),row);
+        r.finish().unwrap();
+        row.holds[0].phase=3;row.intent=b"original".to_vec();
+        let ice=row.holds[0].iceberg.as_mut().unwrap();ice.targets=vec!["embedding".into(),"score".into()];
+        let hex=|bytes:&[u8]|meta_common::digest::sha256(bytes).iter().map(|v|format!("{v:02x}")).collect::<String>();
+        let new=row.canonical().unwrap();assert_eq!(hex(&new),"185125e0480cdd2e636fe38fdc68c1c2a341f25dd6584ccec3547fde06e68463");
+        let mut decoded=Cursor::new(&new);assert_eq!(Row::read(&mut decoded).unwrap(),row);decoded.finish().unwrap();
+        use crate::source::generation::dataset::Selection;
+        let mut r=Selection{certificate:[8;32],enrollment:3,coordinator:"co".into(),incarnation:"first".into(),dataset:row.id.clone(),
+            principal:"owner".into(),revision:78,source:"raw.lab.files".into(),target:"embedding".into(),intent:meta_common::digest::sha256(b"original"),identity:[2;32],rank:None};
+        assert_eq!(hex(&r.canonical().unwrap()),"ac6475b287c61db83b0974a12cae395dde8aba9e61508c1226670a6d7768b7f8");
+        r.rank=Some(77);let wire=r.canonical().unwrap();assert_eq!(hex(&wire),"84cb9e9eade649335f5b6e145d724660863971910534ba378ebb37f15862907d");assert_eq!(Selection::decode(&wire).unwrap(),r);
+        let mut extra=wire;extra.push(0);assert!(Selection::decode(&extra).is_err());r.rank=Some(4096);assert!(r.canonical().is_err());
+        row.holds[0].paimon=Some(PaimonHold{owner:"other".into(),table:[1;16],snapshot:1,reference:[1;16],fingerprint:[2;32]});
+        assert!(row.canonical().is_err());
     }
 }

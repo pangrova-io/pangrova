@@ -248,6 +248,7 @@ fn one_future_name_is_claimed_once_and_requires_the_original_write_scope() {
             next_metadata_location: uri.into(),
             permit: Some(Box::new(
                 meta_protocol::managed::iceberg::IcebergWritePermit {
+                    native_preparation_sha256: None,
                     owner: original.owner.clone(),
                     acceptance_sha256: original.acceptance_sha256,
                     authorization_revision: 3,

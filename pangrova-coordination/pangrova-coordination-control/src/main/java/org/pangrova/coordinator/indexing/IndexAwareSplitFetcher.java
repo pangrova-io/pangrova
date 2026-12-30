@@ -360,7 +360,14 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
         return Optional.of(matching.get(0));
     }
 
-    private boolean matchesSourceSchema(
+    /** Verify a named index against the original physical scan and its selected typed column schema. */
+    public static boolean originalPhysicalIndex(org.pangrova.indexing.api.descriptor.IndexDescriptor index,
+            List<SplitSourceDescriptor> sources,Map<String,Long> snapshots) {
+        var table=new org.pangrova.connector.api.metadata.table.QualifiedTableName(index.catalogName(),index.schemaName(),index.tableName());
+        var source=sourceForTable(sources,table);
+        return source.filter(s->index.buildSnapshotId().equals(selectedSnapshotToken(s,snapshots)) && matchesSourceSchema(index,s)).isPresent();
+    }
+    private static boolean matchesSourceSchema(
             org.pangrova.indexing.api.descriptor.IndexDescriptor index,
             SplitSourceDescriptor source) {
         if (!org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint.isCurrent(index.sourceSchemaFingerprint())) {

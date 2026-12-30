@@ -54,10 +54,11 @@ pub fn read_iceberg_input(
         {
             return Ok(None);
         }
-        return crate::source::apply::materialization_reader::native::select_native(
+        let result=crate::source::apply::materialization_reader::native::select_native(
             &mut selected, intent, *pin_revision, request, columns, context.source_route,
             context.now, through, context.provider,
-        );
+        )?;
+        return retained_native_route(&mut selected,context,result);
     }
     if matches!(request.purpose, IcebergReadPurpose::Quality { .. }) {
         let Some(expiry) = journal::quality_expiry(&mut selected, context, request)? else {
@@ -68,13 +69,27 @@ pub fn read_iceberg_input(
     if through <= context.now || selected.exhausted {
         return Ok(None);
     }
-    select(
-        &mut selected,
-        request,
-        context.now,
-        through,
-        request.purpose == IcebergReadPurpose::Write,
-    )
+    let result=select(
+        &mut selected,request,context.now,through,request.purpose == IcebergReadPurpose::Write,
+    )?;
+    retained_native_route(&mut selected,context,result)
+}
+
+fn retained_native_route(s:&mut Selected<'_,'_>, ctx:&IcebergInputContext<'_>,result:Option<IcebergInput>)
+    ->io::Result<Option<IcebergInput>>{
+    if matches!(&result,Some(IcebergInput{provenance:IcebergInputProvenance::OrdinaryFirstWrite(_),..})) {
+        // Fail before issuing the first Worker task or creating orphan objects when the native producer is unqualified.
+        let Some(policy)=crate::source::apply::native_origin::current_installed(s,ctx.source_route,ctx.now,ctx.provider)? else{return Ok(None);};
+        if s.exhausted || policy.body.writer.certificate_sha256!=ctx.transport.certificate_sha256
+                || policy.body.writer.enrollment_revision!=ctx.transport.enrollment_revision {return Ok(None);}
+    }
+    if let Some(IcebergInput{provenance:IcebergInputProvenance::NativeMembershipEvidence{namespace,..},..})=&result {
+        let Some(current)=crate::source::apply::native_origin::current_installed(s,ctx.source_route,ctx.now,ctx.provider)? else{return Ok(None)};
+        // This new private physical route never substitutes a latest proof or ignores a
+        // rotated/different allocation. Digest-only public/signed reads remain unchanged.
+        if current.body.namespace(current.original.clone()).map_err(err)?!=**namespace || s.exhausted {return Ok(None)}
+    }
+    Ok(result)
 }
 
 pub(in crate::source) fn select(
@@ -193,7 +208,14 @@ pub(in crate::source) fn select(
     {
         return Ok(None);
     }
-    let Some((snapshot, provenance)) = resolve_snapshot(selected, &table, &policy, &catalog)?
+    // An exact fully readable table is narrower than a metadata-only lookup,
+    // a policy-filtered/masked request, a parent write, or a quality child.
+    let private_exact = matches!(request.purpose,IcebergReadPurpose::Select)
+        && request.table_uuid==Some(table.table_uuid)
+        && request.snapshot.as_ref().is_some_and(|s|s.snapshot_id>0)
+        && policy.row_filter.is_none() && !table.column_tags.requires_mask()
+        && policy.columns.iter().all(|c|c.readable && c.mask.is_none());
+    let Some((snapshot, provenance)) = resolve_snapshot(selected, &table, &policy, &catalog,private_exact)?
     else {
         return Ok(None);
     };
@@ -219,6 +241,7 @@ fn resolve_snapshot(
     table: &ManagedIcebergTable,
     policy: &IcebergReadPolicy,
     catalog: &CatalogDescriptor,
+    private_exact:bool,
 ) -> io::Result<Option<(IcebergSnapshot, IcebergInputProvenance)>> {
     let key = published::source_head_identity_key(
         selected.generation,
@@ -265,14 +288,7 @@ fn resolve_snapshot(
             return Ok(None);
         }
     }
-    let membership_sha256 = accepted
-        .membership
-        .commitment(&head.identity, format, accepted.fingerprint)
-        .map_err(err)?;
-    Ok(Some((
-        snapshot,
-        IcebergInputProvenance::NativeMembership(membership_sha256),
-    )))
+    Ok(Some((snapshot,IcebergInputProvenance::selected_native(&head,private_exact).map_err(err)?)))
 }
 
 fn rule_matches(

@@ -148,7 +148,9 @@ impl SourceSnapshotContext<'_, '_> {
                     | Record::Control(_)
                     | Record::Reported(_)
                     | Record::AppendPin(_)
+                    | Record::NativeIndexReader(..)
                     | Record::Reader(..)
+                    | Record::Dataset(..)
             )
         {
             let key = row_key(g, &b.tenant, &b.job, 0).map_err(err)?;
@@ -184,6 +186,38 @@ impl SourceSnapshotContext<'_, '_> {
         })?
         .ok_or_else(|| err("incomplete generation submission"))?;
         let input = b.decode(&bytes).map_err(err)?;
+        if let Record::NativeIndexReader(reverse,h)=&row.record {
+            use meta_protocol::{journal::{acceptance::{query_acceptance_key,QueryJournalRecord},provider::MAX_JOURNAL_EVENT_BYTES},
+                state::{authoritative_anchor_key,AnchorState},source::{query::{OriginalQueryAdmission,admission_key},generation::evidence::publication_key,indexing::native::Binding as Issued}};
+            let r=&h.request; let o=&r.owner;
+            let pair=Cell{binding:b.clone(),record:Record::NativeIndexReader(!reverse,h.clone())};
+            let p=self.optional_record(pair.key(g).map_err(err)?)?.ok_or_else(||err("missing Native index reader peer"))?;
+            let n=self.optional_record(publication_key(g,&b.tenant,&b.job).map_err(err)?)?.ok_or_else(||err("missing Native index reader publication"))?;
+            let i=self.optional_record(Issued::key_for(g,&b.tenant,&input.artifact,&input.generation).map_err(err)?)?
+                .ok_or_else(||err("missing Native index reader issuance"))?;
+            let SourceRelativeValue::Source(SourceCell::IndexNativeBinding(index))=&i.value else{return Err(err("invalid held Native index issuance"));};
+            if p.revision!=revision || origin!=h.issued || i.revision!=h.issued || n.revision!=h.published || n.revision>=revision
+                || !matches!(&p.value,SourceRelativeValue::Source(SourceCell::Generation(c)) if **c==pair)
+                || !matches!(&n.value,SourceRelativeValue::Source(SourceCell::Generation(c)) if c.binding==*b && matches!(&c.record,Record::Published(v)
+                    if v.manifest==h.native_manifest && v.reports==h.reports && v.at==h.at))
+                || b.tenant!=r.subject.tenant || !index.matches(&input).map_err(err)? || index.declaration.target!=r.table
+                || index.declaration.index_id!=r.index || index.declaration.generation!=r.generation || index.roster!=r.roster
+                || index.declaration.catalog_revision!=r.catalog_revision || index.protected_until<h.at
+                || !index.declaration.definition.as_ref().is_some_and(|d|d.kind==11 && d.snapshot==r.snapshot && d.columns.as_slice()==[r.column.as_str()]) {
+                return Err(err("foreign Native index source/publication pair"));
+            }
+            let (ar,a)=AnchorState::decode(&self.raw(&authoritative_anchor_key(g,&o.execution_id).map_err(err)?)?).map_err(err)?;
+            let (_,accepted)=QueryJournalRecord::decode(&self.raw(&query_acceptance_key(g,&o.execution_id).map_err(err)?)?,MAX_JOURNAL_EVENT_BYTES).map_err(err)?;
+            accepted.require_at(self.applied_log).map_err(err)?;
+            let (_,admission)=OriginalQueryAdmission::decode(&self.raw(&admission_key(g,o.execution_id.as_bytes()).map_err(err)?)?).map_err(err)?;
+            let source=accepted.accepted().ok_or_else(||err("Native index reader lacks SQL acceptance"))?;
+            if ar>self.applied || a.retired || a.query_tenant.as_deref()!=Some(r.subject.tenant.as_str()) || a.anchor.execution_id!=o.execution_id
+                || a.anchor.owner_id!=o.owner_id || a.anchor.owner_incarnation!=o.owner_incarnation || a.anchor.fencing_token!=o.fence
+                || source.original_owner!=*o || source.subject!=r.subject || source.accepted.acceptance_sha256!=r.acceptance
+                || admission.raw_request_fingerprint!=r.fingerprint() || admission.origin.maintenance_term().is_some()
+                || accepted.require_original_admission(&admission).is_err(){return Err(err("foreign Native index reader owner"));}
+            return Ok(());
+        }
         if meta_protocol::source::indexing::native::is_index(&input) {
             let row=self.optional_record(meta_protocol::source::indexing::native::Binding::key_for(g,&b.tenant,&input.artifact,&input.generation).map_err(err)?)?
                 .ok_or_else(||err("orphan Native index Generation"))?;
@@ -215,6 +249,39 @@ impl SourceSnapshotContext<'_, '_> {
                     "generated source hold differs from original submission",
                 ));
             }
+            if let Record::Dataset(reverse,h)=&row.record {
+                use meta_protocol::source::{generated,generation::evidence::publication_key,input::FrameTransferPhase,training::{Cell as TrainingCell,IcebergOriginal}};
+                let h=&**h;
+                let p=&h.publication;
+                let pair=Cell{binding:b.clone(),record:Record::Dataset(!reverse,Box::new(h.clone()))};
+                let other=self.optional_record(pair.key(g).map_err(err)?)?.ok_or_else(||err("missing Dataset generation peer"))?;
+                if other.revision!=revision || !matches!(&other.value,SourceRelativeValue::Source(SourceCell::Generation(v)) if **v==pair){return Err(err("foreign Dataset generation peer"));}
+                let dataset=self.optional_record(h.dataset.key(g).map_err(err)?)?.ok_or_else(||err("missing Dataset generation owner"))?;
+                let SourceRelativeValue::Source(SourceCell::TrainingDataset(v))=&dataset.value else{return Err(err("wrong Dataset generation owner"));};
+                let TrainingCell::Version(v)=v.as_ref() else{return Err(err("wrong Dataset generation primary"));};
+                let owned=v.holds.iter().find(|s|s.source==h.source && s.identity==h.source_hold && s.phase==3)
+                    .and_then(|s|s.iceberg.as_ref()).ok_or_else(||err("Dataset generation source not held"))?;
+                if v.control.stage>=6 || dataset.revision<revision || v.id!=h.dataset || v.intent.is_empty()
+                    || meta_common::digest::sha256(&v.intent)!=h.intent || !owned.targets.contains(&h.target)
+                    || pin.snapshot!=owned.snapshot || pin.table!=owned.table || pin.owner!=p.owner || pin.metadata!=p.metadata
+                    || pin.phase!=2 || pin.origin.target!=h.target || !pin.origin.matches(&p.work) {
+                    return Err(err("Dataset generation differs from original source hold"));
+                }
+                let captured=self.optional_record(IcebergOriginal::key_for(g,&h.dataset,&h.source).map_err(err)?)?
+                    .ok_or_else(||err("missing original Dataset source capture"))?;
+                if captured.revision>=revision || !matches!(&captured.value,SourceRelativeValue::Source(SourceCell::TrainingDataset(v))
+                    if matches!(v.as_ref(),TrainingCell::IcebergOriginal(o) if o.dataset==h.dataset && o.source==h.source && o.hold==h.source_hold
+                        && o.work==p.work && o.metadata==p.metadata)){return Err(err("foreign original Dataset source capture"));}
+                let native=self.optional_record(publication_key(g,&b.tenant,&b.job).map_err(err)?)?.ok_or_else(||err("missing Dataset Native publication"))?;
+                let source=self.optional_record(generated::key(g,&p.work).map_err(err)?)?.ok_or_else(||err("missing Dataset source publication"))?;
+                if p.source_at>=revision || native.revision!=p.native_at || source.revision!=p.source_at
+                    || !matches!(&native.value,SourceRelativeValue::Source(SourceCell::Generation(v)) if v.binding==*b && matches!(&v.record,Record::Published(n) if n.manifest==p.native && n.reports==p.reports && n.at==p.at))
+                    || !matches!(&source.value,SourceRelativeValue::Source(SourceCell::GeneratedPublication(v)) if v.work==p.work
+                        && v.published.is_some_and(|at|at.index==source.revision) && matches!(&v.phase,FrameTransferPhase::Verified{revision,..} if revision==&p.object)){
+                    return Err(err("foreign Dataset generation publication"));
+                }
+                return Ok(());
+            }
             if let Record::Reader(reverse,h)=&row.record {
                 use meta_protocol::source::{generated, generation::evidence::publication_key,input::FrameTransferPhase};
                 let h=&**h;
@@ -236,7 +303,7 @@ impl SourceSnapshotContext<'_, '_> {
                 return Ok(());
             }
         }
-        if matches!(&row.record, Record::AppendPin(_)) {
+        if matches!(&row.record, Record::AppendPin(_) | Record::Reader(..) | Record::Dataset(..)) {
             return Err(err("foreign hold on ordinary generation"));
         }
         use meta_protocol::source::generation::evidence::{evidence_key, Reported};

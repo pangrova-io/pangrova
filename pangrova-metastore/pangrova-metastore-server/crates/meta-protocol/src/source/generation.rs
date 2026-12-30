@@ -8,6 +8,8 @@ pub mod lease;
 pub mod multipart;
 pub mod planning;
 pub mod reader;
+pub mod native_reader;
+pub mod dataset;
 use crate::{
     command::{framed, read_frame},
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -313,6 +315,8 @@ pub enum Record {
     AppendPin(append::Pin),
     Planning(Box<planning::Planned>),
     Reader(bool,Box<reader::Hold>),
+    NativeIndexReader(bool, Box<native_reader::Hold>),
+    Dataset(bool,Box<dataset::Hold>),
     Execution,
     Part(u16, Vec<u8>),
     Idempotency(String),
@@ -333,7 +337,9 @@ impl Cell {
         let a = &self.binding;
         Ok(match &self.record {
             Record::Planning(v) => v.key(g)?,
+            Record::NativeIndexReader(reverse,h)=>h.request.key(g,*reverse)?,
             Record::Reader(reverse,v) => v.key(g,a,*reverse)?,
+            Record::Dataset(reverse,v)=>v.key(g,a,*reverse)?,
             Record::AppendPin(_) => append::Pin::key(g, &a.tenant, &a.job)?,
             Record::Reported(r) => evidence::Reported::key(g, a, r.created)?,
             Record::Progress { .. } => lease::progress_key(g, &a.tenant, &a.job)?,
@@ -374,7 +380,9 @@ impl Cell {
                 p.extend(claimed.to_be_bytes());
                 p.extend(total.to_be_bytes());
             }
+            Record::Dataset(reverse,h)=>{p.push(if *reverse {23}else{22});h.append(p)?;}
             Record::Planning(v) => {p.push(15);v.append(p)?;}
+            Record::NativeIndexReader(reverse,h)=>{p.push(if *reverse{21}else{20});h.append(p)?;}
             Record::Reader(reverse,v) => {
                 let tag = match (v.grant_shape.is_some(), *reverse) { (false,false)=>16, (false,true)=>17, (true,false)=>18, (true,true)=>19 };
                 p.push(tag);
@@ -459,6 +467,8 @@ impl Cell {
                 claimed: r.u16()?,
                 total: r.u16()?,
             },
+            k @ (20|21)=>Record::NativeIndexReader(k==21,Box::new(native_reader::Hold::read(r)?)),
+            k @ (22|23)=>Record::Dataset(k==23,Box::new(dataset::Hold::read(r)?)),
             k @ (16|17|18|19) => {
                 let mut hold = reader::Hold::read(r)?;
                 if k >= 18 { hold.grant_shape = Some(digest(r)?); }
@@ -585,6 +595,8 @@ impl Position {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Query {
     Reader(Box<reader::Selection>),
+    NativeIndexReader(Box<native_reader::Selection>),
+    Dataset(Box<dataset::Selection>),
     AppendTarget {
         tenant: String,
         origin: append::Origin,
@@ -620,7 +632,9 @@ pub enum Query {
 impl Query {
     pub fn validate(&self) -> Result<()> {
         match self {
+            Self::NativeIndexReader(s)=>{s.canonical()?;}
             Self::Reader(s) => {s.validate()?;}
+            Self::Dataset(s)=>{s.canonical()?;}
             Self::AppendTarget { tenant, origin } => {
                 append::slot_key(1, tenant, &origin.slot()?)?;
             }
@@ -683,6 +697,8 @@ impl Query {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Observation {
     pub generated_publication:Option<Vec<u8>>,
+    pub dataset_publication:Option<Vec<u8>>,
+    pub native_index_reader:Option<Vec<u8>>,
     pub generated_hold: Option<Vec<u8>>,
     pub original: Option<Vec<u8>>,
     pub grant: Option<([u8; 32], Vec<String>)>,

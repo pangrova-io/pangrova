@@ -155,6 +155,14 @@ final class QueryBootstrap {
     private org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection metaCatalogProjection;
 
     private java.util.Optional<MetaSourceObjects> sourceObjects;
+    private Optional<MetaIcebergNativeMembership> nativeProofReader = Optional.empty();
+
+    void configureNativeProofReader(MetaIcebergNativeMembership reader) {
+        if (nativeProofReader.isPresent() || queryDispatcher != null) {
+            throw new IllegalStateException("Native proof reader must be configured before query planning");
+        }
+        nativeProofReader = Optional.of(java.util.Objects.requireNonNull(reader));
+    }
     private org.pangrova.transport.client.FlightResultFetcher qualityResults;
     private org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.Manual qualityReads;
 
@@ -268,6 +276,14 @@ final class QueryBootstrap {
     private org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+    private CoordinatorNativeIndexReadDeployment nativeIndexReader;
+
+    void configureNativeIndexReader(CoordinatorNativeIndexReadDeployment installed) {
+        if (nativeIndexReader != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Native index reader must be configured once before dispatch");
+        }
+        nativeIndexReader = java.util.Objects.requireNonNull(installed);
+    }
     private org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.GeneratedAnnReadCheck generatedAnnRead;
 
     void configureGeneratedAnnRead(
@@ -938,6 +954,7 @@ final class QueryBootstrap {
         var publishedReads = generation == null ? null
                 : new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver(
                         generation.jobs());
+        MetaNativeIndexReads nativeIndexReads = null;
         if (generation == null && metaRuntime != null && catalog != null
                 && metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority
                 && sourceObjects != null && sourceObjects.isPresent()) {
@@ -946,6 +963,13 @@ final class QueryBootstrap {
             generatedValueReads = new org.pangrova.coordinator.generation.read.GeneratedValueReadResolver(overlay, catalog);
             publishedReads = org.pangrova.generation.publication.read.PublishedGenerationBindingResolver
                     .foreground(overlay);
+            if (nativeIndexReader != null) {
+                nativeIndexReads = new MetaNativeIndexReads(authority, this::originalPublisher, id -> {
+                    var original = queryManager == null ? null : queryManager.getStateMachine(id);
+                    return original == null ? null : original.getSql();
+                }, nativeIndexReader);
+                publishedReads.installNativeIndexReader(nativeIndexReads);
+            }
         }
         if (generation != null && publishedReads != null && generatedAnnRead != null) {
             publishedReads.installGeneratedAnnRead(generatedAnnRead);
@@ -981,7 +1005,7 @@ final class QueryBootstrap {
         if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source) {
             stageReads = new MetaStageSplitSource(source,
                     new MetaIcebergStageSplits(source, metaCatalogProjection, secretResolver),
-                    id -> queryManager.getStateMachine(id));
+                    id -> queryManager.getStateMachine(id), nativeProofReader);
         }
         queryDispatcher = queryExecutionBootstrap.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, stageReads, resolveCircuitBreaker(),
@@ -989,6 +1013,7 @@ final class QueryBootstrap {
                 cacheAffinityAssigner, speculativeStageHandler, stateJournal,
                 org.pangrova.query.lifecycle.QueryStateMachine::reserveJournalStatement,
                 publishedReads, generatedValueReads);
+        if (nativeIndexReads != null) queryDispatcher.installPhysicalIndexLookup(nativeIndexReads);
         this.remoteTaskDispatcher = queryExecutionBootstrap.remoteTaskDispatcher();
         if (stateJournal instanceof RecoveredTaskDrainJournal) {
             taskTracker.addExecutionDrainListener(actual -> {

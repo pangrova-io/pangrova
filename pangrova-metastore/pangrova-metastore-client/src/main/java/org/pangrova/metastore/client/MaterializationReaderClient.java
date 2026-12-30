@@ -216,7 +216,30 @@ public final class MaterializationReaderClient {
         }
     }
 
+    /** The Worker receives this row only through its independently selected original task proof. */
+    public static Pinned decodeWorkerPin(byte[] row, ByteString originalIntent, long publicationRevision, Instant now) {
+        if (row.length <= originalIntent.size() || row.length > 64 * 1024 || originalIntent.isEmpty()
+                || publicationRevision < 0) throw invalid();
+        try (var in = new DataInputStream(new ByteArrayInputStream(row))) {
+            if (!Arrays.equals(in.readNBytes(originalIntent.size()), originalIntent.toByteArray())) throw invalid();
+            Instant admitted = instant(in);
+            Instant through = instant(in);
+            if (admitted.isAfter(now) || !through.isAfter(now) || !through.isAfter(admitted) || in.readUnsignedByte() != 3) {
+                throw invalid();
+            }
+            var pinned = pinned(in, publicationRevision);
+            if (in.read() != -1) throw invalid();
+            return pinned;
+        } catch (IOException | java.time.DateTimeException failure) {
+            throw invalid();
+        }
+    }
+
     private static Pinned pinned(DataInputStream in, Request request) throws IOException {
+        return pinned(in, request.scope().minimumPublicationRevision());
+    }
+
+    private static Pinned pinned(DataInputStream in, long publicationRevision) throws IOException {
         UUID incarnation = uuid(in);
         UUID generation = uuid(in);
         UUID table = uuid(in);
@@ -226,7 +249,7 @@ public final class MaterializationReaderClient {
         long snapshot = positive(in.readLong());
         String catalogIncarnation = identifier(in);
         String physical = identifier(in);
-        if (generationRevision > request.scope().minimumPublicationRevision()
+        if (generationRevision > publicationRevision
                 || !physical.matches("__pg_mat_[a-f0-9]{32}")) throw invalid();
         String headDigest = digest(in);
         String commit = digest(in);

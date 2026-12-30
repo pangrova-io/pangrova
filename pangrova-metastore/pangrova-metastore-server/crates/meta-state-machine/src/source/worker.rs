@@ -57,6 +57,7 @@ pub struct MaterializationReaderProof {
 }
 #[derive(Clone, Debug)]
 pub struct SelectedWorkerExecutionProof {
+    pub original_frame_policy:Option<[u8;32]>,
     pub write_head: Option<Box<IcebergWriteHead>>,
     pub materialization_reader: Option<MaterializationReaderProof>,
     pub expires_at: InstantValue,
@@ -257,6 +258,7 @@ pub fn read_worker_execution_authority(
         return Ok(None);
     };
     Ok(Some(SelectedWorkerExecutionProof {
+        original_frame_policy:Some(meta_protocol::source::policy::frame_policy_sha256(&worker.qualification.frame_provider).map_err(err)?),
         write_head: None,
         materialization_reader: None,
         expires_at,

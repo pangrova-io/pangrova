@@ -44,7 +44,8 @@ final class CoordinatorShutdownSequence {
             org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority,
             SecurityBootstrap security, ObservabilityBootstrap observability,
             CoordinatorMetaRuntime metaRuntime, ObjectStoreAccessorProvider catalogConfig,
-            ObjectStoreAccessorProvider sourceFrames, ObjectStoreAccessorProvider queryJournal) {}
+            ObjectStoreAccessorProvider sourceFrames, ObjectStoreAccessorProvider queryJournal,
+            ObjectStoreAccessorProvider nativeProofReader) {}
 
     static void closeOwnedResources(CoordinatorLifecycleAdmission lifecycle,
             ShutdownOwners owners) {
@@ -130,6 +131,7 @@ final class CoordinatorShutdownSequence {
         var catalog = owners.catalogConfig();
         var frames = owners.sourceFrames();
         var journal = owners.queryJournal();
+        var nativeProof = owners.nativeProofReader();
         // The same provider may serve several routes. A failed owner must be checked again on shutdown.
         ResourceCloser.closeAll(null,
                 () -> lifecycle.step("meta-catalog-config", present(catalog, ObjectStoreAccessorProvider::close)),
@@ -141,6 +143,11 @@ final class CoordinatorShutdownSequence {
                 () -> {
                     if (journal != catalog && journal != frames) {
                         lifecycle.step("meta-query-journal", present(journal, ObjectStoreAccessorProvider::close));
+                    }
+                },
+                () -> {
+                    if (nativeProof != catalog && nativeProof != frames && nativeProof != journal) {
+                        lifecycle.step("meta-native-proof-reader", present(nativeProof, ObjectStoreAccessorProvider::close));
                     }
                 });
     }

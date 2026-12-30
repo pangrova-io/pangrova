@@ -39,7 +39,17 @@ import java.util.regex.Pattern;
 record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteCommitTracker writes,
         Function<String, QueryStateMachine> states, CoordinatorReadTaskWindows windows,
         java.util.function.Supplier<java.util.OptionalLong> maintenance,
-        MetaCatalogDeploymentProjection catalogs, org.pangrova.coordinator.transport.ShuffleTlsConfig tls) {
+        MetaCatalogDeploymentProjection catalogs, org.pangrova.coordinator.transport.ShuffleTlsConfig tls,
+        java.util.function.BiFunction<org.pangrova.connector.api.query.ConnectorQueryAuthority,
+                org.pangrova.connector.api.metadata.SelectedTableRead,
+                org.pangrova.coordinator.materialization.MaterializationReadPins.Pin> materializationPins) {
+    CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteCommitTracker writes,
+            Function<String, QueryStateMachine> states, CoordinatorReadTaskWindows windows,
+            java.util.function.Supplier<java.util.OptionalLong> maintenance,
+            MetaCatalogDeploymentProjection catalogs, org.pangrova.coordinator.transport.ShuffleTlsConfig tls) {
+        this(tasks, writes, states, windows, maintenance, catalogs, tls, null);
+    }
+
     CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteCommitTracker writes,
             Function<String, QueryStateMachine> states, CoordinatorReadTaskWindows windows,
             java.util.function.Supplier<java.util.OptionalLong> maintenance) {
@@ -189,6 +199,13 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
     private Selection select(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
             WorkerInfo worker, ByteString embedding) {
         var task = request.taskRequest();
+        if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(task)) {
+            if (managedInsert(task) || !embedding.isEmpty()
+                    || org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
+                throw new SecurityException("Private reader cannot substitute a write or remote Shuffle grant");
+            }
+            return materializationReader(state, request, seal);
+        }
         if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
             var admission = MetaReadAdmission.require(state, tasks, request);
             var evidence = MetaIcebergReadEvidence.require(state);
@@ -281,6 +298,32 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         }
     }
 
+    private Selection materializationReader(QueryStateMachine state, SubmitTaskRequest request,
+            TaskAdmissionSealRequest seal) {
+        var event = MetaReadAdmission.requireIssued(state, tasks, request);
+        var task = request.taskRequest();
+        var evidence = MetaMaterializationReadEvidence.require(state);
+        var context = evidence.context();
+        if (!state.hasJournalPublisher() || event.acceptance() == null
+                || !event.acceptance().principal().equals(context.pin.owner().principal())
+                || !state.getTenantId().equals(context.pin.owner().tenant())
+                || materializationPins == null || task.getSplitsCount() != 1
+                || !evidence.splits().contains(task.getSplits(0))
+                || !evidence.planSha256().equals(Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()))
+                || !CanonicalTaskAdmissionSeals.create(task).equals(seal)) {
+            throw new SecurityException("Private materialization task changed its original SDK plan or split");
+        }
+        var pin = materializationPins.apply(state.connectorAuthority(), evidence.selected());
+        if (!pin.equals(context.pin) || !pin.owner().acceptanceSha256().equals(state.journalAcceptanceSha256(event))) {
+            throw new SecurityException("Private materialization task changed its admitted owner pin");
+        }
+        var original = context.currentObservation();
+        var selected = context.reselect();
+        return new Selection(state.journalAcceptanceSha256(event),
+                ReadTaskApproval.materializationReader(original, context.target, selected, task),
+                ReadTaskWindow.Source.materializationReader(task.getSplits(0)));
+    }
+
     private Selection insert(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal) {
         var event = MetaReadAdmission.requireIssued(state, tasks, request);
         var task = request.taskRequest();
@@ -313,8 +356,17 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                 || !"INSERT".equals(write.allocationIntent().sqlWriteMode())) {
             throw new SecurityException("Missing materialization writer");
         }
-        var session = writes.requireAdmission(event.queryId(), write);
-        var intent = CoordinatorMetaSqlSessionAdmission.requireRefresh(session);
+        var authority = writes.requireStatementAuthority(event.queryId(), write);
+        var scheduled = authority instanceof MetaScheduledMaterializationRun run
+                ? java.util.Optional.of(run) : java.util.Optional.<MetaScheduledMaterializationRun>empty();
+        var session = authority instanceof org.pangrova.query.api.session.SqlSessionAdmission admitted
+                ? java.util.Optional.of(admitted) : java.util.Optional.<org.pangrova.query.api.session.SqlSessionAdmission>empty();
+        if (scheduled.isPresent()
+                && state.scheduledMaterializationRefresh().orElse(null) != scheduled.orElseThrow()) {
+            throw new SecurityException("Changed scheduled materialization authority");
+        }
+        var intent = scheduled.map(MetaScheduledMaterializationRun::refresh)
+                .orElseGet(() -> CoordinatorMetaSqlSessionAdmission.requireRefresh(session.orElseThrow()));
         var refresh = (org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh) intent.operation();
         if (!(writes.managedApproval(event.queryId(), write) instanceof MetaManagedInsert.RefreshSelected approval)) {
             throw new SecurityException("Missing original refresh approval");
@@ -326,16 +378,20 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                         evidence.input().metadata().sizeBytes())
                 || !approval.receipt().equals(write.authorizationReceipt()) || approval.snapshotId() != -1
                 || !refresh.prepared().tableUuid().toString().equals(approval.tableUuid())
-                || !evidence.session().equals(java.util.Optional.of(session.state().selection()))
+                || !evidence.session().equals(session.map(value -> value.state().selection()))
+                || !approval.maintenanceStatementAuthority().equals(scheduled.map(value ->
+                        (org.pangrova.query.api.session.StatementAuthorityBinding) value))
                 || evidence.quality().isPresent() || task.getSplitsCount() != 1
                 || !task.getSplits(0).equals(evidence.split())
                 || !Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()).equals(evidence.planSha256())) {
             throw new SecurityException("Changed materialization input or output");
         }
         var commitment = state.journalAcceptanceSha256(event);
-        var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session);
-        requireInsertAcceptance(event, state.journalGrant(), binding, evidence.target(),
-                session.scopedRequestFingerprint(), commitment);
+        var binding = scheduled.map(MetaScheduledMaterializationRun::binding)
+                .orElseGet(() -> CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session.orElseThrow()));
+        var scoped = scheduled.map(MetaScheduledMaterializationRun::scopedRequestFingerprint)
+                .orElseGet(() -> session.orElseThrow().scopedRequestFingerprint());
+        requireInsertAcceptance(event, state.journalGrant(), binding, evidence.target(), scoped, commitment);
         var output = Sha256Digests.sha256Hex(write.writeOutputBinding());
         String authorization = org.pangrova.coordinator.query.task.write.ManagedInsertAuthority
                 .authorizationSha256(approval.receipt());

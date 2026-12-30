@@ -1286,6 +1286,8 @@ message ManagedPaimonSchemaQuery {
   uint64 retained_snapshot = 7;
   // Canonical exact original foreground read pin; never a generic historical grant.
   ManagedPaimonQueryReader query_reader = 8;
+  // Exact retained Dataset owner; private source metadata only, never an ordinary SQL read.
+  string private_dataset_owner = 9;
 }
 
 // Each continuation pins its original table, authorization and published reference.

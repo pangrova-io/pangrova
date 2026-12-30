@@ -114,6 +114,14 @@ public final class WorkerTaskBootstrap {
         TaskManager tm = new TaskManager(deps, config.workerId(), refs.admissionIncarnation(),
                 new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
         if (catalogOwner != null) catalogOwner.installManagedReadOwner(tm.currentAdmissionOwner());
+        var materializationReader = refs.materializationReadRole();
+        if (materializationReader.isPresent()) {
+            if (catalogOwner == null) {
+                throw new IllegalStateException("Original materialization reader has no actual Native catalog owner");
+            }
+            tm.installMaterializationReadVerifier(materializationReader.orElseThrow().verifier());
+            catalogOwner.installMaterializationReadAdmission(tm::requireOriginalMaterializationRead);
+        }
         if (refs.realtimeHistoryQualification().isPresent()) {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No registered Native retained event read owner");

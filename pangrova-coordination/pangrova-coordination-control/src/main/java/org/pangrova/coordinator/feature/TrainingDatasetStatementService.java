@@ -76,6 +76,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
@@ -315,6 +316,18 @@ public final class TrainingDatasetStatementService {
                         binding.generation(), definition.source().snapshot());
             });
         }
+    }
+
+    @FunctionalInterface
+    public interface GeneratedInputs {
+        org.pangrova.coordinator.generation.read.DurableGeneratedReads open(TrainingDatasetLifecycleStore.Key dataset,String originalPrincipal);
+    }
+    public static TrainingDatasetStatementService catalogExports(FeatureCatalogStore catalog,TrainingDatasetLifecycleStore lifecycle,
+            ExportOwner exports,AccessControl access,FeatureSourceCompiler compiler,SnapshotGenerationSplitPlanner splitPlanner,
+            ExportStorage storage,CatalogRegistry catalogs,org.pangrova.security.api.secret.SecretResolver secrets,
+            Optional<PaimonSourceAuthority> paimon,GeneratedInputs inputs,org.pangrova.coordinator.scheduler.placement.WorkerSelector workers) {
+        return new TrainingDatasetStatementService(catalog,lifecycle,exports,access,compiler,splitPlanner,storage,catalogs,secrets,paimon,
+                Clock.systemUTC(),Optional.of(DurableTabularExportPlanner.GeneratedExportAdmission.dataset(inputs,workers)));
     }
 
     public static TrainingDatasetStatementService catalogExports(FeatureCatalogStore catalog,
@@ -914,7 +927,30 @@ public final class TrainingDatasetStatementService {
             checkOwner.run();
             String owner = members.isEmpty() ? versionOwner : SnapshotPinOwner.forTrainingDataset(
                     DatasetSourceHold.ownerDigest(versionOwner, source.id())).id();
-            var member = new DatasetSourceHold(source, deployment, selection.sourceIdentity(), owner);
+            Optional<DatasetSourceHold.GeneratedIceberg> generated = Optional.empty();
+            if (ConnectorFormat.ICEBERG.formatName().equals(source.format()) && selection.declaration().metadata().properties()
+                    .containsKey(org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.PAYLOAD_PROPERTY)) {
+                var current = context.deployment().descriptor();
+                var definitions = org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.decode(
+                        selection.declaration().requireExactDeclaration().properties());
+                if (!ConnectorFormat.ICEBERG.connectorId().equals(current.provider()) || definitions.getDefinitionsCount() == 0) {
+                    throw invalid("Generated Dataset source changed during CREATE");
+                }
+                // This capture cannot reinterpret an external catalog or install ASYNC service for a SYNC declaration.
+                var props = current.properties();
+                var type = props.getOrDefault("type", props.getOrDefault("catalog-type", "")).trim();
+                var consumed = FeatureExportStageGraph.consumedGeneratedColumns(compiled.stageGraph()).getOrDefault(
+                        List.of(selector.name().catalog(), selector.name().schema(), selector.name().table()), Set.of());
+                if (!consumed.isEmpty() && "meta".equalsIgnoreCase(type) && !props.containsKey("catalog-impl")
+                        && (!props.containsKey("catalog-type") || "meta".equalsIgnoreCase(props.get("catalog-type").trim()))
+                        && definitions.getDefinitionsList().stream().allMatch(column -> column.getExecutionMode()
+                                == org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC)) {
+                    generated = Optional.of(new DatasetSourceHold.GeneratedIceberg(current.incarnationId(),
+                            current.revision(), Sha256Digests.sha256Hex(definitions.toByteArray()),
+                            consumed.stream().sorted(org.pangrova.common.text.Utf8Order::compareUnsigned).toList()));
+                }
+            }
+            var member = new DatasetSourceHold(source, deployment, selection.sourceIdentity(), owner, generated.orElse(null));
             DatasetSelectedSourceEvidence.requireSelection(member, scan,
                     compiled.requireSourceSchema(source.id()));
             members.add(member);

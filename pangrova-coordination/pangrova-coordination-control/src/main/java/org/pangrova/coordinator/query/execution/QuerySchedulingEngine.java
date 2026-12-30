@@ -126,6 +126,8 @@ final class QuerySchedulingEngine {
         this.retrievalIntents = new RetrievalIntentCollector(deps.workerSelector());
     }
 
+    void installPhysicalIndexLookup(QueryDispatcher.PhysicalIndexLookup lookup){enricher.installPhysicalIndexLookup(lookup);}
+
     void setWriteCommitTracker(NativeWriteCommitTracker tracker) {
         this.writeCommitTracker = tracker;
     }
@@ -182,7 +184,7 @@ final class QuerySchedulingEngine {
                                 ? ctx.originalSql().substring(0, SQL_PREVIEW_LIMIT) + "..."
                                 : ctx.originalSql());
         DispatchQueryContext effectiveCtx = enricher.enrichWithVectorSearch(
-                plannedQuery, ctx, session.queryId(), session.tenantId());
+                plannedQuery, ctx, session.queryId(), session.tenantId(),session.userIdentity()==null?null:session.userIdentity().principal());
         effectiveCtx = enricher.enrichWithReranker(
                 plannedQuery::splitSources, effectiveCtx, statement, session.queryId(), session.tenantId());
         return dispatchToWorker(

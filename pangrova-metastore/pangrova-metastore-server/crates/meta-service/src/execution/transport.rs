@@ -17,6 +17,8 @@ use tonic::{
 const WORKER_PROOF_PATH: &str =
     "/pangrova.protocol.meta.v1.ExecutionOwnerService/ReadWorkerExecutionAuthority";
 pub(super) const WORKER_PROOF_BYTES: usize = 4096;
+pub(super) const WORKER_MRD_REQUEST_BYTES: usize = 24 * 1024;
+pub(super) const WORKER_MRD_PROOF_BYTES: usize = 128 * 1024;
 
 pub struct ExecutionOwnerTransport<T: ExecutionRpc> {
     original: ExecutionOwnerServiceServer<T>,
@@ -40,8 +42,8 @@ impl<T: ExecutionRpc> ExecutionOwnerTransport<T> {
                 .max_decoding_message_size(ORDINARY_WIRE_BYTES)
                 .max_encoding_message_size(LARGE_WIRE_BYTES),
             worker: ExecutionOwnerServiceServer::from_arc(inner)
-                .max_decoding_message_size(WORKER_PROOF_BYTES)
-                .max_encoding_message_size(WORKER_PROOF_BYTES),
+                .max_decoding_message_size(WORKER_MRD_REQUEST_BYTES)
+                .max_encoding_message_size(WORKER_MRD_PROOF_BYTES),
         }
     }
 }

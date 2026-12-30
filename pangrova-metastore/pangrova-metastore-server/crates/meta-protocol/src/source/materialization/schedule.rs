@@ -319,7 +319,16 @@ impl ScheduleRecord {
         }
         // DDL admission advances object epoch even when schedule values are unchanged.
         if self.target_lag_ms == Some(lag) {
-            let mut next = self.changed_epoch()?;
+            let next = if self.lease.is_some() {
+                self.changed_epoch()?
+            } else {
+                let mut unchanged = self.clone();
+                unchanged.object_epoch = unchanged
+                    .object_epoch
+                    .checked_add(1)
+                    .ok_or(CodecError::Bounds)?;
+                unchanged
+            };
             next.validate()?;
             return Ok(next);
         }
@@ -474,7 +483,17 @@ impl ScheduleRecord {
         if !lease.revoked && terminal.settled_at < lease.expires_at {
             return Err(CodecError::Inconsistent);
         }
-        self.finish(terminal)
+        let occurrence = lease.occurrence;
+        let settled_at = terminal.settled_at;
+        let mut next = self.finish(terminal)?;
+        if next.phase == SchedulePhase::Active && next.next_due == Some(occurrence) {
+            // A terminal original query key cannot be reissued as another
+            // occurrence, even for a concurrent no-op target-lag DDL.
+            let distinct = next_micro(occurrence)?;
+            next.next_due = Some(distinct.max(settled_at));
+        }
+        next.validate()?;
+        Ok(next)
     }
 
     fn terminal_lease(&self, terminal: &ScheduleTerminal) -> Result<&ScheduleLease, CodecError> {
@@ -652,6 +671,20 @@ fn require_lag(lag: u64) -> Result<(), CodecError> {
         Ok(())
     }
 }
+fn next_micro(at: InstantValue) -> Result<InstantValue, CodecError> {
+    at.validate_micros()?;
+    let n = at.nano + 1000;
+    let value = InstantValue {
+        epoch_second: at
+            .epoch_second
+            .checked_add(i64::from(n >= 1_000_000_000))
+            .ok_or(CodecError::Bounds)?,
+        nano: n % 1_000_000_000,
+    };
+    value.validate_micros()?;
+    Ok(value)
+}
+
 fn plus(at: InstantValue, lag: u64) -> Result<InstantValue, CodecError> {
     require_lag(lag)?;
     crate::state::plus_millis(at, lag as i64)
@@ -843,5 +876,19 @@ mod tests {
                 .claim(failed.version, term(), "third".into(), at(25), at(40))
                 .is_err()
         );
+    }
+    #[test]
+    fn revoked_same_due_window_gets_distinct_original_query_after_terminal() {
+        let active = scheduled().publication(0, [2; 16], at(2), None).unwrap();
+        let claim = active
+            .claim(active.version, term(), "old".into(), at(12), at(30))
+            .unwrap();
+        let changed = claim.set_lag(10000, claim.object_epoch, at(12)).unwrap();
+        assert_eq!(changed.next_due, Some(at(12)));
+        let old_key = changed.occurrence().unwrap();
+        let settled = changed.settle_revoked(terminal("old", at(12))).unwrap();
+        assert!(settled.next_due.unwrap() > at(12));
+        assert_ne!(settled.occurrence().unwrap(), old_key);
+        assert_eq!(settled.generation, Some([2; 16]));
     }
 }

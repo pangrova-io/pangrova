@@ -50,6 +50,8 @@ final class WorkerBootstrapCleanup {
         steps.attempt(() -> WorkerShutdownSequence.drainTasks(refs.worker(), refs.taskManager()));
         steps.attempt(this::closeTasks);
         steps.requireSuccess();
+        steps.attempt(refs::closeMaterializationReadRole);
+        steps.requireSuccess();
         closePendingWorkerBackends();
         retirement.then(() -> WorkerHeartbeatBootstrap.deregister(refs, config.workerId()));
         steps.attempt(this::closeHeartbeat);

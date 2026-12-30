@@ -208,6 +208,10 @@ final class MetaGeneratedBuilds implements org.pangrova.coordinator.ai.embedding
 
     static void validatePhysical(CatalogRegistry catalogs,MetaGenerationJobs.Original original,String reader,
             java.util.UUID uuid,String owner,java.util.Optional<String> incarnation,long revision) {
+        validatePhysical(catalogs,original,reader,uuid,owner,incarnation,revision,java.util.Optional.empty());
+    }
+    static void validatePhysical(CatalogRegistry catalogs,MetaGenerationJobs.Original original,String reader,
+            java.util.UUID uuid,String owner,java.util.Optional<String> incarnation,long revision,java.util.Optional<String> datasetOwner) {
         var table = original.dispatch().authorizationScope().definitionSnapshot().orElseThrow().declaration().table();
         var job=original.job();
         var proof = job.dependencySet().nativeSourceIdentity(job.sourceId(),job.sourceSnapshot()).orElseThrow();
@@ -227,6 +231,11 @@ final class MetaGeneratedBuilds implements org.pangrova.coordinator.ai.embedding
                 var owned=metadata.getGeneratedValueSnapshotPinProvider(scoped).orElseThrow();
                 owned.validateRetainedSnapshot(table.catalog(),table.schema(),table.table(),job.sourceSnapshot(),
                         org.pangrova.connector.api.index.SnapshotPinOwner.forGeneratedValueGeneration(owner),identity);
+                if(datasetOwner.isPresent()){
+                    var dataset=org.pangrova.connector.api.index.SnapshotPinOwner.fromId(datasetOwner.orElseThrow()).requireTrainingDataset();
+                    metadata.getDatasetSourceHoldPinProvider(scoped).orElseThrow().validateRetainedSnapshot(
+                            table.catalog(),table.schema(),table.table(),job.sourceSnapshot(),dataset,identity);
+                }
                 deployment.verifyCurrent();
                 return Boolean.TRUE;
             });

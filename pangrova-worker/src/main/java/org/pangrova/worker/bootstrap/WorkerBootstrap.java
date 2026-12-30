@@ -762,6 +762,16 @@ public final class WorkerBootstrap {
         return refs.resultServerPort();
     }
 
+    /** Install the separate original proof provider before Worker readiness and Native task creation. */
+    public void installMaterializationReadRole(
+            org.pangrova.worker.task.admission.MaterializationReadVerifier verifier, AutoCloseable provider) {
+        if (started.get() || refs.taskManager() != null
+                || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+            throw new IllegalStateException("Original materialization read role must precede Worker startup");
+        }
+        refs.installMaterializationReadRole(new WorkerComponentRefs.MaterializationReadRole(verifier, provider));
+    }
+
     /** Worker-local catalog resolver installed before task startup. */
     public org.pangrova.worker.catalog.CatalogResourceResolver catalogResourceResolver() {
         return refs.catalogResourceResolver();

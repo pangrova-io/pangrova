@@ -1825,10 +1825,12 @@ file {
     field { name: "materialization_reader_approval_sha256" number: 30 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationReaderApprovalSha256" }
     field { name: "materialization_reader_original_membership" number: 31 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationReaderOriginalMembership" }
     field { name: "materialization_reader_generation" number: 32 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationReaderGeneration" }
+    field { name: "original_source_frame_policy_sha256" number: 33 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 4 json_name: "originalSourceFramePolicySha256" proto3_optional: true }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }
     oneof_decl { name: "_original_control_epoch" }
+    oneof_decl { name: "_original_source_frame_policy_sha256" }
   }
   message_type {
     name: "ReadWorkerExecutionAuthorityResponse"
@@ -3986,6 +3988,7 @@ file {
     field { name: "for_read" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "forRead" }
     field { name: "retained_snapshot" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "retainedSnapshot" }
     field { name: "query_reader" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonQueryReader" json_name: "queryReader" }
+    field { name: "private_dataset_owner" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "privateDatasetOwner" }
   }
   message_type {
     name: "ManagedPaimonPageQuery"

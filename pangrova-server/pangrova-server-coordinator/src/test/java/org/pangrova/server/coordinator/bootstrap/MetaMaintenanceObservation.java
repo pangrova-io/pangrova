@@ -16,6 +16,15 @@ public final class MetaMaintenanceObservation {
         return Objects.requireNonNull(summary.operations().get(MaintenanceOperation.COMPACT));
     }
 
+    /** Observe the exact original re-cluster run before or after its real terminal transition. */
+    public static TableMaintenanceRun recluster(byte[] encoded, UUID run) {
+        var record = MaintenanceRecords.run(ByteString.copyFrom(encoded), run).value();
+        if (record.operation() != MaintenanceOperation.RECLUSTER) {
+            throw new IllegalStateException("Not the original re-cluster run");
+        }
+        return record;
+    }
+
     public static TableMaintenanceRun compact(byte[] encoded, UUID table, UUID run) {
         var record = compact(encoded, run);
         if (!table.equals(record.tableId())) throw new IllegalStateException("Compaction table changed");

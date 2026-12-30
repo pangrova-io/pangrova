@@ -731,6 +731,7 @@ fn guarded_commit_carries_a_single_unambiguous_target_and_proof() {
     let evidence = IcebergWritePermit {
         generated: None,
         stream: None,
+        native_preparation_sha256: None,
         owner: DdlExecutionOwner {
             execution_id: "run".into(),
             owner_id: "coordinator".into(),

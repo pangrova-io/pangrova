@@ -18,12 +18,40 @@ import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.security.api.enums.Privilege;
 
 /** Durable physical claim for one protected source; the logical snapshot map remains the catalog contract. */
-public record DatasetSourceHold(Source source, String catalogSha256, String readIdentity, String owner) {
+public record DatasetSourceHold(Source source, String catalogSha256, String readIdentity, String owner,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        GeneratedIceberg generatedIceberg) {
+    /** The actual descriptor and generated declaration observed during Dataset CREATE, not a grant in isolation. */
+    public record GeneratedIceberg(String incarnation, long revision, String declarationSha256,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+            List<String> targets) {
+        public GeneratedIceberg(String incarnation,long revision,String declarationSha256) {
+            this(incarnation,revision,declarationSha256,List.of());
+        }
+        public GeneratedIceberg {
+            targets = targets == null ? List.of() : List.copyOf(targets);
+            if (targets.size() > 256 || targets.stream().anyMatch(String::isBlank)
+                    || !targets.equals(targets.stream().distinct().sorted(Utf8Order::compareUnsigned).toList())) {
+                throw new IllegalArgumentException("Invalid original generated projection");
+            }
+            if (incarnation.isBlank() || revision <= 0 || !Sha256Digests.isSha256Hex(declarationSha256)) {
+                throw new IllegalArgumentException("Invalid generated Iceberg deployment");
+            }
+        }
+    }
+
+    public DatasetSourceHold(Source source, String catalogSha256, String readIdentity, String owner) {
+        this(source, catalogSha256, readIdentity, owner, null);
+    }
+
     public static final int MAX_SOURCES = 16;
     private static final int MAX_IDENTITY_LENGTH = 2048;
 
     public DatasetSourceHold {
         Objects.requireNonNull(source);
+        if (generatedIceberg != null && !"ICEBERG".equals(source.format())) {
+            throw new IllegalArgumentException("Generated Iceberg identity requires its original source format");
+        }
         String[] parts = source.id().split("\\.", -1);
         if (parts.length != 3 || java.util.Arrays.stream(parts).anyMatch(String::isBlank)) {
             throw new IllegalArgumentException("Dataset member requires an unambiguous qualified source");

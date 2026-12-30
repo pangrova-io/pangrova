@@ -282,7 +282,16 @@ public final class ManagedIcebergCatalogIntentCodec {
                               String expectedMetadataLocation, int formatVersion,
                               String nextMetadataLocation,
                               Optional<WriteQualityRules.Permit> permit,
-                              Optional<StreamCommit> stream, Optional<GeneratedAppend> generated) implements Action {
+                              Optional<StreamCommit> stream, Optional<GeneratedAppend> generated,
+                              Optional<String> nativePreparationSha256) implements Action {
+        public CommitTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
+                           String expectedMetadataLocation, int formatVersion, String nextMetadataLocation,
+                           Optional<WriteQualityRules.Permit> permit, Optional<StreamCommit> stream,
+                           Optional<GeneratedAppend> generated) {
+            this(namespace, table, tableUuid, expectedHeadRevision, expectedMetadataLocation, formatVersion,
+                    nextMetadataLocation, permit, stream, generated, Optional.empty());
+        }
+
         public CommitTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
                            String expectedMetadataLocation, int formatVersion, String nextMetadataLocation,
                            Optional<WriteQualityRules.Permit> permit, Optional<StreamCommit> stream) {
@@ -299,6 +308,15 @@ public final class ManagedIcebergCatalogIntentCodec {
 
         public CommitTable {
             Objects.requireNonNull(permit);
+            Objects.requireNonNull(nativePreparationSha256);
+            if (nativePreparationSha256.isPresent()) {
+                var digest = nativePreparationSha256.orElseThrow();
+                SourceCatalogIntentCodec.digestBytes(digest);
+                if (digest.equals("0".repeat(64)) || permit.isEmpty() || stream.isPresent()
+                        || generated.isPresent() || formatVersion != 2) {
+                    throw invalid("Native preparation requires its exact ordinary or materialization APPEND permit");
+                }
+            }
             if (generated.isPresent()) {
                 if (permit.isEmpty() || stream.isPresent() || formatVersion != 2) {
                     throw invalid("invalid generated append permit");
@@ -502,6 +520,9 @@ public final class ManagedIcebergCatalogIntentCodec {
         out.writeByte(a.formatVersion());
         writeLocation(out, a.nextMetadataLocation());
         if (a.permit().isPresent()) writePermit(out, a.permit().orElseThrow());
+        if (a.nativePreparationSha256().isPresent()) {
+            out.write(SourceCatalogIntentCodec.digestBytes(a.nativePreparationSha256().orElseThrow()));
+        }
         if (a.generated().isPresent()) a.generated().orElseThrow().write(out);
         if (a.stream().isPresent()) {
             var stream = a.stream().orElseThrow();
@@ -523,6 +544,8 @@ public final class ManagedIcebergCatalogIntentCodec {
             out.writeByte(14);
         } else if (action instanceof DropTable drop && drop.permit().isPresent()) {
             out.writeByte(15);
+        } else if (action instanceof CommitTable commit && commit.nativePreparationSha256().isPresent()) {
+            out.writeByte(18);
         } else if (action instanceof CommitTable commit && commit.stream().isPresent()) {
             out.writeByte(CDC_PUBLICATION);
         } else if (action instanceof CommitTable commit && commit.generated().isPresent()) {

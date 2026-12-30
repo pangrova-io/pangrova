@@ -99,6 +99,9 @@ impl ManagedIcebergCatalogAction {
                 ..
             } if permit.generated.is_some() => 13,
             Self::CommitTable {
+                permit: Some(permit), ..
+            } if permit.native_preparation_sha256.is_some() => 18,
+            Self::CommitTable {
                 permit: Some(_), ..
             } => 8,
             Self::CreateTable {
@@ -320,7 +323,7 @@ impl ManagedIcebergCatalogAction {
                     },
                 }
             }
-            tag @ (5 | 8 | 11 | 13) => {
+            tag @ (5 | 8 | 11 | 13 | 18) => {
                 let namespace = read_name(r)?;
                 let table = read_name(r)?;
                 let table_uuid: [u8; 16] =

@@ -166,6 +166,15 @@ final class QueryMaterializationFactory {
         var storage = trainingDatasetStorage(audit);
         if (dependencies.generation() == null) {
             var exports = dependencies.dataCatalogStores().trainingDatasets().exports();
+            if (dependencies.dataCatalogStores().trainingDatasets() instanceof MetaTrainingDatasets owner
+                    && owner.canReadGeneratedObjects()) {
+                var generated = new MetaDatasetGeneratedReads(owner, catalog,
+                        Optional.ofNullable(generatedReader), Optional.ofNullable(icebergOssGeneratedSource));
+                return compiler -> TrainingDatasetStatementService.catalogExports(dependencies.dataCatalogStores().features(),
+                        lifecycle, exports, dependencies.accessControl(), compiler, new SnapshotGenerationSplitPlanner(catalog),
+                        storage, catalog, dependencies.secretResolver(), dependencies.paimonSourceAuthority(),
+                        generated, workerSelector());
+            }
             return compiler -> TrainingDatasetStatementService.catalogExports(dependencies.dataCatalogStores().features(),
                     lifecycle, exports, dependencies.accessControl(), compiler, new SnapshotGenerationSplitPlanner(catalog),
                     storage, catalog, dependencies.secretResolver(), dependencies.paimonSourceAuthority());

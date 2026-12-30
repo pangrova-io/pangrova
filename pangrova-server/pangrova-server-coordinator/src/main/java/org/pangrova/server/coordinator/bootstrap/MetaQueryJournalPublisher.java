@@ -613,6 +613,8 @@ final class MetaQueryJournalPublisher {
 
     /** Recover a specific generated INSERT from both immutable frames and its matching historical source CAS. */
     String foregroundGeneratedReadOwner(SourceIssuerIntentCodec.Owner subject,DdlOwner owner,Instant end,MetaCallDeadline workflow)
+            throws IOException {return foregroundReadOwner(subject,owner,end,workflow);}
+    String foregroundReadOwner(SourceIssuerIntentCodec.Owner subject,DdlOwner owner,Instant end,MetaCallDeadline workflow)
             throws IOException {
         var provider=authorities.providerJournal();
         var issuer=authorities.issuer();

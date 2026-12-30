@@ -25,6 +25,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -218,6 +219,65 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
             MetadataObject metadata, MetadataObject manifestList, MetadataObject manifest,
             MetadataReceipt data) throws IOException {
         return plan(catalog, selected, metadata, manifestList, manifest, data).split();
+    }
+
+    @Override
+    public List<ConnectorSplit> planNativeSnapshotFiles(SourceCatalogDeclaration catalog, SelectedTableRead selected,
+            MetadataObject primary, NativeReadMembers members) throws IOException {
+        var identity = selected.identity();
+        var nativeMetadata = original(UUID.fromString(identity.formatTableUuid()), identity.location(), primary);
+        requireSelected(catalog, selected, primary, nativeMetadata);
+        var closure = discoverNative(nativeMetadata, selected.snapshot(), primary, members);
+        return IcebergManagedSplit.planAll(catalog, new SchemaTableName(selected.name().schema(),
+                selected.name().table()), nativeMetadata, primary, closure.manifestList(), closure.manifests(),
+                closure.dataFiles()).stream().map(IcebergManagedSplit.Planned::split).toList();
+    }
+
+    @Override
+    public Map<Integer, String> verifyNativeReadMember(UUID tableUuid, String tableRoot, long snapshotId,
+            MetadataObject primary, NativeReadMembers members, MetadataReceipt proposed) throws IOException {
+        var nativeMetadata = original(tableUuid, tableRoot, primary);
+        var closure = discoverNative(nativeMetadata, snapshotId, primary, members);
+        if (!closure.dataFiles().contains(proposed)) {
+            throw new IllegalArgumentException("The original SDK snapshot does not contain this live data file");
+        }
+        return exactSnapshotFields(tableUuid, tableRoot, snapshotId, primary);
+    }
+
+    private record NativeClosure(MetadataObject manifestList, List<MetadataObject> manifests,
+            List<MetadataReceipt> dataFiles) {}
+
+    private static NativeClosure discoverNative(TableMetadata nativeMetadata, long selectedSnapshot,
+            MetadataObject primary, NativeReadMembers members) throws IOException {
+        var snapshot = nativeMetadata.currentSnapshot();
+        if (snapshot == null || snapshot.snapshotId() != selectedSnapshot) {
+            throw new IllegalArgumentException("Native stage changed its exact selected snapshot");
+        }
+        var leaves = new java.util.LinkedHashMap<String, MetadataReceipt>();
+        var seen = new java.util.LinkedHashSet<String>();
+        try (var io = new IcebergArchiveClosureFileIO(nativeMetadata.location(), primary, members)) {
+            var expectation = new IcebergRetainedSnapshotClosure.Selection(nativeMetadata.uuid(),
+                    nativeMetadata.location(), primary.receipt().uri(), snapshot.snapshotId(), snapshot.sequenceNumber());
+            var verified = IcebergRetainedSnapshotClosure.verify(expectation, io, required -> {
+                if (!seen.add(required.uri()) || io.selected(required.uri()).revision().sizeBytes() != required.expectedBytes()) {
+                    throw new IllegalArgumentException("Native archive changed the SDK-selected member");
+                }
+            }, required -> leaves.put(required.uri(), io.selected(required.uri())));
+            io.requireComplete();
+            if (verified.deleteFiles() != 0 || leaves.isEmpty() || verified.dataFiles() != leaves.size()) {
+                throw new IllegalArgumentException("Expected an exact positive native append snapshot with no deletes");
+            }
+            var list = io.metadata(snapshot.manifestListLocation());
+            var manifests = seen.stream().filter(uri -> !uri.equals(primary.receipt().uri())
+                            && !uri.equals(snapshot.manifestListLocation()) && !leaves.containsKey(uri))
+                    .map(io::metadata).toList();
+            if (verified.manifests() != manifests.size()) {
+                throw new IllegalArgumentException("Native original manifest roster differs");
+            }
+            return new NativeClosure(list, manifests, List.copyOf(leaves.values()));
+        } catch (UncheckedIOException failure) {
+            throw failure.getCause();
+        }
     }
 
     /** Scalar inventory and query split must be traversals of the identical SDK closure. */

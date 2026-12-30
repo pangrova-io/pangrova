@@ -88,6 +88,25 @@ public interface ManagedIcebergDeclaration {
      * The caller authenticates the complete roster and its roles before transferring the three exact
      * metadata bodies. The Worker must enforce the exact data receipt before reading any rows.
      */
+    /** Look up only SDK-requested members in an independently selected original native archive. */
+    interface NativeReadMembers {
+        long memberCount();
+        MetadataReceipt member(String exactUri) throws IOException;
+        MetadataObject metadata(MetadataReceipt receipt, long remainingBytes) throws IOException;
+    }
+
+    /** Complete bounded native snapshot closure. The caller still owns all authorization and retention. */
+    default List<ConnectorSplit> planNativeSnapshotFiles(SourceCatalogDeclaration catalog,
+            SelectedTableRead selected, MetadataObject primary, NativeReadMembers original) throws IOException {
+        throw new UnsupportedOperationException("Original native Iceberg membership planning is not installed");
+    }
+
+    /** Worker verifies one proposed physical data leaf is live in the same original SDK snapshot. */
+    default Map<Integer, String> verifyNativeReadMember(UUID tableUuid, String tableRoot, long snapshotId,
+            MetadataObject primary, NativeReadMembers original, MetadataReceipt proposed) throws IOException {
+        throw new UnsupportedOperationException("Original native Iceberg member verification is not installed");
+    }
+
     ConnectorSplit planSingleFile(SourceCatalogDeclaration catalog, SelectedTableRead selected,
             MetadataObject metadata, MetadataObject manifestList, MetadataObject manifest,
             MetadataReceipt data) throws IOException;

@@ -134,11 +134,22 @@ public final class IcebergInputReader {
     /** Native membership, a signed SDK roster and metadata-only observations remain distinct. */
     public record Input(UUID uuid, Table table, Snapshot snapshot, ExactObjectRevision metadata, String metadataSha256,
             Optional<String> membershipSha256, Optional<String> signedRosterSha256, List<ReadMember> members,
-            Optional<String> rowFilter, List<Column> columns, long tagRevision, Instant expiresAt)
+            Optional<String> rowFilter, List<Column> columns, long tagRevision, Instant expiresAt,
+            Optional<IcebergNativeMembershipEvidence> nativeEvidence)
             implements Result {
+        public Input(UUID uuid,Table table,Snapshot snapshot,ExactObjectRevision metadata,String metadataSha256,
+                Optional<String> membershipSha256,Optional<String> signedRosterSha256,List<ReadMember> members,
+                Optional<String> rowFilter,List<Column> columns,long tagRevision,Instant expiresAt){
+            this(uuid,table,snapshot,metadata,metadataSha256,membershipSha256,signedRosterSha256,members,rowFilter,columns,tagRevision,expiresAt,Optional.empty());
+        }
         public Input {
             columns = List.copyOf(columns);
             members = List.copyOf(members);
+            if (nativeEvidence.isPresent() && (membershipSha256.isEmpty() || signedRosterSha256.isPresent()
+                    || !members.isEmpty() || rowFilter.isPresent() || columns.isEmpty()
+                    || columns.stream().anyMatch(c -> !c.readable() || c.requiresMask()))) {
+                throw new IllegalArgumentException("Native evidence requires a complete unfiltered, unmasked input");
+            }
             if (snapshot.writePolicy().isPresent() && (signedRosterSha256.isPresent()
                     || membershipSha256.isPresent() || !members.isEmpty())) {
                 throw new IllegalArgumentException("A write-only parent cannot also claim a scan roster");
@@ -280,7 +291,7 @@ public final class IcebergInputReader {
             var roster = members.isEmpty() ? Optional.<String>empty() : Optional.of(hex(value.getSignedRosterSha256()));
             return new Input(uuid, table, snapshot, metadata.revision(), metadata.contentSha256(), membership,
                     roster, members, expression(value.hasRowFilter(), value.getRowFilter()), fields,
-                    value.getColumnTagRevision(), expires);
+                    value.getColumnTagRevision(), expires,IcebergNativeMembershipEvidence.select(request,value,metadata.revision()));
         } catch (IOException | IllegalArgumentException malformed) {
             throw invalid("Invalid Iceberg input metadata or policy");
         }

@@ -444,6 +444,14 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         ownershipTracker.setOwnershipTracking(haService, coordinatorId);
     }
 
+    @FunctionalInterface
+    public interface PhysicalIndexLookup {
+        java.util.List<org.pangrova.indexing.api.descriptor.IndexDescriptor> candidates(String queryId,String tenant,
+                String principal,String table,String column,java.util.List<org.pangrova.planner.analysis.SplitSourceDescriptor> sources,
+                java.util.Map<String,Long> snapshots);
+    }
+    public void installPhysicalIndexLookup(PhysicalIndexLookup lookup){schedulingEngine.installPhysicalIndexLookup(lookup);}
+
     public void setWriteCommitTracker(
             org.pangrova.coordinator.query.task.write
                     .NativeWriteCommitTracker tracker) {

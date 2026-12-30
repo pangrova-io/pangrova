@@ -81,6 +81,8 @@ public final class CoordinatorBootstrap {
     private ObjectStoreAccessorProvider metaCatalogConfigAccessor;
     private ObjectLocation metaSourceFrameLocation;
     private ObjectStoreAccessorProvider metaSourceFrameAccessor;
+    private ObjectLocation nativeProofReadLocation;
+    private ObjectStoreAccessorProvider nativeProofReadAccessor;
     private MetaSqlSessionSettings metaSqlSessionSettings;
     private ObjectLocation metaQueryJournalLocation;
     private ObjectStoreAccessorProvider metaQueryJournalAccessor;
@@ -258,6 +260,13 @@ public final class CoordinatorBootstrap {
         }
         metaSourceFrameLocation = location;
         metaSourceFrameAccessor = accessorOwner;
+    }
+
+    public void configureNativeProofReader(ObjectLocation location) {
+        if (!lifecycle.canConfigureStartup() || nativeProofReadLocation != null) {
+            throw new IllegalStateException("Configure the dedicated read-only native proof route once before startup");
+        }
+        nativeProofReadLocation = java.util.Objects.requireNonNull(location);
     }
 
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config) {
@@ -513,6 +522,13 @@ public final class CoordinatorBootstrap {
         query.configureMetaCatalogAuthority(security.metaCatalogAuthority(), metaCatalogProjection,
                 java.util.Optional.ofNullable(meta.sourceFrames())
                         .map(route -> new MetaSourceObjects(route, metaSourceFrameAccessor)));
+        if (nativeProofReadLocation != null) {
+            if (nativeProofReadAccessor == null) {
+                nativeProofReadAccessor = ObjectStoreProviders.openExplicit(nativeProofReadLocation.profile());
+            }
+            query.configureNativeProofReader(new MetaIcebergNativeMembership(
+                    nativeProofReadLocation, nativeProofReadAccessor, 64L * 1024 * 1024 * 1024));
+        }
         query.configureCompactionCustody(admissionStateDirectory);
         var anchors = originalAnchors();
         if (!releasePolicies.externalRegistrations().isEmpty() || releasePolicies.externalMetadata().present()) {
@@ -541,9 +557,10 @@ public final class CoordinatorBootstrap {
                         metaSourceFrameAccessor, tasks, writes, id -> query.queryManager().getStateMachine(id),
                         admissionStateDirectory, () -> maintenanceLeaderElection == null
                                 ? java.util.OptionalLong.empty() : maintenanceLeaderElection.verifiedHeldEpoch(),
-                        metaCatalogProjection, config.shuffleTlsConfig()));
+                        metaCatalogProjection, config.shuffleTlsConfig(), query::materializationPin));
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
+        if (generatedAnnIndexReader != null) query.configureNativeIndexReader(generatedAnnIndexReader);
         if (generatedAnnModel != null) query.configureGeneratedAnnRead(this::requireGeneratedAnnQueryModel);
         var generatedOutput = snapshotGeneratedValuesOutput();
         if (generatedOutput != null) query.configureGeneratedValuesOutput(generatedOutput);
@@ -795,7 +812,8 @@ public final class CoordinatorBootstrap {
                 http, moduleBootstrap,
                 nativeDatasetControl, metadataBootstrap, paimonFormatLease, connectorHandleFactory,
                 executionAuthority, security, observability,
-                metaRuntime, metaCatalogConfigAccessor, metaSourceFrameAccessor, metaQueryJournalAccessor));
+                metaRuntime, metaCatalogConfigAccessor, metaSourceFrameAccessor, metaQueryJournalAccessor,
+                nativeProofReadAccessor));
     }
 
     private void initSecretResolver() {
@@ -926,7 +944,7 @@ public final class CoordinatorBootstrap {
             java.util.function.Function<String, org.pangrova.query.lifecycle.QueryStateMachine> states,
             Path admission) {
         return metaTaskSelectionEmitter(runtime, frameLocation, frameAccessor, taskTracker, writeTracker,
-                states, admission, java.util.OptionalLong::empty, null, null);
+                states, admission, java.util.OptionalLong::empty, null, null, null);
     }
 
     private static CoordinatorMetaTaskSelectionEmitter metaTaskSelectionEmitter(
@@ -936,12 +954,15 @@ public final class CoordinatorBootstrap {
             org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeTracker,
             java.util.function.Function<String, org.pangrova.query.lifecycle.QueryStateMachine> states,
             Path admission, java.util.function.Supplier<java.util.OptionalLong> maintenance,
-            MetaCatalogDeploymentProjection catalogs, org.pangrova.coordinator.transport.ShuffleTlsConfig tls) {
+            MetaCatalogDeploymentProjection catalogs, org.pangrova.coordinator.transport.ShuffleTlsConfig tls,
+            java.util.function.BiFunction<org.pangrova.connector.api.query.ConnectorQueryAuthority,
+                    org.pangrova.connector.api.metadata.SelectedTableRead,
+                    org.pangrova.coordinator.materialization.MaterializationReadPins.Pin> materializationPins) {
         return new CoordinatorMetaTaskSelectionEmitter(runtime,
                 new CoordinatorMetaOriginalSourceTaskRegistrar(frameLocation, frameAccessor, taskTracker, writeTracker),
                 new CoordinatorReadTaskApproval(taskTracker, writeTracker, states, new CoordinatorReadTaskWindows(
                         new TaskWindowObjects(frameLocation, frameAccessor), admission, taskTracker),
-                        maintenance, catalogs, tls));
+                        maintenance, catalogs, tls, materializationPins));
     }
 
     private void requireMetaSqlSessionConfiguration(MetaStartup meta) {

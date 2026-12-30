@@ -150,8 +150,20 @@ pub enum IcebergInputProvenance {
     GeneratedWrite([u8; 32]),
     OrdinaryFirstWrite([u8;32]),
     NativeMembership([u8; 32]),
+    /// The authenticated original root may only be delivered on an exact permitted pin.
+    NativeMembershipEvidence { digest:[u8;32], canonical:Vec<u8>, namespace:Box<crate::managed::format::NativeProofNamespace> },
+
 }
 
+impl IcebergInputProvenance {
+    pub fn selected_native(head:&crate::managed::format::IcebergHead, private_exact:bool)->Result<Self,CodecError>{
+        let a=head.accepted.as_ref().ok_or(CodecError::Inconsistent)?;
+        let f=crate::managed::format::ManagedFormat::Iceberg;
+        let digest=a.membership.commitment(&head.identity,f,a.fingerprint)?;
+        if !private_exact {return Ok(Self::NativeMembership(digest))}
+        Ok(Self::NativeMembershipEvidence{digest,namespace:Box::new(a.membership.proof_namespace.clone()),canonical:a.membership.observation(&head.identity,f,a.fingerprint)?})
+    }
+}
 impl IcebergInput {
     pub fn metadata_reference(&self) -> Result<Vec<u8>, CodecError> {
         let mut bytes = Vec::new();

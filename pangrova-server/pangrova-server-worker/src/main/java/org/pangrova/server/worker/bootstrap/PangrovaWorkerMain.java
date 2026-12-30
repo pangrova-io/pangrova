@@ -298,6 +298,7 @@ public final class PangrovaWorkerMain {
             bootstrap.installProductionCatalogRuntime();
         }
         WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap, lancePlanner, lanceFinalization);
+        installMaterializationReader(configuration, bootstrap);
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
         realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
         ossBlobReadAcceptance.ifPresent(verified -> bootstrap.installQualifiedOriginalOssBlobRead(
@@ -316,14 +317,40 @@ public final class PangrovaWorkerMain {
                         officialIndex.scalarRead().orElseThrow()), role));
     }
 
+    /** Dedicated original read-only Native proof namespace; no catalog or write-provider fallback. */
+    private static void installMaterializationReader(PangrovaConfiguration configuration, WorkerBootstrap bootstrap) {
+        if (configuration.toMap().keySet().stream().noneMatch(key -> key.startsWith("meta.native-proof-reader.storage."))) {
+            return;
+        }
+        if (!(bootstrap.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs)) {
+            throw new IllegalStateException("No original Native catalog runtime for materialization reads");
+        }
+        var root = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
+                org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.NATIVE_PROOF_READER);
+        var provider = org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(root.profile());
+        boolean retained = false;
+        try {
+            var archive = new org.pangrova.server.bootstrap.IcebergMembershipArchiveReader(
+                    root, provider, 64L * 1024 * 1024 * 1024);
+            bootstrap.installMaterializationReadRole(new WorkerMaterializationReadVerifier(catalogs, archive), provider);
+            retained = true;
+        } finally {
+            if (!retained) provider.close();
+        }
+    }
+
     static void installMembership(PangrovaConfiguration configuration, WorkerBootstrap bootstrap) {
         var membership = MetaDeploymentSettings.selectWorker(configuration).orElseThrow(
                 () -> new IllegalArgumentException("Worker requires meta.client.host"));
         Path ready = workerEnrollmentDirectory(configuration);
         validateInternalSecret(configuration.getString(WorkerOptions.INTERNAL_AUTH_SECRET));
+        var frameLocation = configuration.toMap().keySet().stream().anyMatch(key -> key.startsWith("meta.source-frame-provider.storage."))
+                ? org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
+                        org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER)
+                : null;
         bootstrap.configureMetaMembership(process -> {
             awaitWorkerEnrollment(ready, process.identity(), membership.leafSha256());
-            return new WorkerMetaMembership(membership, process);
+            return new WorkerMetaMembership(membership, process, frameLocation);
         });
         LOG.info("event=worker_membership_selected type=MetaServer workerId={}",
                 configuration.getString(WorkerOptions.WORKER_ID));

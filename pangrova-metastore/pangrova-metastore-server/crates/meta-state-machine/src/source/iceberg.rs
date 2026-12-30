@@ -967,7 +967,7 @@ pub(crate) fn read(
             names: Vec::new(),
         });
     }
-    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. }) {
+    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDataset { .. }) {
         // Only the names-only SQL projection is common across formats.
         let Some(names) = read.visible_names.as_mut() else {
             return Ok(None);
@@ -986,6 +986,14 @@ pub(crate) fn read(
         return Ok(Some(read));
     }
     match query {
+        ManagedIcebergCatalogQuery::PaimonPrivateDataset { namespace, table, owner, purpose } => {
+            let Some(schema) = super::table::declaration::private_dataset::authorized(
+                &mut selected, &descriptor, tenant, &privileges, namespace, table, &acl.direct_roles,
+                *purpose, owner, now,
+            )? else { return Ok(None); };
+            read.paimon_schema = Some(schema);
+            read.present = true;
+        }
         ManagedIcebergCatalogQuery::PaimonReader { request, revision, pin, purpose } => {
             let intent = request.as_ref();
             if intent.table.catalog != catalog || intent.table.tenant != tenant || intent.actor.principal != principal

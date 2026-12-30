@@ -21,6 +21,7 @@ pub struct IcebergWritePermit {
     pub stream: Option<crate::source::stream::commit::Commit>,
     pub generated: Option<Box<GeneratedAppend>>,
     pub proof: Option<WriteQualityProof>,
+    pub native_preparation_sha256: Option<Hash>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -126,6 +127,12 @@ impl IcebergWritePermit {
         if let Some(stream) = &self.stream {
             stream.append(out, self.commit_fingerprint)?;
         }
+        if let Some(preparation) = self.native_preparation_sha256 {
+            if self.stream.is_some() || self.generated.is_some() {
+                return Err(CodecError::Inconsistent);
+            }
+            digest(out, preparation)?;
+        }
         Ok(())
     }
 
@@ -160,6 +167,7 @@ impl IcebergWritePermit {
             } else {
                 None
             },
+            native_preparation_sha256: if tag == 18 { Some(hash(r)?) } else { None },
         })
     }
 }

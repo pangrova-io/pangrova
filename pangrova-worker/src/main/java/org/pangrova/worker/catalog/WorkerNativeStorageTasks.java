@@ -85,7 +85,9 @@ public final class WorkerNativeStorageTasks {
         }
         var request = submission.taskRequest();
         var materialization = submission.taskApproval().startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX);
-        if (!materialization && submission.taskApproval().startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
+        if (submission.taskApproval().startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            org.pangrova.protocol.catalog.MaterializationReaderTaskContract.require(request, submission.taskApproval());
+        } else if (!materialization && submission.taskApproval().startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
             IcebergReadTaskContract.requireQuality(request, submission.taskApproval());
         } else if (!materialization) {
             IcebergReadTaskContract.require(request, submission.taskApproval());

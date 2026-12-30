@@ -47,6 +47,7 @@ fn sample() -> (
             permit: Some(Box::new(IcebergWritePermit {
                 generated: None,
                 stream: None,
+                native_preparation_sha256: None,
                 owner: value.original_owner,
                 acceptance_sha256: value.accepted.acceptance_sha256,
                 authorization_revision: 2,

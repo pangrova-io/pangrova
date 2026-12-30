@@ -126,6 +126,8 @@ pub fn read_generation(
 ) -> io::Result<Option<Observation>> {
     query.validate().map_err(err)?;
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
+    if let Query::Dataset(s)=query {return apply::training::generated::read(&mut selected,s,certificate,route,now);}
+    if let Query::NativeIndexReader(s)=query{return apply::generation::native_reader::select(&mut selected,s,certificate,route,now,provider);}
     if let Query::Reader(s)=query {
         return apply::generation::reader::select(&mut selected,s,certificate,route,now,provider);
     }
@@ -175,7 +177,7 @@ pub fn read_generation(
         query
     };
     match query {
-        Query::Reader(_) | Query::AppendTarget { .. } => return Err(err("unresolved generated target")),
+        Query::NativeIndexReader(_) | Query::Dataset(_) | Query::Reader(_) | Query::AppendTarget { .. } => return Err(err("unresolved generated target")),
         Query::Multipart { .. } => {
             return super::apply::generation::multipart::read(
                 &mut selected,

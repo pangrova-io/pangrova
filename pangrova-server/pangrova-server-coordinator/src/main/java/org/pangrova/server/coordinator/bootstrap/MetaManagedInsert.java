@@ -278,6 +278,11 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                 || input.columns().stream().anyMatch(column -> !column.readable() || column.requiresMask())) {
             throw new SecurityException("Managed INSERT requires the exact unrestricted input");
         }
+        if (input.snapshot().ordinaryFirstWrite()) {
+            var role=privateRole.orElseThrow(() -> new SecurityException("First APPEND requires the original qualified Iceberg writer"));
+            role.requireQualified(descriptor,access.tenant());
+            role.requireDrafts();
+        }
         var binding = MetaIcebergOriginals.open(descriptor.properties(), secrets, access, input);
         var fields = input.columns().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
                 IcebergInputReader.Column::id, IcebergInputReader.Column::name));

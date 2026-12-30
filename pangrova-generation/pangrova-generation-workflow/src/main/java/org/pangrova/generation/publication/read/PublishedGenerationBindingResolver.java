@@ -51,6 +51,54 @@ public final class PublishedGenerationBindingResolver {
 
     private final GenerationJobStore store;
     private final ForegroundGeneratedReads foreground;
+    private ForegroundNativeIndexReads nativeIndexes;
+
+    /** Only the actual, independently enrolled query Reader may bind a published physical index. */
+    public interface ForegroundNativeIndexReads {
+        Optional<NativeIndexWindow> open(String tenant,LiveRead owner,String source,String snapshot,String artifact,String generation);
+    }
+
+    public synchronized void installNativeIndexReader(ForegroundNativeIndexReads reads) {
+        if (foreground==null || nativeIndexes!=null) throw new IllegalStateException("Different Native index authority already installed");
+        nativeIndexes=Objects.requireNonNull(reads);
+    }
+
+    public record NativeIndexWindow(GenerationManifest manifest,GenerationDispatchSpec dispatch,
+            Map<String,GenerationSplit> splits,List<GenerationOutput> outputs) {
+        public NativeIndexWindow {
+            splits=Map.copyOf(splits);outputs=List.copyOf(outputs);
+            if (!GenerationOutputTypeIds.VECTOR_INDEX.equals(manifest.artifactType()) || splits.isEmpty()
+                    || manifest.dependencySet().nativeSourceIdentity(manifest.sourceId(),manifest.sourceSnapshot()).isEmpty()
+                    || manifest.dependencySet().nativeGeneratedVectorIdentity(manifest.sourceId(),manifest.sourceSnapshot()).isPresent()
+                    || !manifest.jobId().equals(dispatch.jobId()) || !manifest.tenantId().equals(dispatch.tenantId())
+                    || outputs.size()!=manifest.objectCount()) throw new IllegalArgumentException("Invalid physical Native index original");
+        }
+        private boolean covers(List<DataSplit> selected){
+            if(selected.isEmpty() || selected.stream().anyMatch(s->!s.getSourceId().equals(manifest.sourceId())
+                || !s.getSourceSnapshot().equals(manifest.sourceSnapshot()))) return false;
+            selected.forEach(GenerationSourceSplitValidator::validateSplit);
+            var ids=splitIdentities(selected);if(ids.isEmpty())return false;
+            var members=new HashMap<String,GenerationSplit>();
+            for(var id:ids.orElseThrow().keySet())if(splits.containsKey(id))members.put(id,splits.get(id));
+            return matchesSourceRanges(members,ids.orElseThrow());
+        }
+        public ArtifactBinding originalBinding(){return template().binding();}
+        private ResolvedTemplate template(){
+            var t=loadWriteTemplate(dispatch);PublishedGenerationBindingValidator.validateWriteTemplate(manifest,t);
+            return new ResolvedTemplate(bindingTemplate(manifest,t),manifest.rowCount(),manifest.totalBytes(),dispatch.authorizationScope().definitionSnapshot());
+        }
+    }
+    public Optional<ResolvedTemplate> resolvePhysicalIndex(GenerationResolutionIntent intent,List<DataSplit> splits,Optional<LiveRead> reader){
+        if(foreground==null)return resolveTemplate(intent,splits);
+        if(nativeIndexes==null||reader.isEmpty()||!GenerationOutputTypeIds.VECTOR_INDEX.equals(intent.artifactType()))return Optional.empty();
+        var original=nativeIndexes.open(intent.tenantId(),reader.orElseThrow(),intent.sourceId(),intent.sourceSnapshot(),intent.artifactId(),intent.generation());
+        if(original.isEmpty())return Optional.empty();
+        var v=original.orElseThrow();PublishedGenerationBindingValidator.validateManifest(intent,v.manifest());
+        if(!intent.expectedDependencies().filter(v.manifest().dependencySet()::equals).isPresent()||!v.covers(splits)
+                || intent.coverage()==GenerationSourceCoverage.COMPLETE_GENERATION && v.splits().size()!=splits.size())return Optional.empty();
+        return Optional.of(v.template());
+    }
+
 
     /** A read of an existing SELECT's pair of durable holds; it conveys no build or Index capability. */
     @FunctionalInterface
@@ -322,8 +370,22 @@ public final class PublishedGenerationBindingResolver {
     /** Retains source pins for physical candidate hydration until the fenced execution anchor is gone. */
     public void retainSnapshotPinsForExecution(
             String tenantId, String executionId, List<OperatorBinding> bindings) {
+        retainSnapshotPinsForExecution(tenantId,executionId,bindings,Optional.empty());
+    }
+    public void retainSnapshotPinsForExecution(String tenantId,String executionId,List<OperatorBinding> bindings,Optional<LiveRead> live){
         requireText(tenantId, "tenantId");
         requireText(executionId, "executionId");
+        if(foreground!=null && nativeIndexes!=null){
+            for(var op:bindings)for(var artifact:op.getArtifactsList()){
+                if(isGenerated(artifact.getArtifactType()))continue;
+                var owner=live.orElseThrow();
+                if(!owner.anchor().executionId().equals(executionId)||!GenerationOutputTypeIds.VECTOR_INDEX.equals(artifact.getArtifactType()))throw Overlay.invalidOverlay();
+                var read=publicationRead(artifact);
+                var v=nativeIndexes.open(tenantId,owner,read.sourceId(),read.sourceSnapshot(),read.artifactId(),read.generation()).orElseThrow();
+                if(!v.template().binding().equals(artifact))throw Overlay.invalidOverlay();
+            }
+            return;
+        }
         if (foreground!=null && bindings.stream().flatMap(v->v.getArtifactsList().stream()).anyMatch(v->!isGenerated(v.getArtifactType()))) {
             throw new IllegalStateException("Index reads require their independent qualification");
         }
@@ -379,6 +441,19 @@ public final class PublishedGenerationBindingResolver {
         var taskSources = taskSplits.stream().map(splits -> matchingSourceObjects(template, splits)).toList();
         Set<String> windowSources = new HashSet<>();
         taskSources.forEach(windowSources::addAll);
+        if(foreground!=null && nativeIndexes!=null && isIndex(template.getArtifactType())){
+            var n=nativeIndexes.open(tenantId,liveAnchor.orElseThrow(),read.sourceId(),read.sourceSnapshot(),read.artifactId(),read.generation()).orElseThrow();
+            var expected=n.template().binding();
+            if(!publicationRead(expected).equals(read)|| !expected.equals(template))throw Overlay.invalidOverlay();
+            for(int i=0;i<taskSplits.size();i++){
+                var assigned=taskSplits.get(i).stream().filter(d->d.getSourceId().equals(n.manifest().sourceId())).toList();
+                if(!assigned.isEmpty()&&!n.covers(assigned))throw Overlay.invalidOverlay();
+                var ids=taskSources.get(i);
+                var outputs=n.outputs().stream().filter(o->o.scope()==GenerationOutputScope.GENERATION||ids.contains(o.sourceObjectId())).toList();
+                prepared.get(i).put(read,new PublishedInput(n.manifest(),outputs,ids,Optional.of(n.dispatch())));
+            }
+            return;
+        }
         if (foreground!=null) {
             if (!isGenerated(template.getArtifactType())) throw new IllegalStateException("Only held generated overlays are installed");
             var overlay=foreground.held(tenantId,liveAnchor.orElseThrow(),read);

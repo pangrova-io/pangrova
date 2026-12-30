@@ -244,6 +244,21 @@ public final class WorkerStorageRevisionScope {
         return sourceFileLocation(split, storage, ExactSourceReadContract.PAIMON_REVISION_PROFILE, tableRoot);
     }
 
+    /** The MRD table metadata may be opened only on the exact already selected local table route. */
+    public static ObjectLocation materializationReaderMetadata(DataSplit split, ObjectStoreExecutionBinding storage,
+            org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt receipt) {
+        var root = split.getIcebergExactTableRoot();
+        var route = sourceFileLocation(split, storage, ExactSourceReadContract.ICEBERG_REVISION_PROFILE, root);
+        var reference = receipt.revision();
+        var scheme = reference.provider().name().toLowerCase(java.util.Locale.ROOT);
+        org.pangrova.common.file.StorageObjectScope.object(scheme, root + "/metadata", receipt.uri());
+        route.requireRevisionPath(reference.provider(), reference);
+        if (!reference.matchesLocation(receipt.uri(), reference.sizeBytes())) {
+            throw new SecurityException("Materialization metadata differs from its exact admitted provider revision");
+        }
+        return route;
+    }
+
     static ObjectLocation icebergEqualityFileLocation(DataSplit split, ObjectStoreExecutionBinding storage) {
         NativeStorageScopeResolver.requireLocation(storage, split.getIcebergExactTableRoot());
         return sourceFileLocation(split, storage, ExactSourceReadContract.ICEBERG_REVISION_PROFILE,

@@ -209,6 +209,8 @@ pub(super) fn advance(
         if !selected.table_range::<SourceCell>(&prefix,1,|_,page|{held|=!page.rows.is_empty();Ok(())})? || held || selected.exhausted {
             return Err(PlanError::Denied)
         }
+        let datasets=meta_protocol::source::generation::dataset::Hold::by_job(g,&c.binding).map_err(err)?;
+        if !selected.table_range::<SourceCell>(&datasets,1,|_,page|{held|=!page.rows.is_empty();Ok(())})? || held || selected.exhausted {return Err(PlanError::Denied)}
         let progress = selected.source(lease::progress_key(g, &x.tenant, &x.job).map_err(err)?)?;
         let claimed = match progress {
             None => 0,

@@ -49,12 +49,20 @@ final class MetaGenerationReceipts {
 
     static Cohort reader(GenerationClient client, org.pangrova.metastore.client.GeneratedOverlayReader.Held held,
             Instant end, MetaCallDeadline wf) {
-        var original=MetaGenerationJobs.restore(held.original());
-        var ordered=GenerationClient.Work.firstStage(held.original());
-        var accepted=replay(ordered,original,false,rank->Optional.of(client.overlayReceipt(held,rank,end,wf)));
-        var cohort=summarize(original,ordered,accepted,held.publication().publishedAt()).orElseThrow();
-        if (!cohort.digest().equals(held.publication().reports())
-                || !cohort.selected().manifest().manifestSha256().equals(held.publication().manifest())) {
+        return generated(held.original(),held.publication(),rank->Optional.of(client.overlayReceipt(held,rank,end,wf)));
+    }
+    static Cohort dataset(GenerationClient client,org.pangrova.metastore.client.GeneratedDatasetReader.Held held,
+            Instant end,MetaCallDeadline wf) {
+        return generated(held.publication().original(),held.publication().publication(),rank->Optional.of(client.datasetReceipt(held,rank,end,wf)));
+    }
+    private static Cohort generated(GenerationClient.Submission submission,GenerationClient.Publication publication,
+            java.util.function.IntFunction<Optional<GenerationClient.Completion>> receipts) {
+        var original=MetaGenerationJobs.restore(submission);
+        var ordered=GenerationClient.Work.firstStage(submission);
+        var accepted=replay(ordered,original,false,receipts);
+        var cohort=summarize(original,ordered,accepted,publication.publishedAt()).orElseThrow();
+        if (!cohort.digest().equals(publication.reports())
+                || !cohort.selected().manifest().manifestSha256().equals(publication.manifest())) {
             throw new IllegalStateException("Native reader receipt differs from the sealed generated source");
         }
         return cohort;

@@ -21,8 +21,13 @@ import java.util.function.Function;
 
 /** Stage selection for the dedicated Meta host. An unbound table cannot be resolved by a live name. */
 record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
-        MetaIcebergStageSplits iceberg, Function<String, QueryStateMachine> states)
-        implements StageSplitSource {
+        MetaIcebergStageSplits iceberg, Function<String, QueryStateMachine> states,
+        Optional<MetaIcebergNativeMembership> nativeMembership) implements StageSplitSource {
+    MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs, MetaIcebergStageSplits iceberg,
+            Function<String, QueryStateMachine> states) {
+        this(catalogs, iceberg, states, Optional.empty());
+    }
+
     @Override
     public List<QuerySplit> fetchAndFilterSplits(PlanFragment fragment, List<SplitSourceDescriptor> sources,
             Map<String, Long> snapshotOverrides, QuerySession session, FileGranularity fileGranularity) {
@@ -84,6 +89,25 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
             var manual = MetaQualityRead.current(state, states);
             var counted = requireSelection(session.sourceSnapshots(), selected.name(), selected.snapshot(),
                     manual.map(plan -> plan.request()));
+            if (selected.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context context) {
+                if (!context.queryId().equals(session.queryId()) || manual.isPresent() || counted.isPresent()
+                        || source.stableRowId()
+                        || source.constraint() == org.pangrova.connector.api.metadata.Constraint.NONE
+                        || !source.tableColumns().equals(source.readBinding().orElseThrow()
+                                .declaration().requireExactDeclaration().columns())) {
+                    throw new SecurityException("Changed original private materialization stage");
+                }
+                var prepared = context.plan(selected, nativeMembership.orElseThrow(
+                        () -> new SecurityException("Missing qualified read-only native proof archive")));
+                var roster = prepared.stream().map(QuerySplit::data).toList();
+                return new SelectedSplit(prepared, raw -> {
+                    if (states.apply(session.queryId()) != state || owner.isClosed() || raw.length == 0) {
+                        throw new SecurityException("Private materialization lost its original query");
+                    }
+                    state.bindSelectedReadPlan(owner, new MetaMaterializationReadEvidence(selected, context,
+                            Sha256Digests.sha256Hex(raw), roster));
+                });
+            }
             if (org.pangrova.connector.api.enums.ConnectorFormat.PAIMON.formatName()
                     .equals(selected.identity().format())) {
                 var binding = source.readBinding().orElseThrow();

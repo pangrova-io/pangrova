@@ -424,6 +424,28 @@ impl ManagedFormatIdentity {
         format: ManagedFormat,
         catalog: &CatalogDescriptor,
     ) -> Result<(), CodecError> {
+        self.require_catalog_use(format, catalog, DeploymentUse::Serving)
+    }
+
+    /// Original retained-only deployment, not an ordinary table, SQL reader, or native writer grant.
+    /// The current and immutable original revision must agree, including native owner and config receipt.
+    pub fn require_private_paimon_projection(
+        &self,
+        current: &CatalogDescriptor,
+        history: &CatalogDescriptor,
+    ) -> Result<(), CodecError> {
+        if current != history {
+            return Err(CodecError::Inconsistent);
+        }
+        self.require_catalog_use(ManagedFormat::Paimon, current, DeploymentUse::PrivateRetainedMetadata)
+    }
+
+    fn require_catalog_use(
+        &self,
+        format: ManagedFormat,
+        catalog: &CatalogDescriptor,
+        required: DeploymentUse,
+    ) -> Result<(), CodecError> {
         self.append(&mut Vec::new())?;
         catalog.commitment()?;
         if catalog.name != self.table.catalog
@@ -432,7 +454,7 @@ impl ManagedFormatIdentity {
             || catalog.catalog_type != CatalogType::Connector
             || catalog.provider != format.connector()
             || catalog.state != CatalogState::Active
-            || catalog.deployment_use != DeploymentUse::Serving
+            || catalog.deployment_use != required
             || !catalog.allowed_tenants.is_empty()
                 && !catalog.allowed_tenants.contains(&self.table.tenant)
         {
@@ -710,6 +732,15 @@ impl FormatMembership {
         };
         v.append(&mut Vec::new(), identity, format, fingerprint)?;
         Ok(v)
+    }
+    /// Canonical existing membership record, for a private exact native read cut only.
+    /// No object bytes or credentials are stored; the root pins one immutable delivery.
+    pub fn observation(&self, identity:&ManagedFormatIdentity, format:ManagedFormat, fingerprint:Hash)
+        ->Result<Vec<u8>,CodecError>{
+        let mut bytes=Vec::new();
+        self.append(&mut bytes,identity,format,fingerprint)?;
+        if bytes.len()>32*1024{return Err(CodecError::Bounds)}
+        Ok(bytes)
     }
     pub fn commitment(
         &self,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A foreground refresh freezes the original SQL admission and source heads.
 //! Only the native commit transaction can turn the reservation into a generation.
+pub(in crate::source) mod native;
 use super::*;
 use meta_protocol::{
     command::InstantValue,
@@ -383,7 +384,7 @@ impl Transition<'_> {
     }
 }
 
-fn reserved(namespace: &str, table: &str) -> bool {
+pub(in crate::source) fn reserved(namespace: &str, table: &str) -> bool {
     namespace.eq_ignore_ascii_case(CANDIDATE_SCHEMA)
         || table.to_ascii_lowercase().starts_with(CANDIDATE_PREFIX)
         || table.to_ascii_lowercase().starts_with("__pg_dt_")
@@ -502,6 +503,7 @@ pub(super) fn publish(
     }
     let declaration = active(selected, &refresh.seed(), cmd.observed_at)?;
     let schedule = super::materialization::schedule(selected, &declaration)?;
+    let native_changes = native::plan_publication(selected, &refresh, permit, cmd, output, applied, provider)?;
     let references = plan.references()?;
     let original = |raw: &[u8]| ImmutableObjectRef::decode(raw, 1024 * 1024).map_err(err);
     let mut next = declaration.clone();
@@ -533,7 +535,7 @@ pub(super) fn publish(
         proposal: original(&references.canonical_proposal_ref)?,
     };
     let revision = applied.index;
-    let mut changes = Vec::new();
+    let mut changes = native_changes;
     if let Some(schedule) = schedule {
         let request = &capture.refresh.request;
         let Some(admission) = selected.admission(request.owner.execution_id.as_bytes())? else {

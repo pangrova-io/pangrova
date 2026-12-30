@@ -41,6 +41,17 @@ class IcebergMembershipStreamTest {
                     policySha,policy,"99".repeat(32));
             String bodySha = Sha256Digests.sha256Hex(bytes.toByteArray());
             var expected=new IcebergMembershipStream.Original(h,ns,rev,bodySha);
+            var pinned = new IcebergMembershipStream.SnapshotArchive(scope, stable, fp, h.snapshot(),
+                    h.membershipSha256(), h.count(), ns, rev, bodySha);
+            assertThat(IcebergMembershipStream.find(pinned, rev, a.uri(),
+                    new ByteArrayInputStream(bytes.toByteArray()), () -> {})).contains(a);
+            var another = new IcebergMembershipStream.SnapshotArchive(scope, stable, fp, h.snapshot() + 1,
+                    h.membershipSha256(), h.count(), ns, rev, bodySha);
+            assertThatThrownBy(() -> IcebergMembershipStream.find(another, rev, a.uri(),
+                    new ByteArrayInputStream(bytes.toByteArray()), () -> {})).isInstanceOf(SecurityException.class);
+            byte[] truncated = java.util.Arrays.copyOf(bytes.toByteArray(), bytes.size() - 1);
+            assertThatThrownBy(() -> IcebergMembershipStream.find(pinned, rev, a.uri(),
+                    new ByteArrayInputStream(truncated), () -> {})).isInstanceOf(IOException.class);
             var wrongPrefix = new ExactObjectRevision(provider,rev.scopeSha256(),"other/"+key,"archive-v1",bytes.size());
             assertThatThrownBy(()->new IcebergMembershipStream.Original(h,ns,wrongPrefix,bodySha))
                     .isInstanceOf(IllegalArgumentException.class);

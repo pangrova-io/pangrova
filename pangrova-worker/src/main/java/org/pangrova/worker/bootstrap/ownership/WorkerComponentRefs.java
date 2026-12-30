@@ -119,6 +119,34 @@ public final class WorkerComponentRefs {
     private NativeMetricsPublisher nativeMetricsPublisher;
     private org.pangrova.observability.sdk.metrics.WorkerMetrics workerMetrics;
     private ShuffleBufferManager shuffleBufferManager;
+    public record MaterializationReadRole(
+            org.pangrova.worker.task.admission.MaterializationReadVerifier verifier, AutoCloseable provider) {
+        public MaterializationReadRole {
+            java.util.Objects.requireNonNull(verifier);
+            java.util.Objects.requireNonNull(provider);
+        }
+    }
+
+    private java.util.Optional<MaterializationReadRole> materializationReadRole = java.util.Optional.empty();
+
+    public synchronized void installMaterializationReadRole(MaterializationReadRole role) {
+        if (materializationReadRole.isPresent()) throw new IllegalStateException("Native materialization role already installed");
+        materializationReadRole = java.util.Optional.of(java.util.Objects.requireNonNull(role));
+    }
+
+    public synchronized java.util.Optional<MaterializationReadRole> materializationReadRole() {
+        return materializationReadRole;
+    }
+
+    public synchronized void closeMaterializationReadRole() {
+        var role = materializationReadRole;
+        materializationReadRole = java.util.Optional.empty();
+        if (role.isPresent()) {
+            try { role.orElseThrow().provider().close(); }
+            catch (Exception failure) { throw new IllegalStateException("Cannot close original Native proof reader", failure); }
+        }
+    }
+
     private AutoCloseable cdcConsumer;
     private final List<WorkerExecutedTaskBackend> workerExecutedTaskBackends = new ArrayList<>();
     private volatile int resultServerPort = -1;

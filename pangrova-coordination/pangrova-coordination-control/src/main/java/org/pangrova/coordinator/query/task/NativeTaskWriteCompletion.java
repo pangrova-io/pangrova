@@ -129,8 +129,12 @@ final class NativeTaskWriteCompletion {
                     || !report.taskId().equals(expected.taskRequest().getAttempt().getTaskId())) {
                 throw new SecurityException("Managed INSERT lacks its elected original output");
             }
-            writeCommitTracker.managedApproval(queryId, state)
-                    .requireIssuedReceipt(expected.taskRequest(), result.commitMetadata());
+            var approved = writeCommitTracker.managedApproval(queryId, state);
+            if (approved instanceof ManagedInsertAuthority.BlobGenesisApproval genesis) {
+                genesis.requireReleased(expected.taskRequest(), report, result.commitMetadata());
+            } else {
+                approved.requireIssuedReceipt(expected.taskRequest(), result.commitMetadata());
+            }
             return;
         }
         var runtime = originalSdkWrites;
@@ -327,7 +331,7 @@ final class NativeTaskWriteCompletion {
         var boundHandle = DefaultWriteCommitReconciler.decodeExactHandle(
                 intent, writeState.outputHandle().targetTable().orElseThrow(),
                 connectorCatalog);
-        if (approval instanceof ManagedInsertAuthority.OriginalSdk
+        if (approval != null && approval.ordinaryFirstIceberg() || approval instanceof ManagedInsertAuthority.OriginalSdk
                 || approval instanceof ManagedInsertAuthority.LanceApproval) {
             if (!(publication instanceof ManagedWriteJournal.Original original)
                     || owner == null || intent.copyFile() != null || intent.cdcSource() != null
@@ -406,6 +410,16 @@ final class NativeTaskWriteCompletion {
                             throw new SecurityException("Stage write requires its parent publication authority");
                         }
                         return java.util.Objects.requireNonNull(gateOwner.authorizeStage(anchor, intent, table, child));
+                    }
+                    if (approval != null && approval.maintenanceStatementAuthority().isPresent()) {
+                        var authority = writeCommitTracker.requireStatementAuthority(queryId, writeState);
+                        if (!(managed instanceof ManagedWriteQualityGate.Materialization gateOwner)
+                                || approval.maintenanceStatementAuthority().orElseThrow() != authority) {
+                            throw new SecurityException("Scheduled write lacks its original refresh authority");
+                        }
+                        return java.util.Objects.requireNonNull(gateOwner.authorizeScheduledMaterialization(anchor,
+                                authority, intent, table, () -> writeState.qualityRows(anchor, intent.fragments()),
+                                approval, () -> writeCommitFencer.currentAnchor(queryId)));
                     }
                     var admission = writeCommitTracker.requireAdmission(queryId, writeState);
                     return java.util.Objects.requireNonNull(managed.authorize(anchor, admission, intent, table,
