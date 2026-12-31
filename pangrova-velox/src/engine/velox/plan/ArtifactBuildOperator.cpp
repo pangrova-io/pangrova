@@ -1023,7 +1023,6 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
   leases.reserve(config_.input_objects.size());
   input_paths.reserve(config_.input_objects.size());
   uint64_t downloaded_bytes = 0;
-  OperatorMemoryResource cacheScratch(operatorCtx_->pool());
   const auto& authority = config_.output.storage_authority();
   VELOX_USER_CHECK(config_.output.has_storage_authority() &&
       config_.output.staging_uri() == authority.root_uri() &&
@@ -1043,14 +1042,20 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
     auto materialized =
         resource::ImmutableArtifactCache::instance().materialize(input,
             remaining, config_.task.read_budget, config_.task.storage_binding, serializedAuthority,
-            [this] { return taskStopped(); }, &cacheScratch);
+            [this] { return taskStopped(); }, &input_memory_);
     downloaded_bytes += materialized.downloaded_bytes;
     input_paths.push_back(materialized.local_path);
     leases.push_back(std::move(materialized));
   }
 
   const auto output_path = (scratch.path() / "merged.stats").string();
-  text::bm25::Bm25CorpusStats::mergeSortedShards(input_paths, output_path);
+  const auto checkpoint = [this] {
+    VELOX_USER_CHECK(!taskStopped(), "Artifact statistics reduction cancelled");
+  };
+  const auto output_grant = std::min(config_.task.max_spill_bytes,
+                                     config_.task.max_object_store_write_bytes);
+  text::bm25::Bm25CorpusStats::mergeSortedShards(
+      input_paths, output_path, input_memory_, output_grant, checkpoint);
   const uint64_t output_bytes = std::filesystem::file_size(output_path);
   VELOX_USER_CHECK_LE(output_bytes, config_.task.max_spill_bytes,
                       "Artifact statistics output exceeds spill grant");
@@ -1059,9 +1064,10 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
       "Artifact statistics output exceeds object-store write grant");
   const bool final = config_.kind == ArtifactBuildKind::BM25_FINALIZE;
   const std::string role = final ? "BM25_CORPUS_STATS" : "BM25_STATS_SHARD";
-  const auto stored = writeBuildArtifact(output_path, role);
   const uint64_t documents =
       text::bm25::Bm25CorpusStats::documentCountFromDisk(output_path);
+  checkpoint();
+  const auto stored = writeBuildArtifact(output_path, role);
 
   protocol::v2::ArtifactWorkReport report;
   report.set_job_id(config_.task.job_id);
@@ -1078,8 +1084,7 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
   const auto elapsed = std::chrono::steady_clock::now() - started;
   report.mutable_usage()->set_cpu_nanos(
       std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-  report.mutable_usage()->set_peak_native_memory_bytes(
-      config_.input_objects.size() * sizeof(protocol::v2::ArtifactObject));
+  report.mutable_usage()->set_peak_native_memory_bytes(input_memory_.peakBytes());
   report.mutable_usage()->set_spill_bytes(output_bytes);
   report.mutable_usage()->set_object_store_read_bytes(downloaded_bytes);
   report.mutable_usage()->set_object_store_write_bytes(output_bytes);

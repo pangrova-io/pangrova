@@ -4,6 +4,7 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.lance.LanceScalarHistoryRows;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
@@ -74,6 +75,44 @@ public final class PackagedLanceS3Publication {
             exactRead(wire, first.manifest(), before);
             verify(wire, second, directory.resolve("second"), List.of(17, 31, 89, 131, 211, 17, 401, 601));
             verify(wire, first, directory.resolve("history"), rows);
+
+            processes.command("INSERT OVERWRITE lake.db.docs VALUES (99)", PROTOCOL);
+            var replaced = PublishedOssVersions.read(processes);
+            PublishedOssVersions.sameTable(second, replaced);
+            assertThat(replaced.reference().version()).isEqualTo(3);
+            assertThat(first.reference().acceptedOriginRevision()).isOne();
+            assertThat(replaced.reference().acceptedOriginRevision()).isEqualTo(first.reference().acceptedOriginRevision());
+            assertThat(List.of(first.reference().membershipId(), second.reference().membershipId(),
+                    replaced.reference().membershipId())).doesNotHaveDuplicates();
+            assertThat(List.of(first.manifest(), second.manifest(), replaced.manifest())).doesNotHaveDuplicates();
+            assertThat(wire.requests().stream().filter(request -> request.method().equals("PUT")))
+                    .noneMatch(request -> request.path().contains("/_versions/"));
+            verify(wire, replaced, directory.resolve("replacement"), List.of(99));
+            verify(wire, second, directory.resolve("retained-append"), List.of(17, 31, 89, 131, 211, 17, 401, 601));
+            verify(wire, first, directory.resolve("retained-create"), rows);
+
+            // Read through the actual authenticated JDBC session, not the SDK or a journal projection.
+            try (var connection = processes.openJdbc(); var query = connection.createStatement()) {
+                requireIds(query, 1, 17, 31, 89, 131);
+                requireIds(query, 2, 17, 17, 31, 89, 131, 211, 401, 601);
+                requireIds(query, 3, 99);
+                try (var head = query.executeQuery("SELECT id FROM lake.db.docs ORDER BY id")) {
+                    LanceScalarHistoryRows.requireJdbcInt(head, 99);
+                }
+                requireIds(query, 1, 17, 31, 89, 131);
+            }
+            var current = PublishedOssVersions.read(processes);
+            PublishedOssVersions.sameTable(replaced, current);
+            assertThat(current.reference().version()).isEqualTo(3);
+            assertThat(current.reference().membershipId()).isEqualTo(replaced.reference().membershipId());
+            assertThat(current.manifest()).isEqualTo(replaced.manifest());
+        }
+    }
+
+    private static void requireIds(java.sql.Statement query, long version, long... expected) throws java.sql.SQLException {
+        if (version < 1) throw new IllegalArgumentException("Explicit positive version required");
+        try (var rows = query.executeQuery("SELECT id FROM lake.db.docs FOR VERSION AS OF " + version + " ORDER BY id")) {
+            LanceScalarHistoryRows.requireJdbcInt(rows, expected);
         }
     }
 

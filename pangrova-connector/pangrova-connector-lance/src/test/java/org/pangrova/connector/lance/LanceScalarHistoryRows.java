@@ -18,10 +18,18 @@ public final class LanceScalarHistoryRows {
     private LanceScalarHistoryRows() {}
 
     public static void requireJdbc(ResultSet result, long... expected) throws SQLException {
+        requireJdbc(result, Types.BIGINT, expected);
+    }
+
+    public static void requireJdbcInt(ResultSet result, long... expected) throws SQLException {
+        requireJdbc(result, Types.INTEGER, expected);
+    }
+
+    private static void requireJdbc(ResultSet result, int columnType, long[] expected) throws SQLException {
         var schema = result.getMetaData();
         if (schema.getColumnCount() != 1 || !"id".equalsIgnoreCase(schema.getColumnLabel(1))
-                || schema.getColumnType(1) != Types.BIGINT) {
-            throw new AssertionError("Expected only the signed BIGINT id projection");
+                || schema.getColumnType(1) != columnType) {
+            throw new AssertionError("Expected only the signed id projection of JDBC type " + columnType);
         }
         int seen = 0;
         while (result.next()) {

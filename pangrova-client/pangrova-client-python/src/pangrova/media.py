@@ -37,8 +37,11 @@ def _window(client: Client, catalog: str, selection: tuple, offset: int, length:
                 raise ProtocolError("Unexpected Blob window result shape")
             if batch.num_rows:
                 row = tuple(batch.column(i)[0].as_py() for i in range(4))
-    if row is None:
-        raise ProtocolError("Missing Blob window result")
+        if row is None:
+            raise ProtocolError("Missing Blob window result")
+        # FINISHED is not physical drain. Reusing a single SQL slot for the next range
+        # must wait on this execution's terminal receipt, never submit the read again.
+        batches._require_drained()
     absent, size, encoded, digest = row
     if type(digest) is not str or not re.fullmatch("[0-9a-f]{64}", digest):
         raise ProtocolError("Missing exact Blob manifest identity")

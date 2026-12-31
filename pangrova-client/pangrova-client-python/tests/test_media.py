@@ -1,12 +1,15 @@
 """Exact Flight page decoding and seekable media selection."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import io
 import unittest
+from time import monotonic
 
 import pyarrow as pa
 
 from pangrova import Client, ProtocolError
+from pangrova.client import QueryBatchStream
+from pangrova.models import QueryStatus
 
 
 def batch(size=8, encoded="", digest="a" * 64):
@@ -18,6 +21,8 @@ class Pages:
     def __init__(self, *responses):
         self.requests = []
         self.responses = iter(responses)
+        self.waits = []
+        self.fail_drain = False
 
     @contextmanager
     def submit(self, sql, parameters):
@@ -25,7 +30,25 @@ class Pages:
         yield self
 
     def batches(self):
-        return nullcontext(next(self.responses))
+        class ArrowRows:
+            schema = None
+
+            def __init__(self, response):
+                self.rows = iter(response)
+
+            def __next__(self):
+                return next(self.rows)
+
+            def close(self):
+                pass
+
+        return QueryBatchStream(self, ArrowRows(next(self.responses)), monotonic() + 30, None)
+
+    def _wait_deadline(self, target, deadline):
+        self.waits.append((len(self.requests), target))
+        if target == "DRAINED" and self.fail_drain:
+            raise TimeoutError("original read did not drain")
+        return QueryStatus(str(len(self.requests)), "FINISHED", "STREAM", drained=target == "DRAINED")
 
     def ref(self, row=0):
         return Client.media_ref(self, ('a"b', 'default'), 'records', "payload", version=2, row_id=row)
@@ -40,6 +63,17 @@ class MediaTest(unittest.TestCase):
         self.assertEqual(len(pages.requests), 2)
         self.assertEqual(pages.requests[1], ('CALL "a""b".read_blob(?, ?, ?, ?, ?, ?)',
                                              ("default.records", "payload", 2, 1, 0, 0)))
+
+    def test_explicit_empty_range_waits_for_its_own_drain_without_resubmitting(self):
+        pages = Pages([batch()], [batch()], [batch()])
+        ref = pages.ref()
+        self.assertEqual(ref.read_at(ref.size, 0), b"")
+        pages.fail_drain = True
+        with self.assertRaisesRegex(TimeoutError, "original read did not drain"):
+            ref.read_at(1, 0)
+        self.assertEqual([args[-2:] for _, args in pages.requests], [(0, 0), (8, 0), (1, 0)])
+        self.assertEqual(pages.waits, [(i, target) for i in range(1, 4)
+                                       for target in ("TERMINAL", "DRAINED")])
 
     def test_mismatched_pages_never_advance_or_mutate_the_buffer(self):
         for malformed in ([], [batch(encoded="YWI=")] * 2, [batch(encoded="YQ==")],

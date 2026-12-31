@@ -15,6 +15,7 @@
 
 #include "TestTempDirectory.h"
 #include "engine/resource/OwnerMemoryResource.h"
+#include "engine/velox/plan/ArtifactInputMemory.h"
 #include "indexing/text/bm25/Bm25CorpusStats.h"
 #include "indexing/text/bm25/Bm25Segment.h"
 
@@ -107,6 +108,37 @@ TEST(Bm25CorpusReductionTest, RetainedAndNewShardsExactlyMatchFreshCorpusWithinG
       {file("retained"), file("added")}, file("memory-denied"), bounded, grant, [] {}),
       std::bad_alloc);
   EXPECT_EQ(bounded.live(), 0);
+}
+
+TEST(Bm25CorpusReductionTest, TaskMemoryIsSharedAcrossMultiLevelCorpusReduction) {
+  pangrova::test::TestTempDirectory directory;
+  const auto path = [&](const char* name) { return (directory.path() / name).string(); };
+  Bm25CorpusStats::writeShard(path("a"), 1, 1, {{"a", 1}});
+  Bm25CorpusStats::writeShard(path("b"), 2, 2, {{"b", 2}});
+  Bm25CorpusStats::writeShard(path("c"), 1, 2, {{"a", 1}, {"c", 1}});
+  Bm25CorpusStats::writeShard(path("oracle"), 4, 5, {{"a", 2}, {"b", 2}, {"c", 1}});
+  const auto grant = std::filesystem::file_size(path("oracle"));
+  ReductionOwner pool;
+  pangrova::velox::ArtifactInputMemory task(pool, 128 * 1024);
+  const auto run = [&](const std::vector<std::string>& inputs, const char* output) {
+    Bm25CorpusStats::mergeSortedShards(inputs, path(output), task, grant, [] {});
+    EXPECT_EQ(task.liveBytes(), 0);
+    EXPECT_EQ(pool.live(), 0);
+  };
+  run({path("a"), path("b")}, "ab");
+  run({path("ab"), path("c")}, "final");
+  EXPECT_EQ(fileBytes(path("final")), fileBytes(path("oracle")));
+  EXPECT_EQ(task.peakBytes(), pool.peak());
+
+  // A concurrent allocation by the same operator counts against the reducer's grant.
+  const auto reserve = task.availableBytes() - 1;
+  auto* held = task.allocate(reserve, alignof(std::max_align_t));
+  EXPECT_THROW(Bm25CorpusStats::mergeSortedShards({path("ab"), path("c")},
+      path("underfunded"), task, grant, [] {}), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(path("underfunded")));
+  EXPECT_EQ(task.liveBytes(), reserve);
+  task.deallocate(held, reserve, alignof(std::max_align_t));
+  EXPECT_EQ(pool.live(), 0);
 }
 
 TEST(Bm25CorpusReductionTest, StreamsSparseIndexesAndRetainsNoVocabularySizedAllocation) {
