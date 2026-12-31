@@ -10,6 +10,10 @@ import lance
 import pyarrow as pa
 
 
+ORIGINAL_SCHEMA = pa.schema([pa.field("id", pa.int64(), nullable=True)])
+ORIGINAL_ROWS = {1: [7], 2: [7, 9]}
+
+
 def read_rows(root, selected):
     return lance.dataset(root, version=selected).to_table(columns=["id"])["id"].to_pylist()
 
@@ -49,12 +53,18 @@ def verify_snapshot(root, selected, snapshot, originals, schema):
         assert (root / path).read_bytes() == base64.b64decode(originals[path], validate=True)
     ds = lance.dataset(root, version=selected)
     assert ds.version == selected and ds.schema.equals(schema, check_metadata=True)
+    # A receipt describes its own bytes. It is not the independent source
+    # of the scalar type and values promised by this historical fixture.
+    assert ds.schema.equals(ORIGINAL_SCHEMA, check_metadata=True), "expected original BIGINT id schema"
     data = ["data/" + file.path for frag in ds.get_fragments() for file in frag.data_files()]
     assert len(data) == len(set(data))
     assert snapshot["manifest"] == manifest(selected)
     assert set(data) | {snapshot["manifest"]} == members
-    assert ds.count_rows() == len(snapshot["rows"])
-    assert ds.to_table(columns=["id"])["id"].to_pylist() == snapshot["rows"]
+    expected_rows = ORIGINAL_ROWS[selected]
+    assert all(type(value) is int for value in snapshot["rows"]) and snapshot["rows"] == expected_rows, \
+        "unexpected original id rows in snapshot description"
+    assert ds.count_rows() == len(expected_rows)
+    assert ds.to_table(columns=["id"])["id"].to_pylist() == expected_rows, "unexpected original SDK id rows"
 
 
 def verify(fixture, restored):
