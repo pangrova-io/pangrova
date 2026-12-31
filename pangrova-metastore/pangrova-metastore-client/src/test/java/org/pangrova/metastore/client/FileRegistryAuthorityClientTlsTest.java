@@ -623,7 +623,7 @@ final class FileRegistryAuthorityClientTlsTest {
             assertFalse(body.hasRemaining());
             assertEquals(1, f.service.mutations.get());
             assertEquals(1, f.service.resolutions.get());
-            assertEquals(request.getOperationId(), f.service.lastResolve.getOperationId());
+            assertEquals(request.getOperationId(), f.service.lastResolve.getOriginal().getOperationId());
         }
     }
 

@@ -243,7 +243,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 68 -> history(false, true);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
-                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74, 77, 78, 90 -> files(command);
+                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74, 77, 78, 91 -> files(command);
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
@@ -385,7 +385,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
                         || !current.observation().authorized()) throw new IOException("Source table is not authorized");
                 var catalog = current.observation().findCatalog(catalogName).orElseThrow();
-                if (command == 90) {
+                if (command == 91) {
                     var inc=requests.readUTF();var revision=requests.readLong();var uuid=java.util.UUID.fromString(requests.readUTF());
                     var head=requests.readLong();var snap=requests.readLong();
                     if (!catalog.incarnation().equals(inc)||catalog.revision()!=revision)

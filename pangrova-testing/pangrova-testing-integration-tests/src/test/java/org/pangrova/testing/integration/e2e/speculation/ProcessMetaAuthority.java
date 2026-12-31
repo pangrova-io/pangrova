@@ -392,7 +392,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
     /** Exact physical receipt from an independently enrolled process; missing, denied and expired are never materialized. */
     synchronized org.pangrova.metastore.client.RetainedIcebergOriginalRead retainedIcebergOriginal(String coordinator,
             SourceCatalogDeployment deployment,String schema,String table,java.util.UUID uuid,long head,long snapshot)throws IOException{
-        commands.write(90);
+        commands.write(91);
         for(var field:List.of(coordinator,ProcessSecurityAuthority.USER,ProcessSecurityAuthority.TENANT,deployment.catalog(),
                 schema,table,deployment.incarnation()))commands.writeUTF(field);
         commands.writeLong(deployment.revision());commands.writeUTF(uuid.toString());commands.writeLong(head);commands.writeLong(snapshot);
