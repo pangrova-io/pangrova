@@ -76,13 +76,7 @@
                         <goals><goal>test-jar</goal></goals>
                         <configuration>
                             <includes>
-                                <include>org/pangrova/connector/lance/LanceManagedSourceTestExecution*.class</include>
-                                <include>org/pangrova/connector/lance/LanceManagedSourceFixture*.class</include>
-                                <include>org/pangrova/connector/lance/LanceCatalogTestDatabase*.class</include>
                                 <include>org/pangrova/connector/lance/LanceFixtureSchema*.class</include>
-                                <include>org/pangrova/connector/lance/LanceNativeSdkFixture*.class</include>
-                                <include>org/pangrova/connector/lance/LanceSdkPreparationActor*.class</include>
-                                <include>org/pangrova/connector/lance/LancePgSdkTestInputs*.class</include>
                                 <include>org/pangrova/connector/lance/LanceScalarHistoryRows.class</include>
                                 <include>org/pangrova/connector/lance/LanceHistoricalReadFixture*.class</include>
                                 <include>org/pangrova/connector/lance/LanceHistoricalReadTestData*.class</include>

@@ -57,7 +57,7 @@ class LanceRealtimeMergeTargetTest {
                 });
         var metadata = new LanceMetadata("events", "s3://bucket/warehouse",
                 LanceRealtimeMergeTargetTest::withoutMergeAuthority, Optional.of(control));
-        var session = LanceSplitManagerTest.session("tenant");
+        var session = LanceTestSessions.session("tenant");
         var original = selected(true, SCOPE);
         var target = LanceMetadata.realtimeSuccessor(original, original.reference(), 1);
         var merged = LanceCatalogStore.decode(target.target());
@@ -79,7 +79,7 @@ class LanceRealtimeMergeTargetTest {
     void missingWorkersCannotHideAnUnsupportedTarget() {
         var metadata = new LanceMetadata("events", "s3://bucket/warehouse",
                 LanceRealtimeMergeTargetTest::withoutMergeAuthority, Optional.empty());
-        var session = LanceSplitManagerTest.session("tenant");
+        var session = LanceTestSessions.session("tenant");
         var original = selected(true, SCOPE);
         var merged = LanceCatalogStore.decode(LanceMetadata.realtimeSuccessor(
                 original, original.reference(), 1).target());
@@ -106,7 +106,7 @@ class LanceRealtimeMergeTargetTest {
                 base, 1)).isInstanceOf(IllegalArgumentException.class);
         var metadata = new LanceMetadata("events", "s3://bucket/warehouse",
                 () -> { throw new AssertionError("Unauthenticated source lookup"); }, Optional.empty());
-        assertThatThrownBy(() -> metadata.realtimeMergeTarget(LanceSplitManagerTest.session("other"),
+        assertThatThrownBy(() -> metadata.realtimeMergeTarget(LanceTestSessions.session("other"),
                 new SourceTableKey("tenant", NAME), base, 1)).isInstanceOf(SecurityException.class);
     }
 

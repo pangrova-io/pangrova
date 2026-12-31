@@ -38,7 +38,7 @@ class LanceCompactionCandidateTest {
         var current = table(S3, 4, 2, Map.of());
         var observed = new AtomicInteger();
         var metadata = metadata(S3, current, 2, observed);
-        var session = LanceSplitManagerTest.session("tenant");
+        var session = LanceTestSessions.session("tenant");
 
         assertThat(metadata.requiresQualifiedWorkerCompaction(session, current)).isTrue();
         assertThat(metadata.compactionTargetIdentity(session, current)).isEqualTo(current.tableIdentity());
@@ -55,7 +55,7 @@ class LanceCompactionCandidateTest {
     void absentOrOversizedClosureDoesNotAdvertiseAPlannerCandidate() {
         var current = table(S3, 4, 2, Map.of());
         var observed = new AtomicInteger();
-        var session = LanceSplitManagerTest.session("tenant");
+        var session = LanceTestSessions.session("tenant");
         assertThat(metadata(S3, current, 0, observed).supportsQualifiedWorkerCompaction(session, current)).isFalse();
         assertThat(metadata(S3, current, SourceExactClosureAuthority.MAX_SELECTED_MEMBERS + 1L, observed)
                 .supportsQualifiedWorkerCompaction(session, current)).isFalse();
@@ -64,7 +64,7 @@ class LanceCompactionCandidateTest {
 
     @Test
     void unselectedStorageAndSpecializedFamiliesNeverOpenOrdinaryAuthority() {
-        var session = LanceSplitManagerTest.session("tenant");
+        var session = LanceTestSessions.session("tenant");
         var ordinary = new LanceMetadata("lake", S3, () -> { throw new AssertionError("unexpected owner"); },
                 Optional.empty());
         var oss = new LanceMetadata("lake", OSS, () -> { throw new AssertionError("unexpected owner"); },
@@ -84,7 +84,7 @@ class LanceCompactionCandidateTest {
         var current = table(OSS, 4, 2, Map.of());
         var observed = new AtomicInteger();
         var metadata = metadata(OSS, current, 2, observed);
-        var session = LanceSplitManagerTest.session("tenant");
+        var session = LanceTestSessions.session("tenant");
 
         var handle = metadata.getCompactionTableHandle(session, current.table(), "LANCE",
                 current.tableId(), current.datasetUri());
@@ -110,7 +110,7 @@ class LanceCompactionCandidateTest {
         var current = table(OSS, 4, 2, Map.of());
         var stale = table(OSS, 3, 1, Map.of());
         var observed = new AtomicInteger();
-        var session = LanceSplitManagerTest.session("tenant");
+        var session = LanceTestSessions.session("tenant");
         var authority = metadata(OSS, current, 0, observed);
 
         assertThat(authority.selectWorkerCompactionSource(session, current)).isEmpty();

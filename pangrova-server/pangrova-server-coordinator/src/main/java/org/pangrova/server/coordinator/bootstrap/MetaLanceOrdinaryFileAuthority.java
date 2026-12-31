@@ -8,6 +8,7 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
 import org.pangrova.protocol.catalog.LanceOrdinaryPreparationRequest;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation;
+import org.pangrova.protocol.catalog.LanceSourceDefinitions.AppendBase;
 
 import java.util.Objects;
 import java.util.Optional;

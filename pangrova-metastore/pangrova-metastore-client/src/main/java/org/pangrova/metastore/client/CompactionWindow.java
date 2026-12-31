@@ -148,7 +148,7 @@ public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOr
         TaskWindowIntentCodec.requireEndpoint(slot.getWorker());
     }
 
-    static void validate(TaskWindowMutationRequest request) {
+    public static void validate(TaskWindowMutationRequest request) {
         boolean planning = request.getWindowId().startsWith(PLANNING);
         if (!planning && !request.getWindowId().startsWith(PREFIX)) return;
         var prefix = planning ? PLANNING : PREFIX;

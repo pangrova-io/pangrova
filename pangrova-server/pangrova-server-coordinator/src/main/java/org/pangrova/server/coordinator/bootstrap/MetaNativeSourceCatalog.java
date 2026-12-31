@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.connector.api.metadata.DistributedWriteAbortReceipt;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.IcebergInitialWriteSeed;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;

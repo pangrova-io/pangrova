@@ -35,7 +35,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Connector decisions over exact catalog replies. The catalog independently verifies the merge operation. */
 class LanceRealtimeMergedBaseTest {
     private static final String SCOPE = Sha256Digests.sha256Hex("original provider");
-    private final ConnectorSession session = LanceSplitManagerTest.session("tenant");
+    private final ConnectorSession session = LanceTestSessions.session("tenant");
     private final LanceCatalogStore.Snapshot initial = LanceRealtimeMergeTargetTest.selected(true, SCOPE);
     private final SourceTableState target = LanceMetadata.realtimeSuccessor(initial, initial.reference(), 7).target();
     private final LanceTableHandle merged = LanceCatalogStore.decode(target);

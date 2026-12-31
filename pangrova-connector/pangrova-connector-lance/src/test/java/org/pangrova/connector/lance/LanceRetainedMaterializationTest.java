@@ -55,7 +55,7 @@ class LanceRetainedMaterializationTest {
         var metadata = new LanceMetadata("lake", warehouse, () -> new LanceCatalogStore(authority), Optional.of(control));
         var selected = LanceReadSelection.capture(new LanceSnapshotResolver.Selection(table,
                 Optional.of(publication(table, selectedMembership, scope))));
-        return metadata.retainedSnapshotUses(LanceSplitManagerTest.session(tenant), selected);
+        return metadata.retainedSnapshotUses(LanceTestSessions.session(tenant), selected);
     }
 
     private AcceptedSourceSnapshot publication(LanceTableHandle table, String membership, String scope) {

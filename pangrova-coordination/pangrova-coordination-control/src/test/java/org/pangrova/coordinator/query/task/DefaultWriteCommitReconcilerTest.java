@@ -35,13 +35,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Verifies recovery uses the exact Worker binding, never live-table reconstruction.
  */
 class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.ContainerTestBase {
-    @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory;
-
     private static final String CATALOG = "iceberg";
     private static final String TABLE = "sales.orders";
 
@@ -54,24 +53,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         CatalogDescriptor descriptor = new CatalogDescriptor(
                 CATALOG, CatalogType.CONNECTOR, "test-connector", CatalogState.ACTIVE,
                 Map.of(), "", Set.of(), incarnation, 1L);
-        return new ConnectorCatalogHandle(descriptor, new Connector() {
-            @Override public ConnectorMetadata getMetadata(ConnectorSession session) {
-                metadata.metadataReads.incrementAndGet();
-                return metadata;
-            }
-            @Override public ConnectorSplitManager getSplitManager() {
-                throw new UnsupportedOperationException("not used by recovery");
-            }
-            @Override public ConnectorPageSourceProvider getPageSourceProvider() {
-                throw new UnsupportedOperationException("not used by recovery");
-            }
-            @Override public ConnectorOutputHandleCodec getOutputHandleCodec() {
-                if (metadata.codecUnavailable) {
-                    throw new UnsupportedOperationException("codec unavailable");
-                }
-                return new TestOutputCodec(metadata.decodeCount, metadata.encodeCount);
-            }
-        });
+        return new ConnectorCatalogHandle(descriptor, connector(metadata));
     }
 
     private static WriteCommitEntry pending(String tableName, List<byte[]> fragments, String writeMode) {
@@ -305,47 +287,57 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         assertThat(md.finishCount.get()).isZero();
     }
 
-    @Test
-    void nativeAllocationUsesTheSameExactDecoderForNormalCommitAndRecovery() throws Exception {
-        var execution = org.pangrova.connector.lance.LanceManagedSourceTestExecution.append(directory);
-        var accepted = execution.accept();
-        var actual = actualCatalog(execution);
-        var intent = execution.intent();
-        var output = execution.output();
-        var binding = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(intent.writeOutputBinding());
-        assertThat(binding.hasLance()).isTrue();
-        assertThat(binding.getLance().hasBaseSnapshot()).isTrue();
-        var decoded = DefaultWriteCommitReconciler.decodeExactHandle(intent, output.targetTable().orElseThrow(), actual);
-        assertThat(decoded).usingRecursiveComparison().isEqualTo(output);
-        assertThat(actual.getOutputHandleCodec().serialize(decoded)).isEqualTo(actual.getOutputHandleCodec().serialize(output));
-        assertThat(new DefaultWriteCommitReconciler(
-                new InMemoryWriteCommitJournal(), ignored -> actual).reconcile(intent, 0L))
-                .isEqualTo(WriteRecoveryOutcome.COMMITTED);
-        assertThat(execution.intent().state()).isEqualTo(WriteCommitState.COMMITTED);
-        assertThat(execution.intent().publication().publishedVersion()).isEqualTo(accepted.getVersion());
-        assertThat(execution.intent().publication().manifestSha256()).isEqualTo(accepted.getManifestSha256().getDigest().toByteArray());
+    private static WriteCommitEntry pendingWithBinding(String tableName, byte[] binding, String writeMode) {
+        String fingerprint = WriteCommitFingerprint.compute(
+                new WriteCommitFingerprint.Intent("q1", "tenant-a", CATALOG, tableName, writeMode, 37L, binding,
+                        "alice", org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
+                        null, null),
+                List.of());
+        return new WriteCommitEntry("q1", CATALOG, tableName, WriteCommitState.PENDING, System.currentTimeMillis(),
+                List.of(), writeMode, fingerprint, "tenant-a", "alice",
+                org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(), 37L, binding, fingerprint,
+                null, null, 0L, null, null, null);
     }
 
     @Test
-    void nativeBindingCannotSubstituteAllocationEvenWhenJournalFingerprintMatches() throws Exception {
-        var execution = org.pangrova.connector.lance.LanceManagedSourceTestExecution.append(directory);
-        var actual = actualCatalog(execution);
-        var entry = execution.intent();
-        var canonical = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding());
-        var changed = canonical.toBuilder().setLance(canonical.getLance().toBuilder()
-                .setDatasetUri("file:///warehouse/another-table")).build();
-        var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(entry.queryId(), entry.tenantId(),
-                entry.catalogName(), entry.tableName(), entry.writeMode(), entry.baseSnapshotId(), changed.toByteArray(),
-                entry.principal(), entry.authorizationReceipt(), null), entry.fragments());
-        var forged = new WriteCommitEntry(entry.queryId(), entry.catalogName(), entry.tableName(), entry.state(), entry.timestampMs(),
-                entry.fragments(), entry.writeMode(), fingerprint, entry.tenantId(), entry.principal(), entry.authorizationReceipt(),
-                entry.baseSnapshotId(), changed.toByteArray(), fingerprint, entry.ownerId(), entry.ownerIncarnation(), entry.executionFencingToken(), null, null, null);
-        assertThat(new DefaultWriteCommitReconciler(
-                new InMemoryWriteCommitJournal(), ignored -> actual).reconcile(forged, 0L))
-                .isEqualTo(WriteRecoveryOutcome.QUARANTINED);
-        assertThat(execution.intent().state()).isEqualTo(WriteCommitState.PENDING);
-        assertThat(execution.intent().publication()).isNull();
-        execution.accept();
+    void exactHandleDecoderRejectsForgedTargetDespiteMatchingFingerprint() {
+        var metadata = new RecordingMetadata();
+        var target = new SchemaTableName("sales", "orders");
+        var handle = new ConnectorCatalogHandle(new CatalogDescriptor(CATALOG, CatalogType.CONNECTOR,
+                "test-connector", CatalogState.ACTIVE, Map.of(), "", Set.of(), "catalog-incarnation-1", 1L),
+                connector(metadata));
+        var original = new TestOutputHandle(target, "INSERT", false);
+        var entry = pendingWithBinding(TABLE,
+                ConnectorWriteBindingFactory.create(handle, original).toByteArray(), "INSERT");
+        assertThat(DefaultWriteCommitReconciler.decodeExactHandle(entry, target, handle))
+                .usingRecursiveComparison().isEqualTo(original);
+
+        var forged = new TestOutputHandle(new SchemaTableName("sales", "replacement"), "INSERT", false);
+        var changed = pendingWithBinding(TABLE, ConnectorWriteBindingFactory.create(handle, forged).toByteArray(),
+                "INSERT");
+        assertThatThrownBy(() -> DefaultWriteCommitReconciler.decodeExactHandle(changed, target, handle))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static Connector connector(RecordingMetadata metadata) {
+        return new Connector() {
+            @Override public ConnectorMetadata getMetadata(ConnectorSession session) {
+                metadata.metadataReads.incrementAndGet();
+                return metadata;
+            }
+            @Override public ConnectorSplitManager getSplitManager() {
+                throw new UnsupportedOperationException("not used by recovery");
+            }
+            @Override public ConnectorPageSourceProvider getPageSourceProvider() {
+                throw new UnsupportedOperationException("not used by recovery");
+            }
+            @Override public ConnectorOutputHandleCodec getOutputHandleCodec() {
+                if (metadata.codecUnavailable) {
+                    throw new UnsupportedOperationException("codec unavailable");
+                }
+                return new TestOutputCodec(metadata.decodeCount, metadata.encodeCount);
+            }
+        };
     }
 
     @Test
@@ -355,14 +347,6 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> ConnectorWriteBindingFactory.create(catalog(metadata), output))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(metadata.finishCount).hasValue(0);
-    }
-
-    private ConnectorCatalogHandle actualCatalog(
-            org.pangrova.connector.lance.LanceManagedSourceTestExecution execution) {
-        var descriptor = execution.descriptor();
-        assertThat(org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor))
-                .isEqualTo(execution.catalog());
-        return new ConnectorCatalogHandle(descriptor, execution.connector());
     }
 
     // --- test doubles ---

@@ -329,7 +329,7 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
             }
             var call = new Call(null);
             if (canonicalRequest == null) {
-                canonicalRequest = call.originalRequest(work).map(value -> value.bytes())
+                canonicalRequest = originalRequest(work).map(value -> value.bytes())
                         .orElseThrow(() -> new IOException("Original compaction request is not retained"));
             }
             if (!work.equals(CompactionStageCodec.decodeTask(parseCanonical(canonicalRequest)))) {

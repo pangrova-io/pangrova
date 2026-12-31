@@ -80,7 +80,7 @@ class QueryTerminalNativeOwnershipIntegrationTest {
             // The state listener and terminal cleanup share one durable event identity.
             assertThat(fixture.manager.awaitAllQueries(1000)).isTrue();
             assertThat(fixture.store.terminalWrites(fixture.queryId, "CANCELLED")).isEqualTo(1);
-            int writes = fixture.store.terminalWrites(fixture.queryId, "CANCELLED");
+            long writes = fixture.store.terminalWrites(fixture.queryId, "CANCELLED");
             fixture.retryPhysicalCleanup();
             assertThat(fixture.store.terminalWrites(fixture.queryId, "CANCELLED")).isEqualTo(writes);
         }

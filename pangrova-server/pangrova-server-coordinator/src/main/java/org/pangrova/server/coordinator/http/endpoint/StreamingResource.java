@@ -2,7 +2,6 @@ package org.pangrova.server.coordinator.http.endpoint;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.ws.rs.BadRequestException;
-import jakarta.ws.rs.ConflictException;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.HeaderParam;
 import jakarta.ws.rs.NotAuthorizedException;
@@ -10,6 +9,7 @@ import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.ServiceUnavailableException;
+import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
@@ -78,7 +78,8 @@ public final class StreamingResource {
         try {
             return Response.ok(watermarks.enroll(caller, stream, allowedLateness(node))).build();
         } catch (org.pangrova.common.exception.StaleEpochException stale) {
-            var conflict = new ConflictException("Stale CDC stream revision");
+            var conflict = new WebApplicationException("Stale CDC stream revision",
+                    Response.status(Response.Status.CONFLICT).build());
             conflict.addSuppressed(stale);
             throw conflict;
         }

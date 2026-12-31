@@ -84,11 +84,11 @@ record MetaColumnTags(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeplo
         if (!(result instanceof ManagedIcebergCatalogAuthorityClient.Committed)) {
             throw new CatalogBackendException("Column tag publication is unconfirmed");
         }
-        publishEvent(input, catalog, table, field, key, value);
+        publishEvent(input, catalog.name(), table, field, key, value);
         return new StatementResult(List.of(), List.of(), null, StatementCategory.DDL);
     }
 
-    private void publishEvent(IcebergInputReader.Input input, org.pangrova.metadata.api.catalog.CatalogDescriptor catalog,
+    private void publishEvent(IcebergInputReader.Input input, String catalog,
             org.pangrova.connector.api.metadata.table.QualifiedTableName table, IcebergInputReader.Column field, String key,
             Optional<String> value) {
         if (tagEvents == null) return;
@@ -96,13 +96,13 @@ record MetaColumnTags(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeplo
         try {
             if (key.equals("sensitivity_level")) {
                 String sensitive = effectiveSensitivity(input, field, value);
-                tagEvents.publishTableTag(input.uuid(), catalog.name(), table.schema(), table.table(),
+                tagEvents.publishTableTag(input.uuid(), catalog, table.schema(), table.table(),
                         key, oldValue, sensitive);
             } else if (value.isPresent()) {
-                tagEvents.assignTag(input.uuid(), catalog.name(), table.schema(), table.table(), field.name(),
+                tagEvents.assignTag(input.uuid(), catalog, table.schema(), table.table(), field.name(),
                         key, oldValue, value.get());
             } else {
-                tagEvents.removeTag(input.uuid(), catalog.name(), table.schema(), table.table(), field.name(),
+                tagEvents.removeTag(input.uuid(), catalog, table.schema(), table.table(), field.name(),
                         key, oldValue == null ? "" : oldValue);
             }
         } catch (RuntimeException failure) {

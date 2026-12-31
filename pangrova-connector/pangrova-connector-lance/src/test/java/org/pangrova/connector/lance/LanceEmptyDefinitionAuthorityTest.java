@@ -47,7 +47,7 @@ class LanceEmptyDefinitionAuthorityTest {
     static void verifyEventDeclaration(Path warehouse) throws Exception {
         String catalog = "event_definition";
         var store = new LanceCatalogStore(declarations(catalog));
-        var session = LanceSplitManagerTest.session("tenant-a");
+        var session = LanceTestSessions.session("tenant-a");
         var metadata = new LanceMetadata(catalog, warehouse.toString(), () -> store, Optional.empty());
         var splits = new LanceSplitManager(Optional.empty(), () -> store, catalog, warehouse.toString());
         var table = new SchemaTableName("db", "events");
@@ -82,7 +82,7 @@ class LanceEmptyDefinitionAuthorityTest {
     static void verify(Path warehouse) throws Exception {
         String catalog = "empty_definition";
         var store = new LanceCatalogStore(declarations(catalog));
-        var session = LanceSplitManagerTest.session("tenant-a");
+        var session = LanceTestSessions.session("tenant-a");
         var metadata = new LanceMetadata(catalog, warehouse.toString(), () -> store, Optional.empty());
         var splits = new LanceSplitManager(Optional.empty(), () -> store, catalog, warehouse.toString());
         var table = new SchemaTableName("db", "records");

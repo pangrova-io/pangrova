@@ -11,6 +11,8 @@ import net.jqwik.api.Provide;
 import net.jqwik.api.constraints.IntRange;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
 
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -123,12 +125,12 @@ class CoordinatorBootstrapConfigPropertyTest {
                 Arbitraries.of("0.0.0.0", "127.0.0.1", "::1")
         ).as(CoordinatorBootstrapConfig.CoreConfig::new);
 
-        Arbitrary<CoordinatorBootstrapConfig.FeatureFlags> flags = Combinators.combine(
-                Arbitraries.of(true, false), Arbitraries.of(true, false),
-                Arbitraries.of(true, false), Arbitraries.of(true, false),
-                Arbitraries.of(true, false), Arbitraries.of(true, false),
-                Arbitraries.of(true, false), Arbitraries.of(true, false)
-        ).as(CoordinatorBootstrapConfig.FeatureFlags::new);
+        Arbitrary<CoordinatorBootstrapConfig.FeatureFlags> flags = Arbitraries.integers().between(0, 4095)
+                .map(bits -> new CoordinatorBootstrapConfig.FeatureFlags(
+                        (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0,
+                        (bits & 16) != 0, (bits & 32) != 0, (bits & 64) != 0, (bits & 128) != 0,
+                        (bits & 256) != 0, (bits & 512) != 0, (bits & 1024) != 0, (bits & 2048) != 0,
+                        org.pangrova.config.enums.ShuffleMode.NATIVE, List.of()));
 
         Arbitrary<CoordinatorBootstrapConfig.QueryConfig> queries = Combinators.combine(
                 Arbitraries.longs().between(10, 3600),

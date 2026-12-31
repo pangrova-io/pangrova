@@ -46,7 +46,7 @@ class CatalogRestMetadataReadDecisionTest {
 
     @Test
     void allowedTableLoadBindsTheResolvedIdentityAfterTheVisibilityDecision() {
-        var operation = operations("allowed", "allowed");
+        var operation = operations("denied", "allowed");
 
         assertThat(operation.loadTable(actor(), "lake", "allowed")).isNotNull();
         assertThat(decisions).containsExactly("null", IDENTITY.toString());
@@ -56,7 +56,7 @@ class CatalogRestMetadataReadDecisionTest {
 
     @Test
     void deniedTableIsNotReportedAsMissingAndNeverResolved() {
-        var operation = operations("allowed", "allowed");
+        var operation = operations("denied", "allowed");
 
         assertThatThrownBy(() -> operation.loadTable(actor(), "lake", "denied"))
                 .isInstanceOf(AuthorizationDeniedException.class);
@@ -67,7 +67,7 @@ class CatalogRestMetadataReadDecisionTest {
 
     @Test
     void absentTableStaysAbsentOnlyAfterTheVisibilityDecisionPassed() {
-        var operation = operations("allowed", "allowed");
+        var operation = operations("denied", "allowed");
 
         assertThat(operation.loadTable(actor(), "lake", "missing")).isNull();
         assertThat(operation.tableExists(actor(), "lake", "missing")).isFalse();
@@ -76,16 +76,16 @@ class CatalogRestMetadataReadDecisionTest {
 
     @Test
     void listingOmitsHiddenAndFilteredNamesWithoutLeakingTheirCount() {
-        var operation = operations("allowed", "allowed", "hidden", "missing");
+        var operation = operations("denied", "allowed", "hidden", "missing");
 
         var tables = operation.listTables(actor(), "lake");
-        assertThat(tables).extracting(CatalogRestOperations.TableIdentifier::name)
+        assertThat(tables).extracting(org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.TableIdentifier::name)
                 .containsExactly("allowed");
     }
 
     @Test
     void stableTableIdentityIsRequiredBeforeSchemaOrPropertiesAreReturned() {
-        var operation = operations("allowed-without-identity", "allowed-without-identity");
+        var operation = operations("denied", "allowed-without-identity");
 
         assertThatThrownBy(() -> operation.loadTable(actor(), "lake", "allowed-without-identity"))
                 .isInstanceOf(AuthorizationDeniedException.class);
@@ -93,7 +93,7 @@ class CatalogRestMetadataReadDecisionTest {
 
     @Test
     void schemaMetadataUsesTheSameDecision() {
-        var operation = operations("allowed", "allowed");
+        var operation = operations("denied", "allowed");
 
         assertThat(operation.getNamespace(actor(), "lake\u001fraw")).isNotNull();
         assertThat(decisions).containsExactly("schema:raw");
@@ -115,7 +115,7 @@ class CatalogRestMetadataReadDecisionTest {
                     case "resolveTable" -> {
                         var ref = (QualifiedTableRef) args[1];
                         resolutions.add(ref.table());
-                        if (!tables.containsKey(ref.table())) {
+                        if (!tables.containsKey(ref.table()) || "missing".equals(ref.table())) {
                             throw new TableNotFoundException("Table not found: " + ref);
                         }
                         Optional<TableIdentity> identity = "allowed-without-identity".equals(ref.table())

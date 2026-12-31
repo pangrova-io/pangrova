@@ -71,7 +71,7 @@ class MetaScheduledQualityHistoryTest {
         var original = new MetaQueryJournalPublisher.InitialQueryEvent(PROCESS, EVENT, 11_000, ACCEPTANCE,
                 SUBJECT, Instant.ofEpochSecond(99), 65_536);
         var event = Optional.of(new MetaQueryJournalPublisher.ScheduledEvent(original, REQUEST,
-                new Issuer(SUBJECT, "23".repeat(32), 7)));
+                new Issuer(SUBJECT, "23".repeat(32), 7), null, null));
         var accepted = record(ACCEPTANCE, 1);
         MetaQueryJournalPublisher.requireScheduled(accepted, QUERY, SUBJECT, REQUEST, event, true);
         MetaQueryJournalPublisher.requireScheduled(accepted, QUERY, SUBJECT, REQUEST, Optional.empty(), true);

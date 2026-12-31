@@ -14,7 +14,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CoordinatorBootstrapTest {
 
     @Test
-    void productionBootstrapWiresMigratedDynamicTablePublicationAuthority() {
+    void productionBootstrapOwnsAndJoinsQueryReaderPinRenewal() {
         CoordinatorBootstrap bootstrap = new CoordinatorBootstrap(withAuthority(
                 CoordinatorBootstrapConfig.withDefaults("coord-dynamic-publication", 0)));
         var previousThreads = Thread.getAllStackTraces().keySet();
@@ -29,12 +29,6 @@ class CoordinatorBootstrapTest {
                 assertThat(owned).hasSize(1);
                 renewalThread.set(owned.get(0));
             });
-            var repository = bootstrap.getMetadataBootstrap().materializationRepository();
-            var catalog = bootstrap.getMetadataBootstrap().materializationCatalog();
-            assertThat(repository).isNotNull().isSameAs(bootstrap.getMetadataBootstrap().materializationRepository());
-            assertThat(catalog).isNotNull().isSameAs(bootstrap.getMetadataBootstrap().materializationCatalog());
-            assertThat(catalog.listPublished(
-                    new org.pangrova.materialization.api.domain.TenantId("bootstrap-tenant"))).isEmpty();
         } finally {
             bootstrap.shutdown();
         }

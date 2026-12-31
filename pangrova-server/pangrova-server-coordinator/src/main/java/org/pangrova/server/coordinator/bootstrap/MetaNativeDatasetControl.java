@@ -17,6 +17,7 @@ import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
 import org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -44,8 +45,8 @@ final class MetaNativeDatasetControl implements NativeDatasetControlPlane, Realt
         this.realtimeEvents = Objects.requireNonNull(realtimeEvents);
     }
 
-    private static long deadline() {
-        return Math.addExact(System.currentTimeMillis(), REQUEST_TIMEOUT_MS);
+    private static Instant deadline() {
+        return Instant.ofEpochMilli(Math.addExact(System.currentTimeMillis(), REQUEST_TIMEOUT_MS));
     }
 
     @Override

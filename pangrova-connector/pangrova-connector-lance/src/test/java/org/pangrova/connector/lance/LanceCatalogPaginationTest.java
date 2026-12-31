@@ -1,0 +1,89 @@
+package org.pangrova.connector.lance;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class LanceCatalogPaginationTest {
+    @Test
+    void readsEverySchemaExactlyOnceThroughBoundedKeysetPages() {
+        var expected = List.of("alpha", "beta", "delta", "gamma", "zeta");
+        var cursors = new ArrayList<String>();
+        var authority = authority((method, args) -> {
+            if (!"listSchemas".equals(method)) throw new UnsupportedOperationException(method);
+            assertThat(args[0]).isEqualTo("tenant-a");
+            int limit = (int) args[2];
+            assertThat(limit).isBetween(1, 2);
+            String after = (String) args[1];
+            cursors.add(after);
+            return expected.stream().filter(value -> value.compareTo(after) > 0).limit(limit).toList();
+        });
+
+        assertThat(new LanceCatalogStore(authority, 2).listSchemas("lance_catalog", "tenant-a"))
+                .containsExactlyElementsOf(expected);
+        assertThat(cursors).containsExactly("", "beta", "delta");
+    }
+
+    @Test
+    void readsEveryTableExactlyOnceWithItsSchemaRestriction() {
+        var expected = List.of(new SchemaTableName("db", "alpha"), new SchemaTableName("db", "beta"),
+                new SchemaTableName("db", "delta"), new SchemaTableName("db", "gamma"),
+                new SchemaTableName("db", "zeta"));
+        var cursors = new ArrayList<SchemaTableName>();
+        var authority = authority((method, args) -> {
+            if (!"listTables".equals(method)) throw new UnsupportedOperationException(method);
+            assertThat(args[0]).isEqualTo("tenant-a");
+            assertThat(args[1]).isEqualTo(Optional.of("db"));
+            int limit = (int) args[3];
+            assertThat(limit).isBetween(1, 2);
+            SchemaTableName after = (SchemaTableName) args[2];
+            cursors.add(after);
+            int start = expected.indexOf(after) + 1;
+            return expected.subList(start, Math.min(start + limit, expected.size()));
+        });
+
+        assertThat(new LanceCatalogStore(authority, 2).list("lance_catalog", "tenant-a", Optional.of("db")))
+                .containsExactlyElementsOf(expected);
+        assertThat(cursors).containsExactly(new SchemaTableName("", ""),
+                new SchemaTableName("db", "beta"), new SchemaTableName("db", "delta"));
+    }
+
+    @Test
+    void rejectsNonPositiveOrUnboundedPageRequests() {
+        var authority = authority((method, args) -> {
+            throw new UnsupportedOperationException(method);
+        });
+        assertThatThrownBy(() -> new LanceCatalogStore(authority, 0))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new LanceCatalogStore(authority, ManagedSourceCatalog.MAX_LISTING_PAGE + 1))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static ManagedSourceCatalog authority(Call call) {
+        return (ManagedSourceCatalog) Proxy.newProxyInstance(ManagedSourceCatalog.class.getClassLoader(),
+                new Class<?>[] {ManagedSourceCatalog.class}, (proxy, method, args) -> {
+                    if (method.getDeclaringClass() == Object.class) {
+                        return switch (method.getName()) {
+                            case "toString" -> "pagination-authority";
+                            case "hashCode" -> System.identityHashCode(proxy);
+                            case "equals" -> proxy == args[0];
+                            default -> throw new UnsupportedOperationException(method.getName());
+                        };
+                    }
+                    return call.invoke(method.getName(), args);
+                });
+    }
+
+    @FunctionalInterface
+    private interface Call {
+        Object invoke(String method, Object[] args) throws Exception;
+    }
+}

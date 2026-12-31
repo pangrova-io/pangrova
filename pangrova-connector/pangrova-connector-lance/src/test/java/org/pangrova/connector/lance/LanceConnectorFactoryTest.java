@@ -30,10 +30,10 @@ class LanceConnectorFactoryTest {
     @Test
     void distinctMetadataViewsDoNotOpenTheCatalogOrRegisterSeparateListeners() {
         var connector = new LanceConnectorFactory().create("lance_catalog", CONFIG, Optional::empty);
-        var metadata = connector.getMetadata(LanceSplitManagerTest.session("tenant-a"));
+        var metadata = connector.getMetadata(LanceTestSessions.session("tenant-a"));
         var received = new java.util.ArrayList<org.pangrova.connector.api.index.CommitEvent>();
         connector.registerCommitListener(received::add);
-        assertThat(connector.getMetadata(LanceSplitManagerTest.session("tenant-b"))).isNotSameAs(metadata);
+        assertThat(connector.getMetadata(LanceTestSessions.session("tenant-b"))).isNotSameAs(metadata);
         assertThat(received).isEmpty();
         assertThatThrownBy(() -> connector.registerCommitListener(null))
                 .isInstanceOf(NullPointerException.class).hasMessageContaining("listener");
@@ -44,15 +44,15 @@ class LanceConnectorFactoryTest {
         var connector = new LanceConnectorFactory().create("lance_catalog", CONFIG, Optional::empty);
         var metadata = new ConnectorTableMetadata(new SchemaTableName("db", "new_table"), List.of("id"),
                 List.of(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER)), Map.of());
-        assertThatThrownBy(() -> connector.getMetadata(LanceSplitManagerTest.session("tenant-a"))
-                .createTable(LanceSplitManagerTest.session("tenant-a"), metadata))
+        assertThatThrownBy(() -> connector.getMetadata(LanceTestSessions.session("tenant-a"))
+                .createTable(LanceTestSessions.session("tenant-a"), metadata))
                 .hasMessageContaining("Native dataset control port");
     }
 
     @Test
     void unsupportedMapDeclarationsCannotPublishOrAllocateManagedTables() {
         var connector = new LanceConnectorFactory().create("lance_catalog", CONFIG, Optional::empty);
-        var session = LanceSplitManagerTest.session("tenant-a");
+        var session = LanceTestSessions.session("tenant-a");
         var metadata = connector.getMetadata(session);
         var map = new org.pangrova.types.MapType(org.pangrova.types.primitive.IntegerType.INSTANCE,
                 new org.pangrova.types.primitive.VarcharType(20));
@@ -83,7 +83,7 @@ class LanceConnectorFactoryTest {
     @Test
     void explicitLocationOrExternalDeclarationDoesNotCreateAnEmptyManagedTable() {
         var connector = new LanceConnectorFactory().create("lance_catalog", CONFIG, Optional::empty);
-        var session = LanceSplitManagerTest.session("tenant-a");
+        var session = LanceTestSessions.session("tenant-a");
         var metadata = connector.getMetadata(session);
         for (Map<String, String> properties : List.of(
                 Map.of("location", "/existing.lance"),
@@ -102,8 +102,8 @@ class LanceConnectorFactoryTest {
     void rejectsUnsupportedWarehouseAndMissingPersistentCatalog() {
         var factory = new LanceConnectorFactory();
         var workerConnector = factory.create("lance_catalog", Map.of("warehouse", "s3://warehouse"), Optional::empty);
-        assertThatThrownBy(() -> workerConnector.getMetadata(LanceSplitManagerTest.session("tenant-a"))
-                .listSchemaNames(LanceSplitManagerTest.session("tenant-a")))
+        assertThatThrownBy(() -> workerConnector.getMetadata(LanceTestSessions.session("tenant-a"))
+                .listSchemaNames(LanceTestSessions.session("tenant-a")))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("owner process");
         assertThatThrownBy(() -> factory.create("lance_catalog", Map.of("jdbc.url", "jdbc:postgresql://127.0.0.1:1/never_opened",
                 "warehouse", "s3://warehouse"), Optional::empty)).isInstanceOf(IllegalArgumentException.class)

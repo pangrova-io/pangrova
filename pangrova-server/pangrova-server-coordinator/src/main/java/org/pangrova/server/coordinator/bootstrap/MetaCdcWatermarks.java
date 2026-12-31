@@ -1,7 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import jakarta.ws.rs.ConflictException;
 import jakarta.ws.rs.ServiceUnavailableException;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.Response;
 import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.StaleEpochException;
@@ -100,7 +101,8 @@ final class MetaCdcWatermarks implements CdcWatermarkManager {
         }
         if (definition.suspended()) throw new StaleEpochException(streamName, definition.epoch());
         if (definition.enrollment().isEmpty()) {
-            throw new ConflictException("CDC stream source must be enrolled before a watermark policy");
+            throw new WebApplicationException("CDC stream source must be enrolled before a watermark policy",
+                    Response.status(Response.Status.CONFLICT).build());
         }
         var inventory = MetaStreamCheckpoints.inventory(definition.enrollment().orElseThrow());
         var policy = new CdcWatermarkPolicy(caller.requestId(), allowedLateness, inventory);

@@ -59,7 +59,7 @@ class LanceNamespaceLifecycleTest {
     @Test
     void exactTableLookupsNeverEnumerateAnUnrelatedName() {
         var deployment = new SourceCatalogDeployment("lake", "catalog-inc", 2);
-        var session = LanceSplitManagerTest.session("tenant-a");
+        var session = LanceTestSessions.session("tenant-a");
         var first = table("managed", "managed-id");
         var second = table("Managed", "managed-case-id");
         var rows = List.of(first, second).stream().map(LanceCatalogStore::state).toList();

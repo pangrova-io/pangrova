@@ -121,7 +121,9 @@ class MetaCdcWatermarksTest {
         var unenrolled = new FakeAuthority(unenrolledDefinition);
         assertThatThrownBy(() -> new MetaCdcWatermarks(() -> unenrolled, () -> OptionalLong.of(42))
                 .enroll(caller("tenant", "tenant"), "events", Duration.ofSeconds(5)))
-                .isInstanceOf(jakarta.ws.rs.ConflictException.class);
+                .isInstanceOf(jakarta.ws.rs.WebApplicationException.class)
+                .extracting(failure -> ((jakarta.ws.rs.WebApplicationException) failure).getResponse().getStatus())
+                .isEqualTo(409);
         assertThat(unenrolled.enrollCalled).isFalse();
     }
 
