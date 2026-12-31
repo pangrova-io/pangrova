@@ -146,14 +146,14 @@ record IcebergScalarRefreshAssertions(IndependentLocalProcesses processes, URI e
         return new IcebergScalarRefreshAssertions(processes, endpoint, Map.copyOf(current));
     }
 
-    static void awaitColumnStatistics(IndependentLocalProcesses processes, String queryId,
+    static void awaitColumnStatistics(IndependentLocalProcesses processes, URI endpoint, String queryId,
             ProcessMetaAuthority.IcebergHead head, String file, long value) {
         await("SQL " + queryId + " column statistics for accepted snapshot " + head.snapshot())
                 .atMost(150, TimeUnit.SECONDS)
-                .untilAsserted(() -> verifyColumnStatistics(processes, queryId, head, file, value));
+                .untilAsserted(() -> verifyColumnStatistics(processes, endpoint, queryId, head, file, value));
     }
 
-    private static void verifyColumnStatistics(IndependentLocalProcesses processes, String queryId,
+    private static void verifyColumnStatistics(IndependentLocalProcesses processes, URI endpoint, String queryId,
             ProcessMetaAuthority.IcebergHead head, String file, long value) throws Exception {
         assertThat(processes.history(queryId).admission().queryId()).isEqualTo(queryId);
         var exact = new HashMap<String, byte[]>();
@@ -192,9 +192,9 @@ record IcebergScalarRefreshAssertions(IndependentLocalProcesses processes, URI e
                 assertThat(selected.nullValueCounts()).containsEntry(field.fieldId(), 0L);
                 assertThat(selected.lowerBounds()).containsKey(field.fieldId());
                 assertThat(selected.upperBounds()).containsKey(field.fieldId());
-                assertThat(Conversions.fromByteBuffer(field.type(), selected.lowerBounds().get(field.fieldId())))
+                assertThat((Long) Conversions.fromByteBuffer(field.type(), selected.lowerBounds().get(field.fieldId())))
                         .isEqualTo(value);
-                assertThat(Conversions.fromByteBuffer(field.type(), selected.upperBounds().get(field.fieldId())))
+                assertThat((Long) Conversions.fromByteBuffer(field.type(), selected.upperBounds().get(field.fieldId())))
                         .isEqualTo(value);
                 // The statistics belong to this accepted append, not to the selected file's parent snapshot.
                 if (snapshot.parentId() != null) {

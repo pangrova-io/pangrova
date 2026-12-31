@@ -159,7 +159,7 @@ class StageRegisteredPreparationIntegrationTest {
                                 current.fencingToken())).orElse(null));
                 assertThat(server.stagePreparationCapability()).isEmpty();
                 server.start();
-                var registered = new InMemoryWorkerRegistry(db);
+                var registered = new InMemoryWorkerRegistry();
                 var ineligible = new WorkerManager(registered);
                 // Ordinary port-only membership fixture is not a Stage producer.
                 ineligible.registerWorker(workerInfo("port-only", 9443, new WorkerExecutionIdentity(

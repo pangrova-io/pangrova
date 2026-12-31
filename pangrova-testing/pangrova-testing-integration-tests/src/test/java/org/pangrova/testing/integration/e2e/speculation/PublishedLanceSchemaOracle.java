@@ -486,7 +486,7 @@ final class PublishedLanceSchemaOracle {
         assertThat(manifest.uri()).isEqualTo(accepted.datasetUri() + "/" + accepted.manifestRelativePath());
         assertThat(manifest.sha256()).isEqualTo(HexFormat.of().formatHex(accepted.manifestSha256()));
         assertThat(manifest.revision().scopeSha256()).isEqualTo(accepted.exactRevisionScopeSha256());
-        assertThat(manifest.revision().sizeBytes()).isEqualTo(accepted.sizeBytes());
+        assertThat(manifest.revision().sizeBytes()).isEqualTo(accepted.manifestSize());
         copyExact(s3, manifest, root.resolve(sdkManifestPath(version)));
         var paths = new java.util.HashSet<String>();
         for (var member : original.members()) {

@@ -275,7 +275,7 @@ final class FrozenStageMetaOracle {
     static LanceWriteBinding requireHeldFileCopy(IndependentLocalProcesses processes,
             FrozenStagePublicationAssertions.Published source, String execution, byte[] expected) throws Exception {
         var entry = OriginalBlobAdmissionEvidence.read(processes, execution);
-        var write = LanceWriteBinding.parseFrom(entry.writeOutputBinding()).getLance();
+        var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
         var allocation = write.getOriginalInputAllocation();
         assertThat(allocation.hasRetainedFile()).isTrue();
         assertThat(allocation.hasRetainedMedia()).isFalse();

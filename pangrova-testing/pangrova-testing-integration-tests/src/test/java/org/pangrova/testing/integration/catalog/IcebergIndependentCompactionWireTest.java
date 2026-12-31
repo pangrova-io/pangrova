@@ -29,6 +29,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.coordinator.query.statement.CompactionSettlementReplay;
 import org.pangrova.server.coordinator.bootstrap.MetaElectionFixture;

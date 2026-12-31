@@ -97,8 +97,8 @@ public class LanceOrdinaryLateAcknowledgementIntegrationTest {
                 assertThat(wire.requests()).noneMatch(request -> request.path().equals(
                         "/bucket/" + originalVersion.objectKey())
                         && (request.method().equals("GET") || request.method().equals("HEAD")));
-                assertThat(authority.anchors().current(task.getAttempt().getQueryOrJobId()))
-                        .noneMatch(anchor -> anchor.expiresAt().isAfter(java.time.Instant.now()));
+                assertThat(authority.anchors().current(task.getAttempt().getQueryOrJobId())
+                        .filter(anchor -> anchor.expiresAt().isAfter(java.time.Instant.now()))).isEmpty();
                 var retained = stage.retained(output);
                 assertThat(retained.slot()).isEqualTo(slot);
                 assertThat(retained.state())

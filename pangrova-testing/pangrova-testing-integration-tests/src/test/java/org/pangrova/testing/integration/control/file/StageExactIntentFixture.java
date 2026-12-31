@@ -80,8 +80,8 @@ final class StageExactIntentFixture {
                 .isEqualTo(intent);
         assertThat(store.requireFrozenExactIntent(manifest.importId(), manifest.sha256(), USER, attempt.owner()))
                 .isEqualTo(intent);
-        assertThatThrownBy(() -> store.allowChildSubmission(attempt.jobs().owned(manifest.importId(),
-                attempt.owner()), attempt.owner())).isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> attempt.jobs().allowChildSubmission(manifest.importId(),
+                attempt.owner())).isInstanceOf(AccessDeniedException.class);
         assertNoChild(db, manifest.importId(), intent, attempt.owner());
         return intent;
     }
