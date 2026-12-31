@@ -91,6 +91,47 @@ public final class IndependentAnnScope {
         }
     }
 
+    /** Compare already-materialized companions with the exact original physical data file. */
+    public void assertPhysicalVectorRows(VectorIndexChecks.PublishedIndex index) throws java.io.IOException {
+        var raw = index.outputs().stream().filter(output -> output.objectRole().equals("RAW_VECTORS"))
+                .collect(Collectors.toMap(org.pangrova.generation.api.output.GenerationOutput::sourceObjectId, output -> output));
+        var locators = index.outputs().stream().filter(output -> output.objectRole().equals("ROW_LOCATORS"))
+                .collect(Collectors.toMap(org.pangrova.generation.api.output.GenerationOutput::sourceObjectId, output -> output));
+        assertThat(raw.keySet()).isEqualTo(index.splits().keySet()).isEqualTo(locators.keySet());
+        for (var source : index.splits().entrySet()) {
+            var split = org.pangrova.protocol.v2.DataSplit.parseFrom(source.getValue().canonicalSplitBytes());
+            assertThat(split.getDataObjectId()).isEqualTo(source.getKey());
+            assertThat(split.getSourceSnapshot()).isEqualTo(index.manifest().sourceSnapshot());
+            assertThat(split.hasExactSourceRevision()).isTrue();
+            assertThat(split.getFileDetail().hasIceberg()).isTrue();
+            assertThat(split.getFileDetail().getIceberg().getDeleteFilesCount()).isZero();
+            var revision = org.pangrova.protocol.storage.ObjectRevisionCodec.decode(split.getExactSourceRevision());
+            assertThat(revision.provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
+            // Only this fixture's known original data objects, never a current provider HEAD.
+            assertThat(URI.create(split.getOpaqueLocation()).getHost()).isEqualTo(storage.managedBucket());
+            assertThat(revision.objectKey()).startsWith("native-index-source/");
+            assertThat(revision.matchesLocation(split.getOpaqueLocation(), split.getLength())).isTrue();
+            assertThat(split.getStartOffset()).isZero();
+            assertThat(revision.sizeBytes()).isPositive().isLessThanOrEqualTo(64L << 20);
+            var vectors = raw.get(source.getKey());
+            var positions = locators.get(source.getKey());
+            assertThat(vectors.rowCount()).isEqualTo(positions.rowCount());
+            var physical = storage.objects().getObjectAsBytes(request -> request.bucket(storage.managedBucket())
+                    .key(revision.objectKey()).versionId(revision.versionId()));
+            assertThat(physical.response().versionId()).isEqualTo(revision.versionId());
+            var bytes = physical.asByteArray();
+            assertThat((long) bytes.length).isEqualTo(revision.sizeBytes());
+            Path parquet = Files.createTempFile("ann-original-", ".parquet");
+            try {
+                Files.write(parquet, bytes);
+                OriginalAnnPhysicalRows.verify(parquet, checks.cachedObject(vectors), checks.cachedObject(positions),
+                        vectors.rowCount());
+            } finally {
+                Files.delete(parquet);
+            }
+        }
+    }
+
     public void execute(String statement) throws SQLException {
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             sql.execute(statement);

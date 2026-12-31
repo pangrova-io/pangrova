@@ -125,6 +125,7 @@ class NativeAnnRecallE2ETest extends ContainerTestBase {
                 .as("real query materialized the previously absent immutable object").isTrue());
 
         checks.assertMaterializedOracleVectors(published, dataset);
+        scope.assertPhysicalVectorRows(published);
 
         List<StoredVector> cat0 = stored.stream().filter(row -> row.category().equals("cat_0")).toList();
         float[] filteredPoint = queryWithUniqueBoundary(cat0, 4, 8);
