@@ -7,7 +7,7 @@ from enum import Enum
 
 from ._contract import (Authorization, BoundedVerifiedHandle, ExactFileIdentity, Loader, MediaCache,
                         VerifiedHandle)
-from .local import DisabledCache, LocalVerifiedMediaCache, UnavailableCache
+from .local import DisabledCache, LocalVerifiedMediaCache, UnavailableCache, WarmupResult
 
 
 class CacheProviderKind(str, Enum):
@@ -61,5 +61,5 @@ def create_cache(kind: CacheProviderKind | str = CacheProviderKind.NONE, *,
 __all__ = [
     "Authorization", "BoundedVerifiedHandle", "CacheProviderKind", "DisabledCache",
     "ExactFileIdentity", "Loader", "LocalVerifiedMediaCache", "MediaCache", "UnavailableCache",
-    "VerifiedHandle", "create_cache",
+    "VerifiedHandle", "WarmupResult", "create_cache",
 ]

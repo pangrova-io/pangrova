@@ -240,6 +240,65 @@ def test_bounded_capacity_evicts_oldest_entry_and_refetches(tmp_path):
     assert link.is_symlink() and ordnance.read_bytes() == b"x" * 1024
 
 
+def test_bounded_warmup_processes_only_frozen_identities_once(tmp_path):
+    first, second, third = b"a" * 64, b"b" * 64, b"c" * 64
+    ids = (_identity(first, version="v1"), _identity(second, version="v2"),
+           _identity(third, version="v3"))
+    payloads = {identity.cache_key: data for identity, data in zip(ids, (first, second, third))}
+    calls = []
+
+    def loader(identity):
+        calls.append(identity.cache_key)
+        return payloads[identity.cache_key]
+
+    authorization = _Authorization()
+    cache = LocalVerifiedMediaCache(tmp_path / "cache", max_entry_bytes=128, max_total_bytes=256)
+    report = cache.warmup(list(ids) + [ids[0]], loader, authorization,
+                          max_entries=4, max_bytes=128)
+    assert (report.examined, report.cached, report.already_present, report.skipped,
+            report.bytes_fetched) == (4, 2, 0, 2, 128)
+    assert len(calls) == 2
+    assert cache.read(ids[0], loader, authorization).read_all() == first
+    assert cache.read(ids[1], loader, authorization).read_all() == second
+    assert len(calls) == 2
+
+    again = cache.warmup(ids[:2], loader, authorization, max_entries=2, max_bytes=128)
+    assert (again.examined, again.cached, again.already_present, again.skipped,
+            again.bytes_fetched) == (2, 0, 2, 0, 0)
+    assert len(calls) == 2
+
+    with pytest.raises(ValueError):
+        cache.warmup(ids, loader, authorization, max_entries=-1, max_bytes=0)
+    with pytest.raises(ValueError):
+        cache.warmup(ids, loader, authorization, max_entries=0, max_bytes=-1)
+    with pytest.raises(ValueError):
+        cache.warmup(["not-an-identity"], loader, authorization, max_entries=1, max_bytes=1)
+    limited = cache.warmup(ids, loader, authorization, max_entries=1, max_bytes=1024)
+    assert limited.examined == 1 and limited.already_present == 1
+
+
+def test_warmup_stops_on_revoked_identity_without_caching_it(tmp_path):
+    first, second = b"a" * 64, b"b" * 64
+    ids = (_identity(first, version="v1"), _identity(second, version="v2"))
+    payloads = {ids[0].cache_key: first, ids[1].cache_key: second}
+    calls = []
+
+    def loader(identity):
+        calls.append(identity.cache_key)
+        return payloads[identity.cache_key]
+
+    def authorize(identity):
+        if identity == ids[1]:
+            raise PermissionError("revoked before warmup")
+
+    cache = LocalVerifiedMediaCache(tmp_path / "cache")
+    with pytest.raises(PermissionError):
+        cache.warmup(ids, loader, authorize, max_entries=2, max_bytes=1024)
+    assert calls == [ids[0].cache_key]
+    assert (_entry_dir(cache.root, ids[0]) / "entry.bin").read_bytes() == first
+    assert not (_entry_dir(cache.root, ids[1]) / "entry.bin").exists()
+
+
 def test_scope_separation_and_factory_fail_closed(tmp_path):
     payload = b"same-bytes-different-authority"
     first = _identity(payload, tenant="tenant-a", acl="acl-1")

@@ -6,6 +6,7 @@ import hashlib
 import os
 import secrets
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 
 from ._contract import (AuthorizationCheck, BoundedVerifiedHandle, ExactFileIdentity, Loader,
@@ -52,6 +53,15 @@ class UnavailableCache(_BasePolicyCache):
     def __init__(self, kind: str, reason: str):
         self.kind = kind
         super().__init__(reason, False)
+
+
+@dataclass(frozen=True, slots=True)
+class WarmupResult:
+    examined: int
+    cached: int
+    already_present: int
+    skipped: int
+    bytes_fetched: int
 
 
 class LocalVerifiedMediaCache:
@@ -224,6 +234,37 @@ class LocalVerifiedMediaCache:
         self._write_atomic(directory / "entry.bin", data)
         self._write_atomic(sidecar, (identity.sha256 + "\n").encode("ascii"))
         self._evict(directory)
+
+    def warmup(self, identities, loader: Loader, authorize: AuthorizationCheck, *,
+               max_entries: int, max_bytes: int) -> WarmupResult:
+        """Fill only the explicitly supplied frozen identities within entry and byte budgets."""
+        if type(max_entries) is not int or max_entries < 0:
+            raise ValueError("Warmup entry budget must be a nonnegative integer")
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("Warmup byte budget must be a nonnegative integer")
+        if not callable(loader) or not callable(authorize):
+            raise ValueError("Warmup requires its original loader and authorization check")
+        seen = set()
+        examined = cached = present = skipped = fetched = 0
+        for identity in identities:
+            if not isinstance(identity, ExactFileIdentity):
+                raise ValueError("Warmup accepts only exact frozen file identities")
+            if examined >= max_entries:
+                break
+            examined += 1
+            if (identity.cache_key in seen or identity.length > max_bytes - fetched
+                    or identity.length > self.max_entry_bytes):
+                skipped += 1
+                continue
+            seen.add(identity.cache_key)
+            before = self.hits
+            self.read(identity, loader, authorize)
+            if self.hits > before:
+                present += 1
+            else:
+                cached += 1
+                fetched += identity.length
+        return WarmupResult(examined, cached, present, skipped, fetched)
 
     def read(self, identity: ExactFileIdentity, loader: Loader,
              authorize: AuthorizationCheck) -> VerifiedHandle:
