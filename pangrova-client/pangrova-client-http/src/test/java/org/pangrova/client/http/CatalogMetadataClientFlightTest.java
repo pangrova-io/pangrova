@@ -56,6 +56,24 @@ class CatalogMetadataClientFlightTest {
     private static final MetadataTableIdentifier TABLE = new MetadataTableIdentifier(List.of("lake", "raw"), "items");
 
     @Test
+    void explicitEmptyBlobWindowsRecheckTheOriginalManifest() throws Exception {
+        try (var fixture = new Fixture(); var client = fixture.client()) {
+            var media = client.mediaRef("lake", "raw", "items", "payload", 5, 4, Map.of(), TIMEOUT).orElseThrow();
+            assertThat(media.readAt(media.size(), 0)).isEmpty();
+            fixture.blobManifest = "cd".repeat(32);
+            assertThatThrownBy(() -> media.readAt(1, 0))
+                    .isInstanceOf(org.pangrova.common.client.exception.PangrovaProtocolException.class)
+                    .hasMessageContaining("Blob manifest or size changed");
+            assertThat(fixture.sql).containsExactly(
+                    "CALL \"lake\".read_blob('raw.items', 'payload', 5, 4, 0, 0)",
+                    "CALL \"lake\".read_blob('raw.items', 'payload', 5, 4, 3, 0)",
+                    "CALL \"lake\".read_blob('raw.items', 'payload', 5, 4, 1, 0)");
+            assertThat(fixture.overlappingSubmissions).hasValue(0);
+            assertThat(fixture.active.get()).isNull();
+        }
+    }
+
+    @Test
     void actualArrowCoreMetadataAndSingleSlotCatalogTraversal() throws Exception {
         try (var fixture = new Fixture(); var client = fixture.client()) {
             var metadata = client.catalogMetadata();
@@ -480,6 +498,7 @@ class CatalogMetadataClientFlightTest {
         final AtomicInteger cancellations = new AtomicInteger();
         private final FlightServer flight;
         private final HttpServer http;
+        private volatile String blobManifest = "ab".repeat(32);
         private volatile boolean leaveOpen;
         private volatile boolean failAfterStream;
         private volatile boolean wrongSchema;
@@ -571,6 +590,13 @@ class CatalogMetadataClientFlightTest {
 
         private Data data(String command) {
             return switch (command) {
+                case "CALL \"lake\".read_blob('raw.items', 'payload', 5, 4, 0, 0)",
+                        "CALL \"lake\".read_blob('raw.items', 'payload', 5, 4, 3, 0)",
+                        "CALL \"lake\".read_blob('raw.items', 'payload', 5, 4, 1, 0)" ->
+                        new Data(List.of("is_null", "size_bytes", "data_base64", "manifest_sha256"),
+                                List.of(List.of(false, 3L, "", blobManifest)),
+                                Map.of("is_null", Types.BOOLEAN, "size_bytes", Types.BIGINT,
+                                        "data_base64", Types.VARCHAR, "manifest_sha256", Types.VARCHAR));
                 case "SHOW CATALOGS" -> names(wrongSchema ? "incorrect_name" : "catalog_name", "lake", "湖");
                 case "SHOW SCHEMAS IN \"lake\"" -> names("schema_name", "raw", "other", "raw_archive");
                 case "SHOW TABLES IN \"lake\".\"raw\"" -> names("table_name", "a_one", "beta");

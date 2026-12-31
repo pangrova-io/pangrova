@@ -484,6 +484,9 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                     "payload", 2, 0, java.util.Map.of(), Duration.ofSeconds(45)).orElseThrow();
             assertThat(media.manifestSha256()).isEqualTo(manifest);
             assertThat(media.size()).isEqualTo(expected.length);
+            int beforeEof = wire.requests().size();
+            assertThat(media.readAt(media.size(), 0)).isEmpty();
+            manifestReads(wire, beforeEof, path, version);
             assertThat(media.readAt(65530, 24)).containsExactly(java.util.Arrays.copyOfRange(expected, 65530, 65554));
         }
         try (var jdbc = processes.openJdbc()) {

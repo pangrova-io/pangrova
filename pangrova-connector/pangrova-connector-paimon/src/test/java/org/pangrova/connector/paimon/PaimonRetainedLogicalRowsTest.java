@@ -5,6 +5,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.reader.RecordReader;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,9 +51,42 @@ class PaimonRetainedLogicalRowsTest {
         assertThat(reader.released).isOne();
     }
 
+    @Test
+    void rejectsNegativePhysicalRowsBeforeReadingAnySdkBatch() {
+        var reader = new Reader(() -> {});
+        List<Integer> rows = new ArrayList<>();
+        assertThatThrownBy(() -> PaimonRetainedLogicalRows.consume(reader, -1, () -> {},
+                row -> rows.add(row.getInt(0))))
+                .isInstanceOf(IOException.class).hasMessageContaining("physical row bound");
+        assertThat(reader.batches).isZero();
+        assertThat(rows).isEmpty();
+    }
+
+    @Test
+    void preservesDeliveryFailureWhenSdkBatchReleaseAlsoFails() {
+        var delivery = new IllegalArgumentException("Cannot decode the retained value");
+        var cleanup = new IllegalStateException("Cannot release the SDK batch");
+        var reader = new Reader(() -> {}, () -> {}, () -> { throw cleanup; });
+        assertThatThrownBy(() -> PaimonRetainedLogicalRows.consume(reader, 1, () -> {}, row -> {
+            throw delivery;
+        })).isSameAs(delivery);
+        assertThat(delivery.getSuppressed()).containsExactly(cleanup);
+        assertThat(reader.released).isOne();
+    }
+
+    @Test
+    void mergedLogicalCountCanBeLessThanPhysicalInputs() throws IOException {
+        var reader = new Reader(() -> {});
+        List<Integer> rows = new ArrayList<>();
+        assertThat(PaimonRetainedLogicalRows.consume(reader, 3, () -> {}, row -> rows.add(row.getInt(0))))
+                .isOne();
+        assertThat(rows).containsExactly(3);
+    }
+
     private static final class Reader implements RecordReader<InternalRow> {
         private final Runnable duringFetch;
         private final Runnable duringEof;
+        private final Runnable onRelease;
         private int batches;
         private int released;
 
@@ -61,6 +95,11 @@ class PaimonRetainedLogicalRowsTest {
         }
 
         private Reader(Runnable duringFetch, Runnable duringEof) {
+            this(duringFetch, duringEof, () -> {});
+        }
+
+        private Reader(Runnable duringFetch, Runnable duringEof, Runnable onRelease) {
+            this.onRelease = onRelease;
             this.duringFetch = duringFetch;
             this.duringEof = duringEof;
         }
@@ -81,7 +120,10 @@ class PaimonRetainedLogicalRowsTest {
                     return GenericRow.of(3);
                 }
 
-                @Override public void releaseBatch() { released++; }
+                @Override public void releaseBatch() {
+                    released++;
+                    onRelease.run();
+                }
             };
         }
 
