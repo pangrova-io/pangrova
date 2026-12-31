@@ -1,6 +1,7 @@
 """Cross-check F29's CREATE/APPEND/OVERWRITE scalar values with the pinned public Lance 15 SDK."""
 import argparse
 import hashlib
+import multiprocessing
 import tempfile
 from collections import Counter
 from importlib.metadata import version
@@ -59,6 +60,60 @@ def check_restored(root, selected, manifest_sha256, id_type, expected):
             "unexpected id values, multiplicities or row count")
 
 
+def nested_fixture():
+    # The pinned SDK retains this nullable Float32 item declaration. Required
+    # items are not covered by this case.
+    vector = pa.list_(pa.field("item", pa.float32(), nullable=True), 3)
+    schema = pa.schema([
+        pa.field("id", pa.int64(), nullable=False),
+        pa.field("payload", pa.struct([
+            pa.field("embedding", vector, nullable=False),
+            pa.field("history", pa.list_(pa.field("item", vector, nullable=False)), nullable=False),
+        ]), nullable=False),
+    ])
+    rows = [
+        {"id": 7, "payload": {"embedding": [0.5, -2.25, 4.0],
+                               "history": [[8.0, 0.0, -1.5], [2.25, 3.5, 4.0]]}},
+        {"id": 3, "payload": {"embedding": [2.0, 3.0, 5.0], "history": []}},
+        {"id": 7, "payload": {"embedding": [1.5, 0.0, -3.0], "history": [[4.0, 5.0, 6.0]]}},
+    ]
+    return schema, rows
+
+
+def read_nested_history(root):
+    schema, rows = nested_fixture()
+    for selected in (1, 2, 1):
+        dataset = lance.dataset(root, version=selected)
+        expected = rows[:2] if selected == 1 else rows
+        require(dataset.version == selected and dataset.schema.equals(schema, check_metadata=True),
+                f"changed nested original schema in version {selected}")
+        table = dataset.to_table()
+        require(table.schema.equals(schema, check_metadata=True), "changed nested Arrow read schema")
+        require(dataset.count_rows() == len(expected) and table.to_pylist() == expected,
+                f"changed nested values or row order in version {selected}")
+
+
+def verify_nested_history(root):
+    schema, rows = nested_fixture()
+    first = lance.write_dataset(pa.Table.from_pylist(rows[:2], schema=schema), root,
+                                mode="create", data_storage_version="2.2",
+                                max_rows_per_file=1, enable_v2_manifest_paths=True)
+    appended = lance.write_dataset(pa.Table.from_pylist(rows[2:], schema=schema), root,
+                                    mode="append", max_rows_per_file=1)
+    require(first.version == 1 and appended.version == 2, "wrong nested SDK commit versions")
+    # A spawned reader cannot accidentally reuse a writer dataset handle or its schema.
+    child = multiprocessing.get_context("spawn").Process(target=read_nested_history, args=(root,))
+    child.start()
+    try:
+        child.join(60)
+        require(not child.is_alive() and child.exitcode == 0, "nested original SDK reopening failed")
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join()
+        child.close()
+
+
 def verify(output):
     require((version("pylance"), pa.__version__) == ("15.0.0", "20.0.0"), "wrong Lance/Arrow releases")
     output.mkdir(exist_ok=False)
@@ -84,6 +139,7 @@ def verify(output):
             with pa.OSFile(str(output / f"v{selected}.arrow"), "wb") as sink:
                 with pa.ipc.new_stream(sink, table.schema) as writer:
                     writer.write_table(table, max_chunksize=1)
+        verify_nested_history(Path(scratch) / "nested.lance")
 
 
 if __name__ == "__main__":

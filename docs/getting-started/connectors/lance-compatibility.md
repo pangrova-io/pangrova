@@ -823,6 +823,15 @@ to an empty list and a null child value inside a valid `STRUCT` to the child's d
 Pangrova must not claim byte-for-byte null preservation for Legacy nested data. V2.0 is the
 preferred compatibility target until a newer qualified encoder is approved.
 
+The independent local PyLance 15.0.0 / PyArrow 20.0.0 V2.2 fixture in
+`ordinary_scalar_history.py` also verifies a struct containing a fixed-size
+Float32 vector and a list of fixed-size vectors with explicitly nullable
+Float32 items. A fresh process reopens versions 1, 2, then 1 and checks the
+exact Arrow schema, nested values, empty list, duplicate IDs and row order.
+This is not managed V2.2 qualification. Required Float32 items are not
+qualified: with this SDK version, a required fixed-size-list item was reopened
+as nullable, so exact schema preservation for that declaration failed.
+
 ## Independently generated fixtures
 
 The fixtures are generated at test runtime by the pinned SDK, not by Pangrova's production
