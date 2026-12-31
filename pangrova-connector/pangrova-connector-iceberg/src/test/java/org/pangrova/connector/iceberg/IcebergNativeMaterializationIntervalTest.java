@@ -174,6 +174,35 @@ class IcebergNativeMaterializationIntervalTest {
         }
     }
 
+    @Test
+    void groupedMembershipRejectsTamperedEndpointData() throws Exception {
+        try (var catalog = catalog()) {
+            var table = identifiedTable(catalog);
+            var first = writeIdentified(table, "tamper-first-" + System.nanoTime(), 1, "eu", "a");
+            table.newFastAppend().appendFile(first).commit();
+            var before = endpoint(table);
+            var second = writeIdentified(table, "tamper-second-" + System.nanoTime(), 1, "ap", "b");
+            table.newFastAppend().appendFile(second).commit();
+            var target = endpoint(table);
+            var uuid = UUID.fromString(table.operations().current().uuid());
+            var tampered = new IntervalEndpoint(target.snapshot(), target.primary(), new NativeReadMembers() {
+                @Override public long memberCount() { return target.original().memberCount(); }
+                @Override public MetadataReceipt member(String uri) throws IOException { return target.original().member(uri); }
+                @Override public MetadataObject metadata(MetadataReceipt receipt, long bound) throws IOException {
+                    return target.original().metadata(receipt, bound);
+                }
+                @Override public byte[] data(MetadataReceipt receipt, long bound) throws IOException {
+                    var bytes = target.original().data(receipt, bound).clone();
+                    if (receipt.uri().contains("/data/")) bytes[0] ^= 1;
+                    return bytes;
+                }
+            });
+            assertThatThrownBy(() -> IcebergNativeMaterializationGrouped.plan(uuid, table.location(), SOURCE,
+                    before, tampered, ChangeSetMode.AFFECTED_KEY, List.of("region")))
+                    .isInstanceOf(org.pangrova.connector.api.exception.MaterializationSourceException.class);
+        }
+    }
+
     private static InMemoryCatalog catalog(){
         var catalog=new InMemoryCatalog();catalog.initialize("lake",Map.of("warehouse","s3://bucket/lake"));catalog.createNamespace(Namespace.of("sales"));return catalog;
     }
