@@ -912,6 +912,21 @@ with PyLance 15.0.0 and PyArrow 20.0.0. It checks the actual manifests and data
 files before and after OVERWRITE, reopens versions 1, 2, 3, then 1, and writes
 the resulting BIGINT projections as Arrow streams. The connector test fixture
 `LanceScalarHistoryRows NEW_DIRECTORY` consumes these with Java Arrow 20.
+To verify one **existing** local restore from the original S3 process fixture
+without generating a table or exporting new data, pass its recorded manifest
+SHA-256, exact version, SQL type and expected values. For example, for the
+first INTEGER publication in `PackagedLanceS3Publication`:
+
+```sh
+python pangrova-lance/sdk-tests/modern-catalog/ordinary_scalar_history.py \
+  --restored "$RESTORED_VERSION_1" --version 1 --manifest-sha256 "$RECORDED_SHA256" \
+  --id-type int32 --ids 17 31 89 131
+```
+
+The check rejects extra files, a mismatched manifest, changed row multiplicity
+or a wrong type. It takes no provider URL or credential and never selects the
+current head. The original process fixture, not this projection, verifies the
+remote object versions and bytes.
 These readbacks test SDK semantics; neither substitutes for a public SQL run
 or for publication by the Meta-backed system.
 

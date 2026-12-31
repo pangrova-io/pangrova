@@ -482,7 +482,8 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         Map<String, String> partitionValues =
                 PaimonPartitionExtractor.extractPartitionValues(paimonSplit, table);
         Set<DataFileMeta> seenFiles = new HashSet<>();
-        for (DataFileMeta file : dataFiles) {
+        for (int ordinal = 0; ordinal < dataFiles.size(); ordinal++) {
+            var file = dataFiles.get(ordinal);
             planning.check(splits.size());
             if (!seenFiles.add(file)) {
                 throw new IllegalStateException(
@@ -497,7 +498,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             PaimonLsmLevel singleLevel = new PaimonLsmLevel(
                     file.level(), List.of(new PaimonLsmFile(physical,
                             file.minSequenceNumber(), file.maxSequenceNumber(),
-                            PaimonDataFileExtractor.deletionVector(dataSplit, file),
+                            PaimonDataFileExtractor.deletionVector(dataSplit, ordinal),
                             schemaEvolution.columnMappings(), schemaEvolution.typePromotions())), file.rowCount());
             splits.add(new PaimonSplit(
                     tableName, registryId, file.rowCount(),

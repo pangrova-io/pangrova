@@ -147,11 +147,29 @@ void OrderedTabularChunkWriter::append(const std::shared_ptr<arrow::RecordBatch>
     // Attempt the whole batch once. After it spans an object, the previous
     // fitting prefix is a better starting rank than the entire unread tail.
     int64_t next_probe = batch->num_rows();
+    bool after_split = false;
     while (position < batch->num_rows()) {
       requireLive();
       if (!sink_) openChunk();
       const auto remaining = batch->num_rows() - position;
       const auto available = availablePayloadBytes();
+      if (after_split) {
+        after_split = false;
+        // We just wrote a maximal prefix as a single IPC message. Do not
+        // serialize progressively smaller copies of its tail to rediscover
+        // that a fresh message does not fit. Check the actual next one-row
+        // payload; it may be narrower than the preceding rows.
+        bool next_fits = false;
+        if (available != 0) {
+          arrow::ipc::IpcPayload first;
+          check(arrow::ipc::GetRecordBatchPayload(*batch->Slice(position, 1), options_, &first));
+          next_fits = payloadSize(first, options_) <= available;
+        }
+        if (!next_fits) {
+          closeChunk();
+          continue;
+        }
+      }
       int64_t fitting = 0;
       int64_t high;
       // Bracket the new boundary before the exact binary search. Media rows
@@ -202,6 +220,7 @@ void OrderedTabularChunkWriter::append(const std::shared_ptr<arrow::RecordBatch>
       current_rows_ += static_cast<uint64_t>(fitting);
       position += fitting;
       next_probe = fitting;
+      after_split = true;
     }
   } catch (...) {
     failed_ = true;

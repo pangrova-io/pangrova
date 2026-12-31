@@ -4,6 +4,7 @@ import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.coordinator.metadata.BlobRetentionStorageFixture;
 import org.pangrova.coordinator.metadata.BlobRetentionStorageFixture.ObjectReceipt;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 
@@ -72,21 +73,12 @@ final class ManagedBlobRetentionOracle {
                     assertThat(held.revision()).isGreaterThan(parent.revision());
                     assertThat(held.acceptedAt()).isAfterOrEqualTo(parent.acceptedAt());
                 }
-                var manifest=originalVersion.manifest();
-                var actual=s3.getObjectAsBytes(r->r.bucket(BUCKET).key(manifest.revision().objectKey())
-                        .versionId(manifest.revision().versionId()));
-                assertThat(actual.response().versionId()).isEqualTo(manifest.revision().versionId());
-                assertThat((long)actual.asByteArray().length).isEqualTo(manifest.revision().sizeBytes());
-                assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(actual.asByteArray())).isEqualTo(manifest.sha256());
+                var manifest = originalVersion.manifest();
+                assertThat(readRevision(s3, manifest, 0).complete()).isEqualTo(manifest.sha256());
                 var pack = held.pack();
-                var object = s3.getObjectAsBytes(r -> r.bucket(BUCKET).key(pack.revision().objectKey())
-                        .versionId(pack.revision().versionId()));
-                assertThat(object.response().versionId()).isEqualTo(pack.revision().versionId());
-                var bytes = object.asByteArray();
-                assertThat((long) bytes.length).isEqualTo(pack.revision().sizeBytes());
-                assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes)).isEqualTo(pack.sha256());
-                assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(Arrays.copyOf(bytes, held.indexBytes())))
-                        .isEqualTo(held.indexSha256());
+                var observed = readRevision(s3, pack, held.indexBytes());
+                assertThat(observed.complete()).isEqualTo(pack.sha256());
+                assertThat(observed.prefix()).isEqualTo(held.indexSha256());
                 if (version >= 4) {
                     originalFourDescendants++;
                     var inherited = client.mediaRef(catalog, "default", "records", "payload", version, 3).orElseThrow();
@@ -97,6 +89,22 @@ final class ManagedBlobRetentionOracle {
             }
             assertThat(originalFourDescendants).isEqualTo(7);
             assertThat(parent.acceptance().fingerprint()).isEqualTo(head.blobFingerprint());
+        }
+    }
+
+    private static RetainedObjectDigests readRevision(S3Client s3, ExactReceipt issued, int prefixBytes)
+            throws java.io.IOException {
+        var revision = issued.revision();
+        try (var input = s3.getObject(r -> r.bucket(BUCKET).key(revision.objectKey()).versionId(revision.versionId()))) {
+            boolean consumed = false;
+            try {
+                assertThat(input.response().versionId()).isEqualTo(revision.versionId());
+                var verified = RetainedObjectDigests.read(input, revision.sizeBytes(), prefixBytes);
+                consumed = true;
+                return verified;
+            } finally {
+                if (!consumed) input.abort(); // Avoid draining an abandoned oversized response on close.
+            }
         }
     }
 

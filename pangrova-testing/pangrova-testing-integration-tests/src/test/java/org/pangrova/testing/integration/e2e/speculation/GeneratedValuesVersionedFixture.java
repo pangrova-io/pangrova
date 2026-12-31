@@ -254,17 +254,26 @@ final class GeneratedValuesVersionedFixture {
 
     /** Independent physical oracle deliberately replaces only the latest version after exact verified original read. */
     static byte[] readOriginalThenReplaceLatest(IndependentStageStorage storage, String uri, long size, String sha,
-            String provider, String key, String version) {
+            String provider, String key, String version) throws java.io.IOException {
         assertThat(provider).isEqualTo("S3");
         assertThat(size).isBetween(1L, 4L * 1024 * 1024);
         assertThat(key).startsWith(PREFIX + "/v2/tenants/");
         assertThat(uri).isEqualTo("s3://" + storage.sourceBucket() + "/" + key);
         assertThat(version).isNotBlank().isNotEqualTo("null");
-        var original = storage.objects().getObjectAsBytes(r -> r.bucket(storage.sourceBucket()).key(key)
-                .versionId(version));
-        assertThat(original.response().versionId()).isEqualTo(version);
-        byte[] bytes = original.asByteArray();
-        assertThat(bytes).hasSize(Math.toIntExact(size));
+        byte[] bytes;
+        try (var original = storage.objects().getObject(r -> r.bucket(storage.sourceBucket()).key(key)
+                .versionId(version))) {
+            boolean consumed = false;
+            try {
+                assertThat(original.response().versionId()).isEqualTo(version);
+                bytes = original.readNBytes(Math.toIntExact(size) + 1);
+                assertThat(bytes).hasSize(Math.toIntExact(size));
+                consumed = true;
+            } finally {
+                // A failed or oversized provider response must not be drained by the HTTP client.
+                if (!consumed) original.abort();
+            }
+        }
         assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(sha);
         var replacement = storage.objects().putObject(r -> r.bucket(storage.sourceBucket()).key(key),
                 RequestBody.fromString("deliberately different latest version"));

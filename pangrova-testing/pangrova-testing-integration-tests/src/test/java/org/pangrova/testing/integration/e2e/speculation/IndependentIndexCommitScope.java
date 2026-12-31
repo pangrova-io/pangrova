@@ -11,6 +11,8 @@ import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.ObjectLockEnabled;
 import software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -20,7 +22,7 @@ public final class IndependentIndexCommitScope {
     private static final String TABLE="lake.db.commit_source";
     private static final String BUCKET="fixture-bucket";
     private IndependentIndexCommitScope(){}
-    public static void verify(boolean rapid)throws Exception{
+    public static void verify(boolean rapid, Path scratch)throws Exception{
         try(var minio=IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
                 var fleet=IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)){
             var endpoint=startRetainedMinio(minio);
@@ -34,10 +36,12 @@ public final class IndependentIndexCommitScope {
                     sql.execute("CREATE TABLE "+TABLE+" (user_id BIGINT, name VARCHAR)");
                     sql.execute("INSERT INTO "+TABLE+" VALUES (1, 'Alice'), (2, 'Bob')");
                     var parent=head(fleet);sql.execute("CREATE INDEX idx_bf ON "+TABLE+" (user_id) USING BLOOM_FILTER");
-                    var first=await(fleet,parent,objects);
+                    var first=await(fleet,parent,objects,scratch,List.of(1L,2L));
                     if(rapid)for(int i=10;i<15;i++)sql.execute("INSERT INTO "+TABLE+" VALUES ("+i+", 'User"+i+"')");
                     else sql.execute("INSERT INTO "+TABLE+" VALUES (3, 'Charlie')");
-                    var latest=head(fleet);var second=await(fleet,latest,objects);
+                    var latest=head(fleet);
+                    var expected = rapid ? List.of(1L, 2L, 10L, 11L, 12L, 13L, 14L) : List.of(1L, 2L, 3L);
+                    var second=await(fleet,latest,objects,scratch,expected);
                     assertThat(latest.snapshot()).isNotEqualTo(parent.snapshot());assertThat(second.index()).isEqualTo(first.index());
                     assertThat(second.generation()).isGreaterThan(first.generation());
                     assertThat(second.files()).hasSizeGreaterThan(first.files().size());
@@ -88,21 +92,37 @@ public final class IndependentIndexCommitScope {
     private static ProcessMetaAuthority.IcebergHead head(IndependentLocalProcesses fleet)throws Exception {
         var auth=fleet.stageAuthority();return auth.meta().iceberg(auth.coordinator(),"lake","db","commit_source");
     }
-    private static RemoteRTreeEvidence await(IndependentLocalProcesses fleet,ProcessMetaAuthority.IcebergHead head,S3Client objects)throws Exception {
+    private static RemoteRTreeEvidence await(IndependentLocalProcesses fleet,ProcessMetaAuthority.IcebergHead head,S3Client objects,
+            Path scratch,List<Long> expected)throws Exception {
         var authority=fleet.stageAuthority();
         var value=Awaitility.await("matching immutable Bloom generation at "+head.snapshot()).atMost(Duration.ofSeconds(90))
                 .until(()->authority.meta().commitDrivenBloom(authority.coordinator(),"db","commit_source","idx_bf",head),Optional::isPresent).orElseThrow();
-        var byFile=head.members().stream().filter(m->m.uri().endsWith(".parquet")).map(org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt::uri)
-                .collect(java.util.stream.Collectors.toSet());
+        var byFile = head.members().stream().filter(m -> m.uri().endsWith(".parquet"))
+                .collect(java.util.stream.Collectors.toMap(m -> m.uri(), m -> m));
+        var observedRows = new ArrayList<Long>();
         assertThat(value.files()).isNotEmpty();
-        assertThat(value.files().stream().map(RemoteRTreeEvidence.File::data).toList()).containsExactlyInAnyOrderElementsOf(byFile);
+        assertThat(value.files().stream().map(RemoteRTreeEvidence.File::data).toList()).containsExactlyInAnyOrderElementsOf(byFile.keySet());
         for(var file:value.files()){
             var v=file.original();assertThat(v.provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
             assertThat(v.matchesLocation(file.artifact(),v.sizeBytes())).isTrue();
             var bytes=objects.getObjectAsBytes(r->r.bucket(BUCKET).key(v.objectKey()).versionId(v.versionId()));
-            assertThat(bytes.response().versionId()).isEqualTo(v.versionId());assertThat(bytes.asByteArray().length).isEqualTo(v.sizeBytes());
-            assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes.asByteArray())).isEqualTo(file.sha256());
+            assertThat(bytes.response().versionId()).isEqualTo(v.versionId());
+            byte[] artifact = bytes.asByteArray();
+            assertThat(artifact.length).isEqualTo(v.sizeBytes());
+            assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(artifact)).isEqualTo(file.sha256());
+            var source = byFile.get(file.data());
+            var ref = source.revision();
+            assertThat(ref.provider()).isEqualTo(v.provider());
+            assertThat(ref.matchesLocation(file.data(), ref.sizeBytes())).isTrue();
+            var parquet = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(ref.objectKey()).versionId(ref.versionId()));
+            assertThat(parquet.response().versionId()).isEqualTo(ref.versionId());
+            byte[] original = parquet.asByteArray();
+            assertThat(original.length).isEqualTo(ref.sizeBytes());
+            assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(original)).isEqualTo(source.sha256());
+            var local = Files.write(Files.createTempFile(scratch, "original-", ".parquet"), original);
+            observedRows.addAll(CommitDrivenBloomRows.verify(local, artifact, file.rows()));
         }
+        assertThat(observedRows).containsExactlyInAnyOrderElementsOf(expected);
         return value;
     }
 }

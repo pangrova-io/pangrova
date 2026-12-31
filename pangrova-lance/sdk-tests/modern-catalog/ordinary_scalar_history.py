@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import tempfile
+from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
 
@@ -29,6 +30,33 @@ def readback(root, selected, expected, schema):
             members[data.path] = hashlib.sha256(path.read_bytes()).digest()
     manifest = root / "_versions" / f"{(1 << 64) - 1 - selected}.manifest"
     return table, members, hashlib.sha256(manifest.read_bytes()).digest()
+
+
+def check_restored(root, selected, manifest_sha256, id_type, expected):
+    """Inspect a completed ExactLanceSdkOriginals local restore; never open a provider or select latest."""
+    require((version("pylance"), pa.__version__) == ("15.0.0", "20.0.0"), "wrong Lance/Arrow releases")
+    require(0 < selected < (1 << 63), "explicit positive version required")
+    require(len(manifest_sha256) == 64 and all(c in "0123456789abcdef" for c in manifest_sha256),
+            "expected the recorded SHA-256 of this manifest")
+    root = root.resolve(strict=True)
+    require(root.is_dir(), "original local restore directory required")
+    relative = f"_versions/{(1 << 64) - 1 - selected:020d}.manifest"
+    # Reopen only the one manifest/data view exported by the original fixture.
+    files = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    require(relative in files and all(p == relative or p.startswith("data/") for p in files),
+            "unexpected or missing object in selected restore")
+    require(hashlib.sha256((root / relative).read_bytes()).hexdigest() == manifest_sha256,
+            "restored manifest differs from the published receipt")
+    dataset = lance.dataset(root, version=selected)
+    require(dataset.version == selected, "wrong explicit SDK version")
+    require(dataset.schema.field("id").type == {"int32": pa.int32(), "int64": pa.int64()}[id_type],
+            "wrong id type for this SQL projection")
+    originals = ["data/" + member.path for frag in dataset.get_fragments() for member in frag.data_files()]
+    require(len(originals) == len(set(originals)) and set(originals) == files - {relative},
+            "restored data membership differs from the original SDK")
+    actual = dataset.to_table(columns=["id"]).column("id").to_pylist()
+    require(dataset.count_rows() == len(expected) and Counter(actual) == Counter(expected),
+            "unexpected id values, multiplicities or row count")
 
 
 def verify(output):
@@ -60,5 +88,18 @@ def verify(output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path, help="new directory for three independently reopened Arrow streams")
-    verify(parser.parse_args().output)
+    parser.add_argument("output", nargs="?", type=Path, help="new directory for the generated fixture's Arrow streams")
+    parser.add_argument("--restored", type=Path, help="a local exact snapshot from the original S3 process fixture")
+    parser.add_argument("--version", type=int)
+    parser.add_argument("--manifest-sha256")
+    parser.add_argument("--id-type", choices=["int32", "int64"])
+    parser.add_argument("--ids", nargs="*", type=int, help="expected SQL id values, with multiplicity; empty is explicit")
+    args = parser.parse_args()
+    if args.restored is not None:
+        if args.output is not None or any(x is None for x in (args.version, args.manifest_sha256, args.id_type, args.ids)):
+            parser.error("--restored requires --version, --manifest-sha256, --id-type and --ids; omit output")
+        check_restored(args.restored, args.version, args.manifest_sha256, args.id_type, args.ids)
+    else:
+        if args.output is None or any(x is not None for x in (args.version, args.manifest_sha256, args.id_type, args.ids)):
+            parser.error("supply either an output directory or a fully specified restored snapshot")
+        verify(args.output)
