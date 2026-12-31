@@ -72,32 +72,68 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
     }
 
     @Test
-    void fullMaterializedViewKeepsExactDecimalValuesAndSdkScaleAcrossGenerations() throws Exception {
+    void fullRefreshPreservesDecimalValuesAndPhysicalScaleAcrossGenerations() throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
             try {
                 IndependentMaterializationFixture.start(processes, storage);
-                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, amount DECIMAL(30,8))", GRPC_TLS);
-                processes.command("INSERT INTO " + SOURCE + " VALUES (1,12345678901234567890.12345678)", GRPC_TLS);
-                processes.query("CREATE MATERIALIZED VIEW " + VIEW + " AS SELECT id, amount FROM " + SOURCE, GRPC_TLS);
-                var original = new ProcessMaterializationOracle.DecimalRow(
-                        1, new BigDecimal("12345678901234567890.12345678"));
-                var first = ProcessMaterializationOracle.assertDecimalPublished(
-                        processes, VIEW, "FULL", null, 30, 8, List.of(original));
-                processes.command("INSERT INTO " + SOURCE + " VALUES (2,-0.00000001),(3,NULL)", GRPC_TLS);
-                processes.query("REFRESH MATERIALIZED VIEW " + VIEW, GRPC_TLS);
-                var expected = List.of(original,
-                        new ProcessMaterializationOracle.DecimalRow(2, new BigDecimal("-0.00000001")),
-                        new ProcessMaterializationOracle.DecimalRow(3, null));
-                var second = ProcessMaterializationOracle.assertDecimalPublished(
-                        processes, VIEW, "FULL", null, 30, 8, expected);
-                assertThat(second).isNotEqualTo(first);
-                processes.restartQueryCoordinator();
-                assertThat(ProcessMaterializationOracle.assertDecimalPublished(
-                        processes, VIEW, "FULL", null, 30, 8, expected)).isEqualTo(second);
+                String suffix = Long.toHexString(System.nanoTime());
+                String source = "spec_catalog.default.mv_amounts_" + suffix;
+                String logical = "spec_catalog.default.mv_exact_" + suffix;
+                processes.command("CREATE TABLE " + source + " (id BIGINT, amount DECIMAL(30,8))", GRPC_TLS);
+                processes.command("INSERT INTO " + source + " VALUES (1, 12345678901234567890.12345678)", GRPC_TLS);
+                processes.query("CREATE MATERIALIZED VIEW " + logical + " AS SELECT id, amount FROM " + source,
+                        GRPC_TLS);
+                try {
+                    var original = new BigDecimal("12345678901234567890.12345678");
+                    var originalRow = new ProcessMaterializationOracle.DecimalRow(1, original);
+                    var first = ProcessMaterializationOracle.assertDecimalPublished(
+                            processes, logical, "FULL", null, 30, 8, List.of(originalRow));
+                    assertDecimalAmounts(processes, "SELECT amount FROM " + logical, original);
+                    var firstPhysical = processes.materializationPhysical(logical, first);
+
+                    processes.command("INSERT INTO " + source + " VALUES (2, -0.00000001), (3, NULL)", GRPC_TLS);
+                    processes.query("REFRESH MATERIALIZED VIEW " + logical, GRPC_TLS);
+                    var expected = List.of(originalRow,
+                            new ProcessMaterializationOracle.DecimalRow(2, new BigDecimal("-0.00000001")),
+                            new ProcessMaterializationOracle.DecimalRow(3, null));
+                    var second = ProcessMaterializationOracle.assertDecimalPublished(
+                            processes, logical, "FULL", null, 30, 8, expected);
+                    assertThat(second).isNotEqualTo(first);
+                    assertDecimalAmounts(processes, "SELECT amount FROM " + logical + " ORDER BY id",
+                            original, new BigDecimal("-0.00000001"), null);
+                    var secondPhysical = processes.materializationPhysical(logical, second);
+
+                    // The original scenario checks both physical schemas only
+                    // after publication has advanced, including the superseded generation.
+                    ProcessMaterializationOracle.assertRetainedDecimalSchema(processes, firstPhysical, 30, 8);
+                    ProcessMaterializationOracle.assertRetainedDecimalSchema(processes, secondPhysical, 30, 8);
+                    processes.restartQueryCoordinator();
+                    assertThat(ProcessMaterializationOracle.assertDecimalPublished(
+                            processes, logical, "FULL", null, 30, 8, expected)).isEqualTo(second);
+                } finally {
+                    processes.query("DROP MATERIALIZED VIEW " + logical, GRPC_TLS);
+                }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Decimal materialization diagnostics at " + processes.retainDiagnostics()));
                 throw failure;
+            }
+        }
+    }
+
+    private static void assertDecimalAmounts(IndependentLocalProcesses processes, String sql,
+            BigDecimal... expected) throws java.sql.SQLException {
+        var actual = new java.util.ArrayList<BigDecimal>();
+        try (var connection = processes.openJdbc(); var statement = connection.createStatement();
+                var rows = statement.executeQuery(sql)) {
+            while (rows.next()) {
+                actual.add(rows.getBigDecimal("amount"));
+            }
+        }
+        assertThat(actual).containsExactly(expected);
+        for (var amount : actual) {
+            if (amount != null) {
+                assertThat(amount.scale()).isEqualTo(8);
             }
         }
     }

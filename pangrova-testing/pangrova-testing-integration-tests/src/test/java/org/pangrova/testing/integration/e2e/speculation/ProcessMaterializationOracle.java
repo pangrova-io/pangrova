@@ -90,6 +90,25 @@ final class ProcessMaterializationOracle {
         });
     }
 
+    /**
+     * Re-open the original immutable SDK metadata even after another generation
+     * becomes active. The independent fixture reads the captured provider version
+     * and checks its original byte count and digest, never a current catalog head.
+     */
+    static void assertRetainedDecimalSchema(IndependentLocalProcesses processes, Physical physical,
+            int precision, int scale) throws IOException {
+        var original = physical.generation().metadata();
+        byte[] bytes = processes.readMaterializationObject(
+                physical.metadataUri(), original.revision(), original.contentSha256());
+        var metadata = TableMetadataParser.read(new InMemoryInputFile(physical.metadataUri(), bytes));
+        assertThat(metadata.uuid()).isEqualTo(physical.generation().tableUuid().toString());
+        assertThat(metadata.location()).isEqualTo(physical.root());
+        assertThat(metadata.currentSnapshot()).isNotNull();
+        assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(physical.generation().nativeSnapshot());
+        assertThat(metadata.schema().caseInsensitiveFindField("amount").type())
+                .isEqualTo(org.apache.iceberg.types.Types.DecimalType.of(precision, scale));
+    }
+
     @FunctionalInterface
     private interface ExactSdkRows {
         void verify(BaseTable table) throws Exception;
