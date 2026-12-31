@@ -472,7 +472,12 @@ upper snapshot. Cloud execution requires separate qualification.
 Row filters or column masks remain excluded until affected keys can be proven
 under the same policy transformations. Affected-key and CDC are registered for
 qualified exact single-source Iceberg grouping aggregates; other sources fail
-closed before execution.
+closed before execution. The private retained interval for a keyed kind carries
+the exact typed grouping-key membership (ordered field identities and canonical
+tuples) next to its SDK interval commitment. Append-only and partition
+replacement records keep their original bytes, and a keyed interval whose
+membership is absent, unsorted, non-canonical, bound to other endpoints or
+relabelled under the other grouped kind is rejected by Meta.
 
 V228 extends the original retained execution to single-source Iceberg
 `APPEND_ONLY`. Source TARGET

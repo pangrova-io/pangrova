@@ -346,6 +346,7 @@ pub(in crate::source) fn interval_task_authority(selected:&mut Selected<'_, '_>,
     if selection.dependency.is_some()||refresh.dependency.is_some()||req.owner!=*owner||req.acceptance!=acceptance
         ||req.revision!=signed.authorization_revision||interval.preparation_sha256!=signed.preparation
         ||interval.exact_sdk_interval_sha256!=signed.interval_sha256||interval.kind!=signed.kind
+        ||interval.grouped!=signed.grouped
         ||retained_interval_sha256!=Some(signed.retained_roster_sha256)
         ||refresh.operation_id().map_err(err)?!=selection.reservation||refresh.prepared.table_uuid!=selection.table_uuid
         ||input.table_uuid!=signed.target.uuid||input.snapshot.snapshot_id!=signed.target.snapshot||input.roster_sha256!=signed.target.membership_sha256{return Ok(None)}

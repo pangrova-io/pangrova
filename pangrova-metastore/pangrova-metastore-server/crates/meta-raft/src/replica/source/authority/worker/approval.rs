@@ -360,6 +360,13 @@ impl SignedReadTaskApproval {
             let retained_roster_sha256=digest(&mut input)?;let interval_sha256=digest(&mut input)?;
             let kind=interval_kind(*input.first()?)?;
             input=input.strip_prefix(&[kind as u8])?;
+            // Grouped evidence is signed only for keyed/CDC. It sits directly
+            // after the original kind tag so append/partition bytes never change.
+            let grouped=if kind.grouped(){
+                let (value,used)=meta_protocol::source::materialization::decode_grouped(input).ok()?;
+                input=&input[used..];
+                Some(value)
+            }else{None};
             let base_generation=input.split_off(..16)?.try_into().ok()?;let before_snapshot=number(&mut input)?;
             let base=interval_endpoint(&mut input)?;let target=interval_endpoint(&mut input)?;
             let catalog=text(&mut input)?;let catalog_incarnation=text(&mut input)?;
@@ -374,7 +381,8 @@ impl SignedReadTaskApproval {
                 retained_roster_sha256,interval_sha256,kind,base_generation,before_snapshot,base,target,catalog,catalog_incarnation,
                 signed_approval_sha256:Sha256::digest(&self.raw).into(),
                 signed_roster_sha256:Sha256::digest(m::interval_task_roster(intent.seal_sha256,&self.raw).ok()?).into(),
-                writer_binding_sha256:m::interval_writer_binding(reservation,output,authorization,held_revision,publication_revision).ok()?};
+                writer_binding_sha256:m::interval_writer_binding(reservation,output,authorization,held_revision,publication_revision).ok()?,
+                grouped};
             if !interval.valid(){return None}
             materialization=Some(m::TaskSelection{table_uuid,reservation,output,authorization,dependency:None,interval:Some(interval)});
             (Some(Box::new(source)),None)

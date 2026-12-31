@@ -24,6 +24,9 @@ pub struct IntervalPreparationIntent{
     pub target_snapshot:u64,
     pub target_head_revision:u64,
     pub target_head_sha256:Hash,
+    /// Exact grouped membership committed before any SDK interval exists.
+    /// Required for keyed/CDC and absent for append/partition replacement.
+    pub grouped:Option<GroupedMembership>,
 }
 impl IntervalPreparationIntent{
     pub fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
@@ -36,6 +39,11 @@ impl IntervalPreparationIntent{
             || self.before_snapshot>i64::MAX as u64||self.target_snapshot>i64::MAX as u64{
             return Err(CodecError::Inconsistent)
         }
+        let Some(source)=self.request.identity.sources.first().and_then(|v|v.ordinary()) else{return Err(CodecError::Inconsistent)};
+        if self.grouped.is_some()!=self.kind.grouped(){return Err(CodecError::Inconsistent)}
+        if let Some(grouped)=&self.grouped{
+            grouped.require_digest(self.kind,self.base_generation,self.before_snapshot,self.target_snapshot,source)?;
+        }
         self.request.append(p)?;
         p.extend(self.publication_revision.to_be_bytes());p.extend(self.definition_revision.to_be_bytes());
         require_hash(&self.definition_sha256)?;p.extend(self.definition_sha256);
@@ -43,13 +51,20 @@ impl IntervalPreparationIntent{
         require_hash(&self.before_retained_use_sha256)?;p.extend(self.before_retained_use_sha256);
         p.extend(self.before_snapshot.to_be_bytes());p.extend(self.target_snapshot.to_be_bytes());p.extend(self.target_head_revision.to_be_bytes());
         require_hash(&self.target_head_sha256)?;p.extend(self.target_head_sha256);
+        if let Some(grouped)=&self.grouped{
+            grouped.append(p)?;
+        }
         Ok(())
     }
     pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        let request=Request::read(r)?;
+        let publication_revision=r.u64()?;let definition_revision=r.u64()?;let definition_sha256=hash(r)?;
+        let kind=IntervalKind::read(r)?;let base_generation=id(r)?;let before_retained_use_sha256=hash(r)?;
+        let before_snapshot=r.u64()?;let target_snapshot=r.u64()?;let target_head_revision=r.u64()?;let target_head_sha256=hash(r)?;
+        let grouped=if kind.grouped(){Some(GroupedMembership::read(r)?)}else{None};
         let value=Self{
-            request:Request::read(r)?,publication_revision:r.u64()?,definition_revision:r.u64()?,definition_sha256:hash(r)?,
-            kind:IntervalKind::read(r)?,base_generation:id(r)?,before_retained_use_sha256:hash(r)?,
-            before_snapshot:r.u64()?,target_snapshot:r.u64()?,target_head_revision:r.u64()?,target_head_sha256:hash(r)?,
+            request,publication_revision,definition_revision,definition_sha256,kind,base_generation,
+            before_retained_use_sha256,before_snapshot,target_snapshot,target_head_revision,target_head_sha256,grouped,
         };
         value.append(&mut Vec::new())?;Ok(value)
     }
@@ -80,6 +95,7 @@ impl IntervalPreparationIntent{
             && self.kind==interval.kind&&self.base_generation==interval.base_generation
             && self.before_retained_use_sha256==interval.before_retained_use_sha256
             && self.before_snapshot==interval.before_snapshot&&self.target_snapshot==interval.target_snapshot
+            && self.grouped==interval.grouped
             && interval.preparation_sha256==self.digest().unwrap_or([0;32])
     }
 }

@@ -418,6 +418,16 @@ mod tests {
         ((u128::from(most) << 64) | u128::from(least)).to_be_bytes()
     }
 
+    /// Exact connector-shaped grouped membership bound to these test endpoints.
+    fn grouped(kind: IntervalKind, request: &Request, base: [u8; 16], before: u64,
+            target: u64) -> GroupedMembership {
+        let source = request.identity.sources[0].ordinary().unwrap();
+        let fields = vec![GroupedField { id: 1, name: "region".into(), scalar: GroupedScalar::String }];
+        let keys = vec![vec![None], vec![Some("eu".into())]];
+        let membership_sha256 = GroupedMembership::digest(kind, base, before, target, source, &fields, &keys).unwrap();
+        GroupedMembership { fields, keys, membership_sha256 }
+    }
+
     fn refresh() -> Refresh {
         Refresh {
             bootstrap_create_sha256: None,
@@ -581,7 +591,7 @@ mod tests {
         assert_eq!(Refresh::read(&mut cursor).unwrap(),changed);cursor.finish().unwrap();
         changed.request.identity.dynamic_table=true;assert!(changed.operation_id().is_err());
         let mut wrong=full;wrong.interval=Some(Interval{kind:IntervalKind::AppendOnly,base_generation:[0x66;16],
-            before_retained_use_sha256:[0x31;32],before_snapshot:17,target_snapshot:23,exact_sdk_interval_sha256:[0x32;32],preparation_sha256:[0x67;32]});
+            before_retained_use_sha256:[0x31;32],before_snapshot:17,target_snapshot:23,exact_sdk_interval_sha256:[0x32;32],preparation_sha256:[0x67;32],grouped:None});
         assert!(wrong.operation_id().is_err());
     }
 
@@ -590,7 +600,7 @@ mod tests {
         let mut refresh=refresh();refresh.request.epoch=2;
         let full=refresh.operation_id().unwrap();
         refresh.interval=Some(Interval{kind:IntervalKind::AppendOnly,base_generation:[0x66;16],before_retained_use_sha256:[0x31;32],
-            before_snapshot:17,target_snapshot:23,exact_sdk_interval_sha256:[0x32;32],preparation_sha256:[0x67;32]});
+            before_snapshot:17,target_snapshot:23,exact_sdk_interval_sha256:[0x32;32],preparation_sha256:[0x67;32],grouped:None});
         assert_ne!(refresh.operation_id().unwrap(),full);
         let bytes={let mut out=Vec::new();refresh.append(&mut out).unwrap();out};
         let mut cursor=Cursor::new(&bytes);assert_eq!(Refresh::read(&mut cursor).unwrap(),refresh);cursor.finish().unwrap();
@@ -611,10 +621,10 @@ mod tests {
         refresh.source_heads=vec![8];
         let intent=IntervalPreparationIntent{request:refresh.request.clone(),publication_revision:7,definition_revision:4,
             definition_sha256:refresh.definition_sha256,kind:IntervalKind::AppendOnly,base_generation:[0x66;16],
-            before_retained_use_sha256:[0x31;32],before_snapshot:17,target_snapshot:23,target_head_revision:8,target_head_sha256:[0x51;32]};
+            before_retained_use_sha256:[0x31;32],before_snapshot:17,target_snapshot:23,target_head_revision:8,target_head_sha256:[0x51;32],grouped:None};
         assert_eq!(IntervalPreparationIntent::decode(&intent.body().unwrap()).unwrap(),intent);
         refresh.interval=Some(Interval{kind:intent.kind,base_generation:intent.base_generation,before_retained_use_sha256:intent.before_retained_use_sha256,
-            before_snapshot:intent.before_snapshot,target_snapshot:intent.target_snapshot,exact_sdk_interval_sha256:[0x32;32],preparation_sha256:intent.digest().unwrap()});
+            before_snapshot:intent.before_snapshot,target_snapshot:intent.target_snapshot,exact_sdk_interval_sha256:[0x32;32],preparation_sha256:intent.digest().unwrap(),grouped:None});
         assert!(intent.matches_seed(&refresh.seed()));
         assert_eq!(refresh.seed().subject_statement_sha256().unwrap(),intent.digest().unwrap());
         let mut changed=intent.clone();changed.target_snapshot+=1;
@@ -648,6 +658,7 @@ mod tests {
                 target_snapshot: 23,
                 target_head_revision: 8,
                 target_head_sha256: [0x51; 32],
+                grouped: Some(grouped(kind, &refresh.request, [0x66; 16], 17, 23)),
             };
             let body = intent.body().unwrap();
             assert_eq!(IntervalPreparationIntent::decode(&body).unwrap(), intent);
@@ -660,6 +671,7 @@ mod tests {
                 target_snapshot: intent.target_snapshot,
                 exact_sdk_interval_sha256: [0x32; 32],
                 preparation_sha256: intent.digest().unwrap(),
+                grouped: intent.grouped.clone(),
             });
             assert!(intent.matches_seed(&refresh.seed()));
             assert_eq!(refresh.seed().subject_statement_sha256().unwrap(), intent.digest().unwrap());
@@ -679,8 +691,23 @@ mod tests {
             }
             let mut other = intent.clone();
             other.kind = if kind == IntervalKind::AffectedKey { IntervalKind::Cdc } else { IntervalKind::AffectedKey };
+            other.grouped = Some(grouped(other.kind, &refresh.request, [0x66; 16], 17, 23));
             assert_ne!(other.digest().unwrap(), intent.digest().unwrap());
             assert!(!other.matches_seed(&refresh.seed()));
+            // A grouped kind without exact membership, a substituted tuple,
+            // and a kind relabel that keeps the original tuples all fail.
+            let mut absent = intent.clone();
+            absent.grouped = None;
+            assert!(absent.body().is_err());
+            let mut substituted = intent.grouped.clone().unwrap();
+            substituted.keys[0][0] = Some("us".into());
+            let mut relabelled = intent.clone();
+            relabelled.grouped = Some(substituted);
+            assert!(relabelled.body().is_err());
+            let mut cross_kind = refresh.clone();
+            cross_kind.interval.as_mut().unwrap().grouped = Some(grouped(
+                other.kind, &refresh.request, [0x66; 16], 17, 23));
+            assert!(cross_kind.operation_id().is_err());
         }
     }
 
@@ -711,6 +738,11 @@ mod tests {
                     target_snapshot: 23,
                     exact_sdk_interval_sha256: [0x32; 32],
                     preparation_sha256: [0x67; 32],
+                    grouped: if kind.grouped() {
+                        Some(grouped(kind, &original.request, [0x66; 16], 17, 23))
+                    } else {
+                        None
+                    },
                 });
             }
             // Derive the history from an actual canonical original business

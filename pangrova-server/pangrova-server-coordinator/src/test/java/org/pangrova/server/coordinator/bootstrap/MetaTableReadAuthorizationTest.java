@@ -151,11 +151,106 @@ class MetaTableReadAuthorizationTest {
         assertThat(MetaColumnTags.field(List.of(field), "EMAIL")).isSameAs(field);
         assertThatThrownBy(() -> MetaColumnTags.field(List.of(field, field), "email"))
                 .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
-        var policy = new MetaTableReadAuthorization.Policy(selected, Optional.empty(), java.util.Map.of("email", field));
+        var policy = new MetaTableReadAuthorization.Policy(selected, Optional.empty(), java.util.Map.of("email", field),
+                MetaTableReadAuthorization.Owner.ICEBERG_INPUT);
         assertThat(policy.mask("email")).hasValueSatisfying(mask -> assertThat(mask).contains("***@***"));
         var conflicting = new Column(1, "email", true, Optional.of("NULL"), tags);
         var denied = new MetaTableReadAuthorization.Policy(selected, Optional.empty(),
-                java.util.Map.of("email", conflicting));
+                java.util.Map.of("email", conflicting), MetaTableReadAuthorization.Owner.ICEBERG_INPUT);
         assertThatThrownBy(() -> denied.mask("email")).isInstanceOf(AuthorizationDeniedException.class);
+    }
+
+    private SelectedTableRead managed(String format) {
+        return new SelectedTableRead("tenant", "alice", 7,
+                new SourceCatalogDeployment("lake", "inc", 1), new QualifiedTableName("lake", "sales", "orders"),
+                new TableIdentity(format, uuid.toString(), root, "schema"), 2, 3, digest, receipt);
+    }
+
+    @Test
+    void wholeTableOwnersPropagateTheirExactUnfilteredRoster() {
+        for (var owner : List.of(MetaTableReadAuthorization.Owner.PAIMON,
+                MetaTableReadAuthorization.Owner.ORDINARY_LANCE,
+                MetaTableReadAuthorization.Owner.EXTERNAL_LANCE)) {
+            var format = owner == MetaTableReadAuthorization.Owner.PAIMON
+                    ? ConnectorFormat.PAIMON.formatName() : ConnectorFormat.LANCE.formatName();
+            var policy = MetaTableReadAuthorization.Policy.wholeTable(managed(format), owner, format,
+                    List.of(new Column(1, "id", true, Optional.empty(), java.util.Map.of()),
+                            new Column(2, "email", true, Optional.empty(), java.util.Map.of())));
+            assertThat(policy.rowFilter()).isEmpty();
+            assertThat(policy.mask("id")).isEmpty();
+            assertThat(policy.mask("email")).isEmpty();
+            assertThatThrownBy(() -> policy.mask("other")).isInstanceOf(AuthorizationDeniedException.class);
+            assertThatCode(policy::requireUnfilteredMetadata).doesNotThrowAnyException();
+            assertThat(policy.owner()).isEqualTo(owner);
+        }
+    }
+
+    @Test
+    void wholeTableDeclarationFailsClosedOnAnyRestrictionOrForeignShape() {
+        var format = ConnectorFormat.LANCE.formatName();
+        var owner = MetaTableReadAuthorization.Owner.ORDINARY_LANCE;
+        var read = managed(format);
+        for (var blocked : List.of(
+                new Column(1, "id", false, Optional.empty(), java.util.Map.of()),
+                new Column(1, "id", true, Optional.of("NULL"), java.util.Map.of()),
+                new Column(1, "id", true, Optional.empty(), java.util.Map.of("pii_type", "PII_EMAIL")),
+                new Column(-1, "id", true, Optional.empty(), java.util.Map.of()),
+                new Column(1, " ", true, Optional.empty(), java.util.Map.of()))) {
+            assertThatThrownBy(() -> MetaTableReadAuthorization.Policy
+                    .wholeTable(read, owner, format, List.of(blocked)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+        }
+        var id = new Column(1, "id", true, Optional.empty(), java.util.Map.of());
+        assertThatThrownBy(() -> MetaTableReadAuthorization.Policy.wholeTable(read, owner, format, List.of()))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> MetaTableReadAuthorization.Policy.wholeTable(read, owner, format, List.of(id, id)))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> MetaTableReadAuthorization.Policy.wholeTable(read, owner, format, List.of(id,
+                new Column(2, "id", true, Optional.empty(), java.util.Map.of()))))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        // Only the typed Iceberg input states a row filter or a mask.
+        assertThatThrownBy(() -> MetaTableReadAuthorization.Policy.wholeTable(read,
+                MetaTableReadAuthorization.Owner.ICEBERG_INPUT, format, List.of(id)))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        // A foreign format, a missing table UUID or a missing schema fingerprint cannot select a policy.
+        assertThatThrownBy(() -> MetaTableReadAuthorization.Policy.wholeTable(read, owner,
+                ConnectorFormat.PAIMON.formatName(), List.of(id)))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> new SelectedTableRead("tenant", "alice", 7,
+                new SourceCatalogDeployment("lake", "inc", 1), new QualifiedTableName("lake", "sales", "orders"),
+                new TableIdentity(format, "", root, "schema"), 2, 3, digest, receipt))
+                .isInstanceOf(IllegalArgumentException.class);
+        var missingFingerprint = new SelectedTableRead("tenant", "alice", 7,
+                new SourceCatalogDeployment("lake", "inc", 1), new QualifiedTableName("lake", "sales", "orders"),
+                new TableIdentity(format, uuid.toString(), root, ""), 2, 3, digest, receipt);
+        assertThatThrownBy(() ->
+                MetaTableReadAuthorization.Policy.wholeTable(missingFingerprint, owner, format, List.of(id)))
+                .isInstanceOf(AuthorizationDeniedException.class);
+    }
+
+    @Test
+    void wholeTableOwnerCanNeverStateARowFilterOrAnEmptyRoster() {
+        var format = ConnectorFormat.PAIMON.formatName();
+        var columns = java.util.Map.of("id", new Column(1, "id", true, Optional.empty(), java.util.Map.of()));
+        assertThatThrownBy(() -> new MetaTableReadAuthorization.Policy(managed(format),
+                Optional.of("id > 0"), columns, MetaTableReadAuthorization.Owner.PAIMON))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> new MetaTableReadAuthorization.Policy(managed(format),
+                Optional.empty(), java.util.Map.of(), MetaTableReadAuthorization.Owner.PAIMON))
+                .isInstanceOf(AuthorizationDeniedException.class);
+    }
+
+    @Test
+    void metadataScopeCannotBecomeAPaimonOrLanceDataRead() {
+        var target = new Target("lake", "sales", "orders",
+                Optional.of(new MetadataScope(selected.deployment(), "tenant", selected.identity())));
+        var scopes = MetaReadPolicyScopes.bind(Set.of(target), new MetaIcebergPlanningRead(null, null));
+        for (var format : List.of(ConnectorFormat.PAIMON.formatName(), ConnectorFormat.LANCE.formatName())) {
+            var bound = new MetaTableReadAuthorization(null, null, scopes);
+            assertThatThrownBy(() -> bound.requireSelected(managed(format)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> bound.requireUnfilteredMetadata("lake", "sales", "orders"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+        }
     }
 }

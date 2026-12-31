@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.EmptyPaimonReadProof;
 import org.pangrova.connector.api.metadata.EmptySelectedRead;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy;
@@ -17,6 +18,7 @@ import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.mask.TableColumnMasks;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -79,20 +81,22 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
                     .reselect(catalogs, access, read);
             if (!read.equals(current.evidence())) throw denied();
             // Raw reads require a separate signed grant bound to this subject, table UUID and schema digest.
-            var decision = current.binding().schemaIdentity().orElseThrow().fields().stream()
-                    .map(field -> new Column(field.fieldId().orElseThrow(MetaTableReadAuthorization::denied),
-                            field.name(), true, Optional.empty(), Map.of()))
-                    .collect(Collectors.toUnmodifiableMap(Column::name, Function.identity()));
-            selected.put(key, new Policy(read, Optional.empty(), decision));
+            var decision = current.binding().schemaIdentity().orElseThrow(MetaTableReadAuthorization::denied);
+            var policy = Policy.wholeTable(read, Owner.PAIMON, ConnectorFormat.PAIMON.formatName(),
+                    declared(decision.fields()));
+            access.requireLive();
+            selected.put(key, policy);
             return;
         }
         if (ConnectorFormat.LANCE.formatName().equals(read.identity().format())) {
             var ordinary=catalogs.protectedLance().filter(role->role.ordinary.owns(read));
             if(ordinary.isPresent()){
-                var fields=ordinary.get().ordinary.require(access,read).fields();
-                var columns=fields.entrySet().stream().map(f->new Column(f.getValue(),f.getKey(),true,Optional.empty(),Map.of()))
-                        .collect(Collectors.toUnmodifiableMap(Column::name,Function.identity()));
-                selected.put(key,new Policy(read,Optional.empty(),columns));return;
+                var physical=ordinary.get().ordinary.require(access,read);
+                var fields=physical.fields().entrySet().stream()
+                        .map(f->new Column(f.getValue(),f.getKey(),true,Optional.empty(),Map.of())).toList();
+                var policy=Policy.wholeTable(read,Owner.ORDINARY_LANCE,ConnectorFormat.LANCE.formatName(),fields);
+                access.requireLive();
+                selected.put(key,policy);return;
             }
             var restrictedReader=catalogs.protectedLance().filter(role->role.owns(read));
             if(restrictedReader.isPresent()){
@@ -104,14 +108,17 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
             // authorizes every field. No metadata grant or imported name can select this branch.
             var decision = current.role().declaration().getReadDeclaration().getFieldsList().stream()
                     .map(field -> new Column(field.getFieldId(), field.getName(), true, Optional.empty(), Map.of()))
-                    .collect(Collectors.toUnmodifiableMap(Column::name, Function.identity()));
-            selected.put(key, new Policy(read, Optional.empty(), decision));
+                    .toList();
+            var policy = Policy.wholeTable(read, Owner.EXTERNAL_LANCE, ConnectorFormat.LANCE.formatName(), decision);
+            access.requireLive();
+            selected.put(key, policy);
             return;
         }
         selected.put(key, load(read, access).policy());
     }
 
-    private record EmptyPolicy(EmptySelectedRead proof, ConnectorQueryAuthority owner,
+    /** One declared-empty relation. Its exact owner roster is proven to hold no rows at all. */
+    private record EmptyPolicy(EmptySelectedRead proof, ConnectorQueryAuthority issuer,
             Map<String, Column> columns) {}
 
     @Override
@@ -125,7 +132,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         }
         if (access == null) access = catalogs.read(identity.tenant(), user.principal());
         var previous = empty.get(key);
-        if (previous != null && (previous.proof() != proof || previous.owner() != owner)) throw denied();
+        if (previous != null && (previous.proof() != proof || previous.issuer() != owner)) throw denied();
         org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding;
         if (proof instanceof EmptyPaimonReadProof paimon) {
             binding=catalogs.paimon().orElseThrow(MetaTableReadAuthorization::denied).requireEmpty(access,paimon,owner);
@@ -135,17 +142,14 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
             throw denied();
         }
         proof.requireBinding(binding);
-        var columns = binding.schemaIdentity().orElseThrow().fields().stream()
-                .map(field -> new Column(field.fieldId().orElseThrow(MetaTableReadAuthorization::denied),
-                        field.name(), true, Optional.empty(), Map.of()))
-                .collect(Collectors.toUnmodifiableMap(Column::name, Function.identity()));
+        var columns = roster(declared(binding.schemaIdentity().orElseThrow(MetaTableReadAuthorization::denied).fields()));
         empty.put(key, new EmptyPolicy(proof, owner, columns));
         access.requireLive();
     }
 
     private EmptyPolicy emptyPolicy(QualifiedTableName name) {
         var original = empty.get(name);
-        if (original != null) requireEmpty(original.proof(), original.owner());
+        if (original != null) requireEmpty(original.proof(), original.issuer());
         return original;
     }
 
@@ -185,7 +189,33 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         return new Authorized(catalog, target, input, policy);
     }
 
-    record Policy(SelectedTableRead read, Optional<String> rowFilter, Map<String, Column> columns) {
+    /**
+     * The Meta owner whose contract states one read's policy. A whole-table owner states the
+     * complete unrestricted surface of its exact table identity and cannot represent a filter
+     * or a mask, so a policy from it is admitted only as that whole surface. Only the typed
+     * Iceberg input carries a row filter and per-column masks.
+     */
+    enum Owner {
+        ICEBERG_INPUT,
+        /** Explicit Paimon read policy for one exact schema. It cannot represent masked data. */
+        PAIMON,
+        /** Ordinary Lance scalar decision for one exact Dataset version; it carries no restriction. */
+        ORDINARY_LANCE,
+        /** Explicit whole-table grant bound to one signed external Lance registration. */
+        EXTERNAL_LANCE
+    }
+
+    record Policy(SelectedTableRead read, Optional<String> rowFilter, Map<String, Column> columns, Owner owner) {
+        Policy {
+            java.util.Objects.requireNonNull(read, "read");
+            java.util.Objects.requireNonNull(rowFilter, "rowFilter");
+            java.util.Objects.requireNonNull(owner, "owner");
+            if (columns == null || columns.isEmpty()) throw denied();
+            columns = Map.copyOf(columns);
+            // A whole-table owner cannot restrict rows; only the typed Iceberg input states a filter.
+            if (owner != Owner.ICEBERG_INPUT && rowFilter.isPresent()) throw denied();
+        }
+
         static Policy require(SelectedTableRead read, Input input) {
             var original = read.metadata();
             if (!ConnectorFormat.ICEBERG.formatName().equals(read.identity().format())
@@ -201,7 +231,23 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
                 throw denied();
             }
             return new Policy(read, input.rowFilter(), input.columns().stream()
-                    .collect(Collectors.toUnmodifiableMap(Column::name, Function.identity())));
+                    .collect(Collectors.toUnmodifiableMap(Column::name, Function.identity())), Owner.ICEBERG_INPUT);
+        }
+
+        /**
+         * Bind one owner-stated whole-table policy to this exact read. The owner must be the one
+         * named by the read format, the read must carry its stable table identity, and the roster
+         * must be complete, addressable and free of any restriction the owner cannot express.
+         */
+        static Policy wholeTable(SelectedTableRead read, Owner owner, String format, List<Column> fields) {
+            if (read == null || owner == null || owner == Owner.ICEBERG_INPUT || format == null
+                    || read.identity() == null || !format.equals(read.identity().format())
+                    || !read.identity().hasFormatUuid() || read.identity().formatTableUuid().isBlank()
+                    || read.identity().schemaFingerprint() == null
+                    || read.identity().schemaFingerprint().isBlank()) {
+                throw denied();
+            }
+            return new Policy(read, Optional.empty(), roster(fields), owner);
         }
 
         Optional<String> mask(String name) {
@@ -226,12 +272,50 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
                 if (mask(name).isPresent()) throw denied();
             }
         }
+
+        /**
+         * The reader that consumes this policy must still be the same subject at the same
+         * authorization revision; an owner-declared whole table never widens after revocation.
+         */
+        void requireCurrent(CoordinatorMetaCatalogAuthority.Access current) {
+            if (!read.tenant().equals(current.tenant()) || !read.principal().equals(current.principal())
+                    || read.authorizationRevision() != current.revision()) {
+                throw denied();
+            }
+            current.requireLive();
+        }
+    }
+
+    /** Bound on the exact column roster a whole-table owner may declare for one read. */
+    private static final int MAX_READ_COLUMNS = 1024;
+
+    /** Exact SDK columns as an unrestricted roster; the owner-stated policy decides readability. */
+    private static List<Column> declared(List<ConnectorTableMetadata.Column> fields) {
+        return fields.stream()
+                .map(field -> new Column(field.fieldId().orElseThrow(MetaTableReadAuthorization::denied),
+                        field.name(), true, Optional.empty(), Map.of()))
+                .toList();
+    }
+
+    /** Complete, unique and addressable roster. A restriction the owner cannot express is refused. */
+    private static Map<String, Column> roster(List<Column> fields) {
+        if (fields == null || fields.isEmpty() || fields.size() > MAX_READ_COLUMNS) throw denied();
+        Map<String, Column> columns = new HashMap<>();
+        java.util.Set<Integer> ids = new java.util.HashSet<>();
+        for (var field : fields) {
+            if (field == null || field.name() == null || field.name().isBlank() || field.id() < 0
+                    || !field.readable() || field.mask().isPresent() || field.tags() == null
+                    || !field.tags().isEmpty() || !ids.add(field.id()) || columns.put(field.name(), field) != null) {
+                throw denied();
+            }
+        }
+        return Map.copyOf(columns);
     }
 
     private Policy policy(String catalog, String schema, String table) {
         var result = selected.get(new QualifiedTableName(catalog, schema, table));
-        if (result == null) throw denied();
-        access.requireLive();
+        if (result == null || access == null) throw denied();
+        result.requireCurrent(access);
         return result;
     }
 
@@ -261,7 +345,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         };
         var current = policy(catalog, schema, table);
         return column -> {
-            access.requireLive();
+            current.requireCurrent(access);
             return current.mask(column);
         };
     }
@@ -282,9 +366,9 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
             requireSelect(catalog, schema, table);
         }
         var current = selected.get(key);
-        if (current == null) throw denied();
+        if (current == null || access == null) throw denied();
         current.requireUnfilteredMetadata();
-        access.requireLive();
+        current.requireCurrent(access);
     }
 
     private static AuthorizationDeniedException denied() {
