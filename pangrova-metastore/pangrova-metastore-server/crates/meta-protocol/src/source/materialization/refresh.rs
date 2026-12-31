@@ -631,6 +631,83 @@ mod tests {
     }
 
     #[test]
+    fn history_preserves_original_full_and_incremental_kind_at_both_attempt_cuts() {
+        use history::{AttemptState, RefreshKind, Trigger};
+        let accepted_at = InstantValue { epoch_second: 100, nano: 0 };
+        let published_at = InstantValue { epoch_second: 101, nano: 0 };
+        let origin = history::AttemptOrigin {
+            definition_revision: 4,
+            trigger: Trigger::Manual,
+        };
+        for (interval_kind, expected) in [
+            (None, RefreshKind::Full),
+            (Some(IntervalKind::AppendOnly), RefreshKind::AppendOnly),
+            (Some(IntervalKind::PartitionReplace), RefreshKind::PartitionReplace),
+        ] {
+            let mut original = refresh();
+            if let Some(kind) = interval_kind {
+                original.request.epoch = 2;
+                original.interval = Some(Interval {
+                    kind,
+                    base_generation: [0x66; 16],
+                    before_retained_use_sha256: [0x31; 32],
+                    before_snapshot: 17,
+                    target_snapshot: 23,
+                    exact_sdk_interval_sha256: [0x32; 32],
+                    preparation_sha256: [0x67; 32],
+                });
+            }
+            // Derive the history from an actual canonical original business
+            // payload after its durable round trip, not a free-form kind label.
+            let frozen = MaterializationCell::Refresh {
+                original: Box::new(original.clone()),
+                accepted_at,
+                history_origin: Some(origin),
+                retained_target_sha256: Some([0x41; 32]),
+                retained_interval_sha256: interval_kind.map(|_| [0x42; 32]),
+            };
+            let (_, selected) = MaterializationCell::decode(&frozen.encode(10).unwrap()).unwrap();
+            assert_eq!(selected, frozen);
+            let MaterializationCell::Refresh { original: selected, accepted_at, history_origin, .. } = selected
+            else { panic!("expected the original refresh"); };
+            for published in [None, Some(published_at)] {
+                let attempt = Attempt::selected_origin(&selected, accepted_at, published, history_origin);
+                assert_eq!(attempt.fact.kind, expected);
+                assert_eq!(attempt.fact.attempt_id, original.generation());
+                assert_eq!(attempt.execution, original.request.owner.execution_id);
+                assert_eq!(attempt.fact.object.name, original.request.identity.name);
+                assert_eq!(attempt.fact.object.incarnation, original.request.identity.incarnation);
+                assert_eq!(attempt.fact.definition_revision, origin.definition_revision);
+                assert_eq!(attempt.fact.trigger, origin.trigger);
+                assert_eq!(attempt.fact.time.created, accepted_at);
+                assert_eq!(attempt.fact.time.updated, published.unwrap_or(accepted_at));
+                assert_eq!(attempt.fact.state,
+                    if published.is_some() { AttemptState::Published } else { AttemptState::Building });
+                let revision = if published.is_some() { 11 } else { 10 };
+                let row = MaterializationCell::Attempt(Box::new(attempt.clone()));
+                assert_eq!(MaterializationCell::decode(&row.encode(revision).unwrap()).unwrap(), (revision, row));
+
+                for unsupported in [RefreshKind::AffectedKey, RefreshKind::Cdc] {
+                    let mut invalid = attempt.clone();
+                    invalid.fact.kind = unsupported;
+                    assert!(MaterializationCell::Attempt(Box::new(invalid)).encode(revision).is_err());
+                }
+                if interval_kind.is_some() {
+                    let mut wrong_kind = attempt.clone();
+                    wrong_kind.fact.kind = RefreshKind::Full;
+                    // The persisted snapshot validator reconstructs this same
+                    // original Attempt and requires exact row equality.
+                    assert_ne!(wrong_kind,
+                        Attempt::selected_origin(&selected, accepted_at, published, history_origin));
+                    let mut wrong_trigger = attempt;
+                    wrong_trigger.fact.trigger = Trigger::Creation;
+                    assert!(MaterializationCell::Attempt(Box::new(wrong_trigger)).encode(revision).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn history_keeps_actual_scheduled_definition_cut() {
         let refresh=refresh();
         let selected=history::AttemptOrigin{definition_revision:7,trigger:history::Trigger::Scheduled};

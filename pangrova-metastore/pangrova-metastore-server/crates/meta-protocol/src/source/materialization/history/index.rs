@@ -46,7 +46,7 @@ impl Attempt {
                     incarnation: id.incarnation,
                 },
                 definition_revision: origin.map_or(1,|v|v.definition_revision),
-                kind: RefreshKind::Full,
+                kind: refresh.interval.as_ref().map_or(RefreshKind::Full, |interval| interval.kind.history()),
                 trigger: origin.map_or(Trigger::Manual,|v|v.trigger),
                 state: if published.is_some() {
                     AttemptState::Published
@@ -79,7 +79,14 @@ impl Attempt {
             || self.execution.len() > 1024
             || self.fact.attempt_id != execution_generation(&self.execution)
             || !(1..=i64::MAX as u64).contains(&self.fact.definition_revision)
-            || self.fact.kind != RefreshKind::Full
+            // Only the kinds derivable from the original materialization Refresh
+            // are valid here. Restore also compares the entire Attempt against
+            // the exact original Refresh/Capture at its persisted cut.
+            || !matches!(
+                self.fact.kind,
+                RefreshKind::Full | RefreshKind::AppendOnly | RefreshKind::PartitionReplace
+            )
+            || (self.fact.trigger == Trigger::Creation && self.fact.kind != RefreshKind::Full)
             || !matches!(self.fact.trigger,Trigger::Manual|Trigger::Scheduled|Trigger::Creation)
             || self.fact.error_code.is_some()
             || self.fact.requesting != self.fact.definer
