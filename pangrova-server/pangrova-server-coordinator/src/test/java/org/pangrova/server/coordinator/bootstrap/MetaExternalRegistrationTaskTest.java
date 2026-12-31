@@ -106,6 +106,9 @@ class MetaExternalRegistrationTaskTest {
         assertThatThrownBy(() -> observation.verify(location, reopened, budget, () -> {}))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("External observation requires exact provider version reads");
+        var tampered = new Readback(provider, true, "provider-version", "tampered");
+        assertThatThrownBy(() -> observation.verify(location, tampered, budget, () -> {}))
+                .isInstanceOf(IOException.class).hasMessageContaining("admitted digest");
     }
 
     private static void verifyInventory(String scheme, StorageType provider) {
@@ -134,8 +137,11 @@ class MetaExternalRegistrationTaskTest {
         return observation;
     }
 
-    private record Readback(StorageType storageType, boolean supportsExactVersionReads, String observedVersion)
-            implements ObjectStoreAccessor {
+    private record Readback(StorageType storageType, boolean supportsExactVersionReads, String observedVersion,
+                            String content) implements ObjectStoreAccessor {
+        Readback(StorageType storageType, boolean supportsExactVersionReads, String observedVersion) {
+            this(storageType, supportsExactVersionReads, observedVersion, MANIFEST);
+        }
         @Override public FileStat statRevision(ObjectLocation location, ExactObjectRevision revision) {
             if (!supportsExactVersionReads) throw new AssertionError("Unqualified provider received a stat");
             assertThat(revision).isEqualTo(location.exactRevision(
@@ -150,7 +156,7 @@ class MetaExternalRegistrationTaskTest {
             assertThat(observedVersion).isEqualTo(revision.versionId());
             assertThat(offset).isZero();
             assertThat(length).isEqualTo(revision.sizeBytes());
-            return new ByteArrayInputStream(MANIFEST.getBytes(StandardCharsets.UTF_8));
+            return new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8));
         }
 
         @Override public FileStat head(ObjectLocation l, String p) { throw new AssertionError(); }
