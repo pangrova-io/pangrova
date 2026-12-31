@@ -92,7 +92,7 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
             assertThat(processes.query("SHOW CLUSTERING STATUS FOR TABLE " + TABLE, FLIGHT).output())
                     .contains("100.00%");
             assertThat(processes.query("SELECT SUM(id) AS retained_total FROM " + TABLE, FLIGHT).output())
-                    .contains("6");
+                    .containsPattern("(?m)^\\h*\\|\\h*6\\h*\\|\\h*$");
         }
     }
 
@@ -124,7 +124,8 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
                 verifyScopedWinnerFiles(processes);
                 assertThat(processes.query("SELECT payload, SUM(id) AS retained_total FROM " + TABLE
                         + " GROUP BY payload ORDER BY payload", FLIGHT).output())
-                        .contains("blue", "4", "red", "2");
+                        .containsPattern("(?m)^\\h*\\|\\h*blue\\h*\\|\\h*4\\h*\\|\\h*$")
+                        .containsPattern("(?m)^\\h*\\|\\h*red\\h*\\|\\h*2\\h*\\|\\h*$");
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Scoped clustering diagnostics retained at " + processes.retainDiagnostics()));
