@@ -102,7 +102,7 @@
             <artifactId>slf4j-api</artifactId>
         </dependency>
 
-        <!-- Test-only catalog transaction conformance; not a production metastore. -->
+        <!-- External official Paimon JdbcCatalog conformance only; not internal metadata storage. -->
         <dependency><groupId>org.testcontainers</groupId><artifactId>testcontainers-postgresql</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><scope>test</scope></dependency>
 

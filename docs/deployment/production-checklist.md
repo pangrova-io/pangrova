@@ -84,21 +84,34 @@ Work through each section in order. Check off each item before proceeding to the
 
 ---
 
-## Phase 2 — Database (State Store and Metadata)
+## Phase 2 — MetaServer (Internal State and Metadata)
 
-- [ ] PostgreSQL ≥ 14 running and accessible from all Coordinator nodes
-- [ ] Dedicated metadata database and login created. The service must have schema/migration rights within that database (including on PostgreSQL 16+). A dedicated owner is one supported provisioning pattern:
-  ```sql
-  CREATE ROLE pangrova LOGIN PASSWORD '<strong-password>';
-  CREATE DATABASE pangrova_meta OWNER pangrova;
-  ```
-- [ ] Database connection string verified from each Coordinator:
-  ```bash
-  psql -h "${PANGROVA_DB_HOST}" -p 5432 -U pangrova -d pangrova_meta -c "SELECT 1;"
-  ```
-- [ ] PostgreSQL `max_connections` set to accommodate the JDBC connections opened by each Coordinator (state store + metadata store) with OS headroom
-- [ ] Point-in-time recovery (PITR) enabled on the metadata database
-- [ ] Database backup and restore procedure tested (restore from backup to verify integrity)
+- [ ] Exact approved MetaServer release installed; all voters use the verified
+      same-source artifacts and distinct durable state directories. Follow the
+      [bare-metal deployment and acceptance guide](meta-server-bare-metal.md) or
+      the selected equivalent packaging guide.
+- [ ] Three or five voters in independent failure domains for production HA;
+      current quorum, applied state, persistence and restart/recovery verified.
+      A one-voter installation or multiple voters on one host are not machine-level
+      HA evidence.
+- [ ] Every Coordinator and Worker can reach its documented MetaServer route and
+      uses the required enrolled identity and readiness configuration. Follow
+      [Coordinator](../configuration/coordinator.md) and
+      [Worker](../configuration/worker.md) settings. No internal JDBC connection
+      or PostgreSQL state-store initialization is required.
+- [ ] Metadata capacity and admission limits measured for the intended workload,
+      including disk space and recovery headroom.
+- [ ] Required metadata recovery points and point-in-time recovery objectives
+      recorded and verified against the supported MetaServer recovery procedure.
+      If the required recovery point cannot be demonstrated, this gate remains
+      blocked.
+- [ ] Metadata backup and restore procedure tested against an isolated deployment,
+      with integrity verification and recovery evidence. Use the documented
+      [MetaServer runbook](../operations/meta-server-runbook.md); service probes
+      alone do not prove restore or application recovery.
+- [ ] If using an optional external JDBC-backed catalog, qualify its connectivity,
+      metadata ownership, backup and restore separately. It is not the internal
+      metadata service.
 
 ---
 
@@ -225,7 +238,13 @@ Coordinator port into a TLS endpoint.
   - `/etc/pangrova/logback.xml` (all nodes, optional — used automatically when present)
   - `/etc/pangrova/jvm-coordinator.config` or `jvm-worker.config` (role-appropriate, optional)
   - `/etc/pangrova/catalog/` (catalog configuration files)
-- [ ] Start each Coordinator once, verify liveness, and establish the current single control holder and epoch of the named JDBC `coordinator_leader` lease. Other Coordinator processes can independently own query execution.
+- [ ] Confirm the selected MetaServer topology meets Phase 2. Start each
+      Coordinator once; verify its original enrollment and liveness. Readiness
+      is verified below after Worker enrollment and catalog registration.
+      Each query-serving Coordinator can independently own executions. If a
+      COMBINED Coordinator is configured for leader-only DDL, verify the current
+      Meta control holder and epoch separately; do not use fixed primary/standby
+      roles or historical logs as query-serving evidence.
 - [ ] Start each Worker once; verify its liveness and exclusive persistent admission identity.
 - [ ] Query the authenticated Worker API (`GET /api/workers`) on the intended Coordinator route. Confirm every expected Worker is `ACTIVE` and advertises reachable endpoints.
 - [ ] Register the qualified catalog and verify readiness on each intended client-serving Coordinator.
@@ -256,7 +275,9 @@ Coordinator port into a TLS endpoint.
   ```bash
   wc -l /var/log/pangrova/coordinator-error.log   # should be 0
   ```
-- [ ] Alert rules configured for: Coordinator leader loss, Worker DEAD, heap OOM, query timeout rate spike
+- [ ] Alert rules configured for: MetaServer voter/quorum loss, Coordinator
+      execution-owner loss (and control-lease loss when configured), Worker DEAD,
+      heap OOM, query timeout rate spike
 
 ---
 
@@ -307,10 +328,12 @@ Coordinator port into a TLS endpoint.
 - [ ] `systemctl status pangrova-{coordinator,worker}` works for non-root on-call users
 - [ ] Ops runbook exists and covers:
   - [ ] Rolling restart procedure (Coordinator + Worker)
-  - [ ] Forced leader failover procedure
+  - [ ] Forced MetaServer voter and Coordinator failover procedure (including
+        control-lease failover if configured)
   - [ ] Worker drain and removal procedure
   - [ ] Emergency config change procedure (hot-reload vs. restart)
-  - [ ] Database backup and restore procedure
+  - [ ] MetaServer metadata backup and restore procedure; independent external
+        catalog recovery procedure if an external system is deployed
   - [ ] TLS certificate renewal procedure
   - [ ] What to do when coordinator log shows `OOM`, `LEADER_LOST`, `WORKER_DEAD`
 - [ ] Escalation path documented (who to page, with contact info)
@@ -346,9 +369,10 @@ compare as a multiset digest and ordered results by sequence digest. Performance
 regression fails when P50 increases >10% or P99 >15% with non-overlapping confidence
 intervals, or throughput drops >10%. Failure recovery: a single Worker SIGKILL either
 retries within the configured deadline or returns an explicit failure; a Coordinator
-active SIGKILL lets a new leader accept queries within 30 seconds; late attempts
-cannot overwrite a winner; cancellation reclaims tasks, buffers, spill, temporary
-files, and handles within 30 seconds.
+process SIGKILL allows another enrolled query-serving Coordinator to accept
+queries within 30 seconds; if using a separate control lease, verify its recovery
+independently. Late attempts cannot overwrite a winner; cancellation reclaims
+tasks, buffers, spill, temporary files, and handles within 30 seconds.
 
 ---
 

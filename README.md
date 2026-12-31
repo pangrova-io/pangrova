@@ -77,16 +77,13 @@ and replay instructions.
 
 ## Architecture
 
-<p align="center">
-  <a href="website/static/img/architecture-overview.svg">
-    <img src="website/static/img/architecture-overview.svg" alt="Pangrova architecture: JDBC, REST, CLI and Python clients; the Coordinator, Metastore, native Workers and Arrow Flight; lakehouse storage and external training data consumption. Rust client planned." width="100%" />
-  </a>
-</p>
-
 The Java Coordinator uses Apache Calcite for planning and owns authorization,
 admission, scheduling, and final catalog commits. Workers execute relational
 queries through C++20 and Velox via JNI, exchanging data and streaming results
-through Apache Arrow Flight.
+through Apache Arrow Flight. MetaServer is the sole internal metadata authority,
+using OpenRaft and RocksDB for durable replicated state. External catalogs keep
+their own metadata and commit ownership; clients can still use the JDBC SQL
+interface without an internal PostgreSQL service.
 
 See the [architecture overview](docs/architecture/overview.md) for component
 boundaries and execution details.
@@ -98,20 +95,26 @@ boundaries and execution details.
 2. Run the [first query](docs/getting-started/quickstart.md#run-your-first-query).
 Optional: Run the [one-command Iceberg trial](docs/getting-started/quickstart.md#run-the-iceberg-trial-in-one-command)
 against a separately provisioned, disposable local Standalone instance with
-OAuth2 and multi-tenancy enabled. The basic `NOOP` instance above is not a
-trial target. The script connects over plain HTTP on loopback only and does not
-support a TLS-only Coordinator. It verifies `click=2, purchase=1` and cleans
+OAuth2 and multi-tenancy enabled, and an enrolled MetaServer connection. Do not
+run the trial against a shared or production instance. The script connects over
+plain HTTP on loopback only and does not support a TLS-only Coordinator. It verifies `click=2, purchase=1` and cleans
 up its temporary data on success.
 
 The first Native build compiles external dependencies. Standalone mode is for
 development and evaluation; use the [deployment guide](docs/deployment/planning.md)
 to plan a distributed deployment. For tooling requirements and platform-specific
 instructions, see the [Developer Guide](docs/contributing/developer-guide.md).
-The Standalone Quickstart still requires PostgreSQL. The
+Standalone, distributed processes, Docker and Helm require a reachable MetaServer
+and enrolled process identities, not a separately provisioned internal PostgreSQL
+database. Use the [MetaServer host guide](docs/deployment/meta-server-bare-metal.md)
+and the [Coordinator configuration](docs/configuration/coordinator.md) for the
+required service and client settings. An external JDBC-backed catalog is optional
+and independent of Pangrova's internal metadata. The
 [Docker quick start](docs/getting-started/quickstart.md#docker-quick-start) and
-[Helm deployment guide](docs/deployment/helm-kubernetes.md) describe the independent
-MetaServer deployment candidate and require verified, same-source image digests.
-Actual startup and first-query qualification for that candidate are still pending.
+[Helm deployment guide](docs/deployment/helm-kubernetes.md) require verified,
+same-source image digests; actual startup and first-query qualification for those
+deployment candidates remain pending. Application migration and cross-host
+production qualification are separate acceptance gates.
 
 ## Documentation
 

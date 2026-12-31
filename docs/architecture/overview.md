@@ -42,7 +42,7 @@ See the [SQL reference](../sql-reference/index.md) for statement-specific bounda
 
 ## 3. Component Topology
 
-![Pangrova architecture: JDBC, REST, CLI and Python clients; the Coordinator, Metastore, native Workers and Arrow Flight; lakehouse storage and external training data consumption. Rust client planned.](../../website/static/img/architecture-overview.svg)
+See the [current distributed deployment topology](../deployment/distributed.md#architecture-overview) for the Coordinator, Worker, MetaServer and object-storage roles.
 
 For a single-page map of all four views — process topology, Maven module layering,
 statement lifecycle, and the Java/Native plus external-state boundary — see the

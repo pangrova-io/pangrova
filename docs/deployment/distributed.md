@@ -15,9 +15,20 @@ workload and failure-test evidence before accepting a deployment.
 
 ## Architecture Overview
 
-![Deployment topology: load balancer, leader and follower Coordinators, PostgreSQL leases, Workers, and object storage](../../website/static/img/diagrams/distributed-topology.svg)
+Clients connect to a load balancer in front of query-serving Coordinators. Each
+Coordinator owns its admitted query executions; Workers execute the scheduled
+Native tasks and exchange data over Arrow Flight. All application processes use
+MetaServer for internal metadata, membership and durable execution ownership.
+Workers read and write the qualified object-storage route. A COMBINED Coordinator
+may hold a separate Meta control lease for leader-only DDL when that mode is
+configured; this does not make the query-serving Coordinators a primary/standby pair.
 
-**Example topology for evaluation**: 2 Coordinators + 3 Workers + PostgreSQL + object storage. A single database remains an availability dependency; this is not a qualified minimum production configuration.
+**Example topology for evaluation**: 2 query-serving Coordinators, 3 Workers,
+3 MetaServer voters and object storage. Choose 3 or 5 MetaServer voters on
+independent failure domains for HA acceptance, as documented in the
+[MetaServer host guide](meta-server-bare-metal.md). One voter is for isolated
+development or explicitly non-HA edge use. Several processes on one host do not
+prove machine-level HA. This example is not a qualified minimum production configuration.
 
 ---
 
@@ -27,9 +38,9 @@ workload and failure-test evidence before accepting a deployment.
 |-----------|-------------|
 | OS | Linux x86_64 (kernel ≥ 5.15, recommended 6.1 LTS) |
 | JDK | 17 or later (OpenJDK, Temurin, Corretto all supported) |
-| PostgreSQL | ≥ 14 (for HA state store + metadata) |
+| MetaServer | Verified release, durable voter state and configured root route; see [host prerequisites](meta-server-bare-metal.md) |
 | Object Storage | S3 / OSS / MinIO with read/write access |
-| Network | All nodes can reach each other on ports 8080, 8081, 9090 |
+| Network | Coordinator/Worker endpoints on configured ports (normally 8080, 8081, 9090), plus the required MetaServer routes documented in the host guide |
 | NTP | Clock drift < 100ms across all nodes |
 
 ### Hardware Sizing
@@ -38,7 +49,7 @@ workload and failure-test evidence before accepting a deployment.
 |------|-----|-----|------|-------|
 | Coordinator | 8+ cores | 32–64 GB | 100 GB SSD (OS + logs) | 2–3 |
 | Worker | 16–64 cores | 64–256 GB | 500 GB NVMe (spill + cache) | 3+ |
-| PostgreSQL | 4+ cores | 16 GB | 200 GB SSD | 1 (HA pair recommended) |
+| MetaServer voter | Size against measured load and recovery | See [host guide](meta-server-bare-metal.md) | Independent durable state per voter | 3 or 5 for HA acceptance; 1 non-HA |
 
 ---
 
@@ -128,8 +139,8 @@ checks the packaged Java entry points. Separate JVMs invoke the Worker Native
 loader using the Worker and Standalone classpaths because Standalone starts an
 embedded Worker. The Coordinator classpath excludes the Native classifier.
 The raw library and classifier resource must be byte-identical. These checks
-verify packaging and loading. Database and cross-platform deployment tests
-remain necessary for the Linux binaries. SHA-256 manifests are
+verify packaging and loading. MetaServer integration and cross-platform deployment
+tests remain necessary for the Linux binaries. SHA-256 manifests are
 integrity receipts, not signed attestations. Perform the remaining production
 gates, including real SQL, object storage, failover and upgrade/rollback, for the
 actual candidate. A manual Release workflow dispatch assembles and retains the
@@ -151,31 +162,41 @@ chown -R pangrova:pangrova /var/log/pangrova /mnt/spill/pangrova /etc/pangrova
 
 ---
 
-## Step 2 — Set Up PostgreSQL
+## Step 2 — Deploy MetaServer
 
-Pangrova requires PostgreSQL for HA leader election and metadata storage.
+Pangrova requires MetaServer as its sole internal metadata authority; do not
+create an internal PostgreSQL database or configure a JDBC state store.
 
-### 2.1 Create Databases
+Follow [Rust MetaServer on bare metal](meta-server-bare-metal.md) to choose the
+voter topology, install the verified release, stage each voter's durable state
+and complete the documented probes. Use the
+[MetaServer release verification guide](meta-server-release.md) and the
+[MetaServer runbook](../operations/meta-server-runbook.md) for the release and
+operational gates. Confirm the selected route is reachable from each Coordinator
+and Worker. Supply the exact documented application process configuration in
+[Coordinator Meta mode](../configuration/coordinator.md#meta-mode) and
+[Worker configuration](../configuration/worker.md); do not substitute a JDBC
+connection string for those settings.
 
-```sql
--- Connect as superuser
-CREATE ROLE pangrova LOGIN PASSWORD '<strong-password>';
-CREATE DATABASE pangrova_meta OWNER pangrova;
-```
-
-### 2.2 Verify Connectivity
-
-From each Coordinator node:
-
-```bash
-psql "postgresql://pangrova:<password>@<postgres-host>:5432/pangrova_meta" -c "SELECT 1;"
-```
+Service probes and single-host process evidence are not sufficient for full
+application migration, machine-level HA or production acceptance.
 
 ---
 
 ## Step 3 — Configure Object Storage
 
-Choose your storage backend and configure accordingly.
+Choose your storage backend and configure accordingly. For a managed Iceberg
+catalog, use the verified Meta catalog owner and `type: meta` with the qualified
+warehouse and literal storage route. Follow the
+[Meta-managed Iceberg catalog](../getting-started/connectors/iceberg.md#meta-managed-catalog)
+and [Catalog management guide](../getting-started/catalogs/catalog-management.md).
+Do not include `uri` or `jdbc.*` settings in the managed catalog.
+
+The shipped S3 and MinIO catalog examples below instead select an optional
+external JDBC-backed Iceberg catalog. The database in those examples belongs
+to that external catalog, not Pangrova's internal metadata. An external
+catalog retains its own commit authority and needs independent data-path
+qualification; these examples do not establish that qualification.
 
 ### Option A: AWS S3
 
@@ -186,7 +207,8 @@ export AWS_ACCESS_KEY_ID="AKIAIOSFODNN7EXAMPLE"
 export AWS_SECRET_ACCESS_KEY="<your-secret-key>"
 ```
 
-Create the catalog config:
+Only if selecting an external JDBC-backed Iceberg catalog, prepare its example
+configuration:
 
 ```bash
 cp /opt/pangrova/etc/catalog/s3-iceberg.yml /etc/pangrova/catalog/lakehouse.yml
@@ -195,8 +217,8 @@ cp /opt/pangrova/etc/catalog/s3-iceberg.yml /etc/pangrova/catalog/lakehouse.yml
 Edit `/etc/pangrova/catalog/lakehouse.yml`:
 
 ```yaml
-# Scoped Iceberg S3 uses one explicit JDBC metadata catalog and the exact
-# same literal storage routing for Coordinator and Native Worker.
+# Optional external Iceberg JDBC catalog, not Pangrova's internal metadata.
+# Use the same literal storage routing for Coordinator and Native Worker.
 # Use secret references only for credentials; set literal warehouse/endpoint/region.
 connector: iceberg
 properties:
@@ -240,7 +262,8 @@ export MINIO_ACCESS_KEY="pangrova-user"
 export MINIO_SECRET_KEY="<your-secret-key>"
 ```
 
-Create the catalog config:
+Only if selecting an external JDBC-backed Iceberg catalog, prepare its example
+configuration:
 
 ```bash
 cp /opt/pangrova/etc/catalog/minio-iceberg.yml /etc/pangrova/catalog/lakehouse.yml
@@ -249,8 +272,8 @@ cp /opt/pangrova/etc/catalog/minio-iceberg.yml /etc/pangrova/catalog/lakehouse.y
 Edit `/etc/pangrova/catalog/lakehouse.yml`:
 
 ```yaml
-# Scoped Iceberg S3 uses one explicit JDBC metadata catalog and the exact
-# same literal storage routing for Coordinator and Native Worker.
+# Optional external Iceberg JDBC catalog, not Pangrova's internal metadata.
+# Use the same literal storage routing for Coordinator and Native Worker.
 # Use secret references only for credentials; set literal warehouse/endpoint/region.
 connector: iceberg
 properties:
@@ -309,12 +332,6 @@ export JAVA_HOME="/usr/lib/jvm/java-17"
 export PANGROVA_LOG_DIR="/var/log/pangrova"
 export PANGROVA_CONF_DIR="/etc/pangrova"
 
-# Database
-export PANGROVA_DB_HOST="postgres.internal"
-export PANGROVA_DB_PORT="5432"
-export PANGROVA_DB_USERNAME="pangrova"
-export PANGROVA_DB_PASSWORD="<inject-from-secrets-manager>"
-
 # Security
 export PANGROVA_INTERNAL_AUTH_SECRET="<openssl rand -base64 48>"
 export PANGROVA_OAUTH2_ISSUER_URI="https://idp.internal/realms/pangrova"
@@ -362,8 +379,9 @@ coordinator:
 
 
 metadata:
-  enabled: true
-  jdbc-url: "jdbc:postgresql://${PANGROVA_DB_HOST}:${PANGROVA_DB_PORT:-5432}/pangrova_meta"
+  cache:
+    l1-max-size: 50000
+    l1-ttl: "120s"
 
 security:
   enabled: true
@@ -379,10 +397,12 @@ observability:
   enabled: false # Enable with a configured OTLP endpoint and service name
 ```
 
-Provision the Coordinator and Worker identities in MetaServer, including
-tenant membership and role grants for the authenticated users. Use TLS for
-client and internal connections. Merge these settings into the complete
-role templates. Coordinator startup rejects internal JDBC settings.
+The YAML above is only a role-template excerpt. Also provide the complete
+`meta.client.*` configuration using the
+[Coordinator configuration reference](../configuration/coordinator.md#meta-mode)
+and the documented process enrollment for both roles. Use TLS for client and
+internal connections. Merge settings into the shipped role templates; neither
+`metadata.enabled` nor `metadata.jdbc-*` is a valid Coordinator startup setting.
 
 For SDK clients sharing a single HTTP ingress, enable query peer routing with
 `coordinator.query-peer-key: "${PANGROVA_QUERY_PEER_KEY}"` on every query-serving
@@ -409,7 +429,7 @@ Adjust heap based on node RAM (see the JVM Sizing Guide in the [Worker configura
 cat > /etc/systemd/system/pangrova-coordinator.service << 'EOF'
 [Unit]
 Description=Pangrova Coordinator
-After=network-online.target postgresql.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
@@ -458,7 +478,7 @@ worker:
   advertised-host: "<this-node-ip-or-hostname>"     # REQUIRED: must be reachable
   id: "worker-0"                                     # Unique per node
 
-  coordinator-url: "http://coordinator-lb.internal:8080"   # LB or primary coordinator
+  coordinator-url: "http://coordinator-lb.internal:8080"   # Reports and result delivery; Meta owns membership
   heartbeat-interval: "10s"
 
   transport:
@@ -504,6 +524,11 @@ observability:
   enabled: false # Set service-name and otlp-endpoint together when enabling
 ```
 
+The Worker excerpt also requires the complete MetaServer client route and its
+own process identity in the [Worker configuration reference](../configuration/worker.md).
+Use the shipped Worker template and documented enrollment, not an internal
+JDBC connection or Coordinator-only registration path.
+
 ### 5.3 JVM Configuration
 
 ```bash
@@ -544,25 +569,29 @@ systemctl enable pangrova-worker
 
 ## Step 6 — Start the Cluster
 
-**Order matters**: Coordinators first, then Workers.
+**Order matters**: complete the MetaServer deployment and probes first, then
+start the configured Coordinators, then the Workers.
 
 ### 6.1 Start Coordinators
 
-```bash
-# On coordinator-0 (first):
-systemctl start pangrova-coordinator
-journalctl -u pangrova-coordinator -f | grep -m1 "event=ha_started"
-# Wait for: "event=ha_started coordinatorId=coordinator-0 role=LEADER"
+On each configured Coordinator host:
 
-# On coordinator-1 (second):
+```bash
 systemctl start pangrova-coordinator
-journalctl -u pangrova-coordinator -f | grep -m1 "event=ha_started"
-# Wait for: "event=ha_started coordinatorId=coordinator-1 role=STANDBY"
+systemctl status pangrova-coordinator
 ```
 
-### 6.2 Verify Control Leadership
+### 6.2 Verify Coordinator Availability and Control Ownership
 
-Check each Coordinator's liveness first (`GET /health/live`). Readiness depends on Worker registration and a usable catalog, which are verified below. Confirm the current holder and epoch of the `coordinator_leader` lease with MetaServer. Historical role logs are not proof of current leadership. Other Coordinators can own their own query executions; the control lease does not serialize all query admission.
+Use the [documented Meta enrollment and readiness checks](../configuration/coordinator.md#meta-enrollment-and-readiness)
+for each process, and check its HTTP liveness (`GET /v1/health/live`). Readiness
+also depends on enrolled Workers and a usable catalog, which are verified below.
+Do not wait for a fixed primary/standby role or for a historical leader log:
+each query-serving Coordinator can own admitted query executions. If a COMBINED
+Coordinator is configured for leader-only DDL, verify its current control holder
+and epoch with MetaServer using the
+[Coordinator HA reference](../configuration/coordinator.md#coordinatorha).
+A dedicated QUERY role has no separate control election.
 
 ### 6.3 Start Workers
 
@@ -656,17 +685,19 @@ The repository includes a rolling-upgrade helper for process lifecycle, library 
 
 ### Add a New Worker
 
-1. Install Pangrova on the new node (Step 1)
-2. Copy Worker config from an existing Worker
-3. Change `worker.id` and `worker.advertised-host`
-4. Start the Worker — it auto-registers with the Coordinator
+1. Install Pangrova on the new node (Step 1).
+2. Prepare its Worker configuration with the documented
+   [Worker Meta identity and enrollment](../configuration/worker.md).
+   Do not copy another process's private identity or durable admission directory.
+3. Set its unique `worker.id` and reachable `worker.advertised-host`.
+4. Start the Worker and confirm its Meta membership and reachable endpoints.
 
 ### Remove a Worker
 
 ```bash
 # Drain queries from the worker (graceful shutdown waits for in-flight queries)
 systemctl stop pangrova-worker
-# Worker is automatically removed from the cluster after heartbeat-timeout
+# Verify the actual Worker membership and lease lifecycle in MetaServer.
 ```
 
 ---
@@ -675,11 +706,11 @@ systemctl stop pangrova-worker
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| Worker fails to register | Wrong `coordinator-url` | Verify URL and network connectivity |
+| Worker fails to register | MetaServer route or enrollment unavailable | Follow the Worker configuration and MetaServer runbook; check actual membership |
 | `S3Exception: Access Denied` | Bad credentials or missing permissions | Verify IAM policy and credentials |
 | `ConnectException: Connection refused` | Coordinator not running or wrong port | Check systemd status and port |
-| `No Leader elected` | DB unreachable from both coordinators | Verify PostgreSQL connectivity |
-| `Worker marked DEAD` | Network partition or GC pause > heartbeat-timeout | Check GC logs, increase timeout if needed |
+| MetaServer unavailable or no quorum | Meta route, voter availability or durable state issue | Follow the [MetaServer runbook](../operations/meta-server-runbook.md); verify the intended quorum and route |
+| `Worker marked DEAD` | Network partition, stalled process or expired Meta lease | Check process telemetry and current Meta membership; retain the qualified recovery requirements |
 | `OutOfMemoryError: Direct buffer` | Arrow off-heap exhausted | Increase `-XX:MaxDirectMemorySize` in jvm-worker.config |
 | `OSS: SignatureDoesNotMatch` | Wrong region or endpoint mismatch | Verify endpoint matches bucket region |
 | `MinIO: NoSuchBucket` | Bucket not pre-created | Run `mc mb` to create the bucket |

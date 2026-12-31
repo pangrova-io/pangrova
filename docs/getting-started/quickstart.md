@@ -5,8 +5,8 @@ description: "Build Pangrova from source and run a first query"
 
 # Quickstart
 
-Use this guide to build Pangrova from source, launch an isolated standalone
-Coordinator and Worker, and run your first SQL query. A first Native build also
+Use this guide to build Pangrova from source, prepare a MetaServer connection,
+launch an isolated standalone Coordinator and Worker, and run your first SQL query. A first Native build also
 compiles external dependencies; allow time and host resources for this step.
 
 If you already have a running service, skip the build and
@@ -63,7 +63,15 @@ the services' protocol classes.
 
 ## Start Standalone Mode
 
-Standalone mode runs both Coordinator and Worker in a single JVM — ideal for development and testing.
+Standalone mode runs both Coordinator and Worker in a single JVM for development
+and testing. It still requires a separate reachable MetaServer; it does not embed
+a PostgreSQL metadata service or an authentication fallback.
+
+For an isolated development topology, prepare a one-voter MetaServer according to
+the [MetaServer host guide](../deployment/meta-server-bare-metal.md). Complete its
+documented release, startup and enrollment prerequisites and configure both
+application role identities using the existing configuration references below.
+A single-host development instance does not establish HA or production acceptance.
 
 ### Configure the Runtime
 
@@ -86,7 +94,7 @@ See [Coordinator configuration](../configuration/coordinator.md),
 The production JVM configuration is loaded by default and currently requests a
 16 GiB heap; do not mistake the launcher's smaller fallback for the loaded value.
 For a smaller development host, explicitly size the JVM, leaving room for Native
-execution and the database:
+execution and any colocated MetaServer process:
 
 ```bash
 export JAVA_HOME=/path/to/jdk-17
@@ -167,16 +175,12 @@ tail -f logs/standalone.out
 
 ### Using the CLI
 
-The following plaintext, unauthenticated examples are intended only for the
-isolated development profile described above. For an authenticated deployment,
-use the configured HTTPS endpoint and the appropriate
-[CLI authentication and TLS options](clients/cli.md#command-line-options).
+Use the configured client endpoint and the documented
+[CLI authentication and TLS options](clients/cli.md#command-line-options)
+for your enrolled deployment. The shipped Standalone template is not an
+unauthenticated quick-start profile.
 
-```bash
-bin/pangrova-cli.sh --host localhost --port 8080
-```
-
-At the Pangrova prompt:
+At the authenticated Pangrova prompt:
 
 ```sql
 SELECT 1 + 1 AS result;
@@ -184,17 +188,11 @@ SELECT 1 + 1 AS result;
 
 ### Using curl (REST API)
 
-```bash
-curl -X POST http://localhost:8080/v1/query/submit \
-  -H "Content-Type: application/json" \
-  -d '{"query": "SELECT 1 + 1 AS result"}'
-```
-
-The response includes a `query_id` and `state`. This is an acceptance receipt,
-not proof that the SQL has completed or that all rows have been read. Check the
-query's state and consume its result using the
-[REST API and Arrow Flight workflow](clients/rest-api.md). For an authenticated
-deployment use HTTPS, the configured trust roots, and its required credentials.
+Submit the same SQL to the configured authenticated endpoint using the
+[REST API and Arrow Flight workflow](clients/rest-api.md). The response includes
+a `query_id` and `state`. This is an acceptance receipt, not proof that the SQL
+has completed or that all rows have been read. Check the query's state and
+consume its actual result.
 
 ## Stop the Server
 
@@ -206,9 +204,9 @@ bin/pangrova-stop.sh --all
 
 This optional trial assumes the [source build](#build-from-source) is complete.
 Provision a **separate, disposable, host-local Standalone instance** with
-OAuth2 authentication, `tenant.enabled: true`, one active Worker, and no
-catalogs. Do not point the script at the basic `NOOP` instance used for
-the first-query walkthrough. Set `PANGROVA_ICEBERG_TRIAL_TOKEN` to a valid
+OAuth2 authentication, `tenant.enabled: true`, one active Worker, a reachable
+enrolled MetaServer connection, and no catalogs. Do not run the trial against
+a shared or production service. Set `PANGROVA_ICEBERG_TRIAL_TOKEN` to a valid
 OAuth2 Bearer token for a trial principal who belongs to an active tenant with
 enough query and scan quota.
 Provision that principal with catalog-scoped grants for `CREATE_CATALOG`,

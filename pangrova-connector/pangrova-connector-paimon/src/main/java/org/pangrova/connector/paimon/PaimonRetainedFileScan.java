@@ -321,7 +321,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     private record File(Split identity, DataSplit sdk, DataFileMeta metadata, RawFile raw,
             ExactObjectRevision revision, long ordinal) {}
 
-    /** The accepted inventory's canonical URI order is also the immutable PG ordinal order. */
+    /** The accepted inventory's canonical URI order defines its immutable membership ordinals. */
     private record IndexedReceipt(CatalogObjectMembership.Receipt receipt, long ordinal) {}
 
     private record Prepared(FileStoreTable table, ReadBuilder builder, List<Split> ordered, Map<String, File> byId,
