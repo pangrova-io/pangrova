@@ -174,6 +174,11 @@ public final class SourceCatalogIntentCodec {
         return HexFormat.of().formatHex(hash(STATEMENT_DOMAIN, encode(out -> writeStable(out, intent))));
     }
 
+    /** Canonical digest of the draft data, matching the Rust CatalogDraft commitment. */
+    static String originalDraftDigest(CatalogDraft draft) {
+        return HexFormat.of().formatHex(hash(DRAFT_DOMAIN, encode(out -> writeDraft(out, draft))));
+    }
+
     /** Original START identity, distinct from the durable transfer cell commitment. */
     public static String startSha256(DraftIntent intent, ProviderActor actor) {
         byte[] draft = hash(DRAFT_DOMAIN, encode(out -> writeDraft(out, intent.draft())));
