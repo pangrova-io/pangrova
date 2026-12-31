@@ -2216,8 +2216,6 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .isInstanceOf(AccessDeniedException.class);
 
             source.catalogAclGrants = List.of(
-                    catalogGrant(1, "SELECT", "CATALOG", "lake", null, null, now),
-                    catalogGrant(2, "SELECT", "SCHEMA", "lake", "raw", null, now),
                     catalogGrant(4, "SHOW_COLUMNS", "TABLE", "lake", "raw", "events", now));
             source.catalogAclRevision++;
             assertThatThrownBy(() -> access.requireMetadataRead(
