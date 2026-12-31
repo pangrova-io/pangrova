@@ -63,8 +63,13 @@ class IndependentPaimonEmptyAppendE2ETest extends ContainerTestBase {
     }
 
     private static ByteString empty(IndependentLocalProcesses processes, UUID original) throws Exception {
-        var write = processes.command("INSERT INTO " + NAME + " SELECT CAST(99 AS BIGINT) WHERE FALSE",
-                ResultProtocol.GRPC_TLS);
+        return empty(processes, original,
+                "INSERT INTO " + NAME + " SELECT CAST(99 AS BIGINT) WHERE FALSE", false);
+    }
+
+    static ByteString empty(IndependentLocalProcesses processes, UUID original, String sql, boolean requireFixed)
+            throws Exception {
+        var write = processes.command(sql, ResultProtocol.GRPC_TLS);
         var fragments = new HashSet<ByteString>();
         for (var delivery : processes.reports().deliveries()) {
             var report = delivery.report();
@@ -75,6 +80,7 @@ class IndependentPaimonEmptyAppendE2ETest extends ContainerTestBase {
             assertThat(PaimonEmptyAppendReceipt.isEnvelope(wire)).isTrue();
             var receipt = PaimonEmptyAppendReceipt.decode(wire);
             assertThat(receipt.parentRevision()).isEqualTo(original);
+            if (requireFixed) assertThat(receipt.fixed()).isTrue();
             assertThat(report.terminalEvidence()).isNotNull();
             assertThat(receipt.seal().getAttempt()).isEqualTo(report.terminalEvidence().report().getAttempt());
             fragments.add(ByteString.copyFrom(wire));

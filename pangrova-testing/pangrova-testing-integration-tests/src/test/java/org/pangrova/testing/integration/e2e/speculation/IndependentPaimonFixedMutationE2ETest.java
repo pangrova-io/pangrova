@@ -25,6 +25,7 @@ import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicReference;
@@ -43,6 +44,8 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
             + " (id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH "
             + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2')";
     private static final String DELETE = "DELETE FROM " + TABLE + " WHERE id >= 4 AND id < 12";
+    private static final String EMPTY_INSERT = "INSERT INTO " + TABLE
+            + " SELECT CAST(99 AS BIGINT), CAST(990 AS BIGINT) WHERE FALSE";
 
     private static String merge(boolean unmatched) {
         String values=unmatched
@@ -111,6 +114,12 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
         var initial = host.initial(KEY).orElseThrow();
         var expected = new TreeMap<Long,Long>();
         var originals = new LinkedHashMap<PaimonRetainedPublication,Map<Long,Long>>();
+        // Original F01 includes an empty fixed-key INSERT before the first version.
+        var firstEmpty = IndependentPaimonEmptyAppendE2ETest.empty(p, initial.revision(), EMPTY_INSERT, true);
+        assertThat(host.initialForRead(KEY, initial)).contains(initial);
+        assertThat(host.select(KEY, OptionalLong.empty())).isEmpty();
+        if (!oss) assertThat(foregroundRows(p, OptionalLong.empty())).isEmpty();
+
         PaimonRetainedPublication parent = null;
         for (int round = 0; round < 6; round++) {
             boolean delete = round == 2 || round == 3;
@@ -134,6 +143,8 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
                         "snapshot="+check.snapshot()+"\nroot="+check.root().tableUuid()+"\nrows="+actual+"\nobjects="+member.members().size()+"\n");
                 p.enrollFixedPaimonOssInputs(check,report);
             }
+            var beforeNoOp = empty ? Optional.of(RetainedCut.capture(host, parent))
+                    : Optional.<RetainedCut>empty();
             String sql = merge ? merge(empty) : delete ? DELETE : inserts(round);
             var done = p.command(sql,ResultProtocol.GRPC_TLS);
             var task = originalTask(relays,done.queryId());
@@ -164,6 +175,7 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
                 assertThat(receipt.emptyMutation()).isTrue();
                 assertThat(receipt.emptyDelete()).isEqualTo(delete);
                 assertThat(selected).isEqualTo(parent);
+                beforeNoOp.orElseThrow().verify(host);
                 assertThat(p.originalWriteProgress(done.queryId()).phase()).isEqualTo(
                         org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED);
             } else {
@@ -187,15 +199,7 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
                 assertThat(originals.putIfAbsent(selected, Map.copyOf(expected))).isNull();
                 parent = selected;
             }
-            // Independently reopen every prior exact SDK parent; a latest-table read would hide wrong tombstones.
-            int acceptedGeneration = 0;
-            for (var original : originals.entrySet()) {
-                assertThat(host.select(KEY,OptionalLong.of(original.getKey().snapshot())).orElseThrow().publication())
-                        .isEqualTo(original.getKey());
-                var visible = PaimonOriginalPrimaryKeyRows.verify(
-                        acceptedGeneration++, host.rows(original.getKey()));
-                assertThat(visible).containsExactlyInAnyOrderEntriesOf(original.getValue());
-            }
+            verifySdkHistory(host, originals);
             if (!oss) {
                 assertThat(foregroundRows(p, OptionalLong.empty()))
                         .as("current public SQL rows after mutation batch %s", round)
@@ -203,6 +207,14 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
             }
         }
         assertThat(originals).hasSize(4);
+        // Original F01 also includes an empty fixed-key INSERT after the ordered MERGE.
+        var afterMerge = RetainedCut.capture(host, parent);
+        var secondEmpty = IndependentPaimonEmptyAppendE2ETest.empty(p, parent.revision(), EMPTY_INSERT, true);
+        assertThat(secondEmpty).isNotEqualTo(firstEmpty);
+        afterMerge.verify(host);
+        verifySdkHistory(host, originals);
+        if (!oss) assertThat(foregroundRows(p, OptionalLong.empty())).containsExactlyInAnyOrderEntriesOf(expected);
+
         // Reopen each distinct S3 generation through the public SQL path after all later writes.
         // The OSS scenario qualifies only its scoped writer inputs; this does not widen that scope.
         if (!oss) {
@@ -212,6 +224,33 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
                         .as("public SQL rows at Paimon snapshot %s", version)
                         .containsExactlyInAnyOrderEntriesOf(original.getValue());
             }
+        }
+    }
+
+    private static void verifySdkHistory(ProcessPaimonCatalog host,
+            Map<PaimonRetainedPublication, Map<Long, Long>> originals) throws Exception {
+        // Independently reopen every prior exact SDK parent; a latest-table read would hide wrong tombstones.
+        int acceptedGeneration = 0;
+        for (var original : originals.entrySet()) {
+            assertThat(host.select(KEY, OptionalLong.of(original.getKey().snapshot())).orElseThrow().publication())
+                    .isEqualTo(original.getKey());
+            var visible = PaimonOriginalPrimaryKeyRows.verify(
+                    acceptedGeneration++, host.rows(original.getKey()));
+            assertThat(visible).containsExactlyInAnyOrderEntriesOf(original.getValue());
+        }
+    }
+
+    /** A zero-effect SQL operation must preserve the complete original accepted native version. */
+    private record RetainedCut(PaimonRetainedPublication publication, ProcessPaimonCatalog.Original original,
+            org.apache.paimon.Snapshot snapshot) {
+        static RetainedCut capture(ProcessPaimonCatalog host, PaimonRetainedPublication publication) {
+            return new RetainedCut(publication, host.original(publication), host.snapshot(publication));
+        }
+
+        void verify(ProcessPaimonCatalog host) {
+            assertThat(host.select(KEY, OptionalLong.empty()).orElseThrow().publication()).isEqualTo(publication);
+            assertThat(host.original(publication)).isEqualTo(original);
+            assertThat(host.snapshot(publication)).isEqualTo(snapshot);
         }
     }
 
