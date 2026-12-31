@@ -443,7 +443,14 @@ final class MetaMaterializationSession {
         if(scheduled.isPresent()||row.sources().size()!=1||row.sources().get(0).logical()
                 ||intervalSelection!=null||intervalRequest!=null||dependencyReader!=null)throw unavailable();
         var mode=intervalMode(definition.strategy());
-        MetaMaterializationIntervalRead.requireQualifiedMode(mode);
+        // The planned grouping selection comes from the original query, never
+        // from the request or a caller label. A keyed definition without
+        // directly exposed grouping columns fails closed here.
+        var grouping=MetaMaterializationIntervalRead.groupingColumns(query);
+        MetaMaterializationIntervalRead.requireQualifiedMode(mode,grouping);
+        // The preparation body is signed before the retained endpoints exist,
+        // so a keyed kind needs a grouped owner it can present now.
+        MetaMaterializationIntervalRead.requirePreparableMode(mode);
         var active=row.active().orElseThrow(MetaMaterializationSession::denied);
         var storage=access.runtime().materializationAuthority();
         // This historical observation provides only identity of the old source
@@ -480,9 +487,10 @@ final class MetaMaterializationSession {
             throw denied();
         try {
             var admitted=MetaMaterializationIntervalRead.plan(original,active,descriptor.sourceDeclaration(),intervalClient,
-                    descriptor.properties(),config.secrets(),access,archive,deadline,this::requireCurrent);
+                    descriptor.properties(),config.secrets(),access,archive,deadline,this::requireCurrent,grouping);
             var plan=admitted.plan();
             if(plan.mode()!=mode)throw unavailable();
+            MetaMaterializationIntervalRead.requireInstallableRoles(mode);
             if(mode==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY){
                 if(plan.added().isEmpty()||!plan.removed().isEmpty())throw unavailable();
             }else{
@@ -502,7 +510,8 @@ final class MetaMaterializationSession {
             config.intervalRegistrar().accept(context,admitted);
             intervalRequest=request;
             intervalSelection=new org.pangrova.metastore.client.MaterializationDefinitionClient.Interval(mode,active.id(),
-                    request.beforeRetainedUseSha256(),plan.before(),plan.target(),plan.fingerprint(),request.digest());
+                    request.beforeRetainedUseSha256(),plan.before(),plan.target(),plan.fingerprint(),request.digest(),
+                    admitted.grouped());
         }catch(IOException failure){throw failure(failure);}
     }
 

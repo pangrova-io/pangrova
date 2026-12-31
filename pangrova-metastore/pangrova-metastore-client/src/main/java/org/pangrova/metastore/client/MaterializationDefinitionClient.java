@@ -144,11 +144,20 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
     /** Original independently SDK-selected interval; no FULL request carries this field. */
     public record Interval(org.pangrova.connector.api.enums.ChangeSetMode mode,UUID baseGeneration,
-            String beforeRetainedUseSha256,long beforeSnapshot,long targetSnapshot,String exactSdkIntervalSha256,String preparationSha256){
+            String beforeRetainedUseSha256,long beforeSnapshot,long targetSnapshot,String exactSdkIntervalSha256,String preparationSha256,
+            org.pangrova.protocol.catalog.MaterializationGroupedMembership grouped){
         public Interval {
             if(!isIntervalMode(mode)
                     ||baseGeneration.equals(new UUID(0,0))||beforeSnapshot<=0||targetSnapshot<=0||beforeSnapshot==targetSnapshot)throw invalid(INVALID);
             digestBytes(beforeRetainedUseSha256);digestBytes(exactSdkIntervalSha256);digestBytes(preparationSha256);
+            // Grouped kinds carry exactly one exact membership section; append
+            // and partition replacement keep their original durable bytes.
+            if((grouped!=null)!=org.pangrova.protocol.catalog.MaterializationGroupedMembership.grouped(mode))throw invalid(INVALID);
+        }
+        /** Append/partition intervals never carry grouped membership. */
+        public Interval(org.pangrova.connector.api.enums.ChangeSetMode mode,UUID baseGeneration,
+                String beforeRetainedUseSha256,long beforeSnapshot,long targetSnapshot,String exactSdkIntervalSha256,String preparationSha256){
+            this(mode,baseGeneration,beforeRetainedUseSha256,beforeSnapshot,targetSnapshot,exactSdkIntervalSha256,preparationSha256,null);
         }
     }
 
@@ -223,6 +232,13 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             }else if(dependency.isPresent())throw invalid(INVALID);
             if(interval.isPresent()&&(epoch<2||bootstrapCreateSha256.isPresent()||sources.size()!=1||sources.get(0).logical()
                     ||!(operation instanceof Seed||operation instanceof Refresh)))throw invalid(INVALID);
+            if(interval.isPresent()&&interval.orElseThrow().grouped()!=null){
+                var exact=interval.orElseThrow();var source=sources.get(0);
+                try{
+                    exact.grouped().requireDigest(exact.mode(),exact.baseGeneration(),exact.beforeSnapshot(),exact.targetSnapshot(),
+                            scope.tenant(),source.name().catalog(),source.name().schema(),source.name().table(),source.tableUuid());
+                }catch(IllegalArgumentException foreign){throw invalid(INVALID);}
+            }
             bootstrapCreateSha256.ifPresent(SourceCatalogIntentCodec::digestBytes);
             if (sources.isEmpty() || sources.size() > MAX_SOURCES
                     || catalogRevision <= 0 || incarnation.equals(new UUID(0, 0)) || epoch < 0
@@ -373,6 +389,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             out.write(uuid(exact.baseGeneration()));out.write(digestBytes(exact.beforeRetainedUseSha256()));
             out.writeLong(exact.beforeSnapshot());out.writeLong(exact.targetSnapshot());out.write(digestBytes(exact.exactSdkIntervalSha256()));
             out.write(digestBytes(exact.preparationSha256()));
+            if(exact.grouped()!=null)exact.grouped().write(out);
         }
 
         private void writeDependency(java.io.DataOutputStream out)throws java.io.IOException{

@@ -31,17 +31,59 @@ import java.util.Map;
 final class MetaMaterializationIntervalRead {
     private MetaMaterializationIntervalRead() {}
 
-    /** Grouped change-set membership proof is not part of the original interval wire yet. */
-    static void requireQualifiedMode(ChangeSetMode mode){
+    /** Grouped kinds require their exact planned grouping selection; append and
+     * partition replacement must never present one. The caller derives the
+     * selection from the original query, never from a task or a caller label. */
+    static void requireQualifiedMode(ChangeSetMode mode,List<String> groupingColumns){
+        if(mode==null)throw denied();
+        boolean keyed=mode==ChangeSetMode.AFFECTED_KEY||mode==ChangeSetMode.CDC;
+        if(keyed&&(groupingColumns==null||groupingColumns.isEmpty())){
+            throw new PangrovaException(PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
+                    "Grouped "+mode+" interval refresh requires directly exposed source grouping columns");
+        }
+        if(!keyed&&groupingColumns!=null&&!groupingColumns.isEmpty())throw denied();
+    }
+
+    /** The derived grouping columns of one original grouped definition. Only
+     * plain directly exposed GROUP BY identifiers qualify; anything else fails
+     * closed instead of guessing a membership. */
+    static List<String> groupingColumns(org.pangrova.parser.api.ast.Query query){
+        if(query==null||query.groupBy().isEmpty()||query.groupBy().size()>16
+                ||query.having().isPresent()||query.qualify().isPresent())return List.of();
+        var names=new java.util.ArrayList<String>(query.groupBy().size());
+        for(var item:query.groupBy()){
+            if(!(item instanceof org.pangrova.parser.api.ast.GroupByExpression expression)
+                    ||!(expression.expression() instanceof org.pangrova.parser.api.ast.Identifier id)
+                    ||id.parts().isEmpty())return List.of();
+            var parts=id.parts();
+            if(!names.add(parts.get(parts.size()-1)))return List.of();
+        }
+        return List.copyOf(names);
+    }
+
+    /** A keyed preparation is signed before the three retained endpoints exist,
+     * so its exact membership must already be owned. The installed planner has
+     * no pre-preparation grouped owner and refuses instead of signing a label. */
+    static void requirePreparableMode(ChangeSetMode mode){
         if(mode==ChangeSetMode.AFFECTED_KEY||mode==ChangeSetMode.CDC){
             throw new PangrovaException(PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
-                    "Grouped "+mode+" interval refresh requires a qualified grouped change-set owner");
+                    "Grouped "+mode+" interval refresh requires an exact grouped membership owner before preparation");
+        }
+    }
+
+    /** A keyed interval needs a base-copy predicate over its exact membership;
+     * the installed two-role planner only carries an identity partition proof. */
+    static void requireInstallableRoles(ChangeSetMode mode){
+        if(mode==ChangeSetMode.AFFECTED_KEY||mode==ChangeSetMode.CDC){
+            throw new PangrovaException(PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
+                    "Grouped "+mode+" interval refresh requires an exact keyed base-copy role plan");
         }
     }
 
     record Admitted(Observation original,ActiveGeneration active,ManagedIcebergDeclaration.MaterializationInterval plan,
             ManagedIcebergDeclaration.IntervalEndpoint before,ManagedIcebergDeclaration.IntervalEndpoint target,
-            ManagedIcebergDeclaration.IntervalEndpoint base,SourceCatalogDeclaration catalog,Runnable requireCurrent) {
+            ManagedIcebergDeclaration.IntervalEndpoint base,SourceCatalogDeclaration catalog,Runnable requireCurrent,
+            org.pangrova.protocol.catalog.MaterializationGroupedMembership grouped) {
         Admitted {
             if(!active.id().equals(original.request().baseGeneration())||active.revision()>original.request().scope().minimumPublicationRevision()
                     ||!active.physicalTableUuid().equals(original.role(3).tableUuid())
@@ -49,13 +91,15 @@ final class MetaMaterializationIntervalRead {
                     ||!target.primary().receipt().uri().equals(original.role(1).metadataUri())
                     ||!before.primary().receipt().uri().equals(original.role(2).metadataUri())
                     ||!base.primary().receipt().uri().equals(original.role(3).metadataUri()))throw denied();
+            boolean keyed=plan.mode()==ChangeSetMode.AFFECTED_KEY||plan.mode()==ChangeSetMode.CDC;
+            if((grouped!=null)!=keyed)throw denied();
         }
 
         /** Whole immutable base plus only the actual SDK-selected target files. The
          * base predicate is independently proved for replacement intervals. */
         RoleSplits roles(SelectedTableRead selectedBase,SelectedTableRead selectedTarget)throws IOException{
             requireCurrent.run();
-            requireQualifiedMode(plan.mode());
+            requireInstallableRoles(plan.mode());
             var selectedFiles=switch(plan.mode()){
                 case APPEND_ONLY->{if(!plan.removed().isEmpty()||plan.added().isEmpty())throw denied();yield plan.added();}
                 case PARTITION_REPLACE->{if(plan.changedPartitions().isEmpty()||plan.replacementFiles().isEmpty())throw denied();yield plan.replacementFiles();}
@@ -110,8 +154,8 @@ final class MetaMaterializationIntervalRead {
     static Admitted plan(Observation original,ActiveGeneration active,SourceCatalogDeclaration catalog,
             MaterializationIntervalClient client,Map<String,String> properties,SecretResolver secrets,
             CoordinatorMetaCatalogAuthority.Access access,IcebergMembershipArchiveReader archive,
-            Instant deadline,Runnable requireOwner) throws IOException {
-        requireQualifiedMode(original.request().mode());
+            Instant deadline,Runnable requireOwner,List<String> groupingColumns) throws IOException {
+        requireQualifiedMode(original.request().mode(),groupingColumns);
         Runnable current=()->{
             requireOwner.run();
             var observed=client.read(original.request(),deadline,access.workflow());
@@ -127,6 +171,11 @@ final class MetaMaterializationIntervalRead {
         // base rows before their dedicated Worker authority exists.
         var base=endpoint(original.role(3),properties,secrets,access,archive,current);
         var source=original.request().source().name();
+        // Keyed/CDC membership is the connector's proof over exactly these two
+        // original endpoint archives. It is derived before any file delta, so an
+        // unsupported grouped owner fails closed without an append-shaped result.
+        var grouped=grouped(MetaIcebergOriginals.decoder(),original,before,target,groupingColumns,current);
+        requireInstallableRoles(original.request().mode());
         var result=MetaIcebergOriginals.decoder().planMaterializationInterval(
                 original.request().source().tableUuid(),original.role(1).root(),
                 new SourceRef("iceberg",source.catalog(),source.schema(),source.table()),
@@ -134,7 +183,33 @@ final class MetaMaterializationIntervalRead {
         current.run();
         if(result.mode()!=original.request().mode()||result.before()!=original.request().beforeSnapshot()
                 ||result.target()!=original.request().targetSnapshot())throw denied();
-        return new Admitted(original,active,result,before,target,base,catalog,current);
+        return new Admitted(original,active,result,before,target,base,catalog,current,grouped);
+    }
+
+    private static org.pangrova.protocol.catalog.MaterializationGroupedMembership grouped(ManagedIcebergDeclaration decoder,
+            Observation original,ManagedIcebergDeclaration.IntervalEndpoint before,ManagedIcebergDeclaration.IntervalEndpoint target,
+            List<String> groupingColumns,Runnable current)throws IOException{
+        var request=original.request();
+        if(request.mode()!=ChangeSetMode.AFFECTED_KEY&&request.mode()!=ChangeSetMode.CDC)return null;
+        var source=request.source().name();
+        org.pangrova.connector.api.materialization.AffectedKeyMembership proven;
+        try{
+            proven=decoder.planMaterializationGroupedMembership(request.source().tableUuid(),original.role(1).root(),
+                    new SourceRef("iceberg",source.catalog(),source.schema(),source.table()),before,target,
+                    request.mode(),groupingColumns);
+        }catch(UnsupportedOperationException unsupported){
+            throw new PangrovaException(PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
+                    "Grouped "+request.mode()+" interval refresh requires the connector's exact endpoint membership");
+        }
+        current.run();
+        if(proven==null||proven.fields().isEmpty())throw denied();
+        var names=proven.fields().stream().map(org.pangrova.connector.api.materialization.AffectedKeyMembership.Field::name).toList();
+        if(!new java.util.HashSet<>(names).equals(new java.util.HashSet<>(groupingColumns)))throw denied();
+        var value=org.pangrova.protocol.catalog.MaterializationGroupedMembership.create(request.mode(),request.baseGeneration(),
+                request.beforeSnapshot(),request.targetSnapshot(),request.scope().tenant(),source.catalog(),source.schema(),
+                source.table(),request.source().tableUuid(),proven);
+        current.run();
+        return value;
     }
 
     private static ManagedIcebergDeclaration.IntervalEndpoint endpoint(Endpoint endpoint,Map<String,String> properties,

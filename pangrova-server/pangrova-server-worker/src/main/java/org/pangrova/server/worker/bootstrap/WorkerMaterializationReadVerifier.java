@@ -126,6 +126,27 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
                 var before=new IntervalEndpoint(evidence.before(),beforeRoute,workflow,guard)){
                 var providers=ServiceLoader.load(ManagedIcebergDeclaration.class).stream().limit(2).toList();
                 if(providers.size()!=1)throw denied();var sdk=providers.get(0).get();
+                // Keyed/CDC is admitted only when the connector re-proves the
+                // exact signed membership at both original endpoints. A missing
+                // or foreign grouped owner fails closed before any output.
+                if(signed.grouped()!=null){
+                    org.pangrova.connector.api.materialization.AffectedKeyMembership proven;
+                    try{
+                        proven=sdk.planMaterializationGroupedMembership(evidence.target().uuid(),evidence.target().root(),
+                                new org.pangrova.connector.api.materialization.SourceRef("iceberg",evidence.target().catalog(),
+                                        evidence.target().schema(),evidence.target().table()),
+                                before.endpoint(),target.endpoint(),signed.mode(),
+                                signed.grouped().fields().stream().map(
+                                        org.pangrova.protocol.catalog.MaterializationGroupedMembership.Field::name).toList());
+                    }catch(UnsupportedOperationException unsupported){throw denied();}
+                    var expected=org.pangrova.protocol.catalog.MaterializationGroupedMembership.create(signed.mode(),
+                            signed.baseGeneration(),signed.beforeSnapshot(),evidence.target().snapshot(),
+                            task.getSecurity().getTenantId(),signed.catalog(),evidence.target().schema(),
+                            evidence.target().table(),evidence.target().uuid(),proven);
+                    if(!expected.equals(signed.grouped()))throw denied();
+                    // Exact keyed base-copy roles are still unimplemented here.
+                    throw denied();
+                }
                 var actual=sdk.planMaterializationInterval(evidence.target().uuid(),evidence.target().root(),
                         new org.pangrova.connector.api.materialization.SourceRef("iceberg",evidence.target().catalog(),evidence.target().schema(),evidence.target().table()),
                         before.endpoint(),target.endpoint(),signed.mode());

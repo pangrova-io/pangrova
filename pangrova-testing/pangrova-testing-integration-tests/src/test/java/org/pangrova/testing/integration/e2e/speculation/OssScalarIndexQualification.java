@@ -229,9 +229,17 @@ final class OssScalarIndexQualification {
         assertThat(publication.members()).containsAll(input.currentData());
         assertThat(publication.members()).anyMatch(member -> member.uri().contains("/_indices/"));
         assertThat(publication.members().size()).isGreaterThan(input.currentData().size());
-        var old = new HashSet<ExactObjectRevision>(input.currentData().stream().map(ExactReceipt::revision).toList());
-        for (var receipt : publication.members()) {
-            if (old.contains(receipt.revision())) continue;
+        var originals = new HashSet<ExactObjectRevision>(input.currentData().stream().map(ExactReceipt::revision).toList());
+        // Exact original publication receipt set: accepted data retained byte for byte plus only index artifacts.
+        assertThat(publication.members()).allSatisfy(member ->
+                assertThat(member.uri()).startsWith(base.datasetUri() + "/"));
+        assertThat(publication.members().stream().map(ExactReceipt::revision).toList()).doesNotHaveDuplicates();
+        assertThat(publication.members().stream().map(ExactReceipt::uri).toList())
+                .doesNotContain(publication.manifest().uri());
+        var added = publication.members().stream().filter(member -> !originals.contains(member.revision())).toList();
+        assertThat(added).as("published index artifacts beyond the original accepted data").isNotEmpty();
+        assertThat(added).allSatisfy(member -> assertThat(member.uri()).contains("/_indices/"));
+        for (var receipt : added) {
             assertThat(wire.requests()).filteredOn(request -> "PUT".equals(request.method())
                     && request.path().equals("/bucket/" + receipt.revision().objectKey())).hasSize(1);
         }

@@ -123,7 +123,8 @@ public final class MaterializationIntervalTaskContract {
     public record Selected(long authorizationRevision,long catalogRevision,ByteString preparation,long heldRevision,long publicationRevision,
             ByteString retainedRoster,ByteString interval,org.pangrova.connector.api.enums.ChangeSetMode mode,UUID baseGeneration,long beforeSnapshot,
             Endpoint base,Endpoint target,String catalog,String incarnation,UUID outputTable,ByteString reservation,
-            ByteString output,ByteString authorization){}
+            ByteString output,ByteString authorization,
+            MaterializationGroupedMembership grouped){}
 
     public static Selected selected(TaskRequest task,ByteString approval){
         var prefix=prefix(task);
@@ -140,6 +141,9 @@ public final class MaterializationIntervalTaskContract {
                 default->throw denied();
             };
             if((mode==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY)==roles.partitionFilter().isPresent())throw denied();
+            // Grouped evidence is signed only for keyed/CDC and sits directly
+            // after the original kind tag, so append/partition bytes never move.
+            var grouped=MaterializationGroupedMembership.grouped(mode)?MaterializationGroupedMembership.read(b):null;
             var generation=uuid(b);long before=b.getLong();var base=endpoint(b);var target=endpoint(b);
             String catalog=LiteralInsertTask.text(b),incarnation=LiteralInsertTask.text(b);
             var outputTable=uuid(b);var reservation=LiteralInsertTask.digest(b);var output=LiteralInsertTask.digest(b);var authorization=LiteralInsertTask.digest(b);
@@ -152,8 +156,17 @@ public final class MaterializationIntervalTaskContract {
                     ||!output.equals(ProtocolChecksums.sha256(actualOutput.toByteString()).getDigest())
                     ||!LiteralInsertTask.text(b).equals(task.getSecurity().getTenantId())
                     ||!LiteralInsertTask.text(b).equals(task.getSecurity().getPrincipal())||b.remaining()<=32)throw denied();
+            if(grouped!=null){
+                String tenant=task.getSecurity().getTenantId();
+                try{
+                    // The Meta-owned commitment binds kind, endpoints, source and
+                    // every tuple; a foreign or relabelled proof is refused.
+                    grouped.requireDigest(mode,generation,before,target.snapshot(),tenant,catalog,target.schema(),
+                            target.table(),target.uuid());
+                }catch(IllegalArgumentException foreign){throw denied();}
+            }
             return new Selected(acl,revision,prep,held,publication,retained,interval,mode,generation,before,base,target,catalog,incarnation,
-                    outputTable,reservation,output,authorization);
+                    outputTable,reservation,output,authorization,grouped);
         }catch(java.nio.BufferUnderflowException failure){throw denied();}
     }
     private static Endpoint endpoint(ByteBuffer b){

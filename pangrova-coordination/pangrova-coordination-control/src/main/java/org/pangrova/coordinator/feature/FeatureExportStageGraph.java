@@ -103,7 +103,8 @@ final class FeatureExportStageGraph {
         return fixedAllocation(graph, sources, deferGenerated, Map.of(), List.of());
     }
 
-    private static FixedAllocation fixedAllocation(AuthorizedStageGraph graph,
+    /** Freezes the compiler's exact scan allocation under the same owner-verified stage bindings. */
+    static FixedAllocation fixedAllocation(AuthorizedStageGraph graph,
             Map<String, List<GenerationSplit>> sources, boolean deferGenerated,
             Map<Integer, BoundExecutionPlan> resolvedStages, List<ModelSnapshot> modelSnapshots) {
         requireSourceAllocations(graph, sources, deferGenerated, resolvedStages, modelSnapshots);

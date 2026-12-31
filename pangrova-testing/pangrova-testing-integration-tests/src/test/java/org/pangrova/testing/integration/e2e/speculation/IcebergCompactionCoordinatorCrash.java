@@ -1,6 +1,7 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.server.coordinator.bootstrap.IcebergCompactionCrashMain;
 import org.pangrova.server.coordinator.bootstrap.MetaMaintenanceObservation;
 
 import java.io.IOException;
@@ -21,7 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /** Pause and terminate the original Coordinator at a real Meta settlement or publication boundary. */
-final class IcebergCompactionCoordinatorCrash {
+public final class IcebergCompactionCoordinatorCrash {
     private IcebergCompactionCoordinatorCrash() {}
 
     record Interrupted(UUID table, UUID run, boolean pendingPage, long epoch,
@@ -33,7 +34,7 @@ final class IcebergCompactionCoordinatorCrash {
                 IcebergCompactionCrashMain.DIRECTORY_PROPERTY, "iceberg-compaction-crash");
     }
 
-    static void observe(Path directory, String point, UUID table, UUID run, long epoch, long ordinal,
+    public static void observe(Path directory, String point, UUID table, UUID run, long epoch, long ordinal,
             String evidence) throws IOException {
         var armed = directory.resolve("armed");
         if (!Files.isRegularFile(armed)) return;

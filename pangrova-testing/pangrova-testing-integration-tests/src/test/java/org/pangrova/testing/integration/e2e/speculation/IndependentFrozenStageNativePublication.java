@@ -304,14 +304,17 @@ final class IndependentFrozenStageNativePublication {
         String prefix = "INSERT INTO " + table + " SELECT CAST(303 AS BIGINT), BLOB_SLICE('"
                 + CATALOG + ".default." + TABLE + "', '" + COLUMN + "', ";
         String sql = prefix + source.version() + ", '" + reference.publicationId() + "')";
-        assertThat(processes.executeSql(prefix + (source.version() + 1) + ", '"
-                + reference.publicationId() + "')", flight).exitCode()).isNotZero();
         var command = processes.command(sql, flight);
         Awaitility.await("typed original held FILE and drained source pin").atMost(TIMEOUT)
                 .until(() -> FrozenStageMetaOracle.retainedFileCommitted(
                         processes, command.queryId(), source.fingerprint()));
-        var write = FrozenStageMetaOracle.requireHeldFileCopy(processes, source, command.queryId(), input);
-        assertThat(write.getBaseSnapshot().getMembershipId()).isEqualTo(first.reference().membershipId());
+        // The accepted copy holds exactly one original FILE read; a denied copy must neither add nor retire it.
+        var held = FrozenStageMetaOracle.requireHeldFileCopy(processes, source, command.queryId(), input);
+        assertThat(processes.executeSql(prefix + (source.version() + 1) + ", '"
+                + reference.publicationId() + "')", flight).exitCode()).isNotZero();
+        assertThat(FrozenStageMetaOracle.requireHeldFileCopy(processes, source, command.queryId(), input))
+                .isEqualTo(held);
+        assertThat(held.getBaseSnapshot().getMembershipId()).isEqualTo(first.reference().membershipId());
         var second = FrozenStageMetaOracle.cut(processes, CATALOG, 2);
         FrozenStageMetaOracle.requireRowCount(processes, second, first, 2, true);
         FrozenStageMetaOracle.requireExactObjects(processes, storage, second);
@@ -322,7 +325,7 @@ final class IndependentFrozenStageNativePublication {
         assertThat(processes.coordinatorPid()).isNotEqualTo(previousCoordinator);
         assertThat(processes.stageWorkerRegistration().workerExecutionIdentity()).isEqualTo(registered);
         requireTypedFileReads(processes, input);
-        rejectUnauthorizedCopies(processes, sql, reference.publicationId());
+        rejectUnauthorizedCopies(processes, sql, reference.publicationId(), source, command.queryId(), input);
         assertThat(FrozenStageMetaOracle.cut(processes, CATALOG, 2)).isEqualTo(second);
         storage.requireOriginalTraffic();
     }
@@ -412,7 +415,8 @@ final class IndependentFrozenStageNativePublication {
                 root.resolve("sql-copied-file-snapshot"));
         var third = FrozenStageMetaOracle.cut(processes, CATALOG, 3);
         requireTypedReplayCopy(processes, storage, third, second, 3);
-        rejectUnauthorizedCopies(processes, statementSql, reference.publicationId());
+        rejectUnauthorizedCopies(processes, statementSql, reference.publicationId(), source, command.queryId(),
+                original);
         try (var connection = processes.openJdbc(); var statement = connection.createStatement();
                 var rows = statement.executeQuery("SELECT id FROM " + table + " ORDER BY id")) {
             assertThat(rows.next()).isTrue();
@@ -440,7 +444,10 @@ final class IndependentFrozenStageNativePublication {
     }
 
     private static void rejectUnauthorizedCopies(IndependentLocalProcesses processes, String sql,
-            UUID publication) throws Exception {
+            UUID publication, FrozenStagePublicationAssertions.Published source, String execution, byte[] original)
+            throws Exception {
+        // Every refusal below must leave the exact original retained FILE read untouched.
+        var held = FrozenStageMetaOracle.requireHeldFileCopy(processes, source, execution, original);
         try (var connection = processes.openInsertOnlyJdbc(); var writer = connection.createStatement()) {
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.execute(sql))
                     .isInstanceOf(java.sql.SQLException.class)
@@ -458,6 +465,8 @@ final class IndependentFrozenStageNativePublication {
                         .isInstanceOf(java.sql.SQLException.class);
             }
         }
+        assertThat(FrozenStageMetaOracle.requireHeldFileCopy(processes, source, execution, original))
+                .isEqualTo(held);
     }
 
     private static void requireExactBytes(IndependentStageStorage storage, String scope, byte[] input,

@@ -90,7 +90,9 @@ public final class FeatureViewStatementService {
         authorizeSource(actor, definition.sourceTable());
         var compiled = sourceCompiler.compile(definition.sourceQuery(),
                 sourceSession(session, definition.sourceTable()));
-        validator.validateCompiledSource(definition, compiled, exportService.generatedExportsConfigured());
+        var bindings = exportService.admission(
+                DurableFeatureExportService.stagePrefix(id, statement.version()), session);
+        validator.validateCompiledSource(definition, compiled, exportService.generatedExportsConfigured(), bindings);
         FeatureViewVersion candidate = new FeatureViewVersion(
                 id, statement.version(), actor.user().principal(),
                 definition.entityKeys(), definition.eventTimeColumn(),
@@ -157,9 +159,11 @@ public final class FeatureViewStatementService {
                 actor.user().principal(), read -> {
                     var compiled = sourceCompiler.compile(definition.sourceQuery(), selected,
                             java.util.Map.of(source, read), java.util.Map.of());
-                    validator.validateCompiledSource(definition, compiled, exportService.generatedExportsConfigured());
+                    validator.validateCompiledSource(definition, compiled,
+                            exportService.generatedExportsConfigured(), exportService.admission(
+                                    DurableFeatureExportService.stagePrefix(id, statement.version()), session));
                     return compiled;
-                });
+                }, session);
     }
 
     private static long snapshotId(String token) {

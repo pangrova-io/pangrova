@@ -53,13 +53,32 @@ public final class MaterializationIntervalClient {
     public record Request(DdlOwner owner,String acceptance,Scope scope,Name name,String catalogIncarnation,
             long catalogRevision,UUID incarnation,boolean dynamic,Source source,long epoch,long definitionRevision,
             String definitionSha256,ChangeSetMode mode,UUID baseGeneration,String beforeRetainedUseSha256,
-            long beforeSnapshot,long targetSnapshot,long targetHeadRevision,String targetHeadSha256) {
+            long beforeSnapshot,long targetSnapshot,long targetHeadRevision,String targetHeadSha256,
+            org.pangrova.protocol.catalog.MaterializationGroupedMembership grouped) {
         public Request {
             digestBytes(acceptance);digestBytes(definitionSha256);digestBytes(beforeRetainedUseSha256);digestBytes(targetHeadSha256);
             if(source.logical()||catalogRevision<=0||incarnation.equals(new UUID(0,0))||epoch<2
                     ||scope.minimumPublicationRevision()<=0||definitionRevision<=0||definitionRevision>scope.minimumPublicationRevision()
                     ||baseGeneration.equals(new UUID(0,0))||beforeSnapshot<=0||targetSnapshot<=0||beforeSnapshot==targetSnapshot
                     ||targetHeadRevision<2||!MaterializationDefinitionClient.isIntervalMode(mode)) throw invalid();
+            // Grouped kinds must present the exact membership this interval will
+            // commit; append and partition keep their original request bytes.
+            if((grouped!=null)!=org.pangrova.protocol.catalog.MaterializationGroupedMembership.grouped(mode))throw invalid();
+            if(grouped!=null){
+                try{
+                    grouped.requireDigest(mode,baseGeneration,beforeSnapshot,targetSnapshot,scope.tenant(),
+                            source.name().catalog(),source.name().schema(),source.name().table(),source.tableUuid());
+                }catch(IllegalArgumentException foreign){throw invalid();}
+            }
+        }
+        /** Append/partition request without grouped membership. */
+        public Request(DdlOwner owner,String acceptance,Scope scope,Name name,String catalogIncarnation,
+                long catalogRevision,UUID incarnation,boolean dynamic,Source source,long epoch,long definitionRevision,
+                String definitionSha256,ChangeSetMode mode,UUID baseGeneration,String beforeRetainedUseSha256,
+                long beforeSnapshot,long targetSnapshot,long targetHeadRevision,String targetHeadSha256){
+            this(owner,acceptance,scope,name,catalogIncarnation,catalogRevision,incarnation,dynamic,source,epoch,
+                    definitionRevision,definitionSha256,mode,baseGeneration,beforeRetainedUseSha256,beforeSnapshot,
+                    targetSnapshot,targetHeadRevision,targetHeadSha256,null);
         }
         byte[] body(){
             return SourceCatalogIntentCodec.encode(out->{
@@ -70,6 +89,7 @@ public final class MaterializationIntervalClient {
                 out.writeLong(baseGeneration.getMostSignificantBits());out.writeLong(baseGeneration.getLeastSignificantBits());
                 out.write(digestBytes(beforeRetainedUseSha256));out.writeLong(beforeSnapshot);out.writeLong(targetSnapshot);
                 out.writeLong(targetHeadRevision);out.write(digestBytes(targetHeadSha256));
+                if(grouped!=null)grouped.write(out);
             });
         }
         public String digest(){return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-INTERVAL-PREPARATION-V17\0"),body()));}
@@ -83,7 +103,8 @@ public final class MaterializationIntervalClient {
                     ||!name.equals(intent.name())||!catalogIncarnation.equals(intent.catalogIncarnation())||catalogRevision!=intent.catalogRevision()
                     ||!incarnation.equals(intent.incarnation())||dynamic!=intent.dynamicTable()||!List.of(source).equals(intent.sources())||epoch!=intent.epoch()
                     ||mode!=interval.mode()||!baseGeneration.equals(interval.baseGeneration())||!beforeRetainedUseSha256.equals(interval.beforeRetainedUseSha256())
-                    ||beforeSnapshot!=interval.beforeSnapshot()||targetSnapshot!=interval.targetSnapshot()||!digest().equals(interval.preparationSha256()))return false;
+                    ||beforeSnapshot!=interval.beforeSnapshot()||targetSnapshot!=interval.targetSnapshot()||!digest().equals(interval.preparationSha256())
+                    ||!java.util.Objects.equals(grouped,interval.grouped()))return false;
             if(intent.operation() instanceof MaterializationDefinitionClient.Seed seed)
                 return definitionSha256.equals(seed.definitionSha256())&&List.of(targetHeadRevision).equals(seed.sourceHeads());
             if(intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh)

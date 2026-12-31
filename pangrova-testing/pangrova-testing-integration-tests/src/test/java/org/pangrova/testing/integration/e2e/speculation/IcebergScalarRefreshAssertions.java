@@ -61,6 +61,7 @@ record IcebergScalarRefreshAssertions(IndependentLocalProcesses processes, URI e
             }
             var publication = builder.published(name(type), snapshot);
             assertThat(publication).isNotNull();
+            builder.requireCompleteCoverage(publication, files.size());
             var generation = published(processes, endpoint, snapshot, files, type, publication);
             assertThat(generation).isNotNull();
             assertThat(generation.files()).hasSize(1);
@@ -109,6 +110,7 @@ record IcebergScalarRefreshAssertions(IndependentLocalProcesses processes, URI e
             Map<String, Long> files, String type) throws Exception {
         var publication = builder.published(name(type), snapshot);
         if (publication == null) return null;
+        builder.requireCompleteCoverage(publication, files.size());
         return published(builder.processes(), endpoint, snapshot, files, type, publication);
     }
 

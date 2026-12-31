@@ -302,6 +302,7 @@ public final class ReadTaskApproval {
                     out.write(SourceCatalogIntentCodec.digestBytes(original.rosterSha256()));
                     out.write(SourceCatalogIntentCodec.digestBytes(interval.exactSdkIntervalSha256()));
                     out.writeByte(MaterializationDefinitionClient.intervalModeTag(interval.mode()));
+                    if(interval.grouped()!=null)interval.grouped().write(out);
                     out.writeLong(request.baseGeneration().getMostSignificantBits());out.writeLong(request.baseGeneration().getLeastSignificantBits());
                     out.writeLong(request.beforeSnapshot());intervalEndpoint(out,base);intervalEndpoint(out,target);
                     text(out,request.name().catalog());text(out,request.catalogIncarnation());

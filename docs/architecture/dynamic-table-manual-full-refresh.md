@@ -477,7 +477,15 @@ the exact typed grouping-key membership (ordered field identities and canonical
 tuples) next to its SDK interval commitment. Append-only and partition
 replacement records keep their original bytes, and a keyed interval whose
 membership is absent, unsorted, non-canonical, bound to other endpoints or
-relabelled under the other grouped kind is rejected by Meta.
+relabelled under the other grouped kind is rejected by Meta. The private
+interval planner derives the grouping field selection from the original
+grouped definition. Its preparation is signed before the three retained
+endpoints exist, so a keyed refresh also needs a grouped membership owner it
+can present at preparation time; without one it is refused with
+`MATERIALIZATION_CAPABILITY_UNAVAILABLE`, and a connector that cannot prove
+the exact membership of the two held endpoints is refused at the interval
+planner. An append-shaped interval can therefore never stand in for a keyed
+refresh.
 
 V228 extends the original retained execution to single-source Iceberg
 `APPEND_ONLY`. Source TARGET

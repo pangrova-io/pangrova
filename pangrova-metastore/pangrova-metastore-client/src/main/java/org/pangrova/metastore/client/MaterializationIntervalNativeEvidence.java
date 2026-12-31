@@ -44,10 +44,18 @@ public record MaterializationIntervalNativeEvidence(Endpoint target,Endpoint bef
             var roster=Sha256Digests.sha256();
             roster.update("PANGROVA-META-MATERIALIZATION-INTERVAL-RETAINED-ROSTER-V17\0".getBytes(StandardCharsets.US_ASCII));
             for(var endpoint:endpoints)roster.update(endpoint.originalUse().toByteArray());
-            if(in.read()!=-1||!ByteString.copyFrom(roster.digest()).equals(selected.retainedRoster())
+            if(!ByteString.copyFrom(roster.digest()).equals(selected.retainedRoster())
                     ||!matches(base,selected.base())||!matches(target,selected.target())||before.snapshot()!=selected.beforeSnapshot()
                     ||!before.uuid().equals(target.uuid())||before.headRevision()>=target.headRevision()||!before.schema().equals(target.schema())
                     ||!before.table().equals(target.table())||!before.root().equals(target.root())||base.root().equals(target.root()))throw denied();
+            // Keyed/CDC carries the exact signed grouped membership once, after
+            // all three original role proofs; append/partition never carries it.
+            if(selected.grouped()!=null){
+                if(!Arrays.equals(in.readNBytes(4),new byte[]{'M','I','G','1'}))throw denied();
+                var actual=org.pangrova.protocol.catalog.MaterializationGroupedMembership.read(in);
+                if(!actual.equals(selected.grouped()))throw denied();
+            }
+            if(in.read()!=-1)throw denied();
             // The worker independently opens the exact original archive for
             // each evidence role; a different namespace grants nothing itself.
             return new MaterializationIntervalNativeEvidence(target,before,base);

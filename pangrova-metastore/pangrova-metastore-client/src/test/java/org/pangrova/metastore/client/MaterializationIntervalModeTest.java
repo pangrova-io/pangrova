@@ -11,6 +11,7 @@ import org.pangrova.metastore.client.MaterializationDefinitionClient.Intent;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Interval;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.protocol.catalog.MaterializationGroupedMembership;
 
 import java.time.Instant;
 import java.util.List;
@@ -28,6 +29,7 @@ class MaterializationIntervalModeTest {
     private static final String EXACT_SDK = "32".repeat(32);
     private static final String TARGET_HEAD = "51".repeat(32);
     private static final UUID BASE = new UUID(5, 9);
+    private static final UUID SOURCE = new UUID(3, 4);
 
     @Test
     void exactIntervalTagsPreserveAllFourKindsAndRejectAnUnknownMapping() {
@@ -58,9 +60,13 @@ class MaterializationIntervalModeTest {
             // publication revision, definition revision and definition digest precede the exact kind tag.
             assertThat(Byte.toUnsignedInt(body[identity.length + 8 + 8 + 32]))
                     .isEqualTo(MaterializationDefinitionClient.intervalModeTag(mode));
-            var interval = interval(mode, request.digest());
+            // The Meta-owned grouped section follows the exact base/before/target/preparation bytes.
+            assertThat(Byte.toUnsignedInt(body[body.length - grouped(mode).sectionLength()]))
+                    .isEqualTo(MaterializationGroupedMembership.MARKER);
+            var interval = interval(mode, request.baseGeneration(), request.digest());
             var intent = intent(request, interval);
             assertThat(request.matches(intent)).isTrue();
+            assertThat(intent.interval().orElseThrow().grouped()).isEqualTo(grouped(mode));
             assertThat(intent.statementSha256()).isNotBlank();
         }
         assertThat(request(ChangeSetMode.AFFECTED_KEY, BASE, 3).digest())
@@ -70,27 +76,73 @@ class MaterializationIntervalModeTest {
     }
 
     @Test
+    void keyedRequestsRequireTheirExactGroupedMembershipAndRejectForeignProofs() {
+        for (ChangeSetMode mode : List.of(ChangeSetMode.AFFECTED_KEY, ChangeSetMode.CDC)) {
+            assertThatThrownBy(() -> new MaterializationIntervalClient.Request(owner(), ACCEPTANCE,
+                    new Scope("tenant", "alice", 1, 5), new Name("lake", "sales", "totals"), "lake-1", 2,
+                    new UUID(1, 2), true, source(), 2, 3, DEFINITION, mode, BASE, BEFORE_USE, 17, 23, 8,
+                    TARGET_HEAD)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> new Interval(mode, BASE, BEFORE_USE, 17, 23, EXACT_SDK, EXACT_SDK))
+                    .isInstanceOf(StatusRuntimeException.class);
+            // The digest is Meta-owned: another kind's membership may not be relabelled.
+            var foreign = grouped(mode == ChangeSetMode.CDC ? ChangeSetMode.AFFECTED_KEY : ChangeSetMode.CDC);
+            assertThatThrownBy(() -> new MaterializationIntervalClient.Request(owner(), ACCEPTANCE,
+                    new Scope("tenant", "alice", 1, 5), new Name("lake", "sales", "totals"), "lake-1", 2,
+                    new UUID(1, 2), true, source(), 2, 3, DEFINITION, mode, BASE, BEFORE_USE, 17, 23, 8,
+                    TARGET_HEAD, foreign)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> intent(request(mode, BASE, 3),
+                    new Interval(mode, BASE, BEFORE_USE, 17, 23, EXACT_SDK, EXACT_SDK, foreign)))
+                    .isInstanceOf(StatusRuntimeException.class);
+            // A grouped section bound to other endpoints is refused as well.
+            var otherEndpoints = MaterializationGroupedMembership.create(mode, BASE, 17, 24, "tenant", "lake", "raw",
+                    "items", SOURCE,
+                    List.of(new MaterializationGroupedMembership.Field(7, "region", MaterializationGroupedMembership.Scalar.STRING)),
+                    List.of(java.util.Collections.singletonList("eu")));
+            assertThatThrownBy(() -> intent(request(mode, BASE, 3),
+                    new Interval(mode, BASE, BEFORE_USE, 17, 23, EXACT_SDK, EXACT_SDK, otherEndpoints)))
+                    .isInstanceOf(StatusRuntimeException.class);
+        }
+        // Append and partition replacement never carry grouped bytes.
+        for (ChangeSetMode mode : List.of(ChangeSetMode.APPEND_ONLY, ChangeSetMode.PARTITION_REPLACE)) {
+            assertThatThrownBy(() -> new Interval(mode, BASE, BEFORE_USE, 17, 23, EXACT_SDK, EXACT_SDK,
+                    grouped(ChangeSetMode.AFFECTED_KEY))).isInstanceOf(StatusRuntimeException.class);
+        }
+    }
+
+    @Test
     void intervalMatchRejectsChangedKindOrBaseIdentity() {
         var request = request(ChangeSetMode.CDC, BASE, 3);
-        var interval = interval(ChangeSetMode.CDC, request.digest());
+        var interval = interval(ChangeSetMode.CDC, BASE, request.digest());
         assertThat(request.matches(intent(request, interval))).isTrue();
-        assertThat(request.matches(intent(request, interval(ChangeSetMode.AFFECTED_KEY, request.digest())))).isFalse();
-        assertThat(request.matches(intent(request, new Interval(ChangeSetMode.CDC, new UUID(5, 10),
-                BEFORE_USE, 17, 23, EXACT_SDK, request.digest())))).isFalse();
-        assertThat(request.matches(intent(request, new Interval(ChangeSetMode.CDC, BASE,
-                BEFORE_USE, 17, 23, EXACT_SDK, "33".repeat(32))))).isFalse();
+        assertThat(request.matches(intent(request, interval(ChangeSetMode.AFFECTED_KEY, BASE, request.digest())))).isFalse();
+        assertThat(request.matches(intent(request, interval(ChangeSetMode.CDC, new UUID(5, 10), request.digest())))).isFalse();
+        assertThat(request.matches(intent(request, interval(ChangeSetMode.CDC, BASE, "33".repeat(32))))).isFalse();
     }
 
     private static MaterializationIntervalClient.Request request(ChangeSetMode mode, UUID base, long definitionRevision) {
-        var owner = owner();
-        return new MaterializationIntervalClient.Request(owner, ACCEPTANCE,
+        return new MaterializationIntervalClient.Request(owner(), ACCEPTANCE,
                 new Scope("tenant", "alice", 1, 5), new Name("lake", "sales", "totals"), "lake-1", 2,
-                new UUID(1, 2), true, new Source(new Name("lake", "raw", "items"), "lake-1", new UUID(3, 4)),
-                2, definitionRevision, DEFINITION, mode, base, BEFORE_USE, 17, 23, 8, TARGET_HEAD);
+                new UUID(1, 2), true, source(), 2, definitionRevision, DEFINITION, mode, base, BEFORE_USE, 17, 23, 8,
+                TARGET_HEAD, grouped(mode, base));
     }
 
-    private static Interval interval(ChangeSetMode mode, String preparation) {
-        return new Interval(mode, BASE, BEFORE_USE, 17, 23, EXACT_SDK, preparation);
+    private static Source source() {
+        return new Source(new Name("lake", "raw", "items"), "lake-1", SOURCE);
+    }
+
+    private static Interval interval(ChangeSetMode mode, UUID base, String preparation) {
+        return new Interval(mode, base, BEFORE_USE, 17, 23, EXACT_SDK, preparation, grouped(mode, base));
+    }
+
+    private static MaterializationGroupedMembership grouped(ChangeSetMode mode) {
+        return grouped(mode, BASE);
+    }
+
+    private static MaterializationGroupedMembership grouped(ChangeSetMode mode, UUID base) {
+        if (!MaterializationGroupedMembership.grouped(mode)) return null;
+        return MaterializationGroupedMembership.create(mode, base, 17, 23, "tenant", "lake", "raw", "items", SOURCE,
+                List.of(new MaterializationGroupedMembership.Field(7, "region", MaterializationGroupedMembership.Scalar.STRING)),
+                List.of(java.util.Collections.singletonList("eu")));
     }
 
     private static Intent intent(MaterializationIntervalClient.Request request, Interval interval) {

@@ -79,6 +79,14 @@ final class QueryMaterializationFactory {
 
     private IcebergOssGeneratedSourceQualification icebergOssGeneratedSource;
 
+    private org.pangrova.coordinator.feature.FeatureExportModelIdentity modelIdentities;
+
+    /** Installs the model registry identity owner that governed exports freeze model bindings with. */
+    void configureModelIdentities(org.pangrova.coordinator.feature.FeatureExportModelIdentity installed) {
+        if (modelIdentities != null) throw new IllegalStateException("Export model identity already set");
+        modelIdentities = java.util.Objects.requireNonNull(installed);
+    }
+
     void configureIcebergOssGeneratedSource(IcebergOssGeneratedSourceQualification installed) {
         if (icebergOssGeneratedSource != null) throw new IllegalStateException("Generated source already set");
         icebergOssGeneratedSource = java.util.Objects.requireNonNull(installed);
@@ -134,19 +142,29 @@ final class QueryMaterializationFactory {
         if (catalog == null || dependencies.accessControl() == null || dependencies.dataCatalogStores() == null) {
             return null;
         }
-        var exportService = dependencies.generation() == null
-                ? new DurableFeatureExportService(dependencies.dataCatalogStores().catalogExports(),
-                        new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(), catalog)
-                : new DurableFeatureExportService(
-                        dependencies.dataCatalogStores().catalogExports(),
-                        new SnapshotGenerationSplitPlanner(catalog),
-                        dependencies.config().baseIndexPath(), catalog,
-                        new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
-                                dependencies.generation().publications(),
-                                dependencies.generation().jobs(), sourceValidator,
-                                java.util.Optional.ofNullable(generatedReader),
-                                java.util.Optional.ofNullable(icebergOssGeneratedSource)),
-                        workerSelector());
+        DurableFeatureExportService exportService;
+        if (dependencies.generation() == null) {
+            exportService = modelIdentities != null
+                    ? new DurableFeatureExportService(dependencies.dataCatalogStores().catalogExports(),
+                            new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(),
+                            catalog, workerSelector(), modelIdentities)
+                    : new DurableFeatureExportService(dependencies.dataCatalogStores().catalogExports(),
+                            new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(),
+                            catalog);
+        } else {
+            var generated = new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
+                    dependencies.generation().publications(),
+                    dependencies.generation().jobs(), sourceValidator,
+                    java.util.Optional.ofNullable(generatedReader),
+                    java.util.Optional.ofNullable(icebergOssGeneratedSource));
+            exportService = modelIdentities != null
+                    ? new DurableFeatureExportService(dependencies.dataCatalogStores().catalogExports(),
+                            new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(),
+                            catalog, generated, workerSelector(), modelIdentities)
+                    : new DurableFeatureExportService(dependencies.dataCatalogStores().catalogExports(),
+                            new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(),
+                            catalog, generated, workerSelector());
+        }
         return compiler -> new FeatureViewStatementService(
                 dependencies.dataCatalogStores().features(), exportService,
                 dependencies.accessControl(), compiler);
@@ -174,21 +192,25 @@ final class QueryMaterializationFactory {
                 return compiler -> TrainingDatasetStatementService.catalogExports(dependencies.dataCatalogStores().features(),
                         lifecycle, exports, dependencies.accessControl(), compiler, new SnapshotGenerationSplitPlanner(catalog),
                         storage, catalog, dependencies.secretResolver(), dependencies.paimonSourceAuthority(),
-                        generated, workerSelector());
+                        generated, workerSelector(), modelIdentities);
             }
             return compiler -> TrainingDatasetStatementService.catalogExports(dependencies.dataCatalogStores().features(),
                     lifecycle, exports, dependencies.accessControl(), compiler, new SnapshotGenerationSplitPlanner(catalog),
                     storage, catalog, dependencies.secretResolver(), dependencies.paimonSourceAuthority());
         }
-        return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
-                lifecycle, dependencies.generation().jobs(), dependencies.accessControl(), compiler,
-                new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),
-                dependencies.paimonSourceAuthority(),
-                new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
-                        dependencies.generation().publications(), dependencies.generation().jobs(),
-                        sourceValidator, java.util.Optional.ofNullable(generatedReader),
-                        java.util.Optional.ofNullable(icebergOssGeneratedSource)),
-                workerSelector());
+        var generatedResolver = new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
+                dependencies.generation().publications(), dependencies.generation().jobs(),
+                sourceValidator, java.util.Optional.ofNullable(generatedReader),
+                java.util.Optional.ofNullable(icebergOssGeneratedSource));
+        return compiler -> modelIdentities != null
+                ? new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
+                        lifecycle, dependencies.generation().jobs(), dependencies.accessControl(), compiler,
+                        new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),
+                        dependencies.paimonSourceAuthority(), generatedResolver, workerSelector(), modelIdentities)
+                : new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
+                        lifecycle, dependencies.generation().jobs(), dependencies.accessControl(), compiler,
+                        new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),
+                        dependencies.paimonSourceAuthority(), generatedResolver, workerSelector());
     }
 
     TrainingDatasetStatementService.ExportStorage trainingDatasetStorage(AuditEventEmitter audit) {

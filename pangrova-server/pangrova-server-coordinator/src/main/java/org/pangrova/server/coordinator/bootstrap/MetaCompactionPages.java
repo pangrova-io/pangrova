@@ -30,7 +30,8 @@ import java.util.UUID;
 
 /** Preserves original maintenance plans before dispatch. Only the issuing owner can advance the cursor. */
 record MetaCompactionPages(CoordinatorMetaRuntime runtime, TaskWindowObjects windows, MetaSourceObjects objects,
-        Path admission, ReceiptReader reader) implements CompactionPageAuthority {
+        Path admission, ReceiptReader reader, IcebergCompactionObservation observation)
+        implements CompactionPageAuthority {
     private static final int MAX_BYTES = 16 * 1024 * 1024;
     private static final Duration CALL = Duration.ofSeconds(5);
 
@@ -289,7 +290,7 @@ record MetaCompactionPages(CoordinatorMetaRuntime runtime, TaskWindowObjects win
         if (!state.settled().orElseThrow().equals(evidence.receipts())) {
             throw new IllegalStateException("Compaction settlement changed the original receipts");
         }
-        IcebergCompactionObservation.beforeSettlement(key.table(), key.run(), cursor.plan().run().epoch(),
+        observation.beforeSettlement(key.table(), key.run(), cursor.plan().run().epoch(),
                 cursor.ordinal(), row.attempts().toString());
         var commit = new Call();
         commit.client.settle(commit.owner(key), row, evidence.digest(), commit.deadline, commit.workflow);

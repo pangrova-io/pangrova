@@ -275,6 +275,10 @@ public final class SubmitTaskRequest {
         if(approval.startsWith(PROTECTED_LANCE_READ_PREFIX)){
             org.pangrova.protocol.catalog.ProtectedLanceTaskContract.require(task,approval);return;
         }
+        if (approval.startsWith(org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.MARKER)) {
+            org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.selected(task, approval);
+            return;
+        }
         if (approval.startsWith(MATERIALIZATION_READER_PREFIX)
                 != org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(task)) {
             throw new IllegalArgumentException("Private published generation requires its original reader pin");

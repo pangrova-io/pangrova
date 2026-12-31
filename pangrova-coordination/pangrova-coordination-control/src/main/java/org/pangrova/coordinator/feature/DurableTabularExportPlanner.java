@@ -221,6 +221,19 @@ final class DurableTabularExportPlanner {
             ConnectorSession connectorSession,
             String requestedBy,
             java.util.function.Function<ConnectorReadSelection, AuthorizedRelation> compile) {
+        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compile,
+                FeatureExportBindingAdmission.NONE);
+    }
+
+    /** Creates the export with the model and retrieval bindings its own owners already verified. */
+    Prepared prepare(
+            ExportDefinition feature,
+            String sourceSnapshot,
+            ConnectorSession connectorSession,
+            String requestedBy,
+            java.util.function.Function<ConnectorReadSelection, AuthorizedRelation> compile,
+            FeatureExportBindingAdmission admission) {
+        Objects.requireNonNull(admission, "admission");
         if (feature.kind() != CatalogExportKind.FEATURE_VIEW
                 || !feature.tenantId().equals(connectorSession.getProperties().get("tenant_id"))
                 || !requestedBy.equals(connectorSession.getUser())) {
@@ -231,7 +244,8 @@ final class DurableTabularExportPlanner {
         var compiled = compile.apply(selected.read());
         ProtectedSourceSchemaVerifier.verifySelected(source, selected.read(), compiled);
         return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of(),
-                Optional.of(selected), false, false, Optional.empty());
+                Optional.of(selected), false, false, Optional.empty(), Optional.empty(), java.util.Set.of(),
+                admission.resolve(compiled));
     }
 
     /** Restricted training path: callers must validate every retained owner before and after preparation. */
@@ -264,6 +278,16 @@ final class DurableTabularExportPlanner {
             boolean privateMaterialized, Optional<String> typedInventory,
             Optional<IndependentTarget> targetBinding,
             java.util.Set<String> typedOssWorkers) {
+        return prepareRetained(feature, requestedBy, compiled, members, materializedVector, privateMaterialized,
+                typedInventory, targetBinding, typedOssWorkers, FeatureExportBindings.NONE);
+    }
+
+    /** Retained export with the model and retrieval bindings its own owners already verified. */
+    Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
+            List<RetainedTrainingExportSources.Member> members, boolean materializedVector,
+            boolean privateMaterialized, Optional<String> typedInventory,
+            Optional<IndependentTarget> targetBinding,
+            java.util.Set<String> typedOssWorkers, FeatureExportBindings bindings) {
         if (targetBinding.isPresent() && (members.size() != 1 || materializedVector || privateMaterialized
                 || typedInventory.isEmpty() || feature.catalog().equals(
                         TrainingDatasetSourceRetention.name(members.get(0).hold().source()).catalog()))) {
@@ -282,7 +306,7 @@ final class DurableTabularExportPlanner {
         }
         return prepare(feature, primary.hold().source().snapshot(), primary.session(), requestedBy, compiled, members,
                 Optional.empty(), materializedVector, privateMaterialized, typedInventory,
-                targetBinding, typedOssWorkers);
+                targetBinding, typedOssWorkers, bindings);
     }
 
     private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
@@ -290,7 +314,8 @@ final class DurableTabularExportPlanner {
             Optional<SnapshotGenerationSplitPlanner.ProtectedSource> featureSource,
             boolean materializedVector, boolean privateMaterialized, Optional<String> typedInventory) {
         return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, members, featureSource,
-                materializedVector, privateMaterialized, typedInventory, Optional.empty(), java.util.Set.of());
+                materializedVector, privateMaterialized, typedInventory, Optional.empty(), java.util.Set.of(),
+                FeatureExportBindings.NONE);
     }
 
     private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
@@ -298,7 +323,8 @@ final class DurableTabularExportPlanner {
             Optional<SnapshotGenerationSplitPlanner.ProtectedSource> featureSource,
             boolean materializedVector, boolean privateMaterialized, Optional<String> typedInventory,
             Optional<IndependentTarget> targetBinding,
-            java.util.Set<String> typedOssWorkers) {
+            java.util.Set<String> typedOssWorkers, FeatureExportBindings bindings) {
+        Objects.requireNonNull(bindings, "bindings");
         boolean typedOss = targetBinding.filter(
                 IndependentTarget::oss).isPresent();
         boolean ossSource = targetBinding.filter(IndependentTarget::ossSource).isPresent();
@@ -355,7 +381,7 @@ final class DurableTabularExportPlanner {
         // stage-local scan allocation. Only the proven independent scan may resize partitions.
         var fixedAllocation = allocation.isEmpty()
                 ? java.util.Optional.of(FeatureExportStageGraph.fixedAllocation(compiled.stageGraph(),
-                        splits, generatedExport))
+                        splits, generatedExport, bindings.stages(), bindings.models()))
                 : java.util.Optional.<FeatureExportStageGraph.FixedAllocation>empty();
         var generatedPreparation = prepareGeneratedExport(feature, requestedBy, compiled, splits,
                 fixedAllocation, allocation, generatedExport);
@@ -451,7 +477,8 @@ final class DurableTabularExportPlanner {
                 requireGeneratedWorker(feature.tenantId(), generated, sink, typedInventory,
                         typedOssWorkers, ossSource));
         var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), splits, sink,
-                MAX_ATTEMPTS, allocation, fixedAllocation, sourceReadBudget, generatedRelational);
+                MAX_ATTEMPTS, allocation, fixedAllocation, sourceReadBudget, generatedRelational,
+                bindings.stages(), bindings.models());
         List<GenerationPage> pages = prepared.pages();
         Instant now = Instant.now();
         GenerationJob job = buildJob(

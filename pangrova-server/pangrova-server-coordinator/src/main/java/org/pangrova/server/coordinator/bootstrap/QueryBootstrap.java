@@ -383,6 +383,7 @@ final class QueryBootstrap {
     private QueryExecutionBootstrap queryExecutionBootstrap;
     private PaimonWorkerStageOperations paimonStageOperations;
     private java.nio.file.Path compactionCustody;
+    private IcebergCompactionObservation icebergCompactionObservation = IcebergCompactionObservation.none();
     private MetaCompactionStages compactionStages;
     private MetaTableMaintenanceStore compactionStore;
     private org.pangrova.table.maintenance.TableControlMaintenanceService compactionHistory;
@@ -412,6 +413,14 @@ final class QueryBootstrap {
         return compactionStages().pages();
     }
 
+    /** The default observation reports nothing; only an explicit owner installs an observer. */
+    synchronized void configureIcebergCompactionObservation(IcebergCompactionObservation observation) {
+        if (compactionStages != null) {
+            throw new IllegalStateException("Iceberg compaction observation is already frozen");
+        }
+        icebergCompactionObservation = java.util.Objects.requireNonNull(observation);
+    }
+
     synchronized MetaCompactionStages compactionStages() {
         if (compactionStageOperationsClosed || compactionCustody == null || metaRuntime == null) {
             throw new IllegalStateException("Missing Meta compaction authority");
@@ -421,7 +430,7 @@ final class QueryBootstrap {
                     () -> new IllegalStateException("Missing exact compaction object store"));
             var windows = new TaskWindowObjects(objects.location(), objects.provider());
             var pages = new MetaCompactionPages(metaRuntime, windows, objects, compactionCustody,
-                    (group, attempt) -> compactionStages().receipt(group, attempt));
+                    (group, attempt) -> compactionStages().receipt(group, attempt), icebergCompactionObservation);
             compactionStages = new MetaCompactionStages(metaRuntime, windows, objects, compactionCustody, pages);
         }
         return compactionStages;
@@ -981,6 +990,10 @@ final class QueryBootstrap {
     private void wireExecutionContext(SqlCompiler compiler,
             IndexAwareSplitFetcher indexedReads, CatalogRegistry catalog) {
         var materializationFactory = materializationFactory();
+        // Governed Feature/Dataset exports freeze the same exact model revision live SQL resolves.
+        if (metaRuntime != null) {
+            materializationFactory.configureModelIdentities(new MetaExportModelIdentity(metaRuntime));
+        }
         // A Meta-owned ASYNC append is discovered from its original committed journal.
         // The older installed synchronous/backfill service keeps its own explicit qualification,
         // and must never concurrently own the same generated publication.

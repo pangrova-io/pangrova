@@ -83,6 +83,7 @@ import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 /** Authorized immutable Training Dataset SQL operations, backed by the shared Native export engine. */
 public final class TrainingDatasetStatementService {
     private static final long RETRY_BACKOFF_SECONDS = 900;
+    private static final java.time.Duration MODEL_BINDING_BUDGET = java.time.Duration.ofSeconds(30);
     private static final Logger LOG = LoggerFactory.getLogger(TrainingDatasetStatementService.class);
     private final FeatureCatalogStore catalog;
     private final TrainingDatasetLifecycleStore lifecycle;
@@ -92,6 +93,7 @@ public final class TrainingDatasetStatementService {
     private final DurableTabularExportPlanner planner;
     private final TrainingDatasetSourceRetention retention;
     private final Optional<DatasetNativeGeneratedValueAuthority> nativeGeneratedValues;
+    private final Optional<FeatureExportBindingResolver> modelBindings;
     private volatile NativeWitnessExecution nativeWitnessExecution;
     private static final long NATIVE_WITNESS_TIMEOUT_SECONDS = 60;
 
@@ -299,7 +301,26 @@ public final class TrainingDatasetStatementService {
             org.pangrova.coordinator.scheduler.placement.WorkerSelector workers) {
         this(catalog, lifecycle, ExportOwner.from(jobs), access, compiler, splitPlanner, storage, catalogs, secrets,
                 paimonSourceAuthority, Clock.systemUTC(),
-                Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(generated, workers)));
+                Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(generated, workers)),
+                Optional.empty());
+    }
+
+    /**
+     * Enables model-backed Dataset export once the model registry owner is assembled next to the
+     * same query placement authority that authorizes model usage for live SQL.
+     */
+    public TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
+            GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
+            SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage, CatalogRegistry catalogs,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority,
+            org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver generated,
+            org.pangrova.coordinator.scheduler.placement.WorkerSelector workers,
+            FeatureExportModelIdentity modelIdentities) {
+        this(catalog, lifecycle, ExportOwner.from(jobs), access, compiler, splitPlanner, storage, catalogs, secrets,
+                paimonSourceAuthority, Clock.systemUTC(),
+                Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(generated, workers)),
+                Optional.of(new FeatureExportBindingResolver(workers, modelIdentities)));
     }
 
     private TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
@@ -308,7 +329,7 @@ public final class TrainingDatasetStatementService {
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock) {
         this(catalog, lifecycle, ExportOwner.from(jobs), access, compiler, splitPlanner, storage, catalogs, secrets,
-                paimonSourceAuthority, clock, Optional.empty());
+                paimonSourceAuthority, clock, Optional.empty(), Optional.empty());
     }
 
     /** The retained export is looked up only through its original Dataset binding. */
@@ -337,8 +358,22 @@ public final class TrainingDatasetStatementService {
             ExportOwner exports,AccessControl access,FeatureSourceCompiler compiler,SnapshotGenerationSplitPlanner splitPlanner,
             ExportStorage storage,CatalogRegistry catalogs,org.pangrova.security.api.secret.SecretResolver secrets,
             Optional<PaimonSourceAuthority> paimon,GeneratedInputs inputs,org.pangrova.coordinator.scheduler.placement.WorkerSelector workers) {
+        return catalogExports(catalog, lifecycle, exports, access, compiler, splitPlanner, storage, catalogs, secrets,
+                paimon, inputs, workers, null);
+    }
+
+    /** Dataset export with the model identity owner that authorizes its generated source queries. */
+    public static TrainingDatasetStatementService catalogExports(FeatureCatalogStore catalog,
+            TrainingDatasetLifecycleStore lifecycle, ExportOwner exports, AccessControl access,
+            FeatureSourceCompiler compiler, SnapshotGenerationSplitPlanner splitPlanner,
+            ExportStorage storage, CatalogRegistry catalogs,
+            org.pangrova.security.api.secret.SecretResolver secrets, Optional<PaimonSourceAuthority> paimon,
+            GeneratedInputs inputs, org.pangrova.coordinator.scheduler.placement.WorkerSelector workers,
+            FeatureExportModelIdentity modelIdentities) {
         return new TrainingDatasetStatementService(catalog,lifecycle,exports,access,compiler,splitPlanner,storage,catalogs,secrets,paimon,
-                Clock.systemUTC(),Optional.of(DurableTabularExportPlanner.GeneratedExportAdmission.dataset(inputs,workers)));
+                Clock.systemUTC(),Optional.of(DurableTabularExportPlanner.GeneratedExportAdmission.dataset(inputs,workers)),
+                modelIdentities == null ? Optional.empty()
+                        : Optional.of(new FeatureExportBindingResolver(workers, modelIdentities)));
     }
 
     public static TrainingDatasetStatementService catalogExports(FeatureCatalogStore catalog,
@@ -347,7 +382,8 @@ public final class TrainingDatasetStatementService {
             ExportStorage storage, CatalogRegistry catalogs,
             org.pangrova.security.api.secret.SecretResolver secrets, Optional<PaimonSourceAuthority> paimon) {
         return new TrainingDatasetStatementService(catalog, lifecycle, exports, access, compiler,
-                splitPlanner, storage, catalogs, secrets, paimon, Clock.systemUTC(), Optional.empty());
+                splitPlanner, storage, catalogs, secrets, paimon, Clock.systemUTC(), Optional.empty(),
+                Optional.empty());
     }
 
     private TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
@@ -355,8 +391,10 @@ public final class TrainingDatasetStatementService {
             SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage, CatalogRegistry catalogs,
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock,
-            Optional<DurableTabularExportPlanner.GeneratedExportAdmission> generatedExports) {
+            Optional<DurableTabularExportPlanner.GeneratedExportAdmission> generatedExports,
+            Optional<FeatureExportBindingResolver> modelBindings) {
         Objects.requireNonNull(catalogs);
+        this.modelBindings = Objects.requireNonNull(modelBindings);
         this.catalog = Objects.requireNonNull(catalog);
         this.lifecycle = Objects.requireNonNull(lifecycle);
         this.exports = Objects.requireNonNull(exports);
@@ -393,6 +431,20 @@ public final class TrainingDatasetStatementService {
                 this::manifest,
                 new TrainingDatasetArtifactReclaimer(catalogs, secrets, lifecycle, clock, catalog)::reclaim,
                 clock);
+    }
+
+    /**
+     * Exact owner-verified model and retrieval bindings under the original publication session.
+     * Without an assembled model identity owner every model/retrieval export stage stays closed.
+     */
+    private FeatureExportBindingAdmission admission(QuerySession session, String stagePrefix) {
+        if (modelBindings.isEmpty() || session == null || session.userIdentity() == null) {
+            return FeatureExportBindingAdmission.NONE;
+        }
+        var resolver = modelBindings.orElseThrow();
+        var scope = new FeatureExportBindingResolver.Scope(session.tenantId(), session.userIdentity(),
+                clock.instant().plus(MODEL_BINDING_BUDGET));
+        return relation -> resolver.resolve(relation.stageGraph(), scope, stagePrefix);
     }
 
     /** Read dispatch borrows precisely the release policy already owned by this Dataset service. */
@@ -570,7 +622,8 @@ public final class TrainingDatasetStatementService {
             var context = retention.capturePartitionContext(selectedSession, requested.primary(), pinOwner);
             var definition = validator.enrollDeclaredPartition(requested, context.fingerprint());
             var relation = compileDeclaredPartition(definition, selectedSession, context);
-            var output = validator.verifyCompiled(definition, relation);
+            var output = validator.verifyCompiled(definition, relation,
+                    admission(selectedSession, "training-dataset-compile"));
             var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
                     definition.sourceSnapshots(), Map.of(), null, relation.planBytes(),
                     Sha256Digests.sha256Hex(relation.planBytes()), FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
@@ -616,7 +669,8 @@ public final class TrainingDatasetStatementService {
             // A caller-supplied execution ID must not probe the global journal before source authorization.
             // Compile the exact protected projection first. Enrollment adds only the private receipt selector.
             var relation = compileHistory(requested, selectedSession, context);
-            var output = validator.verifyCompiled(requested, relation);
+            var output = validator.verifyCompiled(requested, relation,
+                    admission(selectedSession, "training-dataset-compile"));
             var receipt = enrollmentReceipt(session, requested.primary(), executionId, receipts);
             var original = requireOriginalHistoryReceipt(session, requested.primary(), receipt);
             var sourceName = requested.primary().name();
@@ -788,7 +842,8 @@ public final class TrainingDatasetStatementService {
         }
         originalOss.ifPresent(original -> requirePublicOssProjection(definition, compiled, original));
         checkOwner.run();
-        var output = validator.verifyCompiled(definition, compiled);
+        var output = validator.verifyCompiled(definition, compiled,
+                admission(sourceSession, "training-dataset-compile"));
         boolean physicalTypedOss = mode == DatasetCreationMode.PUBLIC && contexts.size() == 1
                 && servingPolicy.typedIcebergOssSourceEnabled()
                 && ConnectorFormat.ICEBERG.connectorId().equals(contexts.get(0).deployment().descriptor().provider())
@@ -2265,7 +2320,9 @@ public final class TrainingDatasetStatementService {
                 typedMaterialized(logical.schemaJson(), version.definition().strategy())
                         ? Optional.of(requireTypedDefinitionInventory(logical.definitionJson(), sources(statuses), key))
                         : Optional.empty(), DatasetTypedMaterializedQualification.independentTarget(logical),
-                typedOssWorkers(version, sources(statuses)));
+                typedOssWorkers(version, sources(statuses)),
+                admission(publication.selectedSession(), publication.exportDefinition().artifactId())
+                        .resolve(publication.relation()));
         statuses.forEach(member -> {
             checkOwner.run();
             retention.validate(version, member, statuses.size());
@@ -2436,7 +2493,8 @@ public final class TrainingDatasetStatementService {
             throw invalid("Declared partition differs from its immutable enrollment");
         }
         var relation = compileDeclaredPartition(definition, session, context);
-        var output = validator.verifyCompiled(definition, relation);
+        var output = validator.verifyCompiled(definition, relation,
+                admission(session, "training-dataset-compile"));
         if (!Sha256Digests.equalSha256(output.sha256(), version.definition().outputSchemaSha256())
                 || !relation.outputNames().equals(version.definition().columns())
                 || !Sha256Digests.matchesSha256(relation.planBytes(), logical.normalizedPlanSha256())) {
@@ -2522,7 +2580,8 @@ public final class TrainingDatasetStatementService {
             throw invalid("Retained event source differs from its immutable enrollment");
         }
         var compiled = compileHistory(definition, session, context);
-        var output = validator.verifyCompiled(definition, compiled);
+        var output = validator.verifyCompiled(definition, compiled,
+                admission(session, "training-dataset-compile"));
         if (!Sha256Digests.equalSha256(output.sha256(), version.definition().outputSchemaSha256())
                 || !compiled.outputNames().equals(version.definition().columns())
                 || !Sha256Digests.matchesSha256(compiled.planBytes(), logical.normalizedPlanSha256())) {
@@ -2680,7 +2739,8 @@ public final class TrainingDatasetStatementService {
                 .orElseGet(() -> compileSelected(definition.query(), selectedSession, contexts, mode));
         originalOss.ifPresent(original -> requirePublicOssProjection(definition, compiled, original));
         checkOwner.run();
-        var output = validator.verifyCompiled(definition, compiled);
+        var output = validator.verifyCompiled(definition, compiled,
+                admission(selectedSession, "training-dataset-compile"));
         if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
             boolean physicalTyped = DatasetTypedMaterializedQualification.independentTarget(candidate)
                     .filter(DatasetTypedMaterializedQualification.IndependentTarget::ossSource).isPresent();

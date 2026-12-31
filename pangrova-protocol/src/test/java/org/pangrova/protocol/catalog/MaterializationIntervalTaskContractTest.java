@@ -67,10 +67,23 @@ class MaterializationIntervalTaskContractTest {
                 .setCondition(MaterializationPartitionComplementTest.complement())));
         var bytes=next.build().toByteString();
         var filtered=original.toBuilder().setSubstraitPlan(bytes).setSubstraitPlanChecksum(ProtocolChecksums.sha256(bytes)).build();
-        assertThat(MaterializationIntervalTaskContract.selected(filtered,approval(filtered,3)).mode())
-                .isEqualTo(org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY);
-        assertThat(MaterializationIntervalTaskContract.selected(filtered,approval(filtered,4)).mode())
-                .isEqualTo(org.pangrova.connector.api.enums.ChangeSetMode.CDC);
+        for(var mode:List.of(3,4)){
+            var selected=MaterializationIntervalTaskContract.selected(filtered,approval(filtered,mode));
+            assertThat(selected.mode()).isEqualTo(mode==3
+                    ?org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
+                    :org.pangrova.connector.api.enums.ChangeSetMode.CDC);
+            assertThat(selected.grouped()).isEqualTo(grouped(filtered,mode));
+        }
+        assertThat(MaterializationIntervalTaskContract.selected(original,approval(original,1)).grouped()).isNull();
+        // A keyed kind without its exact grouped section, or with another
+        // kind's membership, is never accepted as this interval.
+        for(var mode:List.of(3,4)){
+            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(filtered,approval(filtered,mode,false)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var foreign=mode==3?4:3;
+            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(filtered,approval(filtered,mode,true,foreign)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
         for(var invalid:List.of(0,5,255))
             assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(filtered,approval(filtered,invalid)))
                     .isInstanceOf(IllegalArgumentException.class);
@@ -101,17 +114,38 @@ class MaterializationIntervalTaskContractTest {
         return task.build();
     }
     private static ByteString approval(TaskRequest task)throws IOException{return approval(task,1);}
-    private static ByteString approval(TaskRequest task,int mode)throws IOException{
+    private static ByteString approval(TaskRequest task,int mode)throws IOException{return approval(task,mode,true,mode);}
+    private static ByteString approval(TaskRequest task,int mode,boolean withGrouped)throws IOException{
+        return approval(task,mode,withGrouped,mode);
+    }
+    private static ByteString approval(TaskRequest task,int mode,boolean withGrouped,int groupedMode)throws IOException{
         var bytes=new ByteArrayOutputStream();var out=new DataOutputStream(bytes);
         MaterializationIntervalTaskContract.prefix(task).writeTo(out);out.writeLong(2);out.writeLong(1);
         DIGEST.writeTo(out);out.writeLong(9);out.writeLong(8);DIGEST.writeTo(out);DIGEST.writeTo(out);
-        out.writeByte(mode);out.writeLong(3);out.writeLong(4);out.writeLong(91-1);
+        out.writeByte(mode);
+        if(withGrouped){
+            var grouped=grouped(task,groupedMode);
+            if(grouped!=null)grouped.write(out);
+        }
+        out.writeLong(3);out.writeLong(4);out.writeLong(91-1);
         endpoint(out,11,21,71,"__pangrova_materializations",BASE);
         endpoint(out,12,22,91,"raw","events");
         text(out,"warehouse");text(out,"iceberg-inc");out.writeLong(31);out.writeLong(41);DIGEST.writeTo(out);
         ProtocolChecksums.sha256(task.getExecutionOptions().getWrite().getOutputBinding().toByteString()).getDigest().writeTo(out);
         DIGEST.writeTo(out);text(out,task.getSecurity().getTenantId());text(out,task.getSecurity().getPrincipal());
         DIGEST.writeTo(out);text(out,"original-test-signature-tail");return ByteString.copyFrom(bytes.toByteArray());
+    }
+    private static MaterializationGroupedMembership grouped(TaskRequest task,int mode)throws IOException{
+        var kind=switch(mode){
+            case 3->org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY;
+            case 4->org.pangrova.connector.api.enums.ChangeSetMode.CDC;
+            default->null;
+        };
+        if(kind==null)return null;
+        return MaterializationGroupedMembership.create(kind,GENERATION,90,91,task.getSecurity().getTenantId(),
+                "warehouse","raw","events",new UUID(12,22),
+                List.of(new MaterializationGroupedMembership.Field(7,"city",MaterializationGroupedMembership.Scalar.STRING)),
+                List.of(java.util.Collections.singletonList("eu")));
     }
     private static void endpoint(DataOutputStream out,long a,long b,long snapshot,String schema,String table)throws IOException{
         out.writeLong(a);out.writeLong(b);out.writeLong(3);out.writeLong(snapshot);DIGEST.writeTo(out);DIGEST.writeTo(out);

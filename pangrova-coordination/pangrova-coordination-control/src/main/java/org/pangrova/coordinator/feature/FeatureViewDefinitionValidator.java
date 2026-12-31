@@ -97,7 +97,20 @@ public final class FeatureViewDefinitionValidator {
 
     void validateCompiledSource(ValidatedFeatureViewDefinition definition, AuthorizedRelation relation,
             boolean deferGenerated) {
+        validateCompiledSource(definition, relation, deferGenerated, FeatureExportBindings.NONE);
+    }
+
+    /** Validates the same protected graph with the model bindings its own owner already verified. */
+    void validateCompiledSource(ValidatedFeatureViewDefinition definition, AuthorizedRelation relation,
+            boolean deferGenerated, FeatureExportBindingAdmission admission) {
+        validateCompiledSource(definition, relation, deferGenerated,
+                java.util.Objects.requireNonNull(admission, "admission").resolve(relation));
+    }
+
+    void validateCompiledSource(ValidatedFeatureViewDefinition definition, AuthorizedRelation relation,
+            boolean deferGenerated, FeatureExportBindings bindings) {
         Objects.requireNonNull(relation, "relation must not be null");
+        Objects.requireNonNull(bindings, "bindings");
         if (relation.sources().size() != 1) {
             throw invalid("Feature View requires one exact declared source; "
                     + "joins require explicit source snapshot maps", null);
@@ -107,7 +120,8 @@ public final class FeatureViewDefinitionValidator {
         }
         try {
             FeatureExportStageGraph.requireAdmitted(relation.stageGraph(),
-                    Set.of(definition.sourceTable().toString()), deferGenerated);
+                    Set.of(definition.sourceTable().toString()), deferGenerated,
+                    bindings.stages(), bindings.models());
         } catch (IllegalArgumentException unsupported) {
             throw invalid(unsupported.getMessage(), unsupported);
         }

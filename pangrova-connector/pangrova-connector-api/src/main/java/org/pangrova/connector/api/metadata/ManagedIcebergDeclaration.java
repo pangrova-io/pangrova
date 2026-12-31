@@ -155,6 +155,18 @@ public interface ManagedIcebergDeclaration {
         throw new UnsupportedOperationException("Original native Iceberg interval planning is not installed");
     }
 
+    /** Exact connector-proven grouping membership of one keyed/CDC interval.
+     * Both endpoints are the same original retained archives used for the file
+     * delta, so membership is a proof, never a caller-supplied label. The
+     * installed native planner has no row-level grouped proof and must fail
+     * closed rather than relabel an append-shaped interval. */
+    default org.pangrova.connector.api.materialization.AffectedKeyMembership planMaterializationGroupedMembership(
+            UUID tableUuid,String tableRoot,org.pangrova.connector.api.materialization.SourceRef source,
+            IntervalEndpoint before,IntervalEndpoint target,
+            org.pangrova.connector.api.enums.ChangeSetMode mode,List<String> groupingColumns)throws IOException{
+        throw new UnsupportedOperationException("Exact grouped native Iceberg interval membership is not installed");
+    }
+
     /** Original clustering declaration only: no provider I/O or catalog mutation is implied. */
     record ClusteringOrderDraft(String metadataUri, byte[] bytes, UUID tableUuid, long snapshot) {
         public ClusteringOrderDraft {

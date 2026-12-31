@@ -57,7 +57,8 @@ class WorkerCompactionRecoveryTest {
         var provider = new CoordinatorMetaRuntimeTlsTest.FrameObjectProvider();
         var objects = new MetaSourceObjects(LiveMetaQueryHost.FRAMES, provider);
         pages = new MetaCompactionPages(runtime, new TaskWindowObjects(objects.location(), provider),
-                objects, root, (group, attempt) -> { throw new AssertionError("Unissued Worker queried"); });
+                objects, root, (group, attempt) -> { throw new AssertionError("Unissued Worker queried"); },
+                IcebergCompactionObservation.none());
     }
 
     @AfterEach

@@ -80,6 +80,12 @@ public final class PangrovaCoordinatorMain {
     }
 
     static void launch(String[] args, java.util.function.Consumer<CoordinatorBootstrap> started) {
+        launch(args, started, bootstrap -> { });
+    }
+
+    /** Isolated process seam: a launcher may qualify the host before it starts and observes afterwards. */
+    static void launch(String[] args, java.util.function.Consumer<CoordinatorBootstrap> started,
+            java.util.function.Consumer<CoordinatorBootstrap> qualified) {
         try {
             PangrovaConfiguration pangrovaConfig = ServerConfigurationLoader.load(args, CLASSPATH_DEFAULT);
             coordinatorValidator().validate(pangrovaConfig);
@@ -133,6 +139,7 @@ public final class PangrovaCoordinatorMain {
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureNativeIndexRetirement);
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
+            qualified.accept(bootstrap);
             bootstrap.start();
             started.accept(bootstrap);
             LOG.info("event=coordinator_process_started coordinatorId={}", config.coordinatorId());

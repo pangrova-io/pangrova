@@ -142,6 +142,7 @@ public final class CoordinatorBootstrap {
     private SecurityBootstrap security;
     private ModuleIntegrationBootstrap moduleBootstrap;
     private QueryBootstrap query;
+    private IcebergCompactionObservation icebergCompactionObservation = IcebergCompactionObservation.none();
     private CoordinatorRetainedStageFileDeployment retainedStageFileRead;
     private CoordinatorNativeIndexRetirementDeployment nativeIndexRetirement;
     private MetaNativeIndexRetirementReconcile metaNativeRetirement;
@@ -288,6 +289,22 @@ public final class CoordinatorBootstrap {
             throw new IllegalStateException("Original Native transport must be selected once before startup");
         }
         nativePrepareTransport = java.util.Objects.requireNonNull(transport);
+    }
+
+    /**
+     * Installs the read-only original compaction observation of this process. The default reports nothing;
+     * an observer never acquires authority and is selected once before startup.
+     */
+    synchronized void configureIcebergCompactionObservation(IcebergCompactionObservation observation) {
+        var selected = java.util.Objects.requireNonNull(observation);
+        if (query != null) {
+            query.configureIcebergCompactionObservation(selected);
+            return;
+        }
+        if (!lifecycle.canConfigureStartup() || icebergCompactionObservation.present()) {
+            throw new IllegalStateException("Iceberg compaction observation must be selected once before startup");
+        }
+        icebergCompactionObservation = selected;
     }
 
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config) {
@@ -699,6 +716,7 @@ public final class CoordinatorBootstrap {
                 secretResolver, dataCatalog.stores(), paimonSourceAuthority,
                 releasePolicies, metaRuntime);
         result.configurePaimonPrivateCreation(privatePaimonCreation);
+        result.configureIcebergCompactionObservation(icebergCompactionObservation);
         result.bindPaimonLogicalQualification(nativeDatasetControl);
         result.bindMetaBlobGenesis(nativeDatasetControl, () -> new MetaSourceObjects(
                 java.util.Objects.requireNonNull(metaSourceFrameLocation,"Missing registered source frame policy"),
