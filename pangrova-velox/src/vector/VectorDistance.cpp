@@ -6,8 +6,9 @@
 //   NEON     (#ifdef __ARM_NEON)   — 4 floats per iteration
 //   Scalar   (fallback)            — 1 float per iteration
 //
-// All functions accumulate in double precision to match the Java
-// VectorDistanceCalculator semantics exactly.
+// FLOAT32 coordinates are widened before subtraction and multiplication.
+// Squaring or accumulating in FLOAT32 can overflow or underflow even for
+// finite coordinates whose distances are exactly representable in DOUBLE.
 
 #include "vector/VectorDistance.h"
 
@@ -185,7 +186,8 @@ bool addCompensated(double value, double& sum, double& error) {
 // =============================================================================
 // Scalar fallback implementations
 // =============================================================================
-#if !defined(__AVX512F__) && !defined(__AVX2__) && !defined(__ARM_NEON)
+#if !defined(__AVX512F__) && !defined(__AVX2__) && \
+    !(defined(__ARM_NEON) && defined(__aarch64__))
 
 double l2DistanceScalar(const float* a, const float* b, size_t dimension) {
   double sum = 0.0;
@@ -227,49 +229,113 @@ double innerProductScalar(const float* a, const float* b, size_t dimension) {
 #endif
 
 // =============================================================================
-// AVX-512 implementations (16 floats per iteration)
+// Widened SIMD kernels. Independent accumulators avoid a serial FMA
+// dependency; L2 and dot use four vectors, cosine uses two per statistic.
 // =============================================================================
-#ifdef __AVX512F__
+#if defined(__AVX512F__)
+using WideLane = __m512d;
+constexpr size_t kWideLanes = 8;
+inline WideLane zeroLane() { return _mm512_setzero_pd(); }
+inline WideLane loadWide(const float* p) { return _mm512_cvtps_pd(_mm256_loadu_ps(p)); }
+inline WideLane subtract(WideLane a, WideLane b) { return _mm512_sub_pd(a, b); }
+inline WideLane add(WideLane a, WideLane b) { return _mm512_add_pd(a, b); }
+inline WideLane multiplyAdd(WideLane a, WideLane b, WideLane sum) {
+  return _mm512_fmadd_pd(a, b, sum);
+}
+inline double horizontal(WideLane a) { return _mm512_reduce_add_pd(a); }
+#elif defined(__AVX2__)
+using WideLane = __m256d;
+constexpr size_t kWideLanes = 4;
+inline WideLane zeroLane() { return _mm256_setzero_pd(); }
+inline WideLane loadWide(const float* p) { return _mm256_cvtps_pd(_mm_loadu_ps(p)); }
+inline WideLane subtract(WideLane a, WideLane b) { return _mm256_sub_pd(a, b); }
+inline WideLane add(WideLane a, WideLane b) { return _mm256_add_pd(a, b); }
+inline WideLane multiplyAdd(WideLane a, WideLane b, WideLane sum) {
+  return _mm256_fmadd_pd(a, b, sum);
+}
+inline double horizontal(WideLane a) {
+  const auto pair = _mm_add_pd(_mm256_castpd256_pd128(a), _mm256_extractf128_pd(a, 1));
+  return _mm_cvtsd_f64(_mm_add_sd(pair, _mm_unpackhi_pd(pair, pair)));
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+using WideLane = float64x2_t;
+constexpr size_t kWideLanes = 2;
+inline WideLane zeroLane() { return vdupq_n_f64(0.0); }
+inline WideLane loadWide(const float* p) { return vcvt_f64_f32(vld1_f32(p)); }
+inline WideLane subtract(WideLane a, WideLane b) { return vsubq_f64(a, b); }
+inline WideLane add(WideLane a, WideLane b) { return vaddq_f64(a, b); }
+inline WideLane multiplyAdd(WideLane a, WideLane b, WideLane sum) {
+  return vfmaq_f64(sum, a, b);
+}
+inline double horizontal(WideLane a) { return vaddvq_f64(a); }
+#endif
 
-double l2DistanceAvx512(const float* a, const float* b, size_t dimension) {
-  __m512 sum = _mm512_setzero_ps();
+#if defined(__AVX512F__) || defined(__AVX2__) || \
+    (defined(__ARM_NEON) && defined(__aarch64__))
+double l2DistanceSimd(const float* a, const float* b, size_t dimension) {
+  auto sum0 = zeroLane();
+  auto sum1 = zeroLane();
+  auto sum2 = zeroLane();
+  auto sum3 = zeroLane();
   size_t i = 0;
-  for (; i + 16 <= dimension; i += 16) {
-    __m512 va = _mm512_loadu_ps(a + i);
-    __m512 vb = _mm512_loadu_ps(b + i);
-    __m512 diff = _mm512_sub_ps(va, vb);
-    sum = _mm512_fmadd_ps(diff, diff, sum);
+  for (; dimension - i >= 4 * kWideLanes; i += 4 * kWideLanes) {
+    const auto diff0 = subtract(loadWide(a + i), loadWide(b + i));
+    const auto diff1 = subtract(loadWide(a + i + kWideLanes), loadWide(b + i + kWideLanes));
+    const auto diff2 = subtract(loadWide(a + i + 2 * kWideLanes), loadWide(b + i + 2 * kWideLanes));
+    const auto diff3 = subtract(loadWide(a + i + 3 * kWideLanes), loadWide(b + i + 3 * kWideLanes));
+    sum0 = multiplyAdd(diff0, diff0, sum0);
+    sum1 = multiplyAdd(diff1, diff1, sum1);
+    sum2 = multiplyAdd(diff2, diff2, sum2);
+    sum3 = multiplyAdd(diff3, diff3, sum3);
   }
-  double result = static_cast<double>(_mm512_reduce_add_ps(sum));
-  // Handle remaining elements with scalar.
+  for (; dimension - i >= 2 * kWideLanes; i += 2 * kWideLanes) {
+    const auto diff0 = subtract(loadWide(a + i), loadWide(b + i));
+    const auto diff1 = subtract(loadWide(a + i + kWideLanes), loadWide(b + i + kWideLanes));
+    sum0 = multiplyAdd(diff0, diff0, sum0);
+    sum1 = multiplyAdd(diff1, diff1, sum1);
+  }
+  if (dimension - i >= kWideLanes) {
+    const auto diff = subtract(loadWide(a + i), loadWide(b + i));
+    sum0 = multiplyAdd(diff, diff, sum0);
+    i += kWideLanes;
+  }
+  double result = horizontal(add(add(sum0, sum1), add(sum2, sum3)));
   for (; i < dimension; ++i) {
-    double diff = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+    const double diff = static_cast<double>(a[i]) - static_cast<double>(b[i]);
     result += diff * diff;
   }
   return std::sqrt(result);
 }
 
-double cosineDistanceAvx512(
-    const float* a,
-    const float* b,
-    size_t dimension) {
-  __m512 vDot = _mm512_setzero_ps();
-  __m512 vNormA = _mm512_setzero_ps();
-  __m512 vNormB = _mm512_setzero_ps();
+double cosineDistanceSimd(const float* a, const float* b, size_t dimension) {
+  auto dot0 = zeroLane();
+  auto dot1 = zeroLane();
+  auto normA0 = zeroLane();
+  auto normA1 = zeroLane();
+  auto normB0 = zeroLane();
+  auto normB1 = zeroLane();
+  const auto accumulate = [&](size_t position, WideLane& dot, WideLane& normA, WideLane& normB) {
+    const auto va = loadWide(a + position);
+    const auto vb = loadWide(b + position);
+    dot = multiplyAdd(va, vb, dot);
+    normA = multiplyAdd(va, va, normA);
+    normB = multiplyAdd(vb, vb, normB);
+  };
   size_t i = 0;
-  for (; i + 16 <= dimension; i += 16) {
-    __m512 va = _mm512_loadu_ps(a + i);
-    __m512 vb = _mm512_loadu_ps(b + i);
-    vDot = _mm512_fmadd_ps(va, vb, vDot);
-    vNormA = _mm512_fmadd_ps(va, va, vNormA);
-    vNormB = _mm512_fmadd_ps(vb, vb, vNormB);
+  for (; dimension - i >= 2 * kWideLanes; i += 2 * kWideLanes) {
+    accumulate(i, dot0, normA0, normB0);
+    accumulate(i + kWideLanes, dot1, normA1, normB1);
   }
-  double dot = static_cast<double>(_mm512_reduce_add_ps(vDot));
-  double normA = static_cast<double>(_mm512_reduce_add_ps(vNormA));
-  double normB = static_cast<double>(_mm512_reduce_add_ps(vNormB));
+  if (dimension - i >= kWideLanes) {
+    accumulate(i, dot0, normA0, normB0);
+    i += kWideLanes;
+  }
+  double dot = horizontal(add(dot0, dot1));
+  double normA = horizontal(add(normA0, normA1));
+  double normB = horizontal(add(normB0, normB1));
   for (; i < dimension; ++i) {
-    double ai = static_cast<double>(a[i]);
-    double bi = static_cast<double>(b[i]);
+    const double ai = a[i];
+    const double bi = b[i];
     dot += ai * bi;
     normA += ai * ai;
     normB += bi * bi;
@@ -277,195 +343,37 @@ double cosineDistanceAvx512(
   if (normA == 0.0 || normB == 0.0) {
     return 1.0;
   }
-  double similarity = dot / (std::sqrt(normA) * std::sqrt(normB));
-  similarity = std::max(-1.0, std::min(1.0, similarity));
-  return 1.0 - similarity;
+  const double similarity = dot / (std::sqrt(normA) * std::sqrt(normB));
+  return 1.0 - std::max(-1.0, std::min(1.0, similarity));
 }
 
-double innerProductAvx512(const float* a, const float* b, size_t dimension) {
-  __m512 vDot = _mm512_setzero_ps();
+double innerProductSimd(const float* a, const float* b, size_t dimension) {
+  auto dot0 = zeroLane();
+  auto dot1 = zeroLane();
+  auto dot2 = zeroLane();
+  auto dot3 = zeroLane();
   size_t i = 0;
-  for (; i + 16 <= dimension; i += 16) {
-    __m512 va = _mm512_loadu_ps(a + i);
-    __m512 vb = _mm512_loadu_ps(b + i);
-    vDot = _mm512_fmadd_ps(va, vb, vDot);
+  for (; dimension - i >= 4 * kWideLanes; i += 4 * kWideLanes) {
+    dot0 = multiplyAdd(loadWide(a + i), loadWide(b + i), dot0);
+    dot1 = multiplyAdd(loadWide(a + i + kWideLanes), loadWide(b + i + kWideLanes), dot1);
+    dot2 = multiplyAdd(loadWide(a + i + 2 * kWideLanes), loadWide(b + i + 2 * kWideLanes), dot2);
+    dot3 = multiplyAdd(loadWide(a + i + 3 * kWideLanes), loadWide(b + i + 3 * kWideLanes), dot3);
   }
-  double dot = static_cast<double>(_mm512_reduce_add_ps(vDot));
+  for (; dimension - i >= 2 * kWideLanes; i += 2 * kWideLanes) {
+    dot0 = multiplyAdd(loadWide(a + i), loadWide(b + i), dot0);
+    dot1 = multiplyAdd(loadWide(a + i + kWideLanes), loadWide(b + i + kWideLanes), dot1);
+  }
+  if (dimension - i >= kWideLanes) {
+    dot0 = multiplyAdd(loadWide(a + i), loadWide(b + i), dot0);
+    i += kWideLanes;
+  }
+  double dot = horizontal(add(add(dot0, dot1), add(dot2, dot3)));
   for (; i < dimension; ++i) {
     dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
   }
   return -dot;
 }
-
-#endif  // __AVX512F__
-
-// =============================================================================
-// AVX2 implementations (8 floats per iteration)
-// =============================================================================
-#ifdef __AVX2__
-
-// Horizontal sum of 8 floats in a __m256 register.
-inline float hsum256(__m256 v) {
-  __m128 hi = _mm256_extractf128_ps(v, 1);
-  __m128 lo = _mm256_castps256_ps128(v);
-  __m128 sum128 = _mm_add_ps(lo, hi);
-  __m128 shuf = _mm_movehdup_ps(sum128);
-  __m128 sums = _mm_add_ps(sum128, shuf);
-  shuf = _mm_movehl_ps(shuf, sums);
-  sums = _mm_add_ss(sums, shuf);
-  return _mm_cvtss_f32(sums);
-}
-
-double l2DistanceAvx2(const float* a, const float* b, size_t dimension) {
-  __m256 sum = _mm256_setzero_ps();
-  size_t i = 0;
-  for (; i + 8 <= dimension; i += 8) {
-    __m256 va = _mm256_loadu_ps(a + i);
-    __m256 vb = _mm256_loadu_ps(b + i);
-    __m256 diff = _mm256_sub_ps(va, vb);
-    sum = _mm256_fmadd_ps(diff, diff, sum);
-  }
-  double result = static_cast<double>(hsum256(sum));
-  for (; i < dimension; ++i) {
-    double diff = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-    result += diff * diff;
-  }
-  return std::sqrt(result);
-}
-
-double cosineDistanceAvx2(const float* a, const float* b, size_t dimension) {
-  __m256 vDot = _mm256_setzero_ps();
-  __m256 vNormA = _mm256_setzero_ps();
-  __m256 vNormB = _mm256_setzero_ps();
-  size_t i = 0;
-  for (; i + 8 <= dimension; i += 8) {
-    __m256 va = _mm256_loadu_ps(a + i);
-    __m256 vb = _mm256_loadu_ps(b + i);
-    vDot = _mm256_fmadd_ps(va, vb, vDot);
-    vNormA = _mm256_fmadd_ps(va, va, vNormA);
-    vNormB = _mm256_fmadd_ps(vb, vb, vNormB);
-  }
-  double dot = static_cast<double>(hsum256(vDot));
-  double normA = static_cast<double>(hsum256(vNormA));
-  double normB = static_cast<double>(hsum256(vNormB));
-  for (; i < dimension; ++i) {
-    double ai = static_cast<double>(a[i]);
-    double bi = static_cast<double>(b[i]);
-    dot += ai * bi;
-    normA += ai * ai;
-    normB += bi * bi;
-  }
-  if (normA == 0.0 || normB == 0.0) {
-    return 1.0;
-  }
-  double similarity = dot / (std::sqrt(normA) * std::sqrt(normB));
-  similarity = std::max(-1.0, std::min(1.0, similarity));
-  return 1.0 - similarity;
-}
-
-double innerProductAvx2(const float* a, const float* b, size_t dimension) {
-  __m256 vDot = _mm256_setzero_ps();
-  size_t i = 0;
-  for (; i + 8 <= dimension; i += 8) {
-    __m256 va = _mm256_loadu_ps(a + i);
-    __m256 vb = _mm256_loadu_ps(b + i);
-    vDot = _mm256_fmadd_ps(va, vb, vDot);
-  }
-  double dot = static_cast<double>(hsum256(vDot));
-  for (; i < dimension; ++i) {
-    dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
-  }
-  return -dot;
-}
-
-#endif  // __AVX2__
-
-// =============================================================================
-// NEON implementations (4 floats per iteration)
-// =============================================================================
-#ifdef __ARM_NEON
-
-double l2DistanceNeon(const float* a, const float* b, size_t dimension) {
-  float32x4_t sum = vdupq_n_f32(0.0f);
-  size_t i = 0;
-  for (; i + 4 <= dimension; i += 4) {
-    float32x4_t va = vld1q_f32(a + i);
-    float32x4_t vb = vld1q_f32(b + i);
-    float32x4_t diff = vsubq_f32(va, vb);
-    sum = vfmaq_f32(sum, diff, diff);
-  }
-  // Horizontal sum of 4 floats.
-  float32x2_t sum2 = vadd_f32(vget_low_f32(sum), vget_high_f32(sum));
-  float32x2_t sum1 = vpadd_f32(sum2, sum2);
-  double result = static_cast<double>(vget_lane_f32(sum1, 0));
-  for (; i < dimension; ++i) {
-    double diff = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-    result += diff * diff;
-  }
-  return std::sqrt(result);
-}
-
-double cosineDistanceNeon(const float* a, const float* b, size_t dimension) {
-  float32x4_t vDot = vdupq_n_f32(0.0f);
-  float32x4_t vNormA = vdupq_n_f32(0.0f);
-  float32x4_t vNormB = vdupq_n_f32(0.0f);
-  size_t i = 0;
-  for (; i + 4 <= dimension; i += 4) {
-    float32x4_t va = vld1q_f32(a + i);
-    float32x4_t vb = vld1q_f32(b + i);
-    vDot = vfmaq_f32(vDot, va, vb);
-    vNormA = vfmaq_f32(vNormA, va, va);
-    vNormB = vfmaq_f32(vNormB, vb, vb);
-  }
-  // Horizontal sums.
-  double dot = static_cast<double>(vget_lane_f32(
-      vpadd_f32(
-          vadd_f32(vget_low_f32(vDot), vget_high_f32(vDot)),
-          vadd_f32(vget_low_f32(vDot), vget_high_f32(vDot))),
-      0));
-  double normA = static_cast<double>(vget_lane_f32(
-      vpadd_f32(
-          vadd_f32(vget_low_f32(vNormA), vget_high_f32(vNormA)),
-          vadd_f32(vget_low_f32(vNormA), vget_high_f32(vNormA))),
-      0));
-  double normB = static_cast<double>(vget_lane_f32(
-      vpadd_f32(
-          vadd_f32(vget_low_f32(vNormB), vget_high_f32(vNormB)),
-          vadd_f32(vget_low_f32(vNormB), vget_high_f32(vNormB))),
-      0));
-  for (; i < dimension; ++i) {
-    double ai = static_cast<double>(a[i]);
-    double bi = static_cast<double>(b[i]);
-    dot += ai * bi;
-    normA += ai * ai;
-    normB += bi * bi;
-  }
-  if (normA == 0.0 || normB == 0.0) {
-    return 1.0;
-  }
-  double similarity = dot / (std::sqrt(normA) * std::sqrt(normB));
-  similarity = std::max(-1.0, std::min(1.0, similarity));
-  return 1.0 - similarity;
-}
-
-double innerProductNeon(const float* a, const float* b, size_t dimension) {
-  float32x4_t vDot = vdupq_n_f32(0.0f);
-  size_t i = 0;
-  for (; i + 4 <= dimension; i += 4) {
-    float32x4_t va = vld1q_f32(a + i);
-    float32x4_t vb = vld1q_f32(b + i);
-    vDot = vfmaq_f32(vDot, va, vb);
-  }
-  float32x2_t sum2 = vadd_f32(vget_low_f32(vDot), vget_high_f32(vDot));
-  float32x2_t sum1 = vpadd_f32(sum2, sum2);
-  double dot = static_cast<double>(vget_lane_f32(sum1, 0));
-  for (; i < dimension; ++i) {
-    dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
-  }
-  return -dot;
-}
-
-#endif  // __ARM_NEON
+#endif
 
 }  // namespace
 
@@ -474,36 +382,27 @@ double innerProductNeon(const float* a, const float* b, size_t dimension) {
 // =============================================================================
 
 double l2Distance(const float* a, const float* b, size_t dimension) {
-#ifdef __AVX512F__
-  return l2DistanceAvx512(a, b, dimension);
-#elif defined(__AVX2__)
-  return l2DistanceAvx2(a, b, dimension);
-#elif defined(__ARM_NEON)
-  return l2DistanceNeon(a, b, dimension);
+#if defined(__AVX512F__) || defined(__AVX2__) || \
+    (defined(__ARM_NEON) && defined(__aarch64__))
+  return l2DistanceSimd(a, b, dimension);
 #else
   return l2DistanceScalar(a, b, dimension);
 #endif
 }
 
 double cosineDistance(const float* a, const float* b, size_t dimension) {
-#ifdef __AVX512F__
-  return cosineDistanceAvx512(a, b, dimension);
-#elif defined(__AVX2__)
-  return cosineDistanceAvx2(a, b, dimension);
-#elif defined(__ARM_NEON)
-  return cosineDistanceNeon(a, b, dimension);
+#if defined(__AVX512F__) || defined(__AVX2__) || \
+    (defined(__ARM_NEON) && defined(__aarch64__))
+  return cosineDistanceSimd(a, b, dimension);
 #else
   return cosineDistanceScalar(a, b, dimension);
 #endif
 }
 
 double innerProduct(const float* a, const float* b, size_t dimension) {
-#ifdef __AVX512F__
-  return innerProductAvx512(a, b, dimension);
-#elif defined(__AVX2__)
-  return innerProductAvx2(a, b, dimension);
-#elif defined(__ARM_NEON)
-  return innerProductNeon(a, b, dimension);
+#if defined(__AVX512F__) || defined(__AVX2__) || \
+    (defined(__ARM_NEON) && defined(__aarch64__))
+  return innerProductSimd(a, b, dimension);
 #else
   return innerProductScalar(a, b, dimension);
 #endif
