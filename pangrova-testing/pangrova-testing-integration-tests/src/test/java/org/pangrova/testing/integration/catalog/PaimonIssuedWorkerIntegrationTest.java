@@ -771,22 +771,9 @@ public class PaimonIssuedWorkerIntegrationTest {
         }
         assertThat(providerRequests.getAsInt()).isEqualTo(requests);
         for (int i = 0; i < publications.size(); i++) {
-            var values = new java.util.TreeMap<Long, Long>();
-            catalog.read(publications.get(i).reference(), pins.get(i), row ->
-                    values.put(row.getLong("id"), row.getLong("payload")));
-            var expected = new java.util.TreeMap<Long, Long>();
-            for (long id = 0; id < (i == 0 ? 16L : 24L); id++) {
-                if (i >= 2 && id >= 4L && id < 12L) continue;
-                expected.put(id, id * 10 + (i > 0 && id >= 8L ? 1 : 0));
-            }
-            if (i == 3) {
-                expected.remove(0L);
-                expected.remove(1L);
-                expected.put(2L, 222L);
-                expected.put(30L, 10L);
-                expected.put(40L, 400L);
-            }
-            assertThat(values).containsExactlyEntriesOf(expected);
+            var rows = new ArrayList<TypedRow>();
+            catalog.read(publications.get(i).reference(), pins.get(i), rows::add);
+            PaimonOriginalPrimaryKeyRows.verify(i, rows);
             catalog.revoke(publications.get(i), pins.get(i));
         }
         try (var remaining = Files.list(drafts)) {

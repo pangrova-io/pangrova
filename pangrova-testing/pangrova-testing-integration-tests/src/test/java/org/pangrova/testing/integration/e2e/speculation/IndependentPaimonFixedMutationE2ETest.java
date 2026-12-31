@@ -14,6 +14,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.testing.integration.catalog.PaimonOriginalPrimaryKeyRows;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.worker.function.NativeFunctionConfig;
@@ -183,22 +184,16 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
                     expected.put(2L,222L);expected.put(30L,10L);expected.put(40L,400L);
                 } else if (delete) expected.subMap(4L,true,12L,false).clear();
                 else for (long id = round * 8L; id < round * 8L + 16; id++) expected.put(id,10 * id + round);
-                originals.put(selected,Map.copyOf(expected));
+                assertThat(originals.putIfAbsent(selected, Map.copyOf(expected))).isNull();
                 parent = selected;
             }
             // Independently reopen every prior exact SDK parent; a latest-table read would hide wrong tombstones.
+            int acceptedGeneration = 0;
             for (var original : originals.entrySet()) {
                 assertThat(host.select(KEY,OptionalLong.of(original.getKey().snapshot())).orElseThrow().publication())
                         .isEqualTo(original.getKey());
-                var visible = new TreeMap<Long,Long>();
-                for (var row : host.rows(original.getKey())) {
-                    var id = row.getLong("id");
-                    var payload = row.getLong("payload");
-                    assertThat(id).isNotNull();
-                    assertThat(payload).isNotNull();
-                    assertThat(visible).doesNotContainKey(id);
-                    visible.put(id, payload);
-                }
+                var visible = PaimonOriginalPrimaryKeyRows.verify(
+                        acceptedGeneration++, host.rows(original.getKey()));
                 assertThat(visible).containsExactlyInAnyOrderEntriesOf(original.getValue());
             }
             if (!oss) {
@@ -207,6 +202,7 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
                         .containsExactlyInAnyOrderEntriesOf(expected);
             }
         }
+        assertThat(originals).hasSize(4);
         // Reopen each distinct S3 generation through the public SQL path after all later writes.
         // The OSS scenario qualifies only its scoped writer inputs; this does not widen that scope.
         if (!oss) {
