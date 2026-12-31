@@ -100,8 +100,11 @@ public final class IndependentAnnScope {
     public QueryEvidence executeObserved(String statement) throws Exception {
         long start = System.nanoTime();
         List<TypedRow> rows = new ArrayList<>();
+        OriginalIndexQueryEvidence originalQuery;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement();
                 var result = sql.executeQuery(statement)) {
+            originalQuery = new OriginalIndexQueryEvidence(start, sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
+                    .lastAcceptedSubmission().orElseThrow());
             var columns = result.getMetaData();
             while (result.next()) {
                 var row = TypedRow.builder();
@@ -117,6 +120,7 @@ public final class IndependentAnnScope {
             if (transfer.receivedNanos() >= start && transfer.isTaskSubmission()) {
                 var original=transfer.submittedTask();
                 var request=original.taskRequest();
+                if (!originalQuery.includes(transfer.receivedNanos(), request.getAttempt())) continue;
                 if(org.pangrova.protocol.catalog.NativeAnnTaskEvidence.candidate(request)){
                     // The actual Coordinator→Worker bytes must carry the physical ANN approval,
                     // never a plain COUNT, scalar, model, or generated-value grant.
@@ -128,7 +132,7 @@ public final class IndependentAnnScope {
             }
         }
         assertThat(requests).as("observed actual Worker submissions").isNotEmpty();
-        assertThat(requests.stream().map(r -> r.getAttempt().getQueryOrJobId()).distinct()).hasSize(1);
+        assertThat(requests).extracting(r -> r.getAttempt().getQueryOrJobId()).containsOnly(originalQuery.submission().queryId());
         List<IssuedTask> issued = new ArrayList<>();
         for (var request : requests) {
             var report = await("matching terminal Native report").atMost(Duration.ofSeconds(10)).until(() ->

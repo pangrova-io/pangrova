@@ -16,7 +16,6 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.data.IcebergGenerics;
-import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -455,7 +454,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         var accessor = stores.accessor(location.profile());
         var selected = new IndependentRetainedIcebergOriginals(processes,head.declaration()).retained(head).members();
         assertThat(selected.size()).isBetween(1, 128);
-        try (var io = new InMemoryFileIO()) {
+        try (var io = new OriginalIcebergSdkFiles()) {
             for (var entry : selected.entrySet()) {
                 var revision = entry.getValue().revision();
                 assertThat(revision.provider()).isEqualTo(StorageType.OSS);
@@ -466,16 +465,9 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                                 entry.getValue().sha256()));
                 try (var input = accessor.openRevisionRange(location, revision, 0, revision.sizeBytes())) {
                     var bytes = input.readAllBytes();
+                    assertThat(bytes).hasSize(Math.toIntExact(revision.sizeBytes()));
                     assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(entry.getValue().sha256());
-                    if (io.fileExists(entry.getKey())) {
-                        try (var prior = io.newInputFile(entry.getKey()).newStream()) {
-                            assertThat(prior.readAllBytes()).isEqualTo(bytes);
-                        }
-                    } else {
-                        try (var out = io.newOutputFile(entry.getKey()).create()) {
-                            out.write(bytes);
-                        }
-                    }
+                    io.add(entry.getKey(), bytes);
                 }
             }
             var metadata = TableMetadataParser.read(io.newInputFile(identity.metadataUri()));

@@ -51,7 +51,7 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
                         assertThat(rows.getDouble(2)).isCloseTo(2.0 / 61, org.assertj.core.data.Offset.offset(1e-10));
                         assertThat(rows.next()).isFalse();
                     }
-                    witness.require(selected,true);
+                    witness.require(selected,sql,true);
                     var issuer=processes.stageAuthority();
                     var cut=issuer.meta().nativeIndex(issuer.coordinator(),SOURCE,"docs_text");
                     var outputs = retainReplacements(cut, storage);
@@ -88,7 +88,7 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("CREATE INDEX docs_forward ON " + SOURCE + " (content) USING INVERTED");
                     var base = awaitPublication(processes, "docs_forward", -1, 1);
-                    long selected=System.nanoTime();verifyBm25(sql, 2, 2);witness.require(selected,false);
+                    long selected=System.nanoTime();verifyBm25(sql, 2, 2);witness.require(selected,sql,false);
                     sql.execute("INSERT INTO " + SOURCE + " VALUES "
                             + "(3, 'distributed distributed distributed', CAST(ARRAY[1.0,2.0] AS ARRAY(FLOAT))),"
                             + "(1, 'distributed storage system', CAST(ARRAY[3.0,2.0] AS ARRAY(FLOAT)))");
@@ -98,8 +98,8 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
                     assertThat(current.manifest()).isNotEqualTo(base.manifest());
                     assertThat(current.corpus()).isNotEqualTo(base.corpus());
                     assertThat(current.sources()).containsAll(base.sources());
-                    selected=System.nanoTime();verifyBm25(sql, 4, 3, 2, 1);witness.require(selected,false);
-                    selected=System.nanoTime();verifyHybrid(sql);witness.require(selected,true);
+                    selected=System.nanoTime();verifyBm25(sql, 4, 3, 2, 1);witness.require(selected,sql,false);
+                    selected=System.nanoTime();verifyHybrid(sql);witness.require(selected,sql,true);
                     sql.execute("DROP INDEX docs_forward ON " + SOURCE);
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();

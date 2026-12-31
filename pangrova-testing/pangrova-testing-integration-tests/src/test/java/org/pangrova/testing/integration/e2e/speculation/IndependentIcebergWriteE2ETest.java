@@ -6,7 +6,6 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.data.Record;
 import org.pangrova.server.coordinator.bootstrap.MetaMaintenanceObservation;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
-import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.parquet.Parquet;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -652,7 +651,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
                 .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
                         AwsBasicCredentials.create("minioadmin", "minioadmin"))).build();
-             var io = new InMemoryFileIO()) {
+             var io = new OriginalIcebergSdkFiles()) {
             var root = URI.create(head.root());
             assertThat(root.getHost()).isEqualTo(BUCKET);
             var members = new java.util.LinkedHashSet<>(head.members());
@@ -666,18 +665,10 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                 var file = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(entry.objectKey())
                         .versionId(entry.versionId()));
                 assertThat(file.response().versionId()).isEqualTo(entry.versionId());
-                assertThat(Sha256Digests.sha256Hex(file.asByteArray())).isEqualTo(member.sha256());
-                // Iceberg's in-memory files are shared across instances. Reopen
-                // prior immutable objects and compare them with the fresh MinIO read.
-                if (io.fileExists(uri)) {
-                    try (var prior = io.newInputFile(uri).newStream()) {
-                        assertThat(prior.readAllBytes()).isEqualTo(file.asByteArray());
-                    }
-                } else {
-                    try (var out = io.newOutputFile(uri).create()) {
-                        out.write(file.asByteArray());
-                    }
-                }
+                byte[] original = file.asByteArray();
+                assertThat(original).hasSize(Math.toIntExact(entry.sizeBytes()));
+                assertThat(Sha256Digests.sha256Hex(original)).isEqualTo(member.sha256());
+                io.add(uri, original);
             }
             var metadata = TableMetadataParser.read(io, head.metadata().uri());
             assertThat(metadata.uuid()).isEqualTo(head.table().toString());

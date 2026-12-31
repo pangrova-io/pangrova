@@ -22,11 +22,14 @@ final class ProcessNativeTextWitness implements AutoCloseable {
         this.processes=processes;var target=new AtomicReference<URI>();relay=new ProcessWorkerHttpRelay(()->Objects.requireNonNull(target.get()));
         processes.reports().mapWorkerHttpPorts(actual->{target.set(URI.create("http://"+actual.httpHost()+":"+actual.httpPort()));return relay.port();});
     }
-    void require(long start,boolean hybrid)throws Exception{
+    void require(long start,java.sql.Statement sql,boolean hybrid)throws Exception{
+        var originalQuery = new OriginalIndexQueryEvidence(start, sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
+                .lastAcceptedSubmission().orElseThrow());
         var queries=new java.util.HashSet<String>();int count=0;
         for(var t:relay.transfers()){
             if(t.receivedNanos()<start||!t.isTaskSubmission())continue;
-            var s=t.submittedTask();var task=s.taskRequest();if(!NativeTextTaskEvidence.candidate(task))continue;
+            var s=t.submittedTask();var task=s.taskRequest();
+            if(!originalQuery.includes(t.receivedNanos(), task.getAttempt()) || !NativeTextTaskEvidence.candidate(task))continue;
             assertThat(s.taskApproval().startsWith(SubmitTaskRequest.NATIVE_TEXT_PREFIX)).isTrue();
             assertThat(NativeTextTaskEvidence.require(task,s.taskApproval())).isEqualTo(CanonicalTaskAdmissionSeals.create(task));
             assertThat(task.getOperatorBindingsCount()).isEqualTo(hybrid?2:1);queries.add(task.getAttempt().getQueryOrJobId());count++;
@@ -36,7 +39,7 @@ final class ProcessNativeTextWitness implements AutoCloseable {
             assertThat(nativeReport.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE);
             assertThat(nativeReport.getState()).isEqualTo(TaskState.TASK_STATE_FINISHED);assertThat(nativeReport.hasNativeTaskStats()).isTrue();
         }
-        assertThat(count).as("issued original Native text tasks").isPositive();assertThat(queries).hasSize(1);assertThat(relay.forwardingFailures()).isEmpty();
+        assertThat(count).as("issued original Native text tasks").isPositive();assertThat(queries).containsExactly(originalQuery.submission().queryId());assertThat(relay.forwardingFailures()).isEmpty();
     }
     public void close()throws InterruptedException{relay.close();}
 }
