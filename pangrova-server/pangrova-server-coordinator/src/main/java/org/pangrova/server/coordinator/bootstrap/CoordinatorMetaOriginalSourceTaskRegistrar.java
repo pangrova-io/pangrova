@@ -143,7 +143,8 @@ final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMet
                     executionId, taskId, worker.workerId(), taskBytes, sealBytes,
                     writeBytes, selection.authorizationReceiptSha256(),
                     writeFrame, requestFrame, partitions, deadline);
-            var selected=writeTracker.managedApproval(executionId,writeTracker.peekWriteState(executionId));
+            var selected = writeTracker.managedInserts().isPresent()
+                    ? writeTracker.managedApproval(executionId, writeTracker.peekWriteState(executionId)) : null;
             if (selected instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobExtentApproval sql) {
                 MetaLanceInsert.accepted(sql).attestOriginalTaskPlan(runtime,task,registration,workflow);
             }

@@ -1067,8 +1067,12 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.sourceAuthority.unavailable = false;
             assertThat(fixture.sourceAuthority.registrations).hasValue(2);
 
+            // A second emitter owns its own task/write trackers; production constructs exactly one per process.
+            var isolatedTasks = new CoordinatorTaskTracker();
+            isolatedTasks.registerTask(harness.executionId, harness.taskId);
+            isolatedTasks.registerTaskRequest(harness.taskId, harness.request);
             var missingRoute = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    null, null, harness.tasks, harness.writes, id -> null, temporary);
+                    null, null, isolatedTasks, new NativeWriteCommitTracker(), id -> null, temporary);
             assertThatThrownBy(() -> missingRoute.emit(harness.request, harness.worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("meta.source-frame-provider.storage.*");
