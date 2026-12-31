@@ -12,7 +12,6 @@ import org.pangrova.common.client.dataset.DatasetVersionStatus;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.protocol.v2.TaskReport;
-import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -210,21 +209,7 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
     }
 
     static TaskReport nativeReport(ProcessMetaAuthority.NativeCompletion receipt, String job) throws Exception {
-        var report = TaskReport.parseFrom(receipt.report());
-        assertThat(report.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE);
-        var attempt = report.getAttempt();
-        assertThat(attempt.toByteArray()).containsExactly(receipt.attempt());
-        assertThat(attempt.getStageId()).isEqualTo(receipt.stage());
-        assertThat(attempt.getPartitionId()).isEqualTo(receipt.partition());
-        assertThat(attempt.hasWorkerExecutionIdentity()).isTrue();
-        assertThat(attempt.getFencingToken()).isPositive();
-        assertThat(report.hasArtifactWork()).isTrue();
-        // Metadata addresses the original tenant + job; Native signs its derived execution routing ID.
-        String execution = new org.pangrova.generation.api.identity.GenerationJobKey(
-                ProcessSecurityAuthority.TENANT, job).executionId();
-        assertThat(report.getArtifactWork().getJobId()).isEqualTo(execution);
-        assertThat(report.getArtifactWork().getFencingToken()).isEqualTo(attempt.getFencingToken());
-        return report;
+        return OriginalNativeReportFixture.nativeReport(receipt, job);
     }
 
     /** Match all independently completed terminal attempts to the wire identity exposed by the version endpoint. */
