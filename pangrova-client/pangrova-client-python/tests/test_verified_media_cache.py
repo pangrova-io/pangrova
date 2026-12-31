@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+import hashlib
+import os
+import stat
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from pangrova.errors import ProtocolError
+from pangrova.integrations.cache import (CacheProviderKind, DisabledCache, ExactFileIdentity,
+                                         LocalVerifiedMediaCache, UnavailableCache, create_cache)
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _identity(payload: bytes, *, offset: int = 0, size: int | None = None,
+              tenant: str = "tenant-a", version: str = "object-v1",
+              acl: str = "acl-1") -> ExactFileIdentity:
+    return ExactFileIdentity(
+        tenant=tenant,
+        store_incarnation="store-incarnation-1",
+        object_version=version,
+        sha256=_digest(payload),
+        size=offset + len(payload) if size is None else size,
+        offset=offset,
+        length=len(payload),
+        schema_identity="jpeg-v1",
+        acl_generation=acl,
+        retention_generation="retention-7",
+    )
+
+
+class _Authorization:
+    def __init__(self):
+        self.revoked = False
+        self.calls = 0
+
+    def __call__(self, identity):
+        self.calls += 1
+        if self.revoked:
+            raise PermissionError("The original media authorization was revoked")
+
+
+class _Loader:
+    def __init__(self, payload: bytes):
+        self.payload = payload
+        self.calls = 0
+
+    def __call__(self, identity):
+        self.calls += 1
+        return self.payload
+
+
+def _entry_dir(root: Path, identity: ExactFileIdentity) -> Path:
+    return root / identity.cache_key[:2] / identity.cache_key
+
+
+def test_exact_identity_rejects_ambiguous_or_invalid_ranges():
+    payload = b"authorized-media-range"
+    good = _identity(payload, offset=4, size=64)
+
+    for change in (
+        {"tenant": ""}, {"tenant": " tenant"}, {"store_incarnation": "x\x00y"},
+        {"object_version": "v" * 4097}, {"sha256": "A" * 64}, {"sha256": "a" * 63},
+        {"size": -1}, {"offset": -1}, {"length": 0}, {"offset": 60, "size": 64},
+        {"schema_identity": " "}, {"acl_generation": ""}, {"retention_generation": "r\n"},
+    ):
+        with pytest.raises(ValueError):
+            replace(good, **change)
+
+    changed = {
+        replace(good, tenant="tenant-b").cache_key,
+        replace(good, store_incarnation="store-incarnation-2").cache_key,
+        replace(good, object_version="object-v2").cache_key,
+        replace(good, schema_identity="jpeg-v2").cache_key,
+        replace(good, acl_generation="acl-2").cache_key,
+        replace(good, retention_generation="retention-8").cache_key,
+        replace(good, size=65).cache_key,
+        replace(good, sha256="0" * 64).cache_key,
+    }
+    assert good.cache_key not in changed
+    assert len(changed) == 8
+    assert len(good.cache_key) == 64
+    assert good.canonical_bytes() == _identity(payload, offset=4, size=64).canonical_bytes()
+
+
+def test_local_cache_miss_hit_and_every_handle_read_rechecks_authorization(tmp_path):
+    payload = b"0123456789abcdef"
+    identity = _identity(payload, offset=8, size=128)
+    root = tmp_path / "cache"
+    cache = create_cache("local", root=root)
+    assert isinstance(cache, LocalVerifiedMediaCache)
+    assert cache.kind == "LOCAL" and cache.available is True
+    assert cache.version == "local-v1" and "LOCAL local-v1" in cache.diagnostic()
+    loader = _Loader(payload)
+    authorization = _Authorization()
+
+    first = cache.read(identity, loader, authorization)
+    assert cache.misses == 1 and cache.hits == 0
+    assert loader.calls == 1 and authorization.calls >= 2
+    assert first.read_at(2, 5) == b"23456"
+    entry = _entry_dir(root, identity) / "entry.bin"
+    sidecar = _entry_dir(root, identity) / "entry.sha256"
+    assert entry.read_bytes() == payload
+    assert sidecar.read_bytes() == (identity.sha256 + "\n").encode("ascii")
+    assert stat.S_IMODE(entry.stat().st_mode) == 0o600
+    assert stat.S_IMODE(_entry_dir(root, identity).stat().st_mode) == 0o700
+
+    second = cache.read(identity, loader, authorization)
+    assert cache.misses == 1 and cache.hits == 1 and loader.calls == 1
+    assert second.read_all() == payload
+    assert second.read_at(0, 0) == b""
+    with pytest.raises(ValueError):
+        second.read_at(-1, 1)
+    with pytest.raises(ValueError):
+        second.read_at(15, 2)
+
+    authorization.revoked = True
+    with pytest.raises(PermissionError):
+        second.read_at(0, 1)
+    with pytest.raises(PermissionError):
+        second.read_all()
+    with pytest.raises(PermissionError):
+        cache.read(identity, loader, authorization)
+    assert loader.calls == 1
+
+    second.close()
+    with pytest.raises(ValueError):
+        second.read_at(0, 1)
+    second.close()
+
+
+def test_corrupt_cache_entries_are_rejected_and_atomically_refetched(tmp_path):
+    payload = b"verified-media-bytes"
+    identity = _identity(payload)
+    root = tmp_path / "cache"
+    cache = create_cache(CacheProviderKind.LOCAL, root=root)
+    loader = _Loader(payload)
+    authorization = _Authorization()
+    directory = _entry_dir(root, identity)
+
+    assert cache.read(identity, loader, authorization).read_all() == payload
+    assert loader.calls == 1
+
+    # Same length, wrong bytes: the digest check must reject the poisoned copy.
+    corrupted = b"X" * len(payload)
+    (directory / "entry.bin").write_bytes(corrupted)
+    assert cache.read(identity, loader, authorization).read_all() == payload
+    assert loader.calls == 2 and cache.corruptions >= 1
+    assert (directory / "entry.bin").read_bytes() == payload
+
+    # A valid payload with a replaced or missing sidecar is still refused.
+    (directory / "entry.sha256").write_bytes(b"0" * 64 + b"\n")
+    assert cache.read(identity, loader, authorization).read_all() == payload
+    assert loader.calls == 3
+    (directory / "entry.sha256").unlink()
+    assert cache.read(identity, loader, authorization).read_all() == payload
+    assert loader.calls == 4
+
+    # A symlink cannot become a cache hit or point outside the verified entry.
+    outside = tmp_path / "outside"
+    outside.write_bytes(payload)
+    (directory / "entry.bin").unlink()
+    os.symlink(outside, directory / "entry.bin")
+    assert cache.read(identity, loader, authorization).read_all() == payload
+    assert loader.calls == 5
+    assert not (directory / "entry.bin").is_symlink()
+    assert (directory / "entry.bin").read_bytes() == payload
+
+
+def test_unverified_source_bytes_are_never_published(tmp_path):
+    payload = b"the-original-authorized-window"
+    identity = _identity(payload)
+    root = tmp_path / "cache"
+    cache = create_cache("LOCAL", root=root)
+    authorization = _Authorization()
+    directory = _entry_dir(root, identity)
+
+    with pytest.raises(ProtocolError):
+        cache.read(identity, lambda _: b"X" * len(payload), authorization)
+    with pytest.raises(ProtocolError):
+        cache.read(identity, lambda _: payload + b"!", authorization)
+    with pytest.raises(ProtocolError):
+        cache.read(identity, lambda _: bytearray(payload), authorization)
+    assert not (directory / "entry.bin").exists()
+    assert not (directory / "entry.sha256").exists()
+    assert cache.hits == 0 and cache.misses == 3
+
+    loader = _Loader(payload)
+    assert cache.read(identity, loader, authorization).read_all() == payload
+    assert loader.calls == 1 and cache.hits == 0 and cache.misses == 4
+
+
+def test_scope_separation_and_factory_fail_closed(tmp_path):
+    payload = b"same-bytes-different-authority"
+    first = _identity(payload, tenant="tenant-a", acl="acl-1")
+    second = _identity(payload, tenant="tenant-b", acl="acl-1")
+    third = _identity(payload, tenant="tenant-a", acl="acl-2")
+    assert len({first.cache_key, second.cache_key, third.cache_key}) == 3
+    root = tmp_path / "cache"
+    cache = create_cache("LOCAL", root=root)
+    loader = _Loader(payload)
+    authorization = _Authorization()
+    for identity in (first, second, third):
+        assert cache.read(identity, loader, authorization).read_all() == payload
+    assert loader.calls == 3 and cache.hits == 0 and cache.misses == 3
+    assert len({_entry_dir(root, i) for i in (first, second, third)}) == 3
+
+    disabled = create_cache()
+    assert isinstance(disabled, DisabledCache) and disabled.kind == "NONE"
+    counts = []
+    assert disabled.read(first, lambda i: counts.append(i) or payload, authorization).read_all() == payload
+    assert disabled.read(first, lambda i: counts.append(i) or payload, authorization).read_all() == payload
+    assert len(counts) == 2
+
+    with pytest.raises(ValueError):
+        create_cache("NONE", root=root)
+    with pytest.raises(ValueError):
+        create_cache("LOCAL")
+    with pytest.raises(ValueError):
+        create_cache("LOCAL", root=Path("relative-cache"))
+    with pytest.raises(ValueError):
+        create_cache("NOT-A-PROVIDER")
+
+    for kind in ("JUICEFS", "ALLUXIO"):
+        unavailable = create_cache(kind)
+        assert isinstance(unavailable, UnavailableCache)
+        assert unavailable.kind == kind and unavailable.available is False
+        assert kind in unavailable.diagnostic()
+        assert unavailable.read(first, loader, authorization).read_all() == payload
+
+    class Backend:
+        kind = "JUICEFS"
+        available = True
+
+        def diagnostic(self):
+            return "qualified fixture adapter"
+
+        def read(self, identity, loader, authorize):
+            raise AssertionError("The factory must preserve the exact backend instance")
+
+    backend = Backend()
+    assert create_cache("juicefs", backend=backend) is backend
+    with pytest.raises(ValueError):
+        create_cache("ALLUXIO", backend=backend)
+    backend.available = False
+    with pytest.raises(ValueError):
+        create_cache("JUICEFS", backend=backend)
+    with pytest.raises(ValueError):
+        create_cache("LOCAL", root=root, backend=type("Bad", (), {"read": None})())

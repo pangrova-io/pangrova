@@ -1,0 +1,196 @@
+"""Local reference provider for authorization-bound verified media cache."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import secrets
+import stat
+from pathlib import Path
+
+from ._contract import (AuthorizationCheck, BoundedVerifiedHandle, ExactFileIdentity, Loader,
+                        VerifiedHandle, authorize_then)
+
+_MAX_ENTRY_BYTES = 64 * 1024 * 1024
+_CHUNK = 64 * 1024
+
+
+class _BasePolicyCache:
+    kind: str
+    available: bool
+
+    def __init__(self, reason: str, available: bool):
+        self._reason = reason
+        self.available = available
+
+    def diagnostic(self) -> str:
+        return self._reason
+
+    def read(self, identity: ExactFileIdentity, loader: Loader,
+             authorize: AuthorizationCheck) -> VerifiedHandle:
+        if not isinstance(identity, ExactFileIdentity):
+            raise ValueError("A media cache read requires one exact file identity")
+        if not callable(loader) or not callable(authorize):
+            raise ValueError("A media cache read requires its original loader and authorization check")
+        data = authorize_then(identity, authorize, lambda: loader(identity))
+        return BoundedVerifiedHandle(identity, data, authorize)
+
+
+class DisabledCache(_BasePolicyCache):
+    """The default provider: always uses the original authorized read path."""
+
+    kind = "NONE"
+
+    def __init__(self):
+        super().__init__("Media cache disabled (provider NONE)", True)
+
+
+class UnavailableCache(_BasePolicyCache):
+    """A configured provider without its qualified backend falls back to the original path."""
+
+    def __init__(self, kind: str, reason: str):
+        self.kind = kind
+        super().__init__(reason, False)
+
+
+class LocalVerifiedMediaCache:
+    """Bounded local copies published atomically only after exact digest verification."""
+
+    kind = "LOCAL"
+    available = True
+    version = "local-v1"
+
+    def __init__(self, root: os.PathLike | str, *, max_entry_bytes: int = _MAX_ENTRY_BYTES):
+        if type(max_entry_bytes) is not int or max_entry_bytes <= 0:
+            raise ValueError("Local cache entry bound must be positive")
+        path = Path(root)
+        if not path.is_absolute():
+            raise ValueError("Local verified media cache requires an absolute root")
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        resolved = path.resolve(strict=True)
+        if resolved != path:
+            raise ValueError("Local verified media cache root must not traverse links")
+        if not resolved.is_dir() or resolved.is_symlink():
+            raise ValueError("Local verified media cache root must be a real directory")
+        os.chmod(resolved, 0o700)
+        self.root = resolved
+        self.max_entry_bytes = max_entry_bytes
+        self.hits = 0
+        self.misses = 0
+        self.corruptions = 0
+
+    def diagnostic(self) -> str:
+        return f"Media cache LOCAL {self.version} root={self.root} max={self.max_entry_bytes}"
+
+    def _entry_dir(self, identity: ExactFileIdentity) -> Path:
+        key = identity.cache_key
+        return self.root / key[:2] / key
+
+    @staticmethod
+    def _remove_entry(directory: Path) -> None:
+        if not directory.is_dir():
+            return
+        for path in list(directory.iterdir()):
+            if (path.name in ("entry.bin", "entry.sha256")
+                    or path.name.startswith("entry.bin.tmp-")
+                    or path.name.startswith("entry.sha256.tmp-")):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _read_regular(path: Path, limit: int) -> bytes | None:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(path, flags)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                return None
+            chunks = []
+            remaining = limit
+            while True:
+                block = os.read(descriptor, min(_CHUNK, remaining + 1))
+                if not block:
+                    break
+                chunks.append(block)
+                remaining -= len(block)
+                if remaining < 0:
+                    return None
+            return b"".join(chunks)
+        finally:
+            os.close(descriptor)
+
+    def _load_entry(self, identity: ExactFileIdentity) -> bytes | None:
+        directory = self._entry_dir(identity)
+        data = self._read_regular(directory / "entry.bin", identity.length)
+        sidecar = self._read_regular(directory / "entry.sha256", 65)
+        if (data is None or sidecar is None or len(data) != identity.length
+                or hashlib.sha256(data).hexdigest() != identity.sha256
+                or sidecar != (identity.sha256 + "\n").encode("ascii")):
+            if directory.exists():
+                self._remove_entry(directory)
+                self.corruptions += 1
+            return None
+        return data
+
+    def _write_atomic(self, target: Path, data: bytes) -> None:
+        temporary = target.with_name(target.name + ".tmp-" + secrets.token_hex(8))
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(temporary, flags, 0o600)
+        try:
+            offset = 0
+            while offset < len(data):
+                offset += os.write(descriptor, data[offset:offset + _CHUNK])
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            os.replace(temporary, target)
+        except BaseException:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise
+
+    def _store(self, identity: ExactFileIdentity, data: bytes) -> None:
+        if identity.length > self.max_entry_bytes:
+            return
+        directory = self._entry_dir(identity)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
+        # The sidecar is replaced only after verified bytes are durable; readers reject an old sidecar.
+        sidecar = directory / "entry.sha256"
+        try:
+            sidecar.unlink()
+        except FileNotFoundError:
+            pass
+        self._write_atomic(directory / "entry.bin", data)
+        self._write_atomic(sidecar, (identity.sha256 + "\n").encode("ascii"))
+
+    def read(self, identity: ExactFileIdentity, loader: Loader,
+             authorize: AuthorizationCheck) -> VerifiedHandle:
+        if not isinstance(identity, ExactFileIdentity):
+            raise ValueError("A media cache read requires one exact file identity")
+        if not callable(loader) or not callable(authorize):
+            raise ValueError("A media cache read requires its original loader and authorization check")
+        authorize(identity)
+        cached = self._load_entry(identity)
+        if cached is not None:
+            authorize(identity)
+            self.hits += 1
+            return BoundedVerifiedHandle(identity, cached, authorize)
+        self.misses += 1
+        authorize(identity)
+        expected = authorize_then(identity, authorize, lambda: loader(identity))
+        try:
+            self._store(identity, expected)
+        except OSError:
+            # A cache write failure never replaces the already verified authorized read.
+            self._remove_entry(self._entry_dir(identity))
+        authorize(identity)
+        return BoundedVerifiedHandle(identity, expected, authorize)
