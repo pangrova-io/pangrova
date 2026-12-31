@@ -501,6 +501,8 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                 var arrow = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
             var schema = arrow.getVectorSchemaRoot().getSchema();
             assertThat(schema.getFields()).extracting(field -> field.getName()).isEqualTo(columns);
+            assertThat(schema.findField("id").getType()).as("Original SQL BIGINT id")
+                    .isEqualTo(new ArrowType.Int(64, true));
             var vector = schema.findField("embedding");
             assertThat(vector.getType()).isEqualTo(ArrowType.List.INSTANCE);
             assertThat(vector.getMetadata()).containsEntry("ARROW:extension:name", "pangrova.vector")
@@ -514,7 +516,8 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
             while (arrow.loadNextBatch()) {
                 var root = arrow.getVectorSchemaRoot();
                 for (int i = 0; i < root.getRowCount(); i++) {
-                    long id = ((Number) root.getVector("id").getObject(i)).longValue();
+                    var id = (Long) root.getVector("id").getObject(i);
+                    assertThat(id).as("Non-null BIGINT id").isNotNull();
                     assertThat(expected).containsKey(id);
                     assertThat(ids).doesNotContain(id);
                     ids.add(id);
