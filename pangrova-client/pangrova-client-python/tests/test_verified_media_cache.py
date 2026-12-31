@@ -195,6 +195,51 @@ def test_unverified_source_bytes_are_never_published(tmp_path):
     assert loader.calls == 1 and cache.hits == 0 and cache.misses == 4
 
 
+def test_bounded_capacity_evicts_oldest_entry_and_refetches(tmp_path):
+    first, second, third = (b"1" * 64, b"2" * 64, b"3" * 64)
+    ids = (_identity(first, version="v1"), _identity(second, version="v2"),
+           _identity(third, version="v3"))
+    root = tmp_path / "cache"
+    with pytest.raises(ValueError):
+        LocalVerifiedMediaCache(root, max_entry_bytes=64, max_total_bytes=63)
+    with pytest.raises(ValueError):
+        LocalVerifiedMediaCache(root, max_entry_bytes=0, max_total_bytes=64)
+    cache = LocalVerifiedMediaCache(root, max_entry_bytes=64, max_total_bytes=128)
+    authorization = _Authorization()
+    loader = _Loader(first)
+
+    for index, identity in enumerate(ids):
+        loader.payload = (first, second, third)[index]
+        assert cache.read(identity, loader, authorization).read_all() == loader.payload
+        entry = _entry_dir(root, identity) / "entry.bin"
+        os.utime(entry, (index + 1, index + 1))
+    assert cache.evictions == 1
+    assert not (_entry_dir(root, ids[0]) / "entry.bin").exists()
+    assert (_entry_dir(root, ids[1]) / "entry.bin").read_bytes() == second
+    assert (_entry_dir(root, ids[2]) / "entry.bin").read_bytes() == third
+    loader.payload = second
+    assert cache.read(ids[1], loader, authorization).read_all() == second
+    assert loader.calls == 3 and cache.hits == 1
+
+    # Refetching the evicted range is verified and cached again within the total bound.
+    loader.payload = first
+    assert cache.read(ids[0], loader, authorization).read_all() == first
+    assert loader.calls == 4 and cache.misses == 4
+    assert sum(size for _, _, size in cache._entries()) <= 128
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    ordnance = outside / "entry.bin"
+    ordnance.write_bytes(b"x" * 1024)
+    prefix = root / "ff"
+    prefix.mkdir(mode=0o700, exist_ok=True)
+    link = prefix / "foreign"
+    os.symlink(outside, link)
+    loader.payload = second
+    assert cache.read(ids[1], loader, authorization).read_all() == second
+    assert link.is_symlink() and ordnance.read_bytes() == b"x" * 1024
+
+
 def test_scope_separation_and_factory_fail_closed(tmp_path):
     payload = b"same-bytes-different-authority"
     first = _identity(payload, tenant="tenant-a", acl="acl-1")

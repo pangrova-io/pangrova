@@ -12,6 +12,7 @@ from ._contract import (AuthorizationCheck, BoundedVerifiedHandle, ExactFileIden
                         VerifiedHandle, authorize_then)
 
 _MAX_ENTRY_BYTES = 64 * 1024 * 1024
+_MAX_TOTAL_BYTES = 256 * 1024 * 1024
 _CHUNK = 64 * 1024
 
 
@@ -60,9 +61,12 @@ class LocalVerifiedMediaCache:
     available = True
     version = "local-v1"
 
-    def __init__(self, root: os.PathLike | str, *, max_entry_bytes: int = _MAX_ENTRY_BYTES):
+    def __init__(self, root: os.PathLike | str, *, max_entry_bytes: int = _MAX_ENTRY_BYTES,
+                 max_total_bytes: int = _MAX_TOTAL_BYTES):
         if type(max_entry_bytes) is not int or max_entry_bytes <= 0:
             raise ValueError("Local cache entry bound must be positive")
+        if type(max_total_bytes) is not int or max_total_bytes < max_entry_bytes:
+            raise ValueError("Local cache total bound must cover at least one entry")
         path = Path(root)
         if not path.is_absolute():
             raise ValueError("Local verified media cache requires an absolute root")
@@ -75,12 +79,15 @@ class LocalVerifiedMediaCache:
         os.chmod(resolved, 0o700)
         self.root = resolved
         self.max_entry_bytes = max_entry_bytes
+        self.max_total_bytes = max_total_bytes
         self.hits = 0
         self.misses = 0
         self.corruptions = 0
+        self.evictions = 0
 
     def diagnostic(self) -> str:
-        return f"Media cache LOCAL {self.version} root={self.root} max={self.max_entry_bytes}"
+        return (f"Media cache LOCAL {self.version} root={self.root} max={self.max_entry_bytes} "
+                f"total={self.max_total_bytes}")
 
     def _entry_dir(self, identity: ExactFileIdentity) -> Path:
         key = identity.cache_key
@@ -157,6 +164,51 @@ class LocalVerifiedMediaCache:
                 pass
             raise
 
+    def _entries(self) -> list[tuple[int, Path, int]]:
+        entries = []
+        try:
+            prefixes = list(self.root.iterdir())
+        except OSError:
+            return entries
+        for prefix in prefixes:
+            if prefix.is_symlink() or not prefix.is_dir():
+                continue
+            try:
+                children = list(prefix.iterdir())
+            except OSError:
+                continue
+            for entry in children:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                data = entry / "entry.bin"
+                try:
+                    info = data.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                entries.append((info.st_mtime_ns, entry, info.st_size))
+        return entries
+
+    def _evict(self, keep: Path) -> None:
+        entries = self._entries()
+        total = sum(size for _, _, size in entries)
+        if total <= self.max_total_bytes:
+            return
+        for _, entry, size in sorted(entries, key=lambda value: value[0]):
+            if total <= self.max_total_bytes:
+                break
+            if entry == keep:
+                continue
+            self._remove_entry(entry)
+            total -= size
+            self.evictions += 1
+            try:
+                entry.rmdir()
+                entry.parent.rmdir()
+            except OSError:
+                pass
+
     def _store(self, identity: ExactFileIdentity, data: bytes) -> None:
         if identity.length > self.max_entry_bytes:
             return
@@ -171,6 +223,7 @@ class LocalVerifiedMediaCache:
             pass
         self._write_atomic(directory / "entry.bin", data)
         self._write_atomic(sidecar, (identity.sha256 + "\n").encode("ascii"))
+        self._evict(directory)
 
     def read(self, identity: ExactFileIdentity, loader: Loader,
              authorize: AuthorizationCheck) -> VerifiedHandle:
