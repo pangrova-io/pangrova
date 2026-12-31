@@ -14,6 +14,7 @@ import org.pangrova.protocol.catalog.PaimonServingCatalog.Initial;
 import org.pangrova.protocol.catalog.PaimonServingCatalog.Selected;
 import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
+import org.pangrova.testing.integration.catalog.PaimonOriginalPublicationData;
 
 import org.pangrova.server.coordinator.bootstrap.MetaMaintenanceObservation;
 import org.pangrova.types.value.TypedRow;
@@ -82,10 +83,8 @@ record ProcessPaimonCatalog(ProcessMetaAuthority meta, Supplier<String> coordina
 
     org.apache.paimon.Snapshot snapshot(PaimonRetainedPublication proof) {
         var observed = original(proof);
-        var request = org.apache.paimon.utils.JsonSerdeUtil.fromJson(
-                new String(observed.request().original().requestWire(), java.nio.charset.StandardCharsets.UTF_8),
-                org.apache.paimon.rest.requests.CommitTableRequest.class);
-        var snapshot = request.getSnapshot();
+        var snapshot = PaimonOriginalPublicationData.verify(proof, observed.members(),
+                observed.request().original().requestWire());
         if (snapshot.id() != proof.snapshot() || snapshot.schemaId() != proof.root().schemaId()
                 || !snapshot.commitKind().name().equals(observed.request().kind().name())) {
             throw new IllegalStateException("Wrong SDK publication");

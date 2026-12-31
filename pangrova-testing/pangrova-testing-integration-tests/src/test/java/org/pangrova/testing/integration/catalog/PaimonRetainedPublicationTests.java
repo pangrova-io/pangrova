@@ -11,7 +11,6 @@ import javax.sql.DataSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.paimon.PaimonRetainedPublicationTag;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
@@ -48,16 +47,7 @@ final class PaimonRetainedPublicationTests {
                 .containsExactlyElementsOf(objects.subList(last - last % pageSize, objects.size()));
         assertThat(store.memberWindow(current, owner, current.root().scope().tableRoot() + "/no-frozen-member"))
                 .isEmpty();
-        assertThat(CatalogObjectMembership.retained(current.root().scope(), objects.iterator())
-                .digest(current.root().scope())).isEqualTo(current.membershipSha256());
-        byte[] wire = store.requestWire(current, owner);
-        var sdkSnapshot = PaimonRetainedPublicationTag.requireSnapshot(current, wire);
-        assertThat(sdkSnapshot.id()).isEqualTo(current.snapshot());
-        assertThat(sdkSnapshot.commitUser()).isEqualTo(current.fingerprint());
-        var trailing = java.util.Arrays.copyOf(wire, wire.length + 1);
-        trailing[wire.length] = ' ';
-        assertThatThrownBy(() -> PaimonRetainedPublicationTag.requireSnapshot(current, trailing))
-                .hasMessageContaining("Noncanonical");
+        PaimonOriginalPublicationData.verify(current, objects, store.requestWire(current, owner));
 
         assertThatThrownBy(() -> store.observe(current.root(), UUID.randomUUID(), current.snapshot()))
                 .hasMessageContaining("No exact accepted");
