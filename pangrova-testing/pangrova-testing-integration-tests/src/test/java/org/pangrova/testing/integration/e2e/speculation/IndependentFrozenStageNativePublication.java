@@ -155,8 +155,8 @@ final class IndependentFrozenStageNativePublication {
         assertThat(updated.versionId()).isNotBlank().isNotEqualTo(uploaded.versionId());
         assertThat(storage.objects().getObjectAsBytes(builder -> builder.bucket(storage.sourceBucket())
                 .key("input/" + key)).asByteArray()).containsExactly(updatedInput);
-        assertThat(storage.objects().getObjectAsBytes(builder -> builder.bucket(storage.sourceBucket())
-                .key("input/" + key).versionId(uploaded.versionId())).asByteArray()).containsExactly(input);
+        StageExactObjectBytes.require(storage.objects(), storage.sourceBucket(), "input/" + key,
+                uploaded.versionId(), input);
         // The newest version is a valid source in its own right, but cannot replace this import's frozen selection.
         var changedVersionReplay = new StageImportRequest(request.importId(), request.stageId(),
                 request.destinationTableId(), StageSourceSelection.expectedExact(List.of(
@@ -503,14 +503,14 @@ final class IndependentFrozenStageNativePublication {
     }
 
     private static void requireExactBytes(IndependentStageStorage storage, String scope, byte[] input,
-            FrozenStagePublicationAssertions.Published first) {
-        assertThat(first.sources()).singleElement().satisfies(source -> {
-            assertThat(source.provider()).isEqualToIgnoringCase("s3");
-            assertThat(source.scopeSha256()).isEqualTo(scope);
-            assertThat(source.contentSha256()).isEqualTo(Sha256Digests.sha256Hex(input));
-            assertThat(storage.objects().getObjectAsBytes(builder -> builder.bucket(storage.managedBucket())
-                    .key(source.key()).versionId(source.version())).asByteArray()).containsExactly(input);
-        });
+            FrozenStagePublicationAssertions.Published first) throws java.io.IOException {
+        assertThat(first.sources()).hasSize(1);
+        var source = first.sources().get(0);
+        assertThat(source.provider()).isEqualToIgnoringCase("s3");
+        assertThat(source.scopeSha256()).isEqualTo(scope);
+        assertThat(source.bytes()).isEqualTo((long) input.length);
+        assertThat(source.contentSha256()).isEqualTo(Sha256Digests.sha256Hex(input));
+        StageExactObjectBytes.require(storage.objects(), storage.managedBucket(), source.key(), source.version(), input);
     }
 
     private record OutputObjects(Set<OutputRevision> versions, Set<OutputRevision> deleteMarkers) {}
