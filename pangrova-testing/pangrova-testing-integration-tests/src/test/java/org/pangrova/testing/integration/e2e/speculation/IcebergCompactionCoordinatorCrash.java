@@ -1,7 +1,6 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.pangrova.common.client.enums.ResultProtocol;
-import org.pangrova.server.coordinator.bootstrap.IcebergCompactionCrashMain;
 import org.pangrova.server.coordinator.bootstrap.MetaMaintenanceObservation;
 
 import java.io.IOException;

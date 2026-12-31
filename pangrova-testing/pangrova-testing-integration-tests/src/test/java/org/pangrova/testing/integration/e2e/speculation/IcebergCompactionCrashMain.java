@@ -1,6 +1,7 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.testing.integration.e2e.speculation;
 
-import org.pangrova.testing.integration.e2e.speculation.IcebergCompactionCoordinatorCrash;
+import org.pangrova.server.coordinator.bootstrap.CoordinatorProcessQualificationSupport;
+import org.pangrova.server.coordinator.bootstrap.IcebergCompactionObservation;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -22,9 +23,10 @@ public final class IcebergCompactionCrashMain {
         } catch (IOException invalid) {
             throw new UncheckedIOException(invalid);
         }
-        PangrovaCoordinatorMain.launch(args, host -> { }, host -> host.configureIcebergCompactionObservation(
-                IcebergCompactionObservation.of((point, table, run, epoch, ordinal, evidence) ->
-                        IcebergCompactionCoordinatorCrash.observe(directory, point, table, run, epoch, ordinal,
-                                evidence))));
+        CoordinatorProcessQualificationSupport.launch(args, host -> { }, host ->
+                CoordinatorProcessQualificationSupport.configureIcebergCompactionObservation(host,
+                        IcebergCompactionObservation.of((point, table, run, epoch, ordinal, evidence) ->
+                                IcebergCompactionCoordinatorCrash.observe(directory, point, table, run, epoch, ordinal,
+                                        evidence))));
     }
 }

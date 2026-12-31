@@ -9,7 +9,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.query.SqlSessionOpenRequest;
 import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
-import org.pangrova.server.coordinator.bootstrap.PrivatePaimonProcessMain;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;

@@ -1,10 +1,11 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.testing.integration.e2e.speculation;
 
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionState;
-import org.pangrova.testing.integration.e2e.speculation.PaimonPrivateFixtureIdentity;
+import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap;
+import org.pangrova.server.coordinator.bootstrap.CoordinatorProcessQualificationSupport;
 
 import java.io.DataInputStream;
 import java.nio.file.Files;
@@ -26,8 +27,8 @@ public final class PrivatePaimonProcessMain {
         if (!Files.getPosixFilePermissions(dir).equals(PosixFilePermissions.fromString("rwx------"))) {
             throw new IllegalStateException("Private original submissions need an isolated owner directory");
         }
-        org.pangrova.testing.integration.e2e.speculation.PrivatePaimonPublicationEvidence.install(dir);
-        PangrovaCoordinatorMain.launch(args, host -> {
+        PrivatePaimonPublicationEvidence.install(dir);
+        CoordinatorProcessQualificationSupport.launch(args, host -> {
             var thread=new Thread(()->run(host,dir), "original-private-paimon-fixture");
             thread.setDaemon(true); thread.start();
         });
@@ -59,19 +60,16 @@ public final class PrivatePaimonProcessMain {
                     var tenant=data.readUTF(); var actor=data.readUTF(); var writer=data.readUTF(); var sql=data.readUTF();
                     if (data.read()!=-1 || revision.revision()!=0 || tenant.isBlank() || sql.isBlank()
                             || op.equals("create")!=writer.isEmpty()) throw new IllegalArgumentException("Invalid original submission");
-                    var proof=host.originalAuthentication().authenticateForeground(password).proof().orElseThrow();
+                    var proof=CoordinatorProcessQualificationSupport.originalAuthentication(host)
+                            .authenticateForeground(password).proof().orElseThrow();
                     if (!proof.identity().principal().equals(actor)) throw new SecurityException("Private LDAP actor changed");
                     var session=new QuerySession(UUID.randomUUID().toString(),Map.of(),proof.identity(),tenant,Optional.empty(),
                             new OtelExecutionTraceContextFactory().capture(),new QuerySession.SourceSelection(Map.of(),Map.of(),Map.of()),
                             Map.of(),false,OptionalLong.empty(),Optional.empty(),Optional.empty(),Optional.empty());
-                    var owner=host.queryOwnerEndpoint(host.getHttpPort());
-                    var manager=host.getQueryManager(); var source=host.runningQuery().paimonPrivateCreation();
-                    var result=switch(op) {
-                        case "create" -> source.submit(manager,owner,session,revision,proof,sql);
-                        case "insert", "later-insert" -> source.submitEnrolledInsert(manager,owner,session,revision,proof,sql,UUID.fromString(writer));
-                        case "dataset", "surviving-dataset" -> source.submitFirstDataset(manager,owner,session,revision,proof,sql,UUID.fromString(writer));
-                        default -> throw new IllegalArgumentException("Unexpected original issuer");
-                    };
+                    var manager=host.getQueryManager();
+                    var issuer=CoordinatorProcessQualificationSupport.paimonPrivate(host);
+                    var result=issuer.submit(op,session,revision,proof,sql,
+                            writer.isEmpty()?null:UUID.fromString(writer));
                     id=result.toCompletableFuture().get(45,TimeUnit.SECONDS).queryId();
                     if(!writer.isEmpty() && !id.equals(writer)) throw new SecurityException("Different original private INSERT");
                     var state=manager.getStateMachine(id);
