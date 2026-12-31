@@ -27,6 +27,7 @@ import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.FallbackPolicy;
 import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -269,10 +270,22 @@ public final class VectorIndexChecks {
         var raw = index.outputs().stream().filter(output -> output.objectRole().equals("RAW_VECTORS")).toList();
         // The independent ANN fixtures use non-null stored FLOAT32 vectors. A
         // partial or substituted source roster must not qualify recall.
-        assertThat(raw.stream().map(GenerationOutput::sourceObjectId).collect(Collectors.toSet()))
+        assertThat(raw.stream().map(GenerationOutput::sourceObjectId).toList())
                 .containsExactlyInAnyOrderElementsOf(sources);
         assertThat(raw.stream().mapToLong(GenerationOutput::rowCount).sum())
                 .isEqualTo(dataset.rows().size());
+    }
+
+    /** Called only after the unfiltered foreground read: do not warm a cache to construct its oracle. */
+    public void assertMaterializedOracleVectors(PublishedIndex index, QueryEvidence dataset) throws java.io.IOException {
+        assertPublishedOraclePopulation(index, dataset);
+        var exact = dataset.rows().stream().map(row -> {
+            assertThat(row.get("embedding")).isInstanceOf(ColumnValue.VectorValue.class);
+            return ((ColumnValue.VectorValue) row.get("embedding")).value();
+        }).toList();
+        var files = index.outputs().stream().filter(output -> output.objectRole().equals("RAW_VECTORS"))
+                .map(output -> new MaterializedRawVectors.Sidecar(cachedObject(output), output.rowCount())).toList();
+        MaterializedRawVectors.requirePopulation(exact, files);
     }
 
     private Set<String> assertPublishedSourceSplits(PublishedIndex index, QueryEvidence evidence) {

@@ -101,6 +101,7 @@ class NativeVectorLifecycleE2ETest extends ContainerTestBase {
             verifyRanking(stored, point, observed, threshold, algorithm);
             assertThat(((Number) observed.rows().get(0).getRaw("id")).longValue()).isEqualTo(id);
         }
+        checks.assertMaterializedOracleVectors(next, all);
         LOG.info("event=vector_forward algorithm={} base={} current={} previous={} manifest={} job={}",
                 algorithm, base.size(), current.size(), initial.manifest().manifestSha256(),
                 next.manifest().manifestSha256(), next.manifest().jobId());
@@ -158,6 +159,7 @@ class NativeVectorLifecycleE2ETest extends ContainerTestBase {
                     binding.getExecutionPolicy().getApproximation().getRecallK()).isEqualTo(K));
             verifyRanking(stored, point, observed, required, algorithm);
         }
+        checks.assertMaterializedOracleVectors(published, baseline);
         scope.execute("DROP INDEX " + index + " ON " + TABLE);
         var point = midpoint(stored.get(97L), stored.get(137L));
         var after = scope.executeObserved(search(point));

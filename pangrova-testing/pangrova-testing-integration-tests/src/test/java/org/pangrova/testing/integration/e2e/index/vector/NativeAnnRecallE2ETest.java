@@ -124,6 +124,8 @@ class NativeAnnRecallE2ETest extends ContainerTestBase {
         assertThat(coldRaw).allSatisfy(object -> assertThat(java.nio.file.Files.isRegularFile(checks.cachedObject(object)))
                 .as("real query materialized the previously absent immutable object").isTrue());
 
+        checks.assertMaterializedOracleVectors(published, dataset);
+
         List<StoredVector> cat0 = stored.stream().filter(row -> row.category().equals("cat_0")).toList();
         float[] filteredPoint = queryWithUniqueBoundary(cat0, 4, 8);
         var filtered = scope.executeObserved(searchSql(fqn, filteredPoint, " WHERE category = 'cat_0'"));
