@@ -18,7 +18,9 @@ import org.apache.paimon.types.VectorType;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.types.value.ColumnValue;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 
 /**
@@ -105,8 +107,20 @@ public final class PaimonRowExtractor {
         var keys = map.keyArray();
         var values = map.valueArray();
         var entries = new LinkedHashMap<Object, Object>();
+        // Match the write side's SQL key identity: binary arrays compare by bytes.
+        var binaryKeys = switch (keyType.getTypeRoot()) {
+            case BINARY, VARBINARY -> new HashSet<ByteBuffer>(map.size());
+            default -> null;
+        };
         for (int i = 0; i < map.size(); i++) {
-            entries.put(raw(keys, i, keyType), raw(values, i, valueType));
+            Object key = raw(keys, i, keyType);
+            if (key == null) throw new IllegalArgumentException("Map keys must not be null");
+            boolean duplicate = binaryKeys == null ? entries.containsKey(key)
+                    : !binaryKeys.add(ByteBuffer.wrap((byte[]) key));
+            if (duplicate) {
+                throw new IllegalArgumentException("Paimon MAP contains duplicate keys");
+            }
+            entries.put(key, raw(values, i, valueType));
         }
         return new ColumnValue.MapValue(entries);
     }
