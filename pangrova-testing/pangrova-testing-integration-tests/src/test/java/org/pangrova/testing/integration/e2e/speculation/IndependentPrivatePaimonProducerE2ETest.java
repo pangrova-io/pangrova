@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.query.SqlSessionOpenRequest;
 import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
+import org.pangrova.server.coordinator.bootstrap.CoordinatorProcessQualificationSupport;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
@@ -49,7 +50,8 @@ public final class IndependentPrivatePaimonProducerE2ETest {
             TestHttpsEndpoint.writeTrustStore(trust,ca.root(),"test-fixture".toCharArray());
             p.configureOrdinaryOssCompactionTls(ca.root(),trust);
             var dir=p.enableCoordinatorQualification(PrivatePaimonProcessMain.class,PrivatePaimonProcessMain.DIRECTORY,
-                    "original-private-paimon",PaimonPrivateFixtureIdentity.class,PrivatePaimonPublicationEvidence.class,ProcessMutationFaults.class);
+                    "original-private-paimon",PaimonPrivateFixtureIdentity.class,PrivatePaimonPublicationEvidence.class,
+                    ProcessMutationFaults.class,CoordinatorProcessQualificationSupport.class);
             Files.setPosixFilePermissions(dir,PosixFilePermissions.fromString("rwx------"));
             p.allowCatalog("private_lake","db");
             p.allowCatalog("spec_catalog","default");

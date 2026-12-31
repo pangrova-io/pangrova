@@ -1,6 +1,7 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.server.coordinator.bootstrap.CoordinatorProcessQualificationSupport;
 import org.pangrova.server.coordinator.bootstrap.MetaMaintenanceObservation;
 
 import java.io.IOException;
@@ -30,7 +31,8 @@ public final class IcebergCompactionCoordinatorCrash {
     /** Must be configured before the Coordinator is first started. */
     static Path configure(IndependentLocalProcesses processes) throws IOException {
         return processes.enableCoordinatorQualification(IcebergCompactionCrashMain.class,
-                IcebergCompactionCrashMain.DIRECTORY_PROPERTY, "iceberg-compaction-crash");
+                IcebergCompactionCrashMain.DIRECTORY_PROPERTY, "iceberg-compaction-crash",
+                CoordinatorProcessQualificationSupport.class);
     }
 
     public static void observe(Path directory, String point, UUID table, UUID run, long epoch, long ordinal,
