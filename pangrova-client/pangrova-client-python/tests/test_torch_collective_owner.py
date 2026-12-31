@@ -5,8 +5,15 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory as _TemporaryDirectory
 import unittest
+
+@contextmanager
+def TemporaryDirectory():
+    with _TemporaryDirectory() as directory:
+        yield str(Path(directory).resolve())
+
 
 from pangrova.dataset import DatasetReadError
 from pangrova.integrations import ApplicationCheckpoint

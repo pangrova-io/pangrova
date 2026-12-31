@@ -360,8 +360,8 @@ class TorchFlightTest(unittest.TestCase):
                    "RANK", "WORLD_SIZE", "LOCAL_RANK", "LOCAL_WORLD_SIZE",
                    "MASTER_ADDR", "MASTER_PORT", "TORCHELASTIC_RUN_ID"}}
         env.update(PANGROVA_TORCH_TEST_URL=self.env["PANGROVA_TORCH_TEST_URL"],
-                   GLOO_SOCKET_IFNAME="lo", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
-                   PYTHONNOUSERSITE="1")
+                   GLOO_SOCKET_IFNAME="lo0" if sys.platform == "darwin" else "lo",
+                   OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", PYTHONNOUSERSITE="1")
         # Static single-host rendezvous explicitly stays on loopback. Dynamic
         # rendezvous may advertise a container hostname instead of loopback.
         with socket.socket() as probe:

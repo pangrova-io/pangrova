@@ -100,7 +100,7 @@ class CollectiveNetworkTest(unittest.TestCase):
         self.proposal = _proposal(self.plan, self.states)
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         _certificates(self.root)
         self.owner = LocalCollectiveOwner.create(self.root / "application.sqlite", self.plan,
                                                   max_artifact_bytes=65536, max_total_bytes=262144)
