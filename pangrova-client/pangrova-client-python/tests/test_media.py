@@ -13,8 +13,9 @@ from pangrova.models import QueryStatus
 
 
 def batch(size=8, encoded="", digest="a" * 64):
-    return pa.record_batch([[size is None], [size], [encoded], [digest]],
-                           names=["is_null", "size_bytes", "data_base64", "manifest_sha256"])
+    return pa.record_batch([[size is None], [size], [encoded], [digest]], schema=pa.schema([
+        ("is_null", pa.bool_()), ("size_bytes", pa.int64()),
+        ("data_base64", pa.string()), ("manifest_sha256", pa.string())]))
 
 
 class Pages:
@@ -99,6 +100,14 @@ class MediaTest(unittest.TestCase):
         self.assertEqual(pages.requests[-1][1][-2:], (65535, 2))
         with self.assertRaises(ValueError):
             stream.read(0)
+
+    def test_rejects_a_narrowed_sql_type_and_oversized_wire_string(self):
+        row = batch()
+        narrowed = pa.record_batch([row.column(0), pa.array([8], type=pa.int8()),
+                                    row.column(2), row.column(3)], names=row.schema.names)
+        for wrong in (narrowed, batch(encoded="A" * 131072), batch(digest="a" * 1024)):
+            with self.assertRaises(ProtocolError):
+                Pages([wrong]).ref()
 
     def test_coordinates_are_exact_bigints(self):
         pages = Pages()

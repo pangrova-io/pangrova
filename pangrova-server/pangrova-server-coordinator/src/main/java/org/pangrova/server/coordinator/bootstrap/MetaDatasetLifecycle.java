@@ -214,11 +214,15 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         return publishSnapshot(edit, publication);
     }
 
-    private record Publication(GenerationManifest manifest, List<GenerationOutput> outputs,
+    private record Publication(GenerationManifest manifest, TabularExportManifestCodec.VerifiedLayout layout,
             Map<String, GenerationArtifactReportEvidence.VerifiedReport> reports) {
-        List<GenerationOutput> requireManifest(GenerationManifest expected) {
+        List<GenerationOutput> outputs() {
+            return layout.outputs();
+        }
+
+        TabularExportManifestCodec.VerifiedLayout requireManifest(GenerationManifest expected) {
             require(manifest.equals(expected));
-            return outputs;
+            return layout;
         }
     }
 
@@ -246,9 +250,9 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         var original = jobs.original(edit.tenant(), export.jobId()).orElseThrow();
         var verified = verifiedPages(edit, original, accepted.reports(), true);
         var receipts = verified.values().stream().flatMap(page -> page.outputs().stream()).toList();
-        var ordered = TabularExportManifestCodec.verifyAndOrder(manifest, outputs);
-        require(TabularExportManifestCodec.verifyAndOrder(manifest, receipts).equals(ordered));
-        return new Publication(manifest, ordered, verified);
+        var layout = TabularExportManifestCodec.verifyLayout(manifest, outputs);
+        require(TabularExportManifestCodec.verifyAndOrder(manifest, receipts).equals(layout.outputs()));
+        return new Publication(manifest, layout, verified);
     }
 
     private static Published receipt(GenerationManifest manifest, String logicalSchema) {
@@ -347,8 +351,9 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
                 && maxObjects > 0 && maxObjects <= MAX_INDEX_PAGE_OBJECTS && maxBytes > 0
                 && edit.ledger().published.manifestSha256().equals(manifest.manifestSha256()));
         var originals = publication(edit).requireManifest(manifest);
-        var selected = TabularExportManifestCodec.planPage(manifest, originals, start, stop, maxBytes, maxObjects);
-        var ranges = TabularExportManifestCodec.planRange(manifest, originals, start, selected.stop()).stream()
+        var planned = originals.nonemptyRanges(start, stop, maxBytes, maxObjects);
+        var selected = planned.page();
+        var ranges = planned.ranges().stream()
                 .map(item -> new IndexedRange(item.output(), item.start(), item.stop())).toList();
         require(selected.objectCount() == ranges.size());
         return new IndexedPage(selected.stop(), selected.fullObjectBytes(), ranges);

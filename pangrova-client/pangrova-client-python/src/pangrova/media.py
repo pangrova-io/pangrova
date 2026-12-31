@@ -25,17 +25,26 @@ def _coordinate(value: int, name: str) -> int:
 
 
 def _window(client: Client, catalog: str, selection: tuple, offset: int, length: int):
+    import pyarrow as pa
     from .client import _identifier
 
+    column_types = (pa.bool_(), pa.int64(), pa.string(), pa.string())
+    encoded_length = 4 * ((length + 2) // 3)
     sql = f"CALL {_identifier(catalog)}.read_blob(?, ?, ?, ?, ?, ?)"
     row = None
     with client.submit(sql, (*selection, offset, length)) as query, query.batches() as batches:
         for batch in batches:
             if (batch.num_columns != 4 or batch.num_rows > 1 or (row is not None and batch.num_rows)
+                    or tuple(batch.schema.types) != column_types
                     or [key.lower() for key in batch.schema.names] != [
                         "is_null", "size_bytes", "data_base64", "manifest_sha256"]):
                 raise ProtocolError("Unexpected Blob window result shape")
             if batch.num_rows:
+                # Inspect Arrow buffer sizes before materializing either string in Python.
+                data, manifest = batch.column(2)[0], batch.column(3)[0]
+                if (not manifest.is_valid or manifest.as_buffer().size != 64
+                        or (data.is_valid and data.as_buffer().size != encoded_length)):
+                    raise ProtocolError("Invalid bounded Blob window encoding")
                 row = tuple(batch.column(i)[0].as_py() for i in range(4))
         if row is None:
             raise ProtocolError("Missing Blob window result")

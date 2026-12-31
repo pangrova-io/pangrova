@@ -65,6 +65,11 @@ public final class TabularExportManifestCodec {
      * This does not verify payload bytes; readers must independently verify each selected object's checksum.
      */
     public static List<GenerationOutput> verifyAndOrder(GenerationManifest manifest, List<GenerationOutput> outputs) {
+        return verifyLayout(manifest, outputs).outputs();
+    }
+
+    /** Freeze the fully checked manifest projection for calculations within this observation. */
+    public static VerifiedLayout verifyLayout(GenerationManifest manifest, List<GenerationOutput> outputs) {
         requireReadableFormat(manifest);
         if (TabularOutputCohortContract.isTrainingArtifact(manifest.artifactId())
                 && (manifest.objectCount() > TabularOutputCohortContract.MAX_MANIFEST_OBJECTS
@@ -81,7 +86,37 @@ public final class TabularExportManifestCodec {
                 || !actual.manifestUri().equals(manifest.manifestUri())) {
             throw new IllegalStateException("Tabular export manifest differs from published metadata");
         }
-        return ordered;
+        return new VerifiedLayout(manifest.rowCount(), ordered);
+    }
+
+    /** Immutable row coordinates; construction always passes through verifyLayout. */
+    public static final class VerifiedLayout {
+        private final long rowCount;
+        private final List<GenerationOutput> outputs;
+
+        private VerifiedLayout(long rowCount, List<GenerationOutput> outputs) {
+            this.rowCount = rowCount;
+            this.outputs = outputs;
+        }
+
+        public List<GenerationOutput> outputs() {
+            return outputs;
+        }
+
+        /** Plan one nonempty data page and its exact local intervals in the same pass. */
+        public RangedPage nonemptyRanges(long start, long stop, long maxBytes, int maxObjects) {
+            requirePageBounds(rowCount, start, stop, maxBytes, maxObjects);
+            if (start == stop) throw new IllegalArgumentException("A data page needs a nonempty interval");
+            var ranges = new ArrayList<ObjectRange>();
+            var page = nonemptyPage(outputs, start, stop, maxBytes, maxObjects, ranges);
+            return new RangedPage(page, ranges);
+        }
+    }
+
+    public record RangedPage(Page page, List<ObjectRange> ranges) {
+        public RangedPage {
+            ranges = List.copyOf(ranges);
+        }
     }
 
     /** Maps a global physical half-open row interval onto immutable, ordered export objects. */
@@ -115,13 +150,17 @@ public final class TabularExportManifestCodec {
     public static Page planPage(GenerationManifest manifest, List<GenerationOutput> outputs,
             long start, long stop, long maxBytes, int maxObjects) {
         List<GenerationOutput> ordered = verifyAndOrder(manifest, outputs);
-        if (start < 0 || start > stop || stop > manifest.rowCount() || maxBytes <= 0 || maxObjects <= 0) {
-            throw new IllegalArgumentException("Training Dataset page bounds or budget are invalid");
-        }
+        requirePageBounds(manifest.rowCount(), start, stop, maxBytes, maxObjects);
         if (start == stop) {
             return schemaPage(ordered, stop, maxBytes);
         }
-        return nonemptyPage(ordered, start, stop, maxBytes, maxObjects);
+        return nonemptyPage(ordered, start, stop, maxBytes, maxObjects, null);
+    }
+
+    private static void requirePageBounds(long rowCount, long start, long stop, long maxBytes, int maxObjects) {
+        if (start < 0 || start > stop || stop > rowCount || maxBytes <= 0 || maxObjects <= 0) {
+            throw new IllegalArgumentException("Training Dataset page bounds or budget are invalid");
+        }
     }
 
     private static Page schemaPage(List<GenerationOutput> ordered, long stop, long maxBytes) {
@@ -133,7 +172,7 @@ public final class TabularExportManifestCodec {
     }
 
     private static Page nonemptyPage(List<GenerationOutput> ordered, long start, long stop,
-            long maxBytes, int maxObjects) {
+            long maxBytes, int maxObjects, List<ObjectRange> ranges) {
         long position = 0;
         long pageStop = start;
         long bytes = 0;
@@ -147,6 +186,9 @@ public final class TabularExportManifestCodec {
                 bytes = Math.addExact(bytes, object.sizeBytes());
                 count++;
                 pageStop = Math.min(stop, end);
+                if (ranges != null) {
+                    ranges.add(new ObjectRange(object, Math.max(start, position) - position, pageStop - position));
+                }
                 if (pageStop == stop) {
                     break;
                 }
