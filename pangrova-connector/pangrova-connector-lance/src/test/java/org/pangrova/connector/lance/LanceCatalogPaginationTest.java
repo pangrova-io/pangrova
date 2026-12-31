@@ -2,6 +2,7 @@ package org.pangrova.connector.lance;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import java.lang.reflect.Proxy;
@@ -29,7 +30,7 @@ class LanceCatalogPaginationTest {
 
         assertThat(new LanceCatalogStore(authority, 2).listSchemas("lance_catalog", "tenant-a"))
                 .containsExactlyElementsOf(expected);
-        assertThat(cursors).containsExactly("", "beta", "delta");
+        assertThat(cursors).containsExactly("", "beta", "gamma");
     }
 
     @Test
@@ -53,7 +54,7 @@ class LanceCatalogPaginationTest {
         assertThat(new LanceCatalogStore(authority, 2).list("lance_catalog", "tenant-a", Optional.of("db")))
                 .containsExactlyElementsOf(expected);
         assertThat(cursors).containsExactly(new SchemaTableName("", ""),
-                new SchemaTableName("db", "beta"), new SchemaTableName("db", "delta"));
+                new SchemaTableName("db", "beta"), new SchemaTableName("db", "gamma"));
     }
 
     @Test
@@ -77,6 +78,9 @@ class LanceCatalogPaginationTest {
                             case "equals" -> proxy == args[0];
                             default -> throw new UnsupportedOperationException(method.getName());
                         };
+                    }
+                    if ("deployment".equals(method.getName())) {
+                        return new SourceCatalogDeployment("lance_catalog", "test-incarnation", 1);
                     }
                     return call.invoke(method.getName(), args);
                 });
