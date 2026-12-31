@@ -485,6 +485,7 @@ pub(super) async fn read_managed_iceberg(
                 ordinary_iceberg_preparation: None,
                 ordinary_native_original: None,
                 materialization_native_original:None,managed_native_slot:None,
+                retained_iceberg_original: value.retained_original.as_deref().map(retained_original_wire).transpose()?,
                 catalog: value.catalog.clone(),
                 catalog_incarnation: value.catalog_incarnation.clone(),
                 catalog_revision: value.catalog_revision,
@@ -507,7 +508,6 @@ pub(super) async fn read_managed_iceberg(
                         schema_json: schema.schema_json.clone(),
                         declaration_sha256: schema.declaration_sha256.to_vec(),
                         authorization_revision: schema.authorization_revision,
-                retained_iceberg_original: value.retained_original.as_deref().map(retained_original_wire).transpose()?,
                         reference_revision: schema.reference_revision.0.to_vec(),
                         schema_revision: schema.schema_revision,
                         publication: schema

@@ -4260,6 +4260,7 @@ file {
     field { name: "ordinary_native_original" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 2 json_name: "ordinaryNativeOriginal" proto3_optional: true }
     field { name: "managed_native_slot" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 3 json_name: "managedNativeSlot" proto3_optional: true }
     field { name: "materialization_native_original" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 4 json_name: "materializationNativeOriginal" proto3_optional: true }
+    field { name: "retained_iceberg_original" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergRetainedOriginal" json_name: "retainedIcebergOriginal" }
     oneof_decl { name: "_ordinary_iceberg_append" }
     oneof_decl { name: "_ordinary_iceberg_preparation" }
     oneof_decl { name: "_ordinary_native_original" }
@@ -4268,7 +4269,6 @@ file {
   }
   message_type {
     name: "ReadManagedIcebergCatalogResponse"
-    field { name: "retained_iceberg_original" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergRetainedOriginal" oneof_index: 0 json_name: "retainedIcebergOriginal" }
     field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergCatalogObservation" oneof_index: 0 json_name: "observation" }
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
     oneof_decl { name: "result" }

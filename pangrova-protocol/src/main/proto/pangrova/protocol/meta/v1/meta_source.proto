@@ -1547,11 +1547,11 @@ message ManagedIcebergCatalogObservation {
   optional bytes ordinary_native_original = 16;
   optional bytes managed_native_slot = 18;
   optional bytes materialization_native_original = 17;
+  ManagedIcebergRetainedOriginal retained_iceberg_original = 20;
 }
 
 message ReadManagedIcebergCatalogResponse {
   oneof result {
-  ManagedIcebergRetainedOriginal retained_iceberg_original = 20;
     ManagedIcebergCatalogObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
   }
