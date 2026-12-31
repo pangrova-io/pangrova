@@ -194,6 +194,12 @@ final class QueryMaterializationFactory {
                         storage, catalog, dependencies.secretResolver(), dependencies.paimonSourceAuthority(),
                         generated, workerSelector(), modelIdentities);
             }
+            if (modelIdentities != null) {
+                return compiler -> TrainingDatasetStatementService.catalogExports(dependencies.dataCatalogStores().features(),
+                        lifecycle, exports, dependencies.accessControl(), compiler, new SnapshotGenerationSplitPlanner(catalog),
+                        storage, catalog, dependencies.secretResolver(), dependencies.paimonSourceAuthority(),
+                        workerSelector(), modelIdentities);
+            }
             return compiler -> TrainingDatasetStatementService.catalogExports(dependencies.dataCatalogStores().features(),
                     lifecycle, exports, dependencies.accessControl(), compiler, new SnapshotGenerationSplitPlanner(catalog),
                     storage, catalog, dependencies.secretResolver(), dependencies.paimonSourceAuthority());

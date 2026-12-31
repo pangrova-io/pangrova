@@ -372,8 +372,29 @@ public final class TrainingDatasetStatementService {
             FeatureExportModelIdentity modelIdentities) {
         return new TrainingDatasetStatementService(catalog,lifecycle,exports,access,compiler,splitPlanner,storage,catalogs,secrets,paimon,
                 Clock.systemUTC(),Optional.of(DurableTabularExportPlanner.GeneratedExportAdmission.dataset(inputs,workers)),
-                modelIdentities == null ? Optional.empty()
-                        : Optional.of(new FeatureExportBindingResolver(workers, modelIdentities)));
+                modelBindings(workers, modelIdentities));
+    }
+
+    /** Dataset export without generated inputs still keeps its exact model identity owner. */
+    public static TrainingDatasetStatementService catalogExports(FeatureCatalogStore catalog,
+            TrainingDatasetLifecycleStore lifecycle, ExportOwner exports, AccessControl access,
+            FeatureSourceCompiler compiler, SnapshotGenerationSplitPlanner splitPlanner,
+            ExportStorage storage, CatalogRegistry catalogs,
+            org.pangrova.security.api.secret.SecretResolver secrets, Optional<PaimonSourceAuthority> paimon,
+            org.pangrova.coordinator.scheduler.placement.WorkerSelector workers,
+            FeatureExportModelIdentity modelIdentities) {
+        return new TrainingDatasetStatementService(catalog, lifecycle, exports, access, compiler,
+                splitPlanner, storage, catalogs, secrets, paimon, Clock.systemUTC(), Optional.empty(),
+                modelBindings(workers, modelIdentities));
+    }
+
+    static Optional<FeatureExportBindingResolver> modelBindings(
+            org.pangrova.coordinator.scheduler.placement.WorkerSelector workers,
+            FeatureExportModelIdentity modelIdentities) {
+        if (modelIdentities == null) {
+            return Optional.empty();
+        }
+        return Optional.of(new FeatureExportBindingResolver(Objects.requireNonNull(workers), modelIdentities));
     }
 
     public static TrainingDatasetStatementService catalogExports(FeatureCatalogStore catalog,

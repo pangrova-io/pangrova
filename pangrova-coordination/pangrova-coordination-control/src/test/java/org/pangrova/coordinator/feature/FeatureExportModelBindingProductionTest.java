@@ -140,6 +140,17 @@ class FeatureExportModelBindingProductionTest {
     }
 
     @Test
+    void datasetFallbackKeepsTheModelOwnerOnlyWhenOneIsInstalled() {
+        var availability = model("catalog.chat", BuiltInCapabilityCatalog.aiTextGenerationPlanRef(), varchar());
+        assertThat(TrainingDatasetStatementService.modelBindings(selector(availability), null)).isEmpty();
+        assertThat(TrainingDatasetStatementService.modelBindings(selector(availability),
+                identity(snapshot(availability, "catalog-incarnation-1")))).isPresent();
+        assertThatThrownBy(() -> TrainingDatasetStatementService.modelBindings(null,
+                identity(snapshot(availability, "catalog-incarnation-1"))))
+                .isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
     void plainExportGraphResolvesNoBindingAndNeverConsultsTheModelRegistry() {
         var graph = graph(List.of(), List.of(), List.of(), plan());
         var resolver = new FeatureExportBindingResolver(selector(
