@@ -488,6 +488,9 @@ public final class CoordinatorBootstrap {
     }
 
     private void requireDedicatedMetaQuery() {
+        if (config.role() != org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.QUERY) {
+            throw new IllegalStateException("Dedicated Meta queries require the QUERY deployment role");
+        }
         if (releasePolicies.realtimeEvents().present() && !config.realtimeEventIoBudget().enabled()) {
             throw new IllegalStateException("Qualified realtime event roles require the event I/O budget");
         }
