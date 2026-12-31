@@ -120,7 +120,6 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-filesystem-s3</artifactId>
-            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -134,7 +133,6 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-generation-codec</artifactId>
-            <scope>runtime</scope>
         </dependency>
 
         <dependency>
@@ -232,7 +230,6 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-materialization-strategies-builtin</artifactId>
-            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -469,7 +466,6 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-security-codec</artifactId>
-            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
