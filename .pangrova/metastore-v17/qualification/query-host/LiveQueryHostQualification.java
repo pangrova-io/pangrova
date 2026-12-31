@@ -410,8 +410,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         var originalDeployment = deployment;
         if (scheduled) {
             deployment = new LiveQueryHostScenario.Deployment(deployment.directory(), deployment.root(),
-                    deployment.coordinator(), deployment.issuer(), deployment.provider(), Optional.empty(),
-                    Optional.empty(), deployment.qualityProvider(), deployment.enroll());
+                    deployment.coordinator(), deployment.issuer(), deployment.provider(), deployment.taskWindow(),
+                    Optional.empty(), Optional.empty(), deployment.qualityProvider(), deployment.enroll());
         }
         var published = process == null || LiveStreamAppend.ENABLED
                 ? LiveMetaQueryHost.verify(configuration(deployment, routes), storage, 0,
@@ -522,7 +522,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 root.scopeId(), root.ownerEpoch(), root.directoryRevision(), root.authorityEpoch(),
                 tls.rootCa(), tls.certificateChain(), tls.privateKey(), tls.peerCertificateSha256());
         var sessions = new MetaSqlSessionSettings(deployment.issuer().certificateChain(), deployment.issuer().privateKey(),
-                deployment.provider().certificateChain(), deployment.provider().privateKey());
+                deployment.provider().certificateChain(), deployment.provider().privateKey(),
+                deployment.taskWindow().certificateChain(), deployment.taskWindow().privateKey());
         var selected = deployment.catalogProvider().isPresent() || deployment.qualityProvider().isPresent()
                 ? LiveCatalogSeed.selectWriter(deployment) : meta.coordinatorIdentity(deployment.directory());
         return new LiveMetaQueryHost.Configuration(deployment.directory(), selected, sessions, routes,

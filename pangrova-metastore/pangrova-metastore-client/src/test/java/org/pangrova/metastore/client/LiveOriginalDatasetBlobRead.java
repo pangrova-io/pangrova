@@ -13,7 +13,7 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 
 /** Independent process fixture for one held Dataset source and one original physical Blob read. */
-record LiveOriginalDatasetBlobRead(MetaClient client,MetaRoute source,MetaRoute execution) {
+record LiveOriginalDatasetBlobRead(MetaClient client,MetaClient taskWindow,MetaRoute source,MetaRoute execution) {
     void observe(DataInputStream in,DataOutputStream out)throws IOException { observe(in,out,false); }
     void observe(DataInputStream in,DataOutputStream out,boolean flight)throws IOException {
         String tenant=in.readUTF(),principal=in.readUTF();
@@ -82,7 +82,7 @@ record LiveOriginalDatasetBlobRead(MetaClient client,MetaRoute source,MetaRoute 
         var read=org.pangrova.protocol.meta.v1.ReadTaskWindowRequest.newBuilder().setRoute(route).setExecutionId(lease.id())
                 .setWindowId(com.google.protobuf.ByteString.copyFromUtf8("dataset-blob-flight/v1")).setWindowAttemptNumber(1)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(end)).build();
-        var answer=MetaClient.unary(client.channel(),method,read,16*1024,budget);require(answer.hasObservation());
+        var answer=MetaClient.unary(taskWindow.channel(),method,read,16*1024,budget);require(answer.hasObservation());
         var v=answer.getObservation();MetaWireCodec.requireLog(v.getApplied());
         ExecutionOwnerClient.requireObserved(v.getObservedAt(),read.getAbsoluteDeadline());
         require(v.getRoute().equals(route) && v.getExecutionId().equals(lease.id()) && v.getWindowId().equals(read.getWindowId())

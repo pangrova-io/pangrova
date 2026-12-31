@@ -69,9 +69,10 @@ final class LiveTaskWindowRecovery {
                 .setMaxTaskWindows(4).setMaxTaskWindowSlots(16).setMaxTaskWindowCredits(64).build();
     }
 
-    static ClosedWindow verify(MetaRoute route, MetaClient coordinator, MetaClient worker,
-            CoordinatorProcessFence owner) throws Exception {
+    static ClosedWindow verify(MetaRoute route, MetaClient coordinator, MetaClient taskWindow,
+            MetaClient worker, CoordinatorProcessFence owner) throws Exception {
         var authority = coordinator.executionOwner(route, owner, 8);
+        var windows = taskWindow.executionOwner(route, owner, 8);
         var acquire = ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8("window-owner"))
                 .setExecutionId(EXECUTION).setAcquireFresh(ExecutionAcquireFresh.newBuilder().setLeaseMillis(60_000));
         var reply = authority.begin(acquire.build(), deadline()).submit();
@@ -81,18 +82,22 @@ final class LiveTaskWindowRecovery {
                 .setOwnerIncarnation(anchor.getOwnerIncarnation()).setFencingToken(anchor.getFencingToken()).build();
         var expected = new ExternalWriteReservation(EXECUTION, WINDOW, 1, anchor.getFencingToken(), ROSTER,
                 0, TASK, 1, ATTEMPT);
-        var recovery = authority.taskWindows();
+        var recovery = windows.taskWindows();
         var operation = ByteString.copyFromUtf8("new-attempt");
         assertInstanceOf(TaskWindowRecovery.Absent.class,
                 recovery.prepare(expected, operation, bytes(3, 16), 1, deadline()));
         recovery.requireUnopened(EXECUTION, WINDOW, 1, deadline());
-        var opening = seed(recovery, route, owner, fence);
-        assertThrows(IllegalStateException.class, () -> recovery.requireUnopened(EXECUTION, WINDOW, 1, deadline()));
-        // A valid Worker certificate and a copied Coordinator fence cannot select a reservation.
+        // The ordinary Coordinator and a valid Worker certificate cannot select a reservation.
+        var coordinatorDenied = assertInstanceOf(TaskWindowRecovery.Unavailable.class,
+                coordinator.executionOwner(route, owner, 8).taskWindows()
+                        .prepare(expected, operation, bytes(3, 16), 1, deadline()));
+        assertEquals(TaskWindowUnavailable.Reason.PERMISSION_DENIED, coordinatorDenied.reason());
         var denied = assertInstanceOf(TaskWindowRecovery.Unavailable.class,
                 worker.executionOwner(route, owner, 8).taskWindows()
                         .prepare(expected, operation, bytes(3, 16), 1, deadline()));
         assertEquals(TaskWindowUnavailable.Reason.PERMISSION_DENIED, denied.reason());
+        var opening = seed(recovery, route, owner, fence);
+        assertThrows(IllegalStateException.class, () -> recovery.requireUnopened(EXECUTION, WINDOW, 1, deadline()));
         var replacement = assertInstanceOf(TaskWindowRecovery.Replacement.class,
                 recovery.prepare(expected, operation, bytes(3, 16), 1, deadline()));
         var delayed = assertInstanceOf(TaskWindowRecovery.Replacement.class,
@@ -113,22 +118,23 @@ final class LiveTaskWindowRecovery {
         var tampered = original.toBuilder().setOperationId(ByteString.copyFromUtf8("changed")).build();
         assertThrows(IllegalArgumentException.class, () -> recovery.resolve(tampered, deadline()));
         verifyDispatch(recovery, original, committed.getReceipt().getReplaced().getNewAttemptId(), fence);
-        return verifyCloseEmpty(authority, opening, fence);
+        return verifyCloseEmpty(authority, windows, opening, fence);
     }
 
     record ClosedWindow(TaskWindowMutationRequest open, TaskWindowMutationReceipt opened,
             TaskWindowMutationRequest close, TaskWindowMutationReceipt closed) {
-        void requirePersisted(ExecutionOwnerClient authority) {
-            var recovery = authority.taskWindows();
+        void requirePersisted(ExecutionOwnerClient authority, ExecutionOwnerClient taskWindowAuthority) {
+            var recovery = taskWindowAuthority.taskWindows();
             assertEquals(opened, recovery.resolve(open, deadline()).getReceipt());
             assertEquals(closed, recovery.resolve(close, deadline()).getReceipt());
             assertTrue(authority.read(EXECUTION, deadline()).getObservation().getOwner().getRetired());
         }
     }
 
-    private static ClosedWindow verifyCloseEmpty(ExecutionOwnerClient authority, TaskWindowMutationRequest template,
+    private static ClosedWindow verifyCloseEmpty(ExecutionOwnerClient authority,
+            ExecutionOwnerClient taskWindowAuthority, TaskWindowMutationRequest template,
             TaskWindowOwnerFence fence) throws IOException {
-        var recovery = authority.taskWindows();
+        var recovery = taskWindowAuthority.taskWindows();
         var draft = template.toBuilder().setWindowId(ByteString.copyFromUtf8("empty-window"))
                 .setOperationId(ByteString.copyFromUtf8("open-empty"))
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline()));

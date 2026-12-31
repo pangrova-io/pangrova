@@ -1956,7 +1956,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         try (var issuer = new SignedOidcIssuer();
                 var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             var config = PangrovaCoordinatorMain.buildBootstrapConfig(PangrovaConfiguration.fromYaml(Map.of(
-                    "metadata.enabled", "false", "tenant.enabled", "true", "security.enabled", "true",
+                    "tenant.enabled", "true", "security.enabled", "true",
                     "security.auth.type", "OAUTH2", "security.auth.properties.issuer-uri", issuer.uri(),
                     "security.auth.properties.audience", "pangrova")));
             var selected = new AtomicReference<CoordinatorMetaRuntime>();
@@ -3064,7 +3064,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .setCatalogState(descriptor.state().name()).setDeploymentUse(descriptor.deploymentUse().name())
                     .addAllAllowedTenants(descriptor.allowedTenants().stream().sorted().toList()).build();
             var config = PangrovaCoordinatorMain.buildBootstrapConfig(PangrovaConfiguration.fromYaml(Map.of(
-                    "metadata.enabled", "false", "tenant.enabled", "true", "security.enabled", "true",
+                    "tenant.enabled", "true", "security.enabled", "true",
                     "security.auth.type", "OAUTH2", "security.auth.properties.issuer-uri", issuer.uri(),
                     "security.auth.properties.audience", "pangrova")));
             var security = SecurityBootstrap.meta(config, () -> fixture.runtime);
@@ -5137,9 +5137,11 @@ final class CoordinatorMetaRuntimeTlsTest {
             clientIdentity = authority.issue("coordinator", "localhost", false);
             issuerIdentity = authority.issue("authentication-issuer", "localhost", false);
             providerIdentity = authority.issue("query-journal-provider", "localhost", false);
+            var taskWindowIdentity = authority.issue("task-window", "localhost", false);
             sqlSessionSettings = new MetaSqlSessionSettings(issuerIdentity.certificateChain(),
                     issuerIdentity.privateKey(), providerIdentity.certificateChain(),
-                    providerIdentity.privateKey());
+                    providerIdentity.privateKey(), taskWindowIdentity.certificateChain(),
+                    taskWindowIdentity.privateKey());
             clientLeaf = ByteString.copyFrom(HexFormat.of().parseHex(
                     fingerprint(clientIdentity.certificateChain())));
             coordinator = new CoordinatorService(clientLeaf);
@@ -5150,7 +5152,8 @@ final class CoordinatorMetaRuntimeTlsTest {
             var roles = new java.util.HashMap<>(Map.of(
                     fingerprint(clientIdentity.certificateChain()), "coordinator",
                     fingerprint(issuerIdentity.certificateChain()), "authentication-issuer",
-                    fingerprint(providerIdentity.certificateChain()), "query-journal-provider"));
+                    fingerprint(providerIdentity.certificateChain()), "query-journal-provider",
+                    fingerprint(taskWindowIdentity.certificateChain()), "task-window"));
             var writer = catalogWriter ? authority.issue("catalog-config-provider", "localhost", false) : null;
             var semantic = definitions ? authority.issue("semantic-definition-provider", "localhost", false) : null;
             if (semantic != null) {
@@ -5177,7 +5180,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             if (writer == null) {
                 selected = settings.coordinatorIdentity(temporary.toRealPath());
             } else {
-                var values = PangrovaCoordinatorMainTest.catalogWriterConfig(authority.root(), clientIdentity,
+                var values = PangrovaCoordinatorMainTest.catalogWriterConfig(authority, clientIdentity,
                         issuerIdentity, providerIdentity, writer, temporary.toRealPath());
                 if (semantic != null) {
                     values.put("meta.client.semantic-definition-provider.certificate-chain",
@@ -5242,7 +5245,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                 case "system/security-source-publication/v1" -> "authentication-issuer".equals(CLIENT_LEAF.get())
                         || "catalog-config-provider".equals(CLIENT_LEAF.get())
                         || "semantic-definition-provider".equals(CLIENT_LEAF.get());
-                case "system/execution-owner/v1" -> "query-journal-provider".equals(CLIENT_LEAF.get());
+                case "system/execution-owner/v1" -> "query-journal-provider".equals(CLIENT_LEAF.get())
+                        || "task-window".equals(CLIENT_LEAF.get());
                 default -> false;
             };
             if (!authorized) {

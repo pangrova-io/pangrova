@@ -18,9 +18,9 @@ public final class LiveMaintenanceElection {
             var location = bucket.location();
             var election = new RustMetaServerWorkerRegistryWatchInteropTest.Election(
                     location.revisionScopeSha256(), location.baseKey(), scenario::verify,
-                    (registry, source, execution, coordinator, first, peer, second, issuer, provider, next) ->
-                            turnover.verify(bucket, registry, source, execution, coordinator, first,
-                                    peer, second, issuer, provider, next)::verify);
+                    (registry, source, execution, coordinator, taskWindow, first, peer, second, issuer, provider,
+                            next) -> turnover.verify(bucket, registry, source, execution, coordinator, taskWindow,
+                                    first, peer, second, issuer, provider, next)::verify);
             RustMetaServerWorkerRegistryWatchInteropTest.qualifyElection(Path.of(args[0]), election);
         }
     }

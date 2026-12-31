@@ -793,7 +793,11 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                 Map.entry("meta.client.query-journal-provider.certificate-chain",
                         deployment.provider().certificateChain().toString()),
                 Map.entry("meta.client.query-journal-provider.private-key",
-                        deployment.provider().privateKey().toString())));
+                        deployment.provider().privateKey().toString()),
+                Map.entry("meta.client.task-window.certificate-chain",
+                        deployment.taskWindow().certificateChain().toString()),
+                Map.entry("meta.client.task-window.private-key",
+                        deployment.taskWindow().privateKey().toString())));
         deployment.catalogProvider().ifPresent(provider -> {
             settings.put("meta.client.catalog-config-provider.certificate-chain", provider.certificateChain().toString());
             settings.put("meta.client.catalog-config-provider.private-key", provider.privateKey().toString());

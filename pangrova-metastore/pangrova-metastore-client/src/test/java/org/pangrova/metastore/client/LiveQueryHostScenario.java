@@ -100,6 +100,7 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
     /** The Coordinator receives only its designated service identities. */
     record Deployment(Path directory, MetaRoute root, MetaClientConfig coordinator,
             TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity provider,
+            TestTlsAuthority.Identity taskWindow,
             Optional<TestTlsAuthority.Identity> catalogProvider,
             Optional<TestTlsAuthority.Identity> semanticProvider,
             Optional<TestTlsAuthority.Identity> qualityProvider,
@@ -121,7 +122,7 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
             replies.writeUTF(client.certificateChain().toString());
             replies.writeUTF(client.privateKey().toString());
             replies.writeUTF(client.peerCertificateSha256());
-            for (var identity : java.util.List.of(issuer(), provider())) {
+            for (var identity : java.util.List.of(issuer(), provider(), taskWindow())) {
                 replies.writeUTF(identity.certificateChain().toString());
                 replies.writeUTF(identity.privateKey().toString());
             }
@@ -133,6 +134,10 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
                     coordinator.tlsServerName(), coordinator.clusterIncarnation(), coordinator.groupId(),
                     coordinator.rootCa(), account.certificateChain(), account.privateKey(),
                     coordinator.peerCertificateSha256()));
+        }
+
+        MetaClient connectTaskWindow() {
+            return connect(taskWindow());
         }
     }
 

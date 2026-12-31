@@ -66,7 +66,7 @@ class TrustedExternalLanceReleaseBootstrapTest {
         assertThat(TrustedExternalLanceRegistration.unavailable().resolve(release)).isEmpty();
         try (var tls = new org.pangrova.testing.testkit.security.TestTlsAuthority(
                 Files.createDirectory(directory.resolve("tls")))) {
-            var settings = PangrovaCoordinatorMainTest.catalogWriterConfig(tls.root(),
+            var settings = PangrovaCoordinatorMainTest.catalogWriterConfig(tls,
                     tls.issue("coordinator", "coordinator.example.test", false),
                     tls.issue("issuer", "issuer.example.test", false),
                     tls.issue("journal", "journal.example.test", false),

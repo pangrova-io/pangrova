@@ -17,7 +17,8 @@ import java.util.HexFormat;
 import java.util.UUID;
 
 /** Export one settled Meta page, preserving each dispatched task, Worker report and physical drain separately. */
-record LiveProcessCompaction(MetaClient client, MetaRoute source, MetaRoute execution, DataOutputStream replies) {
+record LiveProcessCompaction(MetaClient client, MetaClient taskWindow, MetaRoute source, MetaRoute execution,
+        DataOutputStream replies) {
     void page(DataInputStream request) throws IOException {
         var key = new CompactionPageClient.Key(UUID.fromString(request.readUTF()), UUID.fromString(request.readUTF()),
                 request.readLong(), request.readLong());
@@ -47,7 +48,7 @@ record LiveProcessCompaction(MetaClient client, MetaRoute source, MetaRoute exec
             var read = ReadTaskWindowRequest.newBuilder().setRoute(route).setExecutionId(selection.getExecutionId())
                     .setWindowId(group.id()).setWindowAttemptNumber(1)
                     .setAbsoluteDeadline(MetaWireCodec.encodeInstant(end)).build();
-            var answer = MetaClient.unary(client.channel(), method, read, 16 * 1024, workflow);
+            var answer = MetaClient.unary(taskWindow.channel(), method, read, 16 * 1024, workflow);
             if (!answer.hasObservation()) throw new IOException("Missing compaction dispatch");
             var view = answer.getObservation();
             MetaWireCodec.requireLog(view.getApplied());

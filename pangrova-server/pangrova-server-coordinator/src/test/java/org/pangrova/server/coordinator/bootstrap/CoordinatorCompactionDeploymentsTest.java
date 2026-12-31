@@ -142,7 +142,7 @@ class CoordinatorCompactionDeploymentsTest {
     private static PangrovaConfiguration queryHost(TestTlsAuthority tls, Path directory) throws Exception {
         var ready = java.nio.file.Files.createDirectory(directory.resolve("ready")).toRealPath();
         return PangrovaConfiguration.fromYaml(PangrovaCoordinatorMainTest.catalogWriterConfig(
-                tls.root(), tls.issue("coordinator", "localhost", false),
+                tls, tls.issue("coordinator", "localhost", false),
                 tls.issue("issuer", "localhost", false), tls.issue("journal", "localhost", false),
                 tls.issue("writer", "localhost", false), ready));
     }

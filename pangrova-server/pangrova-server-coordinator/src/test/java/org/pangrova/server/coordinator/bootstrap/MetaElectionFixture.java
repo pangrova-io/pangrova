@@ -90,6 +90,7 @@ public final class MetaElectionFixture implements AutoCloseable, DistributedLeas
                 input.readLong(), input.readLong(), input.readLong(), Path.of(input.readUTF()), Path.of(input.readUTF()),
                 Path.of(input.readUTF()), input.readUTF());
         var sql = new MetaSqlSessionSettings(Path.of(input.readUTF()), Path.of(input.readUTF()),
+                Path.of(input.readUTF()), Path.of(input.readUTF()),
                 Path.of(input.readUTF()), Path.of(input.readUTF()));
         return new CoordinatorMetaRuntime(settings.coordinatorIdentity(work), id, incarnation, "127.0.0.1",
                 new WorkerShuffleDeployment("NATIVE", null), sql);

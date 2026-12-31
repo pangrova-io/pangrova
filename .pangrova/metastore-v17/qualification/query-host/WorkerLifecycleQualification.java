@@ -68,7 +68,8 @@ public final class WorkerLifecycleQualification {
                 root.directoryRevision(), root.authorityEpoch(), tls.rootCa(), tls.certificateChain(),
                 tls.privateKey(), tls.peerCertificateSha256());
         var sessions = new MetaSqlSessionSettings(deployment.issuer().certificateChain(), deployment.issuer().privateKey(),
-                deployment.provider().certificateChain(), deployment.provider().privateKey());
+                deployment.provider().certificateChain(), deployment.provider().privateKey(),
+                deployment.taskWindow().certificateChain(), deployment.taskWindow().privateKey());
         return new LiveMetaQueryHost.Configuration(deployment.directory(), meta.coordinatorIdentity(deployment.directory()),
                 sessions, routes, deployment.enroll());
     }

@@ -67,6 +67,7 @@ import org.pangrova.protocol.meta.v1.RootSnapshotTarget;
 import org.pangrova.protocol.meta.v1.RootWorkerScopePolicy;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.StartWorkerList;
+import org.pangrova.protocol.meta.v1.TaskWindowUnavailable;
 import org.pangrova.protocol.meta.v1.WatchWorkersRequest;
 import org.pangrova.protocol.meta.v1.WatchWorkersResponse;
 import org.pangrova.protocol.meta.v1.WorkerLifecycle;
@@ -167,11 +168,16 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
     }
 
     @Test
+    void taskWindowRequiresDedicatedEnrollmentForItsOriginalCoordinatorProcess() throws Exception {
+        qualify(temporary, Optional.empty(), Scenario.TASK_WINDOW);
+    }
+
+    @Test
     void lanceAppendRequiresOriginalAcceptedSourceAndMatchingLiveWorker() throws Exception {
         qualify(temporary, Optional.empty(), Scenario.LANCE_APPEND);
     }
 
-    private enum Scenario { REGISTRY, READ_TASK, WATCH, LANCE_APPEND, SHUFFLE, PLACEMENT }
+    private enum Scenario { REGISTRY, READ_TASK, WATCH, LANCE_APPEND, SHUFFLE, PLACEMENT, TASK_WINDOW }
 
     static void qualifyPlacement(Path directory) throws Exception {
         qualify(directory, Optional.empty(), Scenario.PLACEMENT);
@@ -201,8 +207,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
     @FunctionalInterface
     interface MaintenanceCutover {
         CutoverRestart verify(MetaRoute registry, MetaRoute source, MetaRoute execution, MetaClient coordinator,
-                CoordinatorMembershipSession first, MetaClient peer, CoordinatorMembershipSession second,
-                MetaClient issuer, MetaClient provider, ExecutionAnchor next) throws Exception;
+                MetaClient coordinatorTaskWindow, CoordinatorMembershipSession first, MetaClient peer,
+                CoordinatorMembershipSession second, MetaClient issuer, MetaClient provider,
+                ExecutionAnchor next) throws Exception;
     }
 
     record Election(String scope, String prefix, MaintenanceElection lease, MaintenanceCutover turnover) {}
@@ -266,6 +273,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var journalId = authority.issueForMappedEndpoint("query-journal", "localhost", loopback);
             var coordAId = authority.issueForMappedEndpoint("coord-a", "localhost", loopback);
             var coordBId = authority.issueForMappedEndpoint("coord-b", "localhost", loopback);
+            var coordATaskWindowId = authority.issueForMappedEndpoint("coord-a-task-window", "localhost", loopback);
+            var coordBTaskWindowId = authority.issueForMappedEndpoint("coord-b-task-window", "localhost", loopback);
+            var coordANextTaskWindowId = authority.issueForMappedEndpoint("coord-a-next-task-window", "localhost", loopback);
+            var staleTaskWindowId = workload == Scenario.TASK_WINDOW
+                    ? authority.issueForMappedEndpoint("coord-a-task-window-stale", "localhost", loopback) : null;
             var successor = authority.issueForMappedEndpoint("coord-a-next", "localhost", loopback);
             var alphaId = authority.issueForMappedEndpoint("worker-alpha", "localhost", loopback);
             var betaId = authority.issueForMappedEndpoint("worker-beta", "localhost", loopback);
@@ -281,6 +293,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             byte[] providerLeaf = HexFormat.of().parseHex(providerLeafHex);
             byte[] coordALeaf = HexFormat.of().parseHex(leafSha256Hex(coordAId.certificateChain()));
             byte[] coordBLeaf = HexFormat.of().parseHex(leafSha256Hex(coordBId.certificateChain()));
+            byte[] coordATaskWindowLeaf = HexFormat.of().parseHex(leafSha256Hex(coordATaskWindowId.certificateChain()));
+            byte[] coordBTaskWindowLeaf = HexFormat.of().parseHex(leafSha256Hex(coordBTaskWindowId.certificateChain()));
+            byte[] coordANextTaskWindowLeaf = HexFormat.of().parseHex(
+                    leafSha256Hex(coordANextTaskWindowId.certificateChain()));
+            byte[] staleTaskWindowLeaf = staleTaskWindowId == null ? null
+                    : HexFormat.of().parseHex(leafSha256Hex(staleTaskWindowId.certificateChain()));
             byte[] alphaLeaf = HexFormat.of().parseHex(leafSha256Hex(alphaId.certificateChain()));
             byte[] betaLeaf = HexFormat.of().parseHex(leafSha256Hex(betaId.certificateChain()));
             byte[] gammaLeaf = HexFormat.of().parseHex(leafSha256Hex(gammaId.certificateChain()));
@@ -321,7 +339,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     + "\"certificate_sha256_hex\":\"" + adminLeafHex + "\","
                     + "\"logical_id\":\"admin\",\"process_incarnation\":\"admin-inc\""
                     + "},"
-                    + "\"max_actors\":32,\"max_directory_bytes\":8388608,\"max_scopes\":8,"
+                    + "\"max_actors\":128,\"max_directory_bytes\":8388608,\"max_scopes\":8,"
                     + "\"max_receipt_count\":64,\"max_receipt_bytes\":262144,"
                     + "\"max_group_records\":" + groupRecords + ",\"max_group_bytes\":" + groupBytes + ","
                     + "\"unreleased_max_log_entries\":1024,\"unreleased_max_log_bytes\":536870912,"
@@ -776,8 +794,19 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             List<ByteString> coordScopes = List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE);
             enroll(rootAdmin, actor(coordALeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                     "coordinator-a", "inc-one", null, coordScopes), "enroll-coord-a", deadline(10));
+            enroll(rootAdmin, actor(coordATaskWindowLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
+                    "coordinator-a", "inc-one", null, List.of(executionScope)), "enroll-coord-a-task-window",
+                    deadline(10));
+            if (staleTaskWindowLeaf != null) {
+                enroll(rootAdmin, actor(staleTaskWindowLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
+                        "coordinator-a", "inc-stale", null, List.of(executionScope)),
+                        "enroll-coord-a-task-window-stale", deadline(10));
+            }
             var coordinatorB = enroll(rootAdmin, actor(coordBLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                     "coordinator-b", "inc-two", null, coordScopes), "enroll-coord-b", deadline(10));
+            enroll(rootAdmin, actor(coordBTaskWindowLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
+                    "coordinator-b", "inc-two", null, List.of(executionScope)), "enroll-coord-b-task-window",
+                    deadline(10));
             var issuerLeaf = HexFormat.of().parseHex(leafSha256Hex(issuerId.certificateChain()));
             enroll(rootAdmin, actor(issuerLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER,
                     "issuer", "inc-issuer", null, List.of(SOURCE_SCOPE)), "enroll-issuer", deadline(10));
@@ -854,15 +883,23 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                                 participants.workerId(), identity.getIncarnationId(), identity.getAdmissionDomainId(),
                                 List.of(WORKER_SCOPE)), "enroll-worker-alpha", deadline(10)));
                 var hostId = authority.issueForMappedEndpoint("query-host", "localhost", loopback);
+                var hostTaskWindowId = authority.issueForMappedEndpoint("query-host-task-window", "localhost", loopback);
                 var hostLeaf = HexFormat.of().parseHex(leafSha256Hex(hostId.certificateChain()));
+                var hostTaskWindowLeaf = HexFormat.of().parseHex(
+                        leafSha256Hex(hostTaskWindowId.certificateChain()));
                 var coordinator = new MetaClientConfig("localhost", userPort, "localhost",
                         CLUSTER, GROUP, authority.root(),
                         hostId.certificateChain(), hostId.privateKey(), userLeafHex);
                 var deployment = new LiveQueryHostScenario.Deployment(work, rootRoute, coordinator, issuerId, journalId,
-                        catalogProvider, definition, results, identity -> enroll(enrolled, actor(hostLeaf,
-                                RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
-                                identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
-                                "enroll-dedicated-host", deadline(10)));
+                        hostTaskWindowId, catalogProvider, definition, results, identity -> {
+                            enroll(enrolled, actor(hostLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                    identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                    "enroll-dedicated-host", deadline(10));
+                            enroll(enrolled, actor(hostTaskWindowLeaf,
+                                    RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
+                                    identity.getCoordinatorId(), identity.getIncarnation(), null,
+                                    List.of(executionScope)), "enroll-dedicated-host-task-window", deadline(10));
+                        });
                 if (participants instanceof LiveQueryHostScenario.Fleet<T> enrolledFleet) {
                     var config = catalogProvider.orElseThrow();
                     enrolledFleet.authority().lanceRules((name,original,mask,fields)->{
@@ -895,11 +932,20 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                                             name, id.getIncarnationId(), id.getAdmissionDomainId(),
                                             List.of(WORKER_SCOPE)), suffix, deadline(10))));
                         } else {
+                            var taskWindow = authority.issueForMappedEndpoint(suffix + "-task-window", "localhost", loopback);
+                            var taskWindowLeaf = HexFormat.of().parseHex(
+                                    leafSha256Hex(taskWindow.certificateChain()));
                             enrolledFleet.authority().coordinator(name, new LiveQueryHostScenario.Deployment(
-                                    work, rootRoute, clientConfig, issuerId, journalId, Optional.of(config),
-                                    Optional.empty(), Optional.empty(), id -> enroll(enrolled, actor(leaf,
-                                            RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
-                                            name, id.getIncarnation(), null, coordScopes), suffix, deadline(10))));
+                                    work, rootRoute, clientConfig, issuerId, journalId, taskWindow, Optional.of(config),
+                                    Optional.empty(), Optional.empty(), id -> {
+                                        enroll(enrolled, actor(leaf,
+                                                RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                                name, id.getIncarnation(), null, coordScopes), suffix, deadline(10));
+                                        enroll(enrolled, actor(taskWindowLeaf,
+                                                RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
+                                                name, id.getIncarnation(), null, List.of(executionScope)),
+                                                suffix + "-task-window", deadline(10));
+                                    }));
                         }
                     });
                     clients.forEach(MetaClient::close);
@@ -911,15 +957,24 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     var deployments = new java.util.ArrayList<LiveQueryHostScenario.Deployment>();
                     for (var name : List.of("query-observer", "query-successor")) {
                         var certificate = authority.issueForMappedEndpoint(name, "localhost", loopback);
+                        var taskWindow = authority.issueForMappedEndpoint(name + "-task-window", "localhost", loopback);
                         var digest = HexFormat.of().parseHex(leafSha256Hex(certificate.certificateChain()));
+                        var taskWindowLeaf = HexFormat.of().parseHex(
+                                leafSha256Hex(taskWindow.certificateChain()));
                         var clientConfig = new MetaClientConfig("localhost", userPort, "localhost", CLUSTER, GROUP,
                                 authority.root(), certificate.certificateChain(), certificate.privateKey(), userLeafHex);
                         deployments.add(new LiveQueryHostScenario.Deployment(work, rootRoute, clientConfig,
-                                issuerId, journalId, catalogProvider, definition, results,
-                                identity -> enroll(enrolled, actor(digest,
-                                        RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
-                                        identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
-                                        "enroll-" + name, deadline(10))));
+                                issuerId, journalId, taskWindow, catalogProvider, definition, results,
+                                identity -> {
+                                    enroll(enrolled, actor(digest,
+                                            RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                            identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                            "enroll-" + name, deadline(10));
+                                    enroll(enrolled, actor(taskWindowLeaf,
+                                            RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
+                                            identity.getCoordinatorId(), identity.getIncarnation(), null,
+                                            List.of(executionScope)), "enroll-" + name + "-task-window", deadline(10));
+                                }));
                     }
                     trial.verify().run(deployment, deployments.get(0), deployments.get(1));
                     clients.forEach(MetaClient::close);
@@ -929,14 +984,24 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 }
                 if (participants instanceof LiveQueryHostScenario.Peers<T> peers) {
                     var ingress = authority.issueForMappedEndpoint("query-ingress", "localhost", loopback);
+                    var ingressTaskWindow = authority.issueForMappedEndpoint("query-ingress-task-window",
+                            "localhost", loopback);
                     var leaf = HexFormat.of().parseHex(leafSha256Hex(ingress.certificateChain()));
+                    var ingressTaskWindowLeaf = HexFormat.of().parseHex(
+                            leafSha256Hex(ingressTaskWindow.certificateChain()));
                     var peer = new MetaClientConfig("localhost", userPort, "localhost", CLUSTER, GROUP,
                             authority.root(), ingress.certificateChain(), ingress.privateKey(), userLeafHex);
                     peers.verify().run(deployment, new LiveQueryHostScenario.Deployment(work, rootRoute, peer,
-                            issuerId, journalId, catalogProvider, definition, results,
-                            identity -> enroll(enrolled, actor(leaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
-                                    identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
-                                    "enroll-query-ingress", deadline(10))), coordRoute);
+                            issuerId, journalId, ingressTaskWindow, catalogProvider, definition, results,
+                            identity -> {
+                                enroll(enrolled, actor(leaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                        identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                        "enroll-query-ingress", deadline(10));
+                                enroll(enrolled, actor(ingressTaskWindowLeaf,
+                                        RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
+                                        identity.getCoordinatorId(), identity.getIncarnation(), null,
+                                        List.of(executionScope)), "enroll-query-ingress-task-window", deadline(10));
+                            }), coordRoute);
                     clients.forEach(MetaClient::close);
                     clients.clear();
                     server.stopGracefully();
@@ -975,7 +1040,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     }
 
                     var readerId = authority.issueForMappedEndpoint("query-reader", "localhost", loopback);
+                    var readerTaskWindow = authority.issueForMappedEndpoint("query-reader-task-window",
+                            "localhost", loopback);
                     var readerLeaf = HexFormat.of().parseHex(leafSha256Hex(readerId.certificateChain()));
+                    var readerTaskWindowLeaf = HexFormat.of().parseHex(
+                            leafSha256Hex(readerTaskWindow.certificateChain()));
                     assertFalse(java.util.Arrays.equals(hostLeaf, readerLeaf));
                     var reader = new MetaClientConfig("localhost", userPort, "localhost",
                             CLUSTER, GROUP, authority.root(),
@@ -983,11 +1052,17 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     var admin = client(clients, authority, adminId, userPort, userLeafHex)
                             .rootRecoveryAuthority(rootRoute, adminRev);
                     live.history().verify(new LiveQueryHostScenario.Deployment(work, rootRoute, reader, issuerId, journalId,
-                            Optional.empty(), Optional.empty(), Optional.empty(),
-                            identity -> enroll(admin, actor(readerLeaf,
-                                    RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
-                                    identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
-                                    "enroll-history-reader", deadline(10))), original.journal());
+                            readerTaskWindow, Optional.empty(), Optional.empty(), Optional.empty(),
+                            identity -> {
+                                enroll(admin, actor(readerLeaf,
+                                        RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                        identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                        "enroll-history-reader", deadline(10));
+                                enroll(admin, actor(readerTaskWindowLeaf,
+                                        RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
+                                        identity.getCoordinatorId(), identity.getIncarnation(), null,
+                                        List.of(executionScope)), "enroll-history-reader-task-window", deadline(10));
+                            }), original.journal());
                 }
                 // The reader and Worker have exited. Close the remaining seed, observer and
                 // enrollment channels before terminating the last owner of the authority.
@@ -998,11 +1073,18 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 if (postPublication.isPresent()) {
                     restarted = restartRegistryServer(binary, configPath, processes, restarted);
                     var postId = authority.issueForMappedEndpoint("post-publication", "localhost", loopback);
+                    var postTaskWindow = authority.issueForMappedEndpoint("post-publication-task-window",
+                            "localhost", loopback);
                     var leaf = HexFormat.of().parseHex(leafSha256Hex(postId.certificateChain()));
+                    var postTaskWindowLeaf = HexFormat.of().parseHex(
+                            leafSha256Hex(postTaskWindow.certificateChain()));
                     var admin = client(clients, authority, adminId, userPort, userLeafHex)
                             .rootRecoveryAuthority(rootRoute, adminRev);
                     var reader = enroll(admin, actor(leaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                             "publication-reader", "inc-read", null, coordScopes), "enroll-publication", deadline(10));
+                    enroll(admin, actor(postTaskWindowLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
+                            "publication-reader", "inc-read", null, List.of(executionScope)),
+                            "enroll-publication-task-window", deadline(10));
                     var verifier = client(clients, authority, postId, userPort, userLeafHex);
                     var registration = coordinatorRegistration("publication-reader", "inc-read");
                     var session = verifier.coordinatorMembership(coordRoute, registration, Duration.ofSeconds(180));
@@ -1018,6 +1100,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             // 7. Ready Coordinators require real catalog baseline read + MarkReady; Workers Register -> MarkReady.
             MetaClient coordAClient = client(clients, authority, coordAId, userPort, userLeafHex);
             MetaClient coordBClient = client(clients, authority, coordBId, userPort, userLeafHex);
+            MetaClient coordATaskWindowClient = client(clients, authority, coordATaskWindowId, userPort, userLeafHex);
+            MetaClient coordBTaskWindowClient = client(clients, authority, coordBTaskWindowId, userPort, userLeafHex);
             MetaClient alphaClient = client(clients, authority, alphaId, userPort, userLeafHex);
             MetaClient betaClient = client(clients, authority, betaId, userPort, userLeafHex);
             MetaClient gammaClient = client(clients, authority, gammaId, userPort, userLeafHex);
@@ -1037,6 +1121,33 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var journalClient = client(clients, authority, journalId, userPort, userLeafHex);
             LiveJournalQualification.requireReleasedProvider(execution, journalClient, journalLeaf, adminFinal);
             Duration hardLease = Duration.ofSeconds(180);
+            if (workload == Scenario.TASK_WINDOW) {
+                var fence = coordSessionA.expectedPrivatePeerFence();
+                LiveTaskWindowRecovery.verify(execution, coordAClient, coordATaskWindowClient, alphaClient, fence);
+                var probe = new org.pangrova.metastore.client.task.ExternalWriteReservation(
+                        "interop-task-window-auth", ByteString.copyFromUtf8("identity-window"), 1, 1L,
+                        ByteString.copyFrom(fill(31)), 0, "identity-task", 1,
+                        ByteString.copyFrom(fill(32)).substring(0, 16));
+                var allowed = coordATaskWindowClient.executionOwner(execution, fence, 8).taskWindows()
+                        .prepare(probe, ByteString.copyFromUtf8("identity-probe"),
+                                ByteString.copyFrom(fill(33)).substring(0, 16), 1, deadline(5));
+                assertInstanceOf(TaskWindowRecovery.Absent.class, allowed, allowed::toString);
+                var ordinary = coordAClient.executionOwner(execution, fence, 8).taskWindows()
+                        .prepare(probe, ByteString.copyFromUtf8("identity-probe"),
+                                ByteString.copyFrom(fill(33)).substring(0, 16), 1, deadline(5));
+                assertEquals(TaskWindowUnavailable.Reason.PERMISSION_DENIED,
+                        assertInstanceOf(TaskWindowRecovery.Unavailable.class, ordinary, ordinary::toString).reason());
+                var stale = client(clients, authority, staleTaskWindowId, userPort, userLeafHex)
+                        .executionOwner(execution, fence, 8).taskWindows()
+                        .prepare(probe, ByteString.copyFromUtf8("identity-probe"),
+                                ByteString.copyFrom(fill(33)).substring(0, 16), 1, deadline(5));
+                assertEquals(TaskWindowUnavailable.Reason.PERMISSION_DENIED,
+                        assertInstanceOf(TaskWindowRecovery.Unavailable.class, stale, stale::toString).reason());
+                clients.forEach(MetaClient::close);
+                clients.clear();
+                server.stopGracefully();
+                return;
+            }
             if (workload == Scenario.LANCE_APPEND) {
                 // Original writes require a Ready worker advertising the TLS copy endpoint.
                 var writer = workerRegistration("worker-alpha", DOMAIN, alphaInc, inventory)
@@ -1141,8 +1252,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         executionSpec.getExecutionOwner().getJournalProvider(), sourceRoute, execution,
                         coordAClient, coordSessionA, issuerClient, journalClient);
                 var pending = election.orElseThrow().turnover().verify(coordRoute, sourceRoute, execution,
-                        coordAClient, coordSessionA, coordBClient, coordSessionB, issuerClient, journalClient,
-                        closed.scheduled().next());
+                        coordAClient, coordATaskWindowClient, coordSessionA, coordBClient, coordSessionB,
+                        issuerClient, journalClient, closed.scheduled().next());
                 try (var beforeStop = watchReader(coordBClient, workerRoute)) {
                     assertEquals(finalRoster.members(), beforeStop.resync(deadline(10)).members());
                     for (var active : clients) active.close();
@@ -1188,8 +1299,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                                 coordSessionA.expectedPrivatePeerFence(), workerRoute, beta, betaLeaf, alphaLeaf,
                                 () -> revokeActor(revoker, enrolledBeta, "revoke-worker-beta")), coordinatorTls);
                 LiveQueryJournal.verify(work, executionSpec.getExecutionOwner().getJournalProvider(),
-                        sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient,
-                        Optional.of(task));
+                        sourceRoute, execution, coordAClient, coordATaskWindowClient, coordSessionA,
+                        issuerClient, journalClient, Optional.of(task));
                 LiveCurrentAnchor.verify(execution, coordAClient, alphaClient,
                         coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
                         coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8));
@@ -1206,7 +1317,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
                         coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8));
                 var journal = LiveQueryJournal.verify(work, executionSpec.getExecutionOwner().getJournalProvider(),
-                        sourceRoute, execution, coordAClient, coordSessionA, issuerClient, journalClient, Optional.empty());
+                        sourceRoute, execution, coordAClient, coordATaskWindowClient, coordSessionA,
+                        issuerClient, journalClient, Optional.empty());
                 // A successful retirement must release the only tenant-a slot to the next query.
                 LiveTenantCapacity.verify(
                         coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
@@ -1214,8 +1326,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         coordinatorTls, execution);
                 // Keep the original window probe before Worker registration. Its execution is independent
                 // of the journal and catalog scenarios and uses the same Ready Coordinator and raw Worker TLS.
-                var window = LiveTaskWindowRecovery.verify(execution, coordAClient, alphaClient,
-                        coordSessionA.expectedPrivatePeerFence());
+                var window = LiveTaskWindowRecovery.verify(execution, coordAClient, coordATaskWindowClient,
+                        alphaClient, coordSessionA.expectedPrivatePeerFence());
                 var lease = Duration.ofSeconds(180);
                 var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, lease,
                         inventory, true);
@@ -1259,13 +1371,16 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 var adminAfter = client(clients, authority, adminId, userPort, userLeafHex);
                 requireRestartedRoles(adminAfter.rootRecoveryAuthority(rootRoute, adminRev), workerRoute, checkpoint);
                 var coordAfter = client(clients, authority, coordAId, userPort, userLeafHex);
+                var taskWindowAfter = client(clients, authority, coordATaskWindowId, userPort, userLeafHex);
                 var issuerAfter = client(clients, authority, issuerId, userPort, userLeafHex);
                 var journalAfter = client(clients, authority, journalId, userPort, userLeafHex);
                 journal.requirePersisted(coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
                         issuerAfter, journalAfter);
                 LiveTenantCapacity.requirePersisted(
                         coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
-                window.requirePersisted(coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
+                window.requirePersisted(
+                        coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
+                        taskWindowAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
                 maintenance.requirePersisted(
                         coordAfter.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8));
                 restarted.stopGracefully();
@@ -1550,6 +1665,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     actor(successorLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                             replacement.getIdentity().getCoordinatorId(), replacement.getIdentity().getIncarnation(),
                             null, coordScopes), "enroll-coord-a-next", deadline(10));
+            enroll(adminAfter.rootRecoveryAuthority(rootRoute, adminRev),
+                    actor(coordANextTaskWindowLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
+                            replacement.getIdentity().getCoordinatorId(), replacement.getIdentity().getIncarnation(),
+                            null, List.of(executionScope)), "enroll-coord-a-next-task-window", deadline(10));
             var next = client(clients, authority, successor, userPort, userLeafHex);
             verifyCoordinatorReplacement(coordAfter, next, coordRoute, sourceRoute, previous, replacement,
                     tenantMembership);

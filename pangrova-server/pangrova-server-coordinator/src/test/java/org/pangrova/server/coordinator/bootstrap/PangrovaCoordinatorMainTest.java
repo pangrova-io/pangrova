@@ -256,12 +256,21 @@ class PangrovaCoordinatorMainTest {
             var coordinator = tls.issue("coordinator", "coordinator.example.test", false);
             var issuer = tls.issue("issuer", "issuer.example.test", false);
             var journal = tls.issue("journal", "journal.example.test", false);
+            var taskWindow = tls.issue("task-window", "coordinator.example.test", false);
             var ready = Files.createDirectory(directory.resolve("ready")).toRealPath();
-            var settings = metaConfig(tls.root(), coordinator, issuer, journal, ready);
+            var settings = metaConfig(tls.root(), coordinator, issuer, journal, taskWindow, ready);
             var missingIssuer = new HashMap<>(settings);
             missingIssuer.remove("meta.client.authentication-issuer.private-key");
             assertThatThrownBy(() -> configured(missingIssuer))
                     .hasMessageContaining("meta.client.authentication-issuer.private-key");
+            var missingTaskWindow = new HashMap<>(settings);
+            missingTaskWindow.remove("meta.client.task-window.private-key");
+            assertThatThrownBy(() -> configured(missingTaskWindow))
+                    .hasMessageContaining("meta.client.task-window.private-key");
+            var sharedTaskWindow = new HashMap<>(settings);
+            sharedTaskWindow.put("meta.client.task-window.certificate-chain",
+                    coordinator.certificateChain().toString());
+            assertThatThrownBy(() -> configured(sharedTaskWindow)).hasMessageContaining("public key is shared");
             var missingJournalRoute = new HashMap<>(settings);
             missingJournalRoute.remove("meta.query-journal-provider.storage.provider");
             assertThatThrownBy(() -> configured(missingJournalRoute))
@@ -304,9 +313,11 @@ class PangrovaCoordinatorMainTest {
             throws Exception {
         try (var tls = new TestTlsAuthority(directory)) {
             var coordinator = tls.issue("coordinator", "coordinator.example.test", false);
+            var taskWindow = tls.issue("task-window", "coordinator.example.test", false);
             var ready = Files.createDirectory(directory.resolve("worker-ready")).toRealPath();
             var alias = Files.createSymbolicLink(directory.resolve("alias"), ready);
-            var values = new HashMap<>(metaConfig(tls.root(), coordinator, coordinator, coordinator, ready));
+            var values = new HashMap<>(metaConfig(tls.root(), coordinator, coordinator, coordinator,
+                    taskWindow, ready));
             values.put("meta.client.worker.enrollment-ready-directory", ready.toString());
             values.remove(READY);
             assertThatThrownBy(() -> configured(values)).isInstanceOf(IllegalArgumentException.class)
@@ -331,8 +342,10 @@ class PangrovaCoordinatorMainTest {
             var issuer = tls.issue("issuer", "localhost", false);
             var journal = tls.issue("journal", "localhost", false);
             var writer = tls.issue("writer", "localhost", false);
+            var taskWindow = tls.issue("task-window", "localhost", false);
             var ready = Files.createDirectory(directory.resolve("ready")).toRealPath();
-            var settings = catalogWriterConfig(tls.root(), coordinator, issuer, journal, writer, ready);
+            var settings = catalogWriterConfig(tls.root(), coordinator, issuer, journal, taskWindow,
+                    writer, ready);
             var selected = MetaDeploymentSettings.selectCoordinator(PangrovaConfiguration.fromYaml(settings))
                     .orElseThrow().catalogConfigProvider().orElseThrow();
             assertThat(selected.certificateChain()).isEqualTo(writer.certificateChain());
@@ -365,7 +378,7 @@ class PangrovaCoordinatorMainTest {
                 assertThatThrownBy(() -> configured(incomplete)).isInstanceOf(IllegalArgumentException.class)
                         .hasMessageContaining(absent);
             }
-            for (var other : List.of(coordinator, issuer, journal)) {
+            for (var other : List.of(coordinator, issuer, journal, taskWindow)) {
                 var reused = new HashMap<>(settings);
                 Path copied = Files.createTempFile(directory, "copied", ".pem");
                 Files.write(copied, Files.readAllBytes(other.certificateChain()));
@@ -401,7 +414,8 @@ class PangrovaCoordinatorMainTest {
             var catalog = tls.issue("catalog", "localhost", false);
             var writer = tls.issue(quality ? "results" : "semantic", "localhost", false);
             var worker = tls.issue("worker", "localhost", false);
-            var settings = catalogWriterConfig(tls.root(), coordinator, issuer, journal, catalog,
+            var taskWindow = tls.issue("task-window", "localhost", false);
+            var settings = catalogWriterConfig(tls.root(), coordinator, issuer, journal, taskWindow, catalog,
                     Files.createDirectory(directory.resolve("ready")).toRealPath());
             settings.put(chain, writer.certificateChain().toString());
             settings.put(key, writer.privateKey().toString());
@@ -428,7 +442,7 @@ class PangrovaCoordinatorMainTest {
             }
             assertThat(selection.certificateChain()).isEqualTo(writer.certificateChain());
             assertThat(selection.toString()).doesNotContain(writer.privateKey().toString());
-            for (var other : List.of(coordinator, issuer, journal, catalog, worker)) {
+            for (var other : List.of(coordinator, issuer, journal, catalog, worker, taskWindow)) {
                 var conflict = new HashMap<>(settings);
                 conflict.put(chain, other.certificateChain().toString());
                 assertThatThrownBy(() -> configured(conflict)).hasMessageContaining("public key is shared");
@@ -466,10 +480,17 @@ class PangrovaCoordinatorMainTest {
         }
     }
 
+    static Map<String, String> catalogWriterConfig(TestTlsAuthority tls, TestTlsAuthority.Identity coordinator,
+            TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity journal,
+            TestTlsAuthority.Identity writer, Path ready) throws Exception {
+        return catalogWriterConfig(tls.root(), coordinator, issuer, journal,
+                tls.issue("catalog-task-window", "localhost", false), writer, ready);
+    }
+
     static Map<String, String> catalogWriterConfig(Path ca, TestTlsAuthority.Identity coordinator,
             TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity journal,
-            TestTlsAuthority.Identity writer, Path ready) {
-        var base = metaConfig(ca, coordinator, issuer, journal, ready);
+            TestTlsAuthority.Identity taskWindow, TestTlsAuthority.Identity writer, Path ready) {
+        var base = metaConfig(ca, coordinator, issuer, journal, taskWindow, ready);
         var settings = new HashMap<>(base);
         settings.put("coordinator.role", "QUERY");
         settings.put("meta.client.catalog-config-provider.certificate-chain", writer.certificateChain().toString());
@@ -494,7 +515,8 @@ class PangrovaCoordinatorMainTest {
     }
 
     private static Map<String, String> metaConfig(Path ca, TestTlsAuthority.Identity coordinator,
-            TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity journal, Path ready) {
+            TestTlsAuthority.Identity issuer, TestTlsAuthority.Identity journal,
+            TestTlsAuthority.Identity taskWindow, Path ready) {
         return Map.ofEntries(
                 Map.entry("meta.client.host", "127.0.0.1"),
                 Map.entry("meta.client.tls-server-name", "localhost"),
@@ -514,6 +536,8 @@ class PangrovaCoordinatorMainTest {
                 Map.entry("meta.client.authentication-issuer.private-key", issuer.privateKey().toString()),
                 Map.entry("meta.client.query-journal-provider.certificate-chain", journal.certificateChain().toString()),
                 Map.entry("meta.client.query-journal-provider.private-key", journal.privateKey().toString()),
+                Map.entry("meta.client.task-window.certificate-chain", taskWindow.certificateChain().toString()),
+                Map.entry("meta.client.task-window.private-key", taskWindow.privateKey().toString()),
                 Map.entry("meta.query-journal-provider.storage.provider", "S3"),
                 Map.entry("meta.query-journal-provider.storage.scope-name", "query-journal"),
                 Map.entry("meta.query-journal-provider.storage.root-uri", "s3://bucket/private/query-journal"),

@@ -132,7 +132,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
     }
 
     public Pending verify(VersionedTestBucket bucket, MetaRoute registry, MetaRoute source, MetaRoute execution,
-            MetaClient coordinator, CoordinatorMembershipSession first, MetaClient peer,
+            MetaClient coordinator, MetaClient taskWindow, CoordinatorMembershipSession first, MetaClient peer,
             CoordinatorMembershipSession second, MetaClient issuer, MetaClient provider,
             ExecutionAnchor anchor) throws Exception {
         var fence = first.expectedPrivatePeerFence();
@@ -149,8 +149,9 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
                 first::requireConfirmedReady);
         var anchors = new MetaExecutionAnchorStore(budget -> authority, 8,
                 new ProcessIncarnationStore.Identity(UUID.randomUUID().toString(), identity.getIncarnation()));
+        var taskWindowRecovery = route.on(taskWindow).executionOwner(fence, 8).taskWindows();
         checkTableMaintenance(bucket, anchors, execution.authorityEpoch(), authority, new MetaExecutionAnchorStore.Authority(
-                other, secondFence, Optional.of(second), second::requireConfirmedReady));
+                other, secondFence, Optional.of(second), second::requireConfirmedReady), taskWindowRecovery);
         var member = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(registry))
                 .coordinatorMembershipClient(identity);
         var process = new MetaQueryOwner() {
@@ -391,7 +392,8 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
 
     private static void checkTableMaintenance(VersionedTestBucket bucket, MetaExecutionAnchorStore anchors,
             long controlEpoch, MetaExecutionAnchorStore.Authority first,
-            MetaExecutionAnchorStore.Authority second) throws Exception {
+            MetaExecutionAnchorStore.Authority second,
+            org.pangrova.metastore.client.TaskWindowRecovery taskWindowRecovery) throws Exception {
         var primary = MetaLeadershipLease.tables(budget -> first);
         var peer = MetaLeadershipLease.tables(budget -> second);
         var table = UUID.randomUUID();
@@ -428,7 +430,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
         assertFalse(primary.release(key, rival, lease.epoch()));
         assertTrue(peer.tryAcquire(key, successor, duration).isEmpty());
         assertTrue(primary.tryRenew(key, holder, lease.epoch(), duration));
-        var recovery = first.client().taskWindows();
+        var recovery = taskWindowRecovery;
         var slot = recovery.readOutput(ReadTaskWindow.Source.compaction(new CompactionWindow(table, run,
                 lease.epoch(), 0, 0)), seal, roster, digest, Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
         var opened = slot.open(ByteString.copyFromUtf8("group-open"), MetaCallDeadline.absoluteAfter(LIMIT));

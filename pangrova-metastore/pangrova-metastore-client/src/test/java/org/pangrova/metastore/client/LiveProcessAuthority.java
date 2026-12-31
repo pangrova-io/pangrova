@@ -206,10 +206,13 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 }
                 case 60 -> paimon();
                 case 61 -> {
-                    var enrolled = coordinators.get(requests.readUTF());
-                    if (enrolled == null) throw new IOException("Missing compaction observer");
-                    try (var client = new MetaClient(enrolled)) {
-                        new LiveProcessCompaction(client, source, execution, replies).page(requests);
+                    var name = requests.readUTF();
+                    var enrolled = coordinators.get(name);
+                    var deployment = deployments.get(name);
+                    if (enrolled == null || deployment == null) throw new IOException("Missing compaction observer");
+                    try (var client = new MetaClient(enrolled);
+                            var taskWindow = deployment.connectTaskWindow()) {
+                        new LiveProcessCompaction(client, taskWindow, source, execution, replies).page(requests);
                     }
                 }
                 case 5 -> catalog(false);
@@ -225,10 +228,14 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                         .observe(requests, replies);
                 case 44 -> datasetEvidence();
                 case 84, 90 -> {
-                    var enrolled=coordinators.get(requests.readUTF());
-                    if(enrolled==null)throw new IOException("Missing original Dataset query observer");
-                    try(var client=new MetaClient(enrolled)) {
-                        new LiveOriginalDatasetBlobRead(client,source,execution).observe(requests,replies,command==90);
+                    var name=requests.readUTF();
+                    var enrolled=coordinators.get(name);
+                    var deployment=deployments.get(name);
+                    if(enrolled==null || deployment==null)throw new IOException("Missing original Dataset query observer");
+                    try(var client=new MetaClient(enrolled);
+                            var taskWindow=deployment.connectTaskWindow()) {
+                        new LiveOriginalDatasetBlobRead(client,taskWindow,source,execution)
+                                .observe(requests,replies,command==90);
                     }
                 }
                 case 70, 73 -> datasetPhysicalOriginal(command == 73);

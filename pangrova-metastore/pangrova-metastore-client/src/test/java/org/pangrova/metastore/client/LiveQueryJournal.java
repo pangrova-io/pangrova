@@ -68,14 +68,17 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
     private static final String RAW = hash("SELECT 1");
 
     static LiveQueryJournal verify(Path work, RootQueryJournalProviderPolicy policy, MetaRoute source,
-            MetaRoute execution, MetaClient coordinator, CoordinatorMembershipSession membership,
-            MetaClient issuer, MetaClient provider, Optional<LiveReadTask> readTask) throws IOException {
+            MetaRoute execution, MetaClient coordinator, MetaClient taskWindow,
+            CoordinatorMembershipSession membership, MetaClient issuer, MetaClient provider,
+            Optional<LiveReadTask> readTask) throws IOException {
         var objects = new LocalJournalObjects(work, policy);
-        var owners = coordinator.executionOwner(execution, membership.expectedPrivatePeerFence(), 8);
+        var fence = membership.expectedPrivatePeerFence();
+        var owners = coordinator.executionOwner(execution, fence, 8);
+        var windows = taskWindow.executionOwner(execution, fence, 8).taskWindows();
         var transfer = new LiveJournalTransfer(execution, coordinator, provider, objects);
         var sessions = issuer.sourceIssuerAuthority(source);
         var publisher = new Publisher(source, sessions, issuer.queryJournalAuthority(execution),
-                membership, owners, transfer, readTask, work);
+                membership, owners, windows, transfer, readTask, work);
 
         var first = publisher.begin(QUERY);
         var identity = sessions.requireIssuerActor(SUBJECT, first.actor(), first.workflow());
@@ -237,8 +240,13 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
     private record Attempt(Instant deadline, MetaCallDeadline workflow, DdlOwner owner, VerifiedCurrentActor actor) {}
 
     private record Publisher(MetaRoute source, SourceIssuerAuthorityClient issuer, QueryJournalAuthorityClient reader,
-            CoordinatorMembershipSession membership, ExecutionOwnerClient owners, LiveJournalTransfer transfer,
-            Optional<LiveReadTask> readTask, Path directory) {
+            CoordinatorMembershipSession membership, ExecutionOwnerClient owners, TaskWindowRecovery windows,
+            LiveJournalTransfer transfer, Optional<LiveReadTask> readTask, Path directory) {
+        Publisher(MetaRoute source, SourceIssuerAuthorityClient issuer, QueryJournalAuthorityClient reader,
+                CoordinatorMembershipSession membership, ExecutionOwnerClient owners, LiveJournalTransfer transfer,
+                Optional<LiveReadTask> readTask, Path directory) {
+            this(source, issuer, reader, membership, owners, null, transfer, readTask, directory);
+        }
         Attempt begin(String id) {
             var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
             var workflow = MetaCallDeadline.start(deadline, LIMIT);
@@ -308,7 +316,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
                 var task = readTask.orElseThrow();
                 var current = task.approval(fields, deadline, REVOKED.equals(query.query()));
                 current.requireDenied();
-                var window = LiveReadWindow.open(directory, owners.taskWindows(), current, deadline);
+                var window = LiveReadWindow.open(directory, java.util.Objects.requireNonNull(windows), current, deadline);
                 switch (query.query()) {
                     case QUERY -> current.requireDenied();
                     case ORDINARY -> task.verifyOpen(source, fields, deadline, current);

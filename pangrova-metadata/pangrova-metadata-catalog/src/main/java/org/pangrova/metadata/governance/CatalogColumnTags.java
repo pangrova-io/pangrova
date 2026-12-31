@@ -12,15 +12,25 @@ import java.util.Map;
 /** Resolves the authenticated column and its table identity before invoking the durable tag binding. */
 public final class CatalogColumnTags {
     private final CatalogRegistry catalogRegistry;
-    private final ColumnTagAuthority tagOperations;
+    private volatile ColumnTagAuthority tagOperations;
 
     public CatalogColumnTags(CatalogRegistry catalogs) {
         catalogRegistry = catalogs;
-        tagOperations = new ColumnTagAuthority(catalogs.tableGovernance());
+    }
+
+    private ColumnTagAuthority tagOperations() {
+        var selected = tagOperations;
+        if (selected != null) return selected;
+        synchronized (this) {
+            if (tagOperations == null) {
+                tagOperations = new ColumnTagAuthority(catalogRegistry.tableGovernance());
+            }
+            return tagOperations;
+        }
     }
 
     public ColumnTagService columnTagEvents() {
-        return tagOperations.events();
+        return tagOperations().events();
     }
 
     /**
