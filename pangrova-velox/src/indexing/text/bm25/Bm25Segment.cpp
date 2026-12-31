@@ -287,11 +287,13 @@ void visitUniqueQueryTerms(const std::vector<std::string>& tokens,
   }
 }
 
-std::pair<double, double> corpusTermWeight(
+std::pair<uint64_t, double> corpusTermWeight(
     const Bm25CorpusStats& corpus, const std::string& term) {
-  const double df = corpus.documentFrequency(term);
+  const uint64_t df = corpus.documentFrequency(term);
+  // The validated complement can be small even when both counts exceed 2^53.
+  const uint64_t missing = corpus.documentCount() - df;
   const double idf = std::log1p(
-      (corpus.documentCount() - df + 0.5) / (df + 0.5));
+      (static_cast<double>(missing) + 0.5) / (static_cast<double>(df) + 0.5));
   return {df, idf};
 }
 

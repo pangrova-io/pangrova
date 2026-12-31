@@ -240,6 +240,36 @@ TEST(Bm25SegmentTest, RoundTripsAndRanksByCorpusStatistics) {
   EXPECT_EQ(segment.residentBytes(), resident);
 }
 
+TEST(Bm25SegmentTest, PreservesRareTermRankForLargeCorpusCounts) {
+  // Corpus statistics are merged uint64 counts, not double approximations.
+  // Both frequencies round to the same double; the missing document counts differ.
+  constexpr uint64_t documents = uint64_t{1} << 55;
+  TestFile segment_file, stats_file;
+  Bm25SegmentBuilder builder;
+  builder.addDocument("common");
+  builder.addDocument("rarer");
+  builder.write(segment_file.path());
+  Bm25CorpusStats::writeShard(stats_file.path(), documents, 2 * documents,
+      {{"common", documents - 1}, {"rarer", documents - 2}});
+  const auto segment = Bm25Segment::load(segment_file.path(),
+      Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  auto corpus = std::make_shared<Bm25CorpusStats>(Bm25CorpusStats::load(
+      stats_file.path(), Bm25CorpusStats::residentBytesFromDisk(stats_file.path())));
+  const std::vector<std::string> terms{"common", "rarer"};
+  const std::array<uint64_t, 2> positions{0, 1};
+  const auto check = [&](const auto& hits) {
+    ASSERT_EQ(hits.size(), 2);
+    EXPECT_EQ(hits[0].document, 1);
+    EXPECT_EQ(hits[1].document, 0);
+    // Each length-one document matches just one term; b=0 gives unit TF weight.
+    EXPECT_DOUBLE_EQ(hits[0].score, std::log1p(2.5 / static_cast<double>(documents)));
+    EXPECT_DOUBLE_EQ(hits[1].score, std::log1p(1.5 / static_cast<double>(documents)));
+  };
+  check(segment.search(terms, 2, 1.0, 0.0, *corpus));
+  auto prepared = Bm25PreparedQuery::prepare(terms, 1.0, 0.0, corpus);
+  check(segment.searchPhysicalRows(prepared, 2, positions));
+}
+
 TEST(Bm25SegmentTest, PhysicalRowTiesUseCanonicalPositionsBeforeTopK) {
   Bm25SegmentBuilder builder;
   for (size_t i = 0; i < 4; ++i) builder.addDocument("distributed search");
