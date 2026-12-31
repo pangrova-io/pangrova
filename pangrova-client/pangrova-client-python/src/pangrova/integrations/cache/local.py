@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import secrets
 import stat
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -234,6 +236,27 @@ class LocalVerifiedMediaCache:
         self._write_atomic(directory / "entry.bin", data)
         self._write_atomic(sidecar, (identity.sha256 + "\n").encode("ascii"))
         self._evict(directory)
+
+    def reclaim(self, *, older_than_seconds: float | None = None) -> int:
+        """Remove only this cache's own entries, optionally only those older than an age bound."""
+        if older_than_seconds is not None and (
+                type(older_than_seconds) not in (int, float) or not math.isfinite(older_than_seconds)
+                or older_than_seconds < 0):
+            raise ValueError("Reclaim age must be a nonnegative finite number")
+        cutoff = None if older_than_seconds is None else time.time_ns() - int(older_than_seconds * 1_000_000_000)
+        removed = 0
+        for modified, entry, _ in self._entries():
+            if cutoff is not None and modified >= cutoff:
+                continue
+            self._remove_entry(entry)
+            removed += 1
+            self.evictions += 1
+            try:
+                entry.rmdir()
+                entry.parent.rmdir()
+            except OSError:
+                pass
+        return removed
 
     def warmup(self, identities, loader: Loader, authorize: AuthorizationCheck, *,
                max_entries: int, max_bytes: int) -> WarmupResult:

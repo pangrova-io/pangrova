@@ -240,6 +240,44 @@ def test_bounded_capacity_evicts_oldest_entry_and_refetches(tmp_path):
     assert link.is_symlink() and ordnance.read_bytes() == b"x" * 1024
 
 
+def test_explicit_reclaim_removes_only_own_entries_by_age(tmp_path):
+    payload_a, payload_b = b"a" * 32, b"b" * 32
+    first, second = _identity(payload_a, version="v1"), _identity(payload_b, version="v2")
+    root = tmp_path / "cache"
+    cache = LocalVerifiedMediaCache(root)
+    authorization = _Authorization()
+    loader = _Loader(payload_a)
+    assert cache.read(first, loader, authorization).read_all() == payload_a
+    loader.payload = payload_b
+    assert cache.read(second, loader, authorization).read_all() == payload_b
+    old_entry = _entry_dir(root, first) / "entry.bin"
+    new_entry = _entry_dir(root, second) / "entry.bin"
+    os.utime(old_entry, (100, 100))
+    os.utime(new_entry, None)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "entry.bin"
+    outside_file.write_bytes(b"keep")
+    foreign = root / "ff"
+    foreign.mkdir(mode=0o700)
+    link = foreign / "foreign"
+    os.symlink(outside, link)
+
+    with pytest.raises(ValueError):
+        cache.reclaim(older_than_seconds=-1)
+    with pytest.raises(ValueError):
+        cache.reclaim(older_than_seconds=float("nan"))
+
+    assert cache.reclaim(older_than_seconds=3600) == 1
+    assert not old_entry.exists() and new_entry.exists()
+    assert outside_file.read_bytes() == b"keep" and link.is_symlink()
+    assert cache.reclaim() == 1
+    assert not new_entry.exists()
+    assert outside_file.read_bytes() == b"keep" and link.is_symlink()
+    assert cache.reclaim() == 0
+
+
 def test_bounded_warmup_processes_only_frozen_identities_once(tmp_path):
     first, second, third = b"a" * 64, b"b" * 64, b"c" * 64
     ids = (_identity(first, version="v1"), _identity(second, version="v2"),
