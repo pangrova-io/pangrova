@@ -30,6 +30,7 @@ import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -39,6 +40,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class IcebergNativeMaterializationIntervalTest {
     private static final Schema SCHEMA=new Schema(Types.NestedField.required(1,"id",Types.LongType.get()),
             Types.NestedField.required(2,"region",Types.StringType.get()));
+    private static final Schema IDENTIFIED_SCHEMA=new Schema(List.of(
+            Types.NestedField.required(1,"id",Types.LongType.get()),
+            Types.NestedField.required(2,"region",Types.StringType.get()),
+            Types.NestedField.required(3,"value",Types.StringType.get())),Set.of(1));
     private static final SourceRef SOURCE=new SourceRef("iceberg","lake","sales","orders");
     private static final String TEST_SCOPE="12".repeat(32);
 
@@ -64,6 +69,7 @@ class IcebergNativeMaterializationIntervalTest {
                     var ref=actual.revision();return new MetadataReceipt(uri,new ExactObjectRevision(ref.provider(),ref.scopeSha256(),ref.objectKey(),"other-original-version",ref.sizeBytes()),actual.sha256());
                 }
                 @Override public MetadataObject metadata(MetadataReceipt receipt,long bytes)throws IOException{return before.original().metadata(receipt,bytes);}
+            @Override public byte[] data(MetadataReceipt receipt,long bytes)throws IOException{return before.original().data(receipt,bytes);}
             });
             assertThatThrownBy(()->IcebergNativeMaterializationInterval.plan(uuid,table.location(),SOURCE,changed,target,ChangeSetMode.APPEND_ONLY))
                     .isInstanceOf(IllegalArgumentException.class);
@@ -126,11 +132,65 @@ class IcebergNativeMaterializationIntervalTest {
         }
     }
 
+    @Test
+    void groupedMembershipProvesChangedIdentityGroupsAcrossRetainedEndpoints() throws Exception {
+        try (var catalog = catalog()) {
+            var table = identifiedTable(catalog);
+            var suffix = Long.toString(System.nanoTime());
+            var first = writeIdentified(table, "first-" + suffix, 1, "eu", "a");
+            var untouched = writeIdentified(table, "untouched-" + suffix, 2, "us", "b");
+            table.newFastAppend().appendFile(first).appendFile(untouched).commit();
+            var before = endpoint(table);
+            var updated = writeIdentified(table, "updated-" + suffix, 1, "ap", "c");
+            var added = writeIdentified(table, "added-" + suffix, 3, "ap", "d");
+            table.newOverwrite().deleteFile(first).addFile(updated).addFile(added).commit();
+            var target = endpoint(table);
+            var uuid = UUID.fromString(table.operations().current().uuid());
+
+            var membership = IcebergNativeMaterializationGrouped.plan(uuid, table.location(), SOURCE, before, target,
+                    ChangeSetMode.AFFECTED_KEY, List.of("region"));
+            assertThat(membership.fields()).singleElement().satisfies(field -> {
+                assertThat(field.id()).isEqualTo(2);
+                assertThat(field.name()).isEqualTo("region");
+                assertThat(field.type()).isEqualTo(org.pangrova.connector.api.enums.AffectedKeyScalarType.STRING);
+            });
+            assertThat(membership.keys()).extracting(key -> key.values().get(0).canonical())
+                    .containsExactly("ap", "eu");
+            assertThat(IcebergNativeMaterializationGrouped.plan(uuid, table.location(), SOURCE, before, target,
+                    ChangeSetMode.CDC, List.of("region"))).isEqualTo(membership);
+
+            assertThatThrownBy(() -> IcebergNativeMaterializationGrouped.plan(uuid, table.location(), SOURCE,
+                    before, target, ChangeSetMode.APPEND_ONLY, List.of("region")))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> IcebergNativeMaterializationGrouped.plan(uuid, table.location(), SOURCE,
+                    before, target, ChangeSetMode.AFFECTED_KEY, List.of()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> IcebergNativeMaterializationGrouped.plan(uuid, table.location(), SOURCE,
+                    before, target, ChangeSetMode.AFFECTED_KEY, List.of("missing")))
+                    .isInstanceOf(org.pangrova.connector.api.exception.MaterializationSourceException.class);
+            assertThatThrownBy(() -> IcebergNativeMaterializationGrouped.plan(UUID.randomUUID(), table.location(),
+                    SOURCE, before, target, ChangeSetMode.AFFECTED_KEY, List.of("region")))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
     private static InMemoryCatalog catalog(){
         var catalog=new InMemoryCatalog();catalog.initialize("lake",Map.of("warehouse","s3://bucket/lake"));catalog.createNamespace(Namespace.of("sales"));return catalog;
     }
     private static BaseTable table(InMemoryCatalog catalog,PartitionSpec spec){
         return (BaseTable)catalog.createTable(TableIdentifier.of("sales","orders"),SCHEMA,spec,Map.of("format-version","2"));
+    }
+    private static BaseTable identifiedTable(InMemoryCatalog catalog){
+        return (BaseTable)catalog.createTable(TableIdentifier.of("sales","orders"),IDENTIFIED_SCHEMA,
+                PartitionSpec.unpartitioned(),Map.of("format-version","2"));
+    }
+    private static DataFile writeIdentified(BaseTable table,String name,long id,String region,String value)throws Exception{
+        var row=GenericRecord.create(table.schema());row.setField("id",id);row.setField("region",region);row.setField("value",value);
+        var partition=new PartitionKey(table.spec(),table.schema());partition.partition(row);
+        var writer=Parquet.writeData(table.io().newOutputFile(table.location()+"/data/"+name+".parquet"))
+                .schema(table.schema()).withSpec(table.spec()).withPartition(partition).createWriterFunc(GenericParquetWriter::create).build();
+        try(writer){writer.write(row);}
+        return writer.toDataFile();
     }
     private static DataFile write(BaseTable table,String name,String region,long...ids)throws Exception{
         var record=GenericRecord.create(table.schema());record.setField("id",ids[0]);record.setField("region",region);
@@ -154,6 +214,9 @@ class IcebergNativeMaterializationIntervalTest {
             @Override public MetadataReceipt member(String uri)throws IOException{return require(uri).receipt();}
             @Override public MetadataObject metadata(MetadataReceipt receipt,long bound)throws IOException{
                 var body=require(receipt.uri());if(!body.receipt().equals(receipt)||body.receipt().revision().sizeBytes()>bound)throw new IOException("Changed original fixture member");return body;
+            }
+            @Override public byte[] data(MetadataReceipt receipt,long bound)throws IOException{
+                var body=require(receipt.uri());if(!body.receipt().equals(receipt)||bound<=0||body.receipt().revision().sizeBytes()>bound)throw new IOException("Changed original fixture data member");return body.bytes();
             }
             private MetadataObject require(String uri)throws IOException{var found=roster.get(uri);if(found==null)throw new IOException("Missing exact fixture member");return found;}
         });

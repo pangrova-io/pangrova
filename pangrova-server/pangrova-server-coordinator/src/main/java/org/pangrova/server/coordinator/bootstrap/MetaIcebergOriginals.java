@@ -122,6 +122,33 @@ record MetaIcebergOriginals(String directory, ObjectLocation route, CoordinatorM
         return read(List.of(metadata)).get(0);
     }
 
+    MetadataObject data(MetadataReceipt receipt, long maxBytes) {
+        if (receipt == null || maxBytes <= 0 || receipt.revision().sizeBytes() <= 0
+                || receipt.revision().sizeBytes() > maxBytes || receipt.revision().sizeBytes() > 128L * 1024 * 1024) {
+            throw new CatalogBackendException("Original Iceberg data exceeds its bounded read");
+        }
+        requireReceipt(directory, route, receipt);
+        access.requireLive();
+        var cancellation = ManagedExecutorFactory.newSingleThreadScheduledExecutor("iceberg-data-read");
+        try (var providers = ObjectStoreProviders.openExplicit(route.profile())) {
+            var accessor = providers.accessor(route.profile());
+            var bytes = ExactObjectRangeTransfer.readVerifiedReservedWhole(accessor, route,
+                    receipt.revision(), receipt.sha256(), receipt.revision().sizeBytes(),
+                    size -> {
+                        if (size != receipt.revision().sizeBytes()) {
+                            throw new CatalogBackendException("Unexpected Iceberg data size");
+                        }
+                    }, () -> Duration.ofNanos(access.workflow().remainingNanos()),
+                    cancellation, access::requireLive);
+            access.requireLive();
+            return new MetadataObject(receipt, bytes);
+        } catch (IOException failure) {
+            throw new CatalogBackendException("Cannot read the original Iceberg data", failure);
+        } finally {
+            cancellation.shutdownNow();
+        }
+    }
+
     List<MetadataObject> read(List<MetadataReceipt> receipts) {
         long remaining = ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES;
         for (var receipt : receipts) {

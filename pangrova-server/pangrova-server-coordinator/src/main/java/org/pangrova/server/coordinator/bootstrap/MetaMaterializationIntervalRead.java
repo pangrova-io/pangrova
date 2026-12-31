@@ -234,6 +234,10 @@ final class MetaMaterializationIntervalRead {
                 if(receipt.revision().sizeBytes()>remaining||!member(receipt.uri()).equals(receipt))throw denied();
                 current.run();var original=objects.read(List.of(receipt)).get(0);current.run();return original;
             }
+            @Override public byte[] data(MetadataReceipt receipt,long maxBytes)throws IOException{
+                if(receipt==null||receipt.revision().sizeBytes()>maxBytes||!member(receipt.uri()).equals(receipt))throw denied();
+                current.run();var original=objects.data(receipt,maxBytes);current.run();return original.bytes();
+            }
         };
         // This checks the exact full archive before returning any provider-read
         // primary. No path-only access or latest HEAD can replace the receipt.

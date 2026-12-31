@@ -219,6 +219,17 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
                                 ()->Duration.ofNanos(workflow.remainingNanos()),cancellation,current);
                         current.run();return new MetadataObject(receipt,bytes);
                     }
+                    @Override public byte[] data(MetadataReceipt receipt,long maxBytes)throws IOException{
+                        current.run();if(maxBytes<=0||receipt==null||receipt.revision().sizeBytes()<=0
+                                ||receipt.revision().sizeBytes()>maxBytes||receipt.revision().sizeBytes()>128L*1024*1024
+                                ||!receipt.equals(member(receipt.uri())))throw denied();
+                        StorageObjectScope.object(scheme,original.root(),receipt.uri());
+                        route.requireRevisionPath(receipt.revision().provider(),receipt.revision());
+                        byte[] bytes=ExactObjectRangeTransfer.readVerifiedReservedWhole(accessor,route,receipt.revision(),receipt.sha256(),
+                                receipt.revision().sizeBytes(),size->{if(size!=receipt.revision().sizeBytes())throw denied();},
+                                ()->Duration.ofNanos(workflow.remainingNanos()),cancellation,current);
+                        current.run();return bytes;
+                    }
                 };
                 this.endpoint=new ManagedIcebergDeclaration.IntervalEndpoint(original.snapshot(),
                         members.metadata(primary,ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES),members);

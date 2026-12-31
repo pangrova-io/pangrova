@@ -387,6 +387,14 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
         return IcebergNativeMaterializationInterval.plan(tableUuid,tableRoot,source,before,target,mode);
     }
 
+    @Override
+    public org.pangrova.connector.api.materialization.AffectedKeyMembership planMaterializationGroupedMembership(
+            UUID tableUuid,String tableRoot,org.pangrova.connector.api.materialization.SourceRef source,
+            IntervalEndpoint before,IntervalEndpoint target,
+            org.pangrova.connector.api.enums.ChangeSetMode mode,List<String> groupingColumns)throws IOException{
+        return IcebergNativeMaterializationGrouped.plan(tableUuid,tableRoot,source,before,target,mode,groupingColumns);
+    }
+
     private record NativeClosure(MetadataObject manifestList, List<MetadataObject> manifests,
             List<MetadataReceipt> dataFiles) {}
 

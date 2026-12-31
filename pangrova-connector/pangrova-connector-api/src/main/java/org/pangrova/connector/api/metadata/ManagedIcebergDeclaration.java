@@ -99,6 +99,11 @@ public interface ManagedIcebergDeclaration {
         long memberCount();
         MetadataReceipt member(String exactUri) throws IOException;
         MetadataObject metadata(MetadataReceipt receipt, long remainingBytes) throws IOException;
+
+        /** Bounded exact live data/delete member bytes; never a provider list or grant. */
+        default byte[] data(MetadataReceipt receipt, long maxBytes) throws IOException {
+            throw new UnsupportedOperationException("Native Iceberg data member reads are not installed");
+        }
     }
 
     /** Complete bounded native snapshot closure. The caller still owns all authorization and retention. */

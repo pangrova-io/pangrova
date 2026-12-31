@@ -13,19 +13,24 @@ import java.io.IOException;
 import java.io.NotSerializableException;
 import java.io.ObjectOutputStream;
 import java.io.UncheckedIOException;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 /** A bounded SDK traversal selects exact original archive members on demand.
  * Metadata bytes are verified by the authority-owned provider callback; data
  * leaves expose only their exact immutable receipt to the planner. */
 final class IcebergArchiveClosureFileIO implements IcebergOriginalFileIO {
     static final int MAX_MEMBERS = 512;
+    private static final long MAX_DATA_BYTES = 128L * 1024 * 1024;
     private final transient String root;
     private final transient MetadataObject primary;
     private final transient NativeReadMembers original;
     private final transient Map<String, MetadataReceipt> receipts = new LinkedHashMap<>();
     private final transient Map<String, MetadataObject> metadata = new LinkedHashMap<>();
+    private transient Set<String> dataUris = Set.of();
     private transient long remaining = org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES;
 
     IcebergArchiveClosureFileIO(String root, MetadataObject primary, NativeReadMembers original) {
@@ -83,6 +88,37 @@ final class IcebergArchiveClosureFileIO implements IcebergOriginalFileIO {
         }
     }
 
+    /** Mark the exact live data/delete leaves discovered by the original closure traversal. */
+    void markData(Set<String> uris) {
+        dataUris = Set.copyOf(Objects.requireNonNull(uris));
+        for (var uri : dataUris) {
+            if (!StorageObjectScope.object(StorageObjectScope.requireRemoteProvider(root).name()
+                    .toLowerCase(java.util.Locale.ROOT), root, uri).equals(uri)) {
+                throw new IllegalArgumentException("Archive data leaf is outside its selected table root");
+            }
+        }
+    }
+
+    private byte[] data(MetadataReceipt receipt) {
+        if (!dataUris.contains(receipt.uri()) || !receipt.equals(selected(receipt.uri()))) {
+            throw new IllegalArgumentException("Archive data leaf differs from its selected member");
+        }
+        long size = receipt.revision().sizeBytes();
+        if (size <= 0 || size > MAX_DATA_BYTES) {
+            throw new IllegalArgumentException("Original Iceberg data leaf exceeds its bounded read");
+        }
+        try {
+            var body = original.data(receipt, size);
+            if (body == null || body.length != size
+                    || !org.pangrova.common.crypto.Sha256Digests.sha256Hex(body).equals(receipt.sha256())) {
+                throw new IllegalArgumentException("Original archive data leaf differs from its exact receipt");
+            }
+            return body;
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
     void requireComplete() {
         if (receipts.size() != original.memberCount()) {
             throw new IllegalArgumentException("Original native archive and actual SDK snapshot closure differ");
@@ -96,8 +132,8 @@ final class IcebergArchiveClosureFileIO implements IcebergOriginalFileIO {
             @Override public String location() { return uri; }
             @Override public boolean exists() { return true; }
             @Override public SeekableInputStream newStream() {
-                var body = metadata(uri);
-                return new InMemoryInputFile(uri, body.bytes()).newStream();
+                var body = dataUris.contains(uri) ? data(receipt) : metadata(uri).bytes();
+                return new InMemoryInputFile(uri, body).newStream();
             }
         };
     }

@@ -97,10 +97,27 @@ final class IcebergAffectedKeyProof {
         long toId = IcebergMaterializationSnapshotIdentity.requireToken(table, to);
         requireLineage(table, fromId, toId);
         var shape = shape(table, groupColumns);
-        var identity = shape.identifier();
-        var grouping = shape.grouping();
-        var before = read(table, fromId, identity, grouping);
-        var after = read(table, toId, identity, grouping);
+        var membership = differences(read(table, fromId, shape.identifier(), shape.grouping()),
+                read(table, toId, shape.identifier(), shape.grouping()), shape);
+        return new Evidence(base, target, membership);
+    }
+
+    /** Exact logical grouping difference across two independently retained endpoint tables. */
+    static AffectedKeyMembership compareArchives(Table before, Table after, long fromId, long toId,
+            List<String> groupColumns) {
+        if (fromId <= 0 || toId <= 0 || fromId == toId) {
+            throw incomplete();
+        }
+        if (!before.schema().sameSchema(after.schema()) || before.schema().schemaId() != after.schema().schemaId()) {
+            throw unsupported("Affected-key endpoint schema changed");
+        }
+        requireLineage(after, fromId, toId);
+        var shape = shape(after, groupColumns);
+        return differences(read(before, fromId, shape.identifier(), shape.grouping()),
+                read(after, toId, shape.identifier(), shape.grouping()), shape);
+    }
+
+    private static AffectedKeyMembership differences(Map<Key, Row> before, Map<Key, Row> after, Shape shape) {
         Set<Key> changed = new LinkedHashSet<>();
         before.forEach((id, row) -> {
             if (!row.equals(after.get(id))) {
@@ -112,8 +129,8 @@ final class IcebergAffectedKeyProof {
             if (!before.containsKey(id)) changed.add(row.group());
         });
         var ordered = changed.stream().sorted(AffectedKeyMembership::compare).toList();
-        return new Evidence(base, target,
-                new AffectedKeyMembership(grouping.stream().map(IcebergAffectedKeyProof::field).toList(), ordered));
+        return new AffectedKeyMembership(
+                shape.grouping().stream().map(IcebergAffectedKeyProof::field).toList(), ordered);
     }
 
     record Shape(List<Types.NestedField> identifier, List<Types.NestedField> grouping) {}
