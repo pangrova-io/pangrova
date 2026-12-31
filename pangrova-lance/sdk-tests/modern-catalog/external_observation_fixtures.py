@@ -40,9 +40,27 @@ def generate(output):
         output.write_text(json.dumps(fixture, sort_keys=True, indent=2) + "\n")
 
 
+def verify_snapshot(root, selected, snapshot, originals, schema):
+    expected = snapshot["paths"]
+    assert len(expected) == len(set(expected))
+    members = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    assert members == set(expected)
+    for path in expected:
+        assert (root / path).read_bytes() == base64.b64decode(originals[path], validate=True)
+    ds = lance.dataset(root, version=selected)
+    assert ds.version == selected and ds.schema.equals(schema, check_metadata=True)
+    data = ["data/" + file.path for frag in ds.get_fragments() for file in frag.data_files()]
+    assert len(data) == len(set(data))
+    assert snapshot["manifest"] == manifest(selected)
+    assert set(data) | {snapshot["manifest"]} == members
+    assert ds.count_rows() == len(snapshot["rows"])
+    assert ds.to_table(columns=["id"])["id"].to_pylist() == snapshot["rows"]
+
+
 def verify(fixture, restored):
     contents = json.loads(fixture.read_text())
     assert contents["pylance"] == version("pylance") and contents["pyarrow"] == pa.__version__
+    schema = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(contents["schema"], validate=True)))
     for selected in (1, 2):
         snapshot = contents["snapshots"][str(selected)]
         with tempfile.TemporaryDirectory() as temporary:
@@ -51,9 +69,9 @@ def verify(fixture, restored):
                 destination = root / path
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(base64.b64decode(contents["files"][path], validate=True))
-            assert read_rows(root, selected) == snapshot["rows"]
+            verify_snapshot(root, selected, snapshot, contents["files"], schema)
         if restored is not None:
-            assert read_rows(restored / str(selected), selected) == snapshot["rows"]
+            verify_snapshot(restored / str(selected), selected, snapshot, contents["files"], schema)
 
 
 if __name__ == "__main__":
@@ -62,6 +80,8 @@ if __name__ == "__main__":
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--restored", type=Path)
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("Fixture verification requires enabled assertions")
     assert version("pylance") == "14.0.3" and pa.__version__ == "20.0.0"
     if args.action == "generate":
         generate(args.fixture)

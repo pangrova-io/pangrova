@@ -901,7 +901,19 @@ python pangrova-lance/sdk-tests/modern-catalog/external_observation_fixtures.py 
 ```
 
 The verifier accepts `--restored DIRECTORY` to check the two restored snapshot
-directories from a JUnit run with temporary-directory cleanup disabled.
+directories from a JUnit run with temporary-directory cleanup disabled. For each
+explicit version it verifies the exact file set and bytes, then reads that
+version's schema, fragment data files, count and rows with the same release.
+This is not a Java reader or cross-version compatibility claim.
+
+For the separate ordinary CREATE, APPEND and OVERWRITE row oracle, run
+`ordinary_scalar_history.py NEW_DIRECTORY` from the same scripts directory
+with PyLance 15.0.0 and PyArrow 20.0.0. It checks the actual manifests and data
+files before and after OVERWRITE, reopens versions 1, 2, 3, then 1, and writes
+the resulting BIGINT projections as Arrow streams. The connector test fixture
+`LanceScalarHistoryRows NEW_DIRECTORY` consumes these with Java Arrow 20.
+These readbacks test SDK semantics; neither substitutes for a public SQL run
+or for publication by the Meta-backed system.
 
 ## Production boundaries
 

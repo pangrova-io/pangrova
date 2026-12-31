@@ -235,9 +235,7 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
                 .containsExactly(List.of(Long.toString(seed.expected())));
         try (var connection = processes.openJdbc(); var statement = connection.createStatement();
                 var rows = statement.executeQuery(SELECT)) {
-            assertThat(rows.next()).isTrue();
-            assertThat(rows.getLong(1)).isEqualTo(seed.expected());
-            assertThat(rows.next()).isFalse();
+            org.pangrova.connector.lance.LanceScalarHistoryRows.requireJdbc(rows, seed.expected());
         }
         assertThat(wire.requests()).isNotEmpty().allSatisfy(request -> {
             assertThat(originals).containsKey(request.path());

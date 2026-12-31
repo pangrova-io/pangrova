@@ -83,6 +83,7 @@
                                 <include>org/pangrova/connector/lance/LanceNativeSdkFixture*.class</include>
                                 <include>org/pangrova/connector/lance/LanceSdkPreparationActor*.class</include>
                                 <include>org/pangrova/connector/lance/LancePgSdkTestInputs*.class</include>
+                                <include>org/pangrova/connector/lance/LanceScalarHistoryRows.class</include>
                                 <include>org/pangrova/connector/lance/LanceHistoricalReadFixture*.class</include>
                                 <include>org/pangrova/connector/lance/LanceHistoricalReadTestData*.class</include>
                                 <include>org/pangrova/connector/lance/LanceScanTestSupport*.class</include>
