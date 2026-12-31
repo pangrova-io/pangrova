@@ -15,7 +15,7 @@ use meta_protocol::{
         CoordinatorPurpose, COORDINATOR_REGISTRY_SCOPE,
     },
     root::directory::{
-        self, GroupDescriptor, RootActorEnrollment, ScopeRoute, ROOT_DIRECTORY_SCOPE,
+        self, GroupDescriptor, RootActorEnrollment, RootActorRole, ScopeRoute, ROOT_DIRECTORY_SCOPE,
     },
     state,
     storage::PersistedLogId,
@@ -42,6 +42,7 @@ pub(in crate::replica) struct DirectoryCut {
 /// Private and only constructed through actual root + registry ReadIndex.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::replica) struct VerifiedActorContext {
+    pub(in crate::replica) task_window: bool,
     pub(in crate::replica) certificate: [u8; 32],
     pub(in crate::replica) fence: CoordinatorFence,
     pub(in crate::replica) member_revision: u64,
@@ -89,7 +90,7 @@ impl VerifiedWorkerSelfContext {
 }
 mod actor;
 mod enrollment;
-use actor::authorize_with_floor;
+use actor::{authorize_task_window_with_floor, authorize_with_floor};
 pub(in crate::replica) use actor::{
     authorize_worker_point, authorize_worker_self, authorize_worker_self_root, PointActor,
 };
@@ -315,7 +316,8 @@ impl VerifiedActorContext {
     /// Both authenticated selections must enclose the exact domain read.
     /// A renewed lease is a different selection even for the same process.
     pub(in crate::replica) fn unchanged_at(&self, after: &Self, observed: InstantValue) -> bool {
-        self.certificate == after.certificate
+        self.task_window == after.task_window
+            && self.certificate == after.certificate
             && self.cut == after.cut
             && self.fence == after.fence
             && self.member_revision == after.member_revision
@@ -354,6 +356,28 @@ pub(in crate::replica) async fn authorize_live(
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<VerifiedActorContext, ReadFailure> {
     authorize_with_floor(root, registry, target, certificate, deadline, clock, true).await
+}
+
+pub(in crate::replica) async fn authorize_task_window(
+    root: &ActualRaft,
+    registry: &ActualRaft,
+    target: MetaScopeRoute,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<VerifiedActorContext, ReadFailure> {
+    authorize_task_window_with_floor(root, registry, target, certificate, deadline, clock, false).await
+}
+
+pub(in crate::replica) async fn authorize_task_window_live(
+    root: &ActualRaft,
+    registry: &ActualRaft,
+    target: MetaScopeRoute,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<VerifiedActorContext, ReadFailure> {
+    authorize_task_window_with_floor(root, registry, target, certificate, deadline, clock, true).await
 }
 pub(in crate::replica) struct CoordinatorLease {
     fence: CoordinatorFence,
@@ -460,6 +484,85 @@ pub(in crate::replica) fn read_coordinator_lease(
         credential_revision,
         expires_at,
     }))
+}
+
+/// Resolve the live Coordinator membership lease owned by the process bound to
+/// an independent TaskWindow actor. The TaskWindow certificate never replaces
+/// the Coordinator credential in the membership cell.
+pub(in crate::replica) fn task_window_coordinator_cut(
+    inner: &Inner,
+    view: &ReadView<'_>,
+    selected: &Selected,
+    applied: PersistedLogId,
+    observed: InstantValue,
+    enrollment: &RootActorEnrollment,
+    root: &MetaScopeRoute,
+    registry: &MetaScopeRoute,
+    target: &MetaScopeRoute,
+) -> io::Result<Result<CoordinatorLease, ReadFailure>> {
+    if enrollment.role != RootActorRole::TaskWindow {
+        return Ok(Err(ReadFailure::PermissionDenied));
+    }
+    let member_key =
+        coordinator::member_key(selected.generation, &enrollment.logical_id).map_err(err)?;
+    let Some(member_raw) = view.read(Family::State, &member_key).map_err(err)? else {
+        return Ok(Err(ReadFailure::PermissionDenied));
+    };
+    let (member_revision, cell) = CoordinatorMembershipCell::decode(&member_raw).map_err(err)?;
+    if member_revision > applied.index {
+        return inner.corrupt("task window owner member exceeds applied boundary");
+    }
+    if cell.member.fence.identity.coordinator_id != enrollment.logical_id
+        || cell.member.fence.identity.incarnation != enrollment.process_incarnation
+    {
+        return Ok(Err(ReadFailure::PermissionDenied));
+    }
+    let coordinator_key = directory::actor_enrollment_key(
+        selected.generation,
+        cell.enrollment.certificate_sha256,
+    )
+    .map_err(err)?;
+    let Some(coordinator_raw) = view.read(Family::State, &coordinator_key).map_err(err)? else {
+        return Ok(Err(ReadFailure::PermissionDenied));
+    };
+    let (coordinator_revision, coordinator) =
+        RootActorEnrollment::decode(&coordinator_raw).map_err(err)?;
+    if coordinator_revision > applied.index
+        || coordinator_revision != cell.enrollment.enrollment_revision
+        || coordinator.certificate_sha256 != cell.enrollment.certificate_sha256
+        || coordinator.role != RootActorRole::Coordinator
+        || !coordinator.active
+        || coordinator.logical_id != enrollment.logical_id
+        || coordinator.process_incarnation != enrollment.process_incarnation
+        || coordinator.cluster_incarnation != enrollment.cluster_incarnation
+        || coordinator.root_authority_epoch != root.authority_epoch
+        || coordinator.registry_authority_epoch != registry.authority_epoch
+    {
+        return Ok(Err(ReadFailure::PermissionDenied));
+    }
+    let process = directory::RootActorProcess::for_actor(&coordinator).map_err(err)?;
+    let Some(process_raw) = view
+        .read(Family::State, &process.key(selected.generation).map_err(err)?)
+        .map_err(err)?
+    else {
+        return inner.corrupt("task window owner Coordinator process absent");
+    };
+    let (process_revision, index) = directory::RootActorProcess::decode(&process_raw).map_err(err)?;
+    if process_revision > applied.index || index != process {
+        return inner.corrupt("task window owner Coordinator process mismatch");
+    }
+    read_coordinator_lease(
+        inner,
+        view,
+        selected,
+        applied,
+        observed,
+        &coordinator,
+        coordinator_revision,
+        registry,
+        target,
+        CoordinatorPurpose::ExistingExecutionRead,
+    )
 }
 
 /// Reads only the original internal current ExecutionAnchor operation. Root,

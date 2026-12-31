@@ -51,6 +51,32 @@ final class TaskWindowCustodyTest {
         }
     }
 
+
+    @Test
+    void successorReadsExactOriginalForResolutionButCannotAdoptOrRewrite() throws Exception {
+        TaskWindowMutationRequest request = TaskWindowMutationRequest.newBuilder().setExecutionId("q")
+                .setDispatch(TaskWindowDispatchAction.newBuilder().setTaskId("task-a"))
+                .setOperationId(ByteString.copyFromUtf8("operation")).build();
+        var action = TaskWindowCustody.action(request);
+        var process = ProcessIncarnationStore.open(root);
+        try (AutoCloseable release = () -> process.closeAfterDrain(() -> {})) {
+            var custody = TaskWindowCustody.begin(root, process.identity().incarnationId(), "q");
+            custody.save(action, request.toByteArray());
+        }
+        var successor = ProcessIncarnationStore.open(root);
+        try (AutoCloseable release = () -> successor.closeAfterDrain(() -> {})) {
+            var recovered = TaskWindowCustody.recover(root, "q", ByteString.EMPTY).orElseThrow();
+            assertThat(recovered.originalBytes(action, 64 * 1024)).isPresent();
+            assertThat(recovered.originalBytes(action, 64 * 1024).orElseThrow())
+                    .isEqualTo(request.toByteArray());
+            assertThatThrownBy(() -> recovered.save(action, request.toByteArray()))
+                    .isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> recovered.saveOnce(action, request.toByteArray()))
+                    .isInstanceOf(IOException.class);
+            assertThat(TaskWindowCustody.recover(root, "other", ByteString.EMPTY)).isEmpty();
+        }
+    }
+
     @Test
     void wrongPermissionsReplacementOrAliasedDirectoryNeverRecoverAnIntent() throws Exception {
         var process = ProcessIncarnationStore.open(root);

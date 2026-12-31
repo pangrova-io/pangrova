@@ -52,6 +52,12 @@ public final class MetaDeploymentOptions {
     public static final ConfigOption<String> QUERY_JOURNAL_PROVIDER_PRIVATE_KEY = required(
             "meta.client.query-journal-provider.private-key",
             "Enrolled QueryJournalProvider PEM private key for accepted query assignments");
+    public static final ConfigOption<String> TASK_WINDOW_CERTIFICATE_CHAIN = required(
+            "meta.client.task-window.certificate-chain",
+            "Enrolled TaskWindow PEM leaf and certificate chain for task window admission");
+    public static final ConfigOption<String> TASK_WINDOW_PRIVATE_KEY = required(
+            "meta.client.task-window.private-key",
+            "Enrolled TaskWindow PEM private key for task window admission");
 
     public static final ConfigOption<String> SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN = required(
             "meta.client.semantic-definition-provider.certificate-chain",

@@ -149,7 +149,7 @@ public final class WorkerCompactionStageDispatcher {
                     () -> tracker.unregisterUndispatchedTask(anchor.executionId(), attempt.getTaskId()));
             throw failure;
         }
-        return sendOriginal(frozen, worker);
+        return sendOriginal(work, frozen, worker);
     }
 
     /** Reopens an interrupted same-grant handoff without selecting a new Worker or recreating its request. */
@@ -174,6 +174,11 @@ public final class WorkerCompactionStageDispatcher {
                     || !issued.taskId().equals(seal.getAttempt().getTaskId())) {
                 throw new IllegalStateException("Stored original compaction request differs from its issuance");
             }
+            // A durable owner record, including one written by a predecessor process,
+            // is resolved by its original operation and never dispatched again.
+            if (tracker.resolveOriginalDispatch(request).isPresent()) {
+                return Status.ORIGINAL_REMAINS_OWNED;
+            }
             if (canonical.getDeadlineEpochMs() <= System.currentTimeMillis()) {
                 return Status.ORIGINAL_REMAINS_OWNED;
             }
@@ -187,16 +192,20 @@ public final class WorkerCompactionStageDispatcher {
                             .equals(worker.workerExecutionIdentity().toProto())) {
                 throw new IllegalStateException("Original compaction Worker authority changed");
             }
-            return sendOriginal(request, worker);
+            return sendOriginal(work, request, worker);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalStateException("Original compaction request cannot be decoded", malformed);
         }
     }
 
-    private Status sendOriginal(SubmitTaskRequest request, WorkerInfo worker) {
+    private Status sendOriginal(CompactionStageCodec.Work work, SubmitTaskRequest request, WorkerInfo worker) {
         if (!tracker.beginOriginalDispatch(request, worker)) return Status.ORIGINAL_REMAINS_OWNED;
         boolean acknowledged = false;
         try {
+            // Persist the exact original request before any external dispatch entry.
+            // The durable owner retains the original TaskWindow operation, attempt,
+            // Worker endpoint and owner fence for restart resolution.
+            authority.retainOriginalDispatch(work, request.canonicalBytes());
             // Worker admission deduplicates the exact canonical digest until its original deadline.
             // Transport entry remains owned even if the HTTP response was lost.
             var response = dispatcher.dispatchBound(request, worker);

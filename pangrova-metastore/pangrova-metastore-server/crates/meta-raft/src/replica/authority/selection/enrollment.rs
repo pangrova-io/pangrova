@@ -15,6 +15,9 @@ pub(super) enum Request {
     Coordinator {
         ordinary: bool,
     },
+    TaskWindow {
+        ordinary: bool,
+    },
     WorkerSelf(String),
     Point {
         worker_id: String,
@@ -69,7 +72,7 @@ pub(super) async fn select_root(
             }
             // For a point request reject a foreign role or a constrained Worker
             // before consulting the requested route, just like a standalone probe.
-            let (self_id, ordinary, actor) = match request {
+            let (self_id, ordinary, actor, task_window) = match request {
                 Request::Point {
                     worker_id,
                     constrained,
@@ -83,10 +86,11 @@ pub(super) async fn select_root(
                         RootActorRole::Worker if !constrained => Some(worker_id),
                         _ => return Ok(Err(ReadFailure::PermissionDenied)),
                     };
-                    (id, true, Some(actor))
+                    (id, true, Some(actor), false)
                 }
-                Request::WorkerSelf(id) => (Some(id), true, None),
-                Request::Coordinator { ordinary } => (None, ordinary, None),
+                Request::WorkerSelf(id) => (Some(id), true, None, false),
+                Request::Coordinator { ordinary } => (None, ordinary, None, false),
+                Request::TaskWindow { ordinary } => (None, ordinary, None, true),
             };
             let Some(root_scope) = decode_scope(
                 inner,
@@ -215,7 +219,11 @@ pub(super) async fn select_root(
             let Some((registry_scope, registry, registry_group)) = coordinator else {
                 return Ok(Err(ReadFailure::Unavailable));
             };
-            if !enrollment.permits_coordinator_read(&root_route, &registry, &target, certificate) {
+            if task_window {
+                if !enrollment.permits_task_window_read(&root_route, &target, certificate) {
+                    return Ok(Err(ReadFailure::PermissionDenied));
+                }
+            } else if !enrollment.permits_coordinator_read(&root_route, &registry, &target, certificate) {
                 return Ok(Err(ReadFailure::PermissionDenied));
             }
             for scope in [&target_scope, &registry_scope] {
@@ -234,10 +242,10 @@ pub(super) async fn select_root(
                 enrollment,
                 permanent_process_sha256,
                 root: root_route,
-                target,
-                registry,
+                target: target.clone(),
+                registry: if task_window { target } else { registry },
                 root_group,
-                registry_group,
+                registry_group: if task_window { target_group.clone() } else { registry_group },
                 target_group,
                 ordinary_floor,
             })))

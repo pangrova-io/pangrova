@@ -26,6 +26,7 @@ public final class InMemoryGovernanceAuditTrail implements GovernanceAuditTrail 
     private static final Logger LOG = LoggerFactory.getLogger(InMemoryGovernanceAuditTrail.class);
 
     private final List<GovernanceAuditEntry> entries = new ArrayList<>();
+    private final Map<String, GovernanceAuditEntry> recordedOperations = new java.util.HashMap<>();
     private final ReadWriteLock lock = new ReentrantReadWriteLock();
     private final AtomicLong idGenerator = new AtomicLong(1);
 
@@ -55,6 +56,43 @@ public final class InMemoryGovernanceAuditTrail implements GovernanceAuditTrail 
         LOG.info("event=governance_audit_recorded id={} actor={} type={} resource={}",
                 entry.id(), actor, operationType, resourcePath);
         return entry;
+    }
+
+    @Override
+    public GovernanceAuditEntry recordOnce(
+            String operationId,
+            Instant timestamp,
+            String actor,
+            OperationType operationType,
+            String resourcePath,
+            Map<String, String> beforeState,
+            Map<String, String> afterState,
+            String details) {
+        java.util.Objects.requireNonNull(operationId, "operationId must not be null");
+        java.util.Objects.requireNonNull(timestamp, "timestamp must not be null");
+        lock.writeLock().lock();
+        try {
+            GovernanceAuditEntry existing = recordedOperations.get(operationId);
+            if (existing != null) {
+                return existing;
+            }
+            GovernanceAuditEntry entry = new GovernanceAuditEntry(
+                    idGenerator.getAndIncrement(),
+                    timestamp,
+                    actor,
+                    operationType,
+                    resourcePath,
+                    beforeState,
+                    afterState,
+                    details);
+            entries.add(entry);
+            recordedOperations.put(operationId, entry);
+            LOG.info("event=governance_audit_recorded id={} actor={} type={} resource={}",
+                    entry.id(), actor, operationType, resourcePath);
+            return entry;
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
 
     @Override

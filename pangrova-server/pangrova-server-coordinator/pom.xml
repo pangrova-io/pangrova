@@ -542,41 +542,7 @@
                         <phase>test-compile</phase>
                         <goals><goal>test-jar</goal></goals>
                         <configuration>
-                            <classifier>process-fixtures</classifier>
-                            <includes>
-                                <include>org/pangrova/server/coordinator/bootstrap/CoordinatorIndexingFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/MetaFileFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/MetaCoordinatorFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/LiveMetaQueryHost*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/CoordinatorMetaRuntimeTlsTest$FrameObjectProvider*.class</include>
-                                <include>org/pangrova/server/coordinator/testinfra/SignedOidcCoordinatorTestBase.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/MetaExternalReadFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/MetaOrdinaryFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/MetaElectionFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/MetaDatasetExportFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/MetaDatasetAuthorityFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/ManagedBlobQualificationMain*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/MaterializedDatasetQualificationMain*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/RealtimeEventQualificationMain*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/PaimonPreparedRecoveryProcess*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/PaimonCatalogFixture.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/PaimonCatalogFixture$*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/PaimonIssuedWriteFixture.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/PaimonHostCallbacks.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/PaimonHostCallbacks$*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/PaimonRetainedMemberWindow.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/IcebergInitialPublicationFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/IcebergInitialSlotFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/IcebergStageDeploymentTestSupport*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/LanceIndexedCompactionFixtureManifest*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/ExternalIcebergPlanningFixture*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/SdkCompactionFixtureManifest*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/StreamingBootstrap.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/CdcReconcileSignals.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/CdcReconcileSignals$*.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/CdcStreamAdmission.class</include>
-                                <include>org/pangrova/server/coordinator/bootstrap/CdcStreamAdmission$*.class</include>
-                            </includes>
+                            <classifier>tests</classifier>
                             <archive>
                                 <manifestEntries>
                                     <Automatic-Module-Name>org.pangrova.testing.coordinatorprocess</Automatic-Module-Name>

@@ -36,6 +36,36 @@ public interface GovernanceAuditTrail {
             String details);
 
     /**
+     * Records one operation under a caller-supplied original operation identity and
+     * timestamp. A replay of the same original operation must not create a second
+     * durable entry. Implementations without durable deduplication fall back to
+     * {@link #record}.
+     *
+     * @param operationId stable identity of the original governance operation
+     * @param timestamp   original operation time
+     * @param actor       identity of the user or system performing the operation
+     * @param operationType category of the operation
+     * @param resourcePath affected resource
+     * @param beforeState state before the operation
+     * @param afterState  state after the operation
+     * @param details     human-readable description of the change
+     * @return the persisted audit entry
+     */
+    default GovernanceAuditEntry recordOnce(
+            String operationId,
+            Instant timestamp,
+            String actor,
+            OperationType operationType,
+            String resourcePath,
+            Map<String, String> beforeState,
+            Map<String, String> afterState,
+            String details) {
+        java.util.Objects.requireNonNull(operationId, "operationId must not be null");
+        java.util.Objects.requireNonNull(timestamp, "timestamp must not be null");
+        return record(actor, operationType, resourcePath, beforeState, afterState, details);
+    }
+
+    /**
      * Retrieves audit entries for a specific resource, ordered by timestamp descending.
      *
      * @param resourcePath the resource path to query

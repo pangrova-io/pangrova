@@ -910,7 +910,11 @@ public final class CoordinatorBootstrap {
                     .afterRegistration(maintenanceLease,
                             () -> MetaLeadershipLease.maintenanceHolder(metaRuntime.currentProcessFence()));
         }
-        moduleBootstrap.startStreaming(config, () -> metaRuntime);
+        moduleBootstrap.startStreaming(config, () -> metaRuntime,
+                () -> maintenanceLeaderElection == null
+                        ? java.util.OptionalLong.empty() : maintenanceLeaderElection.verifiedHeldEpoch(),
+                () -> metaSourceFrameLocation == null || metaSourceFrameAccessor == null ? null
+                        : new MetaSourceObjects(metaSourceFrameLocation, metaSourceFrameAccessor));
         moduleBootstrap.startResilience(config);
         moduleBootstrap.startOperations(config);
     }

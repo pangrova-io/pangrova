@@ -401,3 +401,19 @@ fn matched_delete_binds_the_positive_writer_to_every_original_logical_member() {
     assert!(super::paimon_writer(&mut wrong.as_slice(),true).is_none());
     assert!(super::paimon_selection(&mut body.as_slice()).is_none());
 }
+
+#[test]
+fn materialization_interval_approval_preserves_exact_kind_tags_and_rejects_unknown() {
+    use meta_protocol::source::materialization::IntervalKind;
+    for (tag, kind) in [
+        (1u8, IntervalKind::AppendOnly),
+        (2, IntervalKind::PartitionReplace),
+        (3, IntervalKind::AffectedKey),
+        (4, IntervalKind::Cdc),
+    ] {
+        assert_eq!(super::interval_kind(tag), Some(kind));
+    }
+    for invalid in [0u8, 5, 255] {
+        assert_eq!(super::interval_kind(invalid), None);
+    }
+}

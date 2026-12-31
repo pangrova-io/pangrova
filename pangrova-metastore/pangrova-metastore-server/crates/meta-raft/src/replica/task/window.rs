@@ -38,7 +38,7 @@ pub(crate) async fn resolve(
     ),
     ReadFailure,
 > {
-    let before = owner::authorization(root, &route, certificate, deadline, clock.clone()).await?;
+    let before = owner::task_window_authorization(root, &route, certificate, deadline, clock.clone()).await?;
     if before.fence != intent.owner
         || intent.digest().map_err(|_| ReadFailure::PermissionDenied)? != digest
     {
@@ -81,7 +81,7 @@ pub(crate) async fn read(
     identity
         .validate()
         .map_err(|_| ReadFailure::PermissionDenied)?;
-    let before = owner::authorization(root, &route, certificate, deadline, clock.clone()).await?;
+    let before = owner::task_window_authorization(root, &route, certificate, deadline, clock.clone()).await?;
     let route_copy = route.clone();
     let context = before.clone();
     let cut = with_verified_view(

@@ -140,7 +140,9 @@ pub(crate) async fn resolve_scope(
                     scope_id == directory::SECURITY_SOURCE_PUBLICATION_SCOPE
                 }
                 RootActorRole::Shuffle => scope_id == directory::SHUFFLE_CUSTODY_SCOPE,
-                RootActorRole::QueryJournalProvider => scope_id == directory::EXECUTION_OWNER_SCOPE,
+                RootActorRole::QueryJournalProvider | RootActorRole::TaskWindow => {
+                    scope_id == directory::EXECUTION_OWNER_SCOPE
+                }
             };
             if !own && actor.role != RootActorRole::Coordinator {
                 return Ok(Err(ReadFailure::PermissionDenied));

@@ -14,8 +14,10 @@ import org.pangrova.metastore.client.StreamDefinitionClient.Definition;
 import org.pangrova.metastore.client.StreamDefinitionClient.Scope;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 import org.pangrova.protocol.meta.v1.StreamEnrollment;
 import org.pangrova.protocol.meta.v1.StreamWatermarkPolicy;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
@@ -79,7 +81,7 @@ record MetaStreamCheckpoints(CoordinatorMetaRuntime runtime, Scope scope, Defini
         if (!read().equals(selection)) throw new IllegalStateException("CDC source selection changed");
     }
 
-    private static CdcSourceInventory inventory(StreamEnrollment enrollment) {
+    static CdcSourceInventory inventory(StreamEnrollment enrollment) {
         return new CdcSourceInventory(enrollment.getProvider(), enrollment.getIncarnation(),
                 enrollment.getPartitionsList().stream().map(row -> new CdcSourceInventory.PartitionExtent(
                         row.getTopic(), row.getPartition(), row.getBegin(), row.getEnd())).toList());
@@ -104,6 +106,15 @@ record MetaStreamCheckpoints(CoordinatorMetaRuntime runtime, Scope scope, Defini
         var intent = new StreamCheckpointClient.Selection(scope, row, observation,
                 runtime.sourceActor(deadline), holder, term);
         var status = runtime.metadataScope().streamDefinitions().checkpoints().freeze(intent, deadline, workflow);
+        if (status instanceof StreamCheckpointClient.Refused refused) {
+            if (refused.reason() == Reason.PERMISSION_DENIED) {
+                throw new AuthorizationDeniedException("Current CDC stream enrollment authority is required");
+            }
+            if (refused.reason() == Reason.CONFLICT || refused.reason() == Reason.STALE_ROUTE) {
+                throw new StaleEpochException(original.name(), original.epoch());
+            }
+            throw new IllegalStateException("Stream enrollment refused: " + refused.reason());
+        }
         if (!(status instanceof StreamCheckpointClient.Confirmed)) {
             throw new IllegalStateException("Unconfirmed stream enrollment " + status.getClass().getSimpleName());
         }
@@ -217,6 +228,19 @@ record MetaStreamCheckpoints(CoordinatorMetaRuntime runtime, Scope scope, Defini
     public Optional<CdcWatermarkSnapshot> watermarkSnapshot(StreamState stream) {
         require(stream);
         var row = read();
+        return snapshot(row);
+    }
+
+    /** Fresh committed snapshot and the exact definition revision it belongs to. */
+    record ObservedWatermark(Definition definition, CdcWatermarkSnapshot snapshot) {}
+
+    Optional<ObservedWatermark> observeWatermark(StreamState stream) {
+        require(stream);
+        var row = read();
+        return snapshot(row).map(snapshot -> new ObservedWatermark(row, snapshot));
+    }
+
+    static Optional<CdcWatermarkSnapshot> snapshot(Definition row) {
         return row.enrollment().filter(StreamEnrollment::hasWatermark).map(enrollment -> {
             var frontier = row.progress().filter(value -> value.hasFrontier())
                     .map(value -> MetaWireCodec.decodeInstant(value.getFrontier()));

@@ -126,7 +126,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         var current = runtime.currentReadOwner(original.executionId(), limit, workflow);
         var expires = approvalExpiry(original, current, limit);
         workflow.limit(expires);
-        var recovery = runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows();
+        var recovery = runtime.taskWindows(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS);
         if (!source.originalMaterializationWriter() && (group == null || ordinal == 0)) recovery.requireUnopened(original.executionId(),
                 group == null ? source.id() : org.pangrova.protocol.catalog.PaimonInsertRoster.WINDOW, 1, expires);
         runtime.requireConfirmedReady(workflow);
@@ -197,7 +197,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         var selected = task.getCdcIngest().hasRealtimeOutput() ? null : runtime.cdcIssuance().take(seal, term);
         var source = selected == null ? ReadTaskWindow.Source.realtimeEvent(task)
                 : ReadTaskWindow.Source.icebergCdc(task);
-        var recovery = runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows();
+        var recovery = runtime.taskWindows(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS);
         var expires = selected == null ? approvalExpiry(original, original, limit)
                 : approvalExpiry(selected.grant().anchor(), original,
                         selected.expiresAt().isBefore(limit) ? selected.expiresAt() : limit);

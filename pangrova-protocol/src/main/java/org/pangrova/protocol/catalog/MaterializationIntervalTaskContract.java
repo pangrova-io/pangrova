@@ -135,9 +135,11 @@ public final class MaterializationIntervalTaskContract {
             var mode=switch(Byte.toUnsignedInt(b.get())){
                 case 1->org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY;
                 case 2->org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE;
+                case 3->org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY;
+                case 4->org.pangrova.connector.api.enums.ChangeSetMode.CDC;
                 default->throw denied();
             };
-            if((mode==org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE)!=roles.partitionFilter().isPresent())throw denied();
+            if((mode==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY)==roles.partitionFilter().isPresent())throw denied();
             var generation=uuid(b);long before=b.getLong();var base=endpoint(b);var target=endpoint(b);
             String catalog=LiteralInsertTask.text(b),incarnation=LiteralInsertTask.text(b);
             var outputTable=uuid(b);var reservation=LiteralInsertTask.digest(b);var output=LiteralInsertTask.digest(b);var authorization=LiteralInsertTask.digest(b);

@@ -289,6 +289,8 @@ record MetaCompactionPages(CoordinatorMetaRuntime runtime, TaskWindowObjects win
         if (!state.settled().orElseThrow().equals(evidence.receipts())) {
             throw new IllegalStateException("Compaction settlement changed the original receipts");
         }
+        IcebergCompactionObservation.beforeSettlement(key.table(), key.run(), cursor.plan().run().epoch(),
+                cursor.ordinal(), row.attempts().toString());
         var commit = new Call();
         commit.client.settle(commit.owner(key), row, evidence.digest(), commit.deadline, commit.workflow);
         return state;

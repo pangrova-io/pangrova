@@ -44,12 +44,13 @@ fn selection(
         .map_err(|_| invalid("invalid materialization history selection"))?;
     Ok(query)
 }
-fn refresh_kind(kind:history::RefreshKind)->Result<&'static str,ReadFailure>{
+fn refresh_kind(kind: history::RefreshKind) -> Result<&'static str, ReadFailure> {
     match kind {
-        history::RefreshKind::Full=>Ok("FULL"),
-        history::RefreshKind::AppendOnly=>Ok("INCREMENTAL_APPEND_ONLY"),
-        history::RefreshKind::PartitionReplace=>Ok("INCREMENTAL_PARTITION_REPLACE"),
-        _=>Err(ReadFailure::Unavailable),
+        history::RefreshKind::Full => Ok("FULL"),
+        history::RefreshKind::AppendOnly => Ok("INCREMENTAL_APPEND_ONLY"),
+        history::RefreshKind::PartitionReplace => Ok("INCREMENTAL_PARTITION_REPLACE"),
+        history::RefreshKind::AffectedKey => Ok("INCREMENTAL_AFFECTED_KEY"),
+        history::RefreshKind::Cdc => Ok("INCREMENTAL_CDC"),
     }
 }
 fn attempt(row: history::RefreshHistory) -> Result<wire::MaterializationRefreshEvent, ReadFailure> {
@@ -507,4 +508,65 @@ async fn read_schedule(
         result: Some(Reply::Unavailable(failure(e))),
     });
     Ok(Response::new(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meta_protocol::{
+        command::InstantValue,
+        source::{
+            acl::TableIdentity,
+            materialization::history::{
+                AttemptState, HistoryObject, HistoryTime, RefreshHistory, RefreshKind, Trigger,
+            },
+        },
+    };
+
+    fn row(kind: RefreshKind) -> RefreshHistory {
+        let at = InstantValue { epoch_second: 10, nano: 0 };
+        RefreshHistory {
+            attempt_id: [1; 16],
+            object: HistoryObject {
+                name: TableIdentity {
+                    tenant: "tenant".into(),
+                    catalog: "lake".into(),
+                    schema: "sales".into(),
+                    table: "totals".into(),
+                },
+                catalog_incarnation: "lake-1".into(),
+                incarnation: [2; 16],
+            },
+            definition_revision: 3,
+            kind,
+            trigger: Trigger::Manual,
+            state: AttemptState::Published,
+            error_code: None,
+            requesting: "alice".into(),
+            definer: "alice".into(),
+            time: HistoryTime { created: at, updated: at },
+        }
+    }
+
+    #[test]
+    fn refresh_history_preserves_each_exact_kind_name() {
+        for (kind, expected) in [
+            (RefreshKind::Full, "FULL"),
+            (RefreshKind::AppendOnly, "INCREMENTAL_APPEND_ONLY"),
+            (RefreshKind::PartitionReplace, "INCREMENTAL_PARTITION_REPLACE"),
+            (RefreshKind::AffectedKey, "INCREMENTAL_AFFECTED_KEY"),
+            (RefreshKind::Cdc, "INCREMENTAL_CDC"),
+        ] {
+            assert_eq!(refresh_kind(kind).unwrap(), expected);
+            assert_eq!(attempt(row(kind)).unwrap().refresh_kind, expected);
+        }
+    }
+
+    #[test]
+    fn non_published_or_incomplete_history_cannot_be_reported() {
+        let mut failed = row(RefreshKind::Cdc);
+        failed.state = AttemptState::Failed;
+        failed.error_code = Some("FAILED_REFRESH".into());
+        assert!(matches!(attempt(failed).unwrap_err(), ReadFailure::Unavailable));
+    }
 }

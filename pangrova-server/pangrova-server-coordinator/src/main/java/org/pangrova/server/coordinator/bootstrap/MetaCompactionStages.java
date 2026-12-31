@@ -27,8 +27,15 @@ import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.metastore.client.task.TaskWindowChecks;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationResponse;
+import org.pangrova.common.crypto.Sha256Digests;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -200,6 +207,156 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
 
     private record Selected(CompactionWindow.History history, CompactionIssuance original) {}
 
+    private static String scheduleCustody(CompactionWindow group) {
+        return "compaction/" + group.runId() + "/" + group.pageOrdinal() + "/" + group.groupOrdinal() + "/schedule";
+    }
+
+    private static String workerDispatchCustody(CompactionWindow group) {
+        return "compaction/" + group.runId() + "/" + group.pageOrdinal() + "/" + group.groupOrdinal()
+                + "/worker-dispatch";
+    }
+
+    private static String hex(com.google.protobuf.ByteString value) {
+        return java.util.HexFormat.of().formatHex(value.toByteArray());
+    }
+
+    private static TaskRequest parseCanonical(byte[] bytes) {
+        try {
+            var task = TaskRequest.parseFrom(bytes);
+            if (bytes.length == 0 || bytes.length > CompactionWorkerTaskAuthority.MAX_STAGE_REQUEST_BYTES
+                    || !task.toByteString().equals(com.google.protobuf.ByteString.copyFrom(bytes))) {
+                throw new IllegalArgumentException("Noncanonical original compaction request");
+            }
+            return task;
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original compaction request", malformed);
+        }
+    }
+
+    private static void validateDispatchOriginal(CompactionWindow group, CompactionStageCodec.Work work,
+            TaskWindowMutationRequest original) {
+        CompactionWindow.validate(original);
+        if (!original.hasDispatch() || !original.getDispatch().hasWorker()
+                || !original.getExecutionId().equals(group.runId().toString())
+                || !original.getWindowId().equals(group.id()) || original.getWindowAttemptNumber() != 1) {
+            throw new IllegalArgumentException("Foreign original compaction task window dispatch");
+        }
+        var dispatch = original.getDispatch();
+        var owner = dispatch.getOwnerFence();
+        if (dispatch.getAttemptNumber() != 1
+                || !dispatch.getTaskId().equals(CompactionWorkerTaskAuthority.taskId(work.attempt().attemptId()))
+                || !owner.getExecutionId().equals(group.runId().toString())
+                || !owner.getOwnerId().equals(original.getOwner().getIdentity().getCoordinatorId())
+                || !owner.getOwnerIncarnation().equals(original.getOwner().getIdentity().getIncarnation())
+                || owner.getFencingToken() <= 0
+                || !TaskWindowChecks.validAttemptId(dispatch.getAttemptId())
+                || !TaskWindowChecks.validDigest(original.getIntentSha256())
+                || dispatch.getWorker().getWorkerId().isBlank()
+                || dispatch.getWorker().getHost().isBlank()
+                || dispatch.getWorker().getHttpPort() <= 0 || dispatch.getWorker().getHttpPort() > 65_535) {
+            throw new IllegalArgumentException("Original compaction dispatch binding changed");
+        }
+    }
+
+    private TaskWindowCustody currentCustody(String incarnation, String execution) throws IOException {
+        Path root = admission.toRealPath();
+        Path directory = root.resolve("task-window-" + Sha256Digests.sha256Hex(execution));
+        if (Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            return TaskWindowCustody.current(admission, incarnation, execution,
+                    com.google.protobuf.ByteString.EMPTY);
+        }
+        return TaskWindowCustody.begin(admission, incarnation, execution);
+    }
+
+    @Override
+    public Optional<CompactionWorkerTaskAuthority.OriginalDispatch> retainOriginalDispatch(
+            CompactionStageCodec.Work work, byte[] canonicalRequest) {
+        var group = group(work);
+        var request = parseCanonical(canonicalRequest);
+        if (!work.equals(CompactionStageCodec.decodeTask(request))) {
+            throw new IllegalArgumentException("Retained original request differs from the planned group");
+        }
+        var incarnation = runtime.currentProcessFence().getIdentity().getIncarnation();
+        try {
+            currentCustody(incarnation, workerDispatchCustody(group)).saveOnce("task-request", canonicalRequest);
+            var schedule = TaskWindowCustody.current(admission, incarnation, scheduleCustody(group),
+                    com.google.protobuf.ByteString.EMPTY);
+            byte[] raw = schedule.originalBytes("dispatch", 64 * 1024)
+                    .orElseThrow(() -> new IOException("Missing original task window dispatch"));
+            var original = TaskWindowMutationRequest.parseFrom(raw);
+            if (!Arrays.equals(raw, original.toByteArray())) {
+                throw new IOException("Noncanonical original task window dispatch");
+            }
+            validateDispatchOriginal(group, work, original);
+            var dispatch = original.getDispatch();
+            return Optional.of(new CompactionWorkerTaskAuthority.OriginalDispatch(
+                    hex(original.getOperationId()), hex(dispatch.getAttemptId()),
+                    dispatch.getWorker().getWorkerId(), dispatch.getWorker().getHost(),
+                    dispatch.getWorker().getHttpPort(), dispatch.getOwnerFence().getFencingToken(),
+                    canonicalRequest, false));
+        } catch (IOException | IllegalArgumentException failure) {
+            throw new IllegalStateException("Cannot retain original compaction dispatch", failure);
+        }
+    }
+
+    @Override
+    public Optional<CompactionWorkerTaskAuthority.OriginalDispatch> resolveOriginalDispatch(
+            CompactionStageCodec.Work work) {
+        var group = group(work);
+        Optional<TaskWindowCustody> recovered;
+        try {
+            recovered = TaskWindowCustody.recover(admission, scheduleCustody(group),
+                    com.google.protobuf.ByteString.EMPTY);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Cannot recover original compaction dispatch custody", failure);
+        }
+        if (recovered.isEmpty()) return Optional.empty();
+        try {
+            var schedule = recovered.orElseThrow();
+            byte[] raw = schedule.originalBytes("dispatch", 64 * 1024)
+                    .orElseThrow(() -> new IOException("Missing original task window dispatch"));
+            var original = TaskWindowMutationRequest.parseFrom(raw);
+            if (!Arrays.equals(raw, original.toByteArray())) {
+                throw new IOException("Noncanonical original task window dispatch");
+            }
+            validateDispatchOriginal(group, work, original);
+            byte[] canonicalRequest = null;
+            var workerCustody = TaskWindowCustody.recover(admission, workerDispatchCustody(group),
+                    com.google.protobuf.ByteString.EMPTY);
+            if (workerCustody.isPresent()) {
+                canonicalRequest = workerCustody.orElseThrow().originalBytes("task-request",
+                        CompactionWorkerTaskAuthority.MAX_STAGE_REQUEST_BYTES + 64).orElse(null);
+            }
+            var call = new Call(null);
+            if (canonicalRequest == null) {
+                canonicalRequest = call.originalRequest(work).map(value -> value.bytes())
+                        .orElseThrow(() -> new IOException("Original compaction request is not retained"));
+            }
+            if (!work.equals(CompactionStageCodec.decodeTask(parseCanonical(canonicalRequest)))) {
+                throw new IOException("Retained compaction request differs from the planned group");
+            }
+            boolean resolved = false;
+            try {
+                var response = call.client.resolve(original, call.deadline);
+                if (response.hasReceipt()) {
+                    TaskWindowChecks.requireReceipt(original, response.getReceipt());
+                    resolved = true;
+                }
+            } catch (RuntimeException unavailable) {
+                // Resolution unavailable or missing never grants a resend or release.
+                resolved = false;
+            }
+            var dispatch = original.getDispatch();
+            return Optional.of(new CompactionWorkerTaskAuthority.OriginalDispatch(
+                    hex(original.getOperationId()), hex(dispatch.getAttemptId()),
+                    dispatch.getWorker().getWorkerId(), dispatch.getWorker().getHost(),
+                    dispatch.getWorker().getHttpPort(), dispatch.getOwnerFence().getFencingToken(),
+                    canonicalRequest, resolved));
+        } catch (IOException | IllegalArgumentException failure) {
+            throw new IllegalStateException("Cannot resolve original compaction dispatch", failure);
+        }
+    }
+
     @Override
     public void stage(TaskRequest request, TaskStateEvent event) {
         var work = CompactionStageCodec.decodeTask(request);
@@ -314,7 +471,7 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
                     ? expiry.truncatedTo(java.time.temporal.ChronoUnit.MICROS) : cap;
             workflow = MetaCallDeadline.start(deadline, CALL);
             existing();
-            client = runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows();
+            client = runtime.taskWindows(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS);
         }
 
         private void ready() { runtime.requireConfirmedReady(workflow); }

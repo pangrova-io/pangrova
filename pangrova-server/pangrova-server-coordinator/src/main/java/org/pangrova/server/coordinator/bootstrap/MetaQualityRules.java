@@ -5,6 +5,8 @@ import io.grpc.StatusRuntimeException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
+import org.pangrova.governance.api.audit.GovernanceAuditTrail;
+import org.pangrova.governance.api.enums.OperationType;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityMeasurementPayload;
@@ -40,10 +42,14 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Rule definitions and manual measurements on an authoritative Meta table. */
 final class MetaQualityRules {
+    private static final Logger LOG = LoggerFactory.getLogger(MetaQualityRules.class);
     private static final int PAGE_SIZE = 64;
     private final CoordinatorMetaCatalogAuthority catalogs;
     private final MetaCatalogDeploymentProjection projection;
@@ -51,22 +57,31 @@ final class MetaQualityRules {
     private final Optional<MetaSourceObjects> storage;
     private final Optional<Consumer<String>> scheduleValidator;
     private final Supplier<CoordinatorQualityQueryRunner.Manual> reads;
+    private final Optional<GovernanceAuditTrail> audit;
 
     private MetaQualityRules(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
             Optional<MetaSourceObjects> storage, Supplier<CoordinatorQualityQueryRunner.Manual> reads,
-            Optional<Consumer<String>> scheduleValidator) {
+            Optional<Consumer<String>> scheduleValidator, Optional<GovernanceAuditTrail> audit) {
         this.scheduleValidator = scheduleValidator;
         this.storage = storage;
         this.reads = reads;
         this.catalogs = catalogs;
         this.projection = projection;
+        this.audit = audit;
     }
 
     static void register(MetadataExecutionFactory factory, CoordinatorMetaCatalogAuthority catalogs,
             MetaCatalogDeploymentProjection projection, Optional<MetaSourceObjects> storage,
             Supplier<CoordinatorQualityQueryRunner.Manual> reads,
             Optional<Consumer<String>> scheduleValidator) {
-        var tasks = new MetaQualityRules(catalogs, projection, storage, reads, scheduleValidator);
+        register(factory, catalogs, projection, storage, reads, scheduleValidator, Optional.empty());
+    }
+
+    static void register(MetadataExecutionFactory factory, CoordinatorMetaCatalogAuthority catalogs,
+            MetaCatalogDeploymentProjection projection, Optional<MetaSourceObjects> storage,
+            Supplier<CoordinatorQualityQueryRunner.Manual> reads,
+            Optional<Consumer<String>> scheduleValidator, Optional<GovernanceAuditTrail> audit) {
+        var tasks = new MetaQualityRules(catalogs, projection, storage, reads, scheduleValidator, audit);
         factory.registerTask(DataQualityStatement.Run.class, tasks::run);
         factory.registerTask(DataQualityStatement.Create.class, tasks::create);
         factory.registerTask(DataQualityStatement.Drop.class, tasks::drop);
@@ -106,13 +121,24 @@ final class MetaQualityRules {
                 statement.message(), statement.schedule());
         var receipt = selected.commit(context, definition).receipt().getQualityRule();
         var rule = new Rule(receipt.getRuleId(), definition, MetaWireCodec.decodeInstant(receipt.getCommittedAt()));
+        recordAudit("quality-rule-create:" + rule.ruleId(), rule.createdAt(),
+                context.session().userIdentity().principal(), OperationType.QUALITY_RULE_CHANGE, scope,
+                Map.of(), Map.of("rule_id", Long.toString(rule.ruleId()), "rule_name", definition.name(),
+                        "schedule", definition.schedule().orElse("")), "Created data quality rule");
         return QualityRuleStatements.rules(List.of(selected.row(rule)), StatementCategory.DDL);
     }
 
     private StatementResult drop(DataQualityStatement.Drop statement, StatementExecutionContext context) {
         var selected = select(statement, context, true);
         var original = selected.find(statement.ruleName());
-        selected.commit(context, new QualityRuleAuthorityClient.Drop(original.ruleName(), original.ruleId()));
+        var committed = selected.commit(context,
+                new QualityRuleAuthorityClient.Drop(original.ruleName(), original.ruleId())).receipt()
+                .getQualityRule();
+        recordAudit("quality-rule-drop:" + original.ruleId(), MetaWireCodec.decodeInstant(committed.getCommittedAt()),
+                context.session().userIdentity().principal(), OperationType.QUALITY_RULE_CHANGE, selected.scope(),
+                Map.of("rule_id", Long.toString(original.ruleId()), "rule_name", original.ruleName(),
+                        "schedule", original.schedule() == null ? "" : original.schedule()),
+                Map.of(), "Dropped data quality rule");
         return QualityRuleStatements.rules(List.of(original), StatementCategory.DDL);
     }
 
@@ -160,6 +186,18 @@ final class MetaQualityRules {
                     authority.revision(), authority.deadline());
             var rows = store.publish(context, binding, rules, payload).results();
             scheduled.ifPresent(run -> run.measured(rows.get(0)));
+            if (scheduled.isEmpty()) {
+                long failed = rows.stream().filter(row -> !row.passed()).count();
+                Instant checkedAt = rows.get(0).checkTime() == null ? Instant.now() : rows.get(0).checkTime();
+                recordAudit("quality-run:" + context.queryId(), checkedAt,
+                        context.session().userIdentity().principal(), OperationType.QUALITY_CHECK_EXECUTION,
+                        authority.scope(),
+                        Map.of(), Map.of("rules", Long.toString(rows.size()),
+                                "rule_ids", rows.stream().map(row -> Long.toString(row.ruleId()))
+                                        .collect(java.util.stream.Collectors.joining(",")),
+                                "failed_rules", Long.toString(failed)),
+                        "Manual data quality check");
+            }
             return QualityRuleStatements.runResult(rows);
         } catch (IOException failure) {
             throw new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
@@ -168,6 +206,18 @@ final class MetaQualityRules {
     }
 
     private record Current(Selection selection, long ruleRevision) {}
+
+    private void recordAudit(String operationId, Instant timestamp, String actor, OperationType operationType,
+            QualityRuleAuthorityClient.Scope scope, Map<String, String> before,
+            Map<String, String> after, String details) {
+        if (audit.isEmpty()) return;
+        try {
+            audit.orElseThrow().recordOnce(operationId, timestamp, actor, operationType,
+                    scope.catalog() + "." + scope.schema() + "." + scope.table(), before, after, details);
+        } catch (RuntimeException failure) {
+            LOG.warn("event=quality_audit_record_failed operationId={} error={}", operationId, failure.getMessage());
+        }
+    }
 
     private Current current(DataQualityStatement.Run statement, StatementExecutionContext context,
             MetaQueryJournalPublisher.InitialQueryEvent binding, Selection initial, DataQualityRule expected) {

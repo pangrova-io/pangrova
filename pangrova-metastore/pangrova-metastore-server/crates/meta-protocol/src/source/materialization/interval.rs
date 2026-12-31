@@ -11,18 +11,24 @@ const MARKER: u8 = 0x7b;
 pub enum IntervalKind {
     AppendOnly = 1,
     PartitionReplace = 2,
+    AffectedKey = 3,
+    Cdc = 4,
 }
 impl IntervalKind {
     pub fn history(self) -> history::RefreshKind {
         match self {
             Self::AppendOnly => history::RefreshKind::AppendOnly,
             Self::PartitionReplace => history::RefreshKind::PartitionReplace,
+            Self::AffectedKey => history::RefreshKind::AffectedKey,
+            Self::Cdc => history::RefreshKind::Cdc,
         }
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         match r.u8()? {
             1 => Ok(Self::AppendOnly),
             2 => Ok(Self::PartitionReplace),
+            3 => Ok(Self::AffectedKey),
+            4 => Ok(Self::Cdc),
             _ => Err(CodecError::Kind),
         }
     }
@@ -170,4 +176,30 @@ pub(super) fn read_roster(r: &mut Cursor<'_>) -> Result<Option<Hash>, CodecError
     let value = hash(r)?;
     require_hash(&value)?;
     Ok(Some(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_kinds_preserve_original_tags_and_map_exactly_to_history() {
+        for (tag, kind, expected) in [
+            (1u8, IntervalKind::AppendOnly, history::RefreshKind::AppendOnly),
+            (2, IntervalKind::PartitionReplace, history::RefreshKind::PartitionReplace),
+            (3, IntervalKind::AffectedKey, history::RefreshKind::AffectedKey),
+            (4, IntervalKind::Cdc, history::RefreshKind::Cdc),
+        ] {
+            assert_eq!(kind as u8, tag);
+            assert_eq!(kind.history(), expected);
+            let bytes = [tag];
+            let mut cursor = Cursor::new(&bytes);
+            assert_eq!(IntervalKind::read(&mut cursor).unwrap(), kind);
+        }
+        for invalid in [0u8, 5, 255] {
+            let bytes = [invalid];
+            let mut cursor = Cursor::new(&bytes);
+            assert_eq!(IntervalKind::read(&mut cursor), Err(CodecError::Kind));
+        }
+    }
 }

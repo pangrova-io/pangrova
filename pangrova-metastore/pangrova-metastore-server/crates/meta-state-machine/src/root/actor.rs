@@ -183,7 +183,9 @@ pub(crate) fn stage(
                 | RootActorRole::SemanticDefinitionProvider => {
                     directory::SECURITY_SOURCE_PUBLICATION_SCOPE
                 }
-                RootActorRole::QueryJournalProvider => directory::EXECUTION_OWNER_SCOPE,
+                RootActorRole::QueryJournalProvider | RootActorRole::TaskWindow => {
+                    directory::EXECUTION_OWNER_SCOPE
+                }
                 RootActorRole::Shuffle => directory::SHUFFLE_CUSTODY_SCOPE,
             };
             let registry_key = directory::scope_key(g, scope).map_err(err)?;
@@ -224,6 +226,7 @@ pub(crate) fn stage(
                     | RootActorRole::QualityResultProvider
                     | RootActorRole::SemanticDefinitionProvider
                     | RootActorRole::QueryJournalProvider
+                    | RootActorRole::TaskWindow
                     | RootActorRole::Shuffle
                     | RootActorRole::Administrator
             ) && actor.allowed_scopes.as_slice() != [scope.to_vec()]

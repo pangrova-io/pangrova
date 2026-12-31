@@ -308,6 +308,8 @@ pub(crate) struct QualifiedExecutionFixture {
     pub coordinator: CoordinatorFence,
     pub certificate: [u8; 32],
     pub enrollment_revision: u64,
+    pub task_window_certificate: [u8; 32],
+    pub task_window_enrollment_revision: u64,
 }
 impl QualifiedExecutionFixture {
     pub(crate) fn command(
@@ -1100,6 +1102,50 @@ pub(in crate::replica) async fn qualify_execution_coordinator(
         TypedResponse::RootActor(r) => r,
         other => panic!("actual root Coordinator enrollment {other:?}"),
     };
+    // Independent TaskWindow role credential bound to the same Coordinator
+    // process identity; never the ordinary Coordinator certificate.
+    let mut task_window_cert = cert;
+    task_window_cert[0] ^= 0x80;
+    let task_window_enrollment = RootActorEnrollment {
+        qualified_worker_pool_id: None,
+        cluster_incarnation: route.cluster_incarnation.clone(),
+        certificate_sha256: task_window_cert,
+        role: RootActorRole::TaskWindow,
+        logical_id: identity.coordinator_id.clone(),
+        process_incarnation: identity.incarnation.clone(),
+        worker_admission_domain_id: None,
+        root_authority_epoch: root.route.authority_epoch,
+        registry_authority_epoch: route.authority_epoch,
+        active: true,
+        allowed_scopes: vec![EXECUTION_OWNER_SCOPE.to_vec()],
+    };
+    let task_window_intent = RootActorIntent {
+        operation_id: format!("enroll-execution-task-window{operation_suffix}").into_bytes(),
+        administrator_certificate: [7; 32],
+        administrator_revision: 1,
+        absolute_deadline: time(&root, 200),
+        change: RootActorChange::Enroll(task_window_enrollment),
+    };
+    let task_window_cmd = RootActorCommand {
+        route: root.route.clone(),
+        intent_sha256: task_window_intent.digest().unwrap(),
+        intent: task_window_intent,
+        observed_at: time(&root, 4),
+        activation_version: 1,
+        archive_evidence: Some(root.evidence.clone()),
+    };
+    let task_window_enroll = match apply_replicated(
+        sm,
+        copies,
+        entries,
+        &mut root,
+        TypedCommand::RootActor(task_window_cmd),
+    )
+    .await
+    {
+        TypedResponse::RootActor(r) => r,
+        other => panic!("actual root TaskWindow enrollment {other:?}"),
+    };
     let registration = CoordinatorRegistration {
         identity,
         host: "coordinator".into(),
@@ -1215,6 +1261,8 @@ pub(in crate::replica) async fn qualify_execution_coordinator(
         coordinator: ready.fence,
         certificate: cert,
         enrollment_revision: enroll.applied_revision,
+        task_window_certificate: task_window_cert,
+        task_window_enrollment_revision: task_window_enroll.applied_revision,
     }
 }
 struct Temp(PathBuf);

@@ -40,6 +40,7 @@ impl RunningGroup {
             &route,
             &intent.owner,
             certificate,
+            true,
             deadline,
             clock.clone(),
         )

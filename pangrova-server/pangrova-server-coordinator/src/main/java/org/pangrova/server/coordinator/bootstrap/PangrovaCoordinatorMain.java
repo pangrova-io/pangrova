@@ -316,6 +316,9 @@ public final class PangrovaCoordinatorMain {
             throw new IllegalArgumentException("QualityResultProvider requires an explicit coordinator.role");
         }
         bootstrap.configureMetaDeployment(selected);
+        org.pangrova.config.MetaDeploymentSettings.selectTaskWindow(configuration).orElseThrow(
+                () -> new IllegalArgumentException(
+                        "Coordinator Meta mode requires explicit meta.client.task-window.* credentials"));
         bootstrap.configureMetaSqlSession(org.pangrova.config.MetaSqlSessionSettings.from(configuration));
         var keys = configuration.toMap().keySet();
         MetaNativeSlotDeployment.Settings.from(configuration).ifPresent(bootstrap::configureNativeSlots);

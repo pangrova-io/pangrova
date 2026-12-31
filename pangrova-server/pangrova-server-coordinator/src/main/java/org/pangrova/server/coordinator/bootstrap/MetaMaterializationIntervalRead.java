@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.materialization.SourceRef;
@@ -29,6 +31,14 @@ import java.util.Map;
 final class MetaMaterializationIntervalRead {
     private MetaMaterializationIntervalRead() {}
 
+    /** Grouped change-set membership proof is not part of the original interval wire yet. */
+    static void requireQualifiedMode(ChangeSetMode mode){
+        if(mode==ChangeSetMode.AFFECTED_KEY||mode==ChangeSetMode.CDC){
+            throw new PangrovaException(PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
+                    "Grouped "+mode+" interval refresh requires a qualified grouped change-set owner");
+        }
+    }
+
     record Admitted(Observation original,ActiveGeneration active,ManagedIcebergDeclaration.MaterializationInterval plan,
             ManagedIcebergDeclaration.IntervalEndpoint before,ManagedIcebergDeclaration.IntervalEndpoint target,
             ManagedIcebergDeclaration.IntervalEndpoint base,SourceCatalogDeclaration catalog,Runnable requireCurrent) {
@@ -45,6 +55,7 @@ final class MetaMaterializationIntervalRead {
          * base predicate is independently proved for replacement intervals. */
         RoleSplits roles(SelectedTableRead selectedBase,SelectedTableRead selectedTarget)throws IOException{
             requireCurrent.run();
+            requireQualifiedMode(plan.mode());
             var selectedFiles=switch(plan.mode()){
                 case APPEND_ONLY->{if(!plan.removed().isEmpty()||plan.added().isEmpty())throw denied();yield plan.added();}
                 case PARTITION_REPLACE->{if(plan.changedPartitions().isEmpty()||plan.replacementFiles().isEmpty())throw denied();yield plan.replacementFiles();}
@@ -100,6 +111,7 @@ final class MetaMaterializationIntervalRead {
             MaterializationIntervalClient client,Map<String,String> properties,SecretResolver secrets,
             CoordinatorMetaCatalogAuthority.Access access,IcebergMembershipArchiveReader archive,
             Instant deadline,Runnable requireOwner) throws IOException {
+        requireQualifiedMode(original.request().mode());
         Runnable current=()->{
             requireOwner.run();
             var observed=client.read(original.request(),deadline,access.workflow());

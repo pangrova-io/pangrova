@@ -31,6 +31,7 @@ import org.pangrova.metastore.client.RegistryDiscovery;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient;
+import org.pangrova.metastore.client.TaskWindowRecovery;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
 import org.pangrova.protocol.meta.v1.CoordinatorMembershipReceipt;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
@@ -91,6 +92,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final MetaClient issuerClient;
     private final MetaClient providerClient;
     private final MetaClient catalogConfigClient;
+    private final MetaClient taskWindowClient;
     private final MetaClient semanticDefinitionClient;
     private final MetaClient qualityResultClient;
     private final SelectedMetaScope rootRoute;
@@ -146,6 +148,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         MetaClient openedCatalog = null;
         MetaClient openedDefinitions = null;
         MetaClient openedResults = null;
+        MetaClient openedTaskWindow = null;
         ScheduledExecutorService createdScheduler = null;
         try {
             opened.client().requireLocalLeafSha256(selected.leafSha256());
@@ -155,8 +158,14 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                     sqlSessionSettings.authenticationIssuerPrivateKey());
             openedProvider = dedicated(settings, sqlSessionSettings.queryJournalProviderCertificateChain(),
                     sqlSessionSettings.queryJournalProviderPrivateKey());
+            openedTaskWindow = dedicated(settings, sqlSessionSettings.taskWindowCertificateChain(),
+                    sqlSessionSettings.taskWindowPrivateKey());
+            openedTaskWindow.requireLocalLeafSha256(MetaDeploymentSettings.leafSha256(
+                    sqlSessionSettings.taskWindowCertificateChain(),
+                    org.pangrova.config.constants.MetaDeploymentOptions.TASK_WINDOW_CERTIFICATE_CHAIN));
             this.issuerClient = openedIssuer;
             this.providerClient = openedProvider;
+            this.taskWindowClient = openedTaskWindow;
             this.coordinatorRegistryRoute = selectedRoot.resolve(
                     COORDINATOR_REGISTRY_SCOPE, MetaCallDeadline.absoluteAfter(tuning.callBudget()));
             this.sourceRoute = selectedRoot.on(openedIssuer).resolve(SOURCE_SCOPE,
@@ -182,6 +191,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                     ResourceCloser.present(createdScheduler, ScheduledExecutorService::shutdownNow),
                     ResourceCloser.present(openedDefinitions, MetaClient::close),
                     ResourceCloser.present(openedResults, MetaClient::close),
+                    ResourceCloser.present(openedTaskWindow, MetaClient::close),
                     ResourceCloser.present(openedCatalog, MetaClient::close),
                     ResourceCloser.present(openedProvider, MetaClient::close),
                     ResourceCloser.present(openedIssuer, MetaClient::close),
@@ -422,6 +432,18 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         requireConfirmedReady(workflow);
         return scope.shuffleProof(executionRoute.on(selected), owner, enrollment.getEnrollmentRevision(),
                 deadline, workflow);
+    }
+
+    /** Dedicated TaskWindow channel bound to the current own process fence. */
+    synchronized TaskWindowRecovery taskWindows(int maxAnchors) {
+        if (session == null || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta task window requires a live registered membership");
+        }
+        if (!registeredLeaseLive()) {
+            throw new IllegalStateException("Coordinator Meta task window requires a live registered hard lease");
+        }
+        return executionRoute.on(taskWindowClient).executionOwner(session.expectedPrivatePeerFence(), maxAnchors)
+                .taskWindows();
     }
 
     /** Original selected execution-owner client bound to the current own process fence. */
@@ -1018,6 +1040,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 ResourceCloser.present(semanticDefinitionClient, MetaClient::close),
                 ResourceCloser.present(qualityResultClient, MetaClient::close),
                 ResourceCloser.present(catalogConfigClient, MetaClient::close),
+                taskWindowClient::close,
                 providerClient::close,
                 issuerClient::close,
                 deployment::close);

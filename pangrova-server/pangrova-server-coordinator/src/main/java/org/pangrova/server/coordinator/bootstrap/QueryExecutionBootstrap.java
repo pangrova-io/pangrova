@@ -136,6 +136,16 @@ final class QueryExecutionBootstrap {
     }
     private MetaCatalogDeploymentProjection metaCatalogProjection;
     private org.pangrova.security.api.secret.SecretResolver metaSecrets;
+    private org.pangrova.governance.api.audit.GovernanceAuditTrail metaGovernanceAudit;
+
+    /** Binds the durable Meta audit owner shared by rule, tag and execution governance. */
+    void configureMetaGovernanceAudit(
+            org.pangrova.governance.api.audit.GovernanceAuditTrail audit) {
+        if (metadataFactory != null || metaGovernanceAudit != null) {
+            throw new IllegalStateException("Meta governance audit must be selected before task registration");
+        }
+        metaGovernanceAudit = Objects.requireNonNull(audit, "audit");
+    }
 
     /** Selects the sole Meta catalog/ACL metadata authority before any SHOW execution. */
     void configureMetaCatalogAuthority(CatalogMetadataAuthority authority, MetaCatalogDeploymentProjection projection,
@@ -791,10 +801,17 @@ final class QueryExecutionBootstrap {
                     && moduleBootstrap.getMetaScalar() != null) {
                 moduleBootstrap.startMetaScalarReconciliation(indexDeclarations);
             }
-            new MetaColumnTags(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
+            org.pangrova.governance.runtime.classification.ColumnTagService tagEvents = null;
+            if (metaGovernanceAudit != null) {
+                tagEvents = org.pangrova.governance.runtime.classification.ColumnTagService.listenerOnly();
+                tagEvents.addListener(new org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy(
+                        new MetaAuditConfigStore(metaGovernanceAudit)));
+            }
+            new MetaColumnTags(authority, metaCatalogProjection, metaSecrets, tagEvents).register(metadataFactory);
             MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
                     sourceObjects, manualReads, config.role().isMaintenance() && moduleBootstrap != null
-                            ? Optional.of(moduleBootstrap::validateQualitySchedule) : Optional.empty());
+                            ? Optional.of(moduleBootstrap::validateQualitySchedule) : Optional.empty(),
+                    Optional.ofNullable(metaGovernanceAudit));
         }
     }
 

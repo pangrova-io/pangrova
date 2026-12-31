@@ -1,16 +1,27 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.StaticTableOperations;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.exceptions.NotFoundException;
+import org.apache.iceberg.inmemory.InMemoryInputFile;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.types.Conversions;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.ObjectVersion;
 
-import javax.sql.DataSource;
 import java.net.URI;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,20 +31,20 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Match each active mapping to an independent SDK file and the actual immutable MinIO artifact. */
-record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Map<String, Generation> generations) {
+/** Match each Meta-published scalar mapping to an independently opened immutable MinIO artifact and source SDK file. */
+record IcebergScalarRefreshAssertions(IndependentLocalProcesses processes, URI endpoint,
+        Map<String, Generation> generations) {
     private static final String BUCKET = "fixture-bucket";
     private static final String PREFIX = "warehouse/indexes/";
-
     private static final List<String> TYPES = List.of("BLOOM_FILTER", "HASH", "BTREE", "BITMAP", "NGRAM_BLOOM_FILTER");
 
     private record Artifact(String uri, String digest, String version, String snapshot, long rows) {}
 
-    private record Generation(String id, int number, String manifest, Map<String, Artifact> files) {}
+    private record Generation(String id, int number, String publication, Map<String, Artifact> files) {}
 
-    static IcebergScalarRefreshAssertions build(DataSource database, Statement sql, URI endpoint,
+    static IcebergScalarRefreshAssertions build(IndependentLocalProcesses processes, Statement sql, URI endpoint,
             long snapshot, Map<String, Long> files) throws Exception {
-        var builder = new IcebergScalarCompactionAssertions(database, sql);
+        var builder = new IcebergScalarCompactionAssertions(processes, sql);
         var original = new HashMap<String, Generation>();
         for (var type : TYPES) {
             if ("NGRAM_BLOOM_FILTER".equals(type)) {
@@ -48,12 +59,14 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Map<Str
             } else {
                 builder.build(name(type), type, snapshot);
             }
-            var generation = published(database, endpoint, snapshot, files, type);
+            var publication = builder.published(name(type), snapshot);
+            assertThat(publication).isNotNull();
+            var generation = published(processes, endpoint, snapshot, files, type, publication);
             assertThat(generation).isNotNull();
             assertThat(generation.files()).hasSize(1);
             original.put(type, generation);
         }
-        return verified(database, endpoint, original);
+        return verified(processes, endpoint, original);
     }
 
     private static String name(String type) {
@@ -62,11 +75,12 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Map<Str
 
     IcebergScalarRefreshAssertions verify(Statement sql, long snapshot, Map<String, Long> files, long newest)
             throws Exception {
+        var builder = new IcebergScalarCompactionAssertions(processes, sql);
         var generationsAfter = new HashMap<String, Generation>();
         for (var type : TYPES) {
             var next = await("refreshed " + type + " snapshot " + snapshot).atMost(150, TimeUnit.SECONDS)
                     .pollInterval(1, TimeUnit.SECONDS)
-                    .until(() -> published(database, endpoint, snapshot, files, type), Objects::nonNull);
+                    .until(() -> observed(builder, endpoint, snapshot, files, type), Objects::nonNull);
             verifyIncrement(generations.get(type), next, snapshot);
             generationsAfter.put(type, next);
         }
@@ -88,13 +102,20 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Map<Str
                 assertThat(rows.next()).isFalse();
             }
         }
-        return verified(database, endpoint, generationsAfter);
+        return verified(processes, endpoint, generationsAfter);
+    }
+
+    private static Generation observed(IcebergScalarCompactionAssertions builder, URI endpoint, long snapshot,
+            Map<String, Long> files, String type) throws Exception {
+        var publication = builder.published(name(type), snapshot);
+        if (publication == null) return null;
+        return published(builder.processes(), endpoint, snapshot, files, type, publication);
     }
 
     private static void verifyIncrement(Generation initial, Generation refreshed, long snapshot) {
         assertThat(refreshed.id()).isEqualTo(initial.id());
         assertThat(refreshed.number()).isEqualTo(initial.number() + 1);
-        assertThat(refreshed.manifest()).isNotEqualTo(initial.manifest());
+        assertThat(refreshed.publication()).isNotEqualTo(initial.publication());
         assertThat(refreshed.files()).hasSize(initial.files().size() + 1)
                 .containsAllEntriesOf(initial.files());
         var delta = new HashMap<>(refreshed.files());
@@ -103,111 +124,184 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Map<Str
         assertThat(added.snapshot()).isEqualTo(Long.toString(snapshot));
         assertThat(added.uri()).contains("/g" + refreshed.number() + "/");
         LoggerFactory.getLogger(IcebergScalarRefreshAssertions.class).info(
-                "Iceberg index={} snapshot={} generation={} prior={} manifest={} reused={} added={}",
-                refreshed.id(), snapshot, refreshed.number(), initial.manifest(), refreshed.manifest(),
+                "Iceberg index={} snapshot={} generation={} publication={} previous={} reused={} added={}",
+                refreshed.id(), snapshot, refreshed.number(), refreshed.publication(), initial.publication(),
                 initial.files().values().iterator().next().digest(), added.digest());
     }
 
-    private static IcebergScalarRefreshAssertions verified(DataSource db, URI endpoint,
+    private static IcebergScalarRefreshAssertions verified(IndependentLocalProcesses processes, URI endpoint,
             Map<String, Generation> current) {
         var artifacts = current.values().stream().flatMap(g -> g.files().values().stream()).toList();
         assertThat(current.values()).extracting(Generation::id).doesNotHaveDuplicates();
         assertThat(artifacts).extracting(Artifact::uri).doesNotHaveDuplicates();
-        try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
-                .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
-                        AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
+        try (var objects = s3(endpoint)) {
             var versions = objects.listObjectVersions(r -> r.bucket(BUCKET)
                     .prefix(PREFIX).maxKeys(artifacts.size() + 1));
             assertThat(versions.isTruncated()).isFalse();
             assertThat(versions.versions()).hasSize(artifacts.size());
             assertThat(versions.deleteMarkers()).isEmpty();
         }
-        return new IcebergScalarRefreshAssertions(db, endpoint, Map.copyOf(current));
+        return new IcebergScalarRefreshAssertions(processes, endpoint, Map.copyOf(current));
     }
 
-    static void awaitColumnStatistics(DataSource db, String queryId, long snapshot, String file, long value) {
-        await("SQL " + queryId + " column statistics for accepted snapshot " + snapshot)
+    static void awaitColumnStatistics(IndependentLocalProcesses processes, String queryId,
+            ProcessMetaAuthority.IcebergHead head, String file, long value) {
+        await("SQL " + queryId + " column statistics for accepted snapshot " + head.snapshot())
                 .atMost(150, TimeUnit.SECONDS)
-                .untilAsserted(() -> verifyColumnStatistics(db, queryId, snapshot, file, value));
+                .untilAsserted(() -> verifyColumnStatistics(processes, queryId, head, file, value));
     }
 
-    private static void verifyColumnStatistics(DataSource db, String queryId, long snapshot, String file,
-            long value) throws SQLException {
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT s.snapshot_id, s.min_value, s.max_value, s.row_count, s.null_count
-                FROM write_commit_receipts w
-                JOIN iceberg_catalog_publications p ON p.fingerprint = w.commit_fingerprint
-                JOIN iceberg_catalog_publication_members m ON m.fingerprint = p.fingerprint
-                JOIN write_commit_reserved_objects o ON o.reservation = m.reservation
-                JOIN file_column_statistics s ON s.tenant_id = w.tenant_id AND s.catalog_name = w.catalog_name
-                   AND s.schema_name = 'db' AND s.table_name = 'docs' AND s.data_file_path = o.uri
-                WHERE w.query_id = ? AND w.state = 'COMMITTED' AND w.catalog_name = 'lake'
-                   AND p.snapshot_id = ? AND o.uri = ? AND o.fingerprint = w.commit_fingerprint
-                   AND s.column_name = 'id'
-                """)) {
-            statement.setString(1, queryId);
-            statement.setLong(2, snapshot);
-            statement.setString(3, file);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).as("statistics for original committed file %s", file).isTrue();
-                assertThat(rows.getString("snapshot_id")).isEqualTo(Long.toString(snapshot));
-                assertThat(rows.getString("min_value")).isEqualTo(Long.toString(value));
-                assertThat(rows.getString("max_value")).isEqualTo(Long.toString(value));
-                assertThat(rows.getLong("row_count")).isOne();
-                assertThat(rows.getLong("null_count")).isZero();
-                assertThat(rows.next()).as("no other snapshot may adopt this file's statistics").isFalse();
+    private static void verifyColumnStatistics(IndependentLocalProcesses processes, String queryId,
+            ProcessMetaAuthority.IcebergHead head, String file, long value) throws Exception {
+        assertThat(processes.history(queryId).admission().queryId()).isEqualTo(queryId);
+        var exact = new HashMap<String, byte[]>();
+        try (var objects = s3(endpoint)) {
+            var receipts = new ArrayList<>(head.members());
+            receipts.add(head.metadata());
+            for (var receipt : receipts) {
+                var revision = receipt.revision();
+                var stored = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(revision.objectKey())
+                        .versionId(revision.versionId()));
+                assertThat(stored.response().versionId()).isEqualTo(revision.versionId());
+                byte[] bytes = stored.asByteArray();
+                assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(receipt.sha256());
+                exact.put(receipt.uri(), bytes);
+            }
+            try (var io = new ExactThenS3FileIO(exact, objects)) {
+                var metadata = TableMetadataParser.read(io, head.metadata().uri());
+                var snapshot = metadata.snapshot(head.snapshot());
+                assertThat(snapshot).as("accepted snapshot %s", head.snapshot()).isNotNull();
+                assertThat(metadata.uuid()).isEqualTo(head.table());
+                var table = new BaseTable(new StaticTableOperations(metadata, io), "lake.db.docs");
+                var field = metadata.schema().findField("id");
+                assertThat(field).isNotNull();
+                DataFile selected = null;
+                try (var tasks = table.newScan().useSnapshot(head.snapshot()).includeColumnStats().planFiles()) {
+                    for (var task : tasks) {
+                        if (file.equals(task.file().location())) {
+                            assertThat(selected).as("one exact source file in snapshot").isNull();
+                            selected = task.file();
+                            assertThat(task.deletes()).isEmpty();
+                        }
+                    }
+                }
+                assertThat(selected).as("statistics for original committed file %s", file).isNotNull();
+                assertThat(selected.recordCount()).isOne();
+                assertThat(selected.nullValueCounts()).containsEntry(field.fieldId(), 0L);
+                assertThat(selected.lowerBounds()).containsKey(field.fieldId());
+                assertThat(selected.upperBounds()).containsKey(field.fieldId());
+                assertThat(Conversions.fromByteBuffer(field.type(), selected.lowerBounds().get(field.fieldId())))
+                        .isEqualTo(value);
+                assertThat(Conversions.fromByteBuffer(field.type(), selected.upperBounds().get(field.fieldId())))
+                        .isEqualTo(value);
+                // The statistics belong to this accepted append, not to the selected file's parent snapshot.
+                if (snapshot.parentId() != null) {
+                    try (var parent = table.newScan().useSnapshot(snapshot.parentId()).includeColumnStats().planFiles()) {
+                        for (var task : parent) {
+                            assertThat(task.file().location())
+                                    .as("original file is absent from the accepted parent snapshot")
+                                    .isNotEqualTo(file);
+                        }
+                    }
+                }
             }
         }
     }
 
-    private static Generation published(DataSource db, URI endpoint, long snapshot, Map<String, Long> files,
-            String type) throws SQLException {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT d.index_id,d.generation,g.manifest_sha256,g.object_count,g.row_count AS total_rows,
-                       m.data_file_path,m.index_file_path,m.checksum,m.index_size_bytes,m.row_count,m.snapshot_token
-                FROM index_descriptors d JOIN index_generation_manifests g USING (index_id,generation)
-                JOIN index_file_mappings m USING (index_id,generation)
-                JOIN index_scalar_snapshot_pins p USING (index_id,generation)
-                JOIN iceberg_catalog_publications a ON a.fingerprint=p.iceberg_fingerprint
-                WHERE d.index_name=? AND d.index_type=? AND d.catalog_name='lake' AND d.schema_name='db'
-                  AND d.table_name='docs' AND d.state='READY' AND g.state='ACTIVE'
-                  AND g.source_snapshot=? AND a.snapshot_id=?
-                """)) {
-            query.setString(1, name(type));
-            query.setString(2, type);
-            query.setString(3, Long.toString(snapshot));
-            query.setLong(4, snapshot);
-            try (var rows = query.executeQuery()) {
-                if (!rows.next()) return null;
-                var id = rows.getString("index_id");
-                int number = rows.getInt("generation");
-                var manifest = rows.getString("manifest_sha256");
-                assertThat(manifest).matches("[a-f0-9]{64}");
-                assertThat(rows.getLong("object_count")).isEqualTo(files.size());
-                assertThat(rows.getLong("total_rows")).isEqualTo(files.values().stream().mapToLong(v -> v).sum());
-                var artifacts = new HashMap<String, Artifact>();
-                try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
-                        .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
-                                AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
-                    do {
-                        String data = rows.getString("data_file_path");
-                        assertThat(files).containsEntry(data, rows.getLong("row_count"));
-                        String uri = rows.getString("index_file_path");
-                        assertThat(uri).startsWith("s3://" + BUCKET + "/" + PREFIX);
-                        String key = URI.create(uri).getPath().substring(1);
-                        assertThat(rows.getLong("index_size_bytes")).isBetween(1L, 1024L * 1024);
-                        var blob = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(key).range("bytes=0-1048575"));
-                        assertThat(blob.response().versionId()).isNotBlank().isNotEqualTo("null");
-                        assertThat(blob.response().contentLength()).isEqualTo(rows.getLong("index_size_bytes"));
-                        var digest = Sha256Digests.sha256Hex(blob.asByteArray());
-                        assertThat(digest).isEqualTo(rows.getString("checksum"));
-                        assertThat(artifacts.put(data, new Artifact(uri, digest, blob.response().versionId(),
-                                rows.getString("snapshot_token"), rows.getLong("row_count")))).isNull();
-                    } while (rows.next());
-                    assertThat(artifacts.keySet()).isEqualTo(files.keySet());
-                }
-                return new Generation(id, number, manifest, Map.copyOf(artifacts));
+    private static Generation published(IndependentLocalProcesses processes, URI endpoint, long snapshot,
+            Map<String, Long> files, String type, IcebergScalarCompactionAssertions.Publication publication)
+            throws Exception {
+        try (var objects = s3(endpoint)) {
+            var versions = objects.listObjectVersions(r -> r.bucket(BUCKET)
+                    .prefix(PREFIX + "v3/lake/db/docs/" + publication.indexId() + "/").maxKeys(4096));
+            assertThat(versions.isTruncated()).as("bounded index artifact version history").isFalse();
+            assertThat(versions.deleteMarkers()).isEmpty();
+            var artifacts = new HashMap<String, Artifact>();
+            for (var data : files.keySet()) {
+                String suffix = "/" + Sha256Digests.sha256Hex(data).substring(0, 32) + ".idx";
+                var selected = versions.versions().stream()
+                        .filter(v -> v.key().endsWith(suffix))
+                        .map(v -> new IndexedVersion(v, generation(v.key(), publication.indexId())))
+                        .filter(v -> v.generation() >= 0 && v.generation() <= publication.generation())
+                        .max(java.util.Comparator.comparingInt(IndexedVersion::generation))
+                        .orElseThrow(() -> new AssertionError("No Meta published scalar artifact for " + data));
+                assertThat(selected.version().versionId()).isNotBlank().isNotEqualTo("null");
+                var stored = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(selected.version().key())
+                        .versionId(selected.version().versionId()));
+                assertThat(stored.response().versionId()).isEqualTo(selected.version().versionId());
+                byte[] body = stored.asByteArray();
+                assertThat(body.length).isBetween(1, 1024 * 1024);
+                var uri = "s3://" + BUCKET + "/" + selected.version().key();
+                assertThat(uri).startsWith("s3://" + BUCKET + "/" + PREFIX);
+                var artifact = new Artifact(uri, Sha256Digests.sha256Hex(body), selected.version().versionId(),
+                        Long.toString(snapshot), files.get(data));
+                assertThat(artifacts.put(data, artifact)).isNull();
             }
+            assertThat(artifacts.keySet()).isEqualTo(files.keySet());
+            assertThat(publication.objects()).isEqualTo(files.size());
+            return new Generation(publication.indexId(), publication.generation(), publication.fingerprint(),
+                    Map.copyOf(artifacts));
+        }
+    }
+
+    private record IndexedVersion(ObjectVersion version, int generation) {}
+
+    private static int generation(String key, String indexId) {
+        var prefix = PREFIX + "v3/lake/db/docs/" + indexId + "/g";
+        if (!key.startsWith(prefix)) return -1;
+        int end = key.indexOf('/', prefix.length());
+        if (end < 0) return -1;
+        try {
+            return Integer.parseInt(key.substring(prefix.length(), end));
+        } catch (NumberFormatException invalid) {
+            return -1;
+        }
+    }
+
+    private static S3Client s3(URI endpoint) {
+        return S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
+                        AwsBasicCredentials.create("minioadmin", "minioadmin"))).build();
+    }
+
+    /** Exact versioned member bytes first; immutable historical SDK metadata is read by its unique key. */
+    private static final class ExactThenS3FileIO implements FileIO {
+        private final Map<String, byte[]> exact = new HashMap<>();
+        private final S3Client objects;
+        private boolean closed;
+
+        ExactThenS3FileIO(Map<String, byte[]> exact, S3Client objects) {
+            this.exact.putAll(exact);
+            this.objects = objects;
+        }
+
+        @Override public InputFile newInputFile(String location) {
+            if (closed) throw new IllegalStateException("Snapshot view is closed");
+            byte[] bytes = exact.get(location);
+            if (bytes == null) {
+                var uri = URI.create(location);
+                if (!"s3".equals(uri.getScheme())) throw new NotFoundException("Snapshot did not contain %s", location);
+                try {
+                    bytes = objects.getObjectAsBytes(r -> r.bucket(uri.getHost())
+                            .key(uri.getPath().substring(1))).asByteArray();
+                } catch (RuntimeException missing) {
+                    throw new NotFoundException("Snapshot did not contain %s", location);
+                }
+            }
+            return new InMemoryInputFile(location, bytes);
+        }
+
+        @Override public OutputFile newOutputFile(String location) {
+            throw new UnsupportedOperationException("Readback does not write SDK files");
+        }
+
+        @Override public void deleteFile(String location) {
+            throw new UnsupportedOperationException("Readback does not delete SDK files");
+        }
+
+        @Override public void close() {
+            exact.clear();
+            closed = true;
         }
     }
 }

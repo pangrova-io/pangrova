@@ -113,6 +113,8 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
                             new IllegalArgumentException("Missing explicit meta.client.query-journal-provider"));
             provider.requireSeparateRole(config, key, MetaDeploymentOptions.WORKER_CERTIFICATE_CHAIN,
                     MetaDeploymentOptions.WORKER_PRIVATE_KEY);
+            provider.requireSeparateRole(config, key, MetaDeploymentOptions.TASK_WINDOW_CERTIFICATE_CHAIN,
+                    MetaDeploymentOptions.TASK_WINDOW_PRIVATE_KEY);
             if (certificate == MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_CERTIFICATE_CHAIN) {
                 provider.requireSeparateRole(config, key,
                         MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN,
@@ -214,7 +216,47 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
         worker.requireSeparateRole(config, workerKey,
                 MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_CERTIFICATE_CHAIN,
                 MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_PRIVATE_KEY);
+        worker.requireSeparateRole(config, workerKey,
+                MetaDeploymentOptions.TASK_WINDOW_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.TASK_WINDOW_PRIVATE_KEY);
         return Optional.of(new WorkerIdentity(worker, fingerprint(leaf)));
+    }
+
+    /** Independent TaskWindow identity; never reuses the Coordinator or another dedicated role key. */
+    public record TaskWindowIdentity(MetaDeploymentSettings deployment, String leafSha256) {}
+
+    /** Selects the dedicated TaskWindow channel whenever the explicit Meta identity is configured. */
+    public static Optional<TaskWindowIdentity> selectTaskWindow(PangrovaConfiguration config) {
+        if (config.getOptional(MetaDeploymentOptions.TASK_WINDOW_CERTIFICATE_CHAIN).isEmpty()
+                && config.getOptional(MetaDeploymentOptions.TASK_WINDOW_PRIVATE_KEY).isEmpty()) {
+            return Optional.empty();
+        }
+        var taskWindow = from(config, MetaDeploymentOptions.TASK_WINDOW_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.TASK_WINDOW_PRIVATE_KEY);
+        Certificate leaf = readLeaf(taskWindow.certificateChain(),
+                MetaDeploymentOptions.TASK_WINDOW_CERTIFICATE_CHAIN);
+        PublicKey key = leaf.getPublicKey();
+        taskWindow.requireSeparateRole(config, key, MetaDeploymentOptions.CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.PRIVATE_KEY);
+        taskWindow.requireSeparateRole(config, key, MetaDeploymentOptions.AUTHENTICATION_ISSUER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.AUTHENTICATION_ISSUER_PRIVATE_KEY);
+        taskWindow.requireSeparateRole(config, key, MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.QUERY_JOURNAL_PROVIDER_PRIVATE_KEY);
+        taskWindow.requireSeparateRole(config, key, MetaDeploymentOptions.WORKER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.WORKER_PRIVATE_KEY);
+        taskWindow.requireSeparateRole(config, key, MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_PRIVATE_KEY);
+        taskWindow.requireSeparateRole(config, key,
+                MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_PRIVATE_KEY);
+        taskWindow.requireSeparateRole(config, key, MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_PRIVATE_KEY);
+        return Optional.of(new TaskWindowIdentity(taskWindow, fingerprint(leaf)));
+    }
+
+    /** Leaf fingerprint of an explicitly selected credential chain. */
+    public static String leafSha256(Path chain, ConfigOption<String> option) {
+        return fingerprint(readLeaf(material(chain), option));
     }
 
     private static String fingerprint(Certificate leaf) {

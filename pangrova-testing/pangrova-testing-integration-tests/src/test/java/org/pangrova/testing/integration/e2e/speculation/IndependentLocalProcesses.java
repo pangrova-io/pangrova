@@ -133,6 +133,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
             new java.util.HashMap<>();
     private Map<String, String> externalRegistrationEnvironment = Map.of();
     private Path originalOssBlobTrustCa;
+    private final java.util.Set<String> lanceSnapshotTargets = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final Map<String, Map<Long, ProcessMetaAuthority.OriginalLance>> lanceSnapshots =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private record CoordinatorQualification(Class<?> launcher, String directoryProperty, Path directory,
             List<Class<?>> supportingFixtures) { }
 
@@ -342,6 +345,48 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     void allowCatalog(String catalog, String... additionalSchemas) {
         security.allowCatalog(catalog, additionalSchemas);
+        if (additionalSchemas.length == 0) trackLanceTable(catalog, "default", "records");
+        for (var schema : additionalSchemas) trackLanceTable(catalog, schema, "records");
+    }
+
+    /** Record exact Meta accepted snapshots for this Lance table whenever a public write advances it. */
+    void trackLanceTable(String catalog, String schema, String table) {
+        if (catalog == null || schema == null || table == null) return;
+        lanceSnapshotTargets.add(catalog + "\u0000" + schema + "\u0000" + table);
+    }
+
+    void captureLanceSnapshots() {
+        if (coordinator == null || coordinatorPort <= 0) return;
+        for (var target : List.copyOf(lanceSnapshotTargets)) {
+            var parts = target.split("\u0000", -1);
+            if (parts.length != 3) continue;
+            try {
+                var snapshot = security.meta().lance(coordinatorId(), parts[0], parts[1], parts[2]);
+                lanceSnapshots.computeIfAbsent(target, ignored -> new java.util.concurrent.ConcurrentHashMap<>())
+                        .put(snapshot.reference().version(), snapshot);
+            } catch (IOException | RuntimeException absentOrNotLance) {
+                // Not yet created, or a format without an ordinary Lance declaration.
+            }
+        }
+    }
+
+    ProcessMetaAuthority.OriginalLance publishedLance(String catalog, String schema, String table, long version)
+            throws IOException {
+        captureLanceSnapshots();
+        var target = catalog + "\u0000" + schema + "\u0000" + table;
+        var versions = lanceSnapshots.get(target);
+        if (versions != null) {
+            var recorded = versions.get(version);
+            if (recorded != null) return recorded;
+        }
+        var current = security.meta().lance(coordinatorId(), catalog, schema, table);
+        if (current.reference().version() == version) {
+            lanceSnapshots.computeIfAbsent(target, ignored -> new java.util.concurrent.ConcurrentHashMap<>())
+                    .put(version, current);
+            return current;
+        }
+        throw new IOException("No recorded original Meta snapshot for " + catalog + "." + schema + "." + table
+                + " version " + version);
     }
 
     void enablePhysicalDatasetQualification() {
@@ -2843,11 +2888,15 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     QueryResult query(String sql, ResultProtocol expectedProtocol) throws Exception {
-        return requireSuccessfulExecution(executeSql(sql, expectedProtocol), ResultDisposition.STREAM, expectedProtocol);
+        var result = requireSuccessfulExecution(executeSql(sql, expectedProtocol), ResultDisposition.STREAM, expectedProtocol);
+        captureLanceSnapshots();
+        return result;
     }
 
     QueryResult command(String sql, ResultProtocol clientProtocol) throws Exception {
-        return requireSuccessfulExecution(executeSql(sql, clientProtocol), ResultDisposition.NONE, clientProtocol);
+        var result = requireSuccessfulExecution(executeSql(sql, clientProtocol), ResultDisposition.NONE, clientProtocol);
+        captureLanceSnapshots();
+        return result;
     }
 
     QueryResult requireSuccessfulExecution(

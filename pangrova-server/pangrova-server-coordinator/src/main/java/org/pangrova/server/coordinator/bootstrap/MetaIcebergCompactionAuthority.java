@@ -291,6 +291,8 @@ final class MetaIcebergCompactionAuthority implements IcebergCompactionAdmission
                 || selected.stream().noneMatch(member -> member.uri().equals(candidate.metadataUri()))) {
             throw new IllegalStateException("Selected Iceberg metadata closure changed");
         }
+        IcebergCompactionObservation.beforePublication(input.request().run().tableId(),
+                input.request().run().runId(), input.request().run().epoch());
         metadata.publish(Optional.of(new CompactionObjectLedger.IcebergCandidate(candidate.metadataUri(),
                 terminal.parentFingerprint(), terminal.snapshotId(), terminal.sequence(), terminal.membershipDigest(),
                 terminal.versionAfter(), verified.settlementSha256(), verified.manifestListUri(),

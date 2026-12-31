@@ -82,7 +82,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 processes.verifyProvisionedPaimon();
                 processes.startSecondWorker();
-                var published = publishForSql(processes, "lake");
+                var published = PaimonProcessCatalogs.publishForSql(processes, "lake");
                 var expected = published.stream().map(original -> {
                     var snapshot = original.acceptedSdkSnapshot();
                     return new HistoryRow(snapshot.id(), snapshot.schemaId(), snapshot.commitKind().name(),
@@ -131,7 +131,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 processes.verifyProvisionedPaimon();
                 processes.startSecondWorker();
-                var issued = publishForSql(processes, "lake");
+                var issued = PaimonProcessCatalogs.publishForSql(processes, "lake");
                 var table = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
                 var host = processes.paimon("lake");
                 var selected = host.select(table, java.util.OptionalLong.empty()).orElseThrow();
@@ -206,7 +206,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     }
 
     // Only acknowledged metadata objects enter the standalone SDK catalog. No serving split or SQL result is reused.
-    private Oracle sdkManifest(ProcessPaimonCatalog host, S3Client objects, Published published)
+    private Oracle sdkManifest(ProcessPaimonCatalog host, S3Client objects, PaimonProcessCatalogs.Published published)
             throws Exception {
         var publication = published.publication();
         var snapshot = published.acceptedSdkSnapshot();
@@ -417,7 +417,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 processes.verifyProvisionedPaimon();
                 processes.startSecondWorker();
-                var snapshots = publishForSql(processes, "lake");
+                var snapshots = PaimonProcessCatalogs.publishForSql(processes, "lake");
                 String oldQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF "
                         + snapshots.get(0).publication().snapshot() + " ORDER BY id";
                 String newQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF "
@@ -495,30 +495,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     }
 
 
-    private static String datasetTableSql(String catalog) {
-        return "CREATE TABLE " + catalog + ".db.docs (id BIGINT) WITH ('file.format'='parquet',"
-                + "'manifest.merge-min-count'='1000')";
-    }
-
-    record Published(ProcessPaimonCatalog host, org.pangrova.protocol.catalog.PaimonRetainedPublication publication,
-            String key) {
-        org.apache.paimon.Snapshot acceptedSdkSnapshot() {
-            return host.snapshot(publication);
-        }
-
-        List<Long> sdkRows() throws Exception {
-            return host.rows(publication).stream().map(row -> row.getLong("id")).sorted().toList();
-        }
-    }
-
-    static List<Published> publishForSql(IndependentLocalProcesses processes, String catalog) throws Exception {
-        var reports = Files.createTempDirectory(processes.warehouse(), "paimon-preflight-");
-        var report = PaimonSdkPreflight.unqualifiedCreate(processes, reports, catalog);
-        processes.enrollPaimonCompaction(catalog, report);
-        return publishWithEnrolledRoles(processes, catalog);
-    }
-
-    private static List<Published> publishWithBothSources(IndependentLocalProcesses processes,
+    private static List<PaimonProcessCatalogs.Published> publishWithBothSources(IndependentLocalProcesses processes,
             IndependentStageStorage storage) throws Exception {
         var reports = Files.createTempDirectory(processes.warehouse(), "mixed-originals-");
         var ice = ManagedDatasetCatalogFixture.emptySource(processes, storage, "ice_source", reports);
@@ -526,68 +503,12 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         processes.enrollSdkCompaction(Map.of(
                 SdkCompactionFixtureManifest.ICEBERG, new IndependentLocalProcesses.SdkCatalog("ice_source", ice),
                 SdkCompactionFixtureManifest.PAIMON, new IndependentLocalProcesses.SdkCatalog("lake", paimon)));
-        return publishWithEnrolledRoles(processes, "lake");
+        return PaimonProcessCatalogs.publishWithEnrolledRoles(processes, "lake");
     }
 
-    private static List<Published> publishWithEnrolledRoles(IndependentLocalProcesses processes, String catalog)
-            throws Exception {
-        String name = catalog + ".db.docs";
-        processes.command(datasetTableSql(catalog), FLIGHT);
-        var host = processes.paimon(catalog);
-        var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
-        var result = new ArrayList<Published>();
-        var keys = new java.util.HashSet<String>();
-        assertThat(host.initial(key)).isPresent();
-        for (long value : List.of(7L, 9L)) {
-            var write = processes.command("INSERT INTO " + name + " VALUES (" + value + ")", FLIGHT);
-            var publication = host.select(key, java.util.OptionalLong.empty()).orElseThrow().publication();
-            var original = host.original(publication);
-            if (!result.isEmpty()) {
-                var prior = result.get(0).publication();
-                assertThat(publication.root().tableUuid()).isEqualTo(prior.root().tableUuid());
-                assertThat(publication.snapshot()).isGreaterThan(prior.snapshot());
-                assertThat(publication.revision()).isNotEqualTo(prior.revision());
-                assertThat(original.request().original().parentRevision()).isEqualTo(prior.revision());
-                assertThat(original.request().original().parentSnapshot()).isEqualTo(prior.snapshot());
-            }
-            var files = original.members().stream().filter(member -> URI.create(member.uri()).getRawPath()
-                    .endsWith(".parquet")).filter(member -> keys.add(member.uri())).toList();
-            assertThat(files).hasSize(1);
-            var file = files.get(0);
-            requireWorkerReceipt(processes, write.queryId(), publication, file);
-            result.add(new Published(host, publication, URI.create(file.uri()).getRawPath().substring(1)));
-        }
-        for (var published : result) {
-            var exact = published.publication();
-            assertThat(host.select(key, java.util.OptionalLong.of(exact.snapshot())).orElseThrow().publication())
-                    .isEqualTo(exact);
-            assertThat(published.acceptedSdkSnapshot().id()).isEqualTo(exact.snapshot());
-        }
-        assertThat(result.get(0).sdkRows()).containsExactly(7L);
-        assertThat(result.get(1).sdkRows()).containsExactly(7L, 9L);
-        return List.copyOf(result);
-    }
-
-    /** An SDK row proves contents; only the actual assigned Worker's receipt proves who published the file. */
-    private static void requireWorkerReceipt(IndependentLocalProcesses processes, String queryId,
-            PaimonRetainedPublication publication, CatalogObjectMembership.Receipt expected) {
-        var originals = new java.util.HashSet<com.google.protobuf.ByteString>();
-        for (var delivery : processes.reports().deliveries()) {
-            var report = delivery.report();
-            if (!queryId.equals(report.queryId()) || report.writeResult() == null) continue;
-            // Managed INSERT sends exactly one original SDK receipt per winning task, not generic connector fragments.
-            assertThat(report.writeResult().commitFragments()).isEmpty();
-            var wire = report.writeResult().commitMetadata();
-            if (!PaimonWorkerWriteReceipt.isEnvelope(wire)) continue;
-            var receipt = PaimonWorkerWriteReceipt.decode(wire);
-            if (!expected.uri().equals(receipt.object().uri())) continue;
-            assertThat(report.terminalEvidence()).isNotNull();
-            assertThat(receipt.seal().getAttempt()).isEqualTo(report.terminalEvidence().report().getAttempt());
-            assertThat(receipt.object().toMembershipReceipt(publication.root().scope())).isEqualTo(expected);
-            originals.add(com.google.protobuf.ByteString.copyFrom(wire));
-        }
-        // The transport may redeliver an identical terminal report, but never a second original.
-        assertThat(originals).as("acknowledged Worker receipt for %s", expected.uri()).hasSize(1);
+    private static String datasetTableSql(String catalog) {
+        return "CREATE TABLE " + catalog + ".db.docs (id BIGINT) WITH ('file.format'='parquet',"
+                + "'manifest.merge-min-count'='1000')";
     }
 
     public static void verifyHistoricalDataset(boolean mixed) throws Exception {
@@ -615,11 +536,11 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                         "warehouse");
                 processes.verifyProvisionedPaimon();
                 processes.startSecondWorker();
-                List<Published> publications;
+                List<PaimonProcessCatalogs.Published> publications;
                 if (mixed) {
                     publications = publishWithBothSources(processes, storage);
                 } else {
-                    publications = publishForSql(processes, "lake");
+                    publications = PaimonProcessCatalogs.publishForSql(processes, "lake");
                 }
                 var old = publications.get(0);
                 var current = publications.get(1);

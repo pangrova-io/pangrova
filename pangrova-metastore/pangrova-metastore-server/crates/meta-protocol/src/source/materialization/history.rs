@@ -31,6 +31,17 @@ macro_rules! tags {
 }
 
 tags!(RefreshKind { Full = 1, AppendOnly = 2, PartitionReplace = 3, AffectedKey = 4, Cdc = 5 });
+impl RefreshKind {
+    /// Every kind representable by an original accepted refresh: FULL without
+    /// an interval, or one of the four original interval kinds.
+    pub const ALL: [Self; 5] = [
+        Self::Full,
+        Self::AppendOnly,
+        Self::PartitionReplace,
+        Self::AffectedKey,
+        Self::Cdc,
+    ];
+}
 tags!(Trigger { Manual = 1, Scheduled = 2, Repair = 3, Creation = 4 });
 tags!(AttemptState {
     Preparing = 1, Building = 2, Committed = 3, Published = 4,
@@ -424,6 +435,34 @@ mod tests {
             let payload = roundtrip(fact);
             assert_eq!(payload.len(), len);
             assert_eq!(format!("{:x}", Sha256::digest(payload)), digest);
+        }
+    }
+
+    #[test]
+    fn refresh_kinds_preserve_all_five_exact_tags_and_reject_unknown_values() {
+        for (tag, kind) in [
+            (1u8, RefreshKind::Full),
+            (2, RefreshKind::AppendOnly),
+            (3, RefreshKind::PartitionReplace),
+            (4, RefreshKind::AffectedKey),
+            (5, RefreshKind::Cdc),
+        ] {
+            let mut row = refresh(AttemptState::Published, None);
+            row.kind = kind;
+            let payload = roundtrip(HistoryFact::Refresh(row.clone()));
+            let HistoryFact::Refresh(decoded) = HistoryFact::decode(&payload).unwrap() else {
+                panic!("expected refresh");
+            };
+            assert_eq!(decoded.kind, kind);
+            let mut object_bytes = Vec::new();
+            row.object.append(&mut object_bytes).unwrap();
+            let kind_offset = 2 + 16 + object_bytes.len() + 8;
+            assert_eq!(payload[kind_offset], tag);
+            let mut invalid = payload;
+            invalid[kind_offset] = 0;
+            assert_eq!(HistoryFact::decode(&invalid), Err(CodecError::Kind));
+            invalid[kind_offset] = 6;
+            assert_eq!(HistoryFact::decode(&invalid), Err(CodecError::Kind));
         }
     }
 

@@ -59,14 +59,14 @@ public final class MaterializationIntervalClient {
             if(source.logical()||catalogRevision<=0||incarnation.equals(new UUID(0,0))||epoch<2
                     ||scope.minimumPublicationRevision()<=0||definitionRevision<=0||definitionRevision>scope.minimumPublicationRevision()
                     ||baseGeneration.equals(new UUID(0,0))||beforeSnapshot<=0||targetSnapshot<=0||beforeSnapshot==targetSnapshot
-                    ||targetHeadRevision<2||mode!=ChangeSetMode.APPEND_ONLY&&mode!=ChangeSetMode.PARTITION_REPLACE) throw invalid();
+                    ||targetHeadRevision<2||!MaterializationDefinitionClient.isIntervalMode(mode)) throw invalid();
         }
         byte[] body(){
             return SourceCatalogIntentCodec.encode(out->{
                 MaterializationDefinitionClient.writeIdentity(out,owner,acceptance,scope,name,catalogIncarnation,
                         catalogRevision,incarnation,dynamic,List.of(source),epoch,OptionalLong.empty());
                 out.writeLong(scope.minimumPublicationRevision());out.writeLong(definitionRevision);
-                out.write(digestBytes(definitionSha256));out.writeByte(mode==ChangeSetMode.APPEND_ONLY?1:2);
+                out.write(digestBytes(definitionSha256));out.writeByte(MaterializationDefinitionClient.intervalModeTag(mode));
                 out.writeLong(baseGeneration.getMostSignificantBits());out.writeLong(baseGeneration.getLeastSignificantBits());
                 out.write(digestBytes(beforeRetainedUseSha256));out.writeLong(beforeSnapshot);out.writeLong(targetSnapshot);
                 out.writeLong(targetHeadRevision);out.write(digestBytes(targetHeadSha256));

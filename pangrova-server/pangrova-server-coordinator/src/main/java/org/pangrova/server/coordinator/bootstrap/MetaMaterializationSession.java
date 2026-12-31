@@ -430,14 +430,20 @@ final class MetaMaterializationSession {
                 Optional.empty());
     }
 
+    static org.pangrova.connector.api.enums.ChangeSetMode intervalMode(IncrementalStrategy strategy){
+        return switch(strategy==null?IncrementalStrategy.AUTO:strategy){
+            case AUTO,APPEND_ONLY->org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY;
+            case PARTITION_REPLACE->org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE;
+            case AFFECTED_KEY->org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY;
+            case CDC->org.pangrova.connector.api.enums.ChangeSetMode.CDC;
+        };
+    }
+
     private void prepareInterval(Declaration row,Original definition,Query query){
         if(scheduled.isPresent()||row.sources().size()!=1||row.sources().get(0).logical()
                 ||intervalSelection!=null||intervalRequest!=null||dependencyReader!=null)throw unavailable();
-        var mode=switch(definition.strategy()==null?IncrementalStrategy.AUTO:definition.strategy()){
-            case AUTO,APPEND_ONLY->org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY;
-            case PARTITION_REPLACE->org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE;
-            default->throw unavailable();
-        };
+        var mode=intervalMode(definition.strategy());
+        MetaMaterializationIntervalRead.requireQualifiedMode(mode);
         var active=row.active().orElseThrow(MetaMaterializationSession::denied);
         var storage=access.runtime().materializationAuthority();
         // This historical observation provides only identity of the old source

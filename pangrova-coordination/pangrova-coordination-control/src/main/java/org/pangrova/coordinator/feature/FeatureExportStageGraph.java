@@ -9,8 +9,20 @@ import org.pangrova.generation.api.enums.GenerationExchangeDistribution;
 import org.pangrova.planner.enums.StageTerminalPurpose;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.execution.template.GenerationStageTemplateCodec;
+import org.pangrova.coordinator.query.execution.dispatch.dag.binding.DAGStagePlanBinder;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.StageSplitPartitions;
 import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver;
+import org.pangrova.planner.api.enums.AiInvocationOperation;
+import org.pangrova.planner.api.enums.RetrievalKind;
+import org.pangrova.planner.api.retrieval.RetrievalTopKPlanHint;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
+import org.pangrova.protocol.capability.CapabilityIdentities;
+import org.pangrova.protocol.v2.CapabilityRef;
+import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.RelationDetailEnvelope;
+import org.pangrova.protocol.v2.ScoreDirection;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.protocol.substrait.GeneratedValuesOverlayPlanBinder;
 import org.pangrova.protocol.substrait.GeneratedValuesOverlayPlanBinder.ReadOverlay;
@@ -31,6 +43,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.List;
@@ -87,7 +100,13 @@ final class FeatureExportStageGraph {
 
     static FixedAllocation fixedAllocation(AuthorizedStageGraph graph, Map<String, List<GenerationSplit>> sources,
             boolean deferGenerated) {
-        requireSourceAllocations(graph, sources, deferGenerated);
+        return fixedAllocation(graph, sources, deferGenerated, Map.of(), List.of());
+    }
+
+    private static FixedAllocation fixedAllocation(AuthorizedStageGraph graph,
+            Map<String, List<GenerationSplit>> sources, boolean deferGenerated,
+            Map<Integer, BoundExecutionPlan> resolvedStages, List<ModelSnapshot> modelSnapshots) {
+        requireSourceAllocations(graph, sources, deferGenerated, resolvedStages, modelSnapshots);
         var stages = new TreeMap<Integer, List<List<GenerationSplit>>>();
         for (var stage : graph.stages()) {
             var weighted = stageSplits(stage, sources).stream()
@@ -119,9 +138,10 @@ final class FeatureExportStageGraph {
     }
 
     private static void requireSourceAllocations(AuthorizedStageGraph graph,
-            Map<String, List<GenerationSplit>> sources, boolean deferGenerated) {
+            Map<String, List<GenerationSplit>> sources, boolean deferGenerated,
+            Map<Integer, BoundExecutionPlan> resolvedStages, List<ModelSnapshot> modelSnapshots) {
         if (sources.isEmpty()) throw new IllegalArgumentException("Export source allocation is empty");
-        requireAdmitted(graph, sources.keySet(), deferGenerated);
+        requireAdmitted(graph, sources.keySet(), deferGenerated, resolvedStages, modelSnapshots);
         var observed = new java.util.HashSet<String>();
         sources.forEach((id, splits) -> {
             for (var split : splits) {
@@ -215,11 +235,28 @@ final class FeatureExportStageGraph {
             Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation,
             Optional<FixedAllocation> fixedAllocation, long retainedComputeSourceReadBytesPerTask,
             Optional<BoundExecutionPlan> generatedRelational) {
+        return prepare(graph, jobId, sources, sink, maxAttempts, independentAllocation, fixedAllocation,
+                retainedComputeSourceReadBytesPerTask, generatedRelational, Map.of(), List.of());
+    }
+
+    /**
+     * Prepares the original graph using only resolved stage bindings already verified by their
+     * model/retrieval owner. Callers without exact frozen bindings leave the map empty and the
+     * model/retrieval admission gate remains fail-closed.
+     */
+    static Prepared prepare(AuthorizedStageGraph graph, String jobId, Map<String, List<GenerationSplit>> sources,
+            OperatorBinding sink, int maxAttempts,
+            Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation,
+            Optional<FixedAllocation> fixedAllocation, long retainedComputeSourceReadBytesPerTask,
+            Optional<BoundExecutionPlan> generatedRelational, Map<Integer, BoundExecutionPlan> resolvedStages,
+            List<ModelSnapshot> modelSnapshots) {
+        Objects.requireNonNull(resolvedStages, "resolvedStages");
+        Objects.requireNonNull(modelSnapshots, "modelSnapshots");
         if (generatedRelational.isEmpty()) requirePhysicalGeneratedInputs(graph);
         else if (sources.size() != 1 || graph.stages().size() != 1 || !graph.transfers().isEmpty()) {
             throw new IllegalArgumentException("Generated export requires one complete independent source stage");
         }
-        requireSourceAllocations(graph, sources, generatedRelational.isPresent());
+        requireSourceAllocations(graph, sources, generatedRelational.isPresent(), resolvedStages, modelSnapshots);
         if (retainedComputeSourceReadBytesPerTask < 0) {
             throw new IllegalArgumentException("Negative source read budget");
         }
@@ -242,16 +279,19 @@ final class FeatureExportStageGraph {
         var stages = new ArrayList<GenerationStageGraph.StagePlan>();
         var pages = new ArrayList<GenerationPage>();
         var frozen = independentAllocation.isPresent() ? null
-                : fixedAllocation.orElseGet(() -> fixedAllocation(graph, sources, generatedRelational.isPresent()));
+                : fixedAllocation.orElseGet(() -> fixedAllocation(graph, sources, generatedRelational.isPresent(),
+                        resolvedStages, modelSnapshots));
         for (var stage : topologicalStages(graph)) {
             boolean terminal = "OUTPUT".equals(stage.taskType());
-            var bound = exportStagePlan(stage, sink, generatedRelational.orElseGet(() ->
+            var resolved = resolvedStages.get(stage.stageId());
+            var bound = exportStagePlan(stage, sink, resolved != null ? resolved
+                    : generatedRelational.orElseGet(() ->
                     new BoundExecutionPlan(stage.serializedPlan().planBytes(), List.of())));
             var plan = bound.planBytes();
             var kind = terminal ? GenerationPageKind.RELATIONAL_PARTITION : GenerationPageKind.RELATIONAL_COMPUTE;
             int parallelism = independentAllocation.map(value -> value.pages().size()).orElse(stage.parallelism());
             var frozenStage = GenerationStageGraph.StagePlan.of(stage.stageId(), parallelism, kind, plan,
-                    GenerationStageTemplateCodec.freeze(bound, List.of()),
+                    GenerationStageTemplateCodec.freeze(bound, modelSnapshots),
                     stage.sources().stream().map(source -> source.qualifiedName()).toList(),
                     stage.outputNames(), terminal, stage.coalescibleHashInputs(), stage.splittableHashInputs());
             if (!terminal && !stage.sources().isEmpty()) {
@@ -277,7 +317,7 @@ final class FeatureExportStageGraph {
                 GenerationExchangeDistribution.valueOf(edge.shuffleType().name()), edge.distributionKeys(),
                 edge.partitionCount(), edge.batchSerde().name(), edge.requireComplete())).toList();
         return new Prepared(new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
-                GenerationGraphPurpose.RELATIONAL_EXPORT, stages, edges, List.of()), List.copyOf(pages));
+                GenerationGraphPurpose.RELATIONAL_EXPORT, stages, edges, modelSnapshots), List.copyOf(pages));
     }
 
     /**
@@ -541,17 +581,33 @@ final class FeatureExportStageGraph {
     }
 
     static void requireAdmitted(AuthorizedStageGraph graph, Set<String> sourceIds, boolean deferGenerated) {
+        requireAdmitted(graph, sourceIds, deferGenerated, Map.of(), List.of());
+    }
+
+    /**
+     * Accepts model/retrieval/result-column stages only with exact bindings already resolved and
+     * verified by their owner. Absent or mismatched bindings remain fail-closed.
+     */
+    static void requireAdmitted(AuthorizedStageGraph graph, Set<String> sourceIds, boolean deferGenerated,
+            Map<Integer, BoundExecutionPlan> resolvedStages, List<ModelSnapshot> modelSnapshots) {
+        Objects.requireNonNull(resolvedStages, "resolvedStages");
+        Objects.requireNonNull(modelSnapshots, "modelSnapshots");
         if (graph.terminalPurpose() != StageTerminalPurpose.RELATIONAL_EXPORT) {
             throw new IllegalArgumentException(
                     "Feature materialization requires the protected export-purpose stage graph");
         }
         var observed = new java.util.HashSet<String>();
         for (var stage : graph.stages()) {
-            if (!stage.serializedPlan().aiInvocationHints().isEmpty()
-                    || !stage.serializedPlan().retrievalTopKHints().isEmpty()
-                    || !stage.resultColumnModels().isEmpty()) {
-                throw new IllegalArgumentException(
-                        "Feature model/retrieval stages require actual frozen current model bindings");
+            boolean hasModelStage = !stage.serializedPlan().aiInvocationHints().isEmpty()
+                    || !stage.resultColumnModels().isEmpty();
+            boolean hasRetrievalStage = !stage.serializedPlan().retrievalTopKHints().isEmpty();
+            if (hasModelStage || hasRetrievalStage) {
+                var resolved = resolvedStages.get(stage.stageId());
+                if (resolved == null) {
+                    throw new IllegalArgumentException(
+                            "Feature model/retrieval stages require actual frozen current model bindings");
+                }
+                requireResolvedStage(stage, resolved, modelSnapshots);
             }
             if (stage.sources().stream().anyMatch(source -> !sourceIds.contains(source.qualifiedName()))) {
                 throw new IllegalArgumentException(
@@ -563,5 +619,257 @@ final class FeatureExportStageGraph {
         if (!observed.equals(sourceIds)) {
             throw new IllegalArgumentException("Protected Dataset stage graph omits an enrolled source");
         }
+    }
+
+    private static void requireResolvedStage(AuthorizedStageGraph.SerializedStage stage,
+            BoundExecutionPlan resolved, List<ModelSnapshot> modelSnapshots) {
+        var hints = stage.serializedPlan().aiInvocationHints();
+        var retrievalHints = stage.serializedPlan().retrievalTopKHints();
+        if (resolved.planBytes().length == 0) {
+            throw new IllegalArgumentException("Resolved export stage bindings are empty");
+        }
+        if (retrievalHints.isEmpty()
+                && !java.util.Arrays.equals(resolved.planBytes(), stage.serializedPlan().planBytes())) {
+            throw new IllegalArgumentException(
+                    "Resolved export stage bindings change the original plan without retrieval");
+        }
+        try {
+            // The existing generation template owner verifies exact model snapshots, output
+            // logical types, unbound attempts and canonical binding bytes.
+            GenerationStageTemplateCodec.freeze(resolved, modelSnapshots);
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException(
+                    "Resolved export stage bindings are not the frozen current owner contract: "
+                            + invalid.getMessage(), invalid);
+        }
+        var bindings = resolved.operatorBindings();
+        var byNode = new java.util.HashMap<String, OperatorBinding>();
+        for (var binding : bindings) {
+            if (binding.getPlanNodeId().isBlank() || byNode.put(binding.getPlanNodeId(), binding) != null) {
+                throw new IllegalArgumentException("Resolved export stage bindings repeat a plan node");
+            }
+        }
+        var modelOutputTypes = new java.util.HashMap<String, org.pangrova.protocol.v2.LogicalType>();
+        var modelNodes = new java.util.HashSet<String>();
+        for (var hint : hints) {
+            var binding = byNode.get(hint.invocationId());
+            if (binding == null || !modelNodes.add(hint.invocationId()) || !binding.hasModel()
+                    || binding.hasOutputArtifact() || binding.getArtifactsCount() != 0
+                    || !CapabilityIdentities.matches(binding.getCapability(), capability(hint.operation()))
+                    || !binding.getModel().getModel().getId().equals(hint.modelName())) {
+                throw new IllegalArgumentException(
+                        "Resolved export stage lacks its exact frozen model binding: " + hint.invocationId());
+            }
+            if (hint.operation() == AiInvocationOperation.EMBEDDING) {
+                modelOutputTypes.put(hint.modelName(), binding.getModel().getOutputType());
+            }
+        }
+        for (var binding : bindings) {
+            if (binding.hasModel() && !modelNodes.contains(binding.getPlanNodeId())
+                    && !retrievalModelBinding(resolved, binding, retrievalHints)) {
+                throw new IllegalArgumentException(
+                        "Resolved export stage contains a model binding outside its frozen invocations");
+            }
+        }
+        if (!stage.resultColumnModels().isEmpty() || !resolved.resultColumnTypes().isEmpty()) {
+            try {
+                var expected = DAGStagePlanBinder.bindResultColumnTypes(stage, modelOutputTypes);
+                if (!expected.equals(resolved.resultColumnTypes())) {
+                    throw new IllegalArgumentException(
+                            "Resolved export result column bindings differ from their frozen model outputs");
+                }
+            } catch (RuntimeException invalid) {
+                if (invalid instanceof IllegalArgumentException
+                        && invalid.getMessage() != null
+                        && invalid.getMessage().startsWith("Resolved export result column")) {
+                    throw invalid;
+                }
+                throw new IllegalArgumentException(
+                        "Resolved export result column bindings differ from their frozen model outputs", invalid);
+            }
+        }
+        if (!retrievalHints.isEmpty()) {
+            requireResolvedRetrievalStage(stage, resolved, retrievalHints, byNode);
+        }
+    }
+
+    private static boolean retrievalModelBinding(BoundExecutionPlan resolved, OperatorBinding binding,
+            List<RetrievalTopKPlanHint> hints) {
+        if (hints.isEmpty()) return false;
+        try {
+            return retrievalDetails(resolved.planBytes()).stream().anyMatch(detail ->
+                    detail.mergeOrRerank() && detail.planNodeId().equals(binding.getPlanNodeId())
+                            && CapabilityIdentities.matches(binding.getCapability(), detail.capability()));
+        } catch (InvalidProtocolBufferException malformed) {
+            return false;
+        }
+    }
+
+    private static void requireResolvedRetrievalStage(AuthorizedStageGraph.SerializedStage stage,
+            BoundExecutionPlan resolved, List<RetrievalTopKPlanHint> hints,
+            Map<String, OperatorBinding> byNode) {
+        List<RetrievalDetail> details;
+        try {
+            details = retrievalDetails(resolved.planBytes());
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Resolved retrieval export plan is malformed", malformed);
+        }
+        var detailsByNode = new java.util.HashMap<String, RetrievalDetail>();
+        for (var detail : details) {
+            if (detailsByNode.put(detail.planNodeId(), detail) != null) {
+                throw new IllegalArgumentException("Resolved retrieval export repeats a plan node detail");
+            }
+        }
+        for (var binding : resolved.operatorBindings()) {
+            if (binding.hasModel() || detailsByNode.containsKey(binding.getPlanNodeId())) continue;
+            throw new IllegalArgumentException(
+                    "Resolved retrieval operator binding differs from its frozen plan detail");
+        }
+        var used = new java.util.HashSet<String>();
+        for (var hint : hints) {
+            RetrievalDetail matched = null;
+            for (var detail : details) {
+                if (detail.matches(hint)) {
+                    matched = detail;
+                    break;
+                }
+            }
+            if (matched == null) {
+                // Exact Top-K may remain the original ordinary Sort/Fetch without an operator binding.
+                if (hint.kind() == RetrievalKind.EXACT && details.isEmpty()
+                        && java.util.Arrays.equals(resolved.planBytes(),
+                                stage.serializedPlan().planBytes())) {
+                    continue;
+                }
+                throw new IllegalArgumentException("Resolved retrieval stage lacks its exact frozen hint binding");
+            }
+            var binding = byNode.get(matched.planNodeId());
+            if (!used.add(matched.planNodeId()) || binding == null || binding.hasModel()
+                    || binding.hasOutputArtifact()
+                    || (matched.approximate() && binding.getArtifactsCount() == 0)) {
+                throw new IllegalArgumentException("Resolved retrieval hint binding is missing or duplicated");
+            }
+        }
+        for (var detail : details) {
+            var binding = byNode.get(detail.planNodeId());
+            if (binding == null
+                    || !CapabilityIdentities.matches(binding.getCapability(), detail.capability())
+                    || binding.hasOutputArtifact()
+                    || (detail.approximate() && binding.getArtifactsCount() == 0)
+                    || (binding.hasModel() && !detail.mergeOrRerank())) {
+                throw new IllegalArgumentException(
+                        "Resolved retrieval operator binding differs from its frozen plan detail");
+            }
+            if (!used.contains(detail.planNodeId()) && !detail.mergeOrRerank()) {
+                throw new IllegalArgumentException("Resolved retrieval export has an unrelated frozen detail");
+            }
+        }
+    }
+
+    private record RetrievalDetail(String planNodeId, CapabilityRef capability, long outputLimit,
+            String sourceId, io.substrait.proto.NamedStruct schema, ScoreDirection scoreDirection,
+            boolean approximate, boolean mergeOrRerank) {
+        private boolean matches(RetrievalTopKPlanHint hint) {
+            if (outputLimit != hint.candidateLimit()
+                    || !schema.getStruct().equals(parseSchema(hint.candidateSchema()).getStruct())
+                    || scoreDirection != expectedDirection(hint.scoreDirection())) {
+                return false;
+            }
+            if (hint.kind() == RetrievalKind.EXACT) {
+                return capability.getCapabilityId().equals(
+                        BuiltInCapabilityIdentifiers.EXACT_TOP_K_ID);
+            }
+            if (!hint.sourceKey().equals(sourceId)) return false;
+            if (hint.kind() == RetrievalKind.FULL_TEXT) {
+                return capability.getCapabilityId().equals(BuiltInCapabilityIdentifiers.BM25_RETRIEVAL_ID);
+            }
+            return capability.getCapabilityId().equals(BuiltInCapabilityIdentifiers.DISKANN_RETRIEVAL_ID)
+                    || capability.getCapabilityId().equals(BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID)
+                    || capability.getCapabilityId().equals(BuiltInCapabilityIdentifiers.HNSW_RETRIEVAL_ID)
+                    || capability.getCapabilityId().equals(BuiltInCapabilityIdentifiers.IVF_PQ_RETRIEVAL_ID);
+        }
+
+        private static io.substrait.proto.NamedStruct parseSchema(byte[] bytes) {
+            try {
+                return io.substrait.proto.NamedStruct.parseFrom(bytes);
+            } catch (InvalidProtocolBufferException malformed) {
+                throw new IllegalArgumentException("Retrieval hint candidate schema is malformed", malformed);
+            }
+        }
+
+        private static ScoreDirection expectedDirection(
+                org.pangrova.planner.api.enums.RetrievalScoreDirection direction) {
+            return direction == org.pangrova.planner.api.enums.RetrievalScoreDirection.LOWER_IS_BETTER
+                    ? ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER
+                    : ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER;
+        }
+    }
+
+    private static List<RetrievalDetail> retrievalDetails(byte[] planBytes)
+            throws InvalidProtocolBufferException {
+        var plan = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(planBytes);
+        var details = new ArrayList<RetrievalDetail>();
+        for (var relation : plan.getRelationsList()) {
+            if (relation.hasRoot()) {
+                collectRetrievalDetails(relation.getRoot().getInput(), details);
+            }
+        }
+        return List.copyOf(details);
+    }
+
+    private static void collectRetrievalDetails(io.substrait.proto.Rel rel, List<RetrievalDetail> details)
+            throws InvalidProtocolBufferException {
+        if (rel.hasExtensionSingle()) {
+            var extension = rel.getExtensionSingle();
+            var any = extension.getDetail();
+            if (any.is(RelationDetailEnvelope.class)) {
+                var envelope = any.unpack(RelationDetailEnvelope.class);
+                if (envelope.hasRetrievalSource()) {
+                    var source = envelope.getRetrievalSource();
+                    var contract = source.getOutputContract();
+                    details.add(new RetrievalDetail(source.getPlanNodeId(),
+                            source.getInvocation().getCapability(), source.getOutputLimit(),
+                            source.getSourceId(), contract.getSchema(), contract.getScoreDirection(),
+                            !source.getInvocation().getCapability().getCapabilityId().equals(
+                                    BuiltInCapabilityIdentifiers.EXACT_TOP_K_ID), false));
+                } else if (envelope.hasRetrievalMerge()) {
+                    var merge = envelope.getRetrievalMerge();
+                    var contract = merge.getOutputContract();
+                    details.add(new RetrievalDetail(merge.getPlanNodeId(),
+                            merge.getInvocation().getCapability(), merge.getOutputLimit(), "",
+                            contract.getSchema(), contract.getScoreDirection(), true, true));
+                } else if (envelope.hasRerank()) {
+                    var rerank = envelope.getRerank();
+                    var contract = rerank.getOutputContract();
+                    details.add(new RetrievalDetail(rerank.getPlanNodeId(),
+                            rerank.getInvocation().getCapability(), rerank.getOutputLimit(), "",
+                            contract.getSchema(), contract.getScoreDirection(), true, true));
+                }
+            }
+            collectRetrievalDetails(extension.getInput(), details);
+            return;
+        }
+        if (rel.hasExtensionLeaf()) return;
+        for (var field : rel.getDescriptorForType().getFields()) {
+            if (field.getJavaType() != com.google.protobuf.Descriptors.FieldDescriptor.JavaType.MESSAGE
+                    || !field.getMessageType().getFullName().equals("substrait.Rel")) {
+                continue;
+            }
+            if (field.isRepeated()) {
+                for (int i = 0; i < rel.getRepeatedFieldCount(field); i++) {
+                    collectRetrievalDetails((io.substrait.proto.Rel) rel.getRepeatedField(field, i), details);
+                }
+            } else if (rel.hasField(field)) {
+                collectRetrievalDetails((io.substrait.proto.Rel) rel.getField(field), details);
+            }
+        }
+    }
+
+    private static org.pangrova.protocol.v2.CapabilityRef capability(AiInvocationOperation operation) {
+        return switch (operation) {
+            case TEXT_GENERATION -> BuiltInCapabilityCatalog.aiTextGenerationPlanRef();
+            case MULTIMODAL_GENERATION -> BuiltInCapabilityCatalog.aiMultimodalGenerationPlanRef();
+            case EMBEDDING -> BuiltInCapabilityCatalog.aiEmbeddingPlanRef();
+        };
     }
 }

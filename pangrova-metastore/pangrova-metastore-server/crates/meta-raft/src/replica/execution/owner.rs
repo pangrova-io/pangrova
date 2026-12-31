@@ -48,6 +48,21 @@ pub(in crate::replica) async fn authorization(
 /// The last ReadIndex may complete after the Coordinator lease expires.
 /// Check the caller deadline and lease at one final instant for every result,
 /// including known absence and replayed receipts.
+pub(in crate::replica) async fn task_window_authorization(
+    root: &ActualRaft,
+    route: &MetaScopeRoute,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<VerifiedActorContext, ReadFailure> {
+    require_route(route)?;
+    let v = selection::authorize_task_window(root, root, route.clone(), certificate, deadline, clock).await?;
+    if v.cut.root.group_id != route.group_id || v.cut.registry.group_id != route.group_id {
+        return Err(ReadFailure::StaleRoute);
+    }
+    Ok(v)
+}
+
 pub(in crate::replica) async fn finish(
     root: &ActualRaft,
     route: &MetaScopeRoute,
@@ -57,7 +72,11 @@ pub(in crate::replica) async fn finish(
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<ReadPublication, ReadFailure> {
-    let after = authorization(root, route, certificate, deadline, clock.clone()).await?;
+    let after = if before.task_window {
+        task_window_authorization(root, route, certificate, deadline, clock.clone()).await?
+    } else {
+        authorization(root, route, certificate, deadline, clock.clone()).await?
+    };
     verify_publication(before, &after, observed, deadline, clock.as_ref())
 }
 
@@ -133,10 +152,24 @@ pub(in crate::replica) async fn cold_execution_authorization(
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<VerifiedActorContext, ReadFailure> {
     require_route(route)?;
-    let current = if mutation {
-        selection::authorize_live(root, root, route.clone(), certificate, deadline, clock).await?
-    } else {
-        authorization(root, route, certificate, deadline, clock).await?
+    let task_window = intent.is_some_and(|intent| {
+        matches!(
+            intent,
+            meta_protocol::receipt::admission::ReceiptAdmissionIntent::TaskWindow { .. }
+        )
+    });
+    let current = match (mutation, task_window) {
+        (true, true) => {
+            selection::authorize_task_window_live(root, root, route.clone(), certificate, deadline, clock)
+                .await?
+        }
+        (true, false) => {
+            selection::authorize_live(root, root, route.clone(), certificate, deadline, clock).await?
+        }
+        (false, true) => {
+            task_window_authorization(root, route, certificate, deadline, clock).await?
+        }
+        (false, false) => authorization(root, route, certificate, deadline, clock).await?,
     };
     if let Some(intent) = intent {
         match intent {
@@ -233,19 +266,25 @@ pub(crate) async fn prepare(
     route: &MetaScopeRoute,
     owner: &CoordinatorFence,
     certificate: [u8; 32],
+    task_window: bool,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<PreparedExecution, ReadFailure> {
     require_route(route)?;
-    let before = selection::authorize_live(
-        root,
-        root,
-        route.clone(),
-        certificate,
-        deadline,
-        clock.clone(),
-    )
-    .await?;
+    let before = if task_window {
+        selection::authorize_task_window_live(root, root, route.clone(), certificate, deadline, clock.clone())
+            .await?
+    } else {
+        selection::authorize_live(
+            root,
+            root,
+            route.clone(),
+            certificate,
+            deadline,
+            clock.clone(),
+        )
+        .await?
+    };
     if &before.fence != owner {
         return Err(ReadFailure::PermissionDenied);
     }
@@ -280,15 +319,20 @@ pub(crate) async fn prepare(
         },
     )
     .await?;
-    let after = selection::authorize_live(
-        root,
-        root,
-        route.clone(),
-        certificate,
-        deadline,
-        clock.clone(),
-    )
-    .await?;
+    let after = if task_window {
+        selection::authorize_task_window_live(root, root, route.clone(), certificate, deadline, clock.clone())
+            .await?
+    } else {
+        selection::authorize_live(
+            root,
+            root,
+            route.clone(),
+            certificate,
+            deadline,
+            clock.clone(),
+        )
+        .await?
+    };
     let publication = verify_publication(&before, &after, cut.observed, deadline, clock.as_ref())?;
     Ok(PreparedExecution {
         enrollment_revision: after.cut.enrollment_revision,

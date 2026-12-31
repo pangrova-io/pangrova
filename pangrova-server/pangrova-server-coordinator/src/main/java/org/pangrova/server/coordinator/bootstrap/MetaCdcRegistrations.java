@@ -7,6 +7,7 @@ import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.streaming.api.cdc.CdcLifecycleManager;
+import org.pangrova.streaming.api.watermark.CdcWatermarkManager;
 
 import java.time.Duration;
 import java.util.Optional;
@@ -15,14 +16,26 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 /** Bind the authenticated HTTP caller and original request to the current source route. */
-final class MetaCdcRegistrations implements CdcLifecycleManager {
+final class MetaCdcRegistrations implements CdcLifecycleManager, CdcWatermarkManager {
     private static final Duration BUDGET = Duration.ofSeconds(5);
     private static final long HEARTBEAT_INTERVAL_MS = 30_000;
     private static final long LEASE_TTL_MS = 90_000;
     private final Supplier<CoordinatorMetaRuntime> current;
+    private final MetaCdcWatermarks watermarks;
 
     MetaCdcRegistrations(Supplier<CoordinatorMetaRuntime> current) {
+        this(current, OptionalLong::empty, () -> null);
+    }
+
+    MetaCdcRegistrations(Supplier<CoordinatorMetaRuntime> current, Supplier<OptionalLong> term,
+            Supplier<MetaSourceObjects> objects) {
         this.current = java.util.Objects.requireNonNull(current);
+        this.watermarks = new MetaCdcWatermarks(current, term, objects);
+    }
+
+    @Override
+    public CdcWatermarkManager.Enrollment enroll(Caller caller, String streamName, Duration allowedLateness) {
+        return watermarks.enroll(caller, streamName, allowedLateness);
     }
 
     @Override

@@ -80,12 +80,11 @@ impl Attempt {
             || self.fact.attempt_id != execution_generation(&self.execution)
             || !(1..=i64::MAX as u64).contains(&self.fact.definition_revision)
             // Only the kinds derivable from the original materialization Refresh
-            // are valid here. Restore also compares the entire Attempt against
-            // the exact original Refresh/Capture at its persisted cut.
-            || !matches!(
-                self.fact.kind,
-                RefreshKind::Full | RefreshKind::AppendOnly | RefreshKind::PartitionReplace
-            )
+            // (FULL without an interval, or one of the four original interval
+            // kinds) are valid here. Restore also compares the entire Attempt
+            // against the exact original Refresh/Capture at its persisted cut,
+            // so a mismatched kind cannot be reconstructed from an interval origin.
+            || !RefreshKind::ALL.contains(&self.fact.kind)
             || (self.fact.trigger == Trigger::Creation && self.fact.kind != RefreshKind::Full)
             || !matches!(self.fact.trigger,Trigger::Manual|Trigger::Scheduled|Trigger::Creation)
             || self.fact.error_code.is_some()

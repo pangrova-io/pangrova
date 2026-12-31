@@ -37,6 +37,14 @@ public class TagBasedSecurityPolicy implements TagChangedEventListener {
         this.auditConfigStore = auditConfigStore;
     }
 
+    /**
+     * Production classification path where canonical Meta tags already produce read-time
+     * masks and this listener only owns sensitivity-audit configuration.
+     */
+    public TagBasedSecurityPolicy(AuditConfigStore auditConfigStore) {
+        this(null, java.util.Objects.requireNonNull(auditConfigStore, "auditConfigStore"));
+    }
+
     @Override
     public void onTagChanged(TagChangedEvent event) {
         if (event.columnName() != null) {
@@ -47,6 +55,10 @@ public class TagBasedSecurityPolicy implements TagChangedEventListener {
     }
 
     private void handleColumnTagChange(TagChangedEvent event) {
+        if (SENSITIVITY_TAG.equals(event.tagKey())) {
+            toggleAudit(event, isSensitiveLevel(event.newValue()));
+            return;
+        }
         if (!PII_TYPE_TAG.equals(event.tagKey())) return;
         if (event.newValue() == null) {
             removeMask(event);
@@ -66,6 +78,7 @@ public class TagBasedSecurityPolicy implements TagChangedEventListener {
     }
 
     private void toggleAudit(TagChangedEvent event, boolean enable) {
+        if (auditConfigStore == null) return;
         if (enable) {
             auditConfigStore.enableDetailedAudit(event.catalog(), event.schema(), event.table());
         } else {
@@ -74,6 +87,11 @@ public class TagBasedSecurityPolicy implements TagChangedEventListener {
     }
 
     private void applyMask(TagChangedEvent event) {
+        if (columnMaskStore == null) {
+            LOG.debug("event=pii_mask_derived_by_meta_reader tableId={} column={}",
+                    event.tableId(), event.columnName());
+            return;
+        }
         String maskExpr = piiTypeToMaskExpression(event.newValue());
         if (maskExpr == null) {
             LOG.warn("Unknown PII type: {}, skipping mask", event.newValue());
@@ -87,6 +105,7 @@ public class TagBasedSecurityPolicy implements TagChangedEventListener {
     }
 
     private void removeMask(TagChangedEvent event) {
+        if (columnMaskStore == null) return;
         List<ColumnMaskRecord> masks = columnMaskStore.getMasks(event.tableId(),
             event.catalog(), event.schema(), event.table(), event.columnName());
         masks.stream()

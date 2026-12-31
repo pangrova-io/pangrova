@@ -44,6 +44,13 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         this.catalogs = catalogs;
     }
 
+    MetaTableReadAuthorization(UserIdentity user, CoordinatorMetaCatalogAuthority catalogs,
+            CoordinatorMetaCatalogAuthority.Access access,
+            Map<QualifiedTableName, MetaReadPolicyScopes.ScopedPolicyReader> metadata) {
+        this(user, catalogs, metadata);
+        this.access = java.util.Objects.requireNonNull(access, "access");
+    }
+
     @Override
     public void requireSelected(SelectedTableRead read) {
         var key = read.name();
@@ -208,6 +215,17 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
             }
             return Optional.of(derived);
         }
+
+        /** Full base-table SELECT plus no row filter and no applicable mask, including derived PII masks. */
+        void requireUnfilteredMetadata() {
+            if (rowFilter.isPresent() || columns.isEmpty()
+                    || columns.values().stream().anyMatch(column -> !column.readable())) {
+                throw denied();
+            }
+            for (String name : columns.keySet()) {
+                if (mask(name).isPresent()) throw denied();
+            }
+        }
     }
 
     private Policy policy(String catalog, String schema, String table) {
@@ -259,7 +277,14 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     }
 
     @Override public void requireUnfilteredMetadata(String catalog, String schema, String table) {
-        throw denied();
+        var key = new QualifiedTableName(catalog, schema, table);
+        if (metadata.containsKey(key)) {
+            requireSelect(catalog, schema, table);
+        }
+        var current = selected.get(key);
+        if (current == null) throw denied();
+        current.requireUnfilteredMetadata();
+        access.requireLive();
     }
 
     private static AuthorizationDeniedException denied() {

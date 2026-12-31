@@ -1649,6 +1649,7 @@ pub enum RootActorRole {
     QueryJournalProvider,
     SemanticDefinitionProvider,
     QualityResultProvider,
+    TaskWindow,
 }
 impl RootActorRole {
     fn number(&self) -> u8 {
@@ -1663,6 +1664,7 @@ impl RootActorRole {
             RootActorRole::QueryJournalProvider => 8,
             RootActorRole::SemanticDefinitionProvider => 9,
             RootActorRole::QualityResultProvider => 10,
+            RootActorRole::TaskWindow => 11,
         }
     }
     fn read(c: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -1677,6 +1679,7 @@ impl RootActorRole {
             8 => RootActorRole::QueryJournalProvider,
             9 => RootActorRole::SemanticDefinitionProvider,
             10 => RootActorRole::QualityResultProvider,
+            11 => RootActorRole::TaskWindow,
             _ => return Err(CodecError::NonCanonical),
         })
     }
@@ -1760,8 +1763,10 @@ impl RootActorEnrollment {
         {
             return Err(CodecError::Inconsistent);
         }
-        if self.role == RootActorRole::QueryJournalProvider
-            && self.allowed_scopes.as_slice() != [EXECUTION_OWNER_SCOPE.to_vec()]
+        if matches!(
+            self.role,
+            RootActorRole::QueryJournalProvider | RootActorRole::TaskWindow
+        ) && self.allowed_scopes.as_slice() != [EXECUTION_OWNER_SCOPE.to_vec()]
         {
             return Err(CodecError::Inconsistent);
         }
@@ -1900,6 +1905,25 @@ impl RootActorEnrollment {
             && self.root_authority_epoch == root.authority_epoch
             && self.registry_authority_epoch == registry.authority_epoch
             && self.allowed_scopes.binary_search(&target.scope_id).is_ok()
+    }
+    /// Independent TaskWindow identity bound to one Coordinator process, never
+    /// the ordinary Coordinator certificate. The live coordinator lease is
+    /// still checked separately by the caller before any operation.
+    pub fn permits_task_window_read(
+        &self,
+        root: &MetaScopeRoute,
+        target: &MetaScopeRoute,
+        cert: [u8; 32],
+    ) -> bool {
+        self.active
+            && self.role == RootActorRole::TaskWindow
+            && self.certificate_sha256 == cert
+            && self.cluster_incarnation == root.cluster_incarnation
+            && self.cluster_incarnation == target.cluster_incarnation
+            && self.root_authority_epoch == root.authority_epoch
+            && self.registry_authority_epoch == target.authority_epoch
+            && target.scope_id == EXECUTION_OWNER_SCOPE
+            && self.allowed_scopes.as_slice() == [EXECUTION_OWNER_SCOPE.to_vec()]
     }
     /// Narrow self-read grant for one active enrolled Worker's own exact
     /// current-member point. It grants no List/Watch/peer or other Worker access.
@@ -2931,6 +2955,7 @@ mod scoped_role_process_tests {
                 SECURITY_SOURCE_PUBLICATION_SCOPE,
             ),
             (RootActorRole::QueryJournalProvider, EXECUTION_OWNER_SCOPE),
+            (RootActorRole::TaskWindow, EXECUTION_OWNER_SCOPE),
         ] {
             let original = RootActorEnrollment {
                 qualified_worker_pool_id: None,

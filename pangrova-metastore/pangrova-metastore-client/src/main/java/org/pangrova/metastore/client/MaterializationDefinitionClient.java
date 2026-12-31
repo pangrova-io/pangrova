@@ -146,11 +146,28 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
     public record Interval(org.pangrova.connector.api.enums.ChangeSetMode mode,UUID baseGeneration,
             String beforeRetainedUseSha256,long beforeSnapshot,long targetSnapshot,String exactSdkIntervalSha256,String preparationSha256){
         public Interval {
-            if(mode!=org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY
-                    &&mode!=org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE
+            if(!isIntervalMode(mode)
                     ||baseGeneration.equals(new UUID(0,0))||beforeSnapshot<=0||targetSnapshot<=0||beforeSnapshot==targetSnapshot)throw invalid(INVALID);
             digestBytes(beforeRetainedUseSha256);digestBytes(exactSdkIntervalSha256);digestBytes(preparationSha256);
         }
+    }
+
+    /** Exact original interval tag shared with Meta's IntervalKind and Worker approval. */
+    static int intervalModeTag(org.pangrova.connector.api.enums.ChangeSetMode mode){
+        if(mode==null)throw new IllegalArgumentException("Missing materialization interval mode");
+        return switch(mode){
+            case APPEND_ONLY -> 1;
+            case PARTITION_REPLACE -> 2;
+            case AFFECTED_KEY -> 3;
+            case CDC -> 4;
+        };
+    }
+
+    static boolean isIntervalMode(org.pangrova.connector.api.enums.ChangeSetMode mode){
+        return mode==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY
+                ||mode==org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE
+                ||mode==org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
+                ||mode==org.pangrova.connector.api.enums.ChangeSetMode.CDC;
     }
 
     public record DependencySeedBinding(String readerIntentSha256,String originalSubjectSha256){
@@ -352,7 +369,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
         private void writeInterval(java.io.DataOutputStream out)throws java.io.IOException{
             if(interval.isEmpty())return;
             var exact=interval.orElseThrow();out.writeByte(0x7b);
-            out.writeByte(exact.mode()==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY?1:2);
+            out.writeByte(intervalModeTag(exact.mode()));
             out.write(uuid(exact.baseGeneration()));out.write(digestBytes(exact.beforeRetainedUseSha256()));
             out.writeLong(exact.beforeSnapshot());out.writeLong(exact.targetSnapshot());out.write(digestBytes(exact.exactSdkIntervalSha256()));
             out.write(digestBytes(exact.preparationSha256()));

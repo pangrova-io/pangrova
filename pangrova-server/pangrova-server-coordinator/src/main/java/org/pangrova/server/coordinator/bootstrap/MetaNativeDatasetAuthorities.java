@@ -1,8 +1,20 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.coordinator.metadata.NativeDatasetControlClient;
 import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
+import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
+import org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher;
+import org.pangrova.metadata.api.exception.CatalogBackendException;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource;
+import org.pangrova.protocol.catalog.PaimonOssLogicalReadSource;
+import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metastore.client.LanceDeclarationClient.Name;
 import org.pangrova.metastore.client.LanceDeclarationClient.Observed;
@@ -13,6 +25,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** The same Meta runtime owns the serving deployment, task custody and stage receipts. */
@@ -30,6 +43,58 @@ final class MetaNativeDatasetAuthorities {
         files = new MetaLanceOrdinarySlots(runtime, catalogs);
         this.maintenance = Objects.requireNonNull(maintenance);
         events = new MetaRealtimeEventStages(runtime, maintenance);
+    }
+
+    /** Native read placement installed by the independently trusted release owners. */
+    record EligibleReads(Predicate<PaimonOssLogicalReadSource> logicalRoot,
+                         Predicate<PaimonAcceptedSnapshotPlacementSource> history,
+                         Predicate<RetainedIcebergSnapshot> equality,
+                         Predicate<RetainedIcebergSnapshot> mixed) {}
+
+    /** One exact currently published Meta deployment; no archived catalog declaration is accepted. */
+    private CatalogDescriptor requireDeployment(SourceCatalogDeployment deployment) {
+        var descriptor = projection.getCatalogDescriptor(deployment.catalog())
+                .filter(value -> deployment.incarnation().equals(value.incarnationId())
+                        && deployment.revision() == value.revision())
+                .orElseThrow(() -> new CatalogBackendException("Meta source deployment is unavailable"));
+        if (descriptor.deploymentUse() != org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING
+                || !MetaCatalogDeploymentProjection.supportsNameListing(descriptor)) {
+            throw new CatalogBackendException("Meta source deployment is not a managed serving catalog");
+        }
+        return descriptor;
+    }
+
+    /** Connector-boundary source authority exists only for the currently installed managed deployment. */
+    Optional<ManagedSourceCatalog> sourceCatalog(CatalogDescriptor descriptor, EligibleReads eligible) {
+        if (!projection.getCatalogDescriptor(descriptor.name()).filter(descriptor::equals).isPresent()
+                || !MetaCatalogDeploymentProjection.supportsNameListing(descriptor)
+                || descriptor.properties().containsKey("external_read_root")) {
+            return Optional.empty();
+        }
+        return Optional.of(new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority()));
+    }
+
+    ManagedSourceCatalog catalog(SourceCatalogDeployment deployment, EligibleReads eligible) {
+        var descriptor = requireDeployment(deployment);
+        return new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority());
+    }
+
+    StageFileSnapshotAuthority stageFiles(SourceCatalogDeployment deployment) {
+        requireDeployment(deployment);
+        return new MetaStageFileAuthority();
+    }
+
+    LanceOrdinaryFileAuthority ordinaryFiles(SourceCatalogDeployment deployment) {
+        requireDeployment(deployment);
+        return new MetaLanceOrdinaryFileAuthority(files, runtime);
+    }
+
+    NativeDatasetControlPlane controlPlane(CatalogDescriptor descriptor,
+            WorkerNativeDatasetControl.Dependencies dependencies, NativeDatasetControlClient client,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
+        projection.getCatalogDescriptor(descriptor.name()).filter(descriptor::equals)
+                .orElseThrow(() -> new CatalogBackendException("Meta Native control catalog is unavailable"));
+        return new MetaNativeDatasetControl(descriptor, dependencies, client, realtimeEvents);
     }
 
     /** A deployment handle alone never authorizes an original Lance read or INSERT. */

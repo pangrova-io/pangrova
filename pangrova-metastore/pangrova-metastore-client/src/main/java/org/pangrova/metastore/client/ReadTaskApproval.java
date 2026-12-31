@@ -287,7 +287,7 @@ public final class ReadTaskApproval {
         var deploy=roles.base().get(0).getCatalog();var write=task.getExecutionOptions().getWrite();
         if(!(intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh)||!request.matches(intent)
                 ||interval.mode()!=request.mode()
-                ||(interval.mode()==org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE)!=roles.partitionFilter().isPresent()
+                ||(interval.mode()==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY)==roles.partitionFilter().isPresent()
                 ||!request.owner().anchor().executionId().equals(task.getAttempt().getQueryOrJobId())
                 ||!request.scope().tenant().equals(task.getSecurity().getTenantId())||!request.scope().principal().equals(task.getSecurity().getPrincipal())
                 ||!request.name().catalog().equals(deploy.getCatalogName())||!request.catalogIncarnation().equals(deploy.getCatalogIncarnationId())
@@ -301,9 +301,7 @@ public final class ReadTaskApproval {
                     out.writeLong(original.revision());out.writeLong(request.scope().minimumPublicationRevision());
                     out.write(SourceCatalogIntentCodec.digestBytes(original.rosterSha256()));
                     out.write(SourceCatalogIntentCodec.digestBytes(interval.exactSdkIntervalSha256()));
-                    out.writeByte(switch(interval.mode()){
-                        case APPEND_ONLY->1;case PARTITION_REPLACE->2;default->throw new SecurityException("Unsupported original interval");
-                    });
+                    out.writeByte(MaterializationDefinitionClient.intervalModeTag(interval.mode()));
                     out.writeLong(request.baseGeneration().getMostSignificantBits());out.writeLong(request.baseGeneration().getLeastSignificantBits());
                     out.writeLong(request.beforeSnapshot());intervalEndpoint(out,base);intervalEndpoint(out,target);
                     text(out,request.name().catalog());text(out,request.catalogIncarnation());

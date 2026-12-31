@@ -631,6 +631,53 @@ final class ProcessMetaAuthority implements AutoCloseable {
     record OriginalLanceHead(java.util.UUID table, long version, long rows, long revision,
             SourceCatalogDeployment deployment, String physical, String uri, String blobFingerprint, long authorizationRevision) {}
 
+    record LanceHead(java.util.UUID table, long generation, long revision, long version, long rows,
+            String schemaSha256, String physicalId, String uri, String storageScope, String payloadSha256,
+            java.util.Optional<String> parentFingerprint, java.util.Optional<ExactReceipt> parentManifest,
+            java.util.Optional<String> blobFingerprint, java.util.Optional<ExactReceipt> blobManifest) {}
+
+    synchronized LanceHead lanceHead(String coordinator, String catalog, String schema, String table) throws IOException {
+        commands.write(92);
+        commands.writeUTF(coordinator);
+        commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);
+        commands.writeUTF(catalog);
+        commands.writeUTF(schema);
+        commands.writeUTF(table);
+        commands.flush();
+        response();
+        var tableId = java.util.UUID.fromString(replies.readUTF());
+        long generation = replies.readLong(), revision = replies.readLong(), version = replies.readLong(),
+                rows = replies.readLong();
+        String schemaSha = replies.readUTF(), physical = replies.readUTF(), uri = replies.readUTF(),
+                scope = replies.readUTF(), payload = replies.readUTF();
+        if (generation < 0 || revision <= 0 || version < 0 || rows < 0
+                || version == 0 && rows != 0 || !schemaSha.matches("[0-9a-f]{64}")) {
+            throw new IOException("Invalid original Lance declaration head");
+        }
+        var parentFingerprint = replies.readBoolean()
+                ? java.util.Optional.of(replies.readUTF()) : java.util.Optional.<String>empty();
+        var parentManifest = parentFingerprint.isPresent()
+                ? java.util.Optional.of(exact(org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(uri), scope))
+                : java.util.Optional.<ExactReceipt>empty();
+        var blobFingerprint = java.util.Optional.<String>empty();
+        var blobManifest = java.util.Optional.<ExactReceipt>empty();
+        if (replies.readBoolean()) {
+            String execution = replies.readUTF();
+            blobFingerprint = java.util.Optional.of(replies.readUTF());
+            blobManifest = java.util.Optional.of(exact(org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(uri), scope));
+            replies.readUTF();
+            replies.readUTF();
+            replies.readLong();
+            replies.readLong();
+            replies.readInt();
+            replies.readUTF();
+            replies.readUTF();
+        }
+        return new LanceHead(tableId, generation, revision, version, rows, schemaSha, physical, uri, scope, payload,
+                parentFingerprint, parentManifest, blobFingerprint, blobManifest);
+    }
+
     synchronized OriginalLanceHead originalLanceHead(String coordinator, String catalog, String schema, String table)
             throws IOException {
         commands.write(71);

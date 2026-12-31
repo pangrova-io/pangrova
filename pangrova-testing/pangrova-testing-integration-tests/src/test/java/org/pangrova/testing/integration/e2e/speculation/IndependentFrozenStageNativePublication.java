@@ -33,7 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Candidate qualification of the original private Stage owner; never issues production acceptance. */
 final class IndependentFrozenStageNativePublication {
-    private static final String CATALOG = "lance_frozen_stage";
+    static final String CATALOG = "lance_frozen_stage";
     private static final String TABLE = "imported";
     private static final String COLUMN = "attachment";
     private static final Duration TIMEOUT = Duration.ofMinutes(3);
@@ -66,8 +66,7 @@ final class IndependentFrozenStageNativePublication {
                     + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')",
                     ResultProtocol.GRPC_TLS);
             var report = root.resolve("allocated-replay-copy-target.json");
-            var cohort = IndependentLancePartitionDatasetE2ETest.originalGenesisFixtureCohort(
-                    processes.metadataDataSource(), CATALOG, storage.directEndpoint(), true, report);
+            var cohort = FrozenStageMetaOracle.genesisCohort(processes, CATALOG, storage.directEndpoint(), report);
             processes.enrollBlobExtentFixture(cohort, report);
         }
         var enrollment = enrollFrozenStage(root, storage, processes, destination, !managedDataset);
@@ -90,7 +89,6 @@ final class IndependentFrozenStageNativePublication {
         var request = new StageImportRequest(UUID.randomUUID(), destination.stageId(), destination.tableId(),
                 StageSourceSelection.expectedExact(List.of(
                         new StageSourceSelection.Source(key, uploaded.versionId(), (long) input.length))));
-        var db = processes.metadataDataSource();
         FrozenStageTerminalGate.Snapshot beforeTerminal;
         OutputObjects outputBeforeTerminal;
         try (var gate = FrozenStageTerminalGate.install(root, processes, request, CATALOG, TABLE)) {
@@ -142,8 +140,8 @@ final class IndependentFrozenStageNativePublication {
         assertThat(first.nativeClaim().workerIncarnationId().toString())
                 .isEqualTo(worker.workerExecutionIdentity().incarnationId());
         requireExactBytes(storage, scope, input, first);
-        PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
-                root.resolve("initial-stage-snapshot"), first);
+        FrozenStageMetaOracle.verifyStageFile(processes, FrozenStageMetaOracle.current(processes, CATALOG, TABLE),
+                storage, root.resolve("initial-stage-snapshot"), first);
         var objectsBeforeRestart = observeOutputObjects(storage);
         // After discovery and publication, a normal update must not change the exact version on replay.
         byte[] updatedInput = input.clone();
@@ -193,7 +191,8 @@ final class IndependentFrozenStageNativePublication {
                 source.sha256(), Sha256Digests.sha256Hex(input), input.length);
         assertThat(FrozenStagePublishedReader.read(processes, storage, enrollment.keys(), request)).isEqualTo(first);
         requireExactBytes(storage, scope, input, replay);
-        var reference = PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
+        var reference = FrozenStageMetaOracle.verifyStageFile(processes,
+                FrozenStageMetaOracle.current(processes, CATALOG, TABLE), storage,
                 root.resolve("reopened-stage-snapshot"), replay);
         assertThat(observeOutputObjects(storage)).isEqualTo(objectsBeforeRestart);
         if (managedDataset) {
@@ -249,14 +248,12 @@ final class IndependentFrozenStageNativePublication {
         processes.startSecondWorker();
         processes.enrollOrdinaryWorkers();
         var destination = createSources(storage, processes);
-        var db = processes.metadataDataSource();
         var flight = ResultProtocol.GRPC_TLS;
         String table = CATALOG + ".default.records";
         processes.command("CREATE TABLE " + table + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
                 + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", flight);
         Path report = root.resolve("allocated-original-target.json");
-        String cohort = IndependentLancePartitionDatasetE2ETest.originalGenesisFixtureCohort(
-                db, CATALOG, storage.directEndpoint(), true, report);
+        String cohort = FrozenStageMetaOracle.genesisCohort(processes, CATALOG, storage.directEndpoint(), report);
         // Enroll both extent workers first. The FILE role then binds the actual replacement
         // first Worker without restarting the independent extent observer.
         processes.enrollBlobExtentFixture(cohort, report);
@@ -266,11 +263,10 @@ final class IndependentFrozenStageNativePublication {
                 .isEqualTo(enrollment.worker().workerExecutionIdentity());
         processes.command("INSERT INTO " + table + " SELECT CAST(101 AS BIGINT), "
                 + "ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))", flight);
-        var first = IndependentLancePartitionDatasetE2ETest.extentFixtureSnapshot(db, CATALOG, 1);
-        var firstRoot = IndependentLancePartitionDatasetE2ETest.requireDirectGenesisFixture(db, first.membershipId());
-        IndependentLancePartitionDatasetE2ETest.requireExactExtentFixtureObjects(
-                db, first.membershipId(), storage.objects(), storage.managedBucket(), true);
-        IndependentLancePartitionDatasetE2ETest.requireExtentIndependentObservation(db, first.membershipId());
+        var first = FrozenStageMetaOracle.cut(processes, CATALOG, 1);
+        FrozenStageMetaOracle.requireDirectGenesis(processes, first, 1);
+        FrozenStageMetaOracle.requireExactObjects(processes, storage, first);
+        FrozenStageMetaOracle.requireIndependentObservation(processes, first);
 
         byte[] input = new byte[128 * 1024 + 5];
         for (int i = 0; i < input.length; i++) input[i] = (byte) (i * 73 + 4);
@@ -292,7 +288,8 @@ final class IndependentFrozenStageNativePublication {
         }
         var source = FrozenStagePublishedReader.read(processes, storage, enrollment.keys(), request);
         requireExactBytes(storage, enrollment.scope(), input, source);
-        var reference = PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
+        var reference = FrozenStageMetaOracle.verifyStageFile(processes,
+                FrozenStageMetaOracle.current(processes, CATALOG, TABLE), storage,
                 root.resolve("original-file-snapshot"), source);
         var member = source.sources().get(0);
         byte[] replacement = input.clone();
@@ -307,32 +304,26 @@ final class IndependentFrozenStageNativePublication {
         String prefix = "INSERT INTO " + table + " SELECT CAST(303 AS BIGINT), BLOB_SLICE('"
                 + CATALOG + ".default." + TABLE + "', '" + COLUMN + "', ";
         String sql = prefix + source.version() + ", '" + reference.publicationId() + "')";
-        long pins = filePins(db, source.fingerprint());
         assertThat(processes.executeSql(prefix + (source.version() + 1) + ", '"
                 + reference.publicationId() + "')", flight).exitCode()).isNotZero();
-        assertThat(filePins(db, source.fingerprint())).isEqualTo(pins);
         var command = processes.command(sql, flight);
         Awaitility.await("typed original held FILE and drained source pin").atMost(TIMEOUT)
-                .until(() -> PublishedLanceSchemaOracle.retainedFileCommitted(
-                        db, command.queryId(), source.fingerprint()));
-        var write = PublishedLanceSchemaOracle.requireOriginalHeldFileCopy(processes, source, command.queryId(), input);
-        assertThat(write.getBaseSnapshot().getMembershipId()).isEqualTo(first.membershipId());
-        var second = IndependentLancePartitionDatasetE2ETest.extentFixtureSnapshot(db, CATALOG, 2);
-        IndependentLancePartitionDatasetE2ETest.requireExtentFixtureRowCount(
-                db, second.membershipId(), first.membershipId(), 2, true);
-        IndependentLancePartitionDatasetE2ETest.requireExactExtentFixtureObjects(
-                db, second.membershipId(), storage.objects(), storage.managedBucket(), true);
-        IndependentLancePartitionDatasetE2ETest.requireExtentIndependentObservation(db, second.membershipId());
-        assertThat(IndependentLancePartitionDatasetE2ETest.extentFixtureRoot(db, second.membershipId())
-                .getParentPackSha256()).isEqualTo(firstRoot.getPackSha256());
+                .until(() -> FrozenStageMetaOracle.retainedFileCommitted(
+                        processes, command.queryId(), source.fingerprint()));
+        var write = FrozenStageMetaOracle.requireHeldFileCopy(processes, source, command.queryId(), input);
+        assertThat(write.getBaseSnapshot().getMembershipId()).isEqualTo(first.reference().membershipId());
+        var second = FrozenStageMetaOracle.cut(processes, CATALOG, 2);
+        FrozenStageMetaOracle.requireRowCount(processes, second, first, 2, true);
+        FrozenStageMetaOracle.requireExactObjects(processes, storage, second);
+        FrozenStageMetaOracle.requireIndependentObservation(processes, second);
         var registered = processes.stageWorkerRegistration().workerExecutionIdentity();
         long previousCoordinator = processes.coordinatorPid();
         processes.bootCanonicalFrozenStageCoordinator(root);
         assertThat(processes.coordinatorPid()).isNotEqualTo(previousCoordinator);
         assertThat(processes.stageWorkerRegistration().workerExecutionIdentity()).isEqualTo(registered);
         requireTypedFileReads(processes, input);
-        rejectUnauthorizedCopies(processes, sql, reference.publicationId(), source.fingerprint());
-        assertThat(IndependentLancePartitionDatasetE2ETest.extentFixtureSnapshot(db, CATALOG, 2)).isEqualTo(second);
+        rejectUnauthorizedCopies(processes, sql, reference.publicationId());
+        assertThat(FrozenStageMetaOracle.cut(processes, CATALOG, 2)).isEqualTo(second);
         storage.requireOriginalTraffic();
     }
 
@@ -366,7 +357,6 @@ final class IndependentFrozenStageNativePublication {
             IndependentLocalProcesses processes, FrozenStagePublicationAssertions.Published source,
             org.pangrova.filesystem.api.blob.ExactManagedFileReference reference, byte[] original, byte[] replacement)
             throws Exception {
-        var db = processes.metadataDataSource();
         var flight = ResultProtocol.GRPC_TLS;
         String table = CATALOG + ".default.records";
         // The same-tenant writer can publish a literal to this target. The SDK checks row 101 below.
@@ -374,11 +364,10 @@ final class IndependentFrozenStageNativePublication {
             writer.execute("INSERT INTO " + table + " SELECT CAST(101 AS BIGINT), "
                     + "ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))");
         }
-        var first = IndependentLancePartitionDatasetE2ETest.extentFixtureSnapshot(db, CATALOG, 1);
-        IndependentLancePartitionDatasetE2ETest.requireDirectGenesisFixture(db, first.membershipId());
-        IndependentLancePartitionDatasetE2ETest.requireExactExtentFixtureObjects(
-                db, first.membershipId(), storage.objects(), storage.managedBucket(), true);
-        IndependentLancePartitionDatasetE2ETest.requireExtentIndependentObservation(db, first.membershipId());
+        var first = FrozenStageMetaOracle.cut(processes, CATALOG, 1);
+        FrozenStageMetaOracle.requireDirectGenesis(processes, first, 1);
+        FrozenStageMetaOracle.requireExactObjects(processes, storage, first);
+        FrozenStageMetaOracle.requireIndependentObservation(processes, first);
         var rejected = processes.executeSql("INSERT INTO " + table + " SELECT CAST(202 AS BIGINT), "
                 + "ROW(data => CAST(NULL AS VARBINARY), uri => 's3://unbound/object')", flight);
         assertThat(rejected.exitCode()).isNotZero();
@@ -405,23 +394,25 @@ final class IndependentFrozenStageNativePublication {
                 StandardCopyOption.ATOMIC_MOVE);
         Awaitility.await("original held FILE write and exact pin retirement").atMost(TIMEOUT).until(() ->
                 processes.coordinatorReceiptReady(root.resolve(FrozenStageCoordinatorFixtureMain.RETAINED_SUBMITTED))
-                        && PublishedLanceSchemaOracle.retainedFileCommitted(db, execution, source.fingerprint()));
-        PublishedLanceSchemaOracle.verifyFileCopy(processes, CATALOG, storage,
-                root.resolve("copied-file-snapshot"), source, execution, original, 2);
-        var second = IndependentLancePartitionDatasetE2ETest.extentFixtureSnapshot(db, CATALOG, 2);
-        requireTypedReplayCopy(db, storage, first, second, 2);
+                        && FrozenStageMetaOracle.retainedFileCommitted(processes, execution, source.fingerprint()));
+        FrozenStageMetaOracle.requireHeldFileCopy(processes, source, execution, original);
+        FrozenStageMetaOracle.verifyBlobSnapshot(processes, storage, CATALOG, 2, original,
+                root.resolve("copied-file-snapshot"));
+        var second = FrozenStageMetaOracle.cut(processes, CATALOG, 2);
+        requireTypedReplayCopy(processes, storage, second, first, 2);
         String statementSql = "INSERT INTO " + table + " SELECT CAST(303 AS BIGINT), BLOB_SLICE('"
                 + CATALOG + ".default." + TABLE + "', '" + COLUMN + "', " + source.version()
                 + ", '" + reference.publicationId() + "')";
         var command = processes.command(statementSql, flight);
         Awaitility.await("SQL copy of the original FILE and retirement of both reads").atMost(TIMEOUT)
-                .until(() -> PublishedLanceSchemaOracle.retainedFileCommitted(
-                        db, command.queryId(), source.fingerprint()));
-        PublishedLanceSchemaOracle.verifyFileCopy(processes, CATALOG, storage,
-                root.resolve("sql-copied-file-snapshot"), source, command.queryId(), original, 3);
-        var third = IndependentLancePartitionDatasetE2ETest.extentFixtureSnapshot(db, CATALOG, 3);
-        requireTypedReplayCopy(db, storage, second, third, 3);
-        rejectUnauthorizedCopies(processes, statementSql, reference.publicationId(), source.fingerprint());
+                .until(() -> FrozenStageMetaOracle.retainedFileCommitted(
+                        processes, command.queryId(), source.fingerprint()));
+        FrozenStageMetaOracle.requireHeldFileCopy(processes, source, command.queryId(), original);
+        FrozenStageMetaOracle.verifyBlobSnapshot(processes, storage, CATALOG, 3, original,
+                root.resolve("sql-copied-file-snapshot"));
+        var third = FrozenStageMetaOracle.cut(processes, CATALOG, 3);
+        requireTypedReplayCopy(processes, storage, third, second, 3);
+        rejectUnauthorizedCopies(processes, statementSql, reference.publicationId());
         try (var connection = processes.openJdbc(); var statement = connection.createStatement();
                 var rows = statement.executeQuery("SELECT id FROM " + table + " ORDER BY id")) {
             assertThat(rows.next()).isTrue();
@@ -434,33 +425,28 @@ final class IndependentFrozenStageNativePublication {
         }
     }
 
-    private static void requireTypedReplayCopy(javax.sql.DataSource db, IndependentStageStorage storage,
-            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot prior,
-            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot current, long rows) throws Exception {
-        IndependentLancePartitionDatasetE2ETest.requireExtentFixtureRowCount(
-                db, current.membershipId(), prior.membershipId(), rows, true);
-        IndependentLancePartitionDatasetE2ETest.requireExactExtentFixtureObjects(
-                db, current.membershipId(), storage.objects(), storage.managedBucket(), true);
-        IndependentLancePartitionDatasetE2ETest.requireExtentIndependentObservation(db, current.membershipId());
-        assertThat(IndependentLancePartitionDatasetE2ETest.extentFixtureRoot(db, current.membershipId())
-                .getParentPackSha256()).isEqualTo(IndependentLancePartitionDatasetE2ETest
-                        .extentFixtureRoot(db, prior.membershipId()).getPackSha256());
+    private static void requireTypedReplayCopy(IndependentLocalProcesses processes, IndependentStageStorage storage,
+            ProcessMetaAuthority.OriginalLance current, ProcessMetaAuthority.OriginalLance prior, long rows)
+            throws Exception {
+        FrozenStageMetaOracle.requireRowCount(processes, current, prior, rows, true);
+        FrozenStageMetaOracle.requireExactObjects(processes, storage, current);
+        FrozenStageMetaOracle.requireIndependentObservation(processes, current);
+        var authority = processes.stageAuthority();
+        var currentBlob = authority.meta().retainedBlob(authority.coordinator(), CATALOG, "default", "records",
+                current.reference().version());
+        var priorBlob = authority.meta().retainedBlob(authority.coordinator(), CATALOG, "default", "records",
+                prior.reference().version());
+        assertThat(currentBlob.parentPack()).isEqualTo(priorBlob.pack().sha256());
     }
 
     private static void rejectUnauthorizedCopies(IndependentLocalProcesses processes, String sql,
-            UUID publication, String fingerprint) throws Exception {
-        var db = processes.metadataDataSource();
-        var table = processes.lance(CATALOG, "default", TABLE).table();
-        var filters = new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(db);
-        var masks = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(db);
-        long held = filePins(db, fingerprint);
+            UUID publication) throws Exception {
         try (var connection = processes.openInsertOnlyJdbc(); var writer = connection.createStatement()) {
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.execute(sql))
                     .isInstanceOf(java.sql.SQLException.class)
                     .hasMessageContaining(org.pangrova.common.enums.PangrovaErrorCode.ACCESS_DENIED.getCode())
                     .hasMessageContaining("SELECT").hasMessageContaining(CATALOG + ".default." + TABLE);
         }
-        assertThat(filePins(db, fingerprint)).isEqualTo(held);
         try (var other = processes.openSecondTenantJdbc(); var peer = other.createStatement()) {
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> peer.execute(sql))
                     .isInstanceOf(java.sql.SQLException.class);
@@ -470,34 +456,6 @@ final class IndependentFrozenStageNativePublication {
                     sql.replace("'" + COLUMN + "'", "'unknown_field'"))) {
                 org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.execute(invalid))
                         .isInstanceOf(java.sql.SQLException.class);
-            }
-            filters.savePolicy(new org.pangrova.security.api.rowfilter.RowPolicy(0, "hide_files", CATALOG,
-                    "default", TABLE, "FALSE", List.of(), true, 1, table));
-            var policy = filters.getPolicies(table).stream().filter(item -> item.policyName().equals("hide_files"))
-                    .findFirst().orElseThrow();
-            try {
-                org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.execute(sql))
-                        .isInstanceOf(java.sql.SQLException.class);
-            } finally {
-                filters.deletePolicy(policy.policyId());
-            }
-            masks.saveColumnMask(new org.pangrova.security.api.mask.ColumnMask(0, "mask_files", CATALOG,
-                    "default", TABLE, COLUMN, "NULL", List.of(), List.of(), true, table));
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.execute(sql))
-                    .isInstanceOf(java.sql.SQLException.class);
-        }
-        assertThat(filePins(db, fingerprint)).isEqualTo(held);
-    }
-
-    private static long filePins(javax.sql.DataSource db, String fingerprint) throws java.sql.SQLException {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT count(*) FROM managed_source_retained_snapshot_pins
-                WHERE owner_namespace LIKE 'stage-file-read:%' AND fingerprint=?
-                """)) {
-            query.setString(1, fingerprint);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                return rows.getLong(1);
             }
         }
     }

@@ -2843,6 +2843,7 @@ file {
     value { name: "ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER" number: 8 }
     value { name: "ROOT_ENROLLMENT_ROLE_SEMANTIC_DEFINITION_PROVIDER" number: 9 }
     value { name: "ROOT_ENROLLMENT_ROLE_QUALITY_RESULT_PROVIDER" number: 10 }
+    value { name: "ROOT_ENROLLMENT_ROLE_TASK_WINDOW" number: 11 }
   }
   service {
     name: "RootRecoveryControlService"

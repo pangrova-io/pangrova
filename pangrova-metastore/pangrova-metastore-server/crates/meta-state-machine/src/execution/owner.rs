@@ -47,6 +47,7 @@ pub(crate) fn authorize(
     activation: u64,
     owner: &CoordinatorFence,
     certificate: [u8; 32],
+    role: RootActorRole,
     enrollment_revision: u64,
     now: InstantValue,
     allow_draining: bool,
@@ -162,22 +163,33 @@ pub(crate) fn authorize(
     if actor.certificate_sha256 != certificate {
         return Err(err("original execution actor enrollment key mismatch"));
     }
+    let task_window_role = role == RootActorRole::TaskWindow;
+    let expected_registry_epoch = if task_window_role {
+        route.authority_epoch
+    } else {
+        registry_route.authority_epoch
+    };
+    let scopes_allowed = if task_window_role {
+        actor.allowed_scopes.as_slice() == [EXECUTION_OWNER_SCOPE.to_vec()]
+    } else {
+        actor
+            .allowed_scopes
+            .binary_search(&EXECUTION_OWNER_SCOPE.to_vec())
+            .is_ok()
+            && actor
+                .allowed_scopes
+                .binary_search(&COORDINATOR_REGISTRY_SCOPE.to_vec())
+                .is_ok()
+    };
     if !actor.active
-        || actor.role != RootActorRole::Coordinator
+        || actor.role != role
         || ar != enrollment_revision
         || actor.logical_id != owner.identity.coordinator_id
         || actor.process_incarnation != owner.identity.incarnation
         || actor.cluster_incarnation != route.cluster_incarnation
         || actor.root_authority_epoch != root.authority_epoch
-        || actor.registry_authority_epoch != registry_route.authority_epoch
-        || actor
-            .allowed_scopes
-            .binary_search(&EXECUTION_OWNER_SCOPE.to_vec())
-            .is_err()
-        || actor
-            .allowed_scopes
-            .binary_search(&COORDINATOR_REGISTRY_SCOPE.to_vec())
-            .is_err()
+        || actor.registry_authority_epoch != expected_registry_epoch
+        || !scopes_allowed
     {
         return Ok(Err(Reject::PermissionDenied));
     }
@@ -188,13 +200,71 @@ pub(crate) fn authorize(
     prior(pr, prev)?;
     if index != process {
         return Err(err(
-            "original execution Coordinator permanent process mismatch",
+            "original execution actor permanent process mismatch",
         ));
     }
     batch
         .compare(Family::State, &actor_key, Some(&actor_raw))
         .map_err(err)?;
     batch.compare(Family::State, &pk, Some(&pv)).map_err(err)?;
+    let (membership_certificate, membership_revision) = if task_window_role {
+        // The independent TaskWindow actor still requires the live Coordinator
+        // lease and enrollment of its bound owning process; its own key never
+        // impersonates the Coordinator certificate.
+        let ck = coordinator::member_key(g, &owner.identity.coordinator_id).map_err(err)?;
+        let Some(cv) = view.read(Family::State, &ck).map_err(err)? else {
+            return Ok(Err(Reject::PermissionDenied));
+        };
+        let (cr, c) = CoordinatorMembershipCell::decode(&cv).map_err(err)?;
+        prior(cr, prev)?;
+        if c.member.fence != *owner {
+            return Ok(Err(Reject::PermissionDenied));
+        }
+        let coord_cert = c.enrollment.certificate_sha256;
+        let coord_key = directory::actor_enrollment_key(g, coord_cert).map_err(err)?;
+        let Some(coord_raw) = view.read(Family::State, &coord_key).map_err(err)? else {
+            return Ok(Err(Reject::PermissionDenied));
+        };
+        let (coord_rev, coord_actor) = RootActorEnrollment::decode(&coord_raw).map_err(err)?;
+        prior(coord_rev, prev)?;
+        if coord_actor.certificate_sha256 != coord_cert
+            || !coord_actor.active
+            || coord_actor.role != RootActorRole::Coordinator
+            || coord_actor.logical_id != owner.identity.coordinator_id
+            || coord_actor.process_incarnation != owner.identity.incarnation
+            || coord_actor.cluster_incarnation != route.cluster_incarnation
+            || coord_actor.root_authority_epoch != root.authority_epoch
+            || coord_actor.registry_authority_epoch != registry_route.authority_epoch
+            || coord_rev != c.enrollment.enrollment_revision
+            || coord_actor
+                .allowed_scopes
+                .binary_search(&EXECUTION_OWNER_SCOPE.to_vec())
+                .is_err()
+            || coord_actor
+                .allowed_scopes
+                .binary_search(&COORDINATOR_REGISTRY_SCOPE.to_vec())
+                .is_err()
+        {
+            return Ok(Err(Reject::PermissionDenied));
+        }
+        let coord_process = RootActorProcess::for_actor(&coord_actor).map_err(err)?;
+        let coord_pk = coord_process.key(g).map_err(err)?;
+        let coord_pv = need(view, Family::State, &coord_pk)?;
+        let (coord_pr, coord_index) = RootActorProcess::decode(&coord_pv).map_err(err)?;
+        prior(coord_pr, prev)?;
+        if coord_index != coord_process {
+            return Err(err("TaskWindow owner Coordinator permanent process mismatch"));
+        }
+        batch
+            .compare(Family::State, &coord_key, Some(&coord_raw))
+            .map_err(err)?;
+        batch
+            .compare(Family::State, &coord_pk, Some(&coord_pv))
+            .map_err(err)?;
+        (coord_cert, coord_rev)
+    } else {
+        (certificate, ar)
+    };
     let ck = coordinator::member_key(g, &owner.identity.coordinator_id).map_err(err)?;
     let Some(cv) = view.read(Family::State, &ck).map_err(err)? else {
         return Ok(Err(Reject::PermissionDenied));
@@ -202,10 +272,10 @@ pub(crate) fn authorize(
     let (cr, c) = CoordinatorMembershipCell::decode(&cv).map_err(err)?;
     prior(cr, prev)?;
     if c.member.fence != *owner
-        || c.enrollment.enrollment_revision != ar
-        || c.enrollment.certificate_sha256 != certificate
+        || c.enrollment.enrollment_revision != membership_revision
+        || c.enrollment.certificate_sha256 != membership_certificate
         || c.enrollment
-            .require_current_credential(&registry_route, certificate)
+            .require_current_credential(&registry_route, membership_certificate)
             .is_err()
         || c.member.expires_at <= now
         || !(c.member.lifecycle == CoordinatorLifecycle::Ready
@@ -213,12 +283,12 @@ pub(crate) fn authorize(
     {
         return Ok(Err(Reject::PermissionDenied));
     }
-    let ik = coordinator::credential_key(g, certificate).map_err(err)?;
+    let ik = coordinator::credential_key(g, membership_certificate).map_err(err)?;
     let iv = need(view, Family::Auxiliary, &ik)?;
     let (ir, index) = CoordinatorCredentialIndex::decode(&iv).map_err(err)?;
     prior(ir, prev)?;
     if index
-        .require_current(&c, &registry_route, certificate)
+        .require_current(&c, &registry_route, membership_certificate)
         .is_err()
     {
         return Err(err("original live Coordinator credential reverse mismatch"));
@@ -403,6 +473,7 @@ pub(crate) fn stage(
         cmd.activation_version,
         &intent.owner,
         cmd.certificate_sha256,
+        RootActorRole::Coordinator,
         cmd.enrollment_revision,
         cmd.observed_at,
         matches!(

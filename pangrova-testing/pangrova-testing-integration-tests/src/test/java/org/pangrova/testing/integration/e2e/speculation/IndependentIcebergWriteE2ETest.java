@@ -169,6 +169,8 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     processes.enablePaimonMinio();
                 }
                 processes.enableOrdinaryWriteReceipts();
+                Path crashDirectory = fleet == Fleet.RECOVERY || fleet == Fleet.FINAL_PAGE
+                        ? IcebergCompactionCoordinatorCrash.configure(processes) : null;
                 processes.startCoordinatorAndFirstWorker();
                 declareCatalog(processes, endpoint);
                 processes.command("CREATE SCHEMA lake.db", ResultProtocol.GRPC_TLS);
@@ -240,7 +242,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     var source = head(processes);
                     verifySdk(endpoint, source, ids);
                     var interrupted = IcebergCompactionCoordinatorCrash.beforePublication(
-                            processes, source.table(), fleet == Fleet.FINAL_PAGE);
+                            processes, source.table(), fleet == Fleet.FINAL_PAGE, crashDirectory);
                     var run = interrupted.run();
                     assertThat(head(processes)).isEqualTo(source);
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
@@ -283,7 +285,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                         var second = refresh.verify(sql, next.snapshot(), files, 11);
                         var nextFile = committedAddedFile(firstFiles, files);
                         IcebergScalarRefreshAssertions.awaitColumnStatistics(
-                                processes, nextQuery, next.snapshot(), nextFile, 11);
+                                processes, nextQuery, next, nextFile, 11);
                         verifySql(sql, "", 7L, 9L, 11L);
                         verifySql(sql, " FOR VERSION AS OF " + first.snapshot(), 7L, 9L);
                         sql.execute("INSERT INTO lake.db.docs VALUES (13, 'entry-13')");
@@ -294,9 +296,9 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                         var lastFile = committedAddedFile(files, latest);
                         assertThat(lastQuery).isNotEqualTo(nextQuery);
                         IcebergScalarRefreshAssertions.awaitColumnStatistics(
-                                processes, lastQuery, last.snapshot(), lastFile, 13);
+                                processes, lastQuery, last, lastFile, 13);
                         IcebergScalarRefreshAssertions.awaitColumnStatistics(
-                                processes, nextQuery, next.snapshot(), nextFile, 11);
+                                processes, nextQuery, next, nextFile, 11);
                         verifySql(sql, "", 7L, 9L, 11L, 13L);
                         verifySql(sql, " FOR VERSION AS OF " + next.snapshot(), 7L, 9L, 11L);
                         return;

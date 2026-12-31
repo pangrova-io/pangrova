@@ -761,6 +761,19 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
         return taskIdentityStore.originalDispatchAcknowledged(taskId);
     }
 
+    /** Resolves an unacknowledged original through the installed durable owner. */
+    @Override
+    public java.util.Optional<Boolean> resolveOriginalDispatch(SubmitTaskRequest request) {
+        return taskIdentityStore.resolveOriginalDispatch(request);
+    }
+
+    /** Installs the sole durable resolver for original dispatch acknowledgement. */
+    @Override
+    public void installOriginalDispatchResolver(
+            java.util.function.Function<SubmitTaskRequest, java.util.Optional<Boolean>> resolver) {
+        taskIdentityStore.onOriginalDispatchResolver(resolver);
+    }
+
     /** Reopens the exact retained task and enters transport without double placement grants. */
     public boolean beginOriginalDispatch(SubmitTaskRequest request, WorkerInfo worker) {
         String taskId = request.taskRequest().getAttempt().getTaskId();

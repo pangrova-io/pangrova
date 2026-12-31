@@ -167,8 +167,13 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     void startStreaming(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime) {
+        startStreaming(config, runtime, java.util.OptionalLong::empty, () -> null);
+    }
+
+    void startStreaming(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime,
+            Supplier<java.util.OptionalLong> term, Supplier<MetaSourceObjects> objects) {
         if (!config.streamingEnabled()) return;
-        if (config.role().isQuery()) cdcRegistrationHandler = new MetaCdcRegistrations(runtime);
+        if (config.role().isQuery()) cdcRegistrationHandler = new MetaCdcRegistrations(runtime, term, objects);
         if (config.role().isMaintenance()) {
             maintenanceScheduler = buildMaintenanceScheduler(getCatalogRegistry(), config);
         }
@@ -224,11 +229,12 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                 maintenanceLeader && metaSchedules != null ? term.get() : Optional.empty();
         var schedules = new MetaQualitySchedules(() -> runtime, current);
         var traces = new OtelExecutionTraceContextFactory();
+        var audit = new MetaGovernanceAuditTrail(new MetaSecurityAudit(runtime));
         metaSchedules = CronScheduler.forScheduledHandler(MetaQualitySchedules.audited((rule, epoch, at) ->
                 current.get().filter(held -> held.epoch() == epoch).flatMap(held ->
                         MetaScheduledQualityRun.execute(schedules, held, rule, at, queries, traces, results,
                                 timeout, history)), schedules::observe),
-                this::isMaintenanceLeader, null);
+                this::isMaintenanceLeader, audit);
         catalogMaintenance.setQualityDiscovery(schedules.discovery(metaSchedules));
     }
 

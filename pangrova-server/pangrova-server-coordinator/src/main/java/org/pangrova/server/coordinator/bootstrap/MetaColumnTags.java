@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
+import org.pangrova.governance.runtime.classification.ColumnTagService;
 import org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.IcebergInputReader;
@@ -19,10 +20,18 @@ import org.pangrova.types.enums.PangrovaType;
 
 import java.util.List;
 import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Bind ALTER COLUMN to the immutable field declaration and its current Meta policy. */
 record MetaColumnTags(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
-        SecretResolver secrets) {
+        SecretResolver secrets, ColumnTagService tagEvents) {
+    private static final Logger LOG = LoggerFactory.getLogger(MetaColumnTags.class);
+
+    MetaColumnTags(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
+            SecretResolver secrets) {
+        this(catalogs, projection, secrets, null);
+    }
     void register(MetadataExecutionFactory factory) {
         factory.registerTask(AlterTableStatement.SetColumnTag.class, (s, c) ->
                 change(s, c, s.columnName(), s.tagKey(), Optional.of(s.tagValue())));
@@ -75,7 +84,40 @@ record MetaColumnTags(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeplo
         if (!(result instanceof ManagedIcebergCatalogAuthorityClient.Committed)) {
             throw new CatalogBackendException("Column tag publication is unconfirmed");
         }
+        publishEvent(input, catalog, table, field, key, value);
         return new StatementResult(List.of(), List.of(), null, StatementCategory.DDL);
+    }
+
+    private void publishEvent(IcebergInputReader.Input input, org.pangrova.metadata.api.catalog.CatalogDescriptor catalog,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName table, IcebergInputReader.Column field, String key,
+            Optional<String> value) {
+        if (tagEvents == null) return;
+        String oldValue = field.tags().get(key);
+        try {
+            if (key.equals("sensitivity_level")) {
+                String sensitive = effectiveSensitivity(input, field, value);
+                tagEvents.publishTableTag(input.uuid(), catalog.name(), table.schema(), table.table(),
+                        key, oldValue, sensitive);
+            } else if (value.isPresent()) {
+                tagEvents.assignTag(input.uuid(), catalog.name(), table.schema(), table.table(), field.name(),
+                        key, oldValue, value.get());
+            } else {
+                tagEvents.removeTag(input.uuid(), catalog.name(), table.schema(), table.table(), field.name(),
+                        key, oldValue == null ? "" : oldValue);
+            }
+        } catch (RuntimeException failure) {
+            LOG.warn("event=column_tag_event_failed tableId={} column={} tagKey={} error={}",
+                    input.uuid(), field.name(), key, failure.getMessage());
+        }
+    }
+
+    private static String effectiveSensitivity(IcebergInputReader.Input input, IcebergInputReader.Column changed,
+            Optional<String> value) {
+        for (var column : input.columns()) {
+            String level = column.id() == changed.id() ? value.orElse(null) : column.tags().get("sensitivity_level");
+            if ("CONFIDENTIAL".equals(level) || "RESTRICTED".equals(level)) return "RESTRICTED";
+        }
+        return value.orElse(null);
     }
 
     static IcebergInputReader.Column field(List<IcebergInputReader.Column> columns, String requested) {

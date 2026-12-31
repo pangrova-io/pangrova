@@ -58,6 +58,25 @@ class MaterializationIntervalTaskContractTest {
         assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(partitioned,approval(partitioned,1))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(original,approval(original,2))).isInstanceOf(IllegalArgumentException.class);
     }
+    @Test void keyedAndCdcApprovalTagsPreserveExactModeAndRejectUnknownOrUnfilteredTasks()throws Exception{
+        var original=task();
+        var next=MaterializationPartitionComplementTest.plan(Plan.parseFrom(original.getSubstraitPlan()).toBuilder());
+        var set=next.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
+        var base=set.getInputs(0);
+        set.setInputs(0,Rel.newBuilder().setFilter(io.substrait.proto.FilterRel.newBuilder().setInput(base)
+                .setCondition(MaterializationPartitionComplementTest.complement())));
+        var bytes=next.build().toByteString();
+        var filtered=original.toBuilder().setSubstraitPlan(bytes).setSubstraitPlanChecksum(ProtocolChecksums.sha256(bytes)).build();
+        assertThat(MaterializationIntervalTaskContract.selected(filtered,approval(filtered,3)).mode())
+                .isEqualTo(org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY);
+        assertThat(MaterializationIntervalTaskContract.selected(filtered,approval(filtered,4)).mode())
+                .isEqualTo(org.pangrova.connector.api.enums.ChangeSetMode.CDC);
+        for(var invalid:List.of(0,5,255))
+            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(filtered,approval(filtered,invalid)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(original,approval(original,3)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
     private static TaskRequest task()throws IOException{
         var original=IcebergWriteTaskContractTest.task(1);var target=IcebergReadTaskContractTest.split("target");
         String source="warehouse.__pangrova_materializations."+BASE;String root="s3://bucket/warehouse/base";

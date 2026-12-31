@@ -241,6 +241,7 @@ final class QueryBootstrap {
 
     private final CoordinatorQueryReleasePolicies releasePolicies;
     private final CoordinatorMetaRuntime metaRuntime;
+    private org.pangrova.governance.api.audit.GovernanceAuditTrail metaGovernanceAudit;
 
     private WorkerManager workerManager;
     private WorkerRegistry workerRegistry;
@@ -780,6 +781,11 @@ final class QueryBootstrap {
                 new org.pangrova.coordinator.worker.ClusterTenantUsageAggregator());
         initCoordinatorMetrics();
         taskTracker = new CoordinatorTaskTracker();
+        taskTracker.installOriginalDispatchResolver(request -> compactionStages()
+                .resolveOriginalDispatch(org.pangrova.protocol.maintenance.CompactionStageCodec
+                        .decodeTask(request.taskRequest()))
+                .map(org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority
+                        .OriginalDispatch::resolved));
         controlPlaneResultService = startControlPlaneResultTransport();
         cacheAffinityAssigner = new CacheAffinityAssigner();
         workerManager.addTopologyListener(cacheAffinityAssigner);
@@ -820,6 +826,8 @@ final class QueryBootstrap {
         taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
         embeddingModelRegistry = config.embeddingEnabled() ? new MetaEmbeddingRegistry(metaRuntime) : null;
         auditEmitter = runtimeFactory.createAuditEmitter(new MetaSecurityAudit(metaRuntime));
+        metaGovernanceAudit = metaRuntime == null ? null
+                : new MetaGovernanceAuditTrail(new MetaSecurityAudit(metaRuntime));
         var exact = releasePolicies.exactStage();
         Optional<StageImportRuntime.Stores> stageStores;
         if (exact.isEmpty()) {
@@ -1030,6 +1038,9 @@ final class QueryBootstrap {
             }
             queryExecutionBootstrap.configureMetaCatalogAuthority(
                     metaCatalogAuthority, metaCatalogProjection, sourceObjects, () -> qualityReads, secretResolver);
+            if (metaGovernanceAudit != null) {
+                queryExecutionBootstrap.configureMetaGovernanceAudit(metaGovernanceAudit);
+            }
         }
         queryExecutionBootstrap.configureMetaTaskAuthority(metaControlEpoch, metaSelection);
         queryExecutionBootstrap.setOriginalSdkWrites(originalSdkWrites);

@@ -297,7 +297,11 @@ public class CronScheduler implements AutoCloseable {
                     "outcome", outcome);
             String details = "Scheduled quality check " + outcome
                     + (errorMessage == null ? "" : " (" + errorMessage + ")");
-            auditTrail.record(
+            String operationId = "quality-check:" + rule.ruleId() + ":" + term + ":"
+                    + scheduledAt.getEpochSecond() + ":" + scheduledAt.getNano() + ":" + outcome;
+            auditTrail.recordOnce(
+                    operationId,
+                    scheduledAt,
                     "cron-scheduler",
                     OperationType.QUALITY_CHECK_EXECUTION,
                     resourcePath,

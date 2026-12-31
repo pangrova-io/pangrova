@@ -24,8 +24,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final NativeDatasetControlClient client;
     private final java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> readyForPrivateControl;
     private final WorkerNativeDatasetControl.Dependencies dependencies;
-    private final Optional<NativeDatasetAuthorities> privateSources;
-    private final Optional<MetaNativeDatasetAuthorities> meta;
+    private final MetaNativeDatasetAuthorities meta;
     private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
     private TrustedScalarIndexCoordinatorRelease scalarIndexRelease;
@@ -43,22 +42,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             java.util.List.of();
 
     NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
-            Supplier<HighAvailabilityCoordinationService> coordination, NativeDatasetAuthorities authorities,
-            org.pangrova.security.api.secret.SecretResolver secrets) {
-        this(secret, queries, coordination, Optional.of(authorities), Optional.empty(), secrets);
-    }
-
-    NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
             Supplier<HighAvailabilityCoordinationService> coordination, MetaNativeDatasetAuthorities owners,
             org.pangrova.security.api.secret.SecretResolver secrets) {
-        this(secret, queries, coordination, Optional.empty(), Optional.of(owners), secrets);
-    }
-
-    private NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
-            Supplier<HighAvailabilityCoordinationService> coordination, Optional<NativeDatasetAuthorities> privateSources,
-            Optional<MetaNativeDatasetAuthorities> meta, org.pangrova.security.api.secret.SecretResolver secrets) {
-        this.privateSources = privateSources;
-        this.meta = meta;
+        this.meta = java.util.Objects.requireNonNull(owners, "owners");
         this.secrets = java.util.Objects.requireNonNull(secrets, "secrets");
         client = new NativeDatasetControlClient(secret);
         readyForPrivateControl = worker ->
@@ -73,34 +59,20 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     /** This capability does not expose the legacy private source or its repositories. */
     synchronized MetaBlobGenesis metaBlobGenesis(java.util.function.Supplier<MetaSourceObjects> sourceFrames) {
-        if (closed || meta.isEmpty()) throw new IllegalStateException("Missing current Meta dataset authority");
+        if (closed) throw new IllegalStateException("Missing current Meta dataset authority");
         return new MetaBlobGenesis(dependencies, client,this::currentOriginalOssBlobReadRelease, sourceFrames);
     }
 
     synchronized MetaNativeDatasetAuthorities meta() {
         if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-        return meta.orElseThrow(() -> new IllegalStateException("Missing Meta dataset authority"));
-    }
-
-    private NativeDatasetAuthorities requirePrivateSources() {
-        return privateSources.orElseThrow(() -> new IllegalStateException(
-                "The requested private publication needs its own signed source authority"));
+        return meta;
     }
 
     synchronized Optional<NativeDatasetControlPlane> forCatalog(CatalogDescriptor catalog) {
         if (closed) {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
-        if (privateSources.isEmpty()) return Optional.empty();
-        var source = sourceCatalog(catalog);
-        var control = new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
-                Optional.ofNullable(realtimeEvents), Optional.empty(), Optional.ofNullable(realtimeInitializer),
-                this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
-        control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
-        control.installOssScalarManifestReader(this::currentOssScalarManifestReader);
-        control.installQualifiedOssOverwrite(this::currentOriginalOssOverwrite);
-        control.installQualifiedOssStableMutation(this::currentOriginalOssStableMutation);
-        return Optional.of(control);
+        return Optional.of(meta.controlPlane(catalog, dependencies, client, Optional.ofNullable(realtimeEvents)));
     }
 
     synchronized void installBlobExtent(CoordinatorBlobExtentDeployment installed) {
@@ -747,37 +719,21 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return role.requireProof(workerId, peer, command);
     }
 
-    synchronized Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> receiptPortForCatalog(
-            CatalogDescriptor catalog) {
-        if (closed) {
-            throw new IllegalStateException("Native metadata control bootstrap is closed");
-        }
-        var control = new WorkerNativeDatasetControl(
-                catalog, dependencies, client, sourceCatalog(catalog), secrets,
-                Optional.ofNullable(realtimeEvents), Optional.empty(), Optional.empty(),
-                this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
-        control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
-        control.installOssScalarManifestReader(this::currentOssScalarManifestReader);
-        control.installQualifiedOssStableMutation(this::currentOriginalOssStableMutation);
-        return Optional.of(control);
-    }
-
     synchronized Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> sourceForCatalog(
             CatalogDescriptor catalog) {
         if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-        return privateSources.map(ignored -> sourceCatalog(catalog));
+        return meta.sourceCatalog(catalog, eligibleReads());
     }
 
-    private ManagedSourceCatalog sourceCatalog(CatalogDescriptor catalog) {
-        return catalogAuthority(new SourceCatalogDeployment(
-                catalog.name(), catalog.incarnationId(), catalog.revision()));
+    private MetaNativeDatasetAuthorities.EligibleReads eligibleReads() {
+        return new MetaNativeDatasetAuthorities.EligibleReads(
+                this::supportsPaimonOssLogicalRoot, this::supportsPaimonHistorySource,
+                this::supportsIcebergEqualityRoot, this::supportsIcebergMixedRoot);
     }
 
     synchronized ManagedSourceCatalog catalogAuthority(SourceCatalogDeployment deployment) {
         if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-        var selected = requirePrivateSources().catalog(deployment, new NativeDatasetAuthorities.EligibleReads(
-                this::supportsPaimonOssLogicalRoot, this::supportsPaimonHistorySource,
-                this::supportsIcebergEqualityRoot, this::supportsIcebergMixedRoot));
+        var selected = meta.catalog(deployment, eligibleReads());
         if (!deployment.equals(selected.deployment())) {
             throw new SecurityException("Native catalog deployment changed");
         }
@@ -785,11 +741,13 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     StageFileSnapshotAuthority stageFiles(SourceCatalogDeployment deployment) {
-        return requireAuthority(deployment, StageFileSnapshotAuthority.class);
+        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
+        return meta.stageFiles(deployment);
     }
 
     LanceOrdinaryFileAuthority ordinaryFiles(SourceCatalogDeployment deployment) {
-        return requireAuthority(deployment, LanceOrdinaryFileAuthority.class);
+        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
+        return meta.ordinaryFiles(deployment);
     }
 
     private <T> T requireAuthority(SourceCatalogDeployment deployment, Class<T> capability) {

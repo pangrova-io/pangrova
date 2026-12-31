@@ -358,8 +358,7 @@ impl SignedReadTaskApproval {
             let authorization_revision=number(&mut input)?;let catalog_revision=number(&mut input)?;
             let preparation=digest(&mut input)?;let held_revision=number(&mut input)?;let publication_revision=number(&mut input)?;
             let retained_roster_sha256=digest(&mut input)?;let interval_sha256=digest(&mut input)?;
-            let kind=match *input.first()?{
-                1=>m::IntervalKind::AppendOnly,2=>m::IntervalKind::PartitionReplace,_=>return None};
+            let kind=interval_kind(*input.first()?)?;
             input=input.strip_prefix(&[kind as u8])?;
             let base_generation=input.split_off(..16)?.try_into().ok()?;let before_snapshot=number(&mut input)?;
             let base=interval_endpoint(&mut input)?;let target=interval_endpoint(&mut input)?;
@@ -625,6 +624,12 @@ fn full_window_selection(empty:bool,source:[u8;32],reservation:[u8;32],output:[u
     Some(m::FullTaskWindowSelection{empty,source_sha256:source,
         writer_binding_sha256:m::full_writer_binding(empty,reservation,output,authorization,source).ok()?,
         signed_approval_sha256:Sha256::digest(raw).into(),signed_roster_sha256:Sha256::digest(m::full_task_roster(empty,seal,raw).ok()?).into()})
+}
+
+fn interval_kind(tag:u8)->Option<meta_protocol::source::materialization::IntervalKind>{
+    use meta_protocol::source::materialization::IntervalKind;
+    match tag{1=>Some(IntervalKind::AppendOnly),2=>Some(IntervalKind::PartitionReplace),
+        3=>Some(IntervalKind::AffectedKey),4=>Some(IntervalKind::Cdc),_=>None}
 }
 
 fn number(input: &mut &[u8]) -> Option<u64> {

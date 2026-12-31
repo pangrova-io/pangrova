@@ -543,7 +543,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         }
         if (!"paimon".equals(connector)) throw new IllegalArgumentException("Unexpected format " + connector);
         processes.declarePaimonFixture(PaimonQualificationCatalog.minio(name, warehouse, endpoint));
-        var history = IndependentPaimonDatasetSnapshotE2ETest.publishForSql(processes, name);
+        var history = PaimonProcessCatalogs.publishForSql(processes, name);
         assertThat(history.get(0).sdkRows()).containsExactly(7L);
         assertThat(history.get(1).sdkRows()).containsExactly(7L, 9L);
         return history.get(0).publication().snapshot();

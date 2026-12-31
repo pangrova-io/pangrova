@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MetaTableReadAuthorizationTest {
@@ -44,6 +45,13 @@ class MetaTableReadAuthorizationTest {
                         new Column(2, "amount", true, Optional.of("0"), java.util.Map.of())), 0, Instant.now().plusSeconds(1));
     }
 
+    private Input unfilteredInput(List<Column> columns) {
+        var table = new Table("sales", "orders", uuid.toString(), root, receipt.uri(), null, 2, 2);
+        return new Input(uuid, table, new Snapshot(2, 3, digest), receipt.revision(), receipt.sha256(),
+                Optional.empty(), Optional.empty(), List.of(), Optional.empty(), columns, 0,
+                Instant.now().plusSeconds(1));
+    }
+
     @Test
     void consumesCapturedFilterAndMasksAndRejectsMissingFields() {
         var policy = MetaTableReadAuthorization.Policy.require(selected, input(uuid, 3, true));
@@ -51,6 +59,33 @@ class MetaTableReadAuthorizationTest {
         assertThat(policy.mask("id")).isEmpty();
         assertThat(policy.mask("amount")).contains("0");
         assertThatThrownBy(() -> policy.mask("other")).isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(policy::requireUnfilteredMetadata)
+                .isInstanceOf(AuthorizationDeniedException.class);
+    }
+
+    @Test
+    void unfilteredMetadataRequiresFullSelectWithoutFilterOrApplicableMask() {
+        var plain = new Column(1, "id", true, Optional.empty(), java.util.Map.of());
+        var unfiltered = MetaTableReadAuthorization.Policy.require(selected, unfilteredInput(List.of(plain)));
+        assertThatCode(unfiltered::requireUnfilteredMetadata).doesNotThrowAnyException();
+
+        var filtered = new Input(uuid,
+                new Table("sales", "orders", uuid.toString(), root, receipt.uri(), null, 2, 2),
+                new Snapshot(2, 3, digest), receipt.revision(), receipt.sha256(), Optional.empty(),
+                Optional.empty(), List.of(), Optional.of("id > 0"), List.of(plain), 0,
+                Instant.now().plusSeconds(1));
+        assertThatThrownBy(() -> MetaTableReadAuthorization.Policy.require(selected, filtered)
+                .requireUnfilteredMetadata()).isInstanceOf(AuthorizationDeniedException.class);
+
+        for (var blocked : List.of(
+                new Column(1, "id", true, Optional.of("NULL"), java.util.Map.of()),
+                new Column(1, "id", true, Optional.empty(), java.util.Map.of("pii_type", "PII_EMAIL")),
+                new Column(1, "id", true, Optional.of("NULL"), java.util.Map.of("pii_type", "PII_EMAIL")),
+                new Column(1, "id", false, Optional.empty(), java.util.Map.of()))) {
+            assertThatThrownBy(() -> MetaTableReadAuthorization.Policy.require(selected,
+                    unfilteredInput(List.of(blocked))).requireUnfilteredMetadata())
+                    .isInstanceOf(AuthorizationDeniedException.class);
+        }
     }
 
     @Test

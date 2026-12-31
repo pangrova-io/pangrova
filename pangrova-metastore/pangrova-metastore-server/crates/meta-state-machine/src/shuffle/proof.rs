@@ -71,6 +71,7 @@ impl Selection<'_, '_, '_> {
             version,
             fence,
             certificate,
+            meta_protocol::root::directory::RootActorRole::Coordinator,
             auth.enrollment,
             self.at,
             false,

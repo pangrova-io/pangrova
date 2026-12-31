@@ -243,7 +243,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 68 -> history(false, true);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
-                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74, 77, 78, 91 -> files(command);
+                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74, 77, 78, 91, 92 -> files(command);
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
@@ -556,6 +556,41 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     return;
                 }
                 var head = declarations.read(actor, target, end, workflow);
+                if (command == 92) {
+                    current.requireLive();
+                    workflow.requireLive();
+                    replies.writeUTF(head.uuid().toString());
+                    replies.writeLong(head.generation());
+                    replies.writeLong(head.revision());
+                    replies.writeLong(head.version());
+                    replies.writeLong(head.rows());
+                    replies.writeUTF(java.util.HexFormat.of().formatHex(head.schema().toByteArray()));
+                    replies.writeUTF(head.physicalId());
+                    replies.writeUTF(head.uri());
+                    replies.writeUTF(head.storageScope());
+                    replies.writeUTF(head.payloadSha256());
+                    replies.writeBoolean(head.parent().isPresent());
+                    if (head.parent().isPresent()) {
+                        var parent = head.parent().orElseThrow();
+                        replies.writeUTF(parent.fingerprint());
+                        exact(parent.manifest());
+                    }
+                    replies.writeBoolean(head.blobParent().isPresent());
+                    if (head.blobParent().isPresent()) {
+                        var blob = head.blobParent().orElseThrow();
+                        replies.writeUTF(blob.execution());
+                        replies.writeUTF(blob.fingerprint());
+                        exact(blob.manifest());
+                        replies.writeUTF(blob.extentRoot());
+                        replies.writeUTF(blob.rowRoot());
+                        replies.writeLong(blob.members());
+                        replies.writeLong(blob.dataBytes());
+                        replies.writeInt(blob.field());
+                        replies.writeUTF(blob.semanticSchema());
+                        replies.writeUTF(blob.nativeMetadata());
+                    }
+                    return;
+                }
                 if(command==74){
                     boolean masked=requests.readBoolean();long version=requests.readLong();String fingerprint=requests.readUTF();
                     String manifest=requests.readUTF();int count=requests.readUnsignedShort();

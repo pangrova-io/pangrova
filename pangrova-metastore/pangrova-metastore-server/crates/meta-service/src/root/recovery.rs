@@ -237,6 +237,7 @@ fn decode(w: wire::RootRecoveryMutationRequest) -> Result<RootRecoveryControlReq
                 8 => RootActorRole::QueryJournalProvider,
                 9 => RootActorRole::SemanticDefinitionProvider,
                 10 => RootActorRole::QualityResultProvider,
+                11 => RootActorRole::TaskWindow,
                 _ => return Err(invalid("invalid exact enrollment role")),
             };
             RootRecoveryControlAction::Enroll(RootActorEnrollmentRequest {

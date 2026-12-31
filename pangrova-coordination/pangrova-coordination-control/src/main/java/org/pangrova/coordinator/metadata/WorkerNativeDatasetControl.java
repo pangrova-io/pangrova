@@ -754,34 +754,59 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
-    @Override
-    public boolean realtimeEventsQualified() {
+    /** The independent Meta event release and the exact warehouse provider are both required. */
+    public static boolean metaRealtimeEventsQualified(CatalogDescriptor catalog,
+            java.util.Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
         return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified).isPresent()
                 && StorageObjectScope.remoteProvider(catalog.properties().get("warehouse"))
                     .filter(provider -> provider == StorageType.S3).isPresent();
     }
 
+    /** Same original Worker observation over the Meta-issued event authority, without a source catalog port. */
+    public static String metaObserveRealtimeEventStore(CatalogDescriptor catalog, ConnectorSession session,
+            AcceptedSourceSnapshot accepted,
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization,
+            java.util.Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
+        if (!metaRealtimeEventsQualified(catalog, realtimeEvents)) {
+            throw new UnsupportedOperationException("Realtime event publisher provider is not qualified");
+        }
+        return realtimeEvents.orElseThrow(() -> new UnsupportedOperationException(
+                        "Realtime event release is not qualified"))
+                .observe(CatalogExecutionBindingFactory.from(catalog), security(catalog, session), accepted,
+                        authorization);
+    }
+
+    /** Same original event redo publication over the Meta-issued event authority. */
+    public static org.pangrova.connector.api.write.CommittedWrite metaPublishRealtimeEvents(
+            CatalogDescriptor catalog, ConnectorSession session,
+            org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation allocation,
+            List<byte[]> fragments, DistributedWriteCommitContext context,
+            java.util.Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
+        if (!metaRealtimeEventsQualified(catalog, realtimeEvents)) {
+            throw new UnsupportedOperationException("Realtime event publisher provider is not qualified");
+        }
+        return realtimeEvents.orElseThrow(() -> new UnsupportedOperationException(
+                        "Realtime event release is not qualified"))
+                .publish(CatalogExecutionBindingFactory.from(catalog), security(catalog, session), allocation,
+                        fragments, context);
+    }
+
+    @Override
+    public boolean realtimeEventsQualified() {
+        return metaRealtimeEventsQualified(catalog, realtimeEvents);
+    }
+
     @Override
     public String observeRealtimeEventStore(ConnectorSession session, AcceptedSourceSnapshot accepted,
             org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization) {
-        if (!realtimeEventsQualified()) {
-            throw new UnsupportedOperationException("Realtime event publisher provider is not qualified");
-        }
-        return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified)
-                .orElseThrow(() -> new UnsupportedOperationException("Realtime event release is not qualified"))
-                .observe(catalogBinding(), security(session), accepted, authorization);
+        return metaObserveRealtimeEventStore(catalog, session, accepted, authorization, realtimeEvents);
     }
 
     @Override
     public org.pangrova.connector.api.write.CommittedWrite publishRealtimeEvents(ConnectorSession session,
             org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation allocation,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
-        if (!realtimeEventsQualified()) {
-            throw new UnsupportedOperationException("Realtime event publisher provider is not qualified");
-        }
-        return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified)
-                .orElseThrow(() -> new UnsupportedOperationException("Realtime event release is not qualified"))
-                .publish(catalogBinding(), security(session), allocation, fragments, context);
+        return metaPublishRealtimeEvents(catalog, session, allocation, fragments, context, realtimeEvents);
     }
 
     @Override
@@ -966,6 +991,24 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var observed = observeSchema(catalog, session, columns, false, List.of(), profile, client,
                 workerEndpoint(worker), Math.min(deadline(), expiresAt.toEpochMilli()));
         return observed.getPhysicalSchemaSha256().getDigest().toByteArray();
+    }
+
+    /** Observe the exact input Arrow schema over the same authenticated Worker command. */
+    public static org.pangrova.connector.api.metadata.NativeDatasetInputSchema observeManagedInputSchema(
+            CatalogDescriptor catalog, ConnectorSession session, List<ConnectorTableMetadata.Column> columns,
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile, List<WorkerInfo> active,
+            NativeDatasetControlClient client, java.time.Instant expiresAt) {
+        if (profile != org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
+                && profile != org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.ORDINARY_VECTOR) {
+            throw new IllegalArgumentException("Published ordinary input schema profile is unsupported");
+        }
+        var worker = active.stream().filter(w -> w.healthState() == HealthState.ACTIVE
+                        && w.workerExecutionIdentity() != null)
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        var observed = observeSchema(catalog, session, columns, true, List.of(), profile, client,
+                workerEndpoint(worker), Math.min(deadline(), expiresAt.toEpochMilli()));
+        return verifiedInputSchema(observed, List.of());
     }
 
     /** Schema-only: the target is the official managed Blob representation, not the input ROW. */

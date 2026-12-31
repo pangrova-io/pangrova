@@ -1,7 +1,12 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.apache.paimon.options.Options;
+import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.worker.function.NativeFunctionConfig;
 
@@ -182,6 +187,86 @@ abstract class PaimonProcessCatalogs extends ContainerTestBase {
     static Options exactMirror(ProcessPaimonCatalog catalog, S3Client objects, Path directory,
             PaimonRetainedPublication publication) throws Exception {
         return provenMirror(catalog, objects, directory, publication).options();
+    }
+
+    record Published(ProcessPaimonCatalog host, PaimonRetainedPublication publication, String key) {
+        org.apache.paimon.Snapshot acceptedSdkSnapshot() {
+            return host.snapshot(publication);
+        }
+
+        List<Long> sdkRows() throws Exception {
+            return host.rows(publication).stream().map(row -> row.getLong("id")).sorted().toList();
+        }
+    }
+
+    /** Enroll the declared Paimon roles once, then publish the two original SQL generations. */
+    static List<Published> publishForSql(IndependentLocalProcesses processes, String catalog) throws Exception {
+        var reports = Files.createTempDirectory(processes.warehouse(), "paimon-preflight-");
+        var report = PaimonSdkPreflight.unqualifiedCreate(processes, reports, catalog);
+        processes.enrollPaimonCompaction(catalog, report);
+        return publishWithEnrolledRoles(processes, catalog);
+    }
+
+    static List<Published> publishWithEnrolledRoles(IndependentLocalProcesses processes, String catalog)
+            throws Exception {
+        String name = catalog + ".db.docs";
+        processes.command("CREATE TABLE " + name + " (id BIGINT) WITH ('file.format'='parquet',"
+                + "'manifest.merge-min-count'='1000')", ResultProtocol.GRPC_TLS);
+        var host = processes.paimon(catalog);
+        var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
+        var result = new ArrayList<Published>();
+        var keys = new java.util.HashSet<String>();
+        assertThat(host.initial(key)).isPresent();
+        for (long value : List.of(7L, 9L)) {
+            var write = processes.command("INSERT INTO " + name + " VALUES (" + value + ")", ResultProtocol.GRPC_TLS);
+            var publication = host.select(key, java.util.OptionalLong.empty()).orElseThrow().publication();
+            var original = host.original(publication);
+            if (!result.isEmpty()) {
+                var prior = result.get(0).publication();
+                assertThat(publication.root().tableUuid()).isEqualTo(prior.root().tableUuid());
+                assertThat(publication.snapshot()).isGreaterThan(prior.snapshot());
+                assertThat(publication.revision()).isNotEqualTo(prior.revision());
+                assertThat(original.request().original().parentRevision()).isEqualTo(prior.revision());
+                assertThat(original.request().original().parentSnapshot()).isEqualTo(prior.snapshot());
+            }
+            var files = original.members().stream().filter(member -> URI.create(member.uri()).getRawPath()
+                    .endsWith(".parquet")).filter(member -> keys.add(member.uri())).toList();
+            assertThat(files).hasSize(1);
+            var file = files.get(0);
+            requireWorkerReceipt(processes, write.queryId(), publication, file);
+            result.add(new Published(host, publication, URI.create(file.uri()).getRawPath().substring(1)));
+        }
+        for (var published : result) {
+            var exact = published.publication();
+            assertThat(host.select(key, java.util.OptionalLong.of(exact.snapshot())).orElseThrow().publication())
+                    .isEqualTo(exact);
+            assertThat(published.acceptedSdkSnapshot().id()).isEqualTo(exact.snapshot());
+        }
+        assertThat(result.get(0).sdkRows()).containsExactly(7L);
+        assertThat(result.get(1).sdkRows()).containsExactly(7L, 9L);
+        return List.copyOf(result);
+    }
+
+    /** An SDK row proves contents; only the actual assigned Worker's receipt proves who published the file. */
+    private static void requireWorkerReceipt(IndependentLocalProcesses processes, String queryId,
+            PaimonRetainedPublication publication, CatalogObjectMembership.Receipt expected) {
+        var originals = new java.util.HashSet<com.google.protobuf.ByteString>();
+        for (var delivery : processes.reports().deliveries()) {
+            var report = delivery.report();
+            if (!queryId.equals(report.queryId()) || report.writeResult() == null) continue;
+            // Managed INSERT sends exactly one original SDK receipt per winning task, not generic connector fragments.
+            assertThat(report.writeResult().commitFragments()).isEmpty();
+            var wire = report.writeResult().commitMetadata();
+            if (!PaimonWorkerWriteReceipt.isEnvelope(wire)) continue;
+            var receipt = PaimonWorkerWriteReceipt.decode(wire);
+            if (!expected.uri().equals(receipt.object().uri())) continue;
+            assertThat(report.terminalEvidence()).isNotNull();
+            assertThat(receipt.seal().getAttempt()).isEqualTo(report.terminalEvidence().report().getAttempt());
+            assertThat(receipt.object().toMembershipReceipt(publication.root().scope())).isEqualTo(expected);
+            originals.add(com.google.protobuf.ByteString.copyFrom(wire));
+        }
+        // The transport may redeliver an identical terminal report, but never a second original.
+        assertThat(originals).as("acknowledged Worker receipt for %s", expected.uri()).hasSize(1);
     }
 
 }

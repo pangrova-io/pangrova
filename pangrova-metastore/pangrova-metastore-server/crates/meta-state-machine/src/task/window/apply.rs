@@ -72,6 +72,7 @@ pub(crate) fn stage(
         command.activation_version,
         &intent.owner,
         command.certificate_sha256,
+        meta_protocol::root::directory::RootActorRole::TaskWindow,
         command.enrollment_revision,
         command.observed_at,
         false,

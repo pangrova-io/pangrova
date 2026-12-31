@@ -335,8 +335,8 @@ fn command(
     let command = TaskWindowCommand::from_intent(
         &intent,
         execution.route.clone(),
-        execution.certificate,
-        execution.enrollment_revision,
+        execution.task_window_certificate,
+        execution.task_window_enrollment_revision,
         time(&execution.root, at),
         1,
         Some(tests::empty_evidence(db, EXECUTION_OWNER_SCOPE)),
@@ -2403,8 +2403,8 @@ async fn snapshot_restore_reopen_and_feature_gate() {
     let command = TaskWindowCommand::from_intent(
         &intent,
         execution.route.clone(),
-        execution.certificate,
-        execution.enrollment_revision,
+        execution.task_window_certificate,
+        execution.task_window_enrollment_revision,
         time(&execution.root, 10),
         1,
         Some(execution_domain_exand_evidence(&db)),

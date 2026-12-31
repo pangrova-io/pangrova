@@ -19,6 +19,7 @@ import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
+import org.pangrova.streaming.coordinator.CommittedWatermarkProjection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -45,6 +46,9 @@ final class MetaStreamDiscovery implements AutoCloseable {
     private final CdcSourceRegistry sources;
     private final MetaCdcWork work;
     private final ScheduledExecutorService scheduler;
+    private final MetaStreamWatermarks watermarks =
+            new MetaStreamWatermarks(new CommittedWatermarkProjection());
+    private long scannedTerm;
     private volatile ScheduledFuture<?> active;
 
     MetaStreamDiscovery(CoordinatorMetaRuntime runtime, Supplier<OptionalLong> held, MetaSourceObjects objects,
@@ -68,6 +72,8 @@ final class MetaStreamDiscovery implements AutoCloseable {
     synchronized void stop() {
         if (active != null) active.cancel(false);
         active = null;
+        scannedTerm = 0;
+        watermarks.reset();
     }
 
     @Override
@@ -98,17 +104,22 @@ final class MetaStreamDiscovery implements AutoCloseable {
         try {
             var term = held.get();
             if (term.isEmpty()) return;
+            long selectedTerm = term.getAsLong();
+            if (selectedTerm != scannedTerm) {
+                scannedTerm = selectedTerm;
+                watermarks.reset();
+            }
             var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
             var workflow = MetaCallDeadline.start(deadline, BUDGET);
             runtime.requireConfirmedReady(workflow);
             var holder = runtime.currentProcessFence();
             var page = runtime.metadataScope().readPage(
                     MetadataPageRequest.runningStreams(StreamState.RUNNING_PAGE_SCHEMA,
-                            holder, term.getAsLong(), scan.cursor()),
+                            holder, selectedTerm, scan.cursor()),
                     deadline, workflow);
             scan.visit(page, workflow::requireLive, row -> {
                 try {
-                    enroll(row, holder, term.getAsLong(), page.expiresAt(), workflow);
+                    enroll(row, holder, selectedTerm, page.expiresAt(), workflow);
                 } catch (IOException | RuntimeException failure) {
                     // Provider exceptions may include connection properties.
                     LOG.warn("event=stream_checkpoint_refused checkpoint={} cause={}",
@@ -153,6 +164,10 @@ final class MetaStreamDiscovery implements AutoCloseable {
         var state = MetaStreamDefinitions.readOriginal(row.scope(), definition, objects, workflow, requireCurrent);
         var checkpoints = new MetaStreamCheckpoints(runtime, row.scope(), definition, holder,
                 term, deadline, workflow, requireCurrent);
+        if (definition.enrollment().filter(StreamEnrollment::hasWatermark).isPresent()) {
+            checkpoints.observeWatermark(state).ifPresent(observed ->
+                    watermarks.consume(observed.definition(), state, observed.snapshot(), requireCurrent));
+        }
         var prior = checkpoints.requireHead(definition);
         requireCurrent.run();
         try (var reader = sources.open(state)) {

@@ -397,8 +397,9 @@ public final class MaterializationAuthorityClient {
                 ||MetaWireCodec.decodeInstant(history.getUpdatedAt()).isAfter(observed))throw invalid();
         var base=wire.hasBaseGenerationId()?Optional.of(uuid(wire.getBaseGenerationId())):Optional.<UUID>empty();
         if(base.filter(generation::equals).isPresent())throw invalid();
+        if(!validRefreshKind(history.getRefreshKind()))throw invalid();
         int expected="FULL".equals(history.getRefreshKind())?1:3;
-        if(expected==1?base.isPresent():base.isEmpty()||!Set.of("INCREMENTAL_APPEND_ONLY","INCREMENTAL_PARTITION_REPLACE").contains(history.getRefreshKind()))throw invalid();
+        if(expected==1?base.isPresent():base.isEmpty())throw invalid();
         if(wire.getSourcesCount()!=expected)throw invalid();
         var sources=new ArrayList<RetainedSource>();
         for(var source:wire.getSourcesList()){
@@ -767,7 +768,8 @@ public final class MaterializationAuthorityClient {
     }
 
     private static boolean validRefreshKind(String kind){
-        return Set.of("FULL","INCREMENTAL_APPEND_ONLY","INCREMENTAL_PARTITION_REPLACE").contains(kind);
+        return Set.of("FULL","INCREMENTAL_APPEND_ONLY","INCREMENTAL_PARTITION_REPLACE",
+                "INCREMENTAL_AFFECTED_KEY","INCREMENTAL_CDC").contains(kind);
     }
 
     private static ScheduleObservation schedule(org.pangrova.protocol.meta.v1.MaterializationDeclaration row,

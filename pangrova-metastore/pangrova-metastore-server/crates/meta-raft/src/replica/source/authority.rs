@@ -193,7 +193,9 @@ pub(in crate::replica) fn select_enrolled_actor(
                 && !(expected.scope_id == directory::EXECUTION_OWNER_SCOPE
                     && matches!(
                         role,
-                        RootActorRole::Coordinator | RootActorRole::QueryJournalProvider
+                        RootActorRole::Coordinator
+                            | RootActorRole::QueryJournalProvider
+                            | RootActorRole::TaskWindow
                     ))
             {
                 return Ok(Err(ReadFailure::StaleRoute));
@@ -801,6 +803,7 @@ pub(in crate::replica) fn select_source_grant_actor(
         }
         RootActorRole::Coordinator
         | RootActorRole::Worker
+        | RootActorRole::TaskWindow
         | RootActorRole::AuthenticationIssuer
         | RootActorRole::CatalogConfigProvider
         | RootActorRole::SemanticDefinitionProvider

@@ -15,6 +15,7 @@ use crate::replica::{
 use crate::ActualRaft;
 use meta_protocol::{
     command::{InstantValue, MetaScopeRoute},
+    coordinator::COORDINATOR_REGISTRY_SCOPE,
     index::pages::{PathReadLimits, MAX_PAGE_BYTES},
     index::DEPTH,
     object::ImmutableObjectRef,
@@ -804,7 +805,7 @@ pub(crate) async fn preflight_receipt_admission(
   let Some(raw)=view.read(Family::State,&directory::actor_enrollment_key(selected.generation,claim.user_certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
   let(rev,a)=RootActorEnrollment::decode(&raw).map_err(err)?;
   let source=claim.purpose.is_source_authority();
-  let role=if source{matches!(a.role,RootActorRole::Administrator|RootActorRole::Coordinator|RootActorRole::Worker|RootActorRole::AuthenticationIssuer|RootActorRole::CatalogConfigProvider | RootActorRole::SemanticDefinitionProvider | RootActorRole::QualityResultProvider)}else{match claim.purpose{ReceiptAdmissionPurpose::WorkerMutation|ReceiptAdmissionPurpose::WorkerResolve=>a.role==RootActorRole::Worker,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::ExecutionResolve|ReceiptAdmissionPurpose::TaskWindowMutation|ReceiptAdmissionPurpose::TaskWindowResolve=>a.role==RootActorRole::Coordinator,_=>matches!(a.role,RootActorRole::Coordinator|RootActorRole::QueryJournalProvider|RootActorRole::Administrator)}};
+  let role=if source{matches!(a.role,RootActorRole::Administrator|RootActorRole::Coordinator|RootActorRole::Worker|RootActorRole::AuthenticationIssuer|RootActorRole::CatalogConfigProvider | RootActorRole::SemanticDefinitionProvider | RootActorRole::QualityResultProvider)}else{match claim.purpose{ReceiptAdmissionPurpose::WorkerMutation|ReceiptAdmissionPurpose::WorkerResolve=>a.role==RootActorRole::Worker,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::ExecutionResolve=>a.role==RootActorRole::Coordinator,ReceiptAdmissionPurpose::TaskWindowMutation|ReceiptAdmissionPurpose::TaskWindowResolve=>a.role==RootActorRole::TaskWindow,_=>matches!(a.role,RootActorRole::Coordinator|RootActorRole::QueryJournalProvider|RootActorRole::Administrator)}};
   if !role||!a.active||a.certificate_sha256!=claim.user_certificate||a.cluster_incarnation!=cluster||a.root_authority_epoch!=claim.root_route.authority_epoch||rev>applied.index||
    (!source&&a.role!=RootActorRole::Administrator&&a.allowed_scopes.binary_search(&claim.scope_route.scope_id).is_err()){return Ok(Err(ReadFailure::PermissionDenied))}
   let process=directory::RootActorProcess::for_actor(&a).map_err(err)?;
@@ -825,13 +826,24 @@ pub(crate) async fn preflight_receipt_admission(
    RootActorRole::Coordinator|RootActorRole::QueryJournalProvider=>{
     let(_,_,transport)=match crate::replica::source::authority::select_actor(inner,view,selected,cluster,group,applied,now,&claim.scope_route,&a.role,claim.user_certificate,Some(rev))?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
     if a.role==RootActorRole::Coordinator{
-     if matches!(claim.purpose,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::TaskWindowMutation){if let Err(e)=crate::replica::authority::selection::require_live_ordinary_floor(inner,view,now)?{return Ok(Err(e))}}
+     if matches!(claim.purpose,ReceiptAdmissionPurpose::ExecutionMutation){if let Err(e)=crate::replica::authority::selection::require_live_ordinary_floor(inner,view,now)?{return Ok(Err(e))}}
      // Original typed body and current exact Coordinator lease/fence remain
      // mandatory after the complete bounded spool, before any SDK read.
     }else{
      let facts=ReceiptAdmissionActorCut{certificate_sha256:transport.certificate_sha256,enrollment_revision:transport.enrollment_revision,enrollment_sha256:transport.enrollment_sha256,permanent_process_sha256:transport.permanent_process_sha256,root_route:transport.root_route,registry_route:transport.registry_route,scope_route:claim.scope_route.clone(),coordinator:None};
      if facts.commitment(claim.purpose).map_err(err)?!=claim.actor_sha256{return Ok(Err(ReadFailure::PermissionDenied))}
     }
+   },
+   RootActorRole::TaskWindow=>{
+    if !matches!(claim.purpose,ReceiptAdmissionPurpose::TaskWindowMutation|ReceiptAdmissionPurpose::TaskWindowResolve){return Ok(Err(ReadFailure::PermissionDenied))}
+    let(_,_,transport)=match crate::replica::source::authority::select_actor(inner,view,selected,cluster,group,applied,now,&claim.scope_route,&a.role,claim.user_certificate,Some(rev))?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+    let Some(registry_scope)=decode_scope(inner,view,selected,COORDINATOR_REGISTRY_SCOPE,cluster,applied)? else{return Ok(Err(ReadFailure::StaleRoute))};
+    let registry_route=match registry_scope.binding(){Ok(v)=>v,Err(_)=>return Ok(Err(ReadFailure::StaleRoute))};
+    if registry_route.group_id!=group||registry_route.cluster_incarnation!=cluster||!registry_scope.permits_ordinary(&registry_route).map_err(err)?{return Ok(Err(ReadFailure::StaleRoute))}
+    let lease=match crate::replica::authority::selection::task_window_coordinator_cut(inner,view,selected,applied,now,&a,&claim.root_route,&registry_route,&claim.scope_route)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
+    if claim.purpose==ReceiptAdmissionPurpose::TaskWindowMutation{if let Err(e)=crate::replica::authority::selection::require_live_ordinary_floor(inner,view,now)?{return Ok(Err(e))}}
+    let facts=ReceiptAdmissionActorCut{certificate_sha256:transport.certificate_sha256,enrollment_revision:transport.enrollment_revision,enrollment_sha256:transport.enrollment_sha256,permanent_process_sha256:transport.permanent_process_sha256,root_route:transport.root_route,registry_route:transport.registry_route,scope_route:claim.scope_route.clone(),coordinator:Some(lease.into_receipt_cut())};
+    if facts.commitment(claim.purpose).map_err(err)?!=claim.actor_sha256{return Ok(Err(ReadFailure::PermissionDenied))}
    },
    RootActorRole::Administrator=>{
     let current=match load_root_actor(inner,view,selected,cluster,group,applied,now,&claim.root_route,claim.user_certificate,RootActorRole::Administrator)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};

@@ -37,6 +37,10 @@ final class TaskIdentityRegistry {
     private boolean realtimeInitialWritesClosed;
     private final java.util.function.LongSupplier clock;
     private volatile java.util.function.Consumer<String> connectorOperationExited = ignored -> { };
+    private static final java.util.function.Function<SubmitTaskRequest, java.util.Optional<Boolean>>
+            ORIGINAL_DISPATCH_UNAVAILABLE = ignored -> java.util.Optional.empty();
+    private volatile java.util.function.Function<SubmitTaskRequest, java.util.Optional<Boolean>>
+            originalDispatchResolver = ORIGINAL_DISPATCH_UNAVAILABLE;
 
     TaskIdentityRegistry() { this(System::nanoTime); }
     TaskIdentityRegistry(java.util.function.LongSupplier clock) {
@@ -45,6 +49,26 @@ final class TaskIdentityRegistry {
 
     void onConnectorOperationExit(java.util.function.Consumer<String> listener) {
         connectorOperationExited = java.util.Objects.requireNonNull(listener);
+    }
+
+    /** One durable resolver supplies original-dispatch state lost with a previous process. */
+    void onOriginalDispatchResolver(
+            java.util.function.Function<SubmitTaskRequest, java.util.Optional<Boolean>> listener) {
+        synchronized (this) {
+            if (originalDispatchResolver != ORIGINAL_DISPATCH_UNAVAILABLE) {
+                throw new IllegalStateException("Original dispatch resolver is already installed");
+            }
+            originalDispatchResolver = java.util.Objects.requireNonNull(listener);
+        }
+    }
+
+    /** Resolves outside the identity lock; the durable owner performs its own exact query. */
+    java.util.Optional<Boolean> resolveOriginalDispatch(SubmitTaskRequest request) {
+        String taskId = request.taskRequest().getAttempt().getTaskId();
+        synchronized (this) {
+            if (originalDispatchAcknowledgedLocked(taskId)) return java.util.Optional.of(true);
+        }
+        return originalDispatchResolver.apply(request);
     }
 
     synchronized org.pangrova.connector.api.query.ConnectorQueryAuthority openQuery(String queryId) {
@@ -464,6 +488,10 @@ final class TaskIdentityRegistry {
     }
 
     synchronized boolean originalDispatchAcknowledged(String taskId) {
+        return originalDispatchAcknowledgedLocked(taskId);
+    }
+
+    private boolean originalDispatchAcknowledgedLocked(String taskId) {
         Identity identity = identities.get(taskId);
         if (identity == null) return false;
         if (identity.drainReceipt() != null) return true;

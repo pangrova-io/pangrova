@@ -631,6 +631,60 @@ mod tests {
     }
 
     #[test]
+    fn keyed_and_cdc_interval_preparation_preserve_original_kind_and_receipt() {
+        for kind in [IntervalKind::AffectedKey, IntervalKind::Cdc] {
+            let mut refresh = refresh();
+            refresh.request.epoch = 2;
+            refresh.source_heads = vec![8];
+            let intent = IntervalPreparationIntent {
+                request: refresh.request.clone(),
+                publication_revision: 7,
+                definition_revision: 4,
+                definition_sha256: refresh.definition_sha256,
+                kind,
+                base_generation: [0x66; 16],
+                before_retained_use_sha256: [0x31; 32],
+                before_snapshot: 17,
+                target_snapshot: 23,
+                target_head_revision: 8,
+                target_head_sha256: [0x51; 32],
+            };
+            let body = intent.body().unwrap();
+            assert_eq!(IntervalPreparationIntent::decode(&body).unwrap(), intent);
+            assert_eq!(body, intent.body().unwrap());
+            refresh.interval = Some(Interval {
+                kind,
+                base_generation: intent.base_generation,
+                before_retained_use_sha256: intent.before_retained_use_sha256,
+                before_snapshot: intent.before_snapshot,
+                target_snapshot: intent.target_snapshot,
+                exact_sdk_interval_sha256: [0x32; 32],
+                preparation_sha256: intent.digest().unwrap(),
+            });
+            assert!(intent.matches_seed(&refresh.seed()));
+            assert_eq!(refresh.seed().subject_statement_sha256().unwrap(), intent.digest().unwrap());
+            let encoded = { let mut out = Vec::new(); refresh.append(&mut out).unwrap(); out };
+            let mut cursor = Cursor::new(&encoded);
+            assert_eq!(Refresh::read(&mut cursor).unwrap(), refresh);
+            cursor.finish().unwrap();
+            let accepted_at = InstantValue { epoch_second: 100, nano: 0 };
+            let origin = history::AttemptOrigin { definition_revision: 4, trigger: history::Trigger::Manual };
+            for published in [None, Some(InstantValue { epoch_second: 101, nano: 0 })] {
+                let attempt = Attempt::selected_origin(&refresh, accepted_at, published, Some(origin));
+                assert_eq!(attempt.fact.kind, kind.history());
+                assert_eq!(attempt.fact.attempt_id, refresh.generation());
+                let revision = if published.is_some() { 11 } else { 10 };
+                let cell = MaterializationCell::Attempt(Box::new(attempt));
+                assert_eq!(MaterializationCell::decode(&cell.encode(revision).unwrap()).unwrap(), (revision, cell));
+            }
+            let mut other = intent.clone();
+            other.kind = if kind == IntervalKind::AffectedKey { IntervalKind::Cdc } else { IntervalKind::AffectedKey };
+            assert_ne!(other.digest().unwrap(), intent.digest().unwrap());
+            assert!(!other.matches_seed(&refresh.seed()));
+        }
+    }
+
+    #[test]
     fn history_preserves_original_full_and_incremental_kind_at_both_attempt_cuts() {
         use history::{AttemptState, RefreshKind, Trigger};
         let accepted_at = InstantValue { epoch_second: 100, nano: 0 };
@@ -643,6 +697,8 @@ mod tests {
             (None, RefreshKind::Full),
             (Some(IntervalKind::AppendOnly), RefreshKind::AppendOnly),
             (Some(IntervalKind::PartitionReplace), RefreshKind::PartitionReplace),
+            (Some(IntervalKind::AffectedKey), RefreshKind::AffectedKey),
+            (Some(IntervalKind::Cdc), RefreshKind::Cdc),
         ] {
             let mut original = refresh();
             if let Some(kind) = interval_kind {
@@ -687,18 +743,16 @@ mod tests {
                 let row = MaterializationCell::Attempt(Box::new(attempt.clone()));
                 assert_eq!(MaterializationCell::decode(&row.encode(revision).unwrap()).unwrap(), (revision, row));
 
-                for unsupported in [RefreshKind::AffectedKey, RefreshKind::Cdc] {
-                    let mut invalid = attempt.clone();
-                    invalid.fact.kind = unsupported;
-                    assert!(MaterializationCell::Attempt(Box::new(invalid)).encode(revision).is_err());
+                // A kind that does not match the original interval origin is never
+                // reconstructable from the persisted accepted Refresh/Capture.
+                // Snapshot validation derives this exact Attempt and requires equality.
+                let selected_origin = Attempt::selected_origin(&selected, accepted_at, published, history_origin);
+                for wrong in RefreshKind::ALL.into_iter().filter(|kind| *kind != expected) {
+                    let mut mismatched = attempt.clone();
+                    mismatched.fact.kind = wrong;
+                    assert_ne!(mismatched, selected_origin);
                 }
                 if interval_kind.is_some() {
-                    let mut wrong_kind = attempt.clone();
-                    wrong_kind.fact.kind = RefreshKind::Full;
-                    // The persisted snapshot validator reconstructs this same
-                    // original Attempt and requires exact row equality.
-                    assert_ne!(wrong_kind,
-                        Attempt::selected_origin(&selected, accepted_at, published, history_origin));
                     let mut wrong_trigger = attempt;
                     wrong_trigger.fact.trigger = Trigger::Creation;
                     assert!(MaterializationCell::Attempt(Box::new(wrong_trigger)).encode(revision).is_err());
@@ -913,7 +967,7 @@ mod tests {
         reject(|v| v.fact.time.updated.epoch_second += 1);
         reject(|v| v.fact.error_code = Some("error".into()));
         reject(|v| v.fact.trigger = history::Trigger::Repair);
-        reject(|v| v.fact.kind = history::RefreshKind::Cdc);
+        reject(|v| v.fact.object.incarnation = [0; 16]);
         let mut query = HistoryQuery {
             kind: HistoryKind::Refresh,
             object: Some(r.request.identity.name.clone()),

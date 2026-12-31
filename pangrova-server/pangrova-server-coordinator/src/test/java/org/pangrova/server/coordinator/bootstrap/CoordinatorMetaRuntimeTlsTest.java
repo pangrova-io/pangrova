@@ -2181,6 +2181,72 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
     }
 
+    @Test
+    void metaRestMetadataReadRequiresCurrentTenantDeploymentAndBaseSelect() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var source = fixture.sourceAuthority;
+            var projection = schemaProjection(source, "hadoop");
+            var descriptor = projection.getCatalogDescriptor("lake").orElseThrow();
+            var authority = new CoordinatorMetaCatalogAuthority(fixture.runtime);
+            var access = new CoordinatorMetaAccessControl(authority,
+                    java.util.Optional.of(new MetaIcebergPlanningRead(projection, null)));
+            var user = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
+            var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            source.catalogAclRevision = 21;
+            source.catalogAclGrants = List.of(
+                    catalogGrant(1, "SELECT", "CATALOG", "lake", null, null, now),
+                    catalogGrant(2, "SELECT", "SCHEMA", "lake", "raw", null, now),
+                    catalogGrant(3, "SELECT", "TABLE", "lake", "raw", "events", now),
+                    catalogGrant(4, "SHOW_COLUMNS", "TABLE", "lake", "raw", "events", now));
+            var identity = new org.pangrova.connector.api.metadata.table.TableIdentity(
+                    "ICEBERG", UUID.randomUUID().toString(), "s3://bucket/orders", "fp");
+
+            access.requireMetadataRead(user, "tenant-a", descriptor, null, null, null);
+            access.requireMetadataRead(user, "tenant-a", descriptor, "raw", null, null);
+            access.requireMetadataRead(user, "tenant-a", descriptor, "raw", "events", null);
+            access.requireMetadataRead(user, "tenant-a", descriptor, "raw", "events", identity);
+
+            assertThatThrownBy(() -> access.requireMetadataRead(
+                    user, "tenant-b", descriptor, "raw", "events", identity))
+                    .isInstanceOf(AccessDeniedException.class);
+            var foreign = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-b"), Instant.EPOCH);
+            assertThatThrownBy(() -> access.requireMetadataRead(
+                    foreign, "tenant-a", descriptor, "raw", "events", identity))
+                    .isInstanceOf(AccessDeniedException.class);
+
+            source.catalogAclGrants = List.of(
+                    catalogGrant(1, "SELECT", "CATALOG", "lake", null, null, now),
+                    catalogGrant(2, "SELECT", "SCHEMA", "lake", "raw", null, now),
+                    catalogGrant(4, "SHOW_COLUMNS", "TABLE", "lake", "raw", "events", now));
+            source.catalogAclRevision++;
+            assertThatThrownBy(() -> access.requireMetadataRead(
+                    user, "tenant-a", descriptor, "raw", "events", null))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+
+            source.catalogAclGrants = List.of();
+            source.catalogAclRevision++;
+            assertThatThrownBy(() -> access.requireMetadataRead(
+                    user, "tenant-a", descriptor, "raw", "events", null))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+
+            source.catalogAclGrants = List.of(catalogGrant(1, "SELECT", "CATALOG", "lake", null, null, now));
+            source.catalogAclRevision++;
+            var stale = new org.pangrova.metadata.api.catalog.CatalogDescriptor(
+                    descriptor.name(), descriptor.type(), descriptor.provider(), descriptor.state(),
+                    descriptor.properties(), descriptor.comment(), descriptor.allowedTenants(),
+                    descriptor.incarnationId(), descriptor.revision() + 1, descriptor.deploymentUse(),
+                    descriptor.storageContract());
+            assertThatThrownBy(() -> access.requireMetadataRead(user, "tenant-a", stale, null, null, null))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            var blankIdentity = new org.pangrova.connector.api.metadata.table.TableIdentity(
+                    "ICEBERG", "", "s3://bucket/orders", "fp");
+            assertThatThrownBy(() -> access.requireMetadataRead(
+                    user, "tenant-a", descriptor, "raw", "events", blankIdentity))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+        }
+    }
+
     private static MetaCatalogDeploymentProjection schemaProjection(SourceAuthorityTaskService source, String type) {
         var projection = new MetaCatalogDeploymentProjection();
         var descriptor = new org.pangrova.metadata.api.catalog.CatalogDescriptor(

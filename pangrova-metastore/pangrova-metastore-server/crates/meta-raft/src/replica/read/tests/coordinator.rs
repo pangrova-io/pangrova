@@ -396,6 +396,7 @@ async fn coordinator_read_case() {
             &f.route,
             &f.coordinator,
             f.certificate,
+            false,
             deadline,
             clock,
         )
@@ -418,6 +419,7 @@ async fn coordinator_read_case() {
             scope,
             owner,
             f.certificate,
+            false,
             capture_deadline(),
             Arc::new(FixtureClock),
         )
@@ -776,7 +778,7 @@ async fn qualify_execution_queue(
             f.route.clone(),
             window.clone(),
             window.digest().unwrap(),
-            f.certificate,
+            f.task_window_certificate,
             deadline(),
             clock.clone(),
         ));
@@ -879,7 +881,7 @@ async fn qualify_queued_expiry(
             f.route.clone(),
             intent.clone(),
             intent.digest().unwrap(),
-            f.certificate,
+            f.task_window_certificate,
             deadline(),
             clock.clone(),
         ))
@@ -915,6 +917,20 @@ async fn qualify_queued_expiry(
         absolute_deadline: signed,
         action: open_action(f, &fence, 1, 1, 1, offset + 1),
     };
+    assert_eq!(
+        group
+            .mutate_task_window(
+                f.route.clone(),
+                open.clone(),
+                open.digest().unwrap(),
+                f.certificate,
+                deadline(),
+                clock.clone(),
+            )
+            .await
+            .err(),
+        Some(ReadFailure::PermissionDenied)
+    );
     let (response, publication, source) = submit_task_window(&open).await.unwrap();
     publication.check(source.as_ref()).unwrap();
     let TypedResponse::TaskWindow(opened) = response else {
@@ -953,11 +969,25 @@ async fn qualify_queued_expiry(
     assert_eq!(operation_id, reserve.operation_id);
     assert_eq!(intent_sha256, digest);
     assert_eq!(reason, TaskWindowRejection::Expired);
+    // The ordinary Coordinator certificate is not the independent TaskWindow identity.
+    assert_eq!(
+        group
+            .read_task_window(
+                f.route.clone(),
+                open.identity.clone(),
+                f.certificate,
+                deadline(),
+                clock.clone(),
+            )
+            .await
+            .err(),
+        Some(ReadFailure::PermissionDenied)
+    );
     let read_task_window = || {
         Box::pin(group.read_task_window(
             f.route.clone(),
             open.identity.clone(),
-            f.certificate,
+            f.task_window_certificate,
             deadline(),
             clock.clone(),
         ))
@@ -1024,7 +1054,7 @@ async fn qualify_queued_expiry(
             f.route.clone(),
             open.clone(),
             open.digest().unwrap(),
-            f.certificate,
+            f.task_window_certificate,
             status(),
             clock,
         ))

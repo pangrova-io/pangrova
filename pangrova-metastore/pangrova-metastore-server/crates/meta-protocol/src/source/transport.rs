@@ -27,7 +27,9 @@ pub fn registry_scope(role: &RootActorRole) -> Result<&'static [u8], CodecError>
         | RootActorRole::CatalogConfigProvider
         | RootActorRole::QualityResultProvider
         | RootActorRole::SemanticDefinitionProvider => Ok(SECURITY_SOURCE_PUBLICATION_SCOPE),
-        RootActorRole::QueryJournalProvider => Ok(crate::root::directory::EXECUTION_OWNER_SCOPE),
+        RootActorRole::QueryJournalProvider | RootActorRole::TaskWindow => {
+            Ok(crate::root::directory::EXECUTION_OWNER_SCOPE)
+        }
         _ => Err(bad()),
     }
 }
@@ -96,7 +98,7 @@ impl SourceTransportActor {
                     target.scope_id == SECURITY_SOURCE_PUBLICATION_SCOPE
                         || target.scope_id == crate::root::directory::EXECUTION_OWNER_SCOPE
                 }
-                RootActorRole::QueryJournalProvider => {
+                RootActorRole::QueryJournalProvider | RootActorRole::TaskWindow => {
                     target.scope_id == crate::root::directory::EXECUTION_OWNER_SCOPE
                 }
                 _ => target.scope_id == SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -140,7 +142,7 @@ impl SourceTransportActor {
             | RootActorRole::SemanticDefinitionProvider => {
                 actor.allowed_scopes.as_slice() == [SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec()]
             }
-            RootActorRole::QueryJournalProvider => {
+            RootActorRole::QueryJournalProvider | RootActorRole::TaskWindow => {
                 actor.allowed_scopes.as_slice()
                     == [crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec()]
             }
