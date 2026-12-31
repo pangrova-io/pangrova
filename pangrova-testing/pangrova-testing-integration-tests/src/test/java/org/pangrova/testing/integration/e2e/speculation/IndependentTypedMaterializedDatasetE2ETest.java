@@ -151,7 +151,8 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                         var original = JsonMapperFactory.shared().readValue(directory.resolve("rows/published.json").toFile(),
                                 MixedPublication.class);
                         assertThat(original.manifest()).isEqualTo(full.manifest());
-                        requireExactS3TypedOutputs(processes, storage, original, storage.sourceBucket(), false);
+                        requireExactS3TypedOutputs(processes, storage, original, storage.sourceBucket(), false)
+                                .requireExactRows(expected, full.rows());
                         // A private observation cannot issue a public typed Dataset role.
                         assertThatThrownBy(() -> publish(processes, snapshots, query, 1))
                                 .hasMessageContaining("VECTOR requires");
@@ -184,18 +185,22 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                             .statusCode()).isBetween(400, 599);
                     publish(processes, snapshots, query, 1, destination);
                     publish(processes, snapshots, query + " WHERE id=999", 2, destination);
-                    var publicManifest = verifyPublic(processes, expected, full, destination, generation.snapshot());
+                    var published = verifyPublic(processes, expected, full, destination, generation.snapshot());
+                    var publicManifest = published.manifest();
                     if (independentTarget) {
                         if (ossTarget == null) {
-                            requireExactS3TypedOutputs(processes, storage, publicManifest,
-                                    destination, PUBLIC, storage.managedBucket(), true);
+                            requireExactS3TypedOutputs(processes, storage,
+                                    publicReceipt(processes, destination, PUBLIC, publicManifest), storage.managedBucket(), true)
+                                    .requireExactRows(expected, published.rows());
                         } else {
-                            requireExactOssTypedOutput(processes, publicManifest, ossTarget);
+                            requireExactOssTypedOutput(processes, publicManifest, ossTarget)
+                                    .requireExactRows(expected, published.rows());
                             ossTarget.clearRequestsAfterReplacement();
                             processes.restartWorker("local-worker-1");
                         }
-                        assertThat(verifyPublic(processes, expected, full, destination, generation.snapshot()))
-                                .isEqualTo(publicManifest);
+                        var reopened = verifyPublic(processes, expected, full, destination, generation.snapshot());
+                        assertThat(reopened.manifest()).isEqualTo(publicManifest);
+                        assertThat(reopened.rows()).containsExactlyElementsOf(published.rows());
                         if (ossTarget != null) ossTarget.requireOriginalNativeReads();
                     }
                     assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(before);
@@ -271,16 +276,20 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                 + "'native.storage.oss.secret-key'='${ENV:PANGROVA_TEST_DATASET_OSS_SECRET}')", FLIGHT);
     }
 
-    private static void requireExactOssTypedOutput(IndependentLocalProcesses processes, String manifest,
+    private static OriginalTypedExportRows requireExactOssTypedOutput(IndependentLocalProcesses processes, String manifest,
             GeneratedValuesOssObjects target) throws Exception {
         var selected = publicReceipt(processes, TARGET, PUBLIC, manifest);
+        var rows = new OriginalTypedExportRows(DIMENSION);
         for (var object : tabularOutputs(processes, selected, ExactObjectRevisionRef.Provider.PROVIDER_OSS)) {
             var revision = object.getExactRevision();
             assertThat(object.getOpaqueUri()).startsWith(target.root() + "/v2/tenants/");
             assertThat(object.getS3VersionId()).isEmpty();
-            target.readOriginalThenReplaceLatest(object.getOpaqueUri(), object.getSizeBytes(), checksum(object),
-                    "OSS", revision.getObjectKey(), revision.getVersionId());
+            var original = target.readOriginalThenReplaceLatest(object.getOpaqueUri(), object.getSizeBytes(),
+                    checksum(object), "OSS", revision.getObjectKey(), revision.getVersionId());
+            rows.add(object, original);
         }
+        rows.requireRowCount(selected.rows());
+        return rows;
     }
 
     private static MixedPublication publicReceipt(IndependentLocalProcesses processes, String catalog, String dataset,
@@ -374,8 +383,9 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                 replaceLatest);
     }
 
-    private static void requireExactS3TypedOutputs(IndependentLocalProcesses processes, IndependentStageStorage storage,
-            MixedPublication original, String bucket, boolean replaceLatest) throws Exception {
+    private static OriginalTypedExportRows requireExactS3TypedOutputs(IndependentLocalProcesses processes,
+            IndependentStageStorage storage, MixedPublication original, String bucket, boolean replaceLatest) throws Exception {
+        var rows = new OriginalTypedExportRows(DIMENSION);
         for (var object : tabularOutputs(processes, original, ExactObjectRevisionRef.Provider.PROVIDER_S3)) {
             var revision = object.getExactRevision();
             var uri = java.net.URI.create(object.getOpaqueUri());
@@ -389,20 +399,24 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
             var actual = storage.objects().getObjectAsBytes(request -> request.bucket(bucket)
                     .key(revision.getObjectKey()).versionId(revision.getVersionId()));
             assertThat(actual.response().versionId()).isEqualTo(revision.getVersionId());
-            assertThat(actual.asByteArray()).hasSize(Math.toIntExact(size));
-            assertThat(Sha256Digests.sha256Hex(actual.asByteArray())).isEqualTo(checksum(object));
+            var originalBytes = actual.asByteArray();
+            assertThat(originalBytes).hasSize(Math.toIntExact(size));
+            assertThat(Sha256Digests.sha256Hex(originalBytes)).isEqualTo(checksum(object));
+            rows.add(object, originalBytes);
             if (replaceLatest) {
                 var replaced = storage.objects().putObject(request -> request.bucket(bucket)
                         .key(revision.getObjectKey()), software.amazon.awssdk.core.sync.RequestBody.fromBytes(new byte[]{1, 2}));
                 assertThat(replaced.versionId()).isNotBlank().isNotEqualTo(revision.getVersionId());
                 var historical = storage.objects().getObjectAsBytes(request -> request.bucket(bucket)
                         .key(revision.getObjectKey()).versionId(revision.getVersionId()));
-                assertThat(historical.asByteArray()).isEqualTo(actual.asByteArray());
+                assertThat(historical.asByteArray()).isEqualTo(originalBytes);
             }
         }
+        rows.requireRowCount(original.rows());
+        return rows;
     }
 
-    private static String verifyPublic(IndependentLocalProcesses processes, Map<Long, List<Integer>> expected,
+    private static Observation verifyPublic(IndependentLocalProcesses processes, Map<Long, List<Integer>> expected,
             Observation full, String destination, String originalSnapshot) throws Exception {
         try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
             var datasets = client.trainingDatasets();
@@ -428,7 +442,7 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
             assertThat(freshEmpty.schema()).isEqualTo(full.schema());
             assertThat(status.sourceVersions()).containsExactly(new org.pangrova.common.client.dataset.DatasetVersionStatus.SourceVersion(
                     SOURCE, "ICEBERG", originalSnapshot));
-            return status.manifestSha256();
+            return new Observation(status.manifestSha256(), fresh.arrowSha256(), fresh.schema(), fresh.rows());
         }
     }
 
