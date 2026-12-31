@@ -176,6 +176,29 @@ class IcebergManagedDeclarationTest {
     }
 
     @Test
+    void independentRefreshDraftsPreserveWideDecimalScaleNullabilityAndProjectionOrder() throws Exception {
+        var data = original(new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "amount", Types.DecimalType.of(30, 8))));
+        var source = decoder.bind(TABLE, data.uuid(), data.root(), data.snapshot(), Map.of(1, "id", 2, "amount"),
+                data.metadata());
+        var first = decoder.prepareRefresh(source, data.metadata(), List.of("id", "amount"),
+                "s3://bucket/lake/private/decimal-first");
+        var second = decoder.prepareRefresh(source, data.metadata(), List.of("id", "amount"),
+                "s3://bucket/lake/private/decimal-second");
+        assertThat(first.tableUuid()).isNotEqualTo(second.tableUuid());
+        assertThat(first.tableUuid()).isNotEqualTo(data.uuid());
+        assertThat(second.tableUuid()).isNotEqualTo(data.uuid());
+        for (var draft : List.of(first, second)) {
+            var actual = org.apache.iceberg.TableMetadataParser.read(
+                    new org.apache.iceberg.inmemory.InMemoryInputFile(draft.metadataUri(), draft.bytes()));
+            assertThat(actual.schema().columns()).extracting(Types.NestedField::name).containsExactly("id", "amount");
+            assertThat(actual.schema().findField("amount").type()).isEqualTo(Types.DecimalType.of(30, 8));
+            assertThat(actual.schema().findField("amount").isOptional()).isTrue();
+            assertThat(actual.currentSnapshot()).isNull();
+        }
+    }
+
+    @Test
     void refusesChangedSourceVersionForeignFieldsAndOverlappingRoots() throws Exception {
         var data = original();
         var source = decoder.bind(TABLE, data.uuid(), data.root(), data.snapshot(), FIELDS, data.metadata());

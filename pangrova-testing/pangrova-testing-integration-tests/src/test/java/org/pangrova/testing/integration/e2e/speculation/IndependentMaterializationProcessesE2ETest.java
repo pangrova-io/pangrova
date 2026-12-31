@@ -8,6 +8,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
+import java.math.BigDecimal;
+import java.util.List;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -64,6 +66,37 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Scheduled materialization diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
+    void fullMaterializedViewKeepsExactDecimalValuesAndSdkScaleAcrossGenerations() throws Exception {
+        try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
+            try {
+                IndependentMaterializationFixture.start(processes, storage);
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, amount DECIMAL(30,8))", GRPC_TLS);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1,12345678901234567890.12345678)", GRPC_TLS);
+                processes.query("CREATE MATERIALIZED VIEW " + VIEW + " AS SELECT id, amount FROM " + SOURCE, GRPC_TLS);
+                var original = new ProcessMaterializationOracle.DecimalRow(
+                        1, new BigDecimal("12345678901234567890.12345678"));
+                var first = ProcessMaterializationOracle.assertDecimalPublished(
+                        processes, VIEW, "FULL", null, 30, 8, List.of(original));
+                processes.command("INSERT INTO " + SOURCE + " VALUES (2,-0.00000001),(3,NULL)", GRPC_TLS);
+                processes.query("REFRESH MATERIALIZED VIEW " + VIEW, GRPC_TLS);
+                var expected = List.of(original,
+                        new ProcessMaterializationOracle.DecimalRow(2, new BigDecimal("-0.00000001")),
+                        new ProcessMaterializationOracle.DecimalRow(3, null));
+                var second = ProcessMaterializationOracle.assertDecimalPublished(
+                        processes, VIEW, "FULL", null, 30, 8, expected);
+                assertThat(second).isNotEqualTo(first);
+                processes.restartQueryCoordinator();
+                assertThat(ProcessMaterializationOracle.assertDecimalPublished(
+                        processes, VIEW, "FULL", null, 30, 8, expected)).isEqualTo(second);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Decimal materialization diagnostics at " + processes.retainDiagnostics()));
                 throw failure;
             }
         }

@@ -20,10 +20,14 @@ import org.slf4j.LoggerFactory;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,6 +47,57 @@ final class ProcessMaterializationOracle {
         assertThat(read.output().lines().filter(line->line.startsWith("|")).skip(1)
                 .map(line->Long.valueOf(line.split("\\|")[1].trim())).toList()).containsExactly(expected);
 
+        return verifyPhysical(processes, name, kind, base, before, active, Optional.of(read.queryId()), table -> {
+            var ids = new ArrayList<Long>();
+            try (var rows = IcebergGenerics.read(table).useSnapshot(table.currentSnapshot().snapshotId()).build()) {
+                for (var row : rows) ids.add(row.get(0, Long.class));
+            }
+            assertThat(ids).containsExactlyInAnyOrder(expected);
+        });
+    }
+
+    record DecimalRow(long id, BigDecimal amount) {}
+
+    /** Compare exact business values and decimal precision/scale independently
+     * through public JDBC and the official Iceberg reader of the same real
+     * immutable published generation. */
+    static UUID assertDecimalPublished(IndependentLocalProcesses processes, String name, String kind, UUID base,
+            int precision, int scale, List<DecimalRow> expected) throws Exception {
+        var before = processes.publication(name).orElseThrow();
+        var active = before.active().orElseThrow();
+        var sqlRows = new ArrayList<DecimalRow>();
+        try (var connection = processes.openJdbc(); var statement = connection.createStatement();
+                var rows = statement.executeQuery("SELECT id, amount FROM " + name + " ORDER BY id")) {
+            while (rows.next()) sqlRows.add(new DecimalRow(rows.getLong("id"), rows.getBigDecimal("amount")));
+        }
+        assertThat(sqlRows).containsExactlyElementsOf(expected);
+        for (var row : sqlRows) {
+            if (row.amount() != null) assertThat(row.amount().scale()).isEqualTo(scale);
+        }
+        return verifyPhysical(processes, name, kind, base, before, active, Optional.empty(), table -> {
+            assertThat(table.schema().findField("amount").type())
+                    .isEqualTo(org.apache.iceberg.types.Types.DecimalType.of(precision, scale));
+            var sdkRows = new ArrayList<DecimalRow>();
+            try (var rows = IcebergGenerics.read(table).useSnapshot(table.currentSnapshot().snapshotId()).build()) {
+                for (var row : rows) {
+                    var amount = (BigDecimal) row.getField("amount");
+                    if (amount != null) assertThat(amount.scale()).isEqualTo(scale);
+                    sdkRows.add(new DecimalRow((Long) row.getField("id"), amount));
+                }
+            }
+            sdkRows.sort(Comparator.comparingLong(DecimalRow::id));
+            assertThat(sdkRows).containsExactlyElementsOf(expected);
+        });
+    }
+
+    @FunctionalInterface
+    private interface ExactSdkRows {
+        void verify(BaseTable table) throws Exception;
+    }
+
+    private static UUID verifyPhysical(IndependentLocalProcesses processes, String name, String kind, UUID base,
+            ProcessPublication before, ProcessPublication.Capture active, Optional<String> readQuery,
+            ExactSdkRows verify) throws Exception {
         // Unique immutable generations do not roll back: the same exact active
         // generation before/after the SQL query closes the original reader check.
         var physical=processes.materializationPhysical(name,active.id());
@@ -74,19 +129,20 @@ final class ProcessMaterializationOracle {
                     io.receipt(task.file().location());
                 }
             }
-            var ids=new ArrayList<Long>();
-            try(var rows=IcebergGenerics.read(table).useSnapshot(snapshot.snapshotId()).build()){
-                for(var row:rows) ids.add(row.get(0,Long.class));
-            }
-            assertThat(ids).containsExactlyInAnyOrder(expected);
+            verify.verify(table);
             // Querying an apparently readable file is not proof of the whole
             // published generation. Verify that the SDK consumed its exact full roster.
             assertThat(io.receipts.size()).isEqualTo(physical.membership().originalMemberCount());
             var after=processes.materializationPhysical(name,active.id());
             assertThat(after.generation()).isEqualTo(capture);
-            LOG.info("event=materialization_verified queryId={} generation={} attempt={} snapshot={} manifest={}",
-                    read.queryId(),capture.generation(),capture.generation(),
-                    snapshot.snapshotId(),manifestHash);
+            if (readQuery.isPresent()) {
+                LOG.info("event=materialization_verified queryId={} generation={} attempt={} snapshot={} manifest={}",
+                        readQuery.orElseThrow(), capture.generation(), capture.generation(),
+                        snapshot.snapshotId(), manifestHash);
+            } else {
+                LOG.info("event=materialization_decimal_verified readTransport=jdbc generation={} snapshot={} manifest={}",
+                        capture.generation(), snapshot.snapshotId(), manifestHash);
+            }
             return capture.generation();
         }
     }

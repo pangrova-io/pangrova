@@ -89,6 +89,43 @@ class IcebergNativeMaterializationIntervalTest {
         }
     }
 
+    @Test
+    void originalPartitionDeletionMayRetractAGroupWithoutReplacementAndLaterMoveIntoAnotherGroup() throws Exception {
+        try (var catalog = catalog()) {
+            var table = table(catalog, PartitionSpec.builderFor(SCHEMA).identity("region").build());
+            var removed = write(table, "removed", "eu", 1);
+            var remaining = write(table, "remaining", "us", 2);
+            table.newFastAppend().appendFile(removed).appendFile(remaining).commit();
+            var before = endpoint(table);
+            table.newDelete().deleteFile(removed).commit();
+            var deleted = endpoint(table);
+            var uuid = UUID.fromString(table.operations().current().uuid());
+            var delta = IcebergNativeMaterializationInterval.plan(uuid, table.location(), SOURCE, before, deleted,
+                    ChangeSetMode.PARTITION_REPLACE);
+            assertThat(delta.removed()).extracting(MetadataReceipt::uri).containsExactly(removed.location());
+            assertThat(delta.added()).isEmpty();
+            assertThat(delta.changedPartitions()).containsExactly(
+                    new PartitionChange(List.of(new PartitionValue("region", "'eu'"))));
+            assertThat(delta.replacementFiles()).isEmpty();
+            assertThat(delta.targetFiles()).extracting(MetadataReceipt::uri).containsExactly(remaining.location());
+
+            var moved = write(table, "new-location", "o'h", 1, 3);
+            table.newFastAppend().appendFile(moved).commit();
+            var target = endpoint(table);
+            var twoCommits = IcebergNativeMaterializationInterval.plan(uuid, table.location(), SOURCE, before, target,
+                    ChangeSetMode.PARTITION_REPLACE);
+            assertThat(twoCommits.changedPartitions()).containsExactly(
+                    new PartitionChange(List.of(new PartitionValue("region", "'eu'"))),
+                    new PartitionChange(List.of(new PartitionValue("region", "'o''h'"))));
+            assertThat(twoCommits.removed()).extracting(MetadataReceipt::uri).containsExactly(removed.location());
+            assertThat(twoCommits.added()).extracting(MetadataReceipt::uri).containsExactly(moved.location());
+            assertThat(twoCommits.replacementFiles()).extracting(MetadataReceipt::uri)
+                    .containsExactly(moved.location());
+            assertThat(twoCommits.targetFiles()).extracting(MetadataReceipt::uri)
+                    .containsExactlyInAnyOrder(remaining.location(), moved.location());
+        }
+    }
+
     private static InMemoryCatalog catalog(){
         var catalog=new InMemoryCatalog();catalog.initialize("lake",Map.of("warehouse","s3://bucket/lake"));catalog.createNamespace(Namespace.of("sales"));return catalog;
     }
