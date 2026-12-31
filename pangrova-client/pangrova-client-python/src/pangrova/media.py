@@ -26,6 +26,7 @@ def _coordinate(value: int, name: str) -> int:
 
 def _window(client: Client, catalog: str, selection: tuple, offset: int, length: int):
     import pyarrow as pa
+    import pyarrow.compute as pc
     from .client import _identifier
 
     column_types = (pa.bool_(), pa.int64(), pa.string(), pa.string())
@@ -40,10 +41,12 @@ def _window(client: Client, catalog: str, selection: tuple, offset: int, length:
                         "is_null", "size_bytes", "data_base64", "manifest_sha256"]):
                 raise ProtocolError("Unexpected Blob window result shape")
             if batch.num_rows:
-                # Inspect Arrow buffer sizes before materializing either string in Python.
-                data, manifest = batch.column(2)[0], batch.column(3)[0]
-                if (not manifest.is_valid or manifest.as_buffer().size != 64
-                        or (data.is_valid and data.as_buffer().size != encoded_length)):
+                # Selecting a StringScalar itself copies its bytes in PyArrow 20.
+                # binary_length inspects the logical offsets (also for sliced/null arrays)
+                # before either untrusted variable-width value can be materialized.
+                data_bytes = pc.binary_length(batch.column(2))[0].as_py()
+                manifest_bytes = pc.binary_length(batch.column(3))[0].as_py()
+                if manifest_bytes != 64 or (data_bytes is not None and data_bytes != encoded_length):
                     raise ProtocolError("Invalid bounded Blob window encoding")
                 row = tuple(batch.column(i)[0].as_py() for i in range(4))
         if row is None:

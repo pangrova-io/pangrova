@@ -156,6 +156,6 @@ public final class PackagedLanceS3Publication {
         assertThat(stored.sha256()).isEqualTo(receipt.sha256());
         assertThat(wire.requests().stream().skip(before)).anyMatch(request -> request.method().equals("GET")
                 && request.path().equals("/bucket/" + id.objectKey())
-                && request.query() != null && request.query().contains("versionId=" + id.versionId()));
+                && OriginalVersionQuery.selects(request.query(), id.versionId()));
     }
 }

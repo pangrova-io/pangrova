@@ -109,6 +109,14 @@ class MediaTest(unittest.TestCase):
             with self.assertRaises(ProtocolError):
                 Pages([wrong]).ref()
 
+    def test_sliced_string_windows_measure_the_selected_bytes_not_the_backing_buffer(self):
+        origins = [batch(8, "a" * 131072, "b" * 2048), batch(), batch(8, "YWI="), batch(None, None)]
+        original = pa.Table.from_batches(origins).combine_chunks().to_batches()[0]
+        pages = Pages([original.slice(1, 1)], [original.slice(2, 1)], [original.slice(3, 1)])
+        ref = pages.ref()
+        self.assertEqual(ref.read_at(1, 2), b"ab")
+        self.assertIsNone(pages.ref(1))
+
     def test_coordinates_are_exact_bigints(self):
         pages = Pages()
         for invalid in (True, -1, 2**63, 0.5, "1"):

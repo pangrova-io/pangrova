@@ -20,6 +20,7 @@ import org.pangrova.worker.function.NativeFunctionConfig;
 
 import java.net.URI;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -190,10 +191,50 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
                 assertThat(host.select(KEY,OptionalLong.of(original.getKey().snapshot())).orElseThrow().publication())
                         .isEqualTo(original.getKey());
                 var visible = new TreeMap<Long,Long>();
-                for (var row : host.rows(original.getKey())) assertThat(visible.put(row.getLong("id"),row.getLong("payload"))).isNull();
+                for (var row : host.rows(original.getKey())) {
+                    var id = row.getLong("id");
+                    var payload = row.getLong("payload");
+                    assertThat(id).isNotNull();
+                    assertThat(payload).isNotNull();
+                    assertThat(visible).doesNotContainKey(id);
+                    visible.put(id, payload);
+                }
                 assertThat(visible).containsExactlyInAnyOrderEntriesOf(original.getValue());
             }
+            if (!oss) {
+                assertThat(foregroundRows(p, OptionalLong.empty()))
+                        .as("current public SQL rows after mutation batch %s", round)
+                        .containsExactlyInAnyOrderEntriesOf(expected);
+            }
         }
+        // Reopen each distinct S3 generation through the public SQL path after all later writes.
+        // The OSS scenario qualifies only its scoped writer inputs; this does not widen that scope.
+        if (!oss) {
+            for (var original : originals.entrySet()) {
+                long version = original.getKey().snapshot();
+                assertThat(foregroundRows(p, OptionalLong.of(version)))
+                        .as("public SQL rows at Paimon snapshot %s", version)
+                        .containsExactlyInAnyOrderEntriesOf(original.getValue());
+            }
+        }
+    }
+
+    private static Map<Long, Long> foregroundRows(IndependentLocalProcesses processes, OptionalLong snapshot)
+            throws SQLException {
+        String version = snapshot.isPresent() ? " FOR VERSION AS OF " + snapshot.getAsLong() : "";
+        var actual = new TreeMap<Long, Long>();
+        try (var connection = processes.openJdbc(); var statement = connection.createStatement();
+                var rows = statement.executeQuery("SELECT id, payload FROM " + TABLE + version)) {
+            while (rows.next()) {
+                long id = rows.getLong(1);
+                assertThat(rows.wasNull()).as("SQL NULL cannot stand in for an expected key of zero").isFalse();
+                long payload = rows.getLong(2);
+                assertThat(rows.wasNull()).as("SQL NULL cannot stand in for an expected payload of zero").isFalse();
+                assertThat(actual).doesNotContainKey(id);
+                actual.put(id, payload);
+            }
+        }
+        return actual;
     }
 
     private static String inserts(int round) {

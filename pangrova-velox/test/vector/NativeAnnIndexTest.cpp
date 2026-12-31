@@ -78,10 +78,9 @@ TEST(NativeAnnIndexTest, PersistedMultiObjectRecallSeparatesCoverageDiscoveryAnd
       EXPECT_EQ(sample.final_hits, sample.candidate_hits);
     }
   }
-  // All clusters or a complete reachable graph walk with a full candidate
-  // request are exhaustive for IVF-PQ and DiskANN.
-  // An approximate low-budget result has no asserted empirical guarantee.
-  for (const auto* exhaustive : {&ivf, &disk}) {
+  // This budget probes every list or requests every row in the reopened,
+  // connected level-zero graph. Only this exhaustive case promises exact recall.
+  for (const auto* exhaustive : {&hnsw, &ivf, &disk}) {
     for (const auto& sample : *exhaustive) {
       if (sample.budget == 2) {
         EXPECT_EQ(sample.discovered_rows, sample.artifact_rows);

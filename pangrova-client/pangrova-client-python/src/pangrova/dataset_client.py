@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
@@ -846,13 +846,19 @@ def _empty_materialized_schema_stream(client: Client, manifest: MaterializedData
         raise ProtocolError("Invalid empty Dataset IPC encoding") from exc
     if len(payload) > max_bytes or sha256(payload).hexdigest() != evidence.get("ipcSha256"):
         raise ProtocolError("Empty Dataset IPC digest or byte size differs")
-    # Read just the schema message. Never decode a batch or silently accept another
-    # IPC stream after the terminator. Even an empty batch is not schema evidence.
+    if b64encode(payload).decode("ascii") != encoded:
+        raise ProtocolError("Expected canonical Base64 for the empty Dataset IPC schema")
+    # PyArrow also reads legacy framing. The published V1 format, like the Java
+    # reader, requires a continuation marker, one metadata message, and modern EOS.
+    continuation = b"\xff" * 4
+    if (len(payload) <= 16 or payload[:4] != continuation
+            or int.from_bytes(payload[4:8], "little") != len(payload) - 16
+            or payload[-8:] != continuation + b"\x00" * 4):
+        raise ProtocolError("Expected one framed Arrow IPC schema message followed by EOS")
     with BufferReader(payload) as source:
         try:
             message = ipc.read_message(source)
-            if (message.type != "schema" or source.tell() != len(payload) - 8
-                    or source.read(8) != b"\xff\xff\xff\xff\x00\x00\x00\x00"):
+            if message.type != "schema" or source.tell() != len(payload) - 8:
                 raise ProtocolError("Expected one Arrow IPC schema message followed by EOS")
             schema = ipc.read_schema(message)
         except (ValueError, OSError, EOFError, StopIteration) as exc:
