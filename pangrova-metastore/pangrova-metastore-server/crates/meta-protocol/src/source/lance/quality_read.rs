@@ -118,6 +118,18 @@ impl Task {
         }
         Ok(out)
     }
+    pub fn blob_worker(&self,head:&SourceHead,history:&[(Hash,Hash,crate::object::ImmutableObjectRef)])->Result<Vec<u8>,CodecError>{
+        let root=head.accepted.as_ref().ok_or(CodecError::Inconsistent)?;
+        if head.ordinary.is_some() || self.intent.source!=head.source || self.intent.version!=head.version
+            || head.rows!=root.rows || head.version!=root.version || head.rows==0 || history.len()>64
+            || history.len() as u64!=head.version || !history.last().is_some_and(|(fp,sha,_)|
+                *fp==root.membership_id && *sha==root.manifest.content_sha256) {return Err(CodecError::Inconsistent);}
+        let mut out=b"LQW3".to_vec();
+        framed(&mut out,&self.canonical()?)?;
+        out.extend(head.rows.to_be_bytes());
+        super::protected_task::append_history(&mut out,&root.manifest,history)?;
+        Ok(out)
+    }
 }
 
 /// Selected exact native object identity. The caller cannot author any of
@@ -130,35 +142,62 @@ pub struct Original {
     pub schema:Hash,
     pub fingerprint:Hash,
     pub manifest:crate::object::ImmutableObjectRef,
-    pub transaction:crate::object::ImmutableObjectRef,
-    pub payload:Hash,
+    pub basis: Basis,
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum Basis {
+    Ordinary { payload:Hash, transaction:crate::object::ImmutableObjectRef },
+    /// Commits the whole native closure, including the exact extent pack, schema and member root.
+    Blob { commitment:Hash },
 }
 impl Original {
     pub fn selected(i:&Intent,d:&Declaration,h:&SourceHead)->Result<Self,CodecError>{
-        let root=h.ordinary.as_ref().ok_or(CodecError::Inconsistent)?;
         if i.source!=h.source || d.source!=h.source || d.schema_sha256!=h.schema_sha256
-            || h.accepted.is_some() || i.version!=h.version || h.version.checked_add(1)!=Some(h.head_revision)
-            || h.source.provider()!=root.manifest.provider || h.source.provider()!=root.transaction.provider
-            || root.manifest.scope_sha256!=h.source.exact_storage_scope_sha256
-            || root.transaction.scope_sha256!=h.source.exact_storage_scope_sha256
-            || root.manifest.object_key!=h.source.source_object_key(&format!("_pangrova/prepared/{}.manifest",crate::source::publication::hex(&root.fingerprint)))?{
+            || i.version!=h.version || h.version.checked_add(1)!=Some(h.head_revision) {
+            return Err(CodecError::Inconsistent);
+        }
+        let (fingerprint,manifest,basis)=match (&h.ordinary,&h.accepted) {
+            (Some(root),None) if h.source.provider()==root.transaction.provider
+                && root.transaction.scope_sha256==h.source.exact_storage_scope_sha256 => (
+                    root.fingerprint,&root.manifest,
+                    Basis::Ordinary{payload:root.payload_sha256,transaction:root.transaction.clone()}),
+            (None,Some(root)) if (1..=64).contains(&h.version) && root.rows==h.rows && root.version==h.version
+                && root.schema_sha256==h.schema_sha256 && h.source.dataset_uri.starts_with("s3://") => (
+                    root.membership_id,&root.manifest,Basis::Blob{commitment:root.commitment(&h.source)?}),
+            _=>return Err(CodecError::Inconsistent),
+        };
+        if h.source.provider()!=manifest.provider || manifest.scope_sha256!=h.source.exact_storage_scope_sha256
+            || manifest.object_key!=h.source.source_object_key(&format!("_pangrova/prepared/{}.manifest",crate::source::publication::hex(&fingerprint)))?{
             return Err(CodecError::Inconsistent);
         }
         let v=Self{head_revision:h.head_revision,rows:h.rows,declaration:d.declaration_sha256,
-            schema:h.schema_sha256,fingerprint:root.fingerprint,manifest:root.manifest.clone(),transaction:root.transaction.clone(),payload:root.payload_sha256};
+            schema:h.schema_sha256,fingerprint,manifest:manifest.clone(),basis};
         v.append(&mut Vec::new())?;Ok(v)
     }
     fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
-        positive(self.head_revision)?;p.extend(self.head_revision.to_be_bytes());
+        positive(self.head_revision)?;
+        // Ordinary revisions are strictly positive. A zero discriminator preserves their
+        // existing canonical bytes and digest while giving Blob its own root encoding.
+        if matches!(self.basis,Basis::Blob{..}){p.extend(0u64.to_be_bytes());}
+        p.extend(self.head_revision.to_be_bytes());
         if self.rows>i64::MAX as u64{return Err(CodecError::Bounds);}
         p.extend(self.rows.to_be_bytes());
-        for h in [self.declaration,self.schema,self.fingerprint,self.payload]{require_hash(&h)?;p.extend(h);}
-        self.manifest.append(p,8*1024*1024)?;self.transaction.append(p,8*1024*1024)?;
+        let digest=match &self.basis {Basis::Ordinary{payload,..}=>payload,Basis::Blob{commitment}=>commitment};
+        for h in [self.declaration,self.schema,self.fingerprint,*digest]{require_hash(&h)?;p.extend(h);}
+        self.manifest.append(p,8*1024*1024)?;
+        if let Basis::Ordinary{transaction,..}=&self.basis{transaction.append(p,8*1024*1024)?;}
         Ok(())
     }
     fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
-        let v=Self{head_revision:r.u64()?,rows:r.u64()?,declaration:hash(r)?,schema:hash(r)?,
-            fingerprint:hash(r)?,payload:hash(r)?,manifest:crate::object::ImmutableObjectRef::read(r,8*1024*1024)?,transaction:crate::object::ImmutableObjectRef::read(r,8*1024*1024)?};v.append(&mut Vec::new())?;Ok(v)
+        let first=r.u64()?;
+        let head_revision=if first==0{r.u64()?}else{first};
+        let rows=r.u64()?;let declaration=hash(r)?;let schema=hash(r)?;let fingerprint=hash(r)?;let digest=hash(r)?;
+        let manifest=crate::object::ImmutableObjectRef::read(r,8*1024*1024)?;
+        let basis=if first==0{Basis::Blob{commitment:digest}}else{
+            Basis::Ordinary{payload:digest,transaction:crate::object::ImmutableObjectRef::read(r,8*1024*1024)?}
+        };
+        let v=Self{head_revision,rows,declaration,schema,fingerprint,manifest,basis};
+        v.append(&mut Vec::new())?;Ok(v)
     }
 }
 #[derive(Clone,Debug,Eq,PartialEq)]

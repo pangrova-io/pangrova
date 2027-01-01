@@ -156,6 +156,25 @@ class MetaStreamDiscoveryTest {
     }
 
     @Test
+    void pageReturnedAfterRestartCannotBorrowTheNextIntervalEvenUnderTheSameTerm() {
+        var scope = new StreamDefinitionClient.Scope("tenant", "creator", 1);
+        var row = new StreamCheckpointClient.Current(scope, "a", new java.util.UUID(0, 9), 0);
+        var page = new MetadataPage<StreamCheckpointClient.Current, ByteString>(
+                List.of(row), Optional.empty(), Instant.MAX);
+        var previous = new MetaStreamDiscovery.Scan();
+        var current = new MetaStreamDiscovery.Scan();
+        previous.begin(7);
+        current.begin(7);
+        var visits = new AtomicInteger();
+        assertThatThrownBy(() -> previous.visit(page, () -> previous.requireActive(current),
+                ignored -> visits.incrementAndGet())).isInstanceOf(IllegalStateException.class);
+        assertThat(previous.cursor()).isEmpty();
+        assertThat(visits).hasValue(0);
+        current.visit(page, () -> current.requireActive(current), ignored -> visits.incrementAndGet());
+        assertThat(visits).hasValue(1);
+    }
+
+    @Test
     void terminalLookupSurvivesAnOutageAndOnlyReleasesTheRenewedOriginalOnce() {
         var original = new ExecutionAnchor("window", "a", "first", 1, Instant.EPOCH, Instant.ofEpochSecond(60));
         var renewed = new ExecutionAnchor("window", "a", "first", 1, Instant.EPOCH, Instant.ofEpochSecond(90));

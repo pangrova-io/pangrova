@@ -42,7 +42,7 @@ subject, then verifies active membership at the selected authorization
 revision within the remaining publication deadline. A measurement can
 outlive its initial membership read. Changed authorization or a lost
 identity blocks publication without rerunning the measurement.
-It rejects scheduled definitions and does not enforce candidate writes.
+It rejects scheduled definitions. Managed INSERT follows the write gate below.
 A manual read requires a signed, authorized snapshot, a Ready Worker
 with the Native runtime, and the versioned frame route described in
 [Coordinator configuration](../configuration/coordinator.md). The supported
@@ -158,8 +158,10 @@ For rule management, the Coordinator sends the authenticated tenant and
 principal, catalog incarnation and revision, authorization revision and
 qualified table name. MetaServer resolves the current table UUID on the
 same read view. A caller cannot supply a replacement UUID. Iceberg and
-Lance use their respective heads. Resolving a Lance identity alone does
-not authorize a measurement or publication.
+Lance use their respective heads. Paimon requires a published native
+snapshot. A manual Lance or Paimon measurement also requires the exact
+count pin for every selected rule and the matching sample pin for any
+sample read. A missing hold blocks result publication.
 
 The Coordinator reads the committed batch through
 `SourceAuthorityService.ReadQualityResult`
@@ -584,6 +586,13 @@ protected result with ordered counts and the source digest, even for a
 measured failure. The complete result object stays private to the gate. At publication Meta
 checks the roster revision even for an empty roster. A missing result,
 changed head, changed rule or failed ERROR rule prevents publication.
+
+If only the new rows violate a rule on Lance or Paimon, the Coordinator
+checks the counted version with a separate sample read as the rule owner.
+This read must observe the same version and return no violations. A changed
+version, revoked permission or unexpected sample stops the write. When the
+issuer signs a plan before election, MetaServer checks that plan and the
+elected journal during result recovery. A later head cannot replace them.
 
 An authenticated writer who also owns the rule can retrieve its measurement
 using `GET /v1/query/{execution}/quality/{rule}` with the query parameters

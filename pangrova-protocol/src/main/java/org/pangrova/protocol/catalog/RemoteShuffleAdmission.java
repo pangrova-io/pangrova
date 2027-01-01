@@ -56,10 +56,53 @@ public final class RemoteShuffleAdmission {
     public static ByteString selection(TaskRequest task, DataSplit admitted, ByteString caller, int workerPort) {
         if (caller.size() != DIGEST || workerPort <= 0 || workerPort > 65535) throw denied();
         if (task.getSplitsCount() > 0 && !task.getSplits(0).equals(admitted)) throw denied();
-        return prefix(task).concat(caller)
+        return prefix(task, false).concat(caller)
                 .concat(ByteString.copyFrom(ByteBuffer.allocate(Short.BYTES + 1).putShort((short) workerPort)
                         .put(inputKind(task)).array()))
                 .concat(task.getSubstraitPlanChecksum().getDigest()).concat(snapshot(admitted));
+    }
+
+    /** The signed task kind separates native membership from the single-file metadata roster. */
+    public static boolean nativeInput(ByteString approval) {
+        int kind = MARKER.size() + COORDINATES + DIGEST + Short.BYTES;
+        return approval.startsWith(MARKER) && approval.size() > kind
+                && (approval.byteAt(kind) == 2 || approval.byteAt(kind) == 3);
+    }
+
+    public static ByteString nativeSelection(TaskRequest task, DataSplit original, ByteString caller, int port) {
+        if (caller.size() != DIGEST || port <= 0 || port > 65535) throw denied();
+        return prefix(task, true).concat(caller)
+                .concat(ByteString.copyFrom(ByteBuffer.allocate(Short.BYTES + 1).putShort((short) port)
+                        .put((byte) (2 + inputKind(task))).array()))
+                .concat(task.getSubstraitPlanChecksum().getDigest())
+                .concat(nativePartition(task, original));
+    }
+
+    static ByteString nativePartition(TaskRequest task, DataSplit original) {
+        long snapshot = original.getFileDetail().getIceberg().getSnapshotId();
+        if (snapshot < 1 || task.getSplitsCount() > 512) throw denied();
+        var digest = Sha256Digests.sha256();
+        digest.update(ByteString.copyFromUtf8("PANGROVA-SHUFFLE-ICEBERG-PARTITION-V1\0").asReadOnlyByteBuffer());
+        var members = new java.util.HashSet<String>();
+        var ids = new java.util.HashSet<String>();
+        var scope = org.pangrova.protocol.source.ExactSourceReadContract.require(original).scopeSha256();
+        for (var split : task.getSplitsList()) {
+            var revision = org.pangrova.protocol.source.ExactSourceReadContract.require(split);
+            if (!split.getSourceId().equals(original.getSourceId()) || !ids.add(split.getSplitId())
+                    || !revision.scopeSha256().equals(scope) || split.getFileDetail().getIndexEvalHintsCount() > 0
+                    || split.getFileDetail().getReadUnitCase().getNumber() != 0 || split.getFileDetail().hasSplitConstraint()
+                    || !split.getIcebergExactTableRoot().equals(original.getIcebergExactTableRoot())
+                    || !split.getCatalog().equals(original.getCatalog()) || split.hasExternalIcebergRead()
+                    || split.getFileDetail().getIceberg().getSnapshotId() != snapshot
+                    || split.getFileDetail().getIceberg().getDeleteFilesCount() != 0
+                    || split.getFileDetail().getFileFormat() != org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_PARQUET
+                    || split.getStartOffset() != 0 || split.getLength() != revision.sizeBytes() || !members.add(split.getOpaqueLocation())) throw denied();
+            var bytes = split.toByteArray();
+            digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+            digest.update(bytes);
+        }
+        return ByteString.copyFrom(ByteBuffer.allocate(DIGEST + Long.BYTES)
+                .put(digest.digest()).putLong(snapshot).array());
     }
 
     /** Verify that the final dispatch still targets the exact private listener selected at issuance. */
@@ -92,15 +135,17 @@ public final class RemoteShuffleAdmission {
 
     /** Independent Worker validation precedes the live MetaServer check of signature, membership and source. */
     public static TaskAdmissionSealRequest require(TaskRequest task, ByteString approval) {
-        var prefix = prefix(task);
+        boolean nativeInput = nativeInput(approval);
+        var prefix = prefix(task, nativeInput);
         int offset = prefix.size() + DIGEST + Short.BYTES;
         if (approval.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES
                 || approval.size() <= offset + 1 + 2 * DIGEST + Long.BYTES || !approval.startsWith(prefix)) throw denied();
-        if (approval.byteAt(offset) != inputKind(task)) throw denied();
+        if (approval.byteAt(offset) != inputKind(task) + (nativeInput ? 2 : 0)) throw denied();
         var source = approval.substring(offset + 1);
         var plan = task.getSubstraitPlanChecksum().getDigest();
         if (!source.startsWith(plan)
-                || task.getSplitsCount() == 1 && !source.startsWith(plan.concat(snapshot(task.getSplits(0))))) {
+                || task.getSplitsCount() > 0 && !source.startsWith(plan.concat(nativeInput
+                        ? nativePartition(task, task.getSplits(0)) : snapshot(task.getSplits(0))))) {
             throw denied();
         }
         return CanonicalTaskAdmissionSeals.create(task);
@@ -112,12 +157,12 @@ public final class RemoteShuffleAdmission {
         throw denied();
     }
 
-    private static ByteString prefix(TaskRequest task) {
+    private static ByteString prefix(TaskRequest task, boolean nativeInput) {
         var attempt = task.getAttempt();
         var options = task.getExecutionOptions();
         if (!remote(task) || task.getTaskKind() != TaskKind.TASK_KIND_READ
                 || !attempt.hasExecutionOwner() || !attempt.hasWorkerExecutionIdentity()
-                || task.getOperatorBindingsCount() != 0 || task.getSplitsCount() > 1
+                || task.getOperatorBindingsCount() != 0 || task.getSplitsCount() > (nativeInput ? 512 : 1)
                 || task.getSplitsCount() != 0 && task.getExchangeInputsCount() != 0
                 || options.hasWrite() || options.hasShuffle() == options.getDirectResultOutput()
                 || !task.getResourceGrant().getGrantId().equals(attempt.getTaskId() + ":grant")
@@ -129,7 +174,7 @@ public final class RemoteShuffleAdmission {
         var root = plan.getRelations(0).getRoot().getInput();
         if (options.hasShuffle() != root.hasExchange()) throw denied();
         if (root.hasExchange()) producer(task, root);
-        sources(task, root);
+        sources(task, root, nativeInput);
         return MARKER.concat(coordinates(task));
     }
 
@@ -173,7 +218,7 @@ public final class RemoteShuffleAdmission {
         if (cursor != count) throw denied();
     }
 
-    private static void sources(TaskRequest task, Rel root) {
+    private static void sources(TaskRequest task, Rel root, boolean nativeInput) {
         var inputs = new HashMap<String, ExchangeInputBinding>();
         for (var input : task.getExchangeInputsList()) {
             var source = input.getExternal();
@@ -183,16 +228,16 @@ public final class RemoteShuffleAdmission {
                     || source.getDeadlineEpochMs() != task.getDeadlineEpochMs()) throw denied();
             routes(source.getCommitAddress(), source.getEndpointsList(), source.getPartitionCount());
         }
-        // StageSplitPartitions places the single selected file on physical partition zero.
-        // Every other original producer still seals the same scan plan and publishes an empty output.
+        // A nonempty selection always starts on partition zero. Only a native roster can span partitions.
         boolean leaf = inputs.isEmpty();
-        if (leaf && (task.getAttempt().getPartitionId() == 0) != (task.getSplitsCount() == 1)) throw denied();
+        if (leaf && (task.getAttempt().getPartitionId() == 0 && task.getSplitsCount() == 0
+                || !nativeInput && task.getAttempt().getPartitionId() != 0 && task.getSplitsCount() != 0)) throw denied();
         int scans = 0;
         for (var rel : SubstraitRelationLayout.relations(root)) {
             if (rel.hasRead()) {
                 if (!leaf || ++scans != 1) throw denied();
                 var names = rel.getRead().getNamedTable().getNamesList();
-                String source = task.getSplitsCount() == 1 ? task.getSplits(0).getSourceId() : String.join(".", names);
+                String source = task.getSplitsCount() > 0 ? task.getSplits(0).getSourceId() : String.join(".", names);
                 ManagedReadPlan.requireNamedTable(rel.getRead(), source);
             } else if (rel.hasExtensionLeaf()) {
                 var detail = detail(rel);

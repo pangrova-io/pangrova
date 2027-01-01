@@ -495,31 +495,39 @@ public final class SourceIssuerAuthorityClient {
     public SubjectResult issueSubject(Issuer issuer, VerifiedAdmission selected, Instant authenticatedAt,
             Instant subjectExpiresAt, String statementSha256, Instant deadline, MetaCallDeadline workflow) {
         selected.requireLive(workflow);
-        var original = selected.admission();
-        var request = request(SourceIssuerIntentCodec.subject(issuer, original, authenticatedAt, subjectExpiresAt,
-                statementSha256, deadline));
+        return issue(SourceIssuerIntentCodec.subject(issuer, selected.admission(), authenticatedAt, subjectExpiresAt,
+                statementSha256, deadline), workflow);
+    }
+
+    public SubjectResult issueRetainedFile(Issuer issuer, VerifiedAdmission selected, Instant authenticatedAt,
+            Instant subjectExpiresAt, SourceTaskIntentCodec.Plan plan, Instant deadline, MetaCallDeadline workflow) {
+        selected.requireLive(workflow);
+        return issue(SourceIssuerIntentCodec.retainedFileSubject(issuer, selected.admission(), authenticatedAt,
+                subjectExpiresAt, plan, deadline), workflow);
+    }
+
+    private SubjectResult issue(SourceIssuerIntentCodec.EncodedIssuerIntent intent, MetaCallDeadline workflow) {
+        var request = request(intent);
+        var expected = SourceIssuerIntentCodec.subjectCommitment(intent.canonicalOriginalBody().toByteArray());
+        var deadline = intent.originalDeadline();
         final SourceAuthorityMutationResponse response;
         try {
             response = mutate(request, deadline, workflow);
         } catch (io.grpc.StatusRuntimeException uncertain) {
             if (uncertain.getStatus().getCode() != io.grpc.Status.Code.UNAVAILABLE) throw uncertain;
-            return readOriginalSubject(request, issuer, original, authenticatedAt, subjectExpiresAt, statementSha256,
-                    workflow).orElseThrow(() -> uncertain);
+            return readOriginalSubject(request, expected, workflow).orElseThrow(() -> uncertain);
         }
         if (response.hasUnavailable()) {
             var rejection = rejected(response.getUnavailable());
             if (rejection.reason() != SourceAuthorityUnavailable.Reason.UNAVAILABLE) return rejection;
-            return readOriginalSubject(request, issuer, original, authenticatedAt, subjectExpiresAt, statementSha256,
-                    workflow).orElse(rejection);
+            return readOriginalSubject(request, expected, workflow).orElse(rejection);
         }
-        return requireOriginalSubject(issuer, original, authenticatedAt, subjectExpiresAt, statementSha256,
-                receipt(request, response));
+        return requireOriginalSubject(expected, receipt(request, response));
     }
 
     /** UNKNOWN admits no replay. Even a known original receipt is not a new authorization. */
-    private java.util.Optional<SubjectResult> readOriginalSubject(SourceAuthorityMutationRequest request, Issuer issuer,
-            SourceIssuerIntentCodec.FrozenAdmission original, Instant authenticatedAt, Instant subjectExpiresAt,
-            String statementSha256, MetaCallDeadline workflow) {
+    private java.util.Optional<SubjectResult> readOriginalSubject(SourceAuthorityMutationRequest request,
+            String expected, MetaCallDeadline workflow) {
         workflow.requireLive();
         var status = MetaClient.unary(channel, RESOLVE_SUBJECT, ResolveSourceAuthorityRequest.newBuilder()
                 .setOriginal(request).setStatusDeadline(request.getAbsoluteDeadline()).build(), MAX_FRAME, workflow);
@@ -528,8 +536,7 @@ public final class SourceIssuerAuthorityClient {
                 var known = status.getReceipt();
                 SourceAuthorityChecks.requireReceipt(request, known);
                 workflow.requireLive();
-                yield java.util.Optional.of(requireOriginalSubject(issuer, original, authenticatedAt,
-                        subjectExpiresAt, statementSha256, known));
+                yield java.util.Optional.of(requireOriginalSubject(expected, known));
             }
             case MISSING -> {
                 SourceAuthorityChecks.requireMissing(request,
@@ -544,12 +551,7 @@ public final class SourceIssuerAuthorityClient {
         };
     }
 
-    private static SubjectResult requireOriginalSubject(Issuer issuer, SourceIssuerIntentCodec.FrozenAdmission original,
-            Instant authenticatedAt, Instant subjectExpiresAt, String statementSha256,
-            SourceAuthorityMutationReceipt receipt) {
-        String expected = SourceIssuerIntentCodec.subjectCommitment(issuer, original, authenticatedAt,
-                subjectExpiresAt,
-                statementSha256);
+    private static SubjectResult requireOriginalSubject(String expected, SourceAuthorityMutationReceipt receipt) {
         if (!receipt.hasSubjectAttested()
                 || !SourceAuthorityChecks.digestMatches(expected,
                     receipt.getSubjectAttested().getAttestationSha256())) {

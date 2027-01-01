@@ -107,11 +107,15 @@ pub fn declaration_key(g: u64, id: [u8; 16]) -> Result<Vec<u8>, CodecError> {
 pub enum Slot {
     Document(Declaration),
     Physical(SourceIdentity),
+    /// Historical proof only. Live readers and writers require Document and the current name.
+    RetiredEmpty { original: Declaration, created: u64 },
 }
 impl Slot {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         match self {
-            Self::Document(d) => declaration_key(g, d.source.table_uuid()?),
+            Self::Document(d) | Self::RetiredEmpty { original: d, .. } => {
+                declaration_key(g, d.source.table_uuid()?)
+            }
             Self::Physical(s) => {
                 let mut key = generation_prefix(g)?;
                 key.extend([TAG, 2]);
@@ -131,12 +135,25 @@ impl Slot {
                 p.push(2);
                 s.append(p)
             }
+            Self::RetiredEmpty { original, created } => {
+                revision(*created)?;
+                if original.event_table() {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(3);
+                p.extend(created.to_be_bytes());
+                original.append(p)
+            }
         }
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         match r.u8()? {
             1 => Ok(Self::Document(Declaration::read(r)?)),
             2 => Ok(Self::Physical(SourceIdentity::read(r)?)),
+            3 => Ok(Self::RetiredEmpty {
+                created: r.u64()?,
+                original: Declaration::read(r)?,
+            }),
             _ => Err(CodecError::NonCanonical),
         }
     }
@@ -480,6 +497,35 @@ mod tests {
         cmd.acceptance_sha256[0] ^= 1;
         cmd.declaration.document.push(0);
         assert!(cmd.statement_sha256().is_err());
+    }
+
+    #[test]
+    fn retirement_retains_the_original_uuid_and_recreation_only_reuses_the_name() {
+        use crate::source::publication::source_head_key;
+        let original = command().declaration;
+        let first = Slot::Document(original.clone());
+        let retired = Slot::RetiredEmpty { original: original.clone(), created: 7 };
+        assert_eq!(first.key(1).unwrap(), retired.key(1).unwrap());
+        let cell = SourceCell::LanceDeclaration(Box::new(retired));
+        let encoded = cell.encode(9).unwrap();
+        assert_eq!(SourceCell::decode(&encoded).unwrap(), (9, cell));
+        assert!(SourceCell::decode(&encoded[..encoded.len() - 1]).is_err());
+
+        let mut next = original.clone();
+        let id = physical_id("later", &[3; 32]).unwrap();
+        next.source.dataset_uri = format!("s3://bucket/{id}.lance");
+        next.source.table_id = id;
+        assert_eq!(
+            source_head_key(1, &original.source).unwrap(),
+            source_head_key(1, &next.source).unwrap()
+        );
+        assert_ne!(
+            Slot::Physical(original.source.clone()).key(1).unwrap(),
+            Slot::Physical(next.source.clone()).key(1).unwrap()
+        );
+        assert_ne!(first.key(1).unwrap(), Slot::Document(next).key(1).unwrap());
+        let invalid = Slot::RetiredEmpty { original, created: 0 };
+        assert!(SourceCell::LanceDeclaration(Box::new(invalid)).encode(9).is_err());
     }
 
     #[test]

@@ -951,7 +951,12 @@ accepted version, physical winner and frozen locator together.
 
 A retained FILE APPEND requires an independent managed S3 source, its exact
 publication and the original foreground authorization. The policy compiler
-checks the selected field in that version. A single row uses one original
+checks the selected field in that version. For an ordinary foreground query,
+the authentication issuer signs the original FILE task plan against the
+frozen admission. This grant has no SQL session. MetaServer checks the live
+execution, retained source pin, target head and INSERT authority before it
+accepts the signature. The grant cannot authorize DDL or another task plan.
+A single row uses one original
 task with partition and attempt zero. The Worker, observation and commit
 each verify the holder and input digest against the original admission.
 The write quality gate uses the confirmed original Arrow election to count

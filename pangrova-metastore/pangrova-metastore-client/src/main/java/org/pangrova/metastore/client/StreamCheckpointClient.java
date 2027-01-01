@@ -156,9 +156,13 @@ public final class StreamCheckpointClient {
             org.pangrova.protocol.meta.v1.StreamCommitProgress value) {
         int index = 0;
         var frontier = value.hasFrontier() ? MetaWireCodec.decodeInstant(value.getFrontier()) : null;
+        Instant minimum = null;
+        boolean complete = true;
         for (var point : value.getPointsList()) {
             var maximum = point.hasMaximum() ? MetaWireCodec.decodeInstant(point.getMaximum()) : null;
             if (frontier != null && (maximum == null || maximum.isBefore(frontier))) throw invalid(INVALID);
+            if (maximum == null) complete = false;
+            else if (minimum == null || maximum.isBefore(minimum)) minimum = maximum;
             while (index < initial.getPartitionsCount()) {
                 var original = initial.getPartitions(index);
                 if (point.getTopic().equals(original.getTopic()) && point.getPartition() == original.getPartition()) {
@@ -170,6 +174,16 @@ public final class StreamCheckpointClient {
                 throw invalid(INVALID);
             }
             index++;
+        }
+        // A blocked stream may retain an older frontier, but an active one must match the entire committed cut.
+        if (!value.getBlocked() && complete) {
+            var policy = initial.getWatermark();
+            try {
+                if (minimum == null || !minimum.minusSeconds(policy.getSeconds()).minusNanos(policy.getNanos())
+                        .equals(frontier)) throw invalid(INVALID);
+            } catch (java.time.DateTimeException | ArithmeticException invalidTime) {
+                throw invalid(INVALID);
+            }
         }
     }
 

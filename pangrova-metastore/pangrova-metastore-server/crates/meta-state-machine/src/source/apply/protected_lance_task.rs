@@ -48,11 +48,24 @@ pub(in crate::source) fn select(s:&mut Selected<'_, '_>,t:&protected_task::Selec
     } else if t.mode==2 && head.version==t.version && head.head_revision==t.head_revision && head.ordinary.is_none() {
         let Some(root)=&head.accepted else{return Ok(None);};
         if !(1..=64).contains(&t.version) || root.membership_id!=t.fingerprint || root.manifest.content_sha256!=t.manifest {return Ok(None);}
+        let Some(chain)=blob_frames(s,&head,now)? else{return Ok(None);};
+        t.blob_input(&p,&root.manifest,&chain)
+    }else{return Ok(None);};
+    Ok(result.ok().filter(|_|!s.exhausted))
+}
+
+/// Only for an already authorized scalar projection. Reopen the LIVE selected root and
+/// verify the exact never-replaced selection frames for every inherited physical member.
+pub(super) fn blob_frames(s:&mut Selected<'_, '_>,head:&published::SourceHead,now:InstantValue)
+    ->io::Result<Option<Vec<([u8;32],[u8;32],meta_protocol::object::ImmutableObjectRef)>>>{
+        if !(1..=64).contains(&head.version) || head.accepted.is_none() || head.ordinary.is_some(){return Ok(None);}
+        let src=&head.source;
+        let g=s.generation;
         let Some(policy)=s.source_policy()? else{return Ok(None);};
         let mut chain=Vec::new();let mut prior=None;let mut pack=None;
-        for version in 1..=t.version {
-            let Some(h)=super::lance_blob_reader::accepted(s,&head,version)? else{return Ok(None);};
-            let origin=if version==t.version{super::lance_declaration::positive_blob::select(s,&h,now)?}
+        for version in 1..=head.version {
+            let Some(h)=super::lance_blob_reader::accepted(s,head,version)? else{return Ok(None);};
+            let origin=if version==head.version{super::lance_declaration::positive_blob::select(s,&h,now)?}
                 else{super::lance_declaration::positive_blob::original_membership(s,&h,now)?};
             let Some(origin)=origin else{return Ok(None);};
             let Some(original)=h.accepted.as_ref() else{return Ok(None);};
@@ -72,7 +85,5 @@ pub(in crate::source) fn select(s:&mut Selected<'_, '_>,t:&protected_task::Selec
             prior=Some(fp);pack=Some(original.extent_pack.content_sha256);
             chain.push((fp,original.manifest.content_sha256,frame.clone()));
         }
-        t.blob_input(&p,&root.manifest,&chain)
-    }else{return Ok(None);};
-    Ok(result.ok().filter(|_|!s.exhausted))
+        Ok(Some(chain))
 }

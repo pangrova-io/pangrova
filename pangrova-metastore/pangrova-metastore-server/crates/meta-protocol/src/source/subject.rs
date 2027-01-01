@@ -1,7 +1,5 @@
-//! Original authenticated foreground SQL subject attestation. Dedicated
-//! issuer, current original persisted SQL session owner and exact admitted
-//! query/statement are mandatory. This does not accept a caller's principal,
-//! a Coordinator mTLS role alone, or stateless/unattested requests.
+//! A dedicated issuer binds the admitted SQL session or one retained FILE
+//! execution. A bare Coordinator or a caller-supplied principal is insufficient.
 use crate::{
     command::{framed, opaque, read_frame, text, InstantValue, MetaScopeRoute},
     index::Hash,
@@ -9,6 +7,7 @@ use crate::{
         RootActorEnrollment, RootActorRole, ROOT_DIRECTORY_SCOPE, SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
     source::acl::FEATURE_SOURCE_PUBLICATION,
+    source::{query::QueryOrigin, task::{OriginalSourceTaskPlan, OriginalTaskSource}},
     storage::{self, CodecError, Cursor, Kind},
 };
 use sha2::{Digest, Sha256};
@@ -37,9 +36,15 @@ fn require_hash(h: &Hash) -> Result<(), CodecError> {
     }
 }
 
-/// The original SQL session freeze is for one already-authenticated query.
-/// No raw credentials, JWT, groups payload or reusable general rights are
-/// stored. Nonempty group roles are explicitly outside this first tranche.
+/// FILE has no SQL session. Its authority is confined to one exact original
+/// plan, including the source input, physical destination and execution owner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubjectAuthority {
+    Session { id: [u8; 16], revision: u64 },
+    RetainedFile(Box<OriginalSourceTaskPlan>),
+}
+
+/// No raw credentials, groups payload or reusable general rights are stored.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceSubjectAttestation {
     pub issuer_certificate_sha256: Hash,
@@ -47,8 +52,7 @@ pub struct SourceSubjectAttestation {
     pub query_operation_id: Vec<u8>,
     pub tenant: String,
     pub principal: String,
-    pub session_id: [u8; 16],
-    pub session_revision: u64,
+    pub authority: SubjectAuthority,
     pub original_query_admission_sha256: Hash,
     pub authenticated_at: InstantValue,
     pub admitted_at: InstantValue,
@@ -56,6 +60,20 @@ pub struct SourceSubjectAttestation {
     pub statement_sha256: Hash,
 }
 impl SourceSubjectAttestation {
+    pub fn origin(&self) -> QueryOrigin {
+        match &self.authority {
+            SubjectAuthority::Session { id, revision } => QueryOrigin::Session { id: *id, revision: *revision },
+            SubjectAuthority::RetainedFile(_) => QueryOrigin::Ordinary,
+        }
+    }
+
+    pub fn file_plan(&self) -> Option<&OriginalSourceTaskPlan> {
+        match &self.authority {
+            SubjectAuthority::Session { .. } => None,
+            SubjectAuthority::RetainedFile(plan) => Some(plan),
+        }
+    }
+
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         require_hash(&self.issuer_certificate_sha256)?;
         require_hash(&self.statement_sha256)?;
@@ -67,8 +85,6 @@ impl SourceSubjectAttestation {
         self.admitted_at.validate()?;
         self.expires_at.validate()?;
         if self.issuer_enrollment_revision == 0
-            || self.session_id == [0; 16]
-            || self.session_revision > 4096
             || self.authenticated_at > self.admitted_at
             || self.admitted_at >= self.expires_at
         {
@@ -77,8 +93,30 @@ impl SourceSubjectAttestation {
         p.extend(self.issuer_certificate_sha256);
         p.extend(self.issuer_enrollment_revision.to_be_bytes());
         framed(p, &self.query_operation_id)?;
-        p.extend(self.session_id);
-        p.extend(self.session_revision.to_be_bytes());
+        match &self.authority {
+            SubjectAuthority::Session { id, revision } => {
+                if *id == [0; 16] || *revision > 4096 {
+                    return Err(CodecError::Bounds);
+                }
+                p.extend(id);
+                p.extend(revision.to_be_bytes());
+            }
+            SubjectAuthority::RetainedFile(plan) => {
+                let OriginalTaskSource::LanceRetainedFile { target, .. } = &plan.source else {
+                    return Err(CodecError::Kind);
+                };
+                if target.table.tenant != self.tenant || plan.principal != self.principal
+                    || plan.execution.as_bytes() != self.query_operation_id
+                    || plan.query_admission_sha256 != self.original_query_admission_sha256
+                    || plan.base_version == 0 || plan.commitment()? != self.statement_sha256
+                    || plan.coordinator_certificate_sha256 == self.issuer_certificate_sha256 {
+                    return Err(CodecError::Inconsistent);
+                }
+                // The reserved all-zero discriminator cannot encode a session.
+                p.extend([0; 16]);
+                plan.append(p)?;
+            }
+        }
         p.extend(self.original_query_admission_sha256);
         self.authenticated_at.append(p);
         self.admitted_at.append(p);
@@ -96,8 +134,14 @@ impl SourceSubjectAttestation {
             issuer_certificate_sha256: hash(r)?,
             issuer_enrollment_revision: r.u64()?,
             query_operation_id: read_frame(r, 128)?,
-            session_id: r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
-            session_revision: r.u64()?,
+            authority: {
+                let id: [u8; 16] = r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?;
+                if id == [0; 16] {
+                    SubjectAuthority::RetainedFile(Box::new(OriginalSourceTaskPlan::read(r)?))
+                } else {
+                    SubjectAuthority::Session { id, revision: r.u64()? }
+                }
+            },
             original_query_admission_sha256: hash(r)?,
             authenticated_at: InstantValue::read(r)?,
             admitted_at: InstantValue::read(r)?,
@@ -168,8 +212,7 @@ pub struct OriginalSqlAdmissionEvidence<'a> {
     pub query_operation_id: &'a [u8],
     pub tenant: &'a str,
     pub principal: &'a str,
-    pub session_id: [u8; 16],
-    pub session_revision: u64,
+    pub origin: QueryOrigin,
     pub admitted_at: InstantValue,
     pub expires_at: InstantValue,
     pub original_query_admission_sha256: Hash,
@@ -211,8 +254,7 @@ impl CurrentSubjectIssuer<'_> {
             || admission.query_operation_id != subject.query_operation_id
             || admission.tenant != subject.tenant
             || admission.principal != subject.principal
-            || admission.session_id != subject.session_id
-            || admission.session_revision != subject.session_revision
+            || admission.origin != subject.origin()
             || admission.admitted_at != subject.admitted_at
             || subject.expires_at > admission.expires_at
             || admission.original_query_admission_sha256 != subject.original_query_admission_sha256

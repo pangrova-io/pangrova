@@ -17,13 +17,34 @@ impl SourceSnapshotContext<'_, '_>{
         let id=src.table_uuid().map_err(err)?;
         let SourceCell::LanceDeclaration(d)=self.source(lance::declaration_key(g,id).map_err(err)?)? else{return Err(err("missing Lance quality declaration"));};
         let Slot::Document(decl)=*d else{return Err(err("invalid Lance quality declaration kind"));};
+        let head=if let lance::quality_read::Basis::Blob{commitment}=p.original.basis {
+            let SourceCell::Reservation(r)=self.source(source::original_reservation_key(g,&p.original.fingerprint).map_err(err)?)?
+                else{return Err(err("missing quality Blob reservation"));};
+            let Some(origin_row)=self.optional_record(lance::retention::Origin::key_for(g,id,i.version).map_err(err)?)?
+                else{return Err(err("missing quality Blob origin"));};
+            let SourceRelativeValue::Source(SourceCell::BlobRetentionOrigin(origin))=origin_row.value
+                else{return Err(err("wrong quality Blob origin"));};
+            let Some(live_row)=self.optional_record(lance::retention::Live::key_for(g,id,i.version).map_err(err)?)?
+                else{return Err(err("lost live quality Blob root"));};
+            let SourceRelativeValue::Source(SourceCell::BlobRetentionLive(live))=live_row.value
+                else{return Err(err("wrong quality Blob live root"));};
+            if r.source!=*src || r.state!=source::WriteState::Accepted || r.fingerprint!=p.original.fingerprint
+                || origin.table!=id || origin.version!=i.version || origin.root!=commitment
+                || origin.accepted_revision!=origin_row.revision || live_row.revision!=origin_row.revision
+                || origin_row.revision>=at || !live.matches(&origin,&r).map_err(err)? {
+                return Err(err("quality Blob owner or accepted closure changed"));
+            }
+            source::SourceHead{source:src.clone(),version:i.version,head_revision:i.version.checked_add(1).ok_or_else(||err("invalid Blob version"))?,
+                rows:r.candidate.rows,schema_sha256:decl.schema_sha256,accepted:Some(r.candidate),ordinary:None}
+        }else{
         let SourceCell::LanceVersion(v)=self.source(ordinary::version_key(g,id,i.version).map_err(err)?)? else{return Err(err("missing Lance quality version"));};
         let SourceCell::LancePublication(row)=self.source(ordinary::publication_key(g,&v.execution).map_err(err)?)? else{return Err(err("missing original Lance quality publication"));};
         if row.source!=*src || ordinary::Version::accepted(&row).map_err(err)?!=v || v.version!=i.version{
             return Err(err("Lance quality publication crosses table or version"));
         }
-        let head=source::SourceHead{source:src.clone(),version:v.version,head_revision:v.version.checked_add(1).ok_or_else(||err("invalid Lance quality version"))?,
-            rows:row.original.rows,schema_sha256:decl.schema_sha256,accepted:None,ordinary:Some(Box::new(row.root().map_err(err)?))};
+        source::SourceHead{source:src.clone(),version:v.version,head_revision:v.version.checked_add(1).ok_or_else(||err("invalid Lance quality version"))?,
+            rows:row.original.rows,schema_sha256:decl.schema_sha256,accepted:None,ordinary:Some(Box::new(row.root().map_err(err)?))}
+        };
         if Original::selected(i,&decl,&head).map_err(err)?!=p.original{return Err(err("Lance quality original physical root changed"));}
         let owner=&i.parent;
         let (ar,live)=AnchorState::decode(&self.raw(&authoritative_anchor_key(g,&owner.execution_id).map_err(err)?)?).map_err(err)?;

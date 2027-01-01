@@ -450,7 +450,8 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
             MetadataObject primary,NativeReadMembers members,List<MetadataReceipt> proposed)throws IOException{
         var original=original(uuid,root,primary);
         var closure=discoverNative(original,snapshotId,primary,members);
-        if(proposed.isEmpty() || proposed.size()!=closure.dataFiles().size()
+        // A positive snapshot with no data files still needs the complete, SDK-verified metadata closure.
+        if(proposed.size()!=closure.dataFiles().size()
                 ||java.util.Set.copyOf(proposed).size()!=proposed.size()
                 ||!java.util.Set.copyOf(proposed).equals(java.util.Set.copyOf(closure.dataFiles()))) {
             throw new IllegalArgumentException("Private write did not retain the entire original Native snapshot roster");

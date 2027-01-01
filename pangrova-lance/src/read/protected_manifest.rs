@@ -51,6 +51,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
     // Only the scalar metadata envelope can carry the OSS single-segment pin.
     // Physical B-tree reads use a different qualified task with exact receipts.
     let indexed = mode == 1 && pin.starts_with(b"LBN1\x05");
+    let blob_quality = mode == 2 && pin.starts_with(b"LQN1\x05");
     if !(1..=MAX_DOCUMENT).contains(&size)
         || q.metadata_budget_bytes != size as u64
         || q.version == 0
@@ -75,7 +76,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
         || !(65..=3072).contains(&approval.len())
         || pin.len() != 125
         || (mode == 1 && !indexed && !pin.starts_with(b"LSN1\x03"))
-        || (mode==2 && (&pin[..4]!=b"LQN1" || pin[4]!=4))
+        || (mode == 2 && !blob_quality && !pin.starts_with(b"LQN1\x04"))
         || (mode==0 && (&pin[..4]!=b"LPN1" || !matches!(pin[4],1|2)))
     {
         return Err("Invalid bounded protected SQL metadata request".into());
@@ -91,6 +92,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
     let expected_key = format!("{}/{expected}", uri.path().trim_start_matches('/'));
     if version != q.version
         || head <= version
+        || blob_quality && version.checked_add(1) != Some(head)
         || auth == 0
         || pin[29..61].iter().all(|x| *x == 0)
         || pin[61..93].iter().all(|x| *x == 0)
@@ -126,7 +128,9 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
     if manifest.version != version
         || manifest.branch.is_some()
         || !manifest.base_paths.is_empty()
-        || manifest.has_managed_blobs() != (pin[4] == 2)
+        || manifest.has_managed_blobs() != (pin[4] == 2 || blob_quality)
+        || blob_quality && (manifest.tag.as_ref() != Some(&identity)
+            || !crate::table::snapshot::SnapshotReadSession::scalar_blob_carrier(&manifest))
         || pin[4] == 1 && !manifest.uses_stable_row_ids()
     {
         return Err("Protected source differs from its official format snapshot".into());
@@ -134,7 +138,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
     crate::read::row_lineage::require_readable_fragments(&manifest).map_err(|e| e.to_string())?;
     manifest.schema.validate().map_err(|e| e.to_string())?;
     let schema = arrow_schema::Schema::from(&manifest.schema);
-    if mode!=0 && !crate::read::physical_file::ordinary_sql_scalar_schema(&schema) { return Err("Ordinary scalar SQL requires an entirely primitive physical schema".into()); }
+    if mode != 0 && !blob_quality && !crate::read::physical_file::ordinary_sql_scalar_schema(&schema) { return Err("Ordinary scalar SQL requires an entirely primitive physical schema".into()); }
     let shape =
         crate::read::physical_file::physical_shape_digest(&schema).map_err(|e| e.to_string())?;
     if q.physical_schema_sha256.as_ref() != Some(&hash(&shape))
@@ -235,6 +239,57 @@ mod tests {
     use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
     use arrow_schema::{DataType, Field, Schema};
     use lance::dataset::WriteParams;
+    async fn verify_blob_quality(mut request: Request) {
+        use crate::blob::managed_write::{prepare_managed_blob_create, tests::ordinary_media};
+        use crate::storage::exact_object::ExactObject;
+        use crate::table::control_metadata::observe;
+        use crate::table::snapshot::{ReadMembership, SnapshotReadInput, SnapshotReadSession};
+
+        let identity = "03".repeat(32);
+        let prepared = prepare_managed_blob_create(
+            &std::env::temp_dir(), ordinary_media(true), 16 << 20, 32 << 20, 8 << 20,
+            &identity, uuid::Uuid::new_v4(), 123_456,
+        ).await.unwrap();
+        let quality = request.quality_manifest.as_mut().unwrap();
+        quality.manifest_document = prepared.manifest_bytes.clone();
+        quality.original_quality_pin[4] = 5;
+        quality.original_quality_pin[93..].copy_from_slice(&prepared.manifest_sha256);
+        let pin = quality.original_quality_pin.clone();
+        let receipt = request.retained_manifest.as_mut().unwrap();
+        request.metadata_budget_bytes = prepared.manifest_bytes.len() as u64;
+        receipt.revision.as_mut().unwrap().size_bytes = Some(request.metadata_budget_bytes);
+        receipt.content_sha256 = Some(hash(&prepared.manifest_sha256));
+        request.physical_schema_sha256 = Some(hash(&prepared.physical_schema_sha256));
+        let root = Path::from("x.lance");
+        let path = Path::from(receipt.revision.as_ref().unwrap().object_key.clone());
+        let selected = page(request.clone()).await.unwrap();
+        let partition = &selected.partitions[0];
+        assert_eq!(partition.lance_quality_pin, pin);
+        assert!(partition.lance_quality_read.is_none() && partition.exact_read_receipts.is_none());
+        assert_eq!(selected.original_fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["id", "payload"]);
+        request.quality_manifest.as_mut().unwrap().original_quality_pin[4] = 4;
+        assert!(page(request).await.is_err());
+
+        // Only the manifest is installed. Projection checks run before any physical callback.
+        let store = Arc::new(crate::write::physical_stage::BoundedStore::private_metadata(
+            path.clone(), prepared.manifest_bytes.len() as u64));
+        store.put(&path, prepared.manifest_bytes.clone().into()).await.unwrap();
+        let stat = observe(store.as_ref(), &path, None).await.unwrap();
+        let reader = SnapshotReadSession::open_projection(SnapshotReadInput {
+            membership: ReadMembership::CatalogV1 { id: identity, schema_sha256: prepared.physical_schema_sha256 },
+            version: 1, manifest_sha256: prepared.manifest_sha256,
+            manifest: ExactObject::new(store, stat, 8 << 20).unwrap(), dataset_root: root,
+            bases: Default::default(), objects: Default::default(),
+        }, None, true, 4, 8 << 20, 32 << 20, partition.partition_id, partition.physical_rows).await.unwrap();
+        reader.require_ordinary_scalar_fields(&["id"], true).unwrap();
+        assert!(reader.require_ordinary_scalar_fields(&["id"], false).is_err());
+        assert!(reader.require_ordinary_scalar_fields(&["payload"], true).is_err());
+        assert!(reader.require_ordinary_scalar_fields(&["id", "payload"], true).is_err());
+        assert!(reader.require_ordinary_scalar_fields(&["$pangrova$stable_row_id"], true).is_err());
+        prepared.retire_stage().unwrap();
+    }
+
     #[test]
     fn pages_only_actual_fragments_from_the_supplied_sdk_document() {
         crate::ffi::reader::runtime().unwrap().block_on(async {
@@ -372,6 +427,10 @@ mod tests {
                 && typed.partitions[0].lance_quality_read.is_none());
             let mut wrong=quality.clone();wrong.quality_manifest.as_mut().unwrap().original_quality_pin[4]=3;
             assert!(page(wrong).await.is_err());
+            verify_blob_quality(quality.clone()).await;
+            let mut wrong_blob = quality.clone();
+            wrong_blob.quality_manifest.as_mut().unwrap().original_quality_pin[4] = 5;
+            assert!(page(wrong_blob).await.is_err());
             quality.ordinary_scalar_manifest=ordinary.ordinary_scalar_manifest.clone();
             assert!(page(quality).await.is_err());
             ordinary.protected_manifest_input=q.protected_manifest_input.clone();

@@ -171,12 +171,14 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 ||!source.tableColumns().equals(source.readBinding().orElseThrow().declaration().requireExactDeclaration().columns()))throw new SecurityException("Changed original materialization dependency write");
         try(var ignored=owner.enterOperation()){
             var prepared=dependency.plan(selected,nativeMembership.orElseThrow(()->new SecurityException("Missing original dependency archive")));
-            if(prepared.isEmpty())throw new SecurityException("No positive Native dependency data roster");
-            var roster=prepared.stream().map(QuerySplit::data).toList();
-            return new SelectedSplit(prepared,raw->{
-                if(states.apply(session.queryId())!=state||owner.isClosed()||raw.length==0)throw new SecurityException("Dependency writer lost original pin");
-                dependency.reselect();state.bindSelectedReadPlan(owner,new MetaMaterializationReadEvidence(selected,dependency,Sha256Digests.sha256Hex(raw),roster));
-            });
+            java.util.function.Consumer<byte[]> bind = raw -> {
+                if (states.apply(session.queryId()) != state || owner.isClosed() || raw.length == 0) {
+                    throw new SecurityException("Dependency writer lost original pin");
+                }
+                dependency.reselect();
+                state.bindSelectedReadPlan(owner, new MetaMaterializationReadEvidence(prepared, Sha256Digests.sha256Hex(raw)));
+            };
+            return prepared.splits().isEmpty() ? SelectedSplit.empty(bind) : new SelectedSplit(prepared.splits(), bind);
         }
     }
 
@@ -243,7 +245,13 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
     @Override
     public SelectedSplit prepareSelected(SplitSourceDescriptor source, QuerySession session,
             Optional<org.pangrova.planner.analysis.ScanPredicates> predicates) {
-        return prepareSelected(source,session,predicates, Optional.empty());
+        return prepareSelected(source,session,predicates, Optional.empty(), false);
+    }
+
+    @Override
+    public SelectedSplit prepareExchange(SplitSourceDescriptor source, QuerySession session,
+            Optional<org.pangrova.planner.analysis.ScanPredicates> predicates) {
+        return prepareSelected(source, session, predicates, Optional.empty(), true);
     }
 
     @Override public SelectedSplit preparePaimonDelete(SplitSourceDescriptor source,QuerySession session) {
@@ -258,11 +266,11 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 || !selected.name().equals(mutation.policy().target()) || selected.snapshot()!=mutation.pin().request().snapshot()
                 || !selected.identity().formatTableUuid().equals(mutation.pin().request().uuid().toString())
                 || !selected.identity().format().equals("PAIMON")) throw new SecurityException("Changed fixed-PK DELETE owner");
-        return prepareSelected(source,session,Optional.empty(),Optional.of(writer));
+        return prepareSelected(source,session,Optional.empty(),Optional.of(writer), false);
     }
 
     private SelectedSplit prepareSelected(SplitSourceDescriptor source,QuerySession session,
-            Optional<org.pangrova.planner.analysis.ScanPredicates> predicates,Optional<MetaPaimonInsert> mutationWriter) {
+            Optional<org.pangrova.planner.analysis.ScanPredicates> predicates,Optional<MetaPaimonInsert> mutationWriter, boolean exchange) {
         var state = states.apply(session.queryId());
         var owner = session.queryAuthority().orElseThrow();
         var selected = source.relationAuthority().selected().orElseThrow();
@@ -360,7 +368,7 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 }
                 var prepared = context.plan(selected, nativeMembership.orElseThrow(
                         () -> new SecurityException("Missing qualified read-only native proof archive")));
-                if (prepared.isEmpty()) {
+                if (prepared.splits().isEmpty()) {
                     // Preserve the live generation pin and independently proven
                     // zero-file SDK closure. No Worker scan permit is issued.
                     return SelectedSplit.empty(raw->{
@@ -370,13 +378,12 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                         context.reselect();
                     });
                 }
-                var roster = prepared.stream().map(QuerySplit::data).toList();
-                return new SelectedSplit(prepared, raw -> {
+                return new SelectedSplit(prepared.splits(), raw -> {
                     if (states.apply(session.queryId()) != state || owner.isClosed() || raw.length == 0) {
                         throw new SecurityException("Private materialization lost its original query");
                     }
-                    state.bindSelectedReadPlan(owner, new MetaMaterializationReadEvidence(selected, context,
-                            Sha256Digests.sha256Hex(raw), roster));
+                    state.bindSelectedReadPlan(owner, new MetaMaterializationReadEvidence(prepared,
+                            Sha256Digests.sha256Hex(raw)));
                 });
             }
             if (org.pangrova.connector.api.enums.ConnectorFormat.PAIMON.formatName()
@@ -468,6 +475,22 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
             }
             var predicate = manual.isEmpty() && counted.isEmpty() ? predicates.filter(p->p.table().equals(selected.name()))
                     .flatMap(p->MetaScalarSelection.predicate(state.getSql(),p)):Optional.<org.pangrova.connector.api.index.predicate.EqualTo>empty();
+            if (exchange && manual.isEmpty() && counted.isEmpty() && predicate.isEmpty()) {
+                var stage = iceberg.prepareExchange(source, session, nativeMembership);
+                return new SelectedSplit(stage.splits(), bytes -> {
+                    if (states.apply(session.queryId()) != state || owner.isClosed() || bytes.length == 0) {
+                        throw new SecurityException("Lost original exchange query");
+                    }
+                    if (stage.input().nativeEvidence().isEmpty()) {
+                        if (stage.splits().size() != 1) throw new SecurityException("Invalid signed exchange source");
+                        state.bindSelectedReadPlan(owner, new MetaIcebergReadEvidence(selected, stage.target(), stage.input(),
+                                Sha256Digests.sha256Hex(bytes), stage.splits().get(0).data(), revision, Optional.empty()));
+                        return;
+                    }
+                    state.bindSelectedReadPlan(owner, new MetaShuffleReadEvidence(selected, stage.target(), stage.input(),
+                            Sha256Digests.sha256Hex(bytes), stage.splits().stream().map(QuerySplit::data).toList(), revision));
+                });
+            }
             var prepared = iceberg.prepare(source, session, manual, predicate);
             counted.ifPresent(snapshot -> {
                 var data = prepared.split().data();

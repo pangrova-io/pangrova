@@ -47,7 +47,12 @@ public interface StageSplitSource {
         return prepareSelected(source, session);
     }
 
-    /** A selected native input may enter only the original private REFRESH writer. */
+    /** Reopen all original physical members before allocating an exchange scan to producers. */
+    default SelectedSplit prepareExchange(SplitSourceDescriptor source, QuerySession session,
+            java.util.Optional<org.pangrova.planner.analysis.ScanPredicates> predicates) {
+        return prepareSelected(source, session, predicates);
+    }
+
     /** One complete original PK read/write owner. Ordinary reads or writers cannot borrow this selection. */
     default SelectedSplit preparePaimonDelete(SplitSourceDescriptor source, QuerySession session) {
         throw new SecurityException("No original fixed-PK DELETE source");

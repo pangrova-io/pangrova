@@ -30,6 +30,7 @@ import org.pangrova.protocol.meta.v1.ManagedFormatOutcome;
 import org.pangrova.protocol.meta.v1.OriginalTaskFrameReference;
 import org.pangrova.protocol.meta.v1.OriginalTaskPartition;
 import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.FinishOriginalSourceTaskRequest;
 import org.pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
@@ -307,6 +308,42 @@ final class SourcePublicationAuthorityClientTlsTest {
                     api.registerOriginalTask(registration, workflow(deadline)));
             assertEquals(first.receipt(), replayed.receipt());
             assertEquals(7, f.service.registrations.get());
+        }
+    }
+
+    @Test
+    void originalTaskLossOnlyReadsTheBoundOperationIncludingRepeatedWorkerNotifications() throws Exception {
+        try (var f = new Fixture()) {
+            var deadline = Instant.now().plusSeconds(30).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+            var api = f.client.sourcePublicationAuthority(ROUTE);
+            var input = registration(deadline);
+            f.service.mode = 6;
+            var registered = assertInstanceOf(SourcePublicationAuthorityClient.TaskRegistered.class,
+                    api.registerOriginalTask(input, workflow(deadline)));
+            assertEquals(5, registered.receipt().getTaskProgress().getAction());
+            assertEquals(1, f.service.registrations.get());
+            assertEquals(1, f.service.resolutions.get());
+
+            var call = api.originalTerminal(input.executionId(), input.taskId(), 7, input.taskRequest(),
+                    new byte[]{1}, input.taskRequest(), input.requestFrame(), deadline);
+            f.service.mode = 5;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    () -> call.confirm(workflow(deadline))).getStatus().getCode());
+            f.service.mode = 7;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> call.confirm(workflow(deadline))).getStatus().getCode());
+            f.service.mode = 6;
+            var receipt = assertInstanceOf(SourcePublicationAuthorityClient.TaskRegistered.class,
+                    call.confirm(workflow(deadline))).receipt();
+            assertEquals(9, receipt.getTaskProgress().getAction());
+            assertEquals(1, f.service.finishes.get());
+            assertEquals(4, f.service.resolutions.get());
+            f.service.mode = 8;
+            var recovered = assertInstanceOf(SourcePublicationAuthorityClient.TaskRegistered.class,
+                    api.registerOriginalTask(input, workflow(deadline)));
+            assertEquals(registered.receipt(), recovered.receipt());
+            assertEquals(2, f.service.registrations.get());
+            assertEquals(5, f.service.resolutions.get());
         }
     }
 
@@ -631,6 +668,8 @@ final class SourcePublicationAuthorityClientTlsTest {
         final AtomicInteger mutations = new AtomicInteger();
         final AtomicInteger resolutions = new AtomicInteger();
         final AtomicInteger registrations = new AtomicInteger();
+        final AtomicInteger finishes = new AtomicInteger();
+        volatile FinishOriginalSourceTaskRequest terminal;
         volatile RegisterOriginalSourceTaskRequest last;
         volatile SourceAuthorityMutationRequest lastMutation;
         volatile SourceAcceptedOutcome accepted;
@@ -641,7 +680,15 @@ final class SourcePublicationAuthorityClientTlsTest {
                 StreamObserver<SourceAuthorityMutationResponse> out) {
             registrations.incrementAndGet();
             last = request;
-            if (mode == 5) {
+            if (mode == 8) {
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                        org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.newBuilder()
+                                .setReason(org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason
+                                        .UNAVAILABLE)).build());
+                out.onCompleted();
+                return;
+            }
+            if (mode == 5 || mode == 6) {
                 out.onError(Status.UNAVAILABLE.asRuntimeException());
                 return;
             }
@@ -673,9 +720,21 @@ final class SourcePublicationAuthorityClientTlsTest {
             out.onCompleted();
         }
 
+        @Override
+        public void finishOriginalSourceTask(FinishOriginalSourceTaskRequest request,
+                StreamObserver<SourceAuthorityMutationResponse> out) {
+            terminal = request;
+            finishes.incrementAndGet();
+            out.onError(Status.DEADLINE_EXCEEDED.asRuntimeException());
+        }
+
         private static ByteString registrationOperationId(RegisterOriginalSourceTaskRequest request) {
+            return taskOperationId(request, "SELECTION");
+        }
+
+        private static ByteString taskOperationId(com.google.protobuf.MessageLite request, String operation) {
             var digest = Sha256Digests.sha256();
-            digest.update("PANGROVA-META-ORIGINAL-SOURCE-TASK-SELECTION-OP-V17\0"
+            digest.update(("PANGROVA-META-ORIGINAL-SOURCE-TASK-" + operation + "-OP-V17\0")
                     .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
             try (var sink = new java.security.DigestOutputStream(
                     java.io.OutputStream.nullOutputStream(), digest)) {
@@ -811,6 +870,25 @@ final class SourcePublicationAuthorityClientTlsTest {
         public void resolveSourceAuthority(ResolveSourceAuthorityRequest request,
                 StreamObserver<ResolveSourceAuthorityResponse> out) {
             resolutions.incrementAndGet();
+            if (request.hasRegistration() || request.hasFinish()) {
+                boolean registration = request.hasRegistration();
+                if (mode == 5 || request.hasOriginal() || registration == request.hasFinish()
+                        || !(registration ? request.getRegistration().equals(last) : request.getFinish().equals(terminal))) {
+                    out.onError(Status.UNAVAILABLE.asRuntimeException());
+                    return;
+                }
+                var operation = registration ? registrationOperationId(last) : taskOperationId(terminal, "FINISH");
+                var receipt = SourceAuthorityMutationReceipt.newBuilder()
+                        .setOperationId(mode == 7 ? registrationOperationId(last) : operation)
+                        .setIntentSha256(ByteString.copyFromUtf8("i".repeat(32)))
+                        .setOriginalDeadline(registration ? last.getAbsoluteDeadline() : terminal.getAbsoluteDeadline())
+                        .setAppliedRevision(7)
+                        .setTaskProgress(SourceTaskProgressOutcome.newBuilder().setAction(registration ? 5 : 9)
+                                .setStateSha256(ByteString.copyFromUtf8("a".repeat(32))));
+                out.onNext(ResolveSourceAuthorityResponse.newBuilder().setReceipt(receipt).build());
+                out.onCompleted();
+                return;
+            }
             var exact = request.getOriginal().hasManagedFormat() ? nativeReceipt(request.getOriginal(), 11)
                     : receipt(request.getOriginal(), 2, 2);
             if (request.getOriginal().hasLanceOfficialBtree()) {

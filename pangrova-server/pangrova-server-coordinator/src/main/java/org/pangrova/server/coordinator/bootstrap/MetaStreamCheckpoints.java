@@ -13,6 +13,7 @@ import org.pangrova.metastore.client.StreamCheckpointClient;
 import org.pangrova.metastore.client.StreamDefinitionClient.Definition;
 import org.pangrova.metastore.client.StreamDefinitionClient.Scope;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 import org.pangrova.protocol.meta.v1.StreamEnrollment;
@@ -141,10 +142,10 @@ record MetaStreamCheckpoints(CoordinatorMetaRuntime runtime, Scope scope, Defini
     Optional<CdcSourceCommitIdentity> requireHead(Definition row) {
         requireOriginal(original, row);
         return row.progress().map(progress ->
-                committed(row, HexFormat.of().formatHex(progress.getCommitFingerprint().toByteArray())));
+                committed(row, HexFormat.of().formatHex(progress.getCommitFingerprint().toByteArray())).cdcSource());
     }
 
-    private CdcSourceCommitIdentity committed(Definition row, String fingerprint) {
+    private CdcWriteCheckpoint committed(Definition row, String fingerprint) {
         if (row.progress().isEmpty()) throw new IllegalStateException("No committed CDC position");
         try {
             var history = new MetaCdcHistory(scope, row, (through, before) -> {
@@ -154,10 +155,23 @@ record MetaStreamCheckpoints(CoordinatorMetaRuntime runtime, Scope scope, Defini
                 requireCurrent.run();
                 return page;
             });
-            return history.committed(fingerprint).cdcSource();
+            return history.committed(fingerprint);
         } catch (IOException failure) {
             throw new CatalogBackendException("Cannot recover original CDC publication", failure);
         }
+    }
+
+    /** The scheduled writer must prove its exact execution even when the current head is already newer. */
+    void acknowledgeOriginal(StreamState stream, MetaScheduledCdc.Grant grant,
+            CdcSourceCommitIdentity source, String fingerprint) {
+        require(stream);
+        var row = read();
+        StreamCheckpointClient.requireTable(row.progress(), grant.tableUuid());
+        var receipt = committed(row, fingerprint);
+        if (!receipt.queryId().equals(grant.anchor().executionId()) || !source.equals(receipt.cdcSource())) {
+            throw new SecurityException("The committed checkpoint differs from the issued CDC window");
+        }
+        requireCurrent.run();
     }
 
     @Override

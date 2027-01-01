@@ -85,7 +85,8 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
             access = catalogs.read(read.tenant(), user.principal());
         }
         if (read.queryPin().orElse(null) instanceof MetaEventHistoryPin
-                || read.queryPin().orElse(null) instanceof MetaRetainedFilePin) {
+                || read.queryPin().orElse(null) instanceof MetaRetainedFilePin
+                || catalogs.protectedLance().filter(role -> role.quality.owns(read)).isPresent()) {
             requirePinnedColumns(read);
             pinnedReads.put(key, read);
             return;
@@ -448,6 +449,10 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         if (access == null) throw denied();
         var pin = read.queryPin().orElseThrow(MetaTableReadAuthorization::denied);
         if (pin instanceof MetaRetainedFilePin file) return file.require(access, read);
+        if (pin instanceof SelectedTableRead.QualityQueryPin) {
+            return catalogs.protectedLance().filter(role -> role.quality.owns(read))
+                    .orElseThrow(MetaTableReadAuthorization::denied).quality.require(access, read).fields().keySet();
+        }
         if (pin instanceof MetaEventHistoryPin history) return history.require(access, read);
         throw denied();
     }

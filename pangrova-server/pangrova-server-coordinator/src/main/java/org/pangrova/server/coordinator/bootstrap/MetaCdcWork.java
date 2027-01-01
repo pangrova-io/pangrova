@@ -70,7 +70,7 @@ record MetaCdcWork(MetaScheduledCdc scheduled, MetaManagedInsert deployment, Met
                     current(checkpoints, selected, currentTerm).requireSelected(selected);
                     return target.publish(grant, prepared, quality, journal, issued.get());
                 }, (source, fingerprint) -> current(checkpoints, selected, currentTerm)
-                        .acknowledgeCommitted(stream, fingerprint), TASK, MetaStreamCheckpoints.watermark(selected));
+                        .acknowledgeOriginal(stream, grant, source, fingerprint), TASK, MetaStreamCheckpoints.watermark(selected));
                 var intent = execution.execute(plan, target.plan(), stream, target.session(), snapshot,
                         grant.initial().timestampMillis(), owner.ownerId(), owner.ownerIncarnation(),
                         owner.fencingToken(), () -> {

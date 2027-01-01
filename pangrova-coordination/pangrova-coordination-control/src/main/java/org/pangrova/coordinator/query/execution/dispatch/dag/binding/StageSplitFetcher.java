@@ -141,18 +141,28 @@ public final class StageSplitFetcher {
             }
             var prepared = "INSERT".equals(writeMode)
                     ? splitSource.prepareSelectedMaterialization(sources.get(0),session)
-                    : splitSource.prepareSelected(sources.get(0), session, fragment.singleScanPredicates());
+                    : fileGranularity == FileGranularity.BYTE_RANGES
+                            ? splitSource.prepareExchange(sources.get(0), session, fragment.singleScanPredicates())
+                            : splitSource.prepareSelected(sources.get(0), session, fragment.singleScanPredicates());
             // BYTE_RANGES denotes consumer capability. A selected Iceberg file remains one whole object
             // even when the exchange has several physical producers.
             if (fileGranularity == FileGranularity.BYTE_RANGES) {
-                if (prepared.splits().size() != 1) {
-                    throw new SecurityException("An exchange scan requires one exact Iceberg object");
+                if (prepared.splits().isEmpty() || prepared.splits().size() > 512) {
+                    throw new SecurityException("Missing bounded Iceberg exchange roster");
                 }
-                var split = prepared.splits().get(0).data();
-                if (!split.hasIcebergExactTableRoot() || split.getStartOffset() != 0
-                        || split.getLength() != org.pangrova.protocol.source.ExactSourceReadContract
-                                .require(split).sizeBytes()) {
-                    throw new SecurityException("Selected exchange scan lost the complete Iceberg object");
+                var locations = new java.util.HashSet<String>();
+                var first = prepared.splits().get(0).data();
+                for (var entry : prepared.splits()) {
+                    var split = entry.data();
+                    if (!split.hasIcebergExactTableRoot() || split.getStartOffset() != 0
+                            || !locations.add(split.getOpaqueLocation()) || !split.getCatalog().equals(first.getCatalog())
+                            || !split.getSourceId().equals(first.getSourceId())
+                            || !split.getIcebergExactTableRoot().equals(first.getIcebergExactTableRoot())
+                            || split.getFileDetail().getIceberg().getSnapshotId() != first.getFileDetail().getIceberg().getSnapshotId()
+                            || split.getLength() != org.pangrova.protocol.source.ExactSourceReadContract
+                                    .require(split).sizeBytes()) {
+                        throw new SecurityException("Selected exchange scan lost the complete Iceberg object");
+                    }
                 }
             }
             sourcePlan.requireCurrent();

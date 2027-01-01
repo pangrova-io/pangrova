@@ -91,12 +91,16 @@ pub fn read_lance_preplan(
     };
     if proof.quality(){
         let Some(digest)=value.quality else{return Ok(None)};
-        let Some(original)=&value.head.ordinary else{return Ok(None)};
-        if value.scalar.is_some() || value.protected_policy.is_some() || !value.data.is_empty() || value.head.accepted.is_some()
+        let (mode,fingerprint,manifest)=match (&value.head.ordinary,&value.head.accepted,&value.positive_blob) {
+            (Some(o),None,None)=>(4,o.fingerprint,o.manifest.content_sha256),
+            (None,Some(b),Some(_))=>(5,b.membership_id,b.manifest.content_sha256),
+            _=>return Ok(None),
+        };
+        if value.scalar.is_some() || value.protected_policy.is_some() || !value.data.is_empty()
             || value.head.version!=version {return Ok(None);}
-        let mut pin=b"LQN1".to_vec();pin.push(4);
+        let mut pin=b"LQN1".to_vec();pin.push(mode);
         for n in [query.authorization_revision,version,value.head.head_revision]{pin.extend(n.to_be_bytes());}
-        pin.extend(digest);pin.extend(original.fingerprint);pin.extend(original.manifest.content_sha256);
+        pin.extend(digest);pin.extend(fingerprint);pin.extend(manifest);
         if pin!=proof.pin{return Ok(None);}
         value.valid_through=value.valid_through.min(member.expires_at);return Ok(Some(value));
     }

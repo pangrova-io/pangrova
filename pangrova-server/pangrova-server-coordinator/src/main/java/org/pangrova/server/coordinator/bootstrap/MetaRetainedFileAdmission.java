@@ -158,8 +158,8 @@ final class MetaRetainedFileAdmission implements QuerySession.RetainedFileAuthor
         var live = verify(runtime, deadline, workflow, guard);
         if (submitted) return;
         submitted = true;
-        var result = runtime.sourceIssuerAuthority().issueSubject(original.issuer(), live, authenticatedAt, deadline,
-                plan.commitment(), deadline, workflow);
+        var result = runtime.sourceIssuerAuthority().issueRetainedFile(original.issuer(), live, authenticatedAt, deadline,
+                plan, deadline, workflow);
         if (!(result instanceof SourceIssuerAuthorityClient.SubjectCommitted)) throw denied();
         attested = next;
     }

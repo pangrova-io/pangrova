@@ -16,11 +16,12 @@ public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, j
         java.util.Optional<com.google.protobuf.ByteString> materializationNativeInput,
         java.util.Optional<com.google.protobuf.ByteString> protectedLance,
         java.util.Optional<com.google.protobuf.ByteString> ordinaryScalar,
-        java.util.Optional<com.google.protobuf.ByteString> lanceQuality) {
+        java.util.Optional<com.google.protobuf.ByteString> lanceQuality,
+        java.util.Optional<com.google.protobuf.ByteString> shuffleIcebergNativeInput) {
     public TaskAdmissionProof(long epoch,Instant end,java.util.Optional<Head> head,java.util.Optional<MaterializationReaderEvidence> reader,
             java.util.Optional<com.google.protobuf.ByteString> empty,java.util.Optional<com.google.protobuf.ByteString> nativeInput,
             java.util.Optional<com.google.protobuf.ByteString> protectedLance,java.util.Optional<com.google.protobuf.ByteString> ordinaryScalar){
-        this(epoch,end,head,reader,empty,nativeInput,protectedLance,ordinaryScalar,java.util.Optional.empty());
+        this(epoch,end,head,reader,empty,nativeInput,protectedLance,ordinaryScalar,java.util.Optional.empty(),java.util.Optional.empty());
     }
     public TaskAdmissionProof(long epoch,Instant end,java.util.Optional<Head> head,java.util.Optional<MaterializationReaderEvidence> reader,
             java.util.Optional<com.google.protobuf.ByteString> empty,java.util.Optional<com.google.protobuf.ByteString> nativeInput,
@@ -62,6 +63,13 @@ public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, j
     }
 
     public TaskAdmissionProof {
+        Objects.requireNonNull(shuffleIcebergNativeInput, "shuffleIcebergNativeInput");
+        if (shuffleIcebergNativeInput.filter(v -> v.isEmpty() || v.size() > 64 * 1024).isPresent()
+                || shuffleIcebergNativeInput.isPresent() && (writeHead.isPresent() || materializationReader.isPresent()
+                        || materializationEmptyDeclaration.isPresent() || materializationNativeInput.isPresent()
+                        || protectedLance.isPresent() || ordinaryScalar.isPresent() || lanceQuality.isPresent())) {
+            throw new IllegalArgumentException("Native Shuffle cannot share another admission purpose");
+        }
         Objects.requireNonNull(lanceQuality,"lanceQuality");
         if(lanceQuality.filter(v->v.isEmpty()||v.size()>96*1024).isPresent() || lanceQuality.isPresent()
                 && (ordinaryScalar.isPresent()||protectedLance.isPresent()||writeHead.isPresent()||materializationReader.isPresent()

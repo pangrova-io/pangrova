@@ -22,7 +22,29 @@ pub(super) fn authorize(
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
+    if subject.file_plan().is_some() {
+        return Ok(None);
+    }
     authorize_inner(selected, execution, acceptance_sha256, subject, authorization_revision, route, now, provider, None)
+}
+
+/// An ordinary FILE attestation authorizes only its elected write. Other SQL
+/// statements retain the session-bound subject requirement.
+pub(super) fn authorize_writer(
+    selected: &mut Selected<'_, '_>,
+    query: &meta_protocol::source::quality::WriteQualityQuery,
+    subject: SourceSubjectAttestation,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SourceAuthorization>> {
+    let Ok(digest) = query.statement_sha256() else { return Ok(None) };
+    if (subject.file_plan().is_some() || subject.statement_sha256 != digest)
+        && !selected.blob_plan_quality(query, &subject, now)? {
+        return Ok(None);
+    }
+    authorize_inner(selected, &query.owner, query.acceptance_sha256, subject,
+        query.scope.authorization_revision, route, now, provider, None)
 }
 
 pub(super) fn authorize_refresh(
@@ -75,6 +97,9 @@ fn authorize_inner(
     provider: &rustls::crypto::CryptoProvider,
     scheduled_write: Option<ScheduledWrite<'_>>,
 ) -> io::Result<Option<SourceAuthorization>> {
+    if scheduled_write.is_some() && subject.file_plan().is_some() {
+        return Ok(None);
+    }
     let query = &execution.execution_id;
     let Some(owner) = selected.ddl_owner(execution, route, now)? else {
         return Ok(None);
@@ -147,7 +172,7 @@ fn authorize_inner(
     } else if !journal::permits_ddl_statement(selected, execution, acceptance_sha256, &admission, now, provider)? {
         return Ok(None);
     }
-    let Some(original) = load_subject(selected, query.as_bytes())? else {
+    let Some(original) = load_issued_subject(selected, query.as_bytes())? else {
         return Ok(None);
     };
     if original.admission != admission || original.subject != subject {

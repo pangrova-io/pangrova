@@ -28,7 +28,7 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
         QueryDurableRecovery cleanup, LiveReadCheckpointJournal journal,
         CatalogRegistry catalogs, RecoverableShuffleControl provider, CoordinatorOriginalResultRelease release,
         Optional<CoordinatorOriginalAdaptiveRelease> adaptive, ScheduledExecutorService deadlines, Executor submit,
-        MetaIcebergStageSplits splits)
+        MetaIcebergStageSplits splits, Optional<MetaIcebergNativeMembership> nativeProofReader)
         implements RecoveredTaskDrainPoll.OrdinaryReadContinuation {
     private static final long EXIT_RETRY_DELAY_MS = 50;
     private static final long MAX_EXIT_WAIT_SECONDS = 10;
@@ -45,6 +45,7 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
         Objects.requireNonNull(deadlines);
         Objects.requireNonNull(submit);
         Objects.requireNonNull(splits);
+        Objects.requireNonNull(nativeProofReader);
         adaptive.ifPresent(qualified -> {
             if (!release.equals(qualified.output())) {
                 throw new IllegalArgumentException("Adaptive handoff must use the same deployed output role");
@@ -88,9 +89,10 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
                 || !claim.executionId().equals(inputs.session().queryId())) return ReadContinuationOutcome.UNSUPPORTED;
         var source = inputs.sources().get(0);
         var selected = source.relationAuthority().selected().orElseThrow();
-        var verified = splits.prepare(source, inputs.session(), Optional.empty());
-        var evidence = new MetaIcebergReadEvidence(selected, verified.target(), verified.input(), inputs.planSha256(),
-                verified.split().data(), Optional.empty(), verified.quality(), verified.index());
+        var verified = splits.prepareExchange(source, inputs.session(), nativeProofReader);
+        var evidence = new MetaShuffleReadEvidence(selected, verified.target(), verified.input(), inputs.planSha256(),
+                verified.splits().stream().map(org.pangrova.coordinator.query.execution.split.QuerySplit::data).toList(),
+                Optional.empty());
         var issued = manager.continueRecoveredRead(claim, retry, (state, committed, result) -> {
             state.bindJoinedReadPlan(evidence);
             return dispatch.dispatch(state, committed, result);

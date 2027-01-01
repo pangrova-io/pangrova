@@ -350,7 +350,7 @@ pub fn read_ordinary_iceberg_preparation(
     if admission.commitment().map_err(err)? != w.query_admission_sha256
         || subject.commitment().map_err(err)? != w.subject_attestation_sha256
         || subject.original_query_admission_sha256 != w.query_admission_sha256
-        || !matches!(admission.origin,meta_protocol::source::query::QueryOrigin::Session{id,revision} if id==subject.session_id && revision==subject.session_revision)
+        || !matches!(admission.origin,meta_protocol::source::query::QueryOrigin::Session{..}) || admission.origin!=subject.origin()
         || admission.query_operation_id != subject.query_operation_id
         || admission.query_operation_id != q.execution_id.as_bytes()
         || subject.principal != w.principal

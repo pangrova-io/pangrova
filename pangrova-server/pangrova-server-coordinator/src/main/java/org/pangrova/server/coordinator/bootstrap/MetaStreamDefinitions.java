@@ -82,7 +82,7 @@ final class MetaStreamDefinitions implements StreamStateStore {
         return objects.orElseThrow(() -> new IOException("Missing protected stream definition location"));
     }
 
-    private static Table target(StreamState state) {
+    static Table target(StreamState state) {
         var table = QualifiedTableName.resolve(List.of(state.targetTable().split("\\.", -1)));
         return new Table(table.catalog(), table.schema(), table.table());
     }

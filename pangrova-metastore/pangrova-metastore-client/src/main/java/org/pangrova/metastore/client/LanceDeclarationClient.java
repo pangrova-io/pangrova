@@ -163,8 +163,9 @@ public final class LanceDeclarationClient {
                 seed.catalogRevision(),seed.schema(),seed.table());
         var query=request(actor,name,deadline).setQualitySelection(seed.selector()).build();
         var original=read(query,deadline,workflow);
-        if (!original.uuid().equals(seed.uuid()) || original.version()<=0 || original.blobParent().isPresent() || original.parent().isEmpty())
+        if (!original.uuid().equals(seed.uuid()) || original.version()<=0 || original.blobParent().isPresent() == original.parent().isPresent())
             throw invalid("Original Lance quality preflight did not return the rule's native publication");
+        original.qualityRoot();
         var physical=new SourcePublicationIntentCodec.SourceIdentity(seed.tenant(),seed.catalog(),seed.schema(),seed.table(),
                 original.physicalId(),original.uri(),seed.incarnation(),original.generation(),seed.catalogRevision(),original.storageScope());
         return acquireQuality(seed.bind(physical,original.version()),deadline,workflow);
@@ -198,9 +199,10 @@ public final class LanceDeclarationClient {
         if (value.version()!=i.version() || value.generation()!=src.generation()
                 || !value.uuid().equals(tableUuid) || !value.physicalId().equals(src.tableId())
                 || !value.uri().equals(src.datasetUri()) || !value.storageScope().equals(src.exactStorageScopeSha256())
-                || value.parent().isEmpty() || value.blobParent().isPresent()) {
+                || value.parent().isPresent() == value.blobParent().isPresent()) {
             throw invalid("Original Lance quality root changed");
         }
+        value.qualityRoot();
         return value;
     }
 
@@ -342,6 +344,18 @@ public final class LanceDeclarationClient {
                 UUID uuid,String physicalId,String uri,String storageScope,String payloadSha256,Optional<Parent> parent) {
             this(generation,revision,version,rows,schema,document,uuid,physicalId,uri,storageScope,payloadSha256,parent,Optional.empty());
         }
+        /** Only the original manifest is shared. A Blob root never supplies an ordinary transaction. */
+        public QualityRoot qualityRoot() {
+            if (version <= 0 || revision != version + 1 || !uri.startsWith("s3://")
+                    || parent.isPresent() == blobParent.isPresent()) throw invalid(ERROR);
+            if (blobParent.isPresent()) {
+                var blob = blobParent.orElseThrow();
+                if (version > 64 || rows <= 0) throw invalid(ERROR);
+                return new QualityRoot(blob.fingerprint(), blob.manifest(), true);
+            }
+            var ordinary = parent.orElseThrow();
+            return new QualityRoot(ordinary.fingerprint(), ordinary.manifest(), false);
+        }
         public Observed {
             if (blobParent.isPresent() && (version<=0 || parent.isPresent() || !payloadSha256.isEmpty())) throw invalid(ERROR);
         }
@@ -352,6 +366,7 @@ public final class LanceDeclarationClient {
             String extentRoot,String rowRoot,long members,long dataBytes,int field,String semanticSchema,String nativeMetadata) {}
 
 
+    public record QualityRoot(String fingerprint, ExactReceipt manifest, boolean blob) {}
     public record Parent(String fingerprint, ExactReceipt manifest) {}
 
     private static String digest(ByteString value) {

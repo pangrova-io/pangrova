@@ -86,6 +86,13 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
         return prepareOriginalSdk(source,session,archive,false);
     }
 
+    MaterializationPrepared prepareExchange(SplitSourceDescriptor source, QuerySession session,
+            Optional<MetaIcebergNativeMembership> archive) {
+        if (source.relationAuthority().selected().orElseThrow().queryPin().isPresent()
+                || session.internalMaterializationExecution() || !source.constraint().getDomains().isEmpty()) throw denied();
+        return prepareOriginalSdk(source, session, archive, false);
+    }
+
     MaterializationPrepared prepareDataset(SplitSourceDescriptor source, QuerySession session,
             Optional<MetaIcebergNativeMembership> archive) {
         return prepareOriginalSdk(source,session,archive,true);

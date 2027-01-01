@@ -333,8 +333,7 @@ fn actual_original_session_open_replay_set_close_freeze_and_subject_issuer() {
     };
     assert!(plan_freeze_query(&freeze_cmd, &new, None, 5).is_err());
     let mut subject = subject();
-    subject.session_id = head.session_id;
-    subject.session_revision = 0;
+    subject.authority = meta_protocol::source::subject::SubjectAuthority::Session { id: head.session_id, revision: 0 };
     subject.admitted_at = admission.admitted_at;
     subject.expires_at = admission.expires_at;
     subject.original_query_admission_sha256 = admission.commitment().unwrap();

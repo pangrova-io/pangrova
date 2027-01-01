@@ -160,7 +160,22 @@ record MetaMaterializationNativeRead(MetaCatalogDeploymentProjection projection,
             return actual;
         }
 
-        List<QuerySplit> plan(SelectedTableRead selected, MetaIcebergNativeMembership archive) {
+        /** Only the complete traversal below can attest an empty snapshot for this exact pin. */
+        final class SnapshotFiles {
+            private final SelectedTableRead selection;
+            private final List<QuerySplit> splits;
+
+            private SnapshotFiles(SelectedTableRead selection, List<QuerySplit> splits) {
+                this.selection = selection;
+                this.splits = List.copyOf(splits);
+            }
+
+            Context context() { return Context.this; }
+            SelectedTableRead selected() { return selection; }
+            List<QuerySplit> splits() { return splits; }
+        }
+
+        SnapshotFiles plan(SelectedTableRead selected, MetaIcebergNativeMembership archive) {
             if (selected.queryPin().orElse(null) != this || !selected.name().equals(pin.physical())
                     || !selected.metadata().equals(metadata.receipt())) throw denied();
             var provider = input.metadata().provider();
@@ -199,7 +214,7 @@ record MetaMaterializationNativeRead(MetaCatalogDeploymentProjection projection,
                 reselect();
                 // An empty list here is a positively verified original SDK
                 // snapshot closure, never a failed membership read.
-                return List.copyOf(splits);
+                return new SnapshotFiles(selected, splits);
             } catch (IOException failure) {
                 throw new IllegalStateException("Cannot verify original materialization snapshot members", failure);
             }

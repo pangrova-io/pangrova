@@ -76,14 +76,17 @@ pub(super) fn read(
         || anchor.anchor.expires_at <= now
         || anchor.anchor.acquired_at > now
         || anchor.query_tenant.as_deref() != Some(&q.table.tenant)
-        || anchor.coordinator_work.is_some()
+        // Opening the accepted parent for native finalization follows the
+        // quality gate's work reservation. Only that exact live grant may read.
+        || anchor.coordinator_work.as_ref().is_none_or(|work|
+            work.exited || work.token != plan.fence || work.incarnation_id != plan.owner_incarnation)
         || admission.origin.maintenance_term().is_some()
     {
         return Ok(None);
     }
     // Registration required the one original issuer. Rejecting that same subject here used to make
     // the real post-election parent lookup impossible. Neither another statement nor a role suffices.
-    let Some(signed)=load_subject(s,request.execution.as_bytes())? else{return Ok(None)};
+    let Some(signed)=load_task_subject(s,&plan.authority)? else{return Ok(None)};
     let issuer=signed.current(route,now)?;
     if issuer.require(route,&signed.subject).is_err() || signed.admission!=admission || signed.subject.statement_sha256!=plan.commitment().map_err(err)?
         || signed.subject.original_query_admission_sha256!=plan.query_admission_sha256

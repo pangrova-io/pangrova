@@ -8,6 +8,89 @@ pub(super) use scheduled::scheduled_origin;
 
 pub(super) use super::table::identity::{binding_with_acl, VerifiedTableRoot};
 
+/// Immutable links shared by live authorization and historical evidence. The
+/// journal changes phase after a commit, so never use this alone as a permit.
+pub(super) fn matches_blob_plan(
+    q: &meta_protocol::source::quality::WriteQualityQuery,
+    subject: &SourceSubjectAttestation,
+    plan: &meta_protocol::source::task::OriginalSourceTaskPlan,
+    journal: &published::OriginalWriteJournal,
+) -> io::Result<bool> {
+    let target = &q.scope.target;
+    let Ok(source) = plan.source.lance() else { return Ok(false) };
+    Ok(plan.commitment().map_err(err)? == subject.statement_sha256
+        && subject.file_plan().is_none_or(|p| p == plan)
+        && subject.original_query_admission_sha256 == plan.query_admission_sha256
+        && subject.query_operation_id == plan.execution.as_bytes()
+        && plan.execution == q.owner.execution_id
+        && plan.principal == q.scope.principal
+        && plan.owner == q.owner.owner_id
+        && plan.owner_incarnation == q.owner.owner_incarnation
+        && plan.fence == q.owner.fence
+        && plan.coordinator_certificate_sha256 == q.owner.coordinator_certificate_sha256
+        && plan.coordinator_enrollment_revision == q.owner.coordinator_enrollment_revision
+        && source.table.tenant == target.tenant
+        && source.table.catalog == target.catalog
+        && source.table.schema == target.schema
+        && source.table.table == target.table
+        && source.deployment_incarnation == target.catalog_incarnation
+        && source.deployment_revision == q.scope.catalog_revision
+        && source.table_uuid().map_err(err)? == target.table_uuid
+        && plan.base_head_revision == q.expected_head_revision
+        && journal.fingerprint == q.commit_fingerprint
+        && &journal.source == source
+        && journal.execution_id == plan.execution
+        && journal.principal == plan.principal
+        && journal.owner_id == plan.owner
+        && journal.owner_incarnation == plan.owner_incarnation
+        && journal.fence == plan.fence
+        && journal.authorization_receipt_sha256 == plan.authorization_receipt_sha256)
+}
+
+/// Reconstruct the signed statement at the original reservation. A later head
+/// or a released reader is never a replacement for the writer's own records.
+pub(super) fn original_result_subject(
+    event: &meta_protocol::source::quality::QualityEvent,
+    subject: &SourceSubjectAttestation,
+    generation: u64,
+    applied: u64,
+    mut raw: impl FnMut(Vec<u8>) -> io::Result<Option<Vec<u8>>>,
+) -> io::Result<bool> {
+    use meta_protocol::source::quality::QualityResultAction;
+    let request = &event.request;
+    if subject.principal != request.principal || subject.tenant != request.target.tenant
+        || subject.query_operation_id != request.owner.execution_id.as_bytes() {
+        return Ok(false);
+    }
+    let Some(gate) = &request.write_gate else {
+        return Ok(subject.file_plan().is_none() && subject.statement_sha256
+            == event.intent(QualityResultAction::Reserve).statement_sha256().map_err(err)?);
+    };
+    if gate.issuer_certificate_sha256 != subject.issuer_certificate_sha256
+        || gate.issuer_enrollment_revision != subject.issuer_enrollment_revision {
+        return Ok(false);
+    }
+    let q = gate.selection(request);
+    if subject.file_plan().is_none() && q.statement_sha256().map_err(err)? == subject.statement_sha256 {
+        return Ok(true);
+    }
+    let id = &q.owner.execution_id;
+    let Some(p) = raw(published::original_task_plan_key(generation, id).map_err(err)?)? else {
+        return Ok(false);
+    };
+    let Some(j) = raw(published::original_journal_key(generation, id).map_err(err)?)? else {
+        return Ok(false);
+    };
+    let (plan_at, SourceCell::TaskPlan(plan)) = SourceCell::decode(&p).map_err(err)? else {
+        return Ok(false);
+    };
+    let (journal_at, SourceCell::Journal(journal)) = SourceCell::decode(&j).map_err(err)? else {
+        return Ok(false);
+    };
+    Ok(plan_at < event.reserved_at.index && journal_at > plan_at && journal_at <= applied
+        && matches_blob_plan(&q, subject, &plan, &journal)?)
+}
+
 /// Quality accepts a managed Paimon table only through its real published native
 /// declaration. Generic table identity lookups for other domains are unchanged.
 fn paimon_root(

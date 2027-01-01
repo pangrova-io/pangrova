@@ -265,12 +265,22 @@ impl OwnedSubject {
             root_route: &self.root,
             enrollment: &self.issuer,
             enrollment_revision: self.issuer_rev,
-            original_admission: self.admission.evidence().map_err(err)?,
+            original_admission: self.admission.subject_evidence(&self.subject).map_err(err)?,
             current_at: clock,
         })
     }
 }
 fn load_subject(selected: &mut Selected<'_, '_>, query: &[u8]) -> io::Result<Option<OwnedSubject>> {
+    Ok(load_issued_subject(selected, query)?.filter(|original| original.subject.file_plan().is_none()))
+}
+
+fn load_task_subject(selected: &mut Selected<'_, '_>, owner: &meta_protocol::source::task::OriginalTaskOwner)
+    -> io::Result<Option<OwnedSubject>> {
+    Ok(load_issued_subject(selected, owner.execution.as_bytes())?.filter(|original|
+        original.subject.file_plan().is_none_or(|plan| &plan.authority == owner)))
+}
+
+fn load_issued_subject(selected: &mut Selected<'_, '_>, query: &[u8]) -> io::Result<Option<OwnedSubject>> {
     let Some(subject) = selected.subject(query)? else {
         return Ok(None);
     };

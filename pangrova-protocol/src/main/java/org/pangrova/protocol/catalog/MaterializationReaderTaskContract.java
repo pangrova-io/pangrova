@@ -26,6 +26,10 @@ public final class MaterializationReaderTaskContract {
     private MaterializationReaderTaskContract() {}
 
     public static boolean isCandidate(TaskRequest task) {
+        // A dependency/interval writer reads a private generation under the signed write authority.
+        // Ordinary writes into non-private sinks must still be denied access to these files.
+        if (task.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE
+                && MaterializationTaskContract.isPrivateOutput(task)) return false;
         return task.getSplitsList().stream().anyMatch(split ->
                 split.getSourceId().toLowerCase(java.util.Locale.ROOT).contains(".__pangrova_materializations."));
     }

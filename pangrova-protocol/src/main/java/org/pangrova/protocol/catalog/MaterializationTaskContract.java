@@ -115,6 +115,45 @@ public final class MaterializationTaskContract {
     /** Same final plan/split shape, distinct actual Native membership authority. */
     public static ByteString nativePrefix(TaskRequest task){return nativePrefix(task,NATIVE_MARKER);}
     public static ByteString dependencyPrefix(TaskRequest task){return nativePrefix(task,DEPENDENCY_MARKER);}
+    /** A published dependency always has an actual positive snapshot, even for an empty SDK roster. */
+    public static ByteString dependencyPrefix(TaskRequest task, long snapshot) {
+        if (snapshot <= 0) throw denied();
+        if (task.getSplitsCount() != 0) {
+            if (task.getSplits(0).getFileDetail().getIceberg().getSnapshotId() != snapshot) throw denied();
+            return dependencyPrefix(task);
+        }
+        String source = MaterializationEmptyTaskContract.source(task);
+        String catalog = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog().getCatalogName();
+        if (!source.startsWith(catalog + "." + PRIVATE_SCHEMA + ".__pangrova_mat_")) throw denied();
+        return ByteString.copyFrom(ByteBuffer.allocate(PREFIX_BYTES).put(DEPENDENCY_MARKER.toByteArray())
+                .put(task.getSubstraitPlanChecksum().getDigest().toByteArray())
+                .put(rosterDigest(0).digest()).putLong(snapshot).array());
+    }
+
+    private static long originalSnapshot(ByteString approval) {
+        if (!approval.startsWith(DEPENDENCY_MARKER) || approval.size() < PREFIX_BYTES) throw denied();
+        return approval.asReadOnlyByteBuffer().getLong(PREFIX_BYTES - Long.BYTES);
+    }
+
+    public static long dependencySnapshot(TaskRequest task, ByteString approval) {
+        long snapshot = originalSnapshot(approval);
+        if (!approval.startsWith(dependencyPrefix(task, snapshot))) throw denied();
+        return snapshot;
+    }
+
+    public static ByteString emptyDependencyRoster(TaskRequest task, ByteString approval) {
+        if (task.getSplitsCount() != 0) throw denied();
+        dependencySnapshot(task, approval);
+        return ByteString.copyFrom(rosterDigest(0).digest());
+    }
+
+    private static java.security.MessageDigest rosterDigest(int size) {
+        var digest = Sha256Digests.sha256();
+        digest.update("PANGROVA-MATERIALIZATION-NATIVE-ROSTER-V17\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        digest.update(ByteBuffer.allocate(4).putInt(size).array());
+        return digest;
+    }
+
     private static ByteString nativePrefix(TaskRequest task,ByteString marker) {
         var roster=nativeRosterDigest(task,marker.equals(DEPENDENCY_MARKER));
         return ByteString.copyFrom(ByteBuffer.allocate(PREFIX_BYTES).put(marker.toByteArray())
@@ -135,9 +174,7 @@ public final class MaterializationTaskContract {
         var scope=org.pangrova.protocol.source.ExactSourceReadContract.require(first).scopeSha256();
         var ids=new java.util.HashSet<String>();
         var members=new java.util.HashSet<String>();
-        var digest=Sha256Digests.sha256();
-        digest.update("PANGROVA-MATERIALIZATION-NATIVE-ROSTER-V17\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-        digest.update(ByteBuffer.allocate(4).putInt(n).array());
+        var digest=rosterDigest(n);
         for(var split:task.getSplitsList()){
             var file=split.getFileDetail();
             var exact=org.pangrova.protocol.source.ExactSourceReadContract.require(split);
@@ -172,6 +209,10 @@ public final class MaterializationTaskContract {
                 &&value.getValue().getStringValue().length()<=4096&&value.getUnknownFields().asMap().isEmpty());
     }
 
+    private static boolean privateSource(String name) {
+        return name.toLowerCase(java.util.Locale.ROOT).contains("." + PRIVATE_SCHEMA + ".");
+    }
+
     public static boolean isApproval(ByteString approval) {
         return approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)
                 || approval.startsWith(MaterializationEmptyTaskContract.MARKER) || isNativeApproval(approval);
@@ -179,20 +220,26 @@ public final class MaterializationTaskContract {
 
     public static IcebergWriteTaskContract.Target selected(TaskRequest task, ByteString approval) {
         if (approval.startsWith(MaterializationEmptyTaskContract.MARKER)) {
-            return MaterializationEmptyTaskContract.selected(task,approval).output();
+            var empty = MaterializationEmptyTaskContract.selected(task, approval);
+            if (privateSource(empty.source())) throw denied();
+            return empty.output();
         }
         if(approval.startsWith(MaterializationIntervalTaskContract.MARKER)){
             var interval=MaterializationIntervalTaskContract.selected(task,approval);
             return new IcebergWriteTaskContract.Target(interval.outputTable(),-1,PRIVATE_SCHEMA,candidate(task.getAttempt().getQueryOrJobId()));
         }
-        var expected=approval.startsWith(DEPENDENCY_MARKER)?dependencyPrefix(task):approval.startsWith(NATIVE_MARKER)?nativePrefix(task):prefix(task);
+        var expected=approval.startsWith(DEPENDENCY_MARKER)
+                ? dependencyPrefix(task, originalSnapshot(approval))
+                : approval.startsWith(NATIVE_MARKER) ? nativePrefix(task) : prefix(task);
         if (!approval.startsWith(expected) || approval.size() > SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES
                 || approval.size() < PREFIX_BYTES + 5 * Long.BYTES + 64) throw denied();
         var bytes = approval.asReadOnlyByteBuffer();
         bytes.position(PREFIX_BYTES);
-        var split = task.getSplits(0);
-        var deployment = split.getCatalog();
         var write = task.getExecutionOptions().getWrite();
+        var deployment = write.getOutputBinding().getConnector().getCatalog();
+        String sourceName = task.getSplitsCount() == 0
+                ? MaterializationEmptyTaskContract.source(task) : task.getSplits(0).getSourceId();
+        if (privateSource(sourceName) != approval.startsWith(DEPENDENCY_MARKER)) throw denied();
         long authorization = bytes.getLong();
         long revision = bytes.getLong();
         var source = new UUID(bytes.getLong(), bytes.getLong());
@@ -213,7 +260,7 @@ public final class MaterializationTaskContract {
             throw denied();
         }
         if (revision != deployment.getCatalogRevision() || !catalog.equals(deployment.getCatalogName())
-                || !incarnation.equals(deployment.getCatalogIncarnationId()) || !name.equals(split.getSourceId())
+                || !incarnation.equals(deployment.getCatalogIncarnationId()) || !name.equals(sourceName)
                 || !binding.equals(ProtocolChecksums.sha256(write.getOutputBinding().toByteString()).getDigest())
                 || !text(bytes).equals(security.getTenantId()) || !text(bytes).equals(security.getPrincipal())
                 || bytes.remaining() <= 32) {

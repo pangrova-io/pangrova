@@ -103,12 +103,20 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
                 processes.enableScheduledMaterializations();
                 IndependentMaterializationFixture.start(processes, storage);
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
-                processes.command("INSERT INTO " + SOURCE + " VALUES (1)", GRPC_TLS);
                 processes.query("CREATE MATERIALIZED VIEW " + VIEW + " AS SELECT id FROM " + SOURCE, GRPC_TLS);
-                var first = assertPublished(processes, VIEW, "FULL", null, 1L);
+                var emptyUpstream = assertPublished(processes, VIEW, "FULL", null);
+                // The private upstream has a real positive snapshot and no data files. The origin now has one
+                // row, so neither bypassing that upstream nor reusing the origin's declaration can succeed.
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1)", GRPC_TLS);
                 processes.query("CREATE DYNAMIC TABLE " + DYNAMIC
                         + " REFRESH_MODE = SNAPSHOT AS SELECT id FROM " + VIEW, GRPC_TLS);
+                var emptyDownstream = assertPublished(processes, DYNAMIC, "FULL", null);
+                processes.query("REFRESH MATERIALIZED VIEW " + VIEW, GRPC_TLS);
+                var first = assertPublished(processes, VIEW, "FULL", null, 1L);
+                assertThat(first).isNotEqualTo(emptyUpstream);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
                 var original = assertPublished(processes, DYNAMIC, "FULL", null, 1L);
+                assertThat(original).isNotEqualTo(emptyDownstream);
                 processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SET TARGET_LAG = 'PT10S'", GRPC_TLS);
                 processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SUSPEND", GRPC_TLS);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (2)", GRPC_TLS);

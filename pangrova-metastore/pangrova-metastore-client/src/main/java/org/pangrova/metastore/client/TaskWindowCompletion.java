@@ -24,10 +24,11 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 public final class TaskWindowCompletion {
     private static final int MAX_MANIFEST_REF_BYTES = 4096;
     static final int MAX_DEPENDENCY_REPORT_BYTES = 4096;
-    private static final ByteString DEPENDENCY_PREFIX = ByteString.copyFromUtf8("materialization-dependency/v2/");
-    private static final ByteString INTERVAL_PREFIX = ByteString.copyFromUtf8("materialization-interval/v1/");
-    private static final ByteString NATIVE_FULL_PREFIX=ByteString.copyFromUtf8("materialization-native-full/v1/");
-    private static final ByteString EMPTY_FULL_PREFIX=ByteString.copyFromUtf8("materialization-empty-full/v1/");
+    static final ByteString DEPENDENCY_PREFIX = ByteString.copyFromUtf8("materialization-dependency/v2/");
+    static final ByteString EMPTY_DEPENDENCY_PREFIX = ByteString.copyFromUtf8("materialization-dep-empty/v2/");
+    static final ByteString INTERVAL_PREFIX = ByteString.copyFromUtf8("materialization-interval/v1/");
+    static final ByteString NATIVE_FULL_PREFIX=ByteString.copyFromUtf8("materialization-native-full/v1/");
+    static final ByteString EMPTY_FULL_PREFIX=ByteString.copyFromUtf8("materialization-empty-full/v1/");
 
 
     private TaskWindowCompletion() {}
@@ -73,13 +74,13 @@ public final class TaskWindowCompletion {
     }
 
     private static ByteString originalPrefix(ByteString id){
-        for(var prefix:java.util.List.of(DEPENDENCY_PREFIX,INTERVAL_PREFIX,NATIVE_FULL_PREFIX,EMPTY_FULL_PREFIX)){
+        for(var prefix:java.util.List.of(DEPENDENCY_PREFIX,EMPTY_DEPENDENCY_PREFIX,INTERVAL_PREFIX,NATIVE_FULL_PREFIX,EMPTY_FULL_PREFIX)){
             if(id.startsWith(prefix))return prefix;
         }
         return null;
     }
     private static int sourceCount(ByteString id){
-        if(id.startsWith(EMPTY_FULL_PREFIX))return 0;
+        if(id.startsWith(EMPTY_FULL_PREFIX) || id.startsWith(EMPTY_DEPENDENCY_PREFIX))return 0;
         return id.startsWith(INTERVAL_PREFIX)?2:1;
     }
 

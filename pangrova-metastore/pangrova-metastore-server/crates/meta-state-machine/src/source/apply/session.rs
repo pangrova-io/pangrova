@@ -132,6 +132,9 @@ impl Transition<'_> {
             let Some(admission) = selected.admission(&subject.query_operation_id)? else {
                 return Err(PlanError::Denied);
             };
+            if !selected.permits_file_subject(subject, route, clock)? {
+                return Err(PlanError::Denied);
+            }
             let Some((enrollment, enrollment_revision, root)) =
                 selected.issuer(subject.issuer_certificate_sha256)?
             else {
@@ -142,7 +145,7 @@ impl Transition<'_> {
                 root_route: &root,
                 enrollment: &enrollment,
                 enrollment_revision,
-                original_admission: admission.evidence().map_err(|_| PlanError::Denied)?,
+                original_admission: admission.subject_evidence(subject).map_err(|_| PlanError::Denied)?,
                 current_at: clock,
             };
             if current.require(route, subject).is_err() {

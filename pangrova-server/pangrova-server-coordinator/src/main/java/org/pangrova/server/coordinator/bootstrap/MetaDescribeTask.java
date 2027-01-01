@@ -65,10 +65,10 @@ record MetaDescribeTask(CoordinatorMetaCatalogAuthority authority, MetaCatalogDe
             };
             if (!name.equals(metadata.table()) || metadata.typedColumns().isEmpty()) throw denied();
             var rows = ShowDescribeExecutor.describeRows(metadata);
+            if (!binding.equals(admitted(context, access))) throw denied();
             projection.requireCurrent(access.tenant(), List.of(catalog));
             access.requireLive();
             access.workflow().requireLive();
-            if (!binding.equals(admitted(context, access))) throw denied();
             return StatementResult.fromRows(rows, null, StatementCategory.SHOW);
         }
     }

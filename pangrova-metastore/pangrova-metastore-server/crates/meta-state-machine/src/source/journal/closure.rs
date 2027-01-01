@@ -13,12 +13,21 @@ pub(crate) struct VerifiedReservation {
     raw: Vec<u8>,
     revision: u64,
     record: QueryJournalRecord,
-    terminal: Option<(
-        meta_protocol::journal::provider::QueryJournalProviderPolicy,
-        OriginalQueryAdmission,
-        journal::VerifiedWriteCommit,
-    )>,
+    recovery: Recovery,
+    pub retire_cdc: bool,
     pub original_epoch: i64,
+}
+
+enum Recovery {
+    CloseInitial,
+    CommitCdc(
+        Box<(
+            meta_protocol::journal::provider::QueryJournalProviderPolicy,
+            OriginalQueryAdmission,
+            journal::VerifiedWriteCommit,
+        )>,
+    ),
+    RetireCdc(ClosedScheduledQuality),
 }
 
 /// Selection remains bounded to one verified event of one expired anchor.
@@ -50,6 +59,76 @@ pub(crate) fn verified_scheduled(
     }
     if anchor.coordinator_work_pending() || anchor.retired || anchor.recovery_drain_state != 0 {
         return Ok(None);
+    }
+    // Ordinary SQL, even if fully committed, must not be retired by a maintenance scan.
+    if let QueryJournalRecord::Accepted {
+        value,
+        terminal_proof: Some(_),
+        write_commit: Some(link),
+        terminal_transfer: None,
+        ..
+    } = &record
+    {
+        let Some(end) = value.terminal.as_ref() else {
+            return Ok(None);
+        };
+        if end.successor.is_some()
+            || end.state != journal::TerminalQueryState::Finished
+            || !anchor
+                .coordinator_work
+                .as_ref()
+                .is_some_and(|work| work.exited)
+            || value.subject.tenant != anchor.query_tenant.as_deref().unwrap_or_default()
+        {
+            return Ok(None);
+        }
+        let ak = query::admission_key(g, id.as_bytes()).map_err(err)?;
+        let Some(av) = view.read(Family::State, &ak).map_err(err)? else {
+            return Ok(None);
+        };
+        let (ar, admission) = OriginalQueryAdmission::decode(&av).map_err(err)?;
+        prior(ar, before.index)?;
+        let query::QueryOrigin::ScheduledCdc(run) = admission.origin else {
+            return Ok(None);
+        };
+        if run.term >= successor
+            || !crate::task::window::execution_drained(
+                view,
+                g,
+                id,
+                before.index,
+                capacity,
+                budget.bytes,
+            )?
+        {
+            return Ok(None);
+        }
+        require_journal_owner(
+            &value.original_owner,
+            &anchor.anchor,
+            anchor.coordinator_work.as_ref(),
+            false,
+        )?;
+        let mut selected =
+            Selected::at_prior_committed(view, g, before, hard.membership.clone(), capacity);
+        let Some(receipt) = super::write::selected_commit(&mut selected, link)? else {
+            return Ok(None);
+        };
+        if selected.exhausted || receipt.acceptance_sha256 != value.accepted.acceptance_sha256 {
+            return Ok(None);
+        }
+        let identity = record.verified_cdc_identity(&admission, max).map_err(err)?;
+        selected.compare(batch)?;
+        batch.compare(Family::State, &ak, Some(&av)).map_err(err)?;
+        return Ok(Some(VerifiedReservation {
+            key,
+            raw,
+            revision,
+            record,
+            recovery: Recovery::RetireCdc(identity),
+            original_epoch: run.term,
+            retire_cdc: true,
+        }));
     }
     let (owner, tenant, event, target, transfer, commit) = match &record {
         QueryJournalRecord::Pending(p)
@@ -140,7 +219,8 @@ pub(crate) fn verified_scheduled(
         .policy
         .require_revision(id, event, target, object)
         .map_err(err)?;
-    let terminal = if let Some(link) = commit {
+    let retire_cdc = matches!(admission.origin, query::QueryOrigin::ScheduledCdc(_));
+    let recovery = if let Some(link) = commit {
         let mut selected =
             Selected::at_prior_committed(view, g, before, hard.membership.clone(), capacity);
         let Some(receipt) = super::write::selected_commit(&mut selected, link)? else {
@@ -150,9 +230,9 @@ pub(crate) fn verified_scheduled(
             return Ok(None);
         }
         selected.compare(batch)?;
-        Some((provider.policy, admission, receipt))
+        Recovery::CommitCdc(Box::new((provider.policy, admission, receipt)))
     } else {
-        None
+        Recovery::CloseInitial
     };
     batch.compare(Family::State, &ak, Some(&av)).map_err(err)?;
     batch.compare(Family::State, &pk, Some(&pv)).map_err(err)?;
@@ -161,12 +241,14 @@ pub(crate) fn verified_scheduled(
         raw,
         revision,
         record,
-        terminal,
+        recovery,
+        retire_cdc,
         original_epoch: epoch,
     }))
 }
 
 pub(crate) struct ClosedPair {
+    write: bool,
     key: Vec<u8>,
     primary: Vec<u8>,
     index_key: Vec<u8>,
@@ -177,6 +259,9 @@ pub(crate) struct ClosedPair {
 }
 impl ClosedPair {
     pub fn stage(self, batch: &mut AtomicBatch) -> io::Result<()> {
+        if !self.write {
+            return Ok(());
+        }
         batch
             .put(Family::State, &self.key, &self.primary)
             .map_err(err)?;
@@ -206,6 +291,24 @@ impl VerifiedReservation {
         if index.encode(self.revision).map_err(err)? != index_raw {
             return Err(err("scheduled recovery primary/index mismatch"));
         }
+        if let Recovery::RetireCdc(identity) = self.recovery {
+            batch
+                .compare(Family::State, &self.key, Some(&self.raw))
+                .map_err(err)?;
+            batch
+                .compare(Family::Auxiliary, &index_key, Some(&index_raw))
+                .map_err(err)?;
+            return Ok(ClosedPair {
+                write: false,
+                key: self.key,
+                primary: self.raw,
+                index_key,
+                index: index_raw,
+                identity,
+                budget,
+                receipts,
+            });
+        }
         let occupancy = JournalPairOccupancy::for_record(
             g,
             &self.record,
@@ -222,7 +325,7 @@ impl VerifiedReservation {
         .map_err(err)?;
         let (event_id, draft_sha256) = self
             .record
-            .selected_transfer(self.terminal.is_some(), max)
+            .selected_transfer(matches!(self.recovery, Recovery::CommitCdc(_)), max)
             .map_err(err)?;
         let identity = ClosedScheduledQuality {
             execution_id: index.query_id.clone(),
@@ -230,12 +333,13 @@ impl VerifiedReservation {
             draft_sha256,
             verified_revision: self.revision,
         };
-        let next = match self.terminal {
-            Some((policy, admission, receipt)) => self
+        let next = match self.recovery {
+            Recovery::CommitCdc(verified) => self
                 .record
-                .recover_verified_cdc(&policy, &admission, &receipt, &proof)
+                .recover_verified_cdc(&verified.0, &verified.1, &verified.2, &proof)
                 .map_err(err)?,
-            None => {
+            Recovery::RetireCdc(_) => return Err(err("already retired CDC execution")),
+            Recovery::CloseInitial => {
                 let QueryJournalRecord::Pending(original) = self.record else {
                     return Err(err("scheduled closure without pending record"));
                 };
@@ -274,6 +378,7 @@ impl VerifiedReservation {
             .compare(Family::Auxiliary, &index_key, Some(&index_raw))
             .map_err(err)?;
         Ok(ClosedPair {
+            write: true,
             key: self.key,
             primary: next.encode(applied, max).map_err(err)?,
             index_key,

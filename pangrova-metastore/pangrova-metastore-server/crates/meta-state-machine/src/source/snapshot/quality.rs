@@ -218,23 +218,10 @@ impl SourceSnapshotContext<'_, '_> {
             let SourceRelativeValue::Subject(subject) = row.value else {
                 return Err(err("unexpected result subject"));
             };
-            let digest = if let Some(gate) = &request.write_gate {
-                if gate.issuer_certificate_sha256 != subject.issuer_certificate_sha256
-                    || gate.issuer_enrollment_revision != subject.issuer_enrollment_revision
-                {
-                    return Err(err("write gate issuer differs from attested subject"));
-                }
-                gate.selection(request).statement_sha256().map_err(err)?
-            } else {
-                event
-                    .intent(QualityResultAction::Reserve)
-                    .statement_sha256()
-                    .map_err(err)?
-            };
             if row.revision >= event.reserved_at.index
-                || subject.principal != request.principal
-                || subject.tenant != request.target.tenant
-                || subject.statement_sha256 != digest
+                || !crate::source::quality::original_result_subject(
+                    event, &subject, g, self.applied, |key| self.optional_raw(&key),
+                )?
             {
                 return Err(err("quality result does not match its original statement"));
             }
@@ -269,17 +256,16 @@ impl SourceSnapshotContext<'_, '_> {
                 .map(|r| r.value)
             {
                 Some(SourceRelativeValue::Quality(QualityCell::Rule(rule)))
-                    if rule.owner.lance.is_none()
-                        && rule.owner.matches(&request.target)
-                        && rule.principal == request.principal => {}
+                    if rule.owner.matches(&request.target)
+                        && (request.write_gate.is_some() || rule.principal == request.principal)
+                        && rule.owner.rule_id == id && id <= request.rule_revision => {}
                 None => {
                     let (dropped, QualityCell::Retired(original)) =
                         self.quality_row(quality_retired_key(g, id).map_err(err)?)?
                     else {
                         return Err(err("missing retained quality result owner"));
                     };
-                    if original.lance.is_some()
-                        || dropped <= effect.index
+                    if original.rule_id != id || id > request.rule_revision || dropped <= effect.index
                         || !original.matches(&request.target)
                     {
                         return Err(err("quality result belongs to another rule generation"));

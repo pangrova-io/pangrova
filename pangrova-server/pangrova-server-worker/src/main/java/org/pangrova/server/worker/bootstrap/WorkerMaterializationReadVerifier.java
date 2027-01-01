@@ -32,7 +32,8 @@ import java.util.List;
 
 /** Original table metadata uses its selected local table scope. Native membership
  * is read with the independently enrolled read-only proof namespace, never those credentials. */
-final class WorkerMaterializationReadVerifier implements MaterializationReadVerifier {
+final class WorkerMaterializationReadVerifier implements MaterializationReadVerifier,
+        org.pangrova.worker.task.admission.ShuffleNativeReadVerifier {
     private static final ByteString SOURCE = ByteString.copyFromUtf8("system/security-source-publication/v1");
     private final WorkerCatalogRuntime catalogs;
     private final IcebergMembershipArchiveReader archive;
@@ -73,6 +74,20 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
         if(!MaterializationReaderTaskContract.rosterDigest(verified.fields()).equals(original.rosterSha256()))throw denied();
         MaterializationReaderTaskContract.requireOutputFields(task,
                 verified.declaration().declaration().requireExactDeclaration().columns());
+    }
+
+    @Override
+    public void verifyShufflePartition(TaskRequest task, ByteString canonical, Runnable current) throws IOException {
+        var source = org.pangrova.metastore.client.MaterializationNativeInputEvidence.decode(canonical);
+        var split = task.getSplits(0);
+        var name = split.getSourceId().split("[.]", -1);
+        if (name.length != 3 || !split.getCatalog().getCatalogName().equals(name[0])
+                || !split.getIcebergExactTableRoot().equals(source.root())
+                || split.getFileDetail().getIceberg().getSnapshotId() != source.snapshot()
+                || !org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) throw denied();
+        var verified = verifyNativeMember(task, source.uuid(), source.root(), source.snapshot(),
+                new SchemaTableName(name[1], name[2]), source.metadata(), source.membership(), current, false, true);
+        if (!verified.fields().equals(source.fields())) throw denied();
     }
 
     @Override public void verifyNativeInput(TaskRequest task,ByteString approval,ByteString canonical,
@@ -281,44 +296,47 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
     private void verifyDependencyInput(TaskRequest task,ByteString approval,ByteString canonical,Runnable current)throws IOException{
         var signed=org.pangrova.protocol.catalog.MaterializationTaskContract.nativeInput(task,approval);
         var dependency=org.pangrova.protocol.catalog.MaterializationTaskContract.dependencyInput(task,approval);
-        if(canonical.size()>64*1024)throw denied();
-        try(var in=new java.io.DataInputStream(canonical.newInput())){
-            if(!java.util.Arrays.equals(in.readNBytes(4),new byte[]{'M','D','I','1'}))throw denied();
-            var original=frame(in,16*1024);var row=frame(in,32*1024);
-            long pin=in.readLong(),publication=in.readLong();
-            var fields=exactDigest(in);var membershipSha256=exactDigest(in);var membership=frame(in,32*1024);
-            if(in.read()!=-1||pin!=dependency.pinRevision()||publication!=dependency.publicationRevision()
-                    ||!fields.equals(dependency.fieldsSha256())||!membershipSha256.equals(signed.membershipSha256()))throw denied();
-            var intentSha=Sha256Digests.sha256();intentSha.update("PANGROVA-META-MATERIALIZATION-READER-V17\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));intentSha.update(original.asReadOnlyByteBuffer());
-            if(!ByteString.copyFrom(intentSha.digest()).equals(dependency.readerIntentSha256()))throw denied();
-            var generation=org.pangrova.metastore.client.MaterializationReaderClient.decodeWorkerPin(row.toByteArray(),original,publication,java.time.Instant.now());
-            var split=task.getSplits(0);String root=split.getIcebergExactTableRoot();var deployment=split.getCatalog();
-            if(!signed.uuid().equals(generation.tableUuid())||signed.headRevision()!=generation.nativeHeadRevision()
-                    ||!signed.headSha256().equals(ByteString.copyFrom(java.util.HexFormat.of().parseHex(generation.nativeHeadSha256())))
-                    ||generation.nativeSnapshot()!=split.getFileDetail().getIceberg().getSnapshotId()
-                    ||!generation.catalogIncarnation().equals(deployment.getCatalogIncarnationId())||generation.catalogRevision()!=deployment.getCatalogRevision()
-                    ||!split.getSourceId().equals(String.join(".",deployment.getCatalogName(),"__pangrova_materializations",generation.physicalTable())))throw denied();
-            var metadataRef=generation.metadata().revision();var scheme=metadataRef.provider().name().toLowerCase(java.util.Locale.ROOT);
-            var table=StorageObjectScope.canonical(scheme,root);String uri=scheme+"://"+table.getRawAuthority()+"/"+metadataRef.objectKey();
-            StorageObjectScope.object(scheme,root+"/metadata",uri);
-            if(!metadataRef.matchesLocation(uri,metadataRef.sizeBytes())||!Sha256Digests.sha256Hex(uri).equals(generation.metadataLocationSha256()))throw denied();
-            var evidence=IcebergNativeMembershipEvidence.fromAuthorizedSnapshot(membership,membershipSha256,SOURCE,root,metadataRef,generation.nativeSnapshot());
-            var primary=new MetadataReceipt(uri,metadataRef,generation.metadata().contentSha256());
-            current.run();
-            var verified=verifyNativeMember(task,generation.tableUuid(),root,generation.nativeSnapshot(),
-                    new SchemaTableName("__pangrova_materializations",generation.physicalTable()),primary,evidence,current,true);
-            var output=task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getOutputHandle().getWriteColumnNamesList();
-            if(!MaterializationReaderTaskContract.rosterDigest(verified.fields()).equals(fields)||output.isEmpty()
-                    ||output.stream().distinct().count()!=output.size()
-                    ||!verified.declaration().declaration().requireExactDeclaration().columns().containsAll(output))throw denied();
-            current.run();
-        }
-    }
-    private static ByteString frame(java.io.DataInputStream in,int maximum)throws IOException{
-        int size=in.readInt();if(size<=0||size>maximum)throw denied();var data=in.readNBytes(size);if(data.length!=size)throw denied();return ByteString.copyFrom(data);
-    }
-    private static ByteString exactDigest(java.io.DataInputStream in)throws IOException{
-        var data=in.readNBytes(32);if(data.length!=32||java.util.Arrays.equals(data,new byte[32]))throw denied();return ByteString.copyFrom(data);
+        var source = org.pangrova.metastore.client.MaterializationDependencyEvidence.decode(canonical);
+        if (source.pin() != dependency.pinRevision() || source.publication() != dependency.publicationRevision()
+                || !source.fieldsSha256().equals(dependency.fieldsSha256())
+                || !source.membershipSha256().equals(signed.membershipSha256())) throw denied();
+        var intentSha = Sha256Digests.sha256();
+        intentSha.update("PANGROVA-META-MATERIALIZATION-READER-V17\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        intentSha.update(source.reader().asReadOnlyByteBuffer());
+        if (!ByteString.copyFrom(intentSha.digest()).equals(dependency.readerIntentSha256())) throw denied();
+        var generation = MaterializationReaderClient.decodeWorkerPin(source.row().toByteArray(), source.reader(),
+                source.publication(), Instant.now());
+        var root = source.root();
+        var deployment = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+        String name = task.getSplitsCount() == 0
+                ? org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.source(task)
+                : task.getSplits(0).getSourceId();
+        if (!signed.uuid().equals(generation.tableUuid()) || signed.headRevision() != generation.nativeHeadRevision()
+                || !signed.headSha256().equals(ByteString.copyFrom(java.util.HexFormat.of().parseHex(generation.nativeHeadSha256())))
+                || generation.nativeSnapshot() != org.pangrova.protocol.catalog.MaterializationTaskContract.dependencySnapshot(task, approval)
+                || !generation.catalogIncarnation().equals(deployment.getCatalogIncarnationId())
+                || generation.catalogRevision() != deployment.getCatalogRevision()
+                || !name.equals(String.join(".", deployment.getCatalogName(), "__pangrova_materializations",
+                        generation.physicalTable()))) throw denied();
+        var metadataRef = generation.metadata().revision();
+        var scheme = metadataRef.provider().name().toLowerCase(java.util.Locale.ROOT);
+        var table = StorageObjectScope.canonical(scheme, root);
+        String uri = scheme + "://" + table.getRawAuthority() + "/" + metadataRef.objectKey();
+        StorageObjectScope.object(scheme, root + "/metadata", uri);
+        if (!metadataRef.matchesLocation(uri, metadataRef.sizeBytes())
+                || !Sha256Digests.sha256Hex(uri).equals(generation.metadataLocationSha256())) throw denied();
+        var evidence = IcebergNativeMembershipEvidence.fromAuthorizedSnapshot(source.membership(),
+                source.membershipSha256(), SOURCE, root, metadataRef, generation.nativeSnapshot());
+        var primary = new MetadataReceipt(uri, metadataRef, generation.metadata().contentSha256());
+        current.run();
+        var verified = verifyNativeMember(task, generation.tableUuid(), root, generation.nativeSnapshot(),
+                new SchemaTableName("__pangrova_materializations", generation.physicalTable()), primary, evidence, current, true);
+        var output = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getOutputHandle().getWriteColumnNamesList();
+        String fields = java.util.HexFormat.of().formatHex(source.fieldsSha256().toByteArray());
+        if (!MaterializationReaderTaskContract.rosterDigest(verified.fields()).equals(fields) || output.isEmpty()
+                || output.stream().distinct().count() != output.size()
+                || !verified.declaration().declaration().requireExactDeclaration().columns().containsAll(output)) throw denied();
+        current.run();
     }
 
     private record VerifiedNative(org.pangrova.connector.api.metadata.table.ConnectorReadSelection declaration,
@@ -327,15 +345,24 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
     private VerifiedNative verifyNativeMember(TaskRequest task,java.util.UUID uuid,String root,long snapshot,
             SchemaTableName name,MetadataReceipt primaryReceipt,IcebergNativeMembershipEvidence evidence,
             Runnable current,boolean completeRoster)throws IOException{
-        var split=task.getSplits(0);
-        var deployment=split.getCatalog();
+        return verifyNativeMember(task, uuid, root, snapshot, name, primaryReceipt, evidence, current, completeRoster, false);
+    }
+
+    private VerifiedNative verifyNativeMember(TaskRequest task, java.util.UUID uuid, String root, long snapshot,
+            SchemaTableName name, MetadataReceipt primaryReceipt, IcebergNativeMembershipEvidence evidence,
+            Runnable current, boolean completeRoster, boolean shufflePartition) throws IOException {
+        boolean empty = completeRoster && task.getSplitsCount() == 0;
+        var deployment = empty ? task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog()
+                : task.getSplits(0).getCatalog();
         var metadataRef=primaryReceipt.revision();
         var scheme=metadataRef.provider().name().toLowerCase(java.util.Locale.ROOT);
         var workflow = MetaCallDeadline.start(Instant.ofEpochMilli(task.getDeadlineEpochMs()), Duration.ofSeconds(5));
         Runnable guard = () -> { workflow.requireLive(); current.run(); };
         guard.run();
         try (var lease = catalogs.leaseControl(deployment, task.getSecurity(), java.util.Optional.empty())) {
-            var route = WorkerStorageRevisionScope.materializationReaderMetadata(split, lease.storageBinding(), primaryReceipt);
+            var route = empty
+                    ? WorkerStorageRevisionScope.materializationEmptyMetadata(root, lease.storageBinding(), primaryReceipt)
+                    : WorkerStorageRevisionScope.materializationReaderMetadata(task.getSplits(0), lease.storageBinding(), primaryReceipt);
             var cancellation = ManagedExecutorFactory.newSingleThreadScheduledExecutor("materialization-original-read");
             try (var providers = ObjectStoreProviders.openExplicit(route.profile())) {
                 var accessor = providers.accessor(route.profile());
@@ -365,7 +392,7 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
                     }
                 };
                 var selectedData=new java.util.ArrayList<MetadataReceipt>();
-                var actual=completeRoster?task.getSplitsList():java.util.List.of(split);
+                var actual=completeRoster || shufflePartition ? task.getSplitsList() : java.util.List.of(task.getSplits(0));
                 for(var member:actual){
                     var receipt=members.member(member.getOpaqueLocation());
                     if(!receipt.revision().equals(ExactSourceReadContract.require(member))
@@ -378,8 +405,15 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
                 var declarations = ServiceLoader.load(ManagedIcebergDeclaration.class).stream().limit(2).toList();
                 if (declarations.size() != 1) throw denied();
                 var sdk = declarations.get(0).get();
-                if(completeRoster)requirePartitionEvidence(actual,selectedData,sdk.nativeMaterializationPartitions(uuid,root,snapshot,primary,members));
-                var fields=completeRoster?sdk.verifyNativeReadRoster(uuid,root,snapshot,primary,members,selectedData)
+                if (completeRoster || shufflePartition) {
+                    var partitions = sdk.nativeMaterializationPartitions(uuid, root, snapshot, primary, members);
+                    requirePartitionEvidence(actual, selectedData, partitions);
+                    if (shufflePartition) {
+                        // All local files must belong to the SDK roster. Only this partition's files enter JNI.
+                        selectedData = new java.util.ArrayList<>(partitions.keySet());
+                    }
+                }
+                var fields=completeRoster || shufflePartition ? sdk.verifyNativeReadRoster(uuid,root,snapshot,primary,members,selectedData)
                         :sdk.verifyNativeReadMember(uuid,root,snapshot,primary,members,selectedData.get(0));
                 var declaration=sdk.bind(name,uuid,root,snapshot,fields,primary);
                 guard.run();

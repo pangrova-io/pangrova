@@ -306,15 +306,27 @@ impl OriginalQueryAdmission {
         Ok(())
     }
     pub fn evidence(&self) -> Result<OriginalSqlAdmissionEvidence<'_>, CodecError> {
-        let QueryOrigin::Session { id, revision } = self.origin else {
+        if !matches!(self.origin, QueryOrigin::Session { .. }) {
             return Err(CodecError::Kind);
-        };
+        }
+        self.issued_evidence()
+    }
+
+    pub fn subject_evidence(&self, subject: &super::subject::SourceSubjectAttestation)
+        -> Result<OriginalSqlAdmissionEvidence<'_>, CodecError> {
+        if self.origin != subject.origin() {
+            return Err(CodecError::Kind);
+        }
+        subject.commitment()?;
+        self.issued_evidence()
+    }
+
+    fn issued_evidence(&self) -> Result<OriginalSqlAdmissionEvidence<'_>, CodecError> {
         Ok(OriginalSqlAdmissionEvidence {
             query_operation_id: &self.query_operation_id,
             tenant: &self.owner.tenant,
             principal: &self.owner.principal,
-            session_id: id,
-            session_revision: revision,
+            origin: self.origin,
             admitted_at: self.admitted_at,
             expires_at: self.expires_at,
             original_query_admission_sha256: self.commitment()?,

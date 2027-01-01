@@ -89,6 +89,32 @@ final class SourceTaskIntentCodecTest {
     }
 
     @Test
+    void ordinaryAdmissionCanOnlyAttestAnExactRetainedFilePlan() {
+        var issuer = new SourceIssuerIntentCodec.Issuer(new SourceIssuerIntentCodec.Owner("tenant", "writer"),
+                "36".repeat(32), 7);
+        var query = new SourceIssuerIntentCodec.FreezeQuery(issuer, "query", new SourceIssuerIntentCodec.Ordinary(),
+                "12".repeat(32), List.of());
+        var start = Instant.ofEpochSecond(3);
+        var end = Instant.ofEpochSecond(40);
+        var authenticated = Instant.ofEpochSecond(2);
+        var admission = new SourceIssuerIntentCodec.FrozenAdmission(query, start, end,
+                SourceIssuerIntentCodec.admissionCommitment(query, start, end));
+        var file = new SourceTaskIntentCodec.Owner(OWNER.source(), OWNER.coordinator(), OWNER.principal(),
+                admission.admissionSha256(), OWNER.authorizationSha256(), OWNER.baseHeadRevision(), OWNER.baseVersion(),
+                OWNER.schemaSha256(), java.util.Optional.empty(), java.util.Optional.of("20".repeat(32)));
+        var plan = new SourceTaskIntentCodec.Plan(file, plan().logicalAllocationSha256(),
+                plan().exactWriteBinding(), List.of(new Partition(0, 0)));
+        var encoded = SourceIssuerIntentCodec.retainedFileSubject(issuer, admission, authenticated, DEADLINE, plan, DEADLINE);
+        assertThat(encoded.canonicalOriginalBody().size()).isEqualTo(679);
+        assertThat(SourceIssuerIntentCodec.subjectCommitment(encoded.canonicalOriginalBody().toByteArray()))
+                .isEqualTo("c48e513919faf699bf589ee20752bcd7bc7583e0df2b730ecc1e89cb8b9b6bf7");
+        assertThatThrownBy(() -> SourceIssuerIntentCodec.subject(issuer, admission, authenticated, DEADLINE,
+                plan.commitment(), DEADLINE)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SourceIssuerIntentCodec.retainedFileSubject(issuer, admission, authenticated,
+                DEADLINE, plan(), DEADLINE)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void filePlanBindsExactlyOneOriginalFileAndSingletonStage() {
         var original = plan();
         var file = new SourceTaskIntentCodec.Owner(OWNER.source(), OWNER.coordinator(), OWNER.principal(),

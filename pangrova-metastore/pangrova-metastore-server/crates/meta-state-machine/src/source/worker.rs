@@ -218,7 +218,7 @@ pub fn read_worker_execution_authority(
     else {
         return Ok(None);
     };
-    let Some(subject) = load_subject(&mut s, p.execution.as_bytes())? else {
+    let Some(subject) = load_task_subject(&mut s, p)? else {
         return Ok(None);
     };
     let issuer = subject.current(source_route, now)?;

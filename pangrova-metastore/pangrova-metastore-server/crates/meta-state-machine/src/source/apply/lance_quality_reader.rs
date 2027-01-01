@@ -4,6 +4,25 @@
 use super::*;
 use meta_protocol::{command::InstantValue, source::{lance::{self, quality_read::{self, Cell, Intent, Pin, Original}, Slot}, transport::SourceTransportActor}, task::window::QualityReadStage};
 
+/// Both families retain one owner/version pair. Only SQL-elected LIVE roots can
+/// issue a Blob scalar read; an arbitrary accepted object is never an ordinary root.
+fn quality_head(selected:&mut Selected<'_, '_>,current:&published::SourceHead,declaration:&lance::Declaration,
+    version:u64,now:InstantValue)->io::Result<Option<(published::SourceHead,Option<lance::PositiveBlobHead>)>>{
+    if current.accepted.is_none(){
+        return Ok(super::lance_declaration::scalar_read::committed(selected,current,declaration,version)?
+            .map(|head|(head,None)));
+    }
+    if current.ordinary.is_some() || !(1..=64).contains(&version)
+        || current.source!=declaration.source || current.schema_sha256!=declaration.schema_sha256
+        || !current.source.dataset_uri.starts_with("s3://"){return Ok(None);}
+    let Some(h)=super::lance_blob_reader::accepted(selected,current,version)? else{return Ok(None)};
+    let Some(root)=h.accepted.as_ref() else{return Ok(None)};
+    if h.source!=current.source || h.version!=version || h.head_revision!=version+1 || h.schema_sha256!=declaration.schema_sha256
+        || root.manifest.size_bytes>8*1024*1024 || h.rows==0{return Ok(None);}
+    let Some(origin)=super::lance_declaration::positive_blob::select(selected,&h,now)? else{return Ok(None)};
+    Ok(Some((h,Some(origin))))
+}
+
 fn observe(selected:&mut Selected<'_, '_>, i:&Intent, now:InstantValue)->io::Result<Option<Pin>>{
     let src=&i.source;let t=&src.table;let g=selected.generation;
     let Some(CatalogCell::Current(c))=selected.catalog(catalog::catalog_current_key(g,&t.catalog).map_err(err)?)? else{return Ok(None)};
@@ -21,7 +40,7 @@ fn observe(selected:&mut Selected<'_, '_>, i:&Intent, now:InstantValue)->io::Res
         || selected.source(claim.key(g).map_err(err)?)?!=Some(SourceCell::LanceDeclaration(Box::new(claim))){
         return Ok(None);
     }
-    let Some(head)=super::lance_declaration::scalar_read::committed(selected,&current,&decl,i.version)? else{return Ok(None)};
+    let Some((head,_))=quality_head(selected,&current,&decl,i.version,now)? else{return Ok(None)};
     let root=src.table_root_sha256().map_err(err)?;
     let target=meta_protocol::source::quality::QualityTarget{
         tenant:t.tenant.clone(),catalog:t.catalog.clone(),catalog_incarnation:src.deployment_incarnation.clone(),
@@ -141,11 +160,11 @@ pub(in crate::source) fn read(
     let Some(SourceCell::Head(current))=selected.source(published::source_head_key(g,src).map_err(err)?)? else{return Ok(None)};
     let Some(SourceCell::LanceDeclaration(row))=selected.source(lance::declaration_key(g,q.table_uuid).map_err(err)?)? else{return Ok(None)};
     let Slot::Document(d)=*row else{return Ok(None)};
-    let Some(head)=super::lance_declaration::scalar_read::committed(selected,&current,&d,i.version)? else{return Ok(None)};
+    let Some((head,positive_blob))=quality_head(selected,&current,&d,i.version,now)? else{return Ok(None)};
     if Original::selected(i,&d,&head).map_err(err)?!=pin.original || selected.exhausted{return Ok(None);}
     let Some(until)=auth.expires_at else{return Ok(None)};
     Ok(Some(lance::Observation{quality:Some(*digest),scalar:None,blob_audit:None,custody_counts:None,sql_release:None,
-        protected_policy:None,positive_blob:None,data:Vec::new(),valid_through:valid_through.min(until),declaration:d,head}))
+        protected_policy:None,positive_blob,data:Vec::new(),valid_through:valid_through.min(until),declaration:d,head}))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -170,11 +189,11 @@ fn preflight(selected:&mut Selected<'_, '_>,q:&lance::Query,seed:&quality_read::
     let Some(auth)=authorize(selected,&i,route,transport,now,provider)? else{return Ok(None)};
     let Some(SourceCell::LanceDeclaration(row))=selected.source(lance::declaration_key(g,seed.uuid).map_err(err)?)? else{return Ok(None)};
     let Slot::Document(d)=*row else{return Ok(None)};
-    let Some(head)=super::lance_declaration::scalar_read::committed(selected,&current,&d,version)? else{return Ok(None)};
+    let Some((head,positive_blob))=quality_head(selected,&current,&d,version,now)? else{return Ok(None)};
     let Some(until)=auth.expires_at else{return Ok(None)};
     if selected.exhausted{return Ok(None);}
     Ok(Some(lance::Observation{quality:None,scalar:None,blob_audit:None,custody_counts:None,sql_release:None,
-        protected_policy:None,positive_blob:None,data:Vec::new(),valid_through:valid_through.min(until),declaration:d,head}))
+        protected_policy:None,positive_blob,data:Vec::new(),valid_through:valid_through.min(until),declaration:d,head}))
 }
 
 /// Called only after the worker task has independently authenticated the borrowed
@@ -192,7 +211,12 @@ pub(in crate::source) fn worker(selected:&mut Selected<'_, '_>,task:&quality_rea
     let Some(SourceCell::Head(current))=selected.source(published::source_head_key(g,src).map_err(err)?)? else{return Ok(None)};
     let Some(SourceCell::LanceDeclaration(row))=selected.source(lance::declaration_key(g,src.table_uuid().map_err(err)?).map_err(err)?)? else{return Ok(None)};
     let Slot::Document(d)=*row else{return Ok(None)};
-    let Some(h)=super::lance_declaration::scalar_read::committed(selected,&current,&d,i.version)? else{return Ok(None)};
+    let Some((h,blob))=quality_head(selected,&current,&d,i.version,now)? else{return Ok(None)};
+    if blob.is_some() {
+        if Original::selected(i,&d,&h).map_err(err)?!=pin.original{return Ok(None);}
+        let Some(history)=super::protected_lance_task::blob_frames(selected,&h,now)? else{return Ok(None)};
+        return Ok(task.blob_worker(&h,&history).ok().filter(|_|!selected.exhausted));
+    }
     let Some(files)=super::lance_declaration::scalar_read::quality_members(selected,&pin,&d,&h)? else{return Ok(None)};
     if selected.exhausted{return Ok(None);}
     Ok(task.worker(&h,&files).ok())

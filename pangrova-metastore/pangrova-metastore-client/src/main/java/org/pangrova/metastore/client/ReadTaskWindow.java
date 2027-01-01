@@ -63,12 +63,13 @@ public final class ReadTaskWindow {
         private static final Source INSERT = new Source(null, "iceberg-insert-output/v1");
 
         private static final String MATERIALIZATION = "materialization-output/v1";
-        private static final ByteString DEPENDENCY = ByteString.copyFromUtf8("materialization-dependency/v2/");
+        private static final ByteString DEPENDENCY = TaskWindowCompletion.DEPENDENCY_PREFIX;
+        private static final ByteString EMPTY_DEPENDENCY = TaskWindowCompletion.EMPTY_DEPENDENCY_PREFIX;
         private static final ByteString DEPENDENCY_MAGIC = ByteString.copyFromUtf8("MDW1");
-        private static final ByteString INTERVAL=ByteString.copyFromUtf8("materialization-interval/v1/");
+        private static final ByteString INTERVAL = TaskWindowCompletion.INTERVAL_PREFIX;
         private static final ByteString INTERVAL_MAGIC=ByteString.copyFromUtf8("MIV1");
-        private static final ByteString NATIVE_FULL=ByteString.copyFromUtf8("materialization-native-full/v1/");
-        private static final ByteString EMPTY_FULL=ByteString.copyFromUtf8("materialization-empty-full/v1/");
+        private static final ByteString NATIVE_FULL = TaskWindowCompletion.NATIVE_FULL_PREFIX;
+        private static final ByteString EMPTY_FULL = TaskWindowCompletion.EMPTY_FULL_PREFIX;
         private static final ByteString NATIVE_FULL_MAGIC=ByteString.copyFromUtf8("MNF1");
         private static final ByteString EMPTY_FULL_MAGIC=ByteString.copyFromUtf8("MAE1");
 
@@ -269,19 +270,22 @@ public final class ReadTaskWindow {
 
         /** The source identity is fixed before signing. The reserved original dependency window
          * also carries the actual enrolled Coordinator signature, rather than just a generic seal. */
-        public static Source dependencyMaterialization(TaskRequest task, byte[] originalReaderDigest,
+        public static Source dependencyMaterialization(TaskRequest task, long snapshot, byte[] originalReaderDigest,
                 String reservation, String output, String authorization, long pin, long cut) {
-            org.pangrova.protocol.catalog.MaterializationTaskContract.dependencyPrefix(task);
+            org.pangrova.protocol.catalog.MaterializationTaskContract.dependencyPrefix(task, snapshot);
+            boolean empty = task.getSplitsCount() == 0;
             require(originalReaderDigest.length == 32 && cut > 0 && pin > cut, "Invalid original dependency reader");
             var writerBinding = sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
-                out.writeBytes("PANGROVA-META-DEPENDENCY-WRITER-BINDING-V17\0");
+                out.writeBytes(empty ? "PANGROVA-META-DEPENDENCY-EMPTY-WRITER-BINDING-V17\0"
+                        : "PANGROVA-META-DEPENDENCY-WRITER-BINDING-V17\0");
                 out.write(SourceCatalogIntentCodec.digestBytes(reservation));
                 out.write(SourceCatalogIntentCodec.digestBytes(output));
                 out.write(SourceCatalogIntentCodec.digestBytes(authorization));
                 out.writeLong(pin); out.writeLong(cut);
             })));
-            return new Source(task.getSplitsList(), DEPENDENCY.concat(ByteString.copyFrom(originalReaderDigest))
-                    .concat(writerBinding), ByteString.EMPTY);
+            var id = (empty ? EMPTY_DEPENDENCY : DEPENDENCY).concat(ByteString.copyFrom(originalReaderDigest))
+                    .concat(writerBinding);
+            return empty ? new Source(id) : new Source(task.getSplitsList(), id, ByteString.EMPTY);
         }
 
         public static Source intervalMaterialization(TaskRequest task,String preparation,String reservation,String output,
@@ -332,14 +336,15 @@ public final class ReadTaskWindow {
         }
 
         public boolean dependencyMaterialization() {
-            return window.startsWith(DEPENDENCY);
+            return window.startsWith(DEPENDENCY) || window.startsWith(EMPTY_DEPENDENCY);
         }
 
         public boolean intervalMaterialization(){return window.startsWith(INTERVAL);}
         private boolean nativeFull(){return window.startsWith(NATIVE_FULL);}
         private boolean emptyFull(){return window.startsWith(EMPTY_FULL);}
         public boolean originalMaterializationWriter(){return dependencyMaterialization()||intervalMaterialization()||nativeFull()||emptyFull();}
-        private ByteString originalPrefix(){return intervalMaterialization()?INTERVAL:nativeFull()?NATIVE_FULL:emptyFull()?EMPTY_FULL:DEPENDENCY;}
+        private ByteString originalPrefix(){return intervalMaterialization()?INTERVAL:nativeFull()?NATIVE_FULL:emptyFull()?EMPTY_FULL:
+                window.startsWith(EMPTY_DEPENDENCY)?EMPTY_DEPENDENCY:DEPENDENCY;}
 
         /** The signed exact original-purpose approval must precede external output custody. */
         public Source bindDependencyApproval(ByteString approval) {

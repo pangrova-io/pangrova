@@ -19,7 +19,7 @@ inline SqlReadPurpose sqlReadPurpose(const SqlFragment& f) {
       p!=!f.protected_lance_sql_pin().empty() || s!=!f.ordinary_lance_scalar_pin().empty() || q!=!f.lance_quality_pin().empty())
     throw std::invalid_argument("Incomplete or mixed private Lance task");
   const auto& pin=q?f.lance_quality_pin():s?f.ordinary_lance_scalar_pin():f.protected_lance_sql_pin();
-  if (pin.size()!=125 || (q? !pin.starts_with("LQN1") || pin[4]!=4 : s? !pin.starts_with("LSN1") || pin[4]!=3 :
+  if (pin.size()!=125 || (q? !pin.starts_with("LQN1") || (pin[4]!=4 && pin[4]!=5) : s? !pin.starts_with("LSN1") || pin[4]!=3 :
       !pin.starts_with("LPN1") || (pin[4]!=1 && pin[4]!=2)))
     throw std::invalid_argument("Wrong private Lance task purpose");
   return q?SqlReadPurpose::Quality:s?SqlReadPurpose::Ordinary:SqlReadPurpose::Protected;

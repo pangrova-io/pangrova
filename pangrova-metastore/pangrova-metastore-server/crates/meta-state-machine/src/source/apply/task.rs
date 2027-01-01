@@ -73,7 +73,7 @@ impl Transition<'_> {
             };
             // Foreground issuer selected from the original authenticated request;
             // bare Coordinator process role is insufficient for source admission.
-            let Some(subject) = load_subject(selected, p.execution.as_bytes())? else {
+            let Some(subject) = load_task_subject(selected, &p.authority)? else {
                 return Err(PlanError::Denied);
             };
             let issuer = subject.current(route, clock)?;
@@ -437,7 +437,7 @@ impl Transition<'_> {
             let Some(admission) = selected.admission(p.execution.as_bytes())? else {
                 return Err(PlanError::Denied);
             };
-            let Some(subject) = load_subject(selected, p.execution.as_bytes())? else {
+            let Some(subject) = load_task_subject(selected, p)? else {
                 return Err(PlanError::Denied);
             };
             let issuer = subject.current(route, clock)?;

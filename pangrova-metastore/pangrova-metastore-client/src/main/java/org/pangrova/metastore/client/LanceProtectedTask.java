@@ -62,20 +62,28 @@ public final class LanceProtectedTask {
                     if(!authorized(src,m,prefix+"data/") || !name.endsWith(".lance") || !names.add(name))throw invalid();files.add(m);}
             }else{
                 if(!manifest.revision().objectKey().equals(prefix+"_pangrova/prepared/"+pin.fingerprint()+".manifest"))throw invalid();
-                int count=in.readUnsignedShort();if(count<1||count>64||count!=pin.version())throw invalid();
-                var seen=new HashSet<String>();long bytes=0;
-                for(int version=1;version<=count;version++){
-                    var fp=readHash(in);var sha=readHash(in);var frame=ImmutableRootRefCodec.readObject(in);
-                    frame.requireLimit(400L<<10);bytes=Math.addExact(bytes,frame.revision().sizeBytes());
-                    if(!seen.add(fp) || bytes>(8L<<20) || frame.equals(manifest)
-                            || !frame.revision().objectKey().endsWith("/"+fp+"/"+frame.contentSha256()+".pb")
-                            || version==count && (!fp.equals(pin.fingerprint()) || !sha.equals(pin.manifest())))throw invalid();
-                    history.add(new OriginalFrame(version,fp,sha,frame));
-                }
+                history.addAll(originalHistory(in,pin.version(),pin.fingerprint(),pin.manifest(),manifest));
             }
             if(in.read()!=-1)throw invalid();return new Evidence(policy,manifest,files,history);
         }catch(IOException e){throw new IllegalArgumentException("Truncated protected Lance evidence",e);}
     }
+    /** The ordered candidate frame history is identical for both authenticated scalar read purposes. */
+    static List<OriginalFrame> originalHistory(DataInputStream in, long versionCount, String fingerprint,
+            String manifestSha, ObjectRef manifest) throws IOException {
+        var history=new java.util.ArrayList<OriginalFrame>();
+        int count=in.readUnsignedShort();if(count<1||count>64||count!=versionCount)throw invalid();
+        var seen=new HashSet<String>();long bytes=0;
+        for(int version=1;version<=count;version++){
+            var fp=readHash(in);var sha=readHash(in);var frame=ImmutableRootRefCodec.readObject(in);
+            frame.requireLimit(400L<<10);bytes=Math.addExact(bytes,frame.revision().sizeBytes());
+            if(!seen.add(fp) || bytes>(8L<<20) || frame.equals(manifest)
+                    || !frame.revision().objectKey().endsWith("/"+fp+"/"+frame.contentSha256()+".pb")
+                    || version==count && (!fp.equals(fingerprint) || !sha.equals(manifestSha)))throw invalid();
+            history.add(new OriginalFrame(version,fp,sha,frame));
+        }
+        return List.copyOf(history);
+    }
+
     private static void requirePlan(TaskRequest task,LanceProtectedRead.Signed policy,int mode,String source){
         var p=policy.policy();var f=p.fields().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(LanceProtectedRead.Field::name,LanceProtectedRead.Field::id));
         java.util.function.Function<LanceProtectedRead.BigintOperand,org.pangrova.protocol.catalog.ProtectedLancePlan.Operand> typed=o->new org.pangrova.protocol.catalog.ProtectedLancePlan.Operand(o.name(),o.fieldId(),o.constant());

@@ -5,45 +5,69 @@ use meta_protocol::source::{
     task::{OriginalTaskOwner, OriginalTaskSource},
 };
 impl Selected<'_, '_> {
+    /// The signed plan precedes the Worker selection. Reopen both the exact
+    /// retained source pin and the authorized target in this same view.
+    pub(in crate::source) fn permits_file_subject(
+        &mut self,
+        subject: &SourceSubjectAttestation,
+        route: &MetaScopeRoute,
+        now: meta_protocol::command::InstantValue,
+    ) -> io::Result<bool> {
+        let Some(plan) = subject.file_plan() else { return Ok(true) };
+        let OriginalTaskSource::LanceRetainedFile { target, .. } = &plan.source else {
+            return Ok(false);
+        };
+        let owner = published::DdlExecutionOwner {
+            execution_id: plan.execution.clone(),
+            owner_id: plan.owner.clone(),
+            owner_incarnation: plan.owner_incarnation.clone(),
+            fence: plan.fence,
+            coordinator_certificate_sha256: plan.coordinator_certificate_sha256,
+            coordinator_enrollment_revision: plan.coordinator_enrollment_revision,
+        };
+        let Some(live) = self.ddl_owner(&owner, route, now)? else { return Ok(false) };
+        // Issuance precedes task dispatch. Coordinator work is reserved exactly
+        // once later, after election, by the write quality gate.
+        if live.anchor.query_tenant.as_deref() != Some(subject.tenant.as_str())
+            || live.anchor.quality_parent.is_some()
+            || live.anchor.coordinator_work.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(acl) = load_acl(self, &subject.tenant, &subject.principal)? else {
+            return Ok(false);
+        };
+        if acl.view(&acl.refs()).require_insert(&subject.principal, &target.table).is_err() {
+            return Ok(false);
+        }
+        let key = catalog::catalog_current_key(self.generation, &target.table.catalog).map_err(err)?;
+        let Some(CatalogCell::Current(catalog)) = self.catalog(key)? else { return Ok(false) };
+        if catalog.require_lance_source(&target.table, &target.deployment_incarnation,
+                target.deployment_revision, &target.dataset_uri).is_err() {
+            return Ok(false);
+        }
+        let key = published::source_head_key(self.generation, target).map_err(err)?;
+        let Some(SourceCell::Head(head)) = self.source(key)? else { return Ok(false) };
+        self.original_retained_task(&plan.authority, &head, now)
+    }
+
     /// The first signature is for the original immutable source plan, before the final SQL fingerprint
     /// exists. A quality request may use it only *after* the genuine Worker cohort elected that exact
     /// fingerprint. This grants no ability to mint a second statement or bypass a measured rule.
     pub(in crate::source) fn blob_plan_quality(
         &mut self,
         q: &meta_protocol::source::quality::WriteQualityQuery,
-        subject: meta_protocol::index::Hash,
+        subject: &SourceSubjectAttestation,
         now: meta_protocol::command::InstantValue,
     ) -> io::Result<bool> {
         let g = self.generation;
         let id = &q.owner.execution_id;
-        let target = &q.scope.target;
         let Some(SourceCell::TaskPlan(plan)) =
             self.source(published::original_task_plan_key(g, id).map_err(err)?)?
         else {
             return Ok(false);
         };
-        let Ok(source) = plan.source.lance() else {
-            return Ok(false);
-        };
-        if plan.commitment().map_err(err)? != subject
-            || plan.execution != *id
-            || plan.principal != q.scope.principal
-            || plan.owner != q.owner.owner_id
-            || plan.owner_incarnation != q.owner.owner_incarnation
-            || plan.fence != q.owner.fence
-            || plan.coordinator_certificate_sha256 != q.owner.coordinator_certificate_sha256
-            || plan.coordinator_enrollment_revision != q.owner.coordinator_enrollment_revision
-            || source.table.tenant != target.tenant
-            || source.table.catalog != target.catalog
-            || source.table.schema != target.schema
-            || source.table.table != target.table
-            || source.deployment_incarnation != target.catalog_incarnation
-            || source.deployment_revision != q.scope.catalog_revision
-            || source.table_uuid().map_err(err)? != target.table_uuid
-            || plan.base_head_revision != q.expected_head_revision
-        {
-            return Ok(false);
-        }
+        let Ok(source) = plan.source.lance() else { return Ok(false) };
         let Some(SourceCell::Head(head)) =
             self.source(published::source_head_key(g, source).map_err(err)?)?
         else {
@@ -54,7 +78,7 @@ impl Selected<'_, '_> {
         else {
             return Ok(false);
         };
-        if j.fingerprint != q.commit_fingerprint
+        if !crate::source::quality::matches_blob_plan(q, subject, &plan, &j)?
             || j.state != published::WriteState::Pending
             || plan.require_head(&head).is_err()
         {

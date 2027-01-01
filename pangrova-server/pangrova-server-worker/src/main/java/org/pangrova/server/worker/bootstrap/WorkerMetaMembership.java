@@ -200,7 +200,6 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
         var seal=org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(task);
         var lease=membership.currentReadyLease();var selected=verifyLanceQuality(seal,approval);
         var raw=selected.lanceQuality().orElseThrow();selected.requireFresh();
-        var original=org.pangrova.metastore.client.LanceQualityTask.evidence(task,approval,raw);
         Runnable live=()->{
             membership.requireSameMembership(lease);
             if(task.getDeadlineEpochMs()<=System.currentTimeMillis())throw new SecurityException("Protected SQL task expired");
@@ -209,21 +208,41 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
                 throw new SecurityException("Original protected task, policy or source was replaced");
         };
         live.run();
-        String prefix=java.net.URI.create(task.getSplits(0).getOpaqueLocation()).getRawPath().substring(1)+"/";
-        java.util.function.Function<org.pangrova.metastore.api.ImmutableRootRef.ObjectRef,org.pangrova.protocol.v2.LanceReadObjectReceipt> toReceipt=ref->{
-            String key=ref.revision().objectKey();
-            if(!key.startsWith(prefix))throw new SecurityException("Different original physical namespace");
-            return org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder().setRelativePath(key.substring(prefix.length()))
-                    .setRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(ref.revision()))
-                    .setContentSha256(org.pangrova.protocol.v2.Checksum.newBuilder().setAlgorithm(
-                            org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256).setDigest(ByteString.copyFrom(
-                                java.util.HexFormat.of().parseHex(ref.contentSha256())))).build();
-        };
+        var pin = org.pangrova.protocol.catalog.LanceQualityPin.decode(
+                task.getSplits(0).getFileDetail().getScanPartition().getLanceQualityPin());
+        var original = readLanceFrames(pin.blob(), live, frames ->
+                org.pangrova.metastore.client.LanceQualityTask.evidence(task, approval, raw, frames, live));
+        String prefix = java.net.URI.create(task.getSplits(0).getOpaqueLocation()).getRawPath().substring(1) + "/";
+        var binding = new LanceReadBinding(seal, approval, original.generation(),
+                ByteString.copyFrom(java.util.HexFormat.of().parseHex(original.scope())), original.projected(),
+                ProtocolChecksums.sha256(raw).getDigest(),
+                lanceReceipt(prefix, original.manifest().revision(), original.manifest().contentSha256()),
+                original.data().stream().map(f -> lanceReceipt(prefix, f.revision(), f.contentSha256())).toList());
         live.run();
-        return new org.pangrova.worker.task.admission.LanceQualityOriginal(original.generation(),ByteString.copyFrom(
-                java.util.HexFormat.of().parseHex(original.scope())),original.projected(),
-                org.pangrova.protocol.checksum.ProtocolChecksums.sha256(raw).getDigest(),toReceipt.apply(original.manifest()),
-                original.data().stream().map(toReceipt).toList(),live);
+        return new org.pangrova.worker.task.admission.LanceQualityOriginal(binding, live);
+    }
+
+    @FunctionalInterface
+    private interface FrameSelection<T> {
+        T select(org.pangrova.metastore.client.LanceProtectedScalarSource.ExactFrameReader reader)
+                throws java.io.IOException;
+    }
+
+    private <T> T readLanceFrames(boolean blob, Runnable live, FrameSelection<T> selection) {
+        try {
+            if (!blob) return selection.select(ref -> {
+                throw new SecurityException("Ordinary Lance tasks cannot open Blob history");
+            });
+            if (originalFrameLocation == null) throw new SecurityException("Missing original source frame provider");
+            live.run();
+            try (var stores = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover()) {
+                var accessor = stores.accessor(originalFrameLocation.profile());
+                return selection.select(ref -> org.pangrova.filesystem.api.object.ExactObjectRangeTransfer.readVerified(
+                        accessor, originalFrameLocation, ref.revision(), ref.contentSha256(), 400L << 10, live));
+            }
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException("Cannot authenticate original Lance source frames", failure);
+        }
     }
 
     @Override
@@ -317,20 +336,9 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
                 throw new SecurityException("Original protected task, policy or source was replaced");
         };
         var source=original.policy().policy().source();
-        java.util.List<org.pangrova.metastore.api.ImmutableRootRef.ObjectRef> members;
-        try {
-            if(original.history().isEmpty()){
-                live.run();members=original.data();
-            }else{
-                if(originalFrameLocation==null)throw new SecurityException("Original source frame provider is not installed");
-                try(var stores=org.pangrova.worker.file.ObjectStoreAccessorFactory.discover()){
-                    var accessor=stores.accessor(originalFrameLocation.profile());
-                    members=org.pangrova.metastore.client.LanceProtectedScalarSource.selected(task,approval,raw,
-                            ref->org.pangrova.filesystem.api.object.ExactObjectRangeTransfer.readVerified(accessor,
-                                    originalFrameLocation,ref.revision(),ref.contentSha256(),400L<<10,live),live);
-                }
-            }
-        }catch(java.io.IOException failed){throw new java.io.UncheckedIOException("Cannot authenticate original protected source frames",failed);}
+        live.run();
+        var members = original.history().isEmpty() ? original.data() : readLanceFrames(true, live, frames ->
+                org.pangrova.metastore.client.LanceProtectedScalarSource.selected(task, approval, raw, frames, live));
         String prefix = java.net.URI.create(source.datasetUri()).getRawPath().substring(1) + "/";
         var policy = original.policy().policy();
         var fields = policy.fields().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
@@ -465,7 +473,8 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
             return new TaskAdmissionProof(selected.originalControlEpoch(), selected.expiresAt(), selected.writeHead(),
                     selected.materializationReader().map(original -> new TaskAdmissionProof.MaterializationReaderEvidence(
                             original.canonicalMembership(), original.canonicalGeneration())),
-                    selected.materializationEmptyDeclaration(),selected.materializationNativeInput(),selected.protectedLanceInput(),selected.ordinaryScalarInput(),selected.lanceQualityInput());
+                    selected.materializationEmptyDeclaration(),selected.materializationNativeInput(),selected.protectedLanceInput(),selected.ordinaryScalarInput(),selected.lanceQualityInput(),
+                    selected.shuffleIcebergNativeInput());
         } catch (io.grpc.StatusRuntimeException failure) {
             throw authorityFailure(failure);
         } catch (IllegalStateException unavailable) {

@@ -150,14 +150,12 @@ pub(super) async fn resolve(
 
     use meta_protocol::source::task::OriginalTaskEvidence;
     use prost::Message;
+    if request.original.is_some() && request.encoded_len() > super::transport::SOURCE_REQUEST_BYTES {
+        return Err(Status::resource_exhausted("source authority status input bound"));
+    }
     let absolute = time(required(request.status_deadline, "independent source status deadline")?)?;
     let (ordinary, task) = match (request.original, request.registration, request.finish) {
-        (Some(value), None, None) => {
-            if value.encoded_len() > super::transport::SOURCE_REQUEST_BYTES {
-                return Err(Status::resource_exhausted("source authority status input bound"));
-            }
-            (Some(decode(value)?), None)
-        }
+        (Some(value), None, None) => (Some(decode(value)?), None),
         (None, Some(value), None) => {
             let (route, end, original) = super::task::decode_registration(value)?;
             let id = original.operation_id.clone();

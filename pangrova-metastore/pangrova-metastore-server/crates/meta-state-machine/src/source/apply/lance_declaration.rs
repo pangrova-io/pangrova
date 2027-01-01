@@ -20,15 +20,46 @@ use meta_protocol::{
     source::lance::{self, Command, Declaration, Observation, Query, Slot},
 };
 
-pub(super) struct Initial<'a>(pub(super) &'a Declaration);
+/// A never-published table owns one name, a stable declaration, an exclusive root
+/// and its inventory counter. Retirement keeps the latter three for historical tasks.
+pub(super) struct Initial<'a> {
+    declaration: &'a Declaration,
+    coverage: lance::retention::Coverage,
+    retired: bool,
+}
+
+impl<'a> Initial<'a> {
+    pub(super) fn new(declaration: &'a Declaration, revision: u64) -> io::Result<Self> {
+        let coverage = lance::retention::Coverage::at_creation(declaration, revision).map_err(err)?;
+        Ok(Self { declaration, coverage, retired: false })
+    }
+
+    pub(super) fn retired(&self) -> Self {
+        Self { declaration: self.declaration, coverage: self.coverage.clone(), retired: true }
+    }
+}
+
 impl crate::source::table::LogicalRow for Initial<'_> {
     type Cell = SourceCell;
     fn records(&self) -> Vec<SourceCell> {
-        vec![
-            SourceCell::Head(self.0.initial()),
-            SourceCell::LanceDeclaration(Box::new(Slot::Document(self.0.clone()))),
-            SourceCell::LanceDeclaration(Box::new(Slot::Physical(self.0.source.clone()))),
-        ]
+        let declaration = self.declaration;
+        let slot = if self.retired {
+            Slot::RetiredEmpty {
+                original: declaration.clone(),
+                created: self.coverage.declared_revision,
+            }
+        } else {
+            Slot::Document(declaration.clone())
+        };
+        let mut cells = vec![
+            SourceCell::LanceDeclaration(Box::new(slot)),
+            SourceCell::LanceDeclaration(Box::new(Slot::Physical(declaration.source.clone()))),
+            SourceCell::BlobRetentionCoverage(self.coverage.clone()),
+        ];
+        if !self.retired {
+            cells.push(SourceCell::Head(declaration.initial()));
+        }
+        cells
     }
 }
 
@@ -78,18 +109,9 @@ impl Transition<'_> {
             return Ok(replay);
         }
         let mut changes = self.lance_parent(selected, intent)?;
-        // Establish inventory completeness only at a new physical declaration. No backfill from history.
-        let coverage = lance::retention::Coverage::at_creation(&intent.declaration, self.applied.index).map_err(err)?;
-        let key = coverage.key(selected.generation).map_err(err)?;
-        if selected.source(key)?.is_some() || selected.exhausted { return Err(PlanError::Denied); }
-        changes.extend(source_rows(selected.generation, self.applied.index,
-            vec![SourceCell::BlobRetentionCoverage(coverage)])?);
+        let initial = Initial::new(&intent.declaration, self.applied.index)?;
         changes.extend(selected
-            .plan_row(
-                None,
-                Some(&Initial(&intent.declaration)),
-                self.applied.index,
-            )?
+            .plan_row(None, Some(&initial), self.applied.index)?
             .ok_or(PlanError::Rejected(SourceAuthorityRejection::Conflict))?);
         Ok(Mutation {
             changes,

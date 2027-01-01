@@ -194,6 +194,12 @@ fn only_the_original_exchange_consumer_can_request_a_successor_check() {
         roster_sha256: [5; 32],
         data_sha256: [6; 32],
     }));
+    let native = ReadTaskApproval { shuffle_native: true, ..approval.clone() };
+    assert!(native.exchange_successor(&next, &accepted).is_some());
+    assert!(ReadTaskApproval { materialization_native: true, ..native.clone() }
+        .exchange_successor(&next, &accepted).is_none());
+    assert!(ReadTaskApproval { remote_shuffle: Some(([0; 8], 9001, false)), ..native }
+        .exchange_successor(&next, &accepted).is_none());
     let successor = approval.exchange_successor(&next, &accepted).unwrap();
     assert_eq!(successor.owner_id, next.owner_id);
     assert_eq!(successor.coordinator_certificate_sha256, [31; 32]);
@@ -494,8 +500,7 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
         query_operation_id: task.execution.as_bytes().to_vec(),
         tenant: "tenant".into(),
         principal: "reader".into(),
-        session_id: [20; 16],
-        session_revision: 0,
+        authority: meta_protocol::source::subject::SubjectAuthority::Session { id: [20; 16], revision: 0 },
         original_query_admission_sha256: [21; 32],
         authenticated_at: at(1),
         admitted_at: at(2),

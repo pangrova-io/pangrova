@@ -81,6 +81,7 @@ public final class WorkerExecutionAuthorityClient {
         private final ByteString lanceQuality;
         private final ByteString materializationEmptyDeclaration;
         private final ByteString materializationNativeInput;
+        private final ByteString shuffleIcebergNativeInput;
 
         private SelectedTask(
                 MetaRoute sourceRoute,
@@ -89,7 +90,9 @@ public final class WorkerExecutionAuthorityClient {
                 Instant expiresAt,
                 MetaCallDeadline originalProof,
                 IcebergWriteTaskContract.Head writeHead, MaterializationReaderEvidence materializationReader, ByteString originalFramePolicy,
-                ByteString materializationEmptyDeclaration,ByteString materializationNativeInput,ByteString protectedLance,ByteString ordinaryScalar,ByteString lanceQuality) {
+                ByteString materializationEmptyDeclaration,ByteString materializationNativeInput,ByteString protectedLance,ByteString ordinaryScalar,ByteString lanceQuality,
+                ByteString shuffleIcebergNativeInput) {
+            this.shuffleIcebergNativeInput = shuffleIcebergNativeInput;
             this.ordinaryScalar=ordinaryScalar;
             this.lanceQuality=lanceQuality;
             this.protectedLance=protectedLance;
@@ -122,6 +125,10 @@ public final class WorkerExecutionAuthorityClient {
         public java.util.Optional<ByteString> materializationEmptyDeclaration() {
             return materializationEmptyDeclaration.isEmpty()?java.util.Optional.empty()
                     :java.util.Optional.of(materializationEmptyDeclaration);
+        }
+
+        public java.util.Optional<ByteString> shuffleIcebergNativeInput() {
+            return shuffleIcebergNativeInput.isEmpty() ? java.util.Optional.empty() : java.util.Optional.of(shuffleIcebergNativeInput);
         }
 
         public java.util.Optional<ByteString> materializationNativeInput(){
@@ -210,6 +217,7 @@ public final class WorkerExecutionAuthorityClient {
         boolean cdc = approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX);
         boolean event = approval.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX);
         boolean remote = approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX);
+        boolean nativeShuffle = org.pangrova.protocol.catalog.RemoteShuffleAdmission.nativeInput(approval);
         boolean ordinary = approval.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX);
         int limit = write || paimon || refresh || event || ordinary || cdc
                 ? SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES : SubmitTaskRequest.MAX_READ_APPROVAL_BYTES;
@@ -299,7 +307,7 @@ public final class WorkerExecutionAuthorityClient {
         var response =
                 ClientCalls.blockingUnaryCall(
                         channel,
-                        reader || empty || nativeInput || protectedLance || scalar || lanceQuality ? READ_MRD : READ,
+                        reader || empty || nativeInput || nativeShuffle || protectedLance || scalar || lanceQuality ? READ_MRD : READ,
                         CallOptions.DEFAULT.withDeadlineAfter(
                                 workflow.remainingNanos(), TimeUnit.NANOSECONDS),
                         original);
@@ -413,6 +421,9 @@ public final class WorkerExecutionAuthorityClient {
                 || policy.equals(ByteString.copyFrom(new byte[32])))) throw denied();
         var emptyDeclaration=v.getMaterializationEmptyDeclaration();
         if (empty!=!emptyDeclaration.isEmpty() || emptyDeclaration.size()>64*1024) throw denied();
+        var shuffleInput = v.getShuffleIcebergNativeInput();
+        if (nativeShuffle != !shuffleInput.isEmpty() || shuffleInput.size() > 64 * 1024
+                || nativeShuffle && (!remote || nativeInput)) throw denied();
         var nativeEvidence=v.getMaterializationNativeInput();
         if(nativeInput!=!nativeEvidence.isEmpty()||nativeEvidence.size()>64*1024)throw denied();
         if (sealOnly) {
@@ -420,7 +431,7 @@ public final class WorkerExecutionAuthorityClient {
             return java.util.Optional.empty();
         }
         return java.util.Optional.of(new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow,
-                head, materializationReader, policy,emptyDeclaration,nativeEvidence,protectedInput,scalarInput,qualityInput));
+                head, materializationReader, policy,emptyDeclaration,nativeEvidence,protectedInput,scalarInput,qualityInput,shuffleInput));
     }
 
     private MetaRoute selected(ReadRoute actual, ByteString scope) {

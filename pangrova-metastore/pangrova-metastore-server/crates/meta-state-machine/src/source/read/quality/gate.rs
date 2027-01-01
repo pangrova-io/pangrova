@@ -79,9 +79,9 @@ impl Selected<'_, '_> {
         provider: &rustls::crypto::CryptoProvider,
     ) -> io::Result<Option<QualityRead>> {
         let owner = &query.owner;
-        let Ok(digest) = query.statement_sha256() else {
+        if query.statement_sha256().is_err() {
             return Ok(None);
-        };
+        }
         use crate::source::apply::stage_import::{self, Writer};
         if let Writer::Child(until) = stage_import::writer(self, target, query, now, provider)? {
             let Some(until) = until else { return Ok(None) };
@@ -117,18 +117,15 @@ impl Selected<'_, '_> {
         }
         let scope = &query.scope;
         let expires = if let Some(subject) = self.subject(owner.execution_id.as_bytes())? {
-            if subject.statement_sha256 != digest && !self.blob_plan_quality(query,subject.statement_sha256,now)?
-                || subject.tenant != scope.target.tenant
+            if subject.tenant != scope.target.tenant
                 || subject.principal != scope.principal
             {
                 return Ok(None);
             }
-            let Some(until) = statement::authorize(
+            let Some(until) = statement::authorize_writer(
                 self,
-                owner,
-                query.acceptance_sha256,
+                query,
                 subject,
-                scope.authorization_revision,
                 target,
                 now,
                 provider,

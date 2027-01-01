@@ -34,11 +34,12 @@ class MetaStreamWatermarksTest {
         var snapshot = MetaStreamCheckpoints.snapshot(due).orElseThrow();
         assertThat(snapshot.state()).isEqualTo(CdcWatermarkState.ACTIVE);
         var state = state(due);
+        var key = MetaStreamWatermarks.projectionKey(due, state, snapshot);
         var store = new CommittedWatermarkProjection();
         var watermarks = new MetaStreamWatermarks(store);
 
         assertThat(watermarks.consume(due, state, snapshot, () -> {})).contains(snapshot);
-        assertThat(store.load(TABLE)).contains(FRONTIER);
+        assertThat(store.load(key)).contains(FRONTIER);
         assertThat(watermarks.consume(due, state, snapshot, () -> {})).isEmpty();
 
         // A later progress revision that does not advance the frontier is not scheduled again.
@@ -50,13 +51,35 @@ class MetaStreamWatermarksTest {
         var next = watermarked(original, advanced, false, 4);
         var nextSnapshot = MetaStreamCheckpoints.snapshot(next).orElseThrow();
         assertThat(watermarks.consume(next, state, nextSnapshot, () -> {})).contains(nextSnapshot);
-        assertThat(store.load(TABLE)).contains(advanced);
+        assertThat(store.load(key)).contains(advanced);
         assertThat(watermarks.consume(next, state, nextSnapshot, () -> {})).isEmpty();
 
         // A restarted maintenance owner rebuilds the same projection from the committed snapshot once.
         var restarted = new MetaStreamWatermarks(new CommittedWatermarkProjection());
         assertThat(restarted.consume(next, state, nextSnapshot, () -> {})).contains(nextSnapshot);
         assertThat(restarted.consume(next, state, nextSnapshot, () -> {})).isEmpty();
+    }
+
+    @Test
+    void equallyNamedTargetsDoNotShareAFrontierAcrossTenantsOrReplacementCheckpoints() {
+        var original = MetaCdcHistoryTest.definition(MetaCdcHistoryTest.receipts(2, 2));
+        var due = watermarked(original, FRONTIER, false, 2);
+        var earlier = watermarked(original, FRONTIER.minusSeconds(60), false, 3);
+        var snapshot = MetaStreamCheckpoints.snapshot(due).orElseThrow();
+        var previous = MetaStreamCheckpoints.snapshot(earlier).orElseThrow();
+        var store = new CommittedWatermarkProjection();
+        var watermarks = new MetaStreamWatermarks(store);
+        assertThat(watermarks.consume(due, state(due), snapshot, () -> {})).contains(snapshot);
+        assertThat(watermarks.consume(earlier, state(earlier), previous, () -> {})).isEmpty();
+        assertThat(watermarks.consume(earlier, state(earlier, "other"), previous, () -> {})).contains(previous);
+        var replaced = new Definition(earlier.name(), UUID.randomUUID(), earlier.epoch(), false, earlier.table(),
+                earlier.original(), earlier.digest(), earlier.created(), earlier.updated(), earlier.enrollment(),
+                earlier.progress());
+        assertThat(watermarks.consume(replaced, state(replaced), previous, () -> {})).contains(previous);
+        assertThatThrownBy(() -> watermarks.consume(earlier, state(earlier), snapshot, () -> {}))
+                .isInstanceOf(SecurityException.class);
+        watermarks.reset();
+        assertThat(watermarks.consume(due, state(due), snapshot, () -> {})).contains(snapshot);
     }
 
     @Test
@@ -67,14 +90,16 @@ class MetaStreamWatermarksTest {
         var watermarks = new MetaStreamWatermarks(store);
         assertThat(watermarks.consume(blocked, state(blocked),
                 MetaStreamCheckpoints.snapshot(blocked).orElseThrow(), () -> {})).isEmpty();
-        assertThat(store.load(TABLE)).isEmpty();
+        var key = MetaStreamWatermarks.projectionKey(blocked, state(blocked),
+                MetaStreamCheckpoints.snapshot(blocked).orElseThrow());
+        assertThat(store.load(key)).isEmpty();
 
         var due = watermarked(original, FRONTIER, false, 2);
         assertThatThrownBy(() -> watermarks.consume(due, state(due),
                 MetaStreamCheckpoints.snapshot(due).orElseThrow(), () -> {
                     throw new AccessDeniedException("revoked");
                 })).isInstanceOf(AccessDeniedException.class);
-        assertThat(store.load(TABLE)).isEmpty();
+        assertThat(store.load(key)).isEmpty();
         assertThat(watermarks.consume(due, state(due),
                 MetaStreamCheckpoints.snapshot(due).orElseThrow(), () -> {})).isPresent();
     }
@@ -90,7 +115,7 @@ class MetaStreamWatermarksTest {
         var watermarks = new MetaStreamWatermarks(store);
         assertThatThrownBy(() -> watermarks.consume(due, state(replaced), snapshot, () -> {}))
                 .isInstanceOf(SecurityException.class);
-        assertThat(store.load(TABLE)).isEmpty();
+        assertThat(store.load(MetaStreamWatermarks.projectionKey(due, state(due), snapshot))).isEmpty();
     }
 
     private static Definition watermarked(Definition original, Instant frontier, boolean blocked, long applied) {
@@ -104,7 +129,7 @@ class MetaStreamWatermarksTest {
         var progress = StreamCommitProgress.newBuilder(previous).setAppliedRevision(applied)
                 .setBlocked(blocked).setFrontier(MetaWireCodec.encodeInstant(frontier))
                 .clearPoints().addPoints(StreamPartitionProgress.newBuilder(point)
-                        .setMaximum(MetaWireCodec.encodeInstant(frontier.plusSeconds(60))).build())
+                        .setMaximum(MetaWireCodec.encodeInstant(frontier.plusSeconds(5))).build())
                 .build();
         return new Definition(original.name(), original.checkpoint(), original.epoch(), original.suspended(),
                 original.table(), original.original(), original.digest(), original.created(), original.updated(),
@@ -112,7 +137,11 @@ class MetaStreamWatermarksTest {
     }
 
     private static StreamState state(Definition definition) {
-        return StreamState.builder().streamName(definition.name()).tenantId("tenant")
+        return state(definition, "tenant");
+    }
+
+    private static StreamState state(Definition definition, String tenant) {
+        return StreamState.builder().streamName(definition.name()).tenantId(tenant)
                 .checkpointId("stream:" + definition.checkpoint()).lifecycleState(StreamLifecycleState.RUNNING)
                 .targetTable(TABLE).sourceProvider("kafka").sourceFormat("debezium-json")
                 .sourceProperties(Map.of()).streamProperties(Map.of()).creatorIdentity("alice")

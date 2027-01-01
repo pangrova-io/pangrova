@@ -123,19 +123,10 @@ pub fn read_quality_result(
                         None
                     });
                 };
-                let statement = match &request.write_gate {
-                    Some(gate) => gate.selection(request).statement_sha256(),
-                    None => event
-                        .intent(QualityResultAction::Reserve)
-                        .statement_sha256(),
-                }
-                .map_err(err)?;
-                if subject.principal != request.principal
-                    || subject.tenant != request.target.tenant
-                    || subject.query_operation_id != query.execution_id.as_bytes()
-                    || statement != subject.statement_sha256
-                {
-                    return Ok(None);
+                if !crate::source::quality::original_result_subject(
+                    &event, &subject, generation, applied.index, |key| selected.get(key),
+                )? {
+                    return Ok(if selected.exhausted { unavailable() } else { None });
                 }
             }
             let Some(policy) = selected.source_policy()? else {

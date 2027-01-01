@@ -165,7 +165,7 @@ pub fn qualify_source_transport(
         else {
             no!()
         };
-        let Some(o) = load_subject(s, p.execution.as_bytes())? else {
+        let Some(o) = load_task_subject(s, p)? else {
             no!()
         };
         let Some(authorization) = authorization.with_subject(&o.current(target, now)?, &o.subject)
@@ -423,6 +423,9 @@ pub fn qualify_source_transport(
             SourceAuthorization { expires_at: None }
         }
         SourceIntent::AttestSubject(i) => {
+            if !selected.permits_file_subject(i, target, now)? {
+                no!()
+            }
             let Some(admission) = selected.admission(&i.query_operation_id)? else {
                 no!()
             };
@@ -436,7 +439,7 @@ pub fn qualify_source_transport(
                 root_route: &root,
                 enrollment: &enrollment,
                 enrollment_revision,
-                original_admission: match admission.evidence() {
+                original_admission: match admission.subject_evidence(i) {
                     Ok(v) => v,
                     Err(_) => no!(),
                 },
@@ -1138,7 +1141,7 @@ pub fn prepare_original_task_selection(
     let Some(admission) = selected.admission(request.execution_id.as_bytes())? else {
         no!()
     };
-    let Some(subject) = load_subject(&mut selected, request.execution_id.as_bytes())? else {
+    let Some(subject) = load_issued_subject(&mut selected, request.execution_id.as_bytes())? else {
         no!()
     };
     let issuer = subject.current(route, now)?;
@@ -1284,6 +1287,7 @@ pub fn prepare_original_task_selection(
         partitions: request.partitions.clone(),
     };
     // Native foreground writes from managed declared Blob sources use one original issuer statement.
+    if subject.subject.file_plan().is_some_and(|bound| bound != &plan) {no!();}
     if (head.version==0 || selected.positive_sql_blob(&head,now)?)
         && subject.subject.statement_sha256!=plan.commitment().map_err(err)? {no!();}
     let current = CurrentSourceTask {

@@ -450,7 +450,7 @@ async fn open_partition(task: &LanceCSelectedReadTask, selected: Selection, prov
         task.decoded_bytes, partition_id, physical_rows).await.map_err(|error| error.to_string())?;
     let columns = projection.iter().map(String::as_str).collect::<Vec<_>>();
     let private_sql=primitive_scalar || protected_fields.is_some();
-    if primitive_scalar { reader.require_ordinary_scalar_fields(&columns).map_err(|e|e.to_string())?; }
+    if primitive_scalar { reader.require_ordinary_scalar_fields(&columns, typed_extent).map_err(|e|e.to_string())?; }
     if let Some(fields)=protected_fields.as_deref(){
         reader.require_protected_original_fields(fields,typed_extent).map_err(|e|e.to_string())?;
     }

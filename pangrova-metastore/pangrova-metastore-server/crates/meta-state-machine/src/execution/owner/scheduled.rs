@@ -111,6 +111,36 @@ pub(super) fn stage(
         else {
             continue;
         };
+        let retire_cdc = candidate.retire_cdc;
+        if retire_cdc {
+            let slots = super::super::tenant::SelectedSlots {
+                view,
+                generation: g,
+                previous: before,
+                capacity,
+                budget,
+            };
+            if anchor.quality_parent.is_some()
+                || anchor.shuffle_sealed
+                || !slots.no_quality_child(id, Some(batch))?
+                || !crate::source::maintenance::permits_retirement(
+                    view,
+                    g,
+                    before.index,
+                    id,
+                    Some(batch),
+                )?
+                || !crate::source::shuffle_readers_clear(view, g, before, &anchor.anchor)?
+            {
+                // Do not install a closure without the matching retirement.
+                return Ok(TypedResponse::ScheduledQualityScan {
+                    operation_id: op.clone(),
+                    intent_sha256: digest,
+                    applied_revision: applied.index,
+                    next,
+                });
+            }
+        }
         let proof = windows(
             view,
             g,
@@ -169,7 +199,7 @@ pub(super) fn stage(
             observed_at: now,
             applied,
         };
-        let pair = candidate.close(g, view, proof, budget, rb, batch)?;
+        let mut pair = candidate.close(g, view, proof, budget, rb, batch)?;
         let receipt = ExecutionOwnerReceipt {
             operation_id: op.clone(),
             intent_sha256: digest,
@@ -204,6 +234,42 @@ pub(super) fn stage(
             )
             .map_err(err)?;
         batch.put(Family::Auxiliary, &rk, &encoded).map_err(err)?;
+        if retire_cdc {
+            // Retain the historical fence. No process inherits a lease or a right
+            // to replay the offset. Release only the matching slot and expiry.
+            let mut retired = anchor;
+            retired.retired = true;
+            retired.version = retired
+                .version
+                .checked_add(1)
+                .ok_or_else(|| err("CDC anchor overflow"))?;
+            let next_anchor = retired.encode(applied.index).map_err(err)?;
+            let next_owner = OwnerIndex {
+                token: index.token,
+                version: retired.version,
+            }
+            .encode(applied.index)
+            .map_err(err)?;
+            let old = sum(
+                sum(byte_count(&ak, &av)?, byte_count(&ok, &ov)?)?,
+                sum(byte_count(&sk, &sv)?, byte_count(&row.key, &row.value)?)?,
+            )?;
+            let new = sum(
+                byte_count(&ak, &next_anchor)?,
+                byte_count(&ok, &next_owner)?,
+            )?;
+            pair.budget = pair
+                .budget
+                .replace_occupancy(old, new, false, false)
+                .map_err(err)?
+                .ok_or_else(|| err("CDC retirement exceeds execution budget"))?;
+            batch.put(Family::State, &ak, &next_anchor).map_err(err)?;
+            batch
+                .put(Family::Auxiliary, &ok, &next_owner)
+                .map_err(err)?;
+            batch.delete(Family::Auxiliary, &sk).map_err(err)?;
+            batch.delete(Family::Auxiliary, &row.key).map_err(err)?;
+        }
         batch
             .put(
                 Family::State,

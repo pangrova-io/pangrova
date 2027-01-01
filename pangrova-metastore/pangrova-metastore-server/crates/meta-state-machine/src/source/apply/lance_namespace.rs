@@ -149,7 +149,7 @@ impl Transition<'_> {
             Action::DropEmpty {table, uuid, declaration} => {
                 if !live { return Err(conflict()) }
                 let key = lance::declaration_key(selected.generation, *uuid).map_err(err)?;
-                let Some(SourceCell::LanceDeclaration(row)) = selected.source(key)? else {
+                let Some((created, SourceCell::LanceDeclaration(row))) = selected.table_cell::<SourceCell>(key)? else {
                     return Err(conflict());
                 };
                 let Slot::Document(d) = row.as_ref() else { return Err(conflict()) };
@@ -159,10 +159,14 @@ impl Transition<'_> {
                 {
                     return Err(conflict());
                 }
-                // All three cells must still match the same initial creation revision. A
-                // changed head, an old physical root or an accepted publication conflicts.
-                let original = lance_declaration::Initial(d);
-                selected.plan_row(Some(&original), None, self.applied.index)?.ok_or_else(conflict)?
+                // A write allocation, a different head, a replaced physical root or a
+                // foreign inventory must not be mistaken for an unused declaration.
+                if before.as_ref().is_none_or(|parent| parent.generation > created) {
+                    return Err(conflict());
+                }
+                let original = lance_declaration::Initial::new(d, created)?;
+                selected.plan_row(Some(&original), Some(&original.retired()), self.applied.index)?
+                    .ok_or_else(conflict)?
             }
         };
         Ok(Mutation {

@@ -70,15 +70,14 @@ pub(super) async fn attest(
     issuer: &SessionActor,
     statement_sha256: [u8; 32],
 ) {
-    let proof = admission.evidence().unwrap();
+    let meta_protocol::source::query::QueryOrigin::Session { id, revision } = admission.evidence().unwrap().origin else { panic!("missing session") };
     let subject = SourceSubjectAttestation {
         tenant: admission.owner.tenant.clone(),
         principal: admission.owner.principal.clone(),
         issuer_certificate_sha256: issuer.issuer_certificate_sha256,
         issuer_enrollment_revision: issuer.enrollment_revision,
         query_operation_id: admission.query_operation_id.clone(),
-        session_id: proof.session_id,
-        session_revision: proof.session_revision,
+        authority: meta_protocol::source::subject::SubjectAuthority::Session { id, revision },
         original_query_admission_sha256: admission.commitment().unwrap(),
         authenticated_at: admission.admitted_at,
         admitted_at: admission.admitted_at,

@@ -151,6 +151,40 @@ class PlanningCatalogTest {
     }
 
     @Test
+    void retainedFileNeedsItsExactQueryFieldAndProviderSelection() {
+        record Pin(String queryId, String column) implements ConnectorTableHandle, SelectedTableRead.RetainedFilePin {
+            @Override public Optional<TableIdentity> tableIdentity() {
+                return Optional.of(new TableIdentity("LANCE", "00000000-0000-0000-0000-000000000001",
+                        "s3://bucket/orders", "schema_v1"));
+            }
+        }
+        var pin = new Pin("q", "picture");
+        var field = new ConnectorTableMetadata.Column("picture", PangrovaType.STRUCT, OptionalInt.empty(),
+                org.pangrova.types.mapping.PangrovaTypeConverter.fromSqlTypeName("FILE"));
+        var declaration = new ConnectorTableMetadata(new SchemaTableName("sales", "orders"), List.of("picture"),
+                List.of(field), Map.of("pangrova.file.column.picture", "true", "pangrova.file.storage.picture", "MANAGED"));
+        var file = new ConnectorReadSelection(pin, new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT),
+                TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(77), "manifest",
+                Optional.empty(), Optional.empty(), Optional.empty());
+        java.util.function.Function<ConnectorReadSelection, ConnectorSession> bind = original ->
+                PlanningSnapshotSelectors.bindExactSources(session, Map.of("lake.sales.orders", 77L),
+                        Map.of(KEY, original), Map.of());
+        var selected = bind.apply(file);
+        catalog.result = file;
+        assertThat(new PlanningTableResolver(selected, catalog).resolve(KEY).selectedReadBinding()).containsSame(file);
+        for (var other : List.of(new Pin("other", "picture"), new Pin("q", "another"))) {
+            assertThatThrownBy(() -> PlanningSnapshotSelectors.retainedFile(bind.apply(file.withHandle(other)), KEY))
+                    .isInstanceOf(SecurityException.class);
+        }
+        // Equal values do not prove that the catalog returned the original issued selection.
+        catalog.result = file.withHandle(new Pin("q", "picture"));
+        assertThatThrownBy(() -> new PlanningTableResolver(selected, catalog).resolve(KEY))
+                .hasMessageContaining("Changed FILE policy selection");
+        assertThatThrownBy(() -> new PlanningTableResolver(session, catalog).resolve(KEY))
+                .hasMessageContaining("requested physical read");
+    }
+
+    @Test
     void unpublishedInsertHasNoPhysicalReadBindingAndCannotReplaceAnExactSelection() {
         catalog.insert = catalog.result.declaration().requireExactDeclaration();
         var compiler = new org.pangrova.planner.analysis.SqlCompiler(planner(session),
@@ -188,7 +222,7 @@ class PlanningCatalogTest {
     }
 
     private static final class Catalog implements PlanningCatalog, ConnectorQueryAuthority {
-        private final ConnectorReadSelection result = selected("00000000-0000-0000-0000-000000000001");
+        private ConnectorReadSelection result = selected("00000000-0000-0000-0000-000000000001");
         private final List<QualifiedTableName> calls = new ArrayList<>();
         private OptionalLong requested;
         private boolean closed;
@@ -217,9 +251,10 @@ class PlanningCatalogTest {
                     "ab".repeat(32), "orders/v1.json", "v1", 64);
             var proof = new SelectedTableRead("tenant", "analyst", 1,
                     new org.pangrova.connector.api.metadata.SourceCatalogDeployment("lake", "inc", 3),
-                    table, result.schemaIdentity().orElseThrow().tableIdentity(), 4, 77, "cd".repeat(32),
+                    table, PlanningSnapshotSelectors.requireExactTableIdentity(result), 4, 77, "cd".repeat(32),
                     new org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt(
-                            "s3://bucket/orders/v1.json", file, "ef".repeat(32)));
+                            "s3://bucket/orders/v1.json", file, "ef".repeat(32)),
+                    result.handle() instanceof SelectedTableRead.RetainedFilePin pin ? Optional.of(pin) : Optional.empty());
             return Optional.of(new Selection(result, proof));
         }
 

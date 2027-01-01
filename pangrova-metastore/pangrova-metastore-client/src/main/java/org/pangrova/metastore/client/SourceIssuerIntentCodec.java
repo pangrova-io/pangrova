@@ -394,7 +394,17 @@ public final class SourceIssuerIntentCodec {
     /** Original exact committed admission identity and current trusted issuer; no reusable user credential. */
     public static EncodedIssuerIntent subject(Issuer issuer, FrozenAdmission admission, Instant authenticatedAt,
             Instant subjectExpiresAt, String statementSha256, Instant deadline) {
-        byte[] body = subjectBody(issuer, admission, authenticatedAt, subjectExpiresAt, statementSha256);
+        return subject(issuer, admission, authenticatedAt, subjectExpiresAt, statementSha256, deadline, null);
+    }
+
+    static EncodedIssuerIntent retainedFileSubject(Issuer issuer, FrozenAdmission admission, Instant authenticatedAt,
+            Instant subjectExpiresAt, SourceTaskIntentCodec.Plan plan, Instant deadline) {
+        return subject(issuer, admission, authenticatedAt, subjectExpiresAt, plan.commitment(), deadline, plan);
+    }
+
+    private static EncodedIssuerIntent subject(Issuer issuer, FrozenAdmission admission, Instant authenticatedAt,
+            Instant subjectExpiresAt, String statementSha256, Instant deadline, SourceTaskIntentCodec.Plan file) {
+        byte[] body = subjectBody(issuer, admission, authenticatedAt, subjectExpiresAt, statementSha256, file);
         if (deadline.isAfter(subjectExpiresAt)) throw invalid();
         byte[] op = hash(SUBJECT_OP, encode(out -> frame(out, utf8(admission.original().query(), MAX_ID_BYTES))));
         return intent(SourceIntentKind.SOURCE_INTENT_KIND_SUBJECT_VALUE, op, body, body, deadline);
@@ -403,7 +413,10 @@ public final class SourceIssuerIntentCodec {
     /** Canonical exact durable subject commitment required by original DDL and source writes. */
     public static String subjectCommitment(Issuer issuer, FrozenAdmission admission, Instant authenticatedAt,
             Instant subjectExpiresAt, String statementSha256) {
-        byte[] body = subjectBody(issuer, admission, authenticatedAt, subjectExpiresAt, statementSha256);
+        return subjectCommitment(subjectBody(issuer, admission, authenticatedAt, subjectExpiresAt, statementSha256, null));
+    }
+
+    static String subjectCommitment(byte[] body) {
         return hex(hash(SUBJECT_DOMAIN, encode(out -> {
             frame(out, SCOPE);
             out.write(body);
@@ -411,19 +424,36 @@ public final class SourceIssuerIntentCodec {
     }
 
     private static byte[] subjectBody(Issuer issuer, FrozenAdmission admission, Instant authenticatedAt,
-            Instant subjectExpiresAt, String statementSha256) {
+            Instant subjectExpiresAt, String statementSha256, SourceTaskIntentCodec.Plan file) {
         var query = admission.original();
-        if (!(query.origin() instanceof Session selected) || !issuer.owner().equals(query.issuer().owner())
+        if (!issuer.owner().equals(query.issuer().owner())
                 || authenticatedAt.isAfter(admission.admittedAt())
                 || !admission.admittedAt().isBefore(subjectExpiresAt)
                 || subjectExpiresAt.isAfter(admission.expiresAt())) {
             throw invalid();
         }
+        if (file != null) {
+            var owner = file.owner();
+            if (!(query.origin() instanceof Ordinary) || !query.issuer().equals(issuer)
+                    || owner.retainedFileSha256().isEmpty() || !owner.admissionSha256().equals(admission.admissionSha256())
+                    || !owner.coordinator().anchor().executionId().equals(query.query())
+                    || owner.coordinator().coordinatorCertificate().equals(issuer.certificateSha256())
+                    || !owner.source().tenant().equals(issuer.owner().tenant())
+                    || !owner.principal().equals(issuer.owner().principal())) throw invalid();
+        } else if (!(query.origin() instanceof Session)) {
+            throw invalid();
+        }
         return encode(out -> {
             writeActor(out, issuer);
             frame(out, utf8(query.query(), MAX_ID_BYTES));
-            writeUuid(out, selected.session());
-            out.writeLong(selected.revision());
+            if (file == null) {
+                var selected = (Session) query.origin();
+                writeUuid(out, selected.session());
+                out.writeLong(selected.revision());
+            } else {
+                out.write(new byte[16]); // Reserved discriminator, never a session UUID.
+                SourceTaskIntentCodec.writePlan(out, file);
+            }
             out.write(digestBytes(admission.admissionSha256()));
             writeInstant(out, authenticatedAt);
             writeInstant(out, admission.admittedAt());

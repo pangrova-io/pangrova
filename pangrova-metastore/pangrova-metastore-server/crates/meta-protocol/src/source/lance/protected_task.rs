@@ -67,15 +67,21 @@ impl Selection{
             || !history.last().is_some_and(|(fp,sha,_)| *fp==self.fingerprint && *sha==self.manifest)
         {return Err(CodecError::Inconsistent);}
         let mut out=b"PLW2".to_vec();framed(&mut out,&self.canonical()?)?;framed(&mut out,&p.canonical()?)?;
-        m.append(&mut out,8*1024*1024)?;out.extend((history.len() as u16).to_be_bytes());
+        append_history(&mut out,m,history)?;
+        Ok(out)
+    }
+}
+
+/// The issuer has already checked the task purpose and the original sealed source chain.
+pub(super) fn append_history(out:&mut Vec<u8>,m:&ImmutableObjectRef,history:&[(Hash,Hash,ImmutableObjectRef)])->Result<(),CodecError>{
+        m.append(out,8*1024*1024)?;out.extend((history.len() as u16).to_be_bytes());
         let mut keys=std::collections::BTreeSet::new();let mut bytes=0u64;
         for (fp,sha,frame) in history {
             require_hash(fp)?;require_hash(sha)?;
             if frame==m || !keys.insert(*fp) {return Err(CodecError::Inconsistent);}
-            out.extend(fp);out.extend(sha);frame.append(&mut out,400*1024)?;
+            out.extend(fp);out.extend(sha);frame.append(out,400*1024)?;
             bytes=bytes.checked_add(frame.size_bytes as u64).ok_or(CodecError::Bounds)?;
             if out.len()>MAX_EVIDENCE || bytes>8*1024*1024 {return Err(CodecError::Bounds);}
         }
-        Ok(out)
-    }
+        Ok(())
 }

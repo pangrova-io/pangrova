@@ -88,6 +88,10 @@ replacement. Missing history, invalid positions or a changed term prevent
 enrollment. An explicit watermark policy requires an all-zero initial vector
 and fixed membership. A committed offset and a watermark cannot be inferred
 from discovery, an idle partition or a successful provider read.
+The local watermark projection is scoped to the tenant, creator, stream
+checkpoint and epoch, definition, policy and stable table UUID. Two
+same-named tables cannot suppress each other's progress. A new maintenance
+term discards the local projection and page cursor, then reads them from Meta.
 
 For this path declare `cdc.write.privileges` as `INSERT`. The scheduler
 rechecks the stream creator, tenant, catalog incarnation, Iceberg table UUID

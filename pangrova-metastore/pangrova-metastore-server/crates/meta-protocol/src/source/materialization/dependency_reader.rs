@@ -151,7 +151,7 @@ pub struct DependencyTaskSelection {
     pub writer_binding_sha256: Hash,
 }
 
-pub const EMPTY_DEPENDENCY_WINDOW_PREFIX:&[u8]=b"materialization-dependency-empty/v2/";
+pub const EMPTY_DEPENDENCY_WINDOW_PREFIX:&[u8]=b"materialization-dep-empty/v2/";
 
 /// Derived from the same signed plan roster as MaterializationTaskContract.
 /// A zero snapshot or an absent source cannot stand in for this digest.
@@ -182,6 +182,7 @@ pub fn dependency_window_id(empty:bool,reader:Hash, binding:Hash, approval:Hash)
     require_hash(&approval)?;
     let mut id=(if empty {EMPTY_DEPENDENCY_WINDOW_PREFIX} else {DEPENDENCY_WINDOW_PREFIX}).to_vec();
     id.extend(reader);id.extend(binding);id.extend(approval);
+    crate::command::opaque(&id)?;
     Ok(id)
 }
 
@@ -388,6 +389,41 @@ mod original_window_tests {
         assert_ne!(roster,dependency_task_roster([7;32],raw).unwrap());
         assert!(dependency_task_roster([8;32],b"\xffMNFwrong-purpose").is_err());
     }
+    #[test]
+    fn empty_dependency_binds_real_reader_and_requires_one_completed_work_unit() {
+        let binding = dependency_writer_binding(true, [1;32], [2;32], [3;32], 8, 7).unwrap();
+        assert_eq!(meta_common::hex::encode_lower(&empty_dependency_roster()),"cf913fd3f2c1a49367b0a5f6b62fc2a9d1c08aafa7d2c7e74dc20b7da7c002eb");
+        assert_eq!(meta_common::hex::encode_lower(&binding),"e64e57a74f23469874240dbf615ce33474a58ab382ca26bae8cc34ab70c2ccb3");
+        let nonempty = dependency_writer_binding(false, [1;32], [2;32], [3;32], 8, 7).unwrap();
+        assert_ne!(binding,nonempty);
+        let id = dependency_window_id(true, [4;32], binding, [5;32]).unwrap();
+        crate::task::window::TaskWindowIdentity {
+            execution_id: "query-dependency".into(), window_id: id.clone(), attempt_number: 1,
+        }.validate().unwrap();
+        let other = dependency_window_id(false, [4;32], nonempty, [5;32]).unwrap();
+        assert_eq!(dependency_window_digests(&id).unwrap(), Some((true,[4;32],binding,[5;32])));
+        assert_eq!(original_materialization_window(&id).unwrap(), Some(0));
+        assert_eq!(original_materialization_window(&other).unwrap(), Some(1));
+        assert!(dependency_window_digests(&id[..id.len()-1]).is_err());
+        assert!(dependency_window_id(true, [0;32], binding, [5;32]).is_err());
+        let mut task = report();
+        let raw = task.encode_to_vec();
+        assert!(original_materialization_report(&raw,&original(&raw),0).is_err());
+        task.coverage.as_mut().unwrap().source_snapshots.clear();
+        let raw = task.encode_to_vec();
+        assert!(original_materialization_report(&raw,&original(&raw),0).is_err());
+        let coverage = task.coverage.as_mut().unwrap();
+        coverage.expected_work_units = 1;
+        coverage.completed_work_units = 1;
+        let raw = task.encode_to_vec();
+        let exact = original(&raw);
+        assert_eq!(original_materialization_report(&raw,&exact,0).unwrap().1,[9;32]);
+        assert!(original_materialization_report(&raw,&exact,1).is_err());
+        task.execution_drain_state=0;
+        let pending=task.encode_to_vec();
+        assert!(original_materialization_report(&pending,&original(&pending),0).is_err());
+    }
+
     #[test]
     fn original_interval_completion_requires_both_distinct_complete_roles(){
         let mut actual=report();

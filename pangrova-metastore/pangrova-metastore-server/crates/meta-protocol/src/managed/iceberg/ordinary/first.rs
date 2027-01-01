@@ -107,7 +107,7 @@ impl OrdinaryFirstCommit {
             || w.principal != original.write.scope.principal
             || w.fingerprint != original.write.commit_fingerprint
             || query.commitment()? != w.query_admission_sha256
-            || !matches!(query.origin,QueryOrigin::Session{id,revision} if id==subject.session_id && revision==subject.session_revision)
+            || !matches!(query.origin,QueryOrigin::Session{..}) || query.origin!=subject.origin()
             || query.owner.principal != subject.principal
             || query.owner.tenant != subject.tenant
             || query.query_operation_id != subject.query_operation_id

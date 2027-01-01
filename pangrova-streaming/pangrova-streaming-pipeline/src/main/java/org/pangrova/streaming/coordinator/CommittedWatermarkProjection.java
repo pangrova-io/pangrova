@@ -17,6 +17,11 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class CommittedWatermarkProjection implements WatermarkStore {
     private final ConcurrentHashMap<String, Instant> positions = new ConcurrentHashMap<>();
 
+    /** Drop all local observations at the boundary between elected maintenance terms. */
+    public void reset() {
+        positions.clear();
+    }
+
     @Override
     public Instant advance(String tableName, Instant watermark) {
         Objects.requireNonNull(tableName, "tableName");

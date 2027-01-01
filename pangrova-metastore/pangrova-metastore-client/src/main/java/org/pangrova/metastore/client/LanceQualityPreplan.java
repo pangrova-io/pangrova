@@ -57,8 +57,8 @@ public final class LanceQualityPreplan {
                             .setOriginalScalarPin(pin.bytes()).setUnsignedCommandSha256(hash).setCoordinatorApproval(raw))).build();
             var current=client.sourcePublicationAuthority(MetaWireCodec.decodeRoute(source.getRoute())).lanceDeclarations()
                     .qualityObservation(attested,Instant.ofEpochMilli(request.getDeadlineEpochMs()),workflow);
-            var parent=current.parent().orElseThrow(LanceQualityPreplan::denied);
-            if(current.version()!=pin.version() || current.revision()!=pin.headRevision()
+            var parent=current.qualityRoot();
+            if(parent.blob()!=pin.blob() || current.version()!=pin.version() || current.revision()!=pin.headRevision()
                     || !parent.fingerprint().equals(pin.fingerprint()) || !parent.manifest().sha256().equals(pin.manifest())
                     || !ObjectRevisionCodec.encode(parent.manifest().revision()).equals(request.getRetainedManifest().getRevision())
                     || !current.schema().equals(request.getPhysicalSchemaSha256().getDigest()))throw denied();

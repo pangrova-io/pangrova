@@ -42,6 +42,13 @@ public interface LanceDeclarationFormat {
     /** Project an exact committed head from its original immutable declaration. */
     SourceTableState project(String catalog, SourceTableState declaration, long version, long rows);
 
+    /** Rejoin the physical field IDs and the original managed declaration. Quality can only see scalar fields. */
+    default org.pangrova.connector.api.metadata.table.ConnectorReadSelection qualitySelection(String catalog,
+            SourceTableState original, AcceptedSourceSnapshot snapshot, long rows,
+            java.util.Map<String,Integer> fields, java.util.OptionalInt blobField) {
+        throw new UnsupportedOperationException("No quality declaration owner");
+    }
+
     /** SQL policy compilation only: this selection contains no physical read or writer authorization. */
     default org.pangrova.connector.api.metadata.table.ConnectorReadSelection originalBlobSelection(String catalog,
             SourceTableState selected,AcceptedSourceSnapshot snapshot,String column,long stableRow) {

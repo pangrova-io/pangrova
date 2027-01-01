@@ -10,7 +10,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient;
-import org.pangrova.metastore.client.TransferObject;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.OriginalArrowInputReceiptCodec;
 import org.pangrova.protocol.meta.v1.WorkerLease;
@@ -32,8 +31,7 @@ final class WorkerOriginalSourceTerminal implements Runnable {
     private final byte[] issued;
     private final byte[] report;
     private final byte[] winner;
-    private SourcePublicationAuthorityClient originalRoute;
-    private TransferObject verified;
+    private SourcePublicationAuthorityClient.OriginalTaskCall terminal;
     private WorkerLease originalLease;
     private boolean committed;
 
@@ -71,7 +69,7 @@ final class WorkerOriginalSourceTerminal implements Runnable {
         var deadline = Instant.ofEpochMilli(seal.getDeadlineEpochMs());
         var workflow = MetaCallDeadline.start(deadline, WorkerMetaMembership.CALL_CAP);
         var attempt = seal.getAttempt();
-        if (verified == null) {
+        if (terminal == null) {
             var lease = membership.currentReadyLease();
             var identity = lease.getFence().getIdentity();
             if (!identity.getWorkerId().equals(workerId)
@@ -91,17 +89,16 @@ final class WorkerOriginalSourceTerminal implements Runnable {
                 var frame = OriginalSourceFrameObjects.upload(winner, attempt.getQueryOrJobId(), attempt.getTaskId(),
                         OriginalSourceFrameObjects.Role.WINNER, location, stores.accessor(location.profile()), live,
                         Duration.ofNanos(workflow.remainingNanos()));
-                // Retain the exact provider revision before the Raft call. A lost reply may only replay that original.
+                // Retain the exact provider revision before the Raft call. A lost reply may only read that operation.
                 originalLease = lease;
-                originalRoute = route;
-                verified = frame;
+                terminal = route.originalTerminal(attempt.getQueryOrJobId(), attempt.getTaskId(), sequence,
+                        issued, report, winner, frame, deadline);
             } catch (IOException failure) {
                 throw new UncheckedIOException("Original winner frame could not be verified", failure);
             }
         }
         membership.requireSameMembership(originalLease);
-        var result = originalRoute.finishOriginalTask(attempt.getQueryOrJobId(), attempt.getTaskId(), sequence,
-                issued, report, winner, verified, deadline, workflow);
+        var result = terminal.confirm(workflow);
         if (!(result instanceof SourcePublicationAuthorityClient.TaskRegistered)) {
             throw new IllegalStateException("Original Worker terminal receipt unavailable");
         }

@@ -1226,8 +1226,9 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
                    !marker.source_scope_sha256().empty() || !validDigest(marker.empty_source_declaration_sha256()))
             : (intervalRoster ? (nativeRoster || marker.source_snapshot_id() != 0 || !marker.source_scope_sha256().empty() ||
                    request.splits_size() < 2 || request.splits_size() > 512 || !validDigest(marker.interval_input_roster_sha256()))
-               : nativeRoster ? (request.splits_size() < 1 || request.splits_size() > 512 ||
-                   !validDigest(marker.native_input_roster_sha256())) : request.splits_size() != 1)) {
+               : nativeRoster ? (request.splits_size() > 512 || !validDigest(marker.native_input_roster_sha256()) ||
+                   (request.splits_size() == 0 && (marker.source_snapshot_id() <= 0 || !marker.source_scope_sha256().empty())))
+                 : request.splits_size() != 1)) {
     throw std::invalid_argument("No-snapshot materialization evidence cannot confer a scan");
   }
   std::vector<const google::protobuf::FieldDescriptor*> fields;
@@ -1387,6 +1388,7 @@ void requireProtectedLanceTask(const proto::TaskRequest& request, std::string_vi
   const auto positive = [](const std::string& d) { return d.size() == 32 &&
       std::any_of(d.begin(), d.end(), [](char c){ return c != 0; }); };
   const auto& pin = pangrova::lance::sqlReadPin(original);
+  const bool blobQuality = purpose == pangrova::lance::SqlReadPurpose::Quality && pin[4] == 5;
   if (
       !constantTimeEqual(proof.issued_task_sha256(), std::string(admission)) || !positive(proof.worker_evidence_sha256()) ||
       !positive(h.exact_revision_scope_sha256()) || h.exact_revision_scope_sha256() != proof.exact_revision_scope_sha256() ||
@@ -1402,7 +1404,7 @@ void requireProtectedLanceTask(const proto::TaskRequest& request, std::string_vi
       h.size_bytes() == 0 || h.size_bytes() != proof.original_manifest().revision().size_bytes() || h.size_bytes() > 8U*1024*1024 ||
       proof.original_data_size() < 1 || proof.original_data_size() > 256 || (purpose!=pangrova::lance::SqlReadPurpose::Protected ? proof.source_fields_size() != 0 : proof.source_fields_size() < 1 || proof.source_fields_size() > 256) ||
       proof.physical_projection_size() < 1 || proof.physical_projection_size() > 257 || proof.ByteSizeLong()>128U*1024 ||
-      (static_cast<int>(h.closure_profile()) != (pin[4] == 2 ? 2 : 0))) {
+      (static_cast<int>(h.closure_profile()) != ((pin[4] == 2 || blobQuality) ? 2 : 0))) {
     throw std::invalid_argument("Protected SQL original source differs from Worker physical evidence");
   }
   std::unordered_set<std::string> paths;
@@ -3824,6 +3826,26 @@ void requireTypedExtentScalarGroup(const proto::TaskRequest& request) {
   };
   for (const auto& split : request.splits()) {
     const auto& partition = split.file_detail().scan_partition();
+    // requireProtectedLanceTask already checked this roster against the complete
+    // signed network request. Its exact local DATA receipts cannot be mixed with
+    // the generic extent role or used to open any Blob attachment.
+    if (pangrova::lance::hasSqlRead(source)) {
+      if (!typed(split) || !pangrova::lance::hasSqlRead(partition) || partition.has_exact_read_receipts() ||
+          !partitions.insert(partition.partition_id()).second) {
+        throw std::invalid_argument("Changed signed extent SQL partition");
+      }
+      const auto purpose = pangrova::lance::sqlReadPurpose(partition);
+      const auto mode = pangrova::lance::sqlReadPin(partition)[4];
+      if (!((purpose == pangrova::lance::SqlReadPurpose::Protected && mode == 2) ||
+            (purpose == pangrova::lance::SqlReadPurpose::Quality && mode == 5))) {
+        throw std::invalid_argument("Wrong signed extent SQL purpose");
+      }
+      pangrova::lance::visitSqlRead(partition, [&](const auto& proof) {
+        consume(proof.original_manifest());
+        for (const auto& object : proof.original_data()) consume(object);
+      });
+      continue;
+    }
     const auto& receipts = partition.exact_read_receipts();
     if (!typed(split) || !pangrova::lance::closure_profile::extentScalarPartition(partition, true) ||
         split.file_detail().file_format() != proto::FILE_FORMAT_LANCE ||

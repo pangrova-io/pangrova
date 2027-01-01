@@ -1,43 +1,29 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.connector.api.enums.ReadSnapshotState;
-import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
-import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
-import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
-import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
-import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.metastore.client.LanceDeclarationClient;
-import org.pangrova.metastore.client.LanceProtectedRead;
 import org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection;
-import org.pangrova.query.api.enums.QueryState;
-import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorMetaCatalogAuthority.Access;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
-import org.pangrova.types.enums.PangrovaType;
 
 import java.nio.file.Path;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 
 /** A distinct admitted borrowed quality child; never reuses a foreground SQL selection. */
 final class MetaQualityLanceRead {
@@ -86,27 +72,30 @@ final class MetaQualityLanceRead {
         var table=new SourceTableKey(a.tenant(),new SchemaTableName(key.schema(),key.table()));
         var declaration=new SourceTableState(table,source.tableId(),source.datasetUri(),source.generation(),1,0,0,
                 original.schema().toByteArray(),original.document().toByteArray());
-        var shape=MetaLanceCreation.installed(plugins,format->format.restore(key.catalog(),declaration));
-        if(!shape.table().equals(table.table()) || shape.typedColumns().size()!=physical.fields().size())throw denied();
-        var seen=new java.util.HashSet<String>();
-        var columns=shape.typedColumns().stream().map(c->{
-            var id=physical.fields().get(c.name());
-            if(!seen.add(c.name()) || id==null || c.fieldId().isPresent()&&c.fieldId().getAsInt()!=id || !switch(c.type()){
-                case BOOLEAN,TINYINT,SMALLINT,INTEGER,BIGINT,FLOAT,DOUBLE,VARCHAR,DATE,TIMESTAMP,TIMESTAMP_TZ,DECIMAL->true;default->false;
-            })throw denied();
-            return new ConnectorTableMetadata.Column(c.name(),c.type(),java.util.OptionalInt.of(id),c.parameterizedType(),c.writeDefault());
-        }).toList();
-        var metadata=new ConnectorTableMetadata(shape.table(),shape.columns(),columns,shape.properties(),shape.identity());
-        var id=new TableIdentity("LANCE",source.tableId(),source.datasetUri(),HexFormat.of().formatHex(original.schema().toByteArray()));
-        var schema=new org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity(id,source.tableId(),metadata.typedColumns(),
-                org.pangrova.connector.api.enums.FieldIdStability.SELECTED_SOURCE);
-        var proof=new SelectedTableRead(a.tenant(),a.principal(),a.revision(),deployment,key,id,original.revision(),original.version(),
-                original.parent().orElseThrow().fingerprint(),new MetadataReceipt(original.parent().orElseThrow().manifest().uri(),original.parent().orElseThrow().manifest().revision(),original.parent().orElseThrow().manifest().sha256()),
-                Optional.of(new Pin(issuer,hold,original,physical,selected)));
-        var binding=new ConnectorReadSelection(new Handle(issuer.queryId(),original.parent().orElseThrow().fingerprint(),original.version()),
-                new ConnectorTableReadMetadata(metadata,TableDeclarationEvidence.EXACT),TableStatistics.UNKNOWN,ReadSnapshotState.SNAPSHOT,
-                OptionalLong.of(original.version()),"lance-quality-v17:"+hold.sha256(),
-                Optional.of(schema),Optional.empty(),Optional.empty());
+        var root=original.qualityRoot();
+        var snapshot=new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(deployment,a.tenant(),
+                source.tableId(),source.generation(),source.datasetUri(),original.version(),
+                "_pangrova/prepared/"+root.fingerprint()+".manifest",HexFormat.of().parseHex(root.manifest().sha256()),
+                original.schema().toByteArray(),root.manifest().revision().sizeBytes(),"V2",root.fingerprint(),
+                catalog.revision(),source.exactStorageScopeSha256());
+        var blob=original.blobParent().map(b->java.util.OptionalInt.of(b.field())).orElseGet(java.util.OptionalInt::empty);
+        var shape=MetaLanceCreation.installed(plugins,format->format.qualitySelection(key.catalog(),declaration,
+                snapshot,original.rows(),physical.fields(),blob));
+        var binding=shape.withHandle(new Handle(issuer.queryId(),root.fingerprint(),original.version()));
+        var exact=binding.schemaIdentity().orElseThrow(MetaQualityLanceRead::denied);
+        if(!binding.declaration().requireExactDeclaration().table().equals(table.table())
+                || binding.physicalOwner().isEmpty() || binding.snapshotId().orElseThrow()!=original.version())throw denied();
+        var projected=new java.util.LinkedHashMap<String,Integer>();
+        for(var field:exact.fields()){
+            int id=field.fieldId().orElseThrow();
+            if(!Integer.valueOf(id).equals(physical.fields().get(field.name())) || blob.orElse(-1)==id
+                    || projected.put(field.name(),id)!=null)throw denied();
+        }
+        if(projected.isEmpty() || projected.size()+(blob.isPresent()?1:0)!=physical.fields().size())throw denied();
+        var proof=new SelectedTableRead(a.tenant(),a.principal(),a.revision(),deployment,key,exact.tableIdentity(),
+                original.revision(),original.version(),root.fingerprint(),
+                new MetadataReceipt(root.manifest().uri(),root.manifest().revision(),root.manifest().sha256()),
+                Optional.of(new Pin(issuer,hold,original,new Physical(projected,physical.splits()),selected)));
         current.run();return new Selection(binding,proof);
     }
     private LanceDeclarationClient.Observed read(Access a,org.pangrova.metastore.client.LanceQualityReaderClient.Pin hold,java.util.UUID uuid){
@@ -117,8 +106,9 @@ final class MetaQualityLanceRead {
                 || !selected.principal().equals(a.principal()) || selected.authorizationRevision()!=a.revision()
                 || !host.quality(pin.owner()).orElseThrow(MetaQualityLanceRead::denied).equals(pin.selection()))throw denied();
         var catalog=a.catalog(selected.name().catalog()).orElseThrow(MetaQualityLanceRead::denied);
-        var o=pin.original();var src=pin.hold().request().source();var nativeHead=o.parent().orElseThrow();
-        if(catalog.revision()!=selected.deployment().revision() || !catalog.incarnationId().equals(selected.deployment().incarnation())
+        var o=pin.original();var src=pin.hold().request().source();var nativeHead=o.qualityRoot();
+        if(!selected.name().equals(new QualifiedTableName(src.catalog(),src.schema(),src.table()))
+                || catalog.revision()!=selected.deployment().revision() || !catalog.incarnationId().equals(selected.deployment().incarnation())
                 || selected.snapshot()!=o.version() || selected.headRevision()!=o.revision() || !selected.headSha256().equals(nativeHead.fingerprint())
                 || !selected.metadata().equals(new MetadataReceipt(nativeHead.manifest().uri(),nativeHead.manifest().revision(),nativeHead.manifest().sha256()))
                 || !selected.identity().equals(new TableIdentity("LANCE",src.tableId(),src.datasetUri(),HexFormat.of().formatHex(o.schema().toByteArray())))
@@ -141,10 +131,9 @@ final class MetaQualityLanceRead {
         var workers=runtime.workerRegistry();var worker=workers.activeWorkerInfos().stream()
                 .filter(w->w.workerExecutionIdentity()!=null).sorted(java.util.Comparator.comparing(w->w.workerId())).findFirst().orElseThrow(MetaQualityLanceRead::denied);
         var fence=workers.protectedManifestFence(worker);
+        var root=original.qualityRoot();
         var selectedPin=new org.pangrova.protocol.catalog.LanceQualityPin(a.revision(),original.version(),original.revision(),hold.sha256(),
-                original.parent().orElseThrow().fingerprint(),original.parent().orElseThrow().manifest().sha256());
-        var name=new LanceDeclarationClient.Name(a.tenant(),a.principal(),a.revision(),source.catalog(),source.deploymentIncarnation(),
-                source.deploymentRevision(),source.schema(),source.table());
+                root.fingerprint(),root.manifest().sha256(),root.blob());
         var deadline=java.time.Instant.ofEpochMilli(a.deadline().toEpochMilli());
         var query=client(a).qualityPreplanRequest(runtime.sourceActor(deadline),hold,original.uuid(),deadline);
         var enrollment=runtime.readCoordinatorEnrollment(deadline);var settings=runtime.settings();
@@ -153,7 +142,7 @@ final class MetaQualityLanceRead {
             if(!com.google.protobuf.ByteString.copyFrom(Sha256Digests.sha256().digest(leaf.getEncoded())).equals(enrollment.getCertificateSha256()))throw denied();
             var key=org.pangrova.transport.http.tls.PemMutualTls.privateKey(settings.privateKey());
             var body=com.google.protobuf.ByteString.copyFrom(role.store().protectedSqlManifest(descriptor,deployment,a.tenant(),
-                    source.datasetUri(),source.exactStorageScopeSha256(),original.parent().orElseThrow().fingerprint(),original.parent().orElseThrow().manifest(),current));
+                    source.datasetUri(),source.exactStorageScopeSha256(),root.fingerprint(),root.manifest(),current));
             var origin=org.pangrova.protocol.v2.LanceQualityManifestInput.newBuilder().setOriginalChildId(issuer.queryId())
                     .setOriginalParentAcceptanceSha256(com.google.protobuf.ByteString.copyFrom(HexFormat.of().parseHex(hold.request().acceptance()))).setOriginalQualityPin(selectedPin.bytes()).setManifestDocument(body);
             var checksum=org.pangrova.protocol.v2.Checksum.newBuilder().setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256);
@@ -162,8 +151,8 @@ final class MetaQualityLanceRead {
                     .setDatasetUri(source.datasetUri()).setVersion(original.version()).setDeadlineEpochMs(deadline.toEpochMilli())
                     .setPageSize(256).setMetadataBudgetBytes(body.size()).setPhysicalSchemaSha256(checksum.setDigest(
                             com.google.protobuf.ByteString.copyFrom(original.schema().toByteArray())))
-                    .setRetainedManifest(org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder().setRelativePath("_pangrova/prepared/"+original.parent().orElseThrow().fingerprint()+".manifest")
-                            .setRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(original.parent().orElseThrow().manifest().revision()))
+                    .setRetainedManifest(org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder().setRelativePath("_pangrova/prepared/"+root.fingerprint()+".manifest")
+                            .setRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(root.manifest().revision()))
                             .setContentSha256(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(body))).setQualityManifest(origin);
             var unsigned=q.build();
             var signed=org.pangrova.metastore.client.LanceQualityPreplan.sign(query,fence,unsigned,enrollment.getEnrollmentRevision(),leaf,key);

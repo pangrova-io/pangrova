@@ -5,6 +5,7 @@ import com.google.protobuf.CodedOutputStream;
 
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
+import io.grpc.StatusRuntimeException;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -480,21 +481,14 @@ public final class SourcePublicationAuthorityClient {
         if (request.getSerializedSize() > MAX_REGISTER_REQUEST) {
             throw new IllegalArgumentException("Original source task registration request bound");
         }
-        var operationId = registrationOperationId(request);
-        workflow.limit(original.absoluteDeadline());
-        var result = MetaClient.unary(channel, REGISTER_ORIGINAL_TASK, request, MAX_REGISTER_REQUEST, workflow);
-        return switch (result.getResultCase()) {
-            case RECEIPT -> new TaskRegistered(requireRegistrationReceipt(
-                    result.getReceipt(), operationId, original.absoluteDeadline(), request.getRoute()));
-            case UNAVAILABLE -> unavailable(result.getUnavailable());
-            default -> throw invalid("Absent original source task registration result");
-        };
+        return new OriginalTaskCall(ResolveSourceAuthorityRequest.newBuilder().setRegistration(request).build(),
+                registrationOperationId(request), original.absoluteDeadline()).confirm(workflow);
     }
 
-    /** Submit actual released Native evidence on the original dispatched Worker's mTLS channel. */
-    public TaskRegistration finishOriginalTask(
+    /** Freeze a released Native report with its verified provider revision on the elected Worker's channel. */
+    public OriginalTaskCall originalTerminal(
             String execution, String task, long sequence, byte[] issued, byte[] report, byte[] winner,
-            TransferObject winnerFrame, Instant deadline, MetaCallDeadline workflow) {
+            TransferObject winnerFrame, Instant deadline) {
         AnchorIdentity.requireOrdinaryExecution(execution);
         AnchorIdentity.requireId(task);
         if (sequence <= 0 || deadline.getNano() % NANOS_PER_MILLISECOND != 0 || issued.length == 0
@@ -508,14 +502,84 @@ public final class SourcePublicationAuthorityClient {
                 .setReportSequence(sequence).setTaskRequest(ByteString.copyFrom(issued)).setTaskReport(ByteString.copyFrom(report))
                 .setOriginalWinner(ByteString.copyFrom(winner)).setWinnerFrame(frame(winnerFrame)).build();
         if (request.getSerializedSize() > MAX_REGISTER_REQUEST) throw new IllegalArgumentException("Terminal request bound");
-        workflow.limit(deadline);
-        var operation = originalTaskOperationId(request, TASK_FINISH_DOMAIN);
-        var result = MetaClient.unary(channel, FINISH_ORIGINAL_TASK, request, MAX_REGISTER_REQUEST, workflow);
-        return switch (result.getResultCase()) {
-            case RECEIPT -> new TaskRegistered(requireTaskReceipt(result.getReceipt(), operation, deadline, route, 9));
-            case UNAVAILABLE -> unavailable(result.getUnavailable());
-            default -> throw invalid("Absent original Worker terminal receipt");
-        };
+        return new OriginalTaskCall(ResolveSourceAuthorityRequest.newBuilder().setFinish(request).build(),
+                originalTaskOperationId(request, TASK_FINISH_DOMAIN), deadline);
+    }
+
+    /** The first invocation may mutate. A repeated notification can only read the frozen operation. */
+    public final class OriginalTaskCall {
+        private final ResolveSourceAuthorityRequest original;
+        private final ByteString operation;
+        private final Instant deadline;
+        private boolean submitted;
+
+        private OriginalTaskCall(ResolveSourceAuthorityRequest original, ByteString operation, Instant deadline) {
+            this.original = original;
+            this.operation = operation;
+            this.deadline = deadline;
+        }
+
+        public synchronized TaskRegistration confirm(MetaCallDeadline workflow) {
+            workflow.limit(deadline);
+            if (submitted) return lookup(workflow);
+            submitted = true;
+            SourceAuthorityMutationResponse response;
+            try {
+                response = original.hasRegistration()
+                        ? MetaUnaryInvoker.submitBeforeLookup(channel, REGISTER_ORIGINAL_TASK,
+                                original.getRegistration(), MAX_REGISTER_REQUEST, workflow)
+                        : MetaUnaryInvoker.submitBeforeLookup(channel, FINISH_ORIGINAL_TASK,
+                                original.getFinish(), MAX_REGISTER_REQUEST, workflow);
+            } catch (StatusRuntimeException failure) {
+                return switch (failure.getStatus().getCode()) {
+                    case UNKNOWN, DEADLINE_EXCEEDED, UNAVAILABLE, CANCELLED -> {
+                        try {
+                            yield lookup(workflow);
+                        } catch (RuntimeException unresolved) {
+                            if (unresolved != failure) unresolved.addSuppressed(failure);
+                            throw unresolved;
+                        }
+                    }
+                    default -> throw failure;
+                };
+            }
+            return switch (response.getResultCase()) {
+                case RECEIPT -> registered(response.getReceipt());
+                case UNAVAILABLE -> {
+                    // Publication can become unavailable after the log entry commits.
+                    var refused = unavailable(response.getUnavailable());
+                    yield switch (refused.reason()) {
+                        case UNAVAILABLE, DEADLINE -> lookup(workflow);
+                        default -> refused;
+                    };
+                }
+                default -> throw invalid("Absent original source task result");
+            };
+        }
+
+        private TaskRegistered registered(SourceAuthorityMutationReceipt value) {
+            return new TaskRegistered(requireTaskReceipt(value, operation, deadline, route,
+                    original.hasRegistration() ? 5 : 9));
+        }
+
+        private TaskRegistration lookup(MetaCallDeadline workflow) {
+            var status = original.toBuilder().setStatusDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+            var result = MetaClient.unary(channel, RESOLVE, status, MAX_REGISTER_REQUEST + 32, workflow);
+            return switch (result.getResultCase()) {
+                case RECEIPT -> registered(result.getReceipt());
+                case UNAVAILABLE -> unavailable(result.getUnavailable());
+                case MISSING -> {
+                    var missing = result.getMissing();
+                    if (!missing.getOperationId().equals(operation) || !missing.hasApplied() || !missing.hasObservedAt()) {
+                        throw invalid("Wrong source task absence");
+                    }
+                    SourceAuthorityChecks.digest(missing.getIntentSha256());
+                    ReadObservationChecks.requireObservation(route, missing.getApplied(), missing.getObservedAt(), deadline);
+                    throw new IllegalStateException("No confirmed original source task receipt");
+                }
+                default -> throw invalid("Absent original source task status");
+            };
+        }
     }
 
     /** The server derives the mutation from its own allocated stage and the actual TLS caller. */
@@ -629,11 +693,6 @@ public final class SourcePublicationAuthorityClient {
             throw new IllegalStateException("Cannot encode exact original source task selection", failure);
         }
         return ByteString.copyFrom(digest.digest());
-    }
-
-    private static SourceAuthorityMutationReceipt requireRegistrationReceipt(
-            SourceAuthorityMutationReceipt receipt, ByteString operationId, Instant deadline, ReadRoute route) {
-        return requireTaskReceipt(receipt, operationId, deadline, route, 5);
     }
 
     private static SourceAuthorityMutationReceipt requireTaskReceipt(SourceAuthorityMutationReceipt receipt,

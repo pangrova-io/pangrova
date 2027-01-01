@@ -256,7 +256,7 @@ public final class SourceTaskIntentCodec {
         }
     }
 
-    private static void writePlan(DataOutputStream out, Plan plan) throws IOException {
+    static void writePlan(DataOutputStream out, Plan plan) throws IOException {
         writeOwner(out, plan.owner());
         out.write(digestBytes(plan.logicalAllocationSha256()));
         ImmutableRootRefCodec.writeObject(out, plan.exactWriteBinding());

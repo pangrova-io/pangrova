@@ -324,6 +324,10 @@ pub(in crate::source) fn dependency_task_authority(selected:&mut Selected<'_, '_
     let Some(SourceCell::ManagedIcebergTable(source))=selected.source(capture.table_key(selected.generation).map_err(err)?)? else{return Ok(None)};
     let key=published::source_head_identity_key(selected.generation,&source.table_identity(),&source.catalog_incarnation).map_err(err)?;
     let Some(SourceCell::IcebergHead(head))=selected.source(key)? else{return Ok(None)};
+    // A retained pin names a particular capture, metadata object and accepted
+    // snapshot. The selected physical root must still belong to that same cut.
+    if meta_protocol::source::materialization::ReaderGeneration::select(&capture,&source,&head)
+        .ok().as_ref()!=Some(&generation) {return Ok(None)}
     let IcebergInputProvenance::NativeMembershipEvidence{digest,canonical,namespace}=IcebergInputProvenance::selected_native(&head,true).map_err(err)? else{return Ok(None)};
     let Some(policy)=super::native_origin::current_for_identity(selected,route,now,provider,&head.identity)? else{return Ok(None)};
     if digest!=input.roster_sha256||policy.body.namespace(policy.original.clone()).map_err(err)?!=*namespace||selected.exhausted{return Ok(None)}

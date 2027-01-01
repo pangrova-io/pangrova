@@ -310,7 +310,7 @@ impl SelectedSlots<'_, '_> {
         )
     }
 
-    fn no_quality_child(&self, id: &str, batch: Option<&mut AtomicBatch>) -> io::Result<bool> {
+    pub(super) fn no_quality_child(&self, id: &str, batch: Option<&mut AtomicBatch>) -> io::Result<bool> {
         // Expiry or recorded parent exit is not proof that a child stopped.
         let key = quality_child_key(self.generation, id).map_err(err)?;
         if self

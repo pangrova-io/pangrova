@@ -21,27 +21,31 @@ public final class WorkerLanceQualityRead {
         var original=roster.get(0);var fragment=original.getFileDetail().getScanPartition();
         var pin=org.pangrova.protocol.catalog.LanceQualityPin.decode(fragment.getLanceQualityPin());
         var uri=original.getOpaqueLocation();
-        // Existing official protected scalar reader owns S3. Do not borrow an OSS Blob role.
-        if(!uri.startsWith("s3://") || !selected.manifest().getContentSha256().equals(fragment.getManifestSha256()))throw denied();
+        var binding = selected.binding();
+        var issued = binding.requireIssued(CanonicalTaskAdmissionSeals.create(task), submission.taskApproval(), uri);
+        if (!binding.manifest().getContentSha256().equals(fragment.getManifestSha256())
+                || !binding.manifest().getRelativePath().equals("_pangrova/prepared/" + pin.fingerprint() + ".manifest")) {
+            throw denied();
+        }
         WorkerNativeStorageTasks.requireCurrent(task,owner);selected.requireCurrent().run();
         try(var lease=catalogs.leaseControl(original.getCatalog(),task.getSecurity(),Optional.empty())){
             var storage=lease.storageBinding();
             if(storage==null || !storage.hasS3() || storage.hasOss() || !storage.getCatalog().equals(original.getCatalog())
                     || !storage.getTenantId().equals(task.getSecurity().getTenantId()) || !NativeStorageScopeResolver.isUnqualifiedRoute(storage))throw denied();
-            WorkerStorageRevisionScope.requireSource(uri,selected.sourceScope(),storage);
+            WorkerStorageRevisionScope.requireSource(uri,binding.sourceScope(),storage);
             // The official managed prepare/commit protocol always produces V2 '_pangrova/prepared/<intent>.manifest'.
             // Source incarnation, generation, accepting revision and physical digest came from the same committed original.
             var accepted=AcceptedSourceSnapshotRef.newBuilder().setCatalog(original.getCatalog()).setTenantId(task.getSecurity().getTenantId())
-                    .setTableId(original.getDataObjectId()).setTableGeneration(selected.generation()).setDatasetUri(uri).setVersion(pin.version())
-                    .setManifestRelativePath(selected.manifest().getRelativePath()).setManifestSha256(fragment.getManifestSha256())
-                    .setPhysicalSchemaSha256(fragment.getPhysicalSchemaSha256()).setSizeBytes(selected.manifest().getRevision().getSizeBytes())
+                    .setTableId(original.getDataObjectId()).setTableGeneration(binding.generation()).setDatasetUri(uri).setVersion(pin.version())
+                    .setManifestRelativePath(binding.manifest().getRelativePath()).setManifestSha256(fragment.getManifestSha256())
+                    .setPhysicalSchemaSha256(fragment.getPhysicalSchemaSha256()).setSizeBytes(binding.manifest().getRevision().getSizeBytes())
                     .setNamingScheme("V2").setMembershipId(pin.fingerprint()).setAcceptedOriginCatalogRevision(original.getCatalog().getCatalogRevision())
-                    .setExactRevisionScopeSha256(selected.sourceScope()).setClosureProfileValue(0).build();
+                    .setExactRevisionScopeSha256(binding.sourceScope()).setClosureProfileValue(pin.blob() ? 2 : 0).build();
             var proof=OrdinaryLanceScalarRead.newBuilder().setDatasetUri(uri).setPhysicalId(original.getDataObjectId())
-                    .setGeneration(selected.generation()).setVersion(pin.version()).setExactRevisionScopeSha256(selected.sourceScope())
-                    .setOriginalManifest(selected.manifest()).addAllOriginalData(selected.data()).addAllPhysicalProjection(selected.projection())
-                    .setIssuedTaskSha256(CanonicalTaskAdmissionSeals.create(task).getCanonicalRequestChecksum().getDigest())
-                    .setWorkerEvidenceSha256(selected.evidenceSha256());
+                    .setGeneration(binding.generation()).setVersion(pin.version()).setExactRevisionScopeSha256(binding.sourceScope())
+                    .setOriginalManifest(binding.manifest()).addAllOriginalData(binding.data()).addAllPhysicalProjection(binding.projection())
+                    .setIssuedTaskSha256(issued)
+                    .setWorkerEvidenceSha256(binding.evidenceSha256());
             // Never invent native field IDs from ordinal positions: the official SDK reopens
             // the original schema from this exact manifest and resolves the sealed SQL projection by name.
             var local=task.toBuilder().addWorkerLocalStorageBindings(storage);var exact=proof.build();
@@ -55,5 +59,5 @@ public final class WorkerLanceQualityRead {
             return local.build();
         }
     }
-    private static SecurityException denied(){return new SecurityException("No original protected scalar task binding");}
+    private static SecurityException denied(){return new SecurityException("No original quality scalar task binding");}
 }

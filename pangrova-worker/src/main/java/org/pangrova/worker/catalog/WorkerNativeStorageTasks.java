@@ -93,7 +93,7 @@ public final class WorkerNativeStorageTasks {
             IcebergReadTaskContract.require(request, submission.taskApproval());
         }
         requireCurrent(request, owner);
-        if (submission.taskApproval().startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+        if (materialization && request.getSplitsCount() == 0) {
             // No source split, path, or scan grant. The independently verified
             // original empty proof binds the same pre-enrolled sink marker.
             var writer=catalogs.resolve(request.getAttempt().getTaskId());

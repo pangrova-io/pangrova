@@ -513,6 +513,9 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = exchange.verifyRemoteShuffle(seal, approval);
+            if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.nativeInput(approval)) {
+                verifyShufflePartition(task, approval, seal, exchange, proof);
+            }
         } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.IcebergCdc events)
                     || request.copySourceRead() != null) {
@@ -663,6 +666,11 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Materialization original membership is private to its selected reader");
         }
+        if (proof != null && proof.shuffleIcebergNativeInput().isPresent()
+                != org.pangrova.protocol.catalog.RemoteShuffleAdmission.nativeInput(approval)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Changed native Shuffle source purpose");
+        }
         if(proof!=null&&proof.materializationNativeInput().isPresent()
                 !=org.pangrova.protocol.catalog.MaterializationTaskContract.isNativeApproval(approval)){
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Changed original Native source purpose");
@@ -681,6 +689,37 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         }
         bindVerifiedTaskAdmission(task.getAttempt().getControlEpoch(), proof);
         return new NetworkAdmission(request, proof);
+    }
+
+    private void verifyShufflePartition(TaskRequest task, com.google.protobuf.ByteString approval,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal, TaskAdmissionAuthority.RemoteShuffle exchange,
+            TaskAdmissionProof proof) {
+        if (proof == null || proof.shuffleIcebergNativeInput().isEmpty()) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Missing native Shuffle proof");
+        }
+        proof.requireFresh();
+        // Empty producers and exchange-only consumers never access source objects.
+        if (task.getSplitsCount() == 0) return;
+        if (!(materializationReadVerifier instanceof org.pangrova.worker.task.admission.ShuffleNativeReadVerifier verifier)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Missing native proof reader");
+        }
+        var evidence = proof.shuffleIcebergNativeInput().orElseThrow();
+        Runnable current = () -> {
+            proof.requireFresh();
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            var live = exchange.verifyRemoteShuffle(seal, approval);
+            live.requireFresh();
+            if (live.originalControlEpoch() != proof.originalControlEpoch()
+                    || live.shuffleIcebergNativeInput().filter(evidence::equals).isEmpty()) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Native Shuffle input changed");
+            }
+        };
+        try {
+            verifier.verifyShufflePartition(task, evidence, current);
+            current.run();
+        } catch (java.io.IOException failure) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Unverified Shuffle input", failure);
+        }
     }
 
     private static void requireUnsignedAllowed(TaskRequest task) {

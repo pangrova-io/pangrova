@@ -31,11 +31,18 @@ public final class LanceProtectedScalarSource {
         var original=LanceProtectedTask.evidence(task,approval,workerInput);
         requireCurrent.run();
         if(original.history().isEmpty())return original.data();
-        var policy=original.policy().policy();var source=policy.source();
+        return selectedBlob(task,original.policy().policy().source(),original.manifest(),original.history(),frames,requireCurrent);
+    }
+
+    // Called only after the role owner verified the task and decoded its own restricted evidence.
+    static List<ObjectRef> selectedBlob(TaskRequest task, SourcePublicationIntentCodec.SourceIdentity source,
+            ObjectRef manifestReceipt, List<LanceProtectedTask.OriginalFrame> history,
+            ExactFrameReader frames, Runnable requireCurrent) throws IOException {
+        if(history.isEmpty())throw denied();
         var physical=task.getSplits(0).getFileDetail().getScanPartition().getPhysicalSchemaSha256();
         var catalog=task.getSplits(0).getCatalog();var out=new ArrayList<ObjectRef>();
         var paths=new HashSet<String>();var fp="";ByteString pack=ByteString.EMPTY;ObjectRef priorManifest=null;
-        for(var entry:original.history()){
+        for(var entry:history){
             var frame=entry.object();requireCurrent.run();byte[] bytes=frames.read(frame);requireCurrent.run();
             if(bytes.length!=frame.revision().sizeBytes() || !Sha256Digests.matchesSha256(bytes,frame.contentSha256()))throw denied();
             var selected=LanceBlobCandidateSelection.parseFrom(bytes);
@@ -71,7 +78,7 @@ public final class LanceProtectedScalarSource {
             var manifest=receipt(source,selected.getManifest());
             if(!selected.getManifest().getRelativePath().equals("_pangrova/prepared/"+entry.fingerprint()+".manifest")
                     || !manifest.contentSha256().equals(entry.manifestSha256())
-                    || entry.version()==original.history().size() && !manifest.equals(original.manifest()))throw denied();
+                    || entry.version()==history.size() && !manifest.equals(manifestReceipt))throw denied();
             var data=selected.getDataAndMediaList().iterator();boolean present=false;
             for(var member:inventory.getMembersList()){
                 if(member.getRole()!=Member.Role.DATA && member.getRole()!=Member.Role.MEDIA)continue;

@@ -128,6 +128,7 @@ public final class WorkerMetaSession implements AutoCloseable {
         public Optional<ByteString> materializationEmptyDeclaration() {
             return selected.materializationEmptyDeclaration();
         }
+        public Optional<ByteString> shuffleIcebergNativeInput() { return selected.shuffleIcebergNativeInput(); }
         public Optional<ByteString> materializationNativeInput() { return selected.materializationNativeInput(); }
         public Optional<ByteString> ordinaryScalarInput() { return selected.ordinaryScalarInput(); }
         public Optional<ByteString> lanceQualityInput() { return selected.lanceQualityInput(); }

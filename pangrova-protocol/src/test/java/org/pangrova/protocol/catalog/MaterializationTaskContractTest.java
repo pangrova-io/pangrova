@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.http.TaskSubmission;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.io.ByteArrayOutputStream;
@@ -82,6 +84,55 @@ class MaterializationTaskContractTest {
         }
     }
 
+    @Test
+    void positiveDependencyClosureHasAnIndependentPinnedPurposeEvenWithoutFiles() throws Exception {
+        var original = task();
+        String upstream = MaterializationTaskContract.candidate("upstream");
+        var names = List.of("warehouse", "__pangrova_materializations", upstream);
+        var plan = Plan.parseFrom(original.getSubstraitPlan()).toBuilder();
+        plan.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getReadBuilder().getNamedTableBuilder()
+                .clearNames().addAllNames(names);
+        var bytes = plan.build().toByteString();
+        var writer = original.toBuilder().setSubstraitPlan(bytes).setSubstraitPlanChecksum(ProtocolChecksums.sha256(bytes));
+        var split = original.getSplits(0);
+        var uri = split.getOpaqueLocation();
+        var raw = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "iceberg", String.join(".", names), split.getSourceSnapshot(), uri, uri, 0, split.getLength(),
+                java.util.Map.of(), split.getFileDetail()));
+        writer.setSplits(0, ExactSourceReadContract.attachIceberg(raw.toBuilder().setCatalog(split.getCatalog()).build(),
+                ExactSourceReadContract.require(split), split.getIcebergExactTableRoot()));
+        var full = writer.build();
+        assertThat(MaterializationReaderTaskContract.isCandidate(full)).isFalse();
+        var ordinary = full.toBuilder();
+        ordinary.getExecutionOptionsBuilder().getWriteBuilder().setTargetTable("warehouse.public.out");
+        assertThat(MaterializationReaderTaskContract.isCandidate(ordinary.build())).isTrue();
+        assertThat(MaterializationReaderTaskContract.isCandidate(full.toBuilder()
+                .setTaskKind(org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ).build())).isTrue();
+        var empty = writer.clearSplits().build();
+        var prefix = MaterializationTaskContract.dependencyPrefix(empty, 47);
+        assertThat(MaterializationTaskContract.dependencySnapshot(empty, prefix)).isEqualTo(47);
+        for (var task : List.of(full, empty)) {
+            var signed = approval(task, upstream);
+            assertThat(MaterializationTaskContract.dependencyInput(task, signed).pinRevision()).isEqualTo(8);
+            assertThat(MaterializationTaskContract.require(task, signed)).isEqualTo(CanonicalTaskAdmissionSeals.create(task));
+            var submitted = SubmitTaskRequest.decode(SubmitTaskRequest.from(task).encode(signed));
+            assertThat(submitted.taskApproval()).isEqualTo(signed);
+            assertThat(submitted.taskRequest()).isEqualTo(task);
+        }
+        assertThatThrownBy(() -> MaterializationTaskContract.require(full, approval(empty, upstream)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MaterializationTaskContract.require(empty, approval(full, upstream)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(java.util.HexFormat.of().formatHex(MaterializationTaskContract.emptyDependencyRoster(empty, prefix).toByteArray()))
+                .isEqualTo("cf913fd3f2c1a49367b0a5f6b62fc2a9d1c08aafa7d2c7e74dc20b7da7c002eb");
+        assertThatThrownBy(() -> MaterializationTaskContract.dependencyPrefix(empty, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MaterializationTaskContract.dependencySnapshot(full, prefix)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MaterializationTaskContract.dependencyPrefix(original.toBuilder().clearSplits().build(), 47))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MaterializationTaskContract.dependencySnapshot(empty, MaterializationEmptyTaskContract.prefix(empty)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static TaskRequest task() throws IOException {
         var original = IcebergWriteTaskContractTest.task(33);
         var split = IcebergReadTaskContractTest.split("file-3");
@@ -100,20 +151,36 @@ class MaterializationTaskContractTest {
     }
 
     private static ByteString approval(TaskRequest task) throws IOException {
+        return approval(task, null);
+    }
+
+    private static ByteString approval(TaskRequest task, String upstream) throws IOException {
         var data = new ByteArrayOutputStream();
         var out = new DataOutputStream(data);
-        MaterializationTaskContract.prefix(task).writeTo(out);
+        if (upstream == null) {
+            MaterializationTaskContract.prefix(task).writeTo(out);
+        } else {
+            long snapshot = task.getSplitsCount() == 0 ? 47 : task.getSplits(0).getFileDetail().getIceberg().getSnapshotId();
+            MaterializationTaskContract.dependencyPrefix(task, snapshot).writeTo(out);
+        }
         for (long number : new long[] {2, 1, 11, 21, 3}) out.writeLong(number);
         var digest = ProtocolChecksums.sha256(new byte[32]).getDigest();
         digest.writeTo(out);
         digest.writeTo(out);
-        for (var text : List.of("warehouse", "iceberg-inc", "raw", "events")) text(out, text);
+        for (var text : List.of("warehouse", "iceberg-inc", upstream == null ? "raw" : "__pangrova_materializations",
+                upstream == null ? "events" : upstream)) text(out, text);
         out.writeLong(31);
         out.writeLong(41);
         digest.writeTo(out);
         ProtocolChecksums.sha256(task.getExecutionOptions().getWrite().getOutputBinding()
                 .toByteString()).getDigest().writeTo(out);
         digest.writeTo(out);
+        if (upstream != null) {
+            digest.writeTo(out);
+            out.writeLong(8);
+            out.writeLong(7);
+            digest.writeTo(out);
+        }
         text(out, task.getSecurity().getTenantId());
         text(out, task.getSecurity().getPrincipal());
         digest.writeTo(out);

@@ -73,6 +73,39 @@ impl ScheduledQualityClosure {
 }
 
 impl QueryJournalRecord {
+    /// Receipt identity for finalizing a previously committed CDC execution.
+    /// No stored terminal bytes are re-encoded or replaced by recovery.
+    pub fn verified_cdc_identity(
+        &self,
+        admission: &OriginalQueryAdmission,
+        max: u64,
+    ) -> Result<crate::execution::owner::ClosedScheduledQuality, CodecError> {
+        self.require_original_admission(admission)?;
+        let Self::Accepted {
+            value,
+            terminal_proof: Some(t),
+            terminal_transfer: None,
+            write_commit: Some(_),
+            ..
+        } = self
+        else {
+            return Err(CodecError::Inconsistent);
+        };
+        let draft = value.terminal_draft()?;
+        if !matches!(admission.origin, QueryOrigin::ScheduledCdc(_))
+            || draft.owner != value.original_owner
+            || draft.state != TerminalQueryState::Finished
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(crate::execution::owner::ClosedScheduledQuality {
+            execution_id: draft.owner.execution_id.clone(),
+            event_id: draft.event_id,
+            draft_sha256: draft.commitment(max)?,
+            verified_revision: t.cuts.verified_cut().ok_or(CodecError::Inconsistent)?.index,
+        })
+    }
+
     /// Complete only the terminal already verified by the original CDC publisher.
     /// The successor cannot change the event, admit work, or mint an object receipt.
     pub fn recover_verified_cdc(

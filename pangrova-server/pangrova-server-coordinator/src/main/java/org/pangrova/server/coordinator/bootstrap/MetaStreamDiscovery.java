@@ -48,7 +48,8 @@ final class MetaStreamDiscovery implements AutoCloseable {
     private final ScheduledExecutorService scheduler;
     private final MetaStreamWatermarks watermarks =
             new MetaStreamWatermarks(new CommittedWatermarkProjection());
-    private volatile ScheduledFuture<?> active;
+    private volatile Scan active;
+    private ScheduledFuture<?> task;
 
     MetaStreamDiscovery(CoordinatorMetaRuntime runtime, Supplier<OptionalLong> held, MetaSourceObjects objects,
             MetaCdcWork work) {
@@ -63,14 +64,21 @@ final class MetaStreamDiscovery implements AutoCloseable {
     synchronized void start() {
         if (active != null) throw new IllegalStateException("Stream discovery already active");
         var scan = new Scan();
-        active = scheduler.scheduleWithFixedDelay(
-                () -> ExecutorDrain.runOwned(scheduler, () -> discover(scan)),
-                0, INTERVAL.toMillis(), TimeUnit.MILLISECONDS);
+        active = scan;
+        try {
+            task = scheduler.scheduleWithFixedDelay(
+                    () -> ExecutorDrain.runOwned(scheduler, () -> discover(scan)),
+                    0, INTERVAL.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (RuntimeException failed) {
+            active = null;
+            throw failed;
+        }
     }
 
     synchronized void stop() {
-        if (active != null) active.cancel(false);
         active = null;
+        if (task != null) task.cancel(false);
+        task = null;
         watermarks.reset();
     }
 
@@ -85,6 +93,10 @@ final class MetaStreamDiscovery implements AutoCloseable {
     static final class Scan {
         private Optional<ByteString> cursor = Optional.empty();
         private long term;
+
+        void requireActive(Scan current) {
+            if (this != current) throw new IllegalStateException("Stream discovery interval ended");
+        }
 
         boolean begin(long current) {
             if (current <= 0) throw new IllegalArgumentException("Invalid maintenance term");
@@ -109,6 +121,7 @@ final class MetaStreamDiscovery implements AutoCloseable {
 
     private void discover(Scan scan) {
         try {
+            if (scan != active) return;
             var term = held.get();
             if (term.isEmpty()) return;
             long selectedTerm = term.getAsLong();
@@ -126,9 +139,12 @@ final class MetaStreamDiscovery implements AutoCloseable {
                     MetadataPageRequest.runningStreams(StreamState.RUNNING_PAGE_SCHEMA,
                             holder, selectedTerm, scan.cursor()),
                     deadline, workflow);
-            scan.visit(page, workflow::requireLive, row -> {
+            scan.visit(page, () -> {
+                scan.requireActive(active);
+                workflow.requireLive();
+            }, row -> {
                 try {
-                    enroll(row, holder, selectedTerm, page.expiresAt(), workflow);
+                    enroll(scan, row, holder, selectedTerm, page.expiresAt(), workflow);
                 } catch (IOException | RuntimeException failure) {
                     // Provider exceptions may include connection properties.
                     LOG.warn("event=stream_checkpoint_refused checkpoint={} cause={}",
@@ -149,12 +165,11 @@ final class MetaStreamDiscovery implements AutoCloseable {
                 && candidate.epoch() == row.epoch() && !row.suspended()).findFirst();
     }
 
-    private void enroll(Current row, org.pangrova.protocol.meta.v1.CoordinatorProcessFence holder, long term,
-            java.time.Instant deadline, MetaCallDeadline workflow) throws IOException {
-        var interval = active;
+    private void enroll(Scan scan, Current row, org.pangrova.protocol.meta.v1.CoordinatorProcessFence holder,
+            long term, java.time.Instant deadline, MetaCallDeadline workflow) throws IOException {
         Runnable currentTerm = () -> {
-            if (interval == null || active != interval || !holder.equals(runtime.currentProcessFence())
-                    || held.get().orElse(0) != term) {
+            scan.requireActive(active);
+            if (!holder.equals(runtime.currentProcessFence()) || held.get().orElse(0) != term) {
                 throw new IllegalStateException("Maintenance holder changed");
             }
         };

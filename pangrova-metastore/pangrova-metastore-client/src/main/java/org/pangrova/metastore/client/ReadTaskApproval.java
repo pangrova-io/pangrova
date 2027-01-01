@@ -187,6 +187,17 @@ public final class ReadTaskApproval {
         return selected(target, input, task, prefix, admitted);
     }
 
+    /** The complete original SDK roster is bound before stage placement, never supplied by a Worker. */
+    public static ByteString nativeRemoteShuffle(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, java.util.List<org.pangrova.protocol.v2.DataSplit> original, ByteString caller, int port) {
+        if (original.isEmpty() || original.size() > 512 || !java.util.Set.copyOf(original).containsAll(task.getSplitsList())) {
+            throw new SecurityException("Shuffle assignment left the admitted native source");
+        }
+        var first = original.get(0);
+        var prefix = org.pangrova.protocol.catalog.RemoteShuffleAdmission.nativeSelection(task, first, caller, port);
+        return nativeSource(target, input, task, prefix, first);
+    }
+
     private static ByteString selected(IcebergInputReader.Target target, IcebergInputReader.Input input,
             TaskRequest task, ByteString prefix) {
         return selected(target, input, task, prefix, task.getSplits(0));
@@ -332,7 +343,7 @@ public final class ReadTaskApproval {
     public static ByteString dependencyMaterialization(IcebergInputReader.Target target,IcebergInputReader.Input input,
             TaskRequest task,MaterializationDefinitionClient.Intent intent,String outputSha256,String authorizationSha256,
             MaterializationReaderClient.Request reader,MaterializationReaderClient.Observation observed,Map<Integer,String> fields){
-        var prefix=org.pangrova.protocol.catalog.MaterializationTaskContract.dependencyPrefix(task);
+        var prefix=org.pangrova.protocol.catalog.MaterializationTaskContract.dependencyPrefix(task, input.snapshot().snapshotId());
         var read=reader.dependency().orElseThrow();
         if(!(intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh)||intent.dependency().isEmpty()
                 ||!intent.dependency().orElseThrow().equals(MaterializationDefinitionClient.DependencySeedBinding.original(reader))
@@ -360,19 +371,33 @@ public final class ReadTaskApproval {
 
     private static ByteString nativeMaterializationSource(IcebergInputReader.Target target,IcebergInputReader.Input input,
             TaskRequest task,ByteString prefix) {
-        var split=task.getSplits(0);
-        var deployment=split.getCatalog();
+        if (task.getSplitsCount() == 0 && prefix.startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.DEPENDENCY_MARKER)) {
+            return nativeSource(target, input, task, prefix, task.getExecutionOptions().getWrite().getOutputBinding()
+                    .getConnector().getCatalog(), org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.source(task));
+        }
+        return nativeSource(target, input, task, prefix, task.getSplits(0));
+    }
+
+    private static ByteString nativeSource(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, ByteString prefix, org.pangrova.protocol.v2.DataSplit split) {
+        if (input.snapshot().snapshotId() != split.getFileDetail().getIceberg().getSnapshotId()
+                || !input.table().location().equals(split.getIcebergExactTableRoot())) {
+            throw new SecurityException("Changed original native Iceberg snapshot");
+        }
+        return nativeSource(target, input, task, prefix, split.getCatalog(), split.getSourceId());
+    }
+
+    private static ByteString nativeSource(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, ByteString prefix, org.pangrova.protocol.v2.CatalogExecutionBinding deployment, String source) {
         if(input.nativeEvidence().isEmpty() || input.membershipSha256().isEmpty()
                 || input.signedRosterSha256().isPresent() || !input.members().isEmpty()
-                || input.snapshot().snapshotId()!=split.getFileDetail().getIceberg().getSnapshotId()
                 || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c->!c.readable()||c.requiresMask())
-                || !input.table().location().equals(split.getIcebergExactTableRoot())
                 || !input.uuid().toString().equals(input.table().tableUuid())
                 || !task.getSecurity().getTenantId().equals(target.tenant())||!task.getSecurity().getPrincipal().equals(target.principal())
                 || !deployment.getCatalogName().equals(target.catalog())||!deployment.getCatalogIncarnationId().equals(target.incarnation())
                 ||deployment.getCatalogRevision()!=target.catalogRevision()
-                ||!split.getSourceId().equals(String.join(".",target.catalog(),target.schema(),target.table()))) {
-            throw new SecurityException("Changed original native materialization source");
+                ||!source.equals(String.join(".",target.catalog(),target.schema(),target.table()))) {
+            throw new SecurityException("Changed original native Iceberg source");
         }
         return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
             prefix.writeTo(out);

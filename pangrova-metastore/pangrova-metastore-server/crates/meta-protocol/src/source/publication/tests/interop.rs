@@ -290,6 +290,7 @@ fn original_java_source_task_and_frame_vectors() {
         hex(&plan.commitment().unwrap()),
         "b447f7aab5d8081f98d5989681af6f9aaaba4b100864becdfd9449ebafcbed32"
     );
+    original_retained_file_subject(&plan);
     let request = object("frames/request", "v2", 128, 0x1e);
     let task = OriginalSourceTask {
         execution: "query".into(),
@@ -467,4 +468,45 @@ fn original_java_source_task_and_frame_vectors() {
         trailing.push(0);
         assert!(SourceIntent::decode_body(30, &trailing).is_err());
     }
+}
+
+fn original_retained_file_subject(original: &crate::source::task::OriginalSourceTaskPlan) {
+    use crate::source::{
+        query::{OriginalQueryAdmission, QueryOrigin},
+        session::{SqlOwner, SqlProperties},
+        subject::{SourceSubjectAttestation, SubjectAuthority},
+        task::OriginalTaskSource,
+    };
+    let actor = SqlOwner { tenant: "tenant".into(), principal: "writer".into() };
+    let admission = OriginalQueryAdmission {
+        scoped_request_fingerprint: QueryOrigin::Ordinary.scoped_fingerprint(&actor, [0x12; 32]),
+        owner: actor, query_operation_id: b"query".to_vec(), origin: QueryOrigin::Ordinary,
+        admitted_at: at(3), expires_at: at(40), raw_request_fingerprint: [0x12; 32],
+        effective_properties_sha256: SqlProperties(vec![]).commitment().unwrap(),
+    };
+    assert!(admission.evidence().is_err());
+    let mut plan = original.clone();
+    plan.authority.source = OriginalTaskSource::LanceRetainedFile {
+        input: [0x20; 32], target: Box::new(original.source.lance().unwrap().clone()),
+    };
+    plan.partitions = vec![(0, 0)];
+    plan.authority.query_admission_sha256 = admission.commitment().unwrap();
+    let mut subject = SourceSubjectAttestation {
+        tenant: "tenant".into(), principal: "writer".into(), query_operation_id: b"query".to_vec(),
+        authenticated_at: at(2), admitted_at: at(3), expires_at: at(20),
+        issuer_certificate_sha256: [0x36; 32], issuer_enrollment_revision: 7,
+        original_query_admission_sha256: plan.query_admission_sha256,
+        statement_sha256: plan.commitment().unwrap(),
+        authority: SubjectAuthority::RetainedFile(Box::new(plan.clone())),
+    };
+    assert_eq!(hex(&subject.commitment().unwrap()),
+        "c48e513919faf699bf589ee20752bcd7bc7583e0df2b730ecc1e89cb8b9b6bf7");
+    assert_eq!(SourceSubjectAttestation::decode(&subject.encode(11).unwrap()).unwrap().1, subject);
+    assert!(admission.subject_evidence(&subject).is_ok());
+    plan.authority.source = original.source.clone();
+    subject.statement_sha256 = plan.commitment().unwrap();
+    subject.authority = SubjectAuthority::RetainedFile(Box::new(plan));
+    assert!(subject.commitment().is_err());
+    subject.authority = SubjectAuthority::Session { id: [1; 16], revision: 0 };
+    assert!(admission.subject_evidence(&subject).is_err());
 }

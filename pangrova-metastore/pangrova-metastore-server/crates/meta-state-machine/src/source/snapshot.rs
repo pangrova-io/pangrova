@@ -20,6 +20,7 @@ mod lance_quality;
 mod lance_blob_reader;
 mod lance_official_btree;
 mod lance_projection;
+mod lance_retired;
 mod lance_read_control;
 mod quality;
 mod security_audit;
@@ -944,7 +945,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 let SourceRelativeValue::Admission(a) = admission.value else {
                     return Err(err("subject missing original query admission"));
                 };
-                let original = a.evidence().map_err(err)?;
+                let original = a.subject_evidence(s).map_err(err)?;
                 let raw = self.raw(
                     &directory::actor_enrollment_key(self.generation, s.issuer_certificate_sha256)
                         .map_err(err)?,
@@ -971,8 +972,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     || issuer.role != RootActorRole::AuthenticationIssuer
                     || original.tenant != s.tenant
                     || original.principal != s.principal
-                    || original.session_id != s.session_id
-                    || original.session_revision != s.session_revision
+                    || original.origin != s.origin()
                     || original.admitted_at != s.admitted_at
                     || s.expires_at > original.expires_at
                     || s.original_query_admission_sha256 != original.original_query_admission_sha256
@@ -1513,57 +1513,10 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 }
             }
             SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot)) => {
-                use meta_protocol::source::lance::{Slot, declaration_key};
-                let s = match slot.as_ref() {
-                    Slot::Document(d) => &d.source,
-                    Slot::Physical(s) => s,
-                };
-                let (schema,event) = match self.source(source::source_head_key(self.generation,s).map_err(err)?)? {
-                    SourceCell::Head(head) if head.source==*s => (head.schema_sha256,false),
-                    SourceCell::EventHead(head) if head.source==*s => (head.schema,true),
-                    _=>return Err(err("orphan Lance declaration")),
-                };
-                let ns = meta_protocol::source::lance::namespace::Name::for_source(s);
-                if !matches!(self.source(ns.key(self.generation).map_err(err)?)?,
-                    SourceCell::LanceNamespace(row) if row.live && row.name == ns)
-                {
-                    return Err(err("foreign Lance source or missing live namespace"));
-                }
-                match slot.as_ref(){
-                    Slot::Document(d)=>{
-                        let root=Slot::Physical(s.clone());
-                        if schema!=d.schema_sha256 || event && !d.event_table() || self.source(root.key(self.generation).map_err(err)?)?!=SourceCell::LanceDeclaration(Box::new(root)){
-                            return Err(err("Lance declaration lost its original schema or root"));
-                        }
-                    }
-                    Slot::Physical(_)=>{
-                        let key=declaration_key(self.generation,s.table_uuid().map_err(err)?).map_err(err)?;
-                        if !matches!(self.source(key)?,SourceCell::LanceDeclaration(row) if matches!(row.as_ref(),Slot::Document(d) if d.source==*s)){
-                            return Err(err("orphan Lance root"));
-                        }
-                    }
-                }
+                self.check_lance_declaration(slot, record.revision)?;
             }
             SourceRelativeValue::Source(SourceCell::BlobRetentionCoverage(c)) => {
-                use meta_protocol::source::lance::{declaration_key, Slot};
-                let key = declaration_key(self.generation, c.table).map_err(err)?;
-                let d = self.optional_record(key)?.ok_or_else(|| err("missing original Blob coverage declaration"))?;
-                let SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot)) = d.value else {
-                    return Err(err("invalid original Blob coverage declaration"));
-                };
-                let Slot::Document(v) = slot.as_ref() else { return Err(err("foreign original Blob coverage declaration")); };
-                let matches_source = match self.source(source::source_head_key(self.generation, &v.source).map_err(err)?)? {
-                    SourceCell::Head(h) => h.source==v.source && (h.accepted.is_none() || c.accepted==h.version)
-                        && (h.version!=0 || c.accepted==0)
-                        && (!v.event_table() || h==v.initial() && c.allocated==0),
-                    SourceCell::EventHead(h) => h.source==v.source && h.schema==v.schema_sha256
-                        && v.event_table() && c.allocated==0 && c.accepted==0,
-                    _=>false,
-                };
-                if d.revision != c.declared_revision || v.declaration_sha256 != c.declaration
-                    || v.source.table_uuid() != Ok(c.table) || !matches_source {
-                    return Err(err("Blob coverage differs from the original declaration or accepted head"));
-                }
+                self.check_lance_coverage(c, record.revision)?;
             }
             SourceRelativeValue::Source(SourceCell::BlobMetadataCustody(custody)) => {
                 let key = source::original_stage_seal_key(self.generation, &custody.fingerprint).map_err(err)?;
@@ -1634,10 +1587,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(SourceCell::LancePublication(row)) => {
                 use meta_protocol::source::ordinary::{key, Phase};
                 let original=&row.original;
-                let source_key=source::source_head_key(self.generation,&row.source).map_err(err)?;
-                let SourceCell::Head(head)=self.source(source_key)? else {
-                    return Err(err("ordinary publication without its source"));
-                };
+                let head = self.lance_history_head(&row.source, record.revision)?;
                 if row.source != head.source || head.head_revision < original.query.expected_head_revision
                     || head.version < original.version || row.published && (head.version <= original.version
                         || head.version == original.version+1 && head.ordinary.as_deref() != Some(&row.root().map_err(err)?)) {
@@ -1753,11 +1703,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     .source
                     .lance()
                     .map_err(|_| err("native task plan unqualified"))?;
-                let SourceCell::Head(head) =
-                    self.source(source::source_head_key(self.generation, lance).map_err(err)?)?
-                else {
-                    return Err(err("original task plan lacks source head"));
-                };
+                let head = self.lance_history_head(lance, record.revision)?;
                 if !same_source(&head.source, lance)
                     || plan.base_head_revision > head.head_revision
                     || plan.base_version > head.version
@@ -1895,11 +1841,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     .source
                     .lance()
                     .map_err(|_| err("native task frame unqualified"))?;
-                let SourceCell::Head(head) =
-                    self.source(source::source_head_key(self.generation, lance).map_err(err)?)?
-                else {
-                    return Err(err("original task frame lacks source head"));
-                };
+                let head = self.lance_history_head(lance, record.revision)?;
                 if !same_source(&head.source, lance)
                     || frame.owner.base_head_revision > head.head_revision
                     || frame.owner.base_version > head.version

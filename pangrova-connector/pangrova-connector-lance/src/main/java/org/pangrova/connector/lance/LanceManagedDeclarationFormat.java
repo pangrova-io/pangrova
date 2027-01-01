@@ -114,6 +114,56 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
     }
 
     @Override
+    public org.pangrova.connector.api.metadata.table.ConnectorReadSelection qualitySelection(String catalog,
+            SourceTableState original, AcceptedSourceSnapshot snapshot, long rows,
+            java.util.Map<String,Integer> fields, java.util.OptionalInt blobField) {
+        var table = LanceCatalogStore.decode(project(catalog, original, snapshot.version(), rows));
+        if (!snapshot.datasetUri().startsWith("s3://") || snapshot.exactRevisionScopeSha256().isEmpty()
+                || !snapshot.datasetUri().equals(original.datasetUri()) || !snapshot.tableId().equals(original.tableId())
+                || !snapshot.tenant().equals(original.key().tenant()) || snapshot.generation() != original.generation()
+                || !snapshot.deployment().catalog().equals(catalog)
+                || !java.util.Arrays.equals(snapshot.schemaSha256(), original.schemaSha256())
+                || table.columns().size() != fields.size() || java.util.Set.copyOf(fields.values()).size() != fields.size()
+                || LanceManagedBlobDeclaration.declared(table.properties()) != blobField.isPresent()) {
+            throw new SecurityException("Different quality declaration or manifest fields");
+        }
+        var blob = blobField.isPresent()
+                ? LanceManagedBlobDeclaration.qualifiedWriteColumns(table.properties(), table.columns()).get(0) : null;
+        var columns = new java.util.ArrayList<ConnectorTableMetadata.Column>();
+        for (var field : table.columns()) {
+            var column = field.metadata();
+            var id = fields.get(column.name());
+            if (id == null || id < 0 || column.fieldId().isPresent() && column.fieldId().getAsInt() != id) {
+                throw new SecurityException("Missing original quality field");
+            }
+            if (column.name().equals(blob)) {
+                if (id != blobField.orElseThrow()) throw new SecurityException("Different original Blob field");
+                continue;
+            }
+            switch (column.type()) {
+                case BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, FLOAT, DOUBLE, VARCHAR, DATE, TIMESTAMP,
+                        TIMESTAMP_TZ, DECIMAL -> columns.add(new ConnectorTableMetadata.Column(column.name(),
+                                column.type(), java.util.OptionalInt.of(id), column.parameterizedType(), column.writeDefault()));
+                default -> throw new SecurityException("Non-scalar quality projection");
+            }
+        }
+        if (columns.isEmpty()) throw new SecurityException("No scalar quality columns");
+        var shape = LanceReadSelection.declaration(table);
+        var metadata = new ConnectorTableMetadata(shape.table(), columns.stream().map(ConnectorTableMetadata.Column::name).toList(),
+                columns, blobField.isPresent() ? java.util.Map.of() : shape.properties(), shape.identity());
+        var owner = LanceGeneratedSourceEvidence.physicalOwner(snapshot);
+        var schema = new org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity(
+                table.tableIdentity().orElseThrow(), "lance-physical-fields-v1:" + owner.identity(), columns,
+                org.pangrova.connector.api.enums.FieldIdStability.SELECTED_SOURCE);
+        var binding = LanceReadSelection.capture(new LanceSnapshotResolver.Selection(table, Optional.of(snapshot)));
+        return new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(table,
+                new org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata(metadata,
+                        org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT),
+                binding.statistics(), binding.state(), binding.snapshotId(), binding.sourceIdentity(),
+                Optional.of(schema), Optional.empty(), Optional.of(owner));
+    }
+
+    @Override
     public org.pangrova.connector.api.metadata.table.ConnectorReadSelection originalBlobSelection(String catalog,SourceTableState head,
             AcceptedSourceSnapshot snapshot,String column,long stableRow) {
         var table=LanceCatalogStore.decode(head);

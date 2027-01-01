@@ -12,7 +12,7 @@ pub struct Worker {
     pub approval: Vec<u8>,
 }
 impl Worker {
-    pub fn quality(&self)->bool{self.pin.len()==125 && self.pin.starts_with(b"LQN1") && self.pin[4]==4}
+    pub fn quality(&self)->bool{self.pin.len()==125 && self.pin.starts_with(b"LQN1") && matches!(self.pin[4],4|5)}
     pub fn indexed(&self) -> bool {
         self.pin.len() == 125 && self.pin.starts_with(b"LBN1") && self.pin[4] == 5
     }

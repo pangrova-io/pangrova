@@ -363,25 +363,24 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             return materializationReader(state, request, seal);
         }
         if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
-            MetaIcebergReadEvidence evidence;
+            MetaShuffleReadEvidence evidence;
             String commitment;
             if (state != null && state.hasJoinedTerminal()) {
                 evidence = MetaReadAdmission.requireJoinedConsumer(state, tasks, request);
                 commitment = state.joinedAcceptanceSha256();
             } else {
                 var admission = MetaReadAdmission.require(state, tasks, request);
-                evidence = MetaIcebergReadEvidence.require(state);
+                evidence = MetaShuffleReadEvidence.require(state.requireSelectedReadPlan());
                 commitment = state.journalAcceptanceSha256(admission);
             }
-            if (!embedding.isEmpty() || evidence.quality().isPresent() || evidence.index().isPresent()
+            if (!embedding.isEmpty()
                     || !CanonicalTaskAdmissionSeals.create(task).equals(seal)
                     || task.getExchangeInputsCount() == 0
                             && !Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray())
                             .equals(evidence.planSha256())) {
                 throw new SecurityException("Changed remote Shuffle source or purpose");
             }
-            var selection = ReadTaskApproval.remoteShuffle(evidence.target(), evidence.input(), task,
-                    evidence.split(), transportLeaf(worker), worker.copyTaskTlsPort());
+            var selection = evidence.approval(task, transportLeaf(worker), worker.copyTaskTlsPort());
             return new Selection(commitment, selection, ReadTaskWindow.Source.remoteShuffle(task));
         }
         if (managedInsert(task)) return insert(state, request, seal);
@@ -597,8 +596,8 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                         (org.pangrova.query.api.session.StatementAuthorityBinding)value))) {
             throw new SecurityException("Changed materialization output");
         }
-        if (task.getSplitsCount()==0) {
-            if (intent.interval().isPresent() || intent.dependency().isPresent()) {
+        if (task.getSplitsCount()==0 && intent.dependency().isEmpty()) {
+            if (intent.interval().isPresent()) {
                 throw new SecurityException("An empty declaration cannot replace a retained materialization input");
             }
             scheduled.ifPresent(MetaScheduledMaterializationRun::requireHolder);
@@ -678,7 +677,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             requireInsertAcceptance(event,state.journalGrant(),binding,dependency.target,scoped,commitment);
             var output=Sha256Digests.sha256Hex(write.writeOutputBinding());var authorization=org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.authorizationSha256(approval.receipt());
             return new Selection(commitment,ReadTaskApproval.dependencyMaterialization(dependency.target,selected,task,intent,output,authorization,
-                    dependency.request,observed,dependency.fields),ReadTaskWindow.Source.dependencyMaterialization(task,dependency.request.digest(),
+                    dependency.request,observed,dependency.fields),ReadTaskWindow.Source.dependencyMaterialization(task,selected.snapshot().snapshotId(),dependency.request.digest(),
                     intent.refreshOperationSha256(),output,authorization,observed.pinRevision(),dependency.request.scope().minimumPublicationRevision()));
         }
         if(state.requireSelectedReadPlan() instanceof MetaNativeMaterializationInputEvidence evidence){

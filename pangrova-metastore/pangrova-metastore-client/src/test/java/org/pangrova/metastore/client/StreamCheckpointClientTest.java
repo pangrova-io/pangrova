@@ -81,10 +81,36 @@ class StreamCheckpointClientTest {
         assertThat(StreamCheckpointClient.progress(record, 7)).contains(progress.build());
         assertThatThrownBy(() -> StreamCheckpointClient.progress(record, 6)).isInstanceOf(RuntimeException.class);
         invalidProgress(record.toBuilder().setProgress(progress.clone().clearTableUuid()));
+        invalidProgress(record.toBuilder().setProgress(progress.clone().clearFrontier()));
+        invalidProgress(record.toBuilder().setProgress(progress.clone().setFrontier(
+                AnchorInstant.newBuilder().setEpochSecond(8))));
         invalidProgress(record.toBuilder().setProgress(progress.clone().setPoints(0, point.clone().clearMaximum())));
         invalidProgress(record.toBuilder().setProgress(progress.clone().setPoints(0, point.clone().setPartition(2))));
         invalidProgress(record.toBuilder().setEnrollment(enrolled.addPartitions(FIRST.toBuilder().setPartition(1))));
         invalidProgress(record.toBuilder().setEnrollment(VALUE));
+    }
+
+    @Test
+    void frontierUsesTheSlowestCompletePartitionAndExactSubsecondLateness() {
+        var uuid = ByteString.copyFromUtf8("0123456789abcdef");
+        var policy = StreamWatermarkPolicy.newBuilder().setPolicyId(uuid).setSeconds(1).setNanos(400_000_000);
+        var enrolled = VALUE.toBuilder().addPartitions(FIRST.toBuilder().setPartition(1)).setWatermark(policy);
+        var first = StreamPartitionProgress.newBuilder().setTopic("orders").setNext(9)
+                .setMaximum(AnchorInstant.newBuilder().setEpochSecond(15));
+        var slow = first.clone().setPartition(1).setNext(4)
+                .setMaximum(AnchorInstant.newBuilder().setEpochSecond(10).setNano(100_000_000));
+        var progress = StreamCommitProgress.newBuilder().setTableUuid(uuid).setAppliedRevision(7)
+                .setCommitFingerprint(uuid.concat(uuid)).addPoints(first).addPoints(slow)
+                .setFrontier(AnchorInstant.newBuilder().setEpochSecond(8).setNano(700_000_000));
+        var selected = StreamDefinitionRecord.newBuilder().setEnrollment(enrolled).setProgress(progress);
+        assertThat(StreamCheckpointClient.progress(selected.build(), 7)).contains(progress.build());
+        var wrong = progress.clone().setFrontier(AnchorInstant.newBuilder().setEpochSecond(9));
+        invalidProgress(selected.clone().setProgress(wrong));
+        var blocked = progress.clone().setBlocked(true).setFrontier(AnchorInstant.newBuilder().setEpochSecond(7));
+        assertThat(StreamCheckpointClient.progress(selected.clone().setProgress(blocked).build(), 7))
+                .contains(blocked.build());
+        progress.setPoints(1, slow.clearMaximum()).clearFrontier();
+        assertThat(StreamCheckpointClient.progress(selected.setProgress(progress).build(), 7)).contains(progress.build());
     }
 
     @Test

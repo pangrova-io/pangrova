@@ -137,9 +137,17 @@ public final class PlanningSnapshotSelectors {
         if (exact.size() != 1 || !exact.containsKey(name) || history(session).isPresent()
                 || !metadataOnlyDeployments(session).isEmpty()) return Optional.empty();
         var selected = exact.get(name);
-        return selected.handle() instanceof org.pangrova.connector.api.metadata.SelectedTableRead.RetainedFilePin pin
-                && session.getQueryAuthority().filter(owner -> owner.queryId().equals(pin.queryId())).isPresent()
-                ? Optional.of(selected) : Optional.empty();
+        if (!(selected.handle() instanceof org.pangrova.connector.api.metadata.SelectedTableRead.RetainedFilePin pin)) {
+            return Optional.empty();
+        }
+        if (!ConnectorFormat.LANCE.formatName().equals(requireExactTableIdentity(selected).format())
+                || session.getQueryAuthority().filter(owner -> !owner.isClosed() && owner.queryId().equals(pin.queryId())).isEmpty()
+                || selected.declaration().requireExactDeclaration().fileColumns().stream().noneMatch(
+                        field -> field.columnName().equals(pin.column()) && field.storage()
+                                == org.pangrova.connector.api.enums.FileColumnStorageMode.MANAGED)) {
+            throw new SecurityException("Different retained FILE policy owner or declaration");
+        }
+        return Optional.of(selected);
     }
 
     static Map<QualifiedTableName, ConnectorReadSelection> exactSelections(ConnectorSession session) {

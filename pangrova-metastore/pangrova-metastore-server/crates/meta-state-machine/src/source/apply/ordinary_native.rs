@@ -71,7 +71,7 @@ fn original(
         || a.owner.principal != w.scope.principal
         || sub.principal != a.owner.principal
         || sub.tenant != a.owner.tenant
-        || !matches!(a.origin,QueryOrigin::Session{id,revision}if id==sub.session_id&&revision==sub.session_revision)
+        || !matches!(a.origin,QueryOrigin::Session{..}) || a.origin!=sub.origin()
         || sub.statement_sha256 != w.statement_sha256().map_err(err)?
     {
         return Ok(None);

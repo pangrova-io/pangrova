@@ -1566,7 +1566,7 @@ final class QueryBootstrap {
         var runtime = new OriginalReadContinuationRuntime(queryManager, queryDispatcher, durableRecovery, journal,
                 metadataBootstrap.catalogRegistry(), queryExecutionBootstrap.originalResultRecoveryProvider(), release,
                 adaptive, submitDeadlines, asyncSubmitExecutor,
-                new MetaIcebergStageSplits(source, metaCatalogProjection, secretResolver));
+                new MetaIcebergStageSplits(source, metaCatalogProjection, secretResolver), nativeProofReader);
         taskTracker.addExecutionDrainListener(actual -> {
             var compact = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                     .compactExecutionDrainReceipt(actual);

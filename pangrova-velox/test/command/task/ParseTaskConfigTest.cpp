@@ -1264,6 +1264,17 @@ TEST(ParseTaskConfigTest, MaterializationRequiresOriginalSourceAndBoundPrivateSi
     }
     return sha256(roster);
   };
+  emptyProof->clear_empty_source_declaration_sha256();
+  emptyProof->set_native_input_roster_sha256(rosterDigest(empty));
+  EXPECT_TRUE(taskConfigFromRequest(empty, admission).splits.empty());
+  emptyProof->set_source_snapshot_id(0);
+  EXPECT_THROW(taskConfigFromRequest(empty, admission), std::invalid_argument);
+  emptyProof->set_source_snapshot_id(1);
+  emptyProof->set_native_input_roster_sha256(rosterDigest(native));
+  EXPECT_THROW(taskConfigFromRequest(empty, admission), std::invalid_argument);
+  emptyProof->set_native_input_roster_sha256(rosterDigest(empty));
+  emptyProof->set_source_scope_sha256(sha256("not-an-admitted-file"));
+  EXPECT_THROW(taskConfigFromRequest(empty, admission), std::invalid_argument);
   auto* nativeProof = native.mutable_worker_local_storage_bindings(0)->mutable_qualified_materialization_read();
   nativeProof->set_native_input_roster_sha256(rosterDigest(native));
   ASSERT_EQ(taskConfigFromRequest(native,admission).splits.size(),1U);
