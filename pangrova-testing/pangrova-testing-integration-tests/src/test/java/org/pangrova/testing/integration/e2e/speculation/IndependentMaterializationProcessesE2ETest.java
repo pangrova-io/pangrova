@@ -100,6 +100,7 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
     void scheduledSnapshotCdcReusesThePublishedEndpointsAfterRestart() throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
             try {
+                processes.enableScheduledMaterializations();
                 IndependentMaterializationFixture.start(processes, storage);
                 processes.command("CREATE TABLE " + SOURCE
                         + " (id BIGINT, region VARCHAR, amount BIGINT, PRIMARY KEY (id) NOT ENFORCED)", GRPC_TLS);
@@ -134,6 +135,7 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
     void scheduledRefreshAfterRestartPublishesTheFirstCommitOverAnEmptyGeneration() throws Exception {
         try (var storage=new IndependentStageStorage();var processes = new IndependentLocalProcesses()) {
             try {
+                processes.enableScheduledMaterializations();
                 IndependentMaterializationFixture.start(processes,storage);
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
                 processes.query("CREATE DYNAMIC TABLE " + DYNAMIC

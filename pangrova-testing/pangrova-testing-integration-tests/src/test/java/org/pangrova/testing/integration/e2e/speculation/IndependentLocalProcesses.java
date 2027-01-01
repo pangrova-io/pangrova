@@ -64,6 +64,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private final LocalRuntimeArtifacts artifacts;
     private final org.pangrova.worker.function.NativeFunctionConfig functions;
     private final boolean indexing;
+    private boolean scheduledMaterializations;
     private final Inet4Address advertisedAddress;
     private final boolean speculation;
     private final String cdcKafkaBootstrap;
@@ -302,6 +303,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     void useSingleQuerySlot() {
         security.useSingleQuerySlot();
+    }
+
+    /** Keep the real maintenance election enabled across Coordinator restarts. */
+    void enableScheduledMaterializations() {
+        if (coordinator != null || scheduledMaterializations) {
+            throw new IllegalStateException("Select scheduled materializations once before launch");
+        }
+        scheduledMaterializations = true;
     }
 
     void startCoordinatorAndFirstWorker() throws Exception {
@@ -1594,7 +1603,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
             main = canonicalFrozenStageCoordinator ? FrozenStageTerminalFixtureMain.class.getName() : fixture.getName();
         }
         coordinator = launch("coordinator", classpath, main,
-                artifacts.coordinatorPlugins(), coordinatorYaml(cdcKafkaBootstrap != null || indexing ? "COMBINED" : "QUERY"),
+                artifacts.coordinatorPlugins(), coordinatorYaml(
+                        cdcKafkaBootstrap != null || indexing || scheduledMaterializations ? "COMBINED" : "QUERY"),
                 "-Xms128m", "-Xmx512m",
                 "-XX:MaxDirectMemorySize=128m",
                 // CLI status polling and multi-file seeding exceed the public default of 100/min.
