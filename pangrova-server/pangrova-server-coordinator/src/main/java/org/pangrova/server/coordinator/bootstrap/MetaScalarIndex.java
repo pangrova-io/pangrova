@@ -21,7 +21,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
 
-/** Submit one complete local scalar transcript and reopen only its exact authoritative generation. */
+/** Submit one complete scalar transcript and reopen only its exact authoritative generation. */
 record MetaScalarIndex(CoordinatorMetaRuntime runtime) {
     ScalarIndexPublication publish(MetaIndexBuildClaims.Selected session, String attempt, IndexBuildClient.Result claim,
             IndexAuthorityClient.Directory directory, IndexPublicationRequest request,
@@ -51,12 +51,21 @@ record MetaScalarIndex(CoordinatorMetaRuntime runtime) {
                 pending.manifest().manifestSha256(), files);
         long revision = session.client().publish(session.enrollment(), attempt, claim.revision(), directory, selected,
                 deadline, budget);
-        var receipt = readActive(directory.scope(), id, deadline, budget).orElseThrow();
-        if (receipt.manifest().publicationEpoch() != revision
-                || !receipt.manifest().manifestSha256().equals(selected.manifest())) {
+        if (revision <= claim.revision()) {
+            throw new IllegalStateException("Scalar publication did not advance its original claim");
+        }
+        var published = new IndexAuthorityClient.Row(row.id(), row.generation(), row.definition(),
+                row.created(), row.updated(), Optional.of(revision));
+        var proof = readPublication(directory, published, deadline, budget);
+        requireReceipt(selected, revision, proof);
+        return reopen(directory, published, proof);
+    }
+
+    // The file transcript covers path, length and checksum, but not the provider's object version.
+    static void requireReceipt(IndexPublication.Content selected, long revision, IndexPublication proof) {
+        if (!proof.active() || proof.revision() != revision || !proof.content().equals(selected)) {
             throw new IllegalStateException("Wrong scalar publication after commit");
         }
-        return receipt;
     }
 
     // Mapping counts alone cannot distinguish a different input roster of the same size.
@@ -87,92 +96,42 @@ record MetaScalarIndex(CoordinatorMetaRuntime runtime) {
 
     ScalarIndexPublication readActive(IndexAuthorityClient.Directory expected, IndexAuthorityClient.Row expectedRow,
             Instant deadline, MetaCallDeadline budget) {
+        return reopen(expected, expectedRow, readPublication(expected, expectedRow, deadline, budget));
+    }
+
+    private IndexPublication readPublication(IndexAuthorityClient.Directory expected,
+            IndexAuthorityClient.Row expectedRow, Instant deadline, MetaCallDeadline budget) {
         var id = new IndexAuthorityClient.Generation(expectedRow.id(), expectedRow.generation());
         var value = runtime.indexAuthority().read(expected.scope(), Optional.of(id), deadline, budget);
         if (!(value instanceof IndexAuthorityClient.Directory directory)
                 || !directory.tableUuid().equals(expected.tableUuid()) || !row(directory, id).equals(expectedRow)) {
             throw new IllegalStateException("Index declaration changed during publication read");
         }
-        return reopen(directory, id).orElseThrow(() -> new IllegalStateException("Current index publication missing"));
+        return directory.publication().filter(IndexPublication::active)
+                .filter(p -> expectedRow.activeRevision().filter(rev -> rev == p.revision()).isPresent())
+                .orElseThrow(() -> new IllegalStateException("Current index publication missing"));
     }
 
-    Optional<ScalarIndexPublication> readActive(IndexAuthorityClient.Scope scope, IndexAuthorityClient.Generation id,
-            Instant deadline, MetaCallDeadline budget) {
-        var value = runtime.indexAuthority().read(scope, Optional.of(id), deadline, budget);
-        if (!(value instanceof IndexAuthorityClient.Directory directory)) {
-            throw new IllegalStateException("Index publication read unavailable");
+    private static ScalarIndexPublication reopen(IndexAuthorityClient.Directory directory,
+            IndexAuthorityClient.Row row, IndexPublication proof) {
+        var content = proof.content();
+        var id = new IndexAuthorityClient.Generation(row.id(), row.generation());
+        long snapshot = content.snapshot().snapshotId();
+        var staged = staged(directory, row, id, snapshot, row.updated());
+        var scope = directory.scope();
+        var mappings = content.files().stream().map(f -> new IndexFileMapping(
+                staged.indexId(), f.data(), f.artifact(), f.rows(), f.size(), f.checksum(),
+                id.generation(), f.snapshot(), f.sequence(), proof.at(), 0, f.original(),
+                f.original().isPresent() ? scope.incarnation() : "",
+                f.original().isPresent() ? scope.catalogRevision() : 0)).toList();
+        var request = new IndexPublicationRequest(staged.indexId(), content.source(), content.physical(),
+                id.generation(), Long.toString(snapshot), staged.indexType().name(),
+                IndexGenerationFormat.currentScalar(), mappings.size(), staged.updatedAt(), proof.at());
+        var result = ScalarIndexPublication.prepare(staged, request, mappings, proof.revision());
+        if (!result.manifest().manifestSha256().equals(content.manifest())) {
+            throw new IllegalStateException("Invalid scalar publication transcript");
         }
-        return reopen(directory, id);
-    }
-
-    private static Optional<ScalarIndexPublication> reopen(IndexAuthorityClient.Directory directory,
-            IndexAuthorityClient.Generation id) {
-        return directory
-                .publication()
-                .filter(IndexPublication::active)
-                .map(
-                        p -> {
-                            var row = row(directory, id);
-                            var content = p.content();
-                            long snapshot = content.snapshot().snapshotId();
-                            var staged =
-                                    staged(
-                                            directory,
-                                            row,
-                                            id,
-                                            snapshot,
-                                            row.generation() == id.generation()
-                                                    ? row.updated()
-                                                    : row.created());
-                            var mappings =
-                                    content.files().stream()
-                                            .map(
-                                                    f ->
-                                                            new IndexFileMapping(
-                                                                    staged.indexId(),
-                                                                    f.data(),
-                                                                    f.artifact(),
-                                                                    f.rows(),
-                                                                    f.size(),
-                                                                    f.checksum(),
-                                                                    id.generation(),
-                                                                    f.snapshot(),
-                                                                    f.sequence(),
-                                                                    p.at(),
-                                                                    0,
-                                                                    f.original(),
-                                                                    f.original().isPresent()
-                                                                            ? directory
-                                                                                    .scope()
-                                                                                    .incarnation()
-                                                                            : "",
-                                                                    f.original().isPresent()
-                                                                            ? directory
-                                                                                    .scope()
-                                                                                    .catalogRevision()
-                                                                            : 0))
-                                            .toList();
-                            var request =
-                                    new IndexPublicationRequest(
-                                            staged.indexId(),
-                                            content.source(),
-                                            content.physical(),
-                                            id.generation(),
-                                            Long.toString(snapshot),
-                                            staged.indexType().name(),
-                                            IndexGenerationFormat.currentScalar(),
-                                            mappings.size(),
-                                            staged.updatedAt(),
-                                            p.at());
-                            var result =
-                                    ScalarIndexPublication.prepare(
-                                            staged, request, mappings, p.revision());
-                            if (!result.manifest().manifestSha256().equals(content.manifest())) {
-                                throw new IllegalStateException(
-                                        "Invalid scalar publication transcript");
-                            }
-                            return result;
-                        });
+        return result;
     }
 
     private static IndexAuthorityClient.Row row(IndexAuthorityClient.Directory directory,

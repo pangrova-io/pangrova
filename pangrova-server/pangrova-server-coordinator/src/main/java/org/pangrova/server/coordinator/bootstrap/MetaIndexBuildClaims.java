@@ -54,6 +54,16 @@ record MetaIndexBuildClaims(CoordinatorMetaRuntime runtime) implements IndexBuil
         }
     }
 
+    /** Only mutating original-owner receipts can advance the revision used for publication. */
+    static IndexBuildClient.Result advance(IndexBuildClient.Result prior, IndexBuildClient.Result next) {
+        if (!prior.accepted() || prior.revision() <= 0 || prior.heartbeat().isEmpty()
+                || !next.accepted() || next.revision() <= prior.revision() || next.heartbeat().isEmpty()
+                || next.heartbeat().orElseThrow().isBefore(prior.heartbeat().orElseThrow())) {
+            throw new IllegalStateException("Original scalar index claim did not advance");
+        }
+        return next;
+    }
+
     record Selected(IndexBuildClient client, CurrentCoordinatorEnrollment enrollment) {
         IndexBuildClient.Result apply(String index, int generation, String owner, Action action,
                 Instant deadline, MetaCallDeadline budget) {

@@ -5,11 +5,9 @@ description: "Index contracts, build and maintenance paths, and pruning boundari
 
 # Indexing Architecture
 
-> **Scope.** The managed Iceberg path exposes index declarations and a
-> publication command for local scalar mappings. The full SQL build,
-> remote custody, recovery and Native retrieval paths below describe
-> requirements for enabling those capabilities. A declaration alone
-> provides no evidence of a completed build or a pruned scan.
+> **Scope.** Managed Iceberg separates the SQL declaration, physical build
+> and publication. Each stage has its own authority checks. A declaration
+> alone provides no evidence of a completed build or a pruned scan.
 
 ## Index storage
 
@@ -28,32 +26,43 @@ a row filter, or unauthorized or masked build columns. SHOW INDEXES reads
 active declarations from the selected table. DROP retains the original
 identity, so a new declaration with that name cannot accept the old receipt.
 
-A BUILDING result confirms the declaration only. A managed Iceberg scalar
-publisher must present the last accepted build claim revision, matching
-Coordinator enrollment, directory revision, source snapshot and complete
-ordered mapping transcript. MetaServer verifies current ALTER and SELECT
-authority, the source head and the manifest digest. It stores the immutable
-generation and advances its active pointer in one Raft operation. This local
-publication command accepts up to 2,048 mappings within 384 KiB. It does
-not accept remote object revisions or Native retrieval segments.
+A BUILDING result confirms the declaration only. A Coordinator with indexing
+enabled and the maintenance role can submit a scalar build when it can read
+the complete authorized snapshot and has a qualified output location.
+The builder reserves each artifact before writing it, records the original
+output receipt, and confirms every source cursor has closed. The receipt for
+that final drain advances the claim revision even when the heartbeat time
+stays the same.
+
+The publisher presents this last revision with the original Coordinator
+enrollment, build attempt, directory revision, source snapshot and ordered
+file mappings. MetaServer verifies current ALTER and SELECT authority, the
+source head, each sealed mapping and the manifest digest. It stores the
+immutable generation and advances its active pointer in one Raft operation.
+Scalar publication accepts up to 2,048 mappings within 384 KiB. Native
+retrieval segments use a separate publication path.
 
 SHOW INDEXES reports READY only when the active pointer still matches the
 current declaration and the caller may use the selected source. Looking up
 a superseded generation requires mutation authority on that same physical
-table. A historical mapping cannot authorize a scan. The SQL declaration
-path still requires a separate physical builder to submit those mappings.
-SHOW INDEXES WITH STATUS restricts coverage details.
+table. A historical mapping cannot authorize a scan. Before releasing the
+claim, the publisher checks the active row against the original physical
+table, declaration, committed revision and full mapping list. If recovery
+finds an active row, it reopens that exact generation and verifies its
+manifest before treating the build as complete. SHOW INDEXES WITH STATUS
+restricts coverage details.
 
 - Scalar `.idx` objects live under `indexing.base-path` using
   `v3/{catalog}/{schema}/{table}/{indexId}/g{generation}/{attemptId}/{hash}.idx`.
   The Coordinator assigns each successful file a zero-based position within
   its build attempt. Flushing a batch preserves those positions. A batch
   spanning multiple indexes or attempts is rejected. A queued cancellation
-  completes without claiming files. Once dispatch wins, the builder drains
-  its active work before reporting the cancellation. If release of the
-  original claim fails, the attempt reports that failure even after a
-  cancellation request or a change of generation. Interrupting the dispatcher
-  does not discard other queued builds.
+  completes without claiming files. Once dispatch wins, cancellation is
+  cooperative. If cancellation wins before publication, the builder skips
+  publication and settles after cleanup. Once publication starts, cancellation
+  cannot overwrite the commit outcome. Failures to confirm publication or
+  release of the original claim remain visible to the caller. Interrupting the
+  dispatcher does not discard other queued builds.
   The Coordinator JVM builds them. A successful build records artifact coverage
   for a generation. Establishing that a query used an artifact also requires a
   scan plan and a Worker that can open that exact artifact.
@@ -74,8 +83,10 @@ SHOW INDEXES WITH STATUS restricts coverage details.
 Remote scalar publication requires a reservation bound to the tenant,
 catalog revision, destination, byte length and SHA-256 digest. For S3 and
 OSS, the publisher must record the exact version returned by storage and
-verify the bytes at that version. The local scalar command rejects remote
-mappings. Configuring an object-store root alone cannot enable this path.
+verify the bytes at that version. The publisher compares each exact object
+revision when reading back the committed mappings. Identical bytes at a
+different version fail this check. Configuring an object-store root alone
+cannot enable this path.
 
 Remote reads and reclamation require the original catalog
 incarnation and revision, storage scope, key and object version. An interrupted

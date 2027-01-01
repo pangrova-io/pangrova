@@ -111,12 +111,18 @@ final class MetaScalarReconcile implements AutoCloseable {
                                     .indexCommitHolder(table, index, receipt, end, call);
                     if (locator.isEmpty()) continue;
                     guard.requireHeld();
-                    var construction = declarations.submitCommitted(locator.orElseThrow());
-                    try {
-                        construction.get();
-                    } catch (InterruptedException stop) {
-                        construction.cancel(true);
-                        throw stop;
+                    var submitted = declarations.submitCommitted(locator.orElseThrow());
+                    if (submitted.isPresent()) {
+                        var construction = submitted.orElseThrow();
+                        try {
+                            var outcome = construction.get();
+                            if (!outcome.isFullySuccessful()) {
+                                throw new IllegalStateException("Scalar generation incomplete: " + outcome);
+                            }
+                        } catch (InterruptedException stop) {
+                            construction.cancel(true);
+                            throw stop;
+                        }
                     }
                     guard.requireHeld();
                 } catch (InterruptedException stop) {

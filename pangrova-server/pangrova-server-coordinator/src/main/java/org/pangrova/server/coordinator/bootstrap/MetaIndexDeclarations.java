@@ -11,6 +11,7 @@ import org.pangrova.coordinator.query.execution.dispatch.task.ShowIndexesTask;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
+import org.pangrova.indexing.build.IndexBuildResult;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
@@ -38,6 +39,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.stream.Stream;
 
 /** SQL access to the directory of declarations for one managed table incarnation. */
@@ -157,7 +159,8 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                         });
     }
 
-    private java.util.concurrent.CompletableFuture<?> submitScalar(Selection selected, UUID id, int generation, Definition definition, PreparedScalar prepared) {
+    private Optional<CompletableFuture<IndexBuildResult>> submitScalar(
+            Selection selected, UUID id, int generation, Definition definition, PreparedScalar prepared) {
         var access = selected.access();
         var view = selected.client().read(selected.directory().scope(), access.deadline(), access.workflow());
         if (view instanceof IndexAuthorityClient.Refused refusal) throw rejected(refusal.reason());
@@ -167,10 +170,12 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         var row = current.rows().stream().filter(r -> r.id().equals(id) && r.generation() == generation
                 && r.definition().equals(definition)).findFirst().orElseThrow(() ->
                         new CatalogBackendException("Index generation superseded before build"));
-        if (row.activeRevision().isPresent()) return java.util.concurrent.CompletableFuture.completedFuture(null);
+        if (row.activeRevision().isPresent()) return confirmedPublication(access, current, row);
         var snapshot = new Selection(access, selected.catalog(), selected.table(), selected.client(), current);
-        return new MetaScalarBuild(access.runtime(), prepared.service().builder(), prepared.service().referencePeer(),prepared.catalog(),secrets).submit(snapshot.descriptor(row), current,
-                prepared.original(), prepared.output(), access.deadline(), access.workflow());
+        var writer = new MetaScalarBuild(access.runtime(), prepared.service().builder(),
+                prepared.service().referencePeer(), prepared.catalog(), secrets);
+        return Optional.of(writer.submit(snapshot.descriptor(row), current, prepared.original(), prepared.output(),
+                access.deadline(), access.workflow()));
     }
 
     AutoCloseable startReconciliation(java.util.function.Supplier<org.pangrova.persistence.coordination.api.lease.DistributedLease> leases) {
@@ -197,7 +202,10 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                 selected.descriptor(new Row(old.id(),held.generation(),def,old.created(),now,Optional.empty())),sdk,now);
         access.requireLive();return launch;
     }
-    java.util.concurrent.CompletableFuture<?> submitCommitted(org.pangrova.metastore.client.IndexCommitWork.Holder held) {
+
+    /** Absent only when the exact active publication has already been verified. */
+    Optional<CompletableFuture<IndexBuildResult>> submitCommitted(
+            org.pangrova.metastore.client.IndexCommitWork.Holder held) {
         var access=catalogs.committedIndexAccess(held);
         var catalog=access.catalog(held.catalog()).filter(c -> c.incarnationId().equals(held.incarnation()))
                 .orElseThrow(MetaIndexDeclarations::denied);
@@ -211,22 +219,18 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         var selected=new Selection(access,catalog,table,client,directory);
         var row=directory.rows().stream().filter(r -> r.id().equals(held.indexId()) && r.generation()==held.generation())
                 .findFirst().orElseThrow(MetaIndexDeclarations::denied);
-        if (row.activeRevision().isPresent()) {
-            var id=new IndexAuthorityClient.Generation(row.id(),row.generation());
-            if(!(client.read(scope, Optional.of(id), access.deadline(),access.workflow()) instanceof Directory original)
-                    || !original.tableUuid().equals(held.tableId()) || !original.scope().equals(scope))throw denied();
-            var published=original.publication().orElseThrow(MetaIndexDeclarations::denied);
-            if(!published.active()||published.revision()!=row.activeRevision().orElseThrow()
-                    || !published.content().id().equals(row.id())||published.content().generation()!=row.generation()
-                    || !published.content().snapshot().equals(row.definition().snapshot())
-                    || published.content().kind()!=row.definition().type())throw denied();
-            access.requireLive();
-            return java.util.concurrent.CompletableFuture.completedFuture(null);
-        }
+        if (row.activeRevision().isPresent()) return confirmedPublication(access, directory, row);
         var source=source(selected);
         if(!source.input().snapshot().equals(row.definition().snapshot())) throw denied();
         var prepared=prepareScalar(selected,row.definition(),source).orElseThrow(MetaIndexDeclarations::denied);
         return submitScalar(selected,row.id(),row.generation(),row.definition(),prepared);
+    }
+
+    private static Optional<CompletableFuture<IndexBuildResult>> confirmedPublication(
+            CoordinatorMetaCatalogAuthority.Access access, Directory directory, Row row) {
+        new MetaScalarIndex(access.runtime()).readActive(directory, row, access.deadline(), access.workflow());
+        access.requireLive();
+        return Optional.empty();
     }
 
     private StatementResult drop(DropIndexStatement statement, StatementExecutionContext context) {

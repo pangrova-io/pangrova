@@ -105,7 +105,11 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                 Optional.of(physicalOwner), mappingConsumer, Optional.empty());
     }
 
-    /** The original claim remains live until the complete, drained physical build is published. */
+    /**
+     * The original claim remains live until the complete, drained physical build is published.
+     * After dispatch, cancelling the future requests a cooperative stop and returns false. The
+     * future only settles after cleanup. Cancellation cannot override a publication in progress.
+     */
     public CompletableFuture<IndexBuildResult> submitPublication(
             IndexDescriptor descriptor, List<DataFileInfo> files, FileSystemAccessor storage, ColumnValueReader reader,
             PhysicalSourceOwner physicalOwner, ScalarBuildPublication publication) {
@@ -139,8 +143,9 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                 mappingConsumer, publication);
         BuildAttempt attempt = new BuildAttempt(request);
         attempt.future.whenComplete((result, failure) -> {
-            if (attempt.future.isCancelled()) {
-                cancelAttempt(attempt);
+            if (attempt.future.isCancelled() && attempt.queued()) {
+                forget(attempt);
+                dispatchPendingBuilds();
             }
         });
         synchronized (lifecycleLock) {
@@ -727,7 +732,21 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         private ScalarBuildPublication.Attempt publication;
         private final UUID attemptId = UUID.randomUUID();
         private final String ownerId = attemptId.toString();
-        private final CompletableFuture<IndexBuildResult> future = new CompletableFuture<>();
+        private final CompletableFuture<IndexBuildResult> future = new CompletableFuture<>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                synchronized (BuildAttempt.this) {
+                    if (publishing || terminalChosen) return isCancelled();
+                    cancelled = true;
+                    // A dispatched publication must still report its drain and release outcome.
+                    // Before the commit decision this requests cooperative cancellation only.
+                    if (started && request.publication().isPresent()) return false;
+                    terminalChosen = true;
+                }
+                // Completion callbacks can acquire the coordinator lock or cancel other attempts.
+                return super.cancel(mayInterruptIfRunning);
+            }
+        };
         private boolean started;
         private boolean cancelled;
         private boolean terminalChosen;
@@ -744,6 +763,10 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             started = true;
             capacityReserved = true;
             return true;
+        }
+
+        synchronized boolean queued() {
+            return !started;
         }
 
         synchronized boolean beginPublication() {

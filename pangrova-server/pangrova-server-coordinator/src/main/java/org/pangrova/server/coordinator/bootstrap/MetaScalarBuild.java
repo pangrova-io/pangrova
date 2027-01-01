@@ -72,7 +72,7 @@ record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator bui
                                                         "Wrong physical source hold owner");
                                             }
                                             var id = UUID.fromString(index.indexId());
-                                            acceptOutput(
+                                            advanceClaim(
                                                     session.client()
                                                             .reservePin(
                                                                     session.enrollment(),
@@ -85,7 +85,7 @@ record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator bui
                                                                     deadline,
                                                                     budget));
                                             var through = original.protect(deadline);
-                                            acceptOutput(
+                                            advanceClaim(
                                                     session.client()
                                                             .confirmCoveredPin(
                                                                     session.enrollment(),
@@ -115,7 +115,7 @@ record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator bui
 
                                         @Override
                                         public void drain() {
-                                            acceptOutput(
+                                            advanceClaim(
                                                     session.client()
                                                             .drainPin(
                                                                     session.enrollment(),
@@ -137,29 +137,17 @@ record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator bui
                                                             IndexBuildClient.Action.HEARTBEAT,
                                                             deadline,
                                                             budget);
-                                            if (!renewed.accepted()
-                                                    || renewed.heartbeat().isEmpty()
-                                                    || renewed.revision() <= owned.revision()) {
-                                                throw new IllegalStateException(
-                                                        "Index build lost its original ownership");
-                                            }
-                                            owned = renewed;
+                                            advanceClaim(renewed);
                                         }
 
-                                        private void acceptOutput(IndexBuildClient.Result receipt) {
-                                            if (!receipt.accepted()
-                                                    || receipt.heartbeat().isEmpty()
-                                                    || receipt.revision() <= owned.revision()) {
-                                                throw new IllegalStateException(
-                                                        "Original scalar output custody unconfirmed");
-                                            }
-                                            owned = receipt;
+                                        private void advanceClaim(IndexBuildClient.Result receipt) {
+                                            owned = MetaIndexBuildClaims.advance(owned, receipt);
                                         }
 
                                         @Override
                                         public void reserve(
                                                 String data, String path, long sequence) {
-                                            acceptOutput(
+                                            advanceClaim(
                                                     session.client()
                                                             .reserve(
                                                                     session.enrollment(),
@@ -204,7 +192,7 @@ record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator bui
                                                                                                     .indexSizeBytes(),
                                                                                             value
                                                                                                     .checksum())));
-                                            acceptOutput(
+                                            advanceClaim(
                                                     session.client()
                                                             .seal(
                                                                     session.enrollment(),
@@ -292,7 +280,7 @@ record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator bui
                                                             attempt,
                                                             deadline,
                                                             budget,
-                                                            holder::acceptOutput));
+                                                            holder::advanceClaim));
                             return Optional.of(holder);
                         });
         result.whenComplete((outcome, failure) -> {

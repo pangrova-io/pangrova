@@ -33,6 +33,7 @@ import org.pangrova.indexing.api.enums.IndexType;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -228,6 +229,73 @@ class IndexBuildSnapshotPinTest {
         }
         if (loseSeal) assertThat(events).containsExactly("pin", "reserved", "seal", "drain", "release");
         else assertThat(events).containsExactly("pin", "reserved", "seal", "drain", "publish", "release");
+    }
+
+    enum CancellationPoint {
+        DRAIN, PUBLISH, UNCONFIRMED_PUBLISH, RELEASE, UNCONFIRMED_RELEASE
+    }
+
+    @ParameterizedTest
+    @EnumSource(CancellationPoint.class)
+    void directFutureCancellationCannotHideOriginalPublicationOrRelease(CancellationPoint point) {
+        var events = new java.util.ArrayList<String>();
+        var pending = new AtomicReference<CompletableFuture<IndexBuildResult>>();
+        var context = new IndexBuildContext(new IndexingConfig("test-index", false, null, null),
+                null, null, null, null, null, null, null);
+        try (var builder = new IndexBuildCoordinator(context, null)) {
+            builder.pauseBuilds();
+            var result = builder.submitPublication(descriptor("42"), List.of(), null, null,
+                    TEST_PHYSICAL_OWNER, attempt -> java.util.Optional.of(new ScalarBuildPublication.Attempt() {
+                        public void pin(SnapshotPinOwner owner) {
+                            assertThat(owner.attemptId()).isEqualTo(attempt.toString());
+                        }
+
+                        public void heartbeat() { throw new AssertionError("No source files"); }
+
+                        public void drain() {
+                            events.add("drain");
+                            if (point == CancellationPoint.DRAIN) cancel();
+                        }
+
+                        public void publish(List<BuildFileMapping> files) {
+                            events.add("publish");
+                            if (point == CancellationPoint.PUBLISH || point == CancellationPoint.UNCONFIRMED_PUBLISH) {
+                                cancel();
+                                if (point == CancellationPoint.UNCONFIRMED_PUBLISH) {
+                                    throw new IllegalStateException("unconfirmed publication");
+                                }
+                            }
+                        }
+
+                        public void release() {
+                            events.add("release");
+                            if (point == CancellationPoint.RELEASE || point == CancellationPoint.UNCONFIRMED_RELEASE) {
+                                cancel();
+                                if (point == CancellationPoint.UNCONFIRMED_RELEASE) {
+                                    throw new IllegalStateException("unconfirmed release");
+                                }
+                            }
+                        }
+
+                        private void cancel() {
+                            assertThat(pending.get().cancel(true)).isFalse();
+                            assertThat(pending.get().isDone()).isFalse();
+                        }
+                    }));
+            pending.set(result);
+            builder.resumePendingBuilds();
+            switch (point) {
+                case DRAIN -> assertThat(result.join().outcome())
+                        .isEqualTo(org.pangrova.indexing.enums.IndexBuildOutcome.CANCELLED);
+                case UNCONFIRMED_PUBLISH -> assertThatThrownBy(result::join)
+                        .hasRootCauseMessage("unconfirmed publication");
+                case UNCONFIRMED_RELEASE -> assertThatThrownBy(result::join)
+                        .hasRootCauseMessage("unconfirmed release");
+                default -> assertThat(result.join().isFullySuccessful()).isTrue();
+            }
+            if (point == CancellationPoint.DRAIN) assertThat(events).containsExactly("drain", "release");
+            else assertThat(events).containsExactly("drain", "publish", "release");
+        }
     }
 
     enum DrainScenario {
