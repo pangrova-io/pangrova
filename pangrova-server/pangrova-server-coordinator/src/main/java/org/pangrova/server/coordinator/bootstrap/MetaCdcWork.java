@@ -69,8 +69,8 @@ record MetaCdcWork(MetaScheduledCdc scheduled, MetaManagedInsert deployment, Met
                 }, completions, prepared -> {
                     current(checkpoints, selected, currentTerm).requireSelected(selected);
                     return target.publish(grant, prepared, quality, journal, issued.get());
-                }, (source, fingerprint) -> scheduled.committed(grant, fingerprint, () ->
-                        current(checkpoints, selected, currentTerm).acknowledgeOriginal(grant, source, fingerprint),
+                }, (source, fingerprint) -> scheduled.committed(grant, fingerprint, proofGuard ->
+                        current(checkpoints, selected, proofGuard).acknowledgeOriginal(grant, source, fingerprint),
                         currentTerm), TASK, MetaStreamCheckpoints.watermark(selected));
                 execution.execute(plan, target.plan(), stream, target.session(), snapshot,
                         grant.initial().timestampMillis(), owner.ownerId(), owner.ownerIncarnation(),

@@ -186,14 +186,14 @@ class MetaStreamDiscoveryTest {
             if (calls.incrementAndGet() == 1) throw new IllegalStateException("unconfirmed");
             current.set(renewed);
         });
-        assertThatThrownBy(() -> receipts.resolveOne(id -> Optional.of(current.get()), released::add))
+        assertThatThrownBy(() -> receipts.resolveOne(id -> Optional.of(current.get()), released::add, () -> { }))
                 .hasMessage("unconfirmed");
         assertThat(released).isEmpty();
         assertThatThrownBy(() -> receipts.resolveOne(id -> Optional.of(current.get()), grant -> {
             released.add(grant);
             throw new IllegalStateException("lost release response");
-        })).hasMessage("lost release response");
-        receipts.resolveOne(id -> Optional.of(current.get()), released::add);
+        }, () -> { })).hasMessage("lost release response");
+        receipts.resolveOne(id -> Optional.of(current.get()), released::add, () -> { });
         assertThat(released).containsExactly(renewed);
         assertThat(calls.get()).isEqualTo(2);
     }
@@ -205,7 +205,7 @@ class MetaStreamDiscoveryTest {
         var reads = new AtomicInteger();
         var submissions = new AtomicInteger();
         var releases = new java.util.ArrayList<ExecutionAnchor>();
-        assertThatThrownBy(() -> receipts.verifyPublication(original, () -> {
+        assertThatThrownBy(() -> receipts.verifyPublication(original, () -> { }, guard -> {
             if (reads.incrementAndGet() == 1) throw new IllegalStateException("checkpoint unavailable");
         }, () -> {
             submissions.incrementAndGet();
@@ -213,14 +213,37 @@ class MetaStreamDiscoveryTest {
             throw new IllegalStateException("lost terminal response");
         })).hasMessage("checkpoint unavailable");
         assertThat(submissions).hasValue(0);
-        assertThatThrownBy(() -> receipts.resolveOne(id -> Optional.of(original), releases::add))
+        assertThatThrownBy(() -> receipts.resolveOne(id -> Optional.of(original), releases::add, () -> { }))
                 .hasMessage("lost terminal response");
         assertThat(releases).isEmpty();
-        receipts.resolveOne(id -> Optional.of(original), releases::add);
-        receipts.resolveOne(id -> Optional.of(original), releases::add);
+        receipts.resolveOne(id -> Optional.of(original), releases::add, () -> { });
+        receipts.resolveOne(id -> Optional.of(original), releases::add, () -> { });
         assertThat(reads).hasValue(2);
         assertThat(submissions).hasValue(1);
         assertThat(releases).containsExactly(original);
+    }
+
+    @Test
+    void publicationProofUsesTheNewScanOnlyWhileTheOriginalExecutionIsStillOwned() {
+        var original = new ExecutionAnchor("window", "a", "first", 1, Instant.EPOCH, Instant.ofEpochSecond(60));
+        var receipts = new MetaScheduledCdc.PendingTerminals();
+        var scans = new AtomicReference<>(new MetaStreamDiscovery.Scan());
+        var first = scans.get();
+        var reads = new AtomicInteger();
+        var submissions = new AtomicInteger();
+        assertThatThrownBy(() -> receipts.verifyPublication(original, () -> first.requireActive(scans.get()), guard -> {
+            if (reads.incrementAndGet() < 3) scans.set(new MetaStreamDiscovery.Scan());
+            guard.run();
+        }, submissions::incrementAndGet)).hasMessage("Stream discovery interval ended");
+        var second = scans.get();
+        assertThatThrownBy(() -> receipts.resolveOne(id -> Optional.of(original),
+                grant -> { throw new AssertionError(grant); }, () -> second.requireActive(scans.get())))
+                .hasMessage("Stream discovery interval ended");
+        var third = scans.get();
+        receipts.resolveOne(id -> Optional.of(original), grant -> { throw new AssertionError(grant); },
+                () -> third.requireActive(scans.get()));
+        assertThat(reads).hasValue(3);
+        assertThat(submissions).hasValue(1);
     }
 
     @Test
@@ -230,11 +253,11 @@ class MetaStreamDiscoveryTest {
         var receipts = new MetaScheduledCdc.PendingTerminals();
         var submissions = new AtomicInteger();
         var reads = new AtomicInteger();
-        assertThatThrownBy(() -> receipts.verifyPublication(original, () -> {
+        assertThatThrownBy(() -> receipts.verifyPublication(original, () -> { }, guard -> {
             if (reads.incrementAndGet() == 1) throw new IllegalStateException("read failed");
             current.set(new ExecutionAnchor("window", "b", "next", 2, Instant.EPOCH, Instant.ofEpochSecond(90)));
         }, submissions::incrementAndGet)).hasMessage("read failed");
-        receipts.resolveOne(id -> Optional.of(current.get()), grant -> { throw new AssertionError(grant); });
+        receipts.resolveOne(id -> Optional.of(current.get()), grant -> { throw new AssertionError(grant); }, () -> { });
         assertThat(reads).hasValue(2);
         assertThat(submissions).hasValue(0);
     }
@@ -248,8 +271,8 @@ class MetaStreamDiscoveryTest {
         var receipts = new MetaScheduledCdc.PendingTerminals();
         receipts.retain(original, () -> current.set(successor));
         receipts.retain(original, () -> { throw new AssertionError("An old process cannot confirm for a new owner"); });
-        receipts.resolveOne(id -> Optional.of(current.get()), released::add);
-        receipts.resolveOne(id -> Optional.of(current.get()), released::add);
+        receipts.resolveOne(id -> Optional.of(current.get()), released::add, () -> { });
+        receipts.resolveOne(id -> Optional.of(current.get()), released::add, () -> { });
         assertThat(released).isEmpty();
     }
 

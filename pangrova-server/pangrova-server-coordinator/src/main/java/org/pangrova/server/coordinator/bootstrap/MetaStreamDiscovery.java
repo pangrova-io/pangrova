@@ -127,7 +127,8 @@ final class MetaStreamDiscovery implements AutoCloseable {
             long selectedTerm = term.getAsLong();
             if (scan.begin(selectedTerm)) watermarks.reset();
             try {
-                work.scheduled().resolveOne();
+                var recoveryHolder = runtime.currentProcessFence();
+                work.scheduled().resolveOne(guard(scan, recoveryHolder, selectedTerm));
             } catch (RuntimeException failure) {
                 LOG.warn("event=stream_terminal_unconfirmed cause={}", failure.getClass().getSimpleName());
             }
@@ -165,14 +166,18 @@ final class MetaStreamDiscovery implements AutoCloseable {
                 && candidate.epoch() == row.epoch() && !row.suspended()).findFirst();
     }
 
-    private void enroll(Scan scan, Current row, org.pangrova.protocol.meta.v1.CoordinatorProcessFence holder,
-            long term, java.time.Instant deadline, MetaCallDeadline workflow) throws IOException {
-        Runnable currentTerm = () -> {
+    private Runnable guard(Scan scan, org.pangrova.protocol.meta.v1.CoordinatorProcessFence holder, long term) {
+        return () -> {
             scan.requireActive(active);
             if (!holder.equals(runtime.currentProcessFence()) || held.get().orElse(0) != term) {
                 throw new IllegalStateException("Maintenance holder changed");
             }
         };
+    }
+
+    private void enroll(Scan scan, Current row, org.pangrova.protocol.meta.v1.CoordinatorProcessFence holder,
+            long term, java.time.Instant deadline, MetaCallDeadline workflow) throws IOException {
+        Runnable currentTerm = guard(scan, holder, term);
         Runnable requireCurrent = () -> {
             workflow.requireLive();
             currentTerm.run();

@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -111,11 +112,15 @@ final class MetaScheduledCdc {
 
     // Only called after publication.requireCommitted(). A read outage here must
     // not run the Worker, the table publisher or the offset commit a second time.
-    void committed(Grant grant, String commitFingerprint, Runnable checkpointProof, Runnable currentTerm) {
-        pending.verifyPublication(grant.anchor(), () -> {
-            checkpointProof.run();
+    void committed(Grant grant, String commitFingerprint, Consumer<Runnable> checkpointProof, Runnable currentTerm) {
+        pending.verifyPublication(grant.anchor(), currentTerm, guard -> {
+            var process = runtime.currentProcessFence();
+            MetaExecutionGrants.requireOwnProcess(process, grant.anchor().ownerId(), grant.anchor().ownerIncarnation());
+            if (process.getGeneration() != grant.origin().generation() || process.getToken() != grant.origin().token()) {
+                throw new SecurityException("CDC proof requires the original process fence");
+            }
+            checkpointProof.accept(guard);
             requireCommittedWrite(grant, commitFingerprint);
-            currentTerm.run();
         }, () -> finish(grant, null));
     }
 
@@ -174,13 +179,13 @@ final class MetaScheduledCdc {
         }
     }
 
-    void resolveOne() {
-        pending.resolveOne(anchors::current, anchors::releaseLocallyDrainedQuery);
+    void resolveOne(Runnable currentTerm) {
+        pending.resolveOne(anchors::current, anchors::releaseLocallyDrainedQuery, currentTerm);
     }
 
     /** Discovery-thread locators only. The original immutable Meta frames are the sole proof of completion. */
     static final class PendingTerminals {
-        private record Locator(ExecutionAnchor owner, Runnable confirm, Optional<Runnable> firstTerminal) {}
+        private record Locator(ExecutionAnchor owner, Consumer<Runnable> confirm, Optional<Runnable> firstTerminal) {}
 
         private final ArrayDeque<Locator> unresolved = new ArrayDeque<>();
 
@@ -192,13 +197,18 @@ final class MetaScheduledCdc {
 
         void retain(ExecutionAnchor owner, Runnable confirm) {
             requireSpace();
-            unresolved.addLast(new Locator(owner, confirm, Optional.empty()));
+            unresolved.addLast(new Locator(owner, ignored -> confirm.run(), Optional.empty()));
         }
 
-        void verifyPublication(ExecutionAnchor owner, Runnable readProof, Runnable firstTerminal) {
+        // A later scan supplies its own live guard for proof reads only. Never retain the cancelled
+        // scan, replace the original execution or transfer its authority to dispatch or publish.
+        void verifyPublication(ExecutionAnchor owner, Runnable currentTerm, Consumer<Runnable> readProof,
+                Runnable firstTerminal) {
             requireSpace();
             try {
-                readProof.run();
+                currentTerm.run();
+                readProof.accept(currentTerm);
+                currentTerm.run();
             } catch (RuntimeException unavailable) {
                 unresolved.addLast(new Locator(owner, readProof, Optional.of(firstTerminal)));
                 throw unavailable;
@@ -207,7 +217,8 @@ final class MetaScheduledCdc {
             firstTerminal.run();
         }
 
-        void resolveOne(Function<String, Optional<ExecutionAnchor>> current, Predicate<ExecutionAnchor> release) {
+        void resolveOne(Function<String, Optional<ExecutionAnchor>> current, Predicate<ExecutionAnchor> release,
+                Runnable currentTerm) {
             var original = unresolved.pollFirst();
             if (original == null) return;
             var owner = original.owner();
@@ -215,9 +226,11 @@ final class MetaScheduledCdc {
             try {
                 var before = current.apply(owner.executionId()).orElse(null);
                 if (!MetaExecutionGrants.sameOrRenewed(owner, before)) return;
-                original.confirm().run();
+                currentTerm.run();
+                original.confirm().accept(currentTerm);
                 after = current.apply(owner.executionId()).orElse(null);
                 if (!MetaExecutionGrants.sameOrRenewed(before, after)) return;
+                currentTerm.run();
             } catch (RuntimeException failure) {
                 unresolved.addLast(original);
                 throw failure;

@@ -548,8 +548,11 @@ advances the table and checkpoint together. The Coordinator matches the
 committed source range, query ID, fingerprint and target against the original
 history before submitting the terminal. A later checkpoint cannot substitute
 for the selected receipt. If the proof read fails, discovery can re-read it
-under the same grant. If the terminal response is lost, only the original
-terminal is looked up. Neither path resubmits the task or publication.
+under the same grant. If the same process is re-elected, the new discovery
+scan checks its own term around the read and still requires the original
+process fence, stream identity, execution grant and write receipt. The scan
+cannot dispatch or publish under the old term. If the terminal response is
+lost, only the original terminal is looked up. Neither path resubmits the task or publication.
 
 A succeeding maintenance term may close a verified, unaccepted initial
 reservation after expiry. For a successful write, it requires the original
