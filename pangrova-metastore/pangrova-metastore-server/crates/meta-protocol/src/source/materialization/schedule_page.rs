@@ -14,6 +14,7 @@ pub struct MaterializationScheduleQuery {
     pub epoch: i64,
     pub after: Option<Vec<u8>>,
     pub limit: u32,
+    pub collect_garbage: bool,
 }
 
 impl MaterializationScheduleQuery {
@@ -52,6 +53,7 @@ pub struct MaterializationSchedulePage {
     pub last_visited: Option<Vec<u8>>,
     pub complete: bool,
     pub rows: Vec<MaterializationDue>,
+    pub gc_rows: Vec<Vec<u8>>,
     pub authorization_revision: u64,
     pub valid_through: InstantValue,
 }

@@ -172,7 +172,8 @@ public final class MaterializationAuthorityClient {
             Instant created, Instant updated) {}
 
     /** A retirement waiting for an authoritative retention and reader decision. */
-    public record Deferral(Declaration declaration, UUID generationId, String evidence, Instant created) {}
+    public record GcActivity(Declaration declaration, UUID generationId, String decision, String state,
+                             String evidence, Instant created, Instant updated) {}
     public record Dependency(Declaration upstream,Declaration downstream,long downstreamDefinitionRevision,String kind) {}
 
     /** Private authorized current physical evidence, not a file read or task grant. */
@@ -443,14 +444,14 @@ public final class MaterializationAuthorityClient {
         private final List<Declaration> declarations;
         private final List<Head> heads;
         private final Optional<List<Refresh>> refreshes;
-        private final Optional<List<Deferral>> deferrals;
+        private final Optional<List<GcActivity>> gcEntries;
         private final Optional<List<Dependency>> dependencies;
         private final MetaCallDeadline workflow;
 
         private Observation(long revision, List<Head> heads, List<Declaration> declarations,
-                Optional<List<Refresh>> refreshes, Optional<List<Deferral>> deferrals,Optional<List<Dependency>> dependencies, MetaCallDeadline workflow) {
+                Optional<List<Refresh>> refreshes, Optional<List<GcActivity>> gcEntries,Optional<List<Dependency>> dependencies, MetaCallDeadline workflow) {
             this.dependencies=dependencies.map(List::copyOf);
-            this.deferrals = deferrals.map(List::copyOf);
+            this.gcEntries = gcEntries.map(List::copyOf);
             this.refreshes = refreshes.map(List::copyOf);
             this.declarations = List.copyOf(declarations);
             this.revision = revision;
@@ -473,9 +474,9 @@ public final class MaterializationAuthorityClient {
             return refreshes.orElseThrow(() -> new IllegalStateException("Refresh history was not selected"));
         }
 
-        public List<Deferral> gcHistory() {
+        public List<GcActivity> gcHistory() {
             workflow.requireLive();
-            return deferrals.orElseThrow(() -> new IllegalStateException("GC history was not selected"));
+            return gcEntries.orElseThrow(() -> new IllegalStateException("GC history was not selected"));
         }
 
         public List<Dependency> dependencyHistory(){workflow.requireLive();return dependencies.orElseThrow(()->new IllegalStateException("Dependency history was not selected"));}
@@ -537,12 +538,12 @@ public final class MaterializationAuthorityClient {
             if (selection.isPresent() != observed.hasHistory()) throw invalid();
             var refreshes = selection.filter(q -> q.kind() == MaterializationHistoryRequest.Kind.REFRESH)
                     .map(query -> refreshHistory(observed, scope, query, visible, at));
-            var deferrals = selection.filter(q -> q.kind() == MaterializationHistoryRequest.Kind.GC)
+            var gcEntries = selection.filter(q -> q.kind() == MaterializationHistoryRequest.Kind.GC)
                     .map(query -> gcHistory(observed, query, visible, at));
             var dependencies=selection.filter(q->q.kind()==MaterializationHistoryRequest.Kind.DEPENDENCIES)
                     .map(query->dependencyHistory(observed,query,visible));
             workflow.limit(expires);
-            return new Observation(observed.getPublicationRevision(), heads, visible, refreshes, deferrals,dependencies,workflow);
+            return new Observation(observed.getPublicationRevision(), heads, visible, refreshes, gcEntries,dependencies,workflow);
         } catch (IOException | IllegalArgumentException malformed) {
             throw Status.DATA_LOSS.withDescription("Malformed publication directory")
                     .withCause(malformed).asRuntimeException();
@@ -626,13 +627,13 @@ public final class MaterializationAuthorityClient {
         return declarations;
     }
 
-    static List<Deferral> gcHistory(MaterializationDirectory directory, HistorySelection selected,
+    static List<GcActivity> gcHistory(MaterializationDirectory directory, HistorySelection selected,
             List<Declaration> visible, Instant observed) {
         var page = directory.getHistory();
         if (selected.kind() != MaterializationHistoryRequest.Kind.GC || (page.getRefreshesCount()!=0||page.getDependenciesCount()!=0)) throw invalid();
         var generations = new HashMap<UUID, UUID>();
         var declarations = historyDeclarations(directory, selected, visible, generations);
-        var result = new ArrayList<Deferral>();
+        var result = new ArrayList<GcActivity>();
         var ids = new HashSet<UUID>();
         Instant previous = null;
         ByteString previousId = null;
@@ -640,20 +641,26 @@ public final class MaterializationAuthorityClient {
             var declaration = declarations.get(uuid(row.getIncarnation()));
             var generation = uuid(row.getGenerationId());
             if (declaration == null || !row.getGenerationId().equals(row.getEntryId())
-                    || generations.containsKey(generation) || !row.getState().equals("PENDING")
-                    || !row.getDecision().equals("DEFER") || row.getEvidence().isBlank()
-                    || !row.hasCreatedAt() || !row.hasUpdatedAt() || !row.getCreatedAt().equals(row.getUpdatedAt())) {
+                    || generations.containsKey(generation) || row.getEvidence().isBlank()
+                    || !row.hasCreatedAt() || !row.hasUpdatedAt()) {
                 throw invalid();
             }
             var active = declaration.active().orElseThrow(MaterializationAuthorityClient::invalid);
             var created = ReadObservationChecks.requireInstant(row.getCreatedAt(), "Invalid GC creation time");
-            if (created.isBefore(declaration.created()) || created.isAfter(active.publishedAt())
-                    || created.isAfter(observed) || !ids.add(generation) || previous != null
+            var updated = ReadObservationChecks.requireInstant(row.getUpdatedAt(), "Invalid GC observation time");
+            boolean deferred = row.getDecision().equals("DEFER") && row.getState().equals("PENDING")
+                    && updated.equals(created);
+            boolean collecting = row.getDecision().equals("COLLECT")
+                    && (row.getState().equals("PENDING") || row.getState().equals("APPLIED"))
+                    && Duration.between(created, updated).compareTo(Duration.ofDays(1)) >= 0;
+            if ((!deferred && !collecting) || created.isBefore(declaration.created())
+                    || created.isAfter(active.publishedAt()) || updated.isAfter(observed) || !ids.add(generation) || previous != null
                     && (created.isAfter(previous) || created.equals(previous)
                     && ByteString.unsignedLexicographicalComparator().compare(previousId, row.getEntryId()) <= 0)) {
                 throw invalid();
             }
-            result.add(new Deferral(declaration, generation, row.getEvidence(), created));
+            result.add(new GcActivity(declaration, generation, row.getDecision(), row.getState(), row.getEvidence(),
+                    created, updated));
             previous = created;
             previousId = row.getEntryId();
         }

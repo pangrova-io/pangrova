@@ -292,7 +292,7 @@ impl SourceHead {
         journal.append(&mut scratch)
     }
 
-    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         self.source.append(p)?;
         if self.head_revision == 0
             || self.head_revision > i64::MAX as u64
@@ -327,7 +327,7 @@ impl SourceHead {
         }
         Ok(())
     }
-    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let source = SourceIdentity::read(r)?;
         let head_revision = r.u64()?;
         let version = r.u64()?;
@@ -1594,11 +1594,9 @@ impl SourceCell {
     }
 }
 
-/// Explicit first tranche: one exact original eager INSERT scope. The current
-/// owner admitting the original journal must decode the genuine original
-/// DeferredAuthorizationScope: exact single table INSERT, NONE read mode,
-/// no extra SELECT/model/generated/retained FILE/media or alternate binding.
-/// This typed command cannot replace any of those original permissions.
+/// One original eager INSERT. The journal owner decodes the exact declaration
+/// and permits one additional SELECT only for an authenticated Blob or FILE
+/// input. Authorization of a retained source is rechecked at acceptance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceAcceptIntent {
     pub source: SourceIdentity,
@@ -1915,6 +1913,7 @@ pub enum SourceIntent {
     PaimonReader(Box<crate::source::paimon::reader::ReaderIntent>),
     PaimonQualityReader(Box<crate::source::paimon::quality_reader::Intent>),
     LanceQualityReader(Box<crate::source::lance::quality_read::Intent>),
+    MaterializationGc(Box<crate::source::materialization::gc::Command>),
     MaterializationReader(Box<crate::source::materialization::ReaderIntent>),
     MaterializationIntervalPreparation(Box<crate::source::materialization::IntervalPreparationIntent>),
     MaterializationModeChange(Box<crate::source::materialization::ModeChangeIntent>),
@@ -2006,6 +2005,7 @@ impl SourceIntent {
             | Self::PaimonReader(_)
             | Self::PaimonQualityReader(_)
             | Self::LanceQualityReader(_)
+            | Self::MaterializationGc(_)
             | Self::MaterializationReader(_)
             | Self::MaterializationIntervalPreparation(_)
             | Self::MaterializationModeChange(_)
@@ -2073,6 +2073,7 @@ impl SourceIntent {
             SourceIntent::PaimonReader(_) => 99,
             SourceIntent::PaimonQualityReader(_) => 105,
             SourceIntent::LanceQualityReader(_) => 106,
+            SourceIntent::MaterializationGc(_) => 109,
             SourceIntent::MaterializationReader(_) => 96,
             SourceIntent::MaterializationIntervalPreparation(_) => 103,
             SourceIntent::MaterializationModeChange(_) => 104,
@@ -2175,6 +2176,7 @@ impl SourceIntent {
             SourceIntent::PaimonReader(i) => i.append(p)?,
             SourceIntent::PaimonQualityReader(i) => i.append(p)?,
             SourceIntent::LanceQualityReader(i) => i.append(p)?,
+            SourceIntent::MaterializationGc(i) => i.append(p)?,
             SourceIntent::MaterializationReader(i) => i.append(p)?,
             SourceIntent::MaterializationIntervalPreparation(i)=>i.append(p)?,
             SourceIntent::MaterializationModeChange(i)=>i.append(p)?,
@@ -2270,6 +2272,7 @@ impl SourceIntent {
             106 => SourceIntent::LanceQualityReader(Box::new(crate::source::lance::quality_read::Intent::read(r)?)),
             103=>SourceIntent::MaterializationIntervalPreparation(Box::new(crate::source::materialization::IntervalPreparationIntent::read(r)?)),
             104=>SourceIntent::MaterializationModeChange(Box::new(crate::source::materialization::ModeChangeIntent::read(r)?)),
+            109 => SourceIntent::MaterializationGc(Box::new(crate::source::materialization::gc::Command::read(r)?)),
             96 => SourceIntent::MaterializationReader(Box::new(
                 crate::source::materialization::ReaderIntent::read(r)?,
             )),
@@ -2533,6 +2536,7 @@ impl SourceIntent {
             (Self::LanceQualityReader(i), SourceOutcome::LanceQualityReader(o)) => i.digest()? == o.0 && o.1 != [0; 32],
             (Self::MaterializationIntervalPreparation(i),SourceOutcome::MaterializationIntervalPreparation(o))=>i.digest()?==*o,
             (Self::MaterializationModeChange(i),SourceOutcome::MaterializationModeChange(o))=>i.original.matches_outcome(o),
+            (Self::MaterializationGc(i), SourceOutcome::MaterializationGc(o)) => i.digest()? == *o,
             (Self::MaterializationReader(i), SourceOutcome::MaterializationReaderSelected(o)) => {
                 o.require()?;i.digest()?==o.intent_sha256
             }
@@ -2742,6 +2746,7 @@ impl SourceIntent {
             Self::PaimonReader(i) => i.transport_subject(),
             Self::PaimonQualityReader(i) => i.transport_subject(),
             Self::LanceQualityReader(i) => i.transport_subject(),
+            Self::MaterializationGc(i) => i.transport_subject(),
             Self::MaterializationReader(i) => i.transport_subject(),
             Self::MaterializationIntervalPreparation(i)=>i.transport_subject(),
             Self::MaterializationModeChange(i)=>i.transport_subject(),
@@ -2898,6 +2903,7 @@ impl SourceAuthorityCommand {
             SourceIntent::PaimonReader(i) => Some(i.operation_id()?),
             SourceIntent::PaimonQualityReader(i) => Some(i.operation_id()?),
             SourceIntent::LanceQualityReader(i) => Some(i.operation_id()?),
+            SourceIntent::MaterializationGc(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationReader(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationIntervalPreparation(i)=>Some(i.operation_id()?),
             SourceIntent::MaterializationModeChange(i)=>Some(i.operation_id()?),
@@ -3148,6 +3154,7 @@ pub enum SourceOutcome {
     PaimonReader(([u8; 32], [u8; 32])),
     PaimonQualityReader(([u8; 32], [u8; 32])),
     LanceQualityReader(([u8; 32], [u8; 32])),
+    MaterializationGc([u8;32]),
     MaterializationReader([u8; 32]),
     MaterializationReaderSelected(crate::source::materialization::ReaderAcquisition),
     MaterializationIntervalPreparation([u8;32]),
@@ -3543,6 +3550,7 @@ impl SourceAuthorityReceipt {
             SourceOutcome::MaterializationReaderSelected(ref o) => {
                 p.push(88);p.extend(o.intent_sha256);o.append_extension(&mut p)?;
             }
+            SourceOutcome::MaterializationGc(d) => {p.push(106);crate::source::session::require_hash(&d)?;p.extend(d);}
             SourceOutcome::MaterializationReader(d) => {
                 p.push(88);
                 crate::source::session::require_hash(&d)?;
@@ -3863,6 +3871,7 @@ impl SourceAuthorityReceipt {
             57 => SourceOutcome::TableMaintenance(hash(&mut r)?),
             31 => SourceOutcome::Index(crate::source::indexing::Outcome::read(&mut r)?),
             35 => SourceOutcome::Embedding(hash(&mut r)?),
+            106 => SourceOutcome::MaterializationGc(hash(&mut r)?),
             105 => SourceOutcome::AiModel(hash(&mut r)?),
             44 => SourceOutcome::EventPublication(hash(&mut r)?),
             42 => SourceOutcome::EventSlot(hash(&mut r)?),

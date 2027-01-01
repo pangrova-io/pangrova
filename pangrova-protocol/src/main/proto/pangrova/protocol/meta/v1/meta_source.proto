@@ -290,6 +290,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_LANCE_BLOB_READ_CONTROL = 102;
   SOURCE_INTENT_KIND_MATERIALIZATION_INTERVAL_PREPARATION = 103;
   SOURCE_INTENT_KIND_MATERIALIZATION_MODE_CHANGE = 104;
+  SOURCE_INTENT_KIND_MATERIALIZATION_GC = 109;
   SOURCE_INTENT_KIND_GENERATION = 78;
   SOURCE_INTENT_KIND_COMPACTION_PAGE = 70;
   SOURCE_INTENT_KIND_TABLE_MAINTENANCE = 71;
@@ -372,6 +373,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope privilege = 31;
     IntentEnvelope embedding = 39;
     IntentEnvelope ai_model = 88;
+    IntentEnvelope materialization_gc = 89;
     IntentEnvelope cdc = 32;
     IntentEnvelope stage_import = 45;
     IntentEnvelope index = 35;
@@ -790,6 +792,7 @@ message SourceAuthorityMutationReceipt {
     SourceIndexOutcome index = 38;
     SourceEmbeddingOutcome embedding = 42;
     SourceAiModelOutcome ai_model = 91;
+    bytes materialization_gc_sha256 = 92;
     SourceCdcOutcome cdc = 35;
     bytes stage_import_sha256 = 48;
   }
@@ -2093,6 +2096,8 @@ message MaterializationScheduleSelector {
   optional int64 epoch = 2;
   optional bytes after = 3;
   optional uint32 limit = 4;
+  // Use a separate cursor for exact-version retirement candidates.
+  bool collect_garbage = 5;
 }
 message MaterializationSchedulePage {
   ReadRoute route = 1;
@@ -2106,6 +2111,9 @@ message MaterializationSchedulePage {
   bool complete = 9;
   repeated MaterializationDueSchedule rows = 10;
   uint64 authorization_revision = 11;
+  // Only one collection may contain entries. A page never grants permission to delete.
+  repeated bytes gc_rows = 12;
+  bool collect_garbage = 13;
 }
 message MaterializationDueSchedule {
   string tenant = 1;
@@ -2841,6 +2849,7 @@ message ReadCompactionPageRequest {
   bool object_ledger = 8; // Format-bound output roster or run-level metadata slots.
   optional uint32 paimon_part = 9; // Sealed proposal (0) or a bounded original SDK request chunk (1..86).
   uint32 preparation_kind = 10; // 0: issued page, 1: original preparation cursor, 2: unconsumed original page.
+  optional uint32 lance_part = 11; // Admission (0), producer (1), independent observer (2), adoption (3).
 }
 
 message CompactionPageObservation {
@@ -3317,6 +3326,8 @@ message ReadLanceDeclarationRequest {
   LanceScalarPlanSelection ordinary_scalar_selection = 24;
   optional bytes original_oss_btree_ddl = 25; // Exact signed original CREATE, current source version, table and fingerprint only.
   LanceQualitySelection quality_selection = 26;
+  // Exclusive pre-run SELECT + ALTER projection. No data files or storage grants.
+  optional bool compaction_candidate = 27;
 }
 message LanceQualitySelection {
   bytes canonical_intent = 1;
@@ -3497,6 +3508,7 @@ message LanceDeclarationObservation {
   LanceBlobCustodyCounts blob_custody_counts = 24; // Exclusive business projection: no object receipts or declaration.
   bytes original_oss_btree_data_sha256 = 30; // Original full immutable DATA membership, not an index publication.
   bytes original_quality_pin_sha256 = 31;
+  optional uint32 compaction_members = 32;
 }
 message LanceBlobCustodyCounts {
   uint64 declared_revision = 1;

@@ -344,6 +344,7 @@ pub(super) fn receipt(
         SourceOutcome::PaimonReader(d) => O::PaimonReaderSha256(d.1.to_vec()),
         SourceOutcome::PaimonQualityReader(d) => O::PaimonQualityReaderSha256(d.1.to_vec()),
         SourceOutcome::LanceQualityReader(d) => O::LanceQualityReaderSha256(d.1.to_vec()),
+        SourceOutcome::MaterializationGc(d) => O::MaterializationGcSha256(d.to_vec()),
         SourceOutcome::MaterializationReader(d) => O::MaterializationReaderSha256(d.to_vec()),
         SourceOutcome::MaterializationReaderSelected(o)=>O::MaterializationReaderSha256(o.intent_sha256.to_vec()),
         SourceOutcome::MaterializationIntervalPreparation(d)=>O::MaterializationIntervalPreparationSha256(d.to_vec()),

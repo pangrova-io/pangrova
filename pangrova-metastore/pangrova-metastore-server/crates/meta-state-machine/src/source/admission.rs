@@ -830,6 +830,10 @@ pub fn qualify_source_transport(
             let Some(auth)=apply::interval_preparation::authorize(&mut selected,i,target,now,provider)? else{no!()};
             auth
         }
+        SourceIntent::MaterializationGc(i) => {
+            let Some(auth) = apply::materialization_gc::authorize(&mut selected, i, target, transport, now)? else {no!()};
+            auth
+        }
         SourceIntent::MaterializationReader(i) => {
             let publication = selected.original_publication_revision(&i.owner)?;
             let Some(auth) = apply::materialization_reader::authorize(

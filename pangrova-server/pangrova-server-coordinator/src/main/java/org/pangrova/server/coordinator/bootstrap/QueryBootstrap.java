@@ -1215,16 +1215,25 @@ final class QueryBootstrap {
             org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection election) {
         if (!config.role().isMaintenance() || metaRuntime == null || queryManager == null) return;
         if (metaMaterializationScheduler != null) throw new IllegalStateException("Materialization scheduler already started");
-        var scheduler = new MetaMaterializationScheduler(metaRuntime, () -> {
+        java.util.function.Supplier<Optional<MetaMaterializationScheduler.Leadership>> leadership = () -> {
             var epoch = election.verifiedHeldEpoch();
             if (epoch.isEmpty()) return Optional.empty();
             return Optional.of(new MetaMaterializationScheduler.Leadership(
                     metaRuntime.currentProcessFence(), epoch.orElseThrow()));
-        }, queryManager, new OtelExecutionTraceContextFactory(),
-                Duration.ofSeconds(config.queryTimeoutSeconds()));
-        // A slow native refresh admission must not block the health or leadership renewal thread.
-        metaMaterializationScheduler = ManagedExecutorFactory.newSingleThreadScheduledExecutor(
-                "meta-materialization-scheduler");
+        };
+        var scheduler = new MetaMaterializationScheduler(metaRuntime, leadership,
+                queryManager, new OtelExecutionTraceContextFactory(), Duration.ofSeconds(config.queryTimeoutSeconds()));
+        var cleanup = new MetaMaterializationCleanup(metaRuntime, metaCatalogProjection, secretResolver, leadership);
+        // Isolate provider I/O from refresh admission, health and leadership renewal.
+        metaMaterializationScheduler = ManagedExecutorFactory.newScheduledThreadPool(
+                "meta-materialization-scheduler", 2);
+        metaMaterializationScheduler.scheduleWithFixedDelay(() -> {
+            try {
+                cleanup.tick();
+            } catch (java.io.IOException | RuntimeException unavailable) {
+                LOG.warn("event=meta_materialization_cleanup_deferred", unavailable);
+            }
+        }, 0, 1, java.util.concurrent.TimeUnit.SECONDS);
         metaMaterializationScheduler.scheduleWithFixedDelay(() -> {
             try {
                 scheduler.tick();

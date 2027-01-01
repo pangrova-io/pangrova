@@ -42,6 +42,45 @@ impl SourceSnapshotContext<'_, '_> {
         Ok(())
     }
 
+    fn check_metadata_collection(&mut self,
+        row: &meta_protocol::source::materialization::gc::Record,
+    ) -> io::Result<()> {
+        use meta_protocol::source::materialization::gc;
+        let plan = &row.issued.plan;
+        let g = self.generation;
+        let (at, Cell::Deferral(entry)) = self.publication_row(plan.deferral_key(g).map_err(err)?)? else {
+            return Err(err("collection lost original generation deferral"));
+        };
+        let (_, Cell::Capture(capture)) = self.publication_row(capture_key(g, &plan.generation).map_err(err)?)? else {
+            return Err(err("collection lost original generation capture"));
+        };
+        let super::SourceCell::ManagedIcebergTable(table) = self.source(capture.table_key(g).map_err(err)?)? else {
+            return Err(err("collection lost private table identity"));
+        };
+        let key = super::source::source_head_identity_key(g, &table.table_identity(), &table.catalog_incarnation).map_err(err)?;
+        let super::SourceCell::IcebergHead(head) = self.source(key)? else {
+            return Err(err("collection lost original native metadata revisions"));
+        };
+        let (released, retained) = self.retained_role(&capture.refresh, RetainedRole::Target)?;
+        if gc::Plan::original(g, at, &entry, &capture, &table, &head, plan.role).map_err(err)? != *plan
+            || retained.released.is_none() || released >= row.revision
+            || Some(retained.original_digest().map_err(err)?) != capture.retained_target_sha256
+            || row.at > self.clock || row.finished.as_ref().is_some_and(|(_,time)| *time > self.clock)
+        {
+            return Err(err("collection changed original plan, settled owner or time"));
+        }
+        if plan.role == 2 {
+            let key = gc::collection_key(g, plan.generation, 1).map_err(err)?;
+            let (cut, Cell::Collection(first)) = self.publication_row(key)? else {
+                return Err(err("final metadata disposal lacks original seed grant"));
+            };
+            if cut >= row.revision || first.finished.as_ref().is_none_or(|(_,time)| *time > row.at) {
+                return Err(err("final metadata disposal precedes seed resolution"));
+            }
+        }
+        Ok(())
+    }
+
     fn check_active(&mut self, row: &Declaration, revision: u64) -> io::Result<()> {
         if let Some(active) = &row.active {
             let key = capture_key(self.generation, &active.id).map_err(err)?;
@@ -154,6 +193,17 @@ impl SourceSnapshotContext<'_, '_> {
         let g=self.generation;
         let hold=row.hold().map_err(err)?;
         let hold_key=hold.key(g).map_err(err)?;
+        if let Some(id) = meta_protocol::source::materialization::gc::held_generation(row).map_err(err)? {
+            let key = meta_protocol::source::materialization::gc::collection_key(g, id, 1).map_err(err)?;
+            if let Some(collected) = self.optional_record(key)? {
+                let SourceRelativeValue::Materialization(Cell::Collection(record)) = collected.value else {
+                    return Err(err("private metadata retirement changed row kind"));
+                };
+                if row.released.is_none() || revision >= record.revision {
+                    return Err(err("collection overlaps a retained private source"));
+                }
+            }
+        }
         if row.released.is_some(){
             if self.optional_record(hold_key)?.is_some(){return Err(err("released retained source has reverse hold"));}
         } else if self.publication_row(hold_key)?!=(revision,Cell::RetainedHold(Box::new(hold))){return Err(err("retained source lacks its original reverse hold"));}
@@ -383,6 +433,11 @@ impl SourceSnapshotContext<'_, '_> {
                 }
             }
             Cell::ReaderHold(hold) => {
+                let key = meta_protocol::source::materialization::gc::collection_key(
+                    self.generation, hold.generation, 1).map_err(err)?;
+                if self.optional_record(key)?.is_some() {
+                    return Err(err("collected generation still has a reader"));
+                }
                 let key = hold.intent.key(self.generation).map_err(err)?;
                 let (at, Cell::Reader(row)) = self.publication_row(key)? else {
                     return Err(err("orphan materialization generation hold"));
@@ -406,6 +461,7 @@ impl SourceSnapshotContext<'_, '_> {
                     return Err(err("materialization seed owner changed"));
                 }
             }
+            Cell::Collection(record) => self.check_metadata_collection(record)?,
             Cell::Deferral(entry) => {
                 let g = self.generation;
                 let previous = capture_key(g, &entry.fact.generation_id).map_err(err)?;
@@ -559,6 +615,13 @@ impl SourceSnapshotContext<'_, '_> {
             }
             Cell::Retired(row) | Cell::Declared(row) => {
                 if matches!(cell,Cell::Declared(_)) {
+                    if let Some(active) = &row.active {
+                        let key = meta_protocol::source::materialization::gc::collection_key(
+                            self.generation, active.id, 1).map_err(err)?;
+                        if self.optional_record(key)?.is_some() {
+                            return Err(err("materialization head reuses a collected generation"));
+                        }
+                    }
                     for upstream in row.identity.sources.iter().filter_map(|v|v.logical()) {
                         use meta_protocol::source::materialization::DependencyLink;
                         let mut key=DependencyLink::prefix(self.generation,&row.identity.name.tenant,row.identity.incarnation,false).map_err(err)?;key.extend(upstream.incarnation);

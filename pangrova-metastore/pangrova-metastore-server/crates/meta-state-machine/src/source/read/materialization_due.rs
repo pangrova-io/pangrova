@@ -29,7 +29,11 @@ pub fn read_materialization_schedule_page(
     if query.validate().is_err() || applied.index == 0 {
         return Ok(None);
     }
-    let prefix = materialization_schedules_prefix(g).map_err(err)?;
+    let prefix = if query.collect_garbage {
+        meta_protocol::source::materialization::gc::deferrals_prefix(g)
+    } else {
+        materialization_schedules_prefix(g)
+    }.map_err(err)?;
     if query
         .after
         .as_ref()
@@ -58,6 +62,7 @@ pub fn read_materialization_schedule_page(
         last_visited: None,
         complete: false,
         rows: Vec::new(),
+        gc_rows: Vec::new(),
         authorization_revision,
         valid_through,
     };
@@ -67,7 +72,21 @@ pub fn read_materialization_schedule_page(
         None,
         query.limit as usize,
         |selected, scanned| {
-            for (_, cell) in scanned.rows {
+            for (at, cell) in scanned.rows {
+                if query.collect_garbage {
+                    let Cell::Deferral(entry) = cell else {
+                        return Err(err("GC scan changed materialization row kind"));
+                    };
+                    let key = entry.key(g).map_err(err)?;
+                    if page.last_visited.as_ref().or(query.after.as_ref()).is_some_and(|last| key <= *last) {
+                        return Err(err("GC scan lost original ordering"));
+                    }
+                    page.last_visited = Some(key);
+                    if let Some(plan) = apply::materialization_gc::discover(selected, &entry, at, now)? {
+                        page.gc_rows.push(plan);
+                    }
+                    continue;
+                }
                 let Cell::Schedule(schedule) = cell else {
                     return Err(err(
                         "materialization schedule prefix selected another record kind",

@@ -860,27 +860,9 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public ExactObjectReclaimEvidence reclaimRevisionWithEvidence(ObjectLocation location,
             ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
-        requireExactProfile(location);
-        location.requireRevisionPath(storageType(), receipt);
-        return reclaimExact(location, receipt, sha256, requireOwner);
-    }
-
-    private ExactObjectReclaimEvidence reclaimExact(ObjectLocation location,
-            ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
-        if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(sha256)) {
-            throw precondition("Exact S3 reclaim requires an immutable byte receipt");
-        }
-        var request = GetObjectRequest.builder().bucket(location.profile().bucket())
-                .expectedBucketOwner(location.profile().expectedBucketOwner())
-                .key(receipt.objectKey()).versionId(receipt.versionId())
-                .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build();
-        ExactObjectReclaimVerifier.checkpoint(requireOwner);
-        var absent = verifyOrObserveAbsence(request, receipt, sha256, requireOwner);
-        ExactObjectReclaimVerifier.checkpoint(requireOwner);
-        if (absent.isPresent()) {
-            return new ExactObjectReclaimEvidence(receipt, sha256, ExactObjectReclaimObservation.ALREADY_ABSENT,
-                absent.orElseThrow());
-        }
+        var request = reclaimRequest(location, receipt, sha256);
+        var absent = observeRevisionAbsence(request, receipt, sha256, requireOwner);
+        if (absent.isPresent()) return absent.orElseThrow();
         try {
             var confirmed = ExactObjectReclaimVerifier.deleteAndConfirmAbsence(requireOwner,
                     () -> deleteVerifiedVersion(request), S3ObjectStoreAccessor::classifyDeleteFailure,
@@ -892,6 +874,33 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         } catch (SdkException failure) {
             throw storageFailure("Failed to reclaim exact S3 storage generation", failure);
         }
+    }
+
+    @Override
+    public Optional<ExactObjectReclaimEvidence> observeRevisionAbsence(ObjectLocation location,
+            ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
+        return observeRevisionAbsence(reclaimRequest(location, receipt, sha256), receipt, sha256, requireOwner);
+    }
+
+    private GetObjectRequest reclaimRequest(ObjectLocation location, ExactObjectRevision receipt, String sha256) {
+        requireExactProfile(location);
+        location.requireRevisionPath(storageType(), receipt);
+        if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(sha256)) {
+            throw precondition("Exact S3 reclaim requires an immutable byte receipt");
+        }
+        return GetObjectRequest.builder().bucket(location.profile().bucket())
+                .expectedBucketOwner(location.profile().expectedBucketOwner())
+                .key(receipt.objectKey()).versionId(receipt.versionId())
+                .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build();
+    }
+
+    private Optional<ExactObjectReclaimEvidence> observeRevisionAbsence(GetObjectRequest request,
+            ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
+        ExactObjectReclaimVerifier.checkpoint(requireOwner);
+        var absent = verifyOrObserveAbsence(request, receipt, sha256, requireOwner);
+        ExactObjectReclaimVerifier.checkpoint(requireOwner);
+        return absent.map(reason -> new ExactObjectReclaimEvidence(receipt, sha256,
+                ExactObjectReclaimObservation.ALREADY_ABSENT, reason));
     }
 
     private void deleteVerifiedVersion(GetObjectRequest request) {

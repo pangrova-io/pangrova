@@ -537,7 +537,7 @@ fn directory(
             }
             .map_err(err)?;
             let mut count = 0;
-            let complete = selected.table_range::<Cell>(&prefix, history.limit, |_, page| {
+            let complete = selected.table_range::<Cell>(&prefix, history.limit, |selected, page| {
                 for (at, cell) in page.rows {
                     let (object, time) = match (&cell, history.kind) {
                         (Cell::Attempt(attempt), HistoryKind::Refresh)
@@ -569,7 +569,10 @@ fn directory(
                     }
                     match cell {
                         Cell::Attempt(attempt) => refreshes.push(attempt.fact),
-                        Cell::Deferral(entry) => gc.push(entry.fact),
+                        Cell::Deferral(mut entry) => {
+                            apply::materialization_gc::project(selected, &mut entry, at, now)?;
+                            gc.push(entry.fact);
+                        }
                         _ => return Err(err("changed history kind")),
                     }
                     count += 1;

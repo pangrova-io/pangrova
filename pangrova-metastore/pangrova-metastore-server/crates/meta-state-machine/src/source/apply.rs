@@ -42,6 +42,7 @@ mod lineage;
 mod managed;
 pub(super) mod materialization;
 pub(super) mod materialization_reader;
+pub(in crate::source) mod materialization_gc;
 pub(in crate::source) mod interval_preparation;
 pub(in crate::source) mod mode_change;
 pub(super) mod materialization_schedule_retirement;
@@ -254,6 +255,7 @@ impl Transition<'_> {
             SourceIntent::LanceQualityReader(i) => self.lance_quality_reader(selected, i),
             SourceIntent::MaterializationIntervalPreparation(i)=>self.materialization_interval_preparation(selected,i),
             SourceIntent::MaterializationModeChange(i)=>self.materialization_mode_change(selected,i),
+            SourceIntent::MaterializationGc(i) => self.materialization_gc(selected,i),
             SourceIntent::MaterializationReader(i) => {
                 let publication = selected.original_publication_revision(&i.owner)?;
                 self.materialization_reader(selected, i, publication)

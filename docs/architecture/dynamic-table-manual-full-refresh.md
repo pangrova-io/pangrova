@@ -36,12 +36,10 @@ materialization. Dropping and recreating a name starts a new incarnation.
 
 The definer can inspect an accepted declaration with current access.
 `CREATING` and `SUSPENDED` are possible before the first refresh. Neither
-has a readable generation, and resuming returns to `CREATING`. The SQL
-acknowledgement confirms admission only. This MetaServer entry point does
-not yet execute native refreshes, replacements, cascading drops, dependency
-reports or refresh and garbage collection history. These operations return
-a capability error. The following sections describe the separate kernel
-execution and publication requirements.
+has a readable generation, and resuming returns to `CREATING`. The initial acknowledgement confirms admission.
+The Coordinator submits eligible manual and scheduled refreshes to the
+query dispatcher. Authorized readers can inspect refresh history,
+dependencies and metadata retirement through the same MetaServer directory.
 
 ## Implemented execution path {#production-path}
 
@@ -195,45 +193,17 @@ while retention and reader clearance remain outstanding.
 Scheduled refreshes run on the bounded refresh executor. Each one enters
 ordinary query admission under its stored definer and tenant, obtains a
 journaled execution grant and advances to planning before CTAS dispatch.
-For PostgreSQL-backed refreshes, publication records the live leader and
-execution owner before waiting for the generation rows. Just before commit
-it locks both authority rows, checks their deadlines against database time
-and compares the original holder, epoch, owner, incarnation and fencing token.
-A takeover or expiry rolls back the generation, event and head changes
-together. Renewal by the same owner can proceed during the earlier wait.
-
-The scheduler waits for publication before settling the lease. A tenant
-mismatch, rejected admission or failed write cannot acknowledge a refresh.
+The maintenance holder discovers due occurrences under its live process
+identity and elected epoch. It submits each stored occurrence with its
+original query identity. A takeover must reconcile that identity before
+advancing the schedule. A tenant mismatch, rejected admission or failed
+write cannot acknowledge a refresh.
 
 `SHOW` and `DESCRIBE` report the published revision, refresh strategy, schedule
-state, target lag, and published generation. The maintenance tick is
-leader-gated. Scheduled refreshes claim independent due schedules in a bounded pool
-(four concurrent callbacks by default, including queued admissions), independently
-of the control-plane executor that processes attempt reconciliation, source-pin
-sweeping, and GC in that order. A new callback rechecks the elected epoch before
-its claim and before refresh admission. If leadership ends after claiming but
-before entry, the existing lease remains for ordinary expiry and replay; no
-refresh outcome is invented. Shutdown seals admission and joins entered callbacks.
-A due claim returns the persisted schedule row from its versioned update,
-including database timestamp precision. The ordinary
-sweeper has no eligible holds without positive original authority; the original retained-read release lifecycle
-remains distinct and exact. Recovery resumes from the published head rather
-than treating a process timeout as a release receipt.
-A refresh callback can complete after its schedule lease expires or is revoked.
-The scheduler distinguishes that callback outcome from durable schedule
-settlement and reports a lost claim without recording success, backoff or
-deferral for the stale lease. Reclaiming the same due window reuses its command
-identity and reconciles any already-published generation.
-The reconciliation scan visits at most 64 active attempt IDs per maintenance tick,
-including live or otherwise ineligible rows, before reading exact commit evidence
-for eligible attempts. V291 persists an immutable-ID sweep cursor and upper bound;
-a failure on one attempt cannot indefinitely prevent later attempts from being
-visited. A restarted Coordinator resumes the acknowledged cursor, and an incomplete
-page can be reobserved. The cursor is scheduling state only: existing execution
-fences, exact publication evidence, recovery probes and original physical drain
-obligations remain authoritative. Attempts without evidence remain eligible for
-reconciliation under the existing recovery conditions; an expired execution lease
-does not discard evidence already recorded by a writer.
+state, target lag, and published generation. The maintenance process uses
+separate timers for refresh admission and metadata retirement. Both require
+the current elected epoch and retain the original operation on an unknown
+outcome. A process timeout alone never releases a generation.
 
 ### Distributed recovery scheduler
 
@@ -566,56 +536,35 @@ The schema check and the protected INSERT resolve the quoted logical base
 in the UNION ALL branches under the admitted publication. The planner keeps
 the logical identity for authorization and the physical generation for the
 scan. It preserves duplicate rows, aliases and set-level ordering and limits.
-The local packaged SQL checks cover a single Worker with PostgreSQL and
-Iceberg. Multi-Worker and cloud deployments require separate qualification.
 
-The elected Coordinator's existing materialization maintenance loop also
-processes original V204-positive retained-read releases. Each generation GC
-pass removes at most 1,024 expired query-lease rows, separately from physical
-generation collection; refresh-attempt reader pins are never removed by this
-expiry sweep. The existing generation collector visits at most 16 ordered
-metadata pages (at most 1,024 potential collection rows per page), subject to
-the configured collection count. A durable cursor advances even through protected
-rows or ordinary failed drops; it revisits them next sweep. Every physical drop
-still uses the original retention, reference, ledger and collection checks.
+### Retiring private generation metadata
 
-For a committed Iceberg output, collection requires the original commit capture
-and its matching plan admission. The original tenant must have an active
-`MANAGED` creation record for the physical table that predates or coincides
-with the commit. Linked and observed tables remain outside automatic
-collection. The live catalog deployment, table UUID,
-root, schema and current snapshot must match the admitted output. The only
-Iceberg reference must be the `main` branch at that snapshot. A tag or another
-branch protects the table even when it names the same snapshot as `main`.
+After a generation has been superseded or retired for at least 24 hours,
+the elected Coordinator scans one deferred generation per tick. The cursor
+can advance past a protected generation. Restarting the scan preserves all
+durable retirement decisions. Refresh discovery and collection use different
+page selectors and reject a response for the other purpose.
 
-A missing table, changed head or protected reference leaves the generation
-uncollected and records a failed attempt. The connector refreshes metadata
-after checking retained manifests and rejects a concurrent metadata change.
-The catalog purge uses the table name and cannot atomically compare metadata
-at deletion time. Keep external writers and reference updates out of the
-reserved materialization namespace during collection.
+MetaServer checks the original capture, tenant, table UUID, deployment, head,
+maintenance term and authorization revision when granting a removal. Active
+readers, reverse dependencies, retained references, an unsettled refresh or
+missing terminal evidence block collection. The Coordinator also derives the
+expected private root from the serving catalog, tenant and original execution.
+It accepts only the signed metadata URI and exact S3 version within that root.
 
-A failed or abandoned candidate that never reached plan admission follows a
-separate path. Its original write capability and managed creation record must
-identify the same reserved table, creator, tenant, deployment and attempt
-window. Any execution history, missing registration, changed version or prior
-Iceberg metadata prevents automatic cleanup. Connectors with a retained output
-hold still require their own exact selection and release evidence.
+Each of the two private Iceberg metadata files requires its own issuance.
+The initial metadata must be confirmed absent before MetaServer can select
+the final metadata. Only the initial `ENTERED` reply can grant a removal.
+A replayed receipt or a lost reply leaves only a status lookup and an exact,
+read-only absence check. A version still present remains pending. The
+Coordinator never submits a second removal to resolve an uncertain first one.
 
-The maintenance log distinguishes visited rows from eligible generations. It shares the
-existing per-tick capacity with ordinary source-pin reclamation (alternating
-the extra slot for an odd capacity). The retained member cursor is bounded
-and advances past a failed member, wrapping on a later tick. Pending pages
-are scheduling hints only: every role still commits its exact original V205
-intent under the database's readiness checks, obtains the connector's actual
-exact-operation receipt and confirms the same intent. A temporarily
-unavailable source does not prevent later independently ready members from
-being examined, and the physical base reader stays protected until every
-original member is positively confirmed. Lost acknowledgements and peer
-maintenance workers replay the same durable intent; neither elapsed time,
-a missing query, nor a logical failure is evidence of release. The existing
-local official SDK release capability remains the limiting provider scope;
-no public Native route or physical data deletion is introduced.
+`SHOW MATERIALIZATION GC HISTORY` preserves the original deferral time and
+reports the latest update separately. `COLLECT / PENDING` covers an issued
+version or an outstanding second version. `COLLECT / APPLIED` means both
+metadata versions have confirmed absence. Data files, manifest membership,
+shared artifacts and abandoned candidates without this proof remain retained.
+No prefix deletion or catalog purge by table name is authorized.
 
 A failure before protected plan admission does not automatically mean that a
 retained allocation never issued work. V230 records a new original allocation

@@ -149,6 +149,19 @@ final class MaterializationAuthorityClientTest {
         var reply = directory.toBuilder().setHistory(page).build();
         var records = MaterializationAuthorityClient.gcHistory(reply, selected, visible, NOW);
         assertEquals(new UUID(1, 2), records.get(0).generationId());
+        var later = NOW.plusSeconds(86400);
+        for (String state : List.of("PENDING", "APPLIED")) {
+            var collection = row.toBuilder().setDecision("COLLECT").setState(state)
+                    .setEvidence("retired metadata only").setUpdatedAt(MetaWireCodec.encodeInstant(later));
+            var observed = reply.toBuilder().setHistory(page.toBuilder().setGcEntries(0, collection)).build();
+            var history = MaterializationAuthorityClient.gcHistory(observed, selected, visible, later);
+            assertEquals(state, history.get(0).state());
+            assertEquals("COLLECT", history.get(0).decision());
+            assertEquals(NOW, history.get(0).created());
+            assertEquals(later, history.get(0).updated());
+            assertThrows(IllegalArgumentException.class,
+                    () -> MaterializationAuthorityClient.gcHistory(observed, selected, visible, NOW));
+        }
         for (var changed : List.of(row.toBuilder().setEntryId(id(3, 4)).setGenerationId(id(3, 4)),
                 row.toBuilder().setIncarnation(id(3, 4)), row.toBuilder().setDecision("COLLECT"),
                 row.toBuilder().setState("APPLIED"), row.toBuilder().clearEvidence())) {

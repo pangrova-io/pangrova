@@ -94,15 +94,18 @@ fn schedule_status(s:meta_protocol::source::materialization::ScheduleRecord)->wi
 }
 
 fn gc_event(row: history::GcHistory) -> Result<wire::MaterializationGcEvent, ReadFailure> {
-    if row.decision != history::GcDecision::Defer || row.state != history::GcState::Pending {
-        return Err(ReadFailure::Unavailable);
-    }
+    let (decision,state) = match (row.decision,row.state) {
+        (history::GcDecision::Defer,history::GcState::Pending)=>("DEFER","PENDING"),
+        (history::GcDecision::Collect,history::GcState::Pending)=>("COLLECT","PENDING"),
+        (history::GcDecision::Collect,history::GcState::Applied)=>("COLLECT","APPLIED"),
+        _=>return Err(ReadFailure::Unavailable),
+    };
     Ok(wire::MaterializationGcEvent {
         incarnation: row.object.incarnation.to_vec(),
         entry_id: row.entry_id.to_vec(),
         generation_id: row.generation_id.to_vec(),
-        decision: "DEFER".into(),
-        state: "PENDING".into(),
+        decision: decision.into(),
+        state: state.into(),
         evidence: row.evidence,
         created_at: Some(wire_time(row.time.created)),
         updated_at: Some(wire_time(row.time.updated)),
@@ -462,6 +465,7 @@ async fn read_schedule(
         epoch: required(selector.epoch, "maintenance epoch")?,
         after: selector.after,
         limit: required(selector.limit, "schedule limit")?,
+        collect_garbage: selector.collect_garbage,
     };
     query.validate().map_err(|_| invalid("materialization schedule interval"))?;
     let response = async {
@@ -481,6 +485,8 @@ async fn read_schedule(
                 last_visited: read.value.last_visited,
                 complete: read.value.complete,
                 authorization_revision: read.value.authorization_revision,
+                gc_rows: read.value.gc_rows,
+                collect_garbage: query.collect_garbage,
                 rows: read.value.rows.into_iter().map(|row| wire::MaterializationDueSchedule {
                     tenant: row.owner.tenant, principal: row.owner.principal,
                     catalog: row.name.catalog, schema: row.name.schema, name: row.name.table,

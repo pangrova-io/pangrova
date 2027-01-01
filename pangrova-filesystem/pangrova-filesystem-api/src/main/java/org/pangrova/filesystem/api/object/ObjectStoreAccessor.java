@@ -371,6 +371,16 @@ public interface ObjectStoreAccessor {
     }
 
     /**
+     * Reconciles an unresolved retirement by reading only its original exact version.
+     * Empty means the original bytes were verified and remain present. An ambiguous
+     * provider response or owner loss must fail, never acknowledge absence or retry deletion.
+     */
+    default java.util.Optional<ExactObjectReclaimEvidence> observeRevisionAbsence(ObjectLocation location,
+            ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
+        throw new UnsupportedOperationException("Read-only exact object reconciliation is unavailable");
+    }
+
+    /**
      * Returns a time-limited URL for one object, or fails when the backend cannot
      * sign URLs.
      *

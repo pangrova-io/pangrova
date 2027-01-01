@@ -49,6 +49,7 @@ pub use refresh::*;
 mod declaration;
 pub use declaration::*;
 pub mod history;
+pub mod gc;
 use history::index::{ATTEMPT, DEFERRAL};
 pub use history::index::{Attempt, Deferral, HistoryKind, HistoryQuery};
 const REFRESH: u8 = 7;
@@ -281,6 +282,7 @@ pub enum MaterializationCell {
     ReaderHold(Box<ReaderHold>),
     Attempt(Box<Attempt>),
     Deferral(Box<Deferral>),
+    Collection(Box<gc::Record>),
     Head(Box<MaterializationHead>),
     Seed(Box<SeedSlot>),
     SeedClaim(SeedClaim),
@@ -312,6 +314,7 @@ impl MaterializationCell {
             Self::ReaderHold(v) => v.key(generation),
             Self::Attempt(v) => v.key(generation),
             Self::Deferral(v) => v.key(generation),
+            Self::Collection(v) => v.key(generation),
             Self::Clock(tenant) => clock_key(generation, tenant),
             Self::Head(head) => head.id.head_key(generation),
             Self::SeedClaim(claim) => claim.key(generation),
@@ -332,6 +335,7 @@ impl MaterializationCell {
         }
         let mut p = Vec::new();
         match self {
+            Self::Collection(v) => {p.push(gc::COLLECTION);v.append(&mut p,revision)?;}
             Self::RetainedSource(v) => { p.push(retained::RETAINED_SOURCE); v.append(&mut p,revision)?; }
             Self::RetainedHold(v) => { p.push(retained::RETAINED_HOLD); v.append(&mut p,revision)?; }
             Self::IntervalPreparation(v)=>{p.push(interval_preparation::INTERVAL_PREPARATION);v.append(&mut p,revision)?;}
@@ -440,6 +444,7 @@ impl MaterializationCell {
         let mut r = Cursor::new(payload);
         let value = match r.u8()? {
             tag @ (DependencyLink::DIRECT|DependencyLink::REVERSE)=>Self::Dependency(Box::new(DependencyLink::read(tag,&mut r)?)),
+            gc::COLLECTION => Self::Collection(Box::new(gc::Record::read(&mut r)?)),
             retained::RETAINED_SOURCE => Self::RetainedSource(Box::new(RetainedSourceUse::read(&mut r)?)),
             retained::RETAINED_HOLD => Self::RetainedHold(Box::new(RetainedSourceHold::read(&mut r)?)),
             interval_preparation::INTERVAL_PREPARATION=>Self::IntervalPreparation(Box::new(IntervalPreparation::read(&mut r)?)),

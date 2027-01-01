@@ -76,6 +76,11 @@ pub(in crate::source) fn native_capture(
     capture: &Capture,
 ) -> io::Result<Option<ReaderGeneration>> {
     let g = selected.generation;
+    // A fresh reader or dependent interval can never reacquire a generation
+    // after the first private metadata deletion was authorized.
+    if super::materialization_gc::record(selected, capture.refresh.generation(), 1)?.is_some() {
+        return Ok(None);
+    }
     let Some(SourceCell::ManagedIcebergTable(table)) =
         selected.source(capture.table_key(g).map_err(err)?)?
     else {

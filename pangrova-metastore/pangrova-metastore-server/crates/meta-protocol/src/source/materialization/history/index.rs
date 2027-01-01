@@ -12,7 +12,7 @@ use crate::storage::Cursor;
 pub(crate) const ATTEMPT: u8 = 14;
 pub(crate) const DEFERRAL: u8 = 15;
 
-fn descending(mut p: Vec<u8>, created: InstantValue, id: [u8; 16]) -> Vec<u8> {
+pub(crate) fn descending(mut p: Vec<u8>, created: InstantValue, id: [u8; 16]) -> Vec<u8> {
     p.extend((!(created.epoch_second ^ i64::MIN)).to_be_bytes());
     p.extend((!created.nano).to_be_bytes());
     p.extend(id.map(|byte| !byte));

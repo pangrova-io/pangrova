@@ -337,6 +337,11 @@ pub(super) fn hold_changes(
     revision: u64,
 ) -> Result<Vec<Change>, PlanError> {
     let g = selected.generation;
+    if let Some(id) = meta_protocol::source::materialization::gc::held_generation(row).map_err(err)? {
+        if super::materialization_gc::record(selected, id, 1)?.is_some() {
+            return Err(super::refresh::conflict());
+        }
+    }
     let hold = row.hold().map_err(err)?;
     if selected
         .table_cell::<Cell>(row.key(g).map_err(err)?)?

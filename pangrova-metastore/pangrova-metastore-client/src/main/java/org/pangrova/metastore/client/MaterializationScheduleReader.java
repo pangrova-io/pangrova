@@ -46,7 +46,7 @@ public final class MaterializationScheduleReader {
         this.epoch = epoch;
     }
 
-    public sealed interface Result permits Page, Unavailable { }
+    public sealed interface Result permits Page, CleanupPage, Unavailable { }
 
     public record Unavailable(SourceAuthorityUnavailable.Reason reason) implements Result { }
 
@@ -75,13 +75,27 @@ public final class MaterializationScheduleReader {
         }
     }
 
+    public record CleanupPage(Optional<ByteString> lastVisited, boolean complete,
+                              Optional<MaterializationGcOperation> candidate) implements Result { }
+
     public Result read(Optional<ByteString> after, int limit, Instant deadline, MetaCallDeadline budget) {
+        return select(after, limit, deadline, budget, false);
+    }
+
+    /** A cleanup scan never returns a refresh occurrence or authorizes provider I/O. */
+    public Result readCleanup(Optional<ByteString> after, Instant deadline, MetaCallDeadline budget) {
+        return select(after, 1, deadline, budget, true);
+    }
+
+    private Result select(Optional<ByteString> after, int limit, Instant deadline, MetaCallDeadline budget,
+            boolean collect) {
         Objects.requireNonNull(after);
         if (limit < 1 || limit > MAX_PAGE || after.filter(MaterializationScheduleReader::badCursor).isPresent()) {
             throw new IllegalArgumentException("Invalid materialization schedule page");
         }
         budget.limit(deadline);
-        var selector = MaterializationScheduleSelector.newBuilder().setHolder(holder).setEpoch(epoch).setLimit(limit);
+        var selector = MaterializationScheduleSelector.newBuilder().setHolder(holder).setEpoch(epoch).setLimit(limit)
+                .setCollectGarbage(collect);
         after.ifPresent(selector::setAfter);
         var result = MetaClient.unary(channel, READ,
                 ReadMaterializationPublicationsRequest.newBuilder().setRoute(route)
@@ -98,12 +112,21 @@ public final class MaterializationScheduleReader {
         if (!value.getHolder().equals(holder) || !value.hasEpoch() || value.getEpoch() != epoch
                 || value.hasAfter() != after.isPresent()
                 || after.filter(cursor -> !cursor.equals(value.getAfter())).isPresent()
-                || value.getAuthorizationRevision() <= 0 || value.getRowsCount() > limit
+                || value.getAuthorizationRevision() <= 0 || value.getCollectGarbage() != collect
+                || value.getRowsCount() > (collect ? 0 : limit) || value.getGcRowsCount() > (collect ? 1 : 0)
+                || value.getGcRowsCount() > 0 && last.isEmpty()
                 || last.filter(MaterializationScheduleReader::badCursor).isPresent()
                 || !value.getComplete() && last.isEmpty()
                 || after.isPresent() && last.filter(cursor ->
                         ByteString.unsignedLexicographicalComparator().compare(cursor, after.orElseThrow()) <= 0).isPresent()) {
             throw invalid("Changed materialization schedule holder or page progress");
+        }
+        if (collect) {
+            budget.limit(expires);
+            var candidate = value.getGcRowsList().stream().findFirst().map(row ->
+                    new MaterializationGcOperation(channel, route, holder, epoch, value.getAuthorizationRevision(),
+                            row, at, expires, budget));
+            return new CleanupPage(last, value.getComplete(), candidate);
         }
         var rows = new ArrayList<Due>(value.getRowsCount());
         var keys = new HashSet<String>();

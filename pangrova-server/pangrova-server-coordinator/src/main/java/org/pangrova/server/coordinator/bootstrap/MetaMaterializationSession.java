@@ -249,7 +249,8 @@ final class MetaMaterializationSession {
             var declaration = row.declaration();
             var id = ids.computeIfAbsent(declaration.incarnation(), key -> historyObject(declaration, catalogs));
             entries.add(new GcHistoryEntry(id, row.generationId(), new GenerationId(row.generationId()),
-                    GcDecision.DEFER, row.evidence(), GcState.PENDING, row.created(), row.created()));
+                    GcDecision.valueOf(row.decision()), row.evidence(), GcState.valueOf(row.state()),
+                    row.created(), row.updated()));
         }
         if (!catalogs.isEmpty()) config.projection().requireCurrent(scope.tenant(), List.copyOf(catalogs.values()));
         var rows = MaterializationHistoryRows.gcHistory(entries);

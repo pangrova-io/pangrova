@@ -1787,8 +1787,10 @@ file {
     field { name: "lance_quality_approval" number: 31 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "lanceQualityApproval" }
     field { name: "generation_approval" number: 33 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "generationApproval" }
     field { name: "dataset_snapshot_scan_approval" number: 32 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetSnapshotScanApproval" }
+    field { name: "compaction_seal_only" number: 34 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "compactionSealOnly" proto3_optional: true }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
+    oneof_decl { name: "_compaction_seal_only" }
   }
   message_type {
     name: "IcebergWriteHead"
@@ -1843,11 +1845,13 @@ file {
     field { name: "dataset_snapshot_scan_approval_sha256" number: 43 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetSnapshotScanApprovalSha256" }
     field { name: "generation_approval_sha256" number: 44 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "generationApprovalSha256" }
     field { name: "protected_lance_input" number: 37 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "protectedLanceInput" }
+    field { name: "compaction_seal_only" number: 45 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 5 json_name: "compactionSealOnly" proto3_optional: true }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }
     oneof_decl { name: "_original_control_epoch" }
     oneof_decl { name: "_original_source_frame_policy_sha256" }
+    oneof_decl { name: "_compaction_seal_only" }
   }
   message_type {
     name: "ReadWorkerExecutionAuthorityResponse"
@@ -3092,6 +3096,7 @@ file {
     field { name: "privilege" number: 31 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "privilege" }
     field { name: "embedding" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "embedding" }
     field { name: "ai_model" number: 88 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "aiModel" }
+    field { name: "materialization_gc" number: 89 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materializationGc" }
     field { name: "cdc" number: 32 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "cdc" }
     field { name: "stage_import" number: 45 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "stageImport" }
     field { name: "index" number: 35 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "index" }
@@ -3546,6 +3551,7 @@ file {
     field { name: "index" number: 38 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceIndexOutcome" oneof_index: 0 json_name: "index" }
     field { name: "embedding" number: 42 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceEmbeddingOutcome" oneof_index: 0 json_name: "embedding" }
     field { name: "ai_model" number: 91 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAiModelOutcome" oneof_index: 0 json_name: "aiModel" }
+    field { name: "materialization_gc_sha256" number: 92 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "materializationGcSha256" }
     field { name: "cdc" number: 35 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCdcOutcome" oneof_index: 0 json_name: "cdc" }
     field { name: "stage_import_sha256" number: 48 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "stageImportSha256" }
     oneof_decl { name: "outcome" }
@@ -4836,6 +4842,7 @@ file {
     field { name: "epoch" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "epoch" proto3_optional: true }
     field { name: "after" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "after" proto3_optional: true }
     field { name: "limit" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "limit" proto3_optional: true }
+    field { name: "collect_garbage" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "collectGarbage" }
     oneof_decl { name: "_epoch" }
     oneof_decl { name: "_after" }
     oneof_decl { name: "_limit" }
@@ -4853,6 +4860,8 @@ file {
     field { name: "complete" number: 9 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "complete" }
     field { name: "rows" number: 10 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationDueSchedule" json_name: "rows" }
     field { name: "authorization_revision" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "gc_rows" number: 12 label: LABEL_REPEATED type: TYPE_BYTES json_name: "gcRows" }
+    field { name: "collect_garbage" number: 13 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "collectGarbage" }
     oneof_decl { name: "_epoch" }
     oneof_decl { name: "_after" }
     oneof_decl { name: "_last_visited" }
@@ -5630,8 +5639,10 @@ file {
     field { name: "object_ledger" number: 8 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "objectLedger" }
     field { name: "paimon_part" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "paimonPart" proto3_optional: true }
     field { name: "preparation_kind" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "preparationKind" }
+    field { name: "lance_part" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "lancePart" proto3_optional: true }
     oneof_decl { name: "_group_ordinal" }
     oneof_decl { name: "_paimon_part" }
+    oneof_decl { name: "_lance_part" }
   }
   message_type {
     name: "CompactionPageObservation"
@@ -6113,7 +6124,9 @@ file {
     field { name: "ordinary_scalar_selection" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceScalarPlanSelection" json_name: "ordinaryScalarSelection" }
     field { name: "original_oss_btree_ddl" number: 25 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "originalOssBtreeDdl" proto3_optional: true }
     field { name: "quality_selection" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceQualitySelection" json_name: "qualitySelection" }
+    field { name: "compaction_candidate" number: 27 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 1 json_name: "compactionCandidate" proto3_optional: true }
     oneof_decl { name: "_original_oss_btree_ddl" }
+    oneof_decl { name: "_compaction_candidate" }
   }
   message_type {
     name: "LanceQualitySelection"
@@ -6306,7 +6319,9 @@ file {
     field { name: "blob_custody_counts" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobCustodyCounts" json_name: "blobCustodyCounts" }
     field { name: "original_oss_btree_data_sha256" number: 30 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalOssBtreeDataSha256" }
     field { name: "original_quality_pin_sha256" number: 31 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalQualityPinSha256" }
+    field { name: "compaction_members" number: 32 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "compactionMembers" proto3_optional: true }
     oneof_decl { name: "_protected_policy" }
+    oneof_decl { name: "_compaction_members" }
   }
   message_type {
     name: "LanceBlobCustodyCounts"
@@ -6596,6 +6611,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_LANCE_BLOB_READ_CONTROL" number: 102 }
     value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_INTERVAL_PREPARATION" number: 103 }
     value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_MODE_CHANGE" number: 104 }
+    value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_GC" number: 109 }
     value { name: "SOURCE_INTENT_KIND_GENERATION" number: 78 }
     value { name: "SOURCE_INTENT_KIND_COMPACTION_PAGE" number: 70 }
     value { name: "SOURCE_INTENT_KIND_TABLE_MAINTENANCE" number: 71 }
