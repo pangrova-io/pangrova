@@ -272,6 +272,7 @@ public final class RemoteShuffleAdmission {
                 || !nativeInput && task.getAttempt().getPartitionId() != 0 && task.getSplitsCount() != 0)) throw denied();
         int scans = 0;
         boolean temporal = false;
+        boolean halo = false;
         for (var rel : SubstraitRelationLayout.relations(root)) {
             if (rel.hasRead()) {
                 if (!leaf || ++scans != 1) throw denied();
@@ -288,6 +289,10 @@ public final class RemoteShuffleAdmission {
                         || detail.getBatchSerde() != BatchSerde.BATCH_SERDE_ARROW_BATCH
                         || !detail.getRequireComplete()) throw denied();
                 upstream.add(detail.getUpstreamStageId());
+            } else if (rel.hasExtensionSingle()) {
+                if (halo || !leaf || !nativeInput || !root.hasExchange()) throw denied();
+                RemoteTemporalHalo.require(root, rel);
+                halo = true;
             } else if (rel.hasExtensionMulti()) {
                 if (temporal || !nativeInput || sourceCount != -1 && sourceCount != 2
                         || task.getExchangeInputsCount() != 2 || !root.hasExchange()) throw denied();

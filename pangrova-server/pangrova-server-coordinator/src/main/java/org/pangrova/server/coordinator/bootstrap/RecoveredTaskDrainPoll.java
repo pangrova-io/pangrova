@@ -13,6 +13,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
@@ -76,7 +77,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         track(List.of(claim));
         var selected = candidates.get(claim.executionId());
         if (selected == null) selected = inFlight.get(claim.executionId());
-        if (selected == null || !new ScopedRetry(claim, request).matches(selected.claim())) return false;
+        if (selected == null || !selected.claim().equals(claim)) return false;
         return offerOrdinaryRetry(request);
     }
 
@@ -136,19 +137,22 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         if (closed) return;
         for (var claim : claims) {
             String executionId = claim.executionId();
-            if (!supersedes(claim, inFlight.get(executionId))) continue;
+            var active = inFlight.get(executionId);
+            if (active != null && claim.fencingToken() <= active.claim().fencingToken()) {
+                active.renew(claim);
+                continue;
+            }
             candidates.compute(executionId, (id, current) -> {
-                if (!supersedes(claim, current)) return current;
+                if (current != null && claim.fencingToken() <= current.claim().fencingToken()) {
+                    current.renew(claim);
+                    return current;
+                }
                 var retry = ordinaryRetries.get(id);
                 if (retry != null && !retry.matches(claim)) ordinaryRetries.remove(id, retry);
-                return new Scan(claim, 0, false, System.nanoTime(), 0);
+                return new Scan(new AtomicReference<>(claim), 0, false, System.nanoTime(), 0);
             });
         }
         scheduleNext();
-    }
-
-    private static boolean supersedes(ExecutionAnchor claim, Scan previous) {
-        return previous == null || claim.fencingToken() > previous.claim().fencingToken();
     }
 
     private void scheduleNext() {
@@ -302,7 +306,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         if (!receipts.isEmpty() && !journal.retainTaskDrains(current.claim(), receipts)) return null;
         boolean unresolved = current.unresolved() || receipts.size() < page.size();
         if (page.size() == RecoveredTaskDrainJournal.PAGE_SIZE) {
-            return new Scan(current.claim(), page.get(page.size() - 1).rowId(), unresolved,
+            return new Scan(current.grant(), page.get(page.size() - 1).rowId(), unresolved,
                     System.nanoTime(), current.retryWaitUntil());
         }
         if (unresolved) return retrySweep(current);
@@ -317,7 +321,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
             if (waiting != null) return waiting;
             // Recheck a retry offered while consulting the non-authorizing journal probe.
             retry = exactRetry(current.claim());
-            if (retry != null && current.retryWaitUntil() == 0) return retrySweep(current);
+            if (retry != null) return retrySweep(current);
         }
         return switch (journal.confirmRecoveredTaskDrains(current.claim())) {
             case PENDING_RECEIPTS -> retrySweep(current);
@@ -345,7 +349,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
             deadline = now + ORDINARY_RETRY_WINDOW_NANOS;
         }
         if (now - deadline >= 0) return null;
-        return new Scan(current.claim(), 0, false, now + Math.min(retryNanos, deadline - now), deadline);
+        return new Scan(current.grant(), 0, false, now + Math.min(retryNanos, deadline - now), deadline);
     }
 
     private synchronized OrdinaryQueryRetry exactRetry(ExecutionAnchor claim) {
@@ -360,9 +364,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
 
     private record ScopedRetry(ExecutionAnchor claim, OrdinaryQueryRetry request) {
         boolean matches(ExecutionAnchor other) {
-            return claim.executionId().equals(other.executionId()) && claim.ownerId().equals(other.ownerId())
-                    && claim.ownerIncarnation().equals(other.ownerIncarnation())
-                    && claim.fencingToken() == other.fencingToken();
+            return MetaExecutionGrants.sameGrant(claim, other);
         }
     }
 
@@ -382,7 +384,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
     }
 
     private Scan retrySweep(Scan current) {
-        return new Scan(current.claim(), 0, false, System.nanoTime() + retryNanos, current.retryWaitUntil());
+        return new Scan(current.grant(), 0, false, System.nanoTime() + retryNanos, current.retryWaitUntil());
     }
 
     /** One unavailable attempt must not discard the receipts or callback lifetime of its peers. */
@@ -418,10 +420,19 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         callbacks.close(CALLBACK_DRAIN_TIMEOUT_MS);
     }
 
-    private record Scan(ExecutionAnchor claim, long afterRowId, boolean unresolved, long readyAtNanos,
-            long retryWaitUntil) {
+    // A renewal can arrive while a Worker receipt is in flight. Keep that exact page and its
+    // deadline for waiting on a retry. A different fence always starts an independent scan.
+    private record Scan(AtomicReference<ExecutionAnchor> grant, long afterRowId, boolean unresolved,
+            long readyAtNanos, long retryWaitUntil) {
+        ExecutionAnchor claim() { return grant.get(); }
+
+        // Only track(), under the poll lock, writes this reference. Page callbacks only read it.
+        void renew(ExecutionAnchor observed) {
+            if (MetaExecutionGrants.sameOrRenewed(claim(), observed)) grant.set(observed);
+        }
+
         Scan delayed(long delayNanos) {
-            return new Scan(claim, afterRowId, unresolved, System.nanoTime() + delayNanos, retryWaitUntil);
+            return new Scan(grant, afterRowId, unresolved, System.nanoTime() + delayNanos, retryWaitUntil);
         }
     }
 }

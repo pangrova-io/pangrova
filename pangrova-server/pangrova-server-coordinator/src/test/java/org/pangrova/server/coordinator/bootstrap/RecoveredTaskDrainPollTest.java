@@ -349,6 +349,56 @@ class RecoveredTaskDrainPollTest {
     }
 
     @Test
+    void renewedOriginalRetryKeepsTheSingleOutstandingWorkerLookupAndRejectsChangedGrants() {
+        var journal = new SingleAttemptJournal();
+        var now = Instant.now();
+        var acquired = now.minusSeconds(30);
+        var original = new ExecutionAnchor("single", "successor", "process", 7, acquired, now.minusSeconds(1));
+        var renewed = new ExecutionAnchor("single", "successor", "process", 7, acquired, now.plusSeconds(60));
+        var request = new org.pangrova.query.api.journal.QueryAcceptanceRequest(
+                "reader", "a".repeat(64), "b".repeat(64));
+        var retry = new org.pangrova.query.runtime.QueryManager.OrdinaryQueryRetry(
+                org.pangrova.query.api.journal.QueryAcceptance.pending(request, original.executionId(), 1000),
+                request, "SELECT count(*), sum(payload) FROM t", null);
+        var lookup = new CompletableFuture<SchedulerCancelResult>();
+        var continued = new CompletableFuture<ExecutionAnchor>();
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        try (var poll = new RecoveredTaskDrainPoll(journal, event -> lookup, anchor -> {
+            throw new AssertionError("A pending original continuation cannot retire");
+        }, executor, 25)) {
+            poll.installOrdinaryContinuation((claim, offered) -> {
+                assertThat(offered).isSameAs(retry);
+                continued.complete(claim);
+                return ReadContinuationOutcome.STARTED;
+            });
+            poll.start(scheduler);
+            poll.track(List.of(original));
+            await().atMost(Duration.ofSeconds(5)).until(() -> !journal.read.isEmpty());
+            assertThat(poll.offerOrdinaryRetry(original, retry)).isFalse();
+            assertThat(poll.offerOrdinaryRetry(new ExecutionAnchor("single", "successor", "other", 7,
+                    acquired, now.plusSeconds(60)), retry)).isFalse();
+            assertThat(poll.offerOrdinaryRetry(new ExecutionAnchor("single", "successor", "process", 7,
+                    now, now.plusSeconds(60)), retry)).isFalse();
+            assertThat(poll.offerOrdinaryRetry(renewed, retry)).isTrue();
+            assertThat(poll.offerOrdinaryRetry(new ExecutionAnchor("single", "successor", "process", 7,
+                    acquired, now.plusSeconds(5)), retry)).isFalse();
+            poll.track(List.of(original));
+            assertThat(continued).isNotDone();
+            assertThat(journal.retained).isEmpty();
+            lookup.complete(SchedulerCancelResult.drained(TaskReport.newBuilder()
+                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build()));
+            await().atMost(Duration.ofSeconds(5)).until(continued::isDone);
+            assertThat(continued.join()).isEqualTo(renewed);
+            assertThat(journal.retained).containsExactly(renewed);
+            assertThat(journal.read).containsExactly(original);
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
     void eligibleOrdinaryReadWaitsForAnAuthenticatedRetryAfterItsFirstDrainSweep() {
         var journal = new SingleAttemptJournal();
         var now = Instant.now();
