@@ -58,7 +58,7 @@ public final class MaterializationTaskContract {
         var plan=ManagedReadPlan.parse(task.getSubstraitPlan());
         if(plan.getRelationsCount()!=1||!plan.getRelations(0).hasRoot())throw denied();
         var relation=plan.getRelations(0).getRoot().getInput();
-        return relation.hasProject()||relation.hasFilter()||relation.hasRead()
+        return relation.hasProject()||relation.hasFilter()||relation.hasAggregate()||relation.hasRead()
                 &&(relation.getRead().hasFilter()||relation.getRead().getCommon().hasEmit());
     }
 

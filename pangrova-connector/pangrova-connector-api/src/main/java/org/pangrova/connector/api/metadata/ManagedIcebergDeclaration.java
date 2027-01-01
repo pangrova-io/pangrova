@@ -36,6 +36,21 @@ public interface ManagedIcebergDeclaration {
     RefreshDraft prepareRefresh(ConnectorReadSelection source, MetadataObject original,
             List<String> projection, String targetRoot);
 
+    /** One derived target output column of a grouped refresh: exact SQL name and type. */
+    record OutputColumn(String name, org.pangrova.types.enums.PangrovaType type) {
+        public OutputColumn {
+            if (name == null || name.isBlank() || name.indexOf(0) >= 0 || type == null) {
+                throw new IllegalArgumentException("Invalid grouped materialization target column");
+            }
+        }
+    }
+
+    /** Prepare the typed empty target schema of a grouped definition, never a source copy. */
+    default RefreshDraft prepareGroupedRefresh(ConnectorReadSelection source, MetadataObject original,
+            List<OutputColumn> output, String targetRoot) {
+        throw new UnsupportedOperationException("Grouped managed Iceberg target schema is not installed");
+    }
+
     /** A write parent has no snapshot until the first native append. It conveys no scan permission. */
     record Publication(java.util.OptionalLong snapshot, long sequence, Map<Integer, String> fields,
                        Map<String, String> properties) {

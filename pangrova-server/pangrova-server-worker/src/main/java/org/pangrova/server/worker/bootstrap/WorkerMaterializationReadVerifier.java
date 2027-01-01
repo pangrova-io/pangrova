@@ -98,13 +98,16 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
         var fields=task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getOutputHandle()
                 .getWriteColumnNamesList();
         if(!verified.fields().equals(source.fields()) || fields.isEmpty()
-                ||fields.stream().distinct().count()!=fields.size()
-                ||!verified.declaration().declaration().requireExactDeclaration().columns().containsAll(fields))throw denied();
+                ||fields.stream().distinct().count()!=fields.size())throw denied();
         // The exact original plan and complete roster were signed jointly;
         // re-prove its executable output/typed predicates against actual SDK
         // columns rather than accepting a caller-supplied schema label.
         var shape=org.pangrova.protocol.catalog.MaterializationFullPlan.inspect(task);
-        shape.require(verified.declaration().declaration().requireExactDeclaration(),shape.result());
+        var declaration=verified.declaration().declaration().requireExactDeclaration();
+        shape.require(declaration,shape.result());
+        if(shape.result().grouped().isPresent()){
+            if(!shape.result().projection().equals(fields))throw denied();
+        }else if(!declaration.columns().containsAll(fields))throw denied();
     }
 
     /** Re-open BEFORE, TARGET and BASE_PHYSICAL from each original version; the
@@ -160,8 +163,11 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
                             target.endpoint().primary());
                     var output=task.getExecutionOptions().getWrite().getOutputBinding().getConnector()
                             .getOutputHandle().getWriteColumnNamesList();
-                    if(!baseDeclaration.declaration().requireExactDeclaration().columns().equals(output)
-                            ||!targetDeclaration.declaration().requireExactDeclaration().columns().equals(output))throw denied();
+                    var baseExact=baseDeclaration.declaration().requireExactDeclaration();
+                    var targetExact=targetDeclaration.declaration().requireExactDeclaration();
+                    if(!baseExact.columns().equals(output))throw denied();
+                    org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.requireKeyedDeclarations(
+                            roles,baseExact,targetExact);
                     guard.run();
                     return;
                 }

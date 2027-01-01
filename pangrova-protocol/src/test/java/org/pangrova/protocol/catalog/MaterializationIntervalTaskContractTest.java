@@ -1,10 +1,13 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
+import io.substrait.proto.AggregateRel;
+import io.substrait.proto.AggregationPhase;
 import io.substrait.proto.Expression;
 import io.substrait.proto.FilterRel;
 import io.substrait.proto.FunctionArgument;
 import io.substrait.proto.Plan;
+import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Rel;
 import io.substrait.proto.SetRel;
 import io.substrait.proto.SimpleExtensionDeclaration;
@@ -40,14 +43,15 @@ class MaterializationIntervalTaskContractTest {
     private static final ByteString DIGEST=ProtocolChecksums.sha256(new byte[]{1}).getDigest();
     private static final Type BOOLEAN=Type.newBuilder().setBool(Type.Boolean.newBuilder()
             .setNullability(Type.Nullability.NULLABILITY_NULLABLE)).build();
-    private static final int AND=1,OR=2,NOT=3,IS_NULL=4,IS_NOT_NULL=5,EQUAL=6;
+    private static final int AND=1,OR=2,NOT=3,IS_NULL=4,IS_NOT_NULL=5,EQUAL=6,COUNT=7;
     private static final Map<Integer,Extension> EXTENSIONS=Map.of(
             AND,new Extension("extension:io.substrait:functions_boolean","and:"),
             OR,new Extension("extension:io.substrait:functions_boolean","or:"),
             NOT,new Extension("extension:io.substrait:functions_boolean","not:"),
             IS_NULL,new Extension("extension:io.substrait:functions_comparison","is_null:i64"),
             IS_NOT_NULL,new Extension("extension:io.substrait:functions_comparison","is_not_null:i64"),
-            EQUAL,new Extension("extension:io.substrait:functions_comparison","equal:i64_i64"));
+            EQUAL,new Extension("extension:io.substrait:functions_comparison","equal:i64_i64"),
+            COUNT,new Extension("extension:io.substrait:functions_aggregate_generic","count:"));
     private record Extension(String urn,String name){}
 
     private static final class Expressions {
@@ -82,6 +86,9 @@ class MaterializationIntervalTaskContractTest {
             }
             if(used.stream().anyMatch(anchor->EXTENSIONS.get(anchor).urn().contains("functions_comparison"))){
                 urns.add("extension:io.substrait:functions_comparison");
+            }
+            if(used.contains(COUNT)){
+                urns.add("extension:io.substrait:functions_aggregate_generic");
             }
             for(int i=0;i<urns.size();i++)plan.addExtensionUrns(SimpleExtensionURN.newBuilder()
                     .setExtensionUrnAnchor(i+1).setUrn(urns.get(i)));
@@ -200,67 +207,104 @@ class MaterializationIntervalTaskContractTest {
         var original=task();
         var plan=Plan.parseFrom(original.getSubstraitPlan()).toBuilder();
         var set=plan.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
-        var baseRead=set.getInputs(0).getRead();
-        var targetRead=set.getInputs(1).getRead();
+        var baseRead=set.getInputs(0).getRead().toBuilder()
+                .setBaseSchema(outputSchema()).build();
+        var rawRead=set.getInputs(1).getRead().toBuilder()
+                .setBaseSchema(sourceSchema()).build();
+        var sourceRead=Rel.newBuilder().setRead(rawRead).build();
         var expressions=new Expressions();
         var target=expressions.affected(keys);
         var base=expressions.call(NOT,target);
-        expressions.addExtensions(plan);
+        var targetFilter=Rel.newBuilder().setFilter(FilterRel.newBuilder().setInput(sourceRead).setCondition(target)).build();
         set.setInputs(0,Rel.newBuilder().setFilter(FilterRel.newBuilder()
                         .setInput(Rel.newBuilder().setRead(baseRead)).setCondition(base)))
-                .setInputs(1,Rel.newBuilder().setFilter(FilterRel.newBuilder()
-                        .setInput(Rel.newBuilder().setRead(targetRead)).setCondition(target)));
-        return withTaskPlan(original,plan.build());
+                .setInputs(1,groupedTarget(expressions,targetFilter));
+        expressions.addExtensions(plan);
+        plan.getRelationsBuilder(0).getRootBuilder().clearNames().addNames("id").addNames("total");
+        return withOutput(withTaskPlan(original,plan.build()),List.of("id","total"));
+    }
+
+    private static NamedStruct outputSchema(){
+        return NamedStruct.newBuilder().addNames("id").addNames("total").setStruct(Type.Struct.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED)
+                .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))
+                .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))).build();
+    }
+    private static NamedStruct sourceSchema(){
+        return NamedStruct.newBuilder().addNames("id").addNames("amount").setStruct(Type.Struct.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED)
+                .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))
+                .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))).build();
+    }
+    private static Rel groupedTarget(Expressions expressions,Rel filteredSource){
+        expressions.used.add(COUNT);
+        var count=AggregateRel.Measure.newBuilder().setMeasure(io.substrait.proto.AggregateFunction.newBuilder()
+                .setFunctionReference(COUNT)
+                .setPhase(AggregationPhase.AGGREGATION_PHASE_INITIAL_TO_RESULT)
+                .setInvocation(io.substrait.proto.AggregateFunction.AggregationInvocation.AGGREGATION_INVOCATION_ALL)
+                .addArguments(FunctionArgument.newBuilder().setValue(Expression.newBuilder()
+                        .setLiteral(Expression.Literal.newBuilder().setBoolean(true))))
+                .setOutputType(Type.newBuilder().setI64(Type.I64.newBuilder()
+                        .setNullability(Type.Nullability.NULLABILITY_REQUIRED))));
+        return Rel.newBuilder().setAggregate(AggregateRel.newBuilder().setInput(filteredSource)
+                .addGroupings(AggregateRel.Grouping.newBuilder().addExpressionReferences(0))
+                .addGroupingExpressions(expressions.field(0))
+                .addMeasures(count)).build();
+    }
+    private static TaskRequest withOutput(TaskRequest task,List<String> names){
+        var execution=task.getExecutionOptions().toBuilder();
+        var write=execution.getWriteBuilder();
+        var binding=write.getOutputBindingBuilder();
+        var connector=binding.getConnectorBuilder();
+        connector.getOutputHandleBuilder().clearWriteColumnNames().addAllWriteColumnNames(names);
+        return task.toBuilder().setExecutionOptions(execution.build()).build();
     }
 
     private static TaskRequest withoutBaseFilter(TaskRequest keyed)throws IOException{
         var plan=Plan.parseFrom(keyed.getSubstraitPlan());
         var set=plan.getRelations(0).getRoot().getInput().getSet();
         var baseRead=set.getInputs(0).getFilter().getInput().getRead();
-        var targetFilter=set.getInputs(1).getFilter();
+        var grouped=set.getInputs(1);
         var b=plan.toBuilder();
         var out=b.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
-        out.setInputs(0,Rel.newBuilder().setRead(baseRead)).setInputs(1,set.getInputs(1));
+        out.setInputs(0,Rel.newBuilder().setRead(baseRead)).setInputs(1,grouped);
         return withTaskPlan(keyed,b.build());
     }
 
     private static TaskRequest withConditions(TaskRequest keyed,List<List<String>> keys,boolean baseAffected,boolean targetAffected)throws IOException{
-        var plan=Plan.parseFrom(keyed.getSubstraitPlan());
-        var set=plan.getRelations(0).getRoot().getInput().getSet();
-        var baseRead=set.getInputs(0).getFilter().getInput().getRead();
-        var targetRead=set.getInputs(1).getFilter().getInput().getRead();
-        var b=Plan.newBuilder();
+        var plan=Plan.parseFrom(keyed.getSubstraitPlan()).toBuilder();
+        var set=plan.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
+        var baseRead=set.getInputs(0).getFilter().getInput().getRead().toBuilder();
+        var targetFilter=set.getInputs(1).getAggregate().getInput().getFilter();
+        var rawRead=targetFilter.getInput().getRead().toBuilder();
         var expressions=new Expressions();
         var affected=expressions.affected(keys);
         var base=baseAffected?affected:expressions.call(NOT,affected);
         var target=targetAffected?affected:expressions.call(NOT,affected);
-        expressions.addExtensions(b);
-        b.addRelations(Plan.parseFrom(keyed.getSubstraitPlan()).getRelations(0).toBuilder()
-                .setRoot(plan.getRelations(0).getRoot().toBuilder().setInput(Rel.newBuilder().setSet(
-                        SetRel.newBuilder().setOp(SetRel.SetOp.SET_OP_UNION_ALL)
-                                .addInputs(Rel.newBuilder().setFilter(FilterRel.newBuilder()
-                                        .setInput(Rel.newBuilder().setRead(baseRead)).setCondition(base)))
-                                .addInputs(Rel.newBuilder().setFilter(FilterRel.newBuilder()
-                                        .setInput(Rel.newBuilder().setRead(targetRead)).setCondition(target)))))));
-        return withTaskPlan(keyed,b.build());
+        expressions.addExtensions(plan);
+        var baseFilter=Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                .setInput(Rel.newBuilder().setRead(baseRead)).setCondition(base)).build();
+        var targetFilterRel=Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                .setInput(Rel.newBuilder().setRead(rawRead)).setCondition(target)).build();
+        set.setInputs(0,baseFilter).setInputs(1,groupedTarget(expressions,targetFilterRel));
+        return withTaskPlan(keyed,plan.build());
     }
 
     private static TaskRequest replaceTarget(TaskRequest keyed,List<List<String>> planKeys)throws IOException{
-        var plan=Plan.parseFrom(keyed.getSubstraitPlan());
-        var set=plan.getRelations(0).getRoot().getInput().getSet();
-        var baseRead=set.getInputs(0).getFilter().getInput().getRead();
-        var targetRead=set.getInputs(1).getFilter().getInput().getRead();
-        var b=Plan.newBuilder();b.addRelations(plan.getRelations(0));
+        var plan=Plan.parseFrom(keyed.getSubstraitPlan()).toBuilder();
+        var set=plan.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
+        var baseRead=set.getInputs(0).getFilter().getInput().getRead().toBuilder();
+        var rawRead=set.getInputs(1).getAggregate().getInput().getFilter().getInput().getRead().toBuilder();
         var expressions=new Expressions();
         var target=expressions.affected(planKeys);
         var base=expressions.call(NOT,target);
-        expressions.addExtensions(b);
-        var out=b.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
-        out.setInputs(0,Rel.newBuilder().setFilter(FilterRel.newBuilder()
-                        .setInput(Rel.newBuilder().setRead(baseRead)).setCondition(base)))
-                .setInputs(1,Rel.newBuilder().setFilter(FilterRel.newBuilder()
-                        .setInput(Rel.newBuilder().setRead(targetRead)).setCondition(target)));
-        return withTaskPlan(keyed,b.build());
+        expressions.addExtensions(plan);
+        var baseFilter=Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                .setInput(Rel.newBuilder().setRead(baseRead)).setCondition(base)).build();
+        var targetFilterRel=Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                .setInput(Rel.newBuilder().setRead(rawRead)).setCondition(target)).build();
+        set.setInputs(0,baseFilter).setInputs(1,groupedTarget(expressions,targetFilterRel));
+        return withTaskPlan(keyed,plan.build());
     }
 
     private static TaskRequest withPlan(TaskRequest original,Plan plan){

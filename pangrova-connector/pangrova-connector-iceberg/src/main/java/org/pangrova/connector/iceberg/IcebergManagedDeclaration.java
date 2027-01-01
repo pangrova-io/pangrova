@@ -175,6 +175,64 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
     }
 
     @Override
+    public RefreshDraft prepareGroupedRefresh(ConnectorReadSelection source, MetadataObject metadata,
+            List<OutputColumn> output, String targetRoot) {
+        if (!(source.handle() instanceof Declaration bound) || !bound.receipt().equals(metadata.receipt())
+                || output == null || output.isEmpty() || output.size() > MAX_FIELDS) {
+            throw new IllegalArgumentException("Missing exact grouped refresh source or output");
+        }
+        StorageObjectScope.canonical("s3", targetRoot);
+        var root = bound.identity().location();
+        if (targetRoot.endsWith("/") || root.equals(targetRoot) || root.startsWith(targetRoot + "/")
+                || targetRoot.startsWith(root + "/")) {
+            throw new IllegalArgumentException("A refresh requires a separate private table root");
+        }
+        var selected = original(UUID.fromString(bound.identity().formatTableUuid()), root, metadata);
+        if (source.state() == ReadSnapshotState.EMPTY) {
+            IcebergPublicationMetadata.requireInitial(selected);
+            if (source.snapshotId().isPresent() || bound.sequence() != 0 || source.statistics().rowCount() != 0
+                    || source.statistics().dataSize() != 0 || source.statistics().sourceWorkUnits() != 0) {
+                throw new IllegalArgumentException("Changed original empty refresh source");
+            }
+        } else if (source.state() != ReadSnapshotState.SNAPSHOT || selected.currentSnapshot() == null
+                || selected.currentSnapshot().snapshotId() != source.snapshotId().orElseThrow()) {
+            throw new IllegalArgumentException("Changed refresh source snapshot");
+        }
+        if (!sourceIdentity(selected, bound.receipt()).equals(source.sourceIdentity())) {
+            throw new IllegalArgumentException("Changed exact refresh source receipt");
+        }
+        var names = new java.util.HashSet<String>();
+        var fields = new java.util.ArrayList<org.apache.iceberg.types.Types.NestedField>();
+        for (int index = 0; index < output.size(); index++) {
+            var column = output.get(index);
+            if (!names.add(column.name())) {
+                throw new IllegalArgumentException("Expected unique grouped materialization target fields");
+            }
+            fields.add(org.apache.iceberg.types.Types.NestedField.optional(index + 1, column.name(),
+                    groupedIcebergType(column.type())));
+        }
+        var schema = new Schema(fields);
+        var empty = TableMetadata.newTableMetadata(schema, PartitionSpec.unpartitioned(), SortOrder.unsorted(),
+                targetRoot, Map.of("format-version", "2"));
+        var draft = IcebergPublicationMetadata.initial(empty);
+        return new RefreshDraft(UUID.fromString(empty.uuid()), targetRoot, draft.uri(), draft.bytes());
+    }
+
+    private static org.apache.iceberg.types.Type groupedIcebergType(
+            org.pangrova.types.enums.PangrovaType type) {
+        return switch (type) {
+            case BOOLEAN -> org.apache.iceberg.types.Types.BooleanType.get();
+            case INTEGER -> org.apache.iceberg.types.Types.IntegerType.get();
+            case BIGINT -> org.apache.iceberg.types.Types.LongType.get();
+            case FLOAT -> org.apache.iceberg.types.Types.FloatType.get();
+            case DOUBLE -> org.apache.iceberg.types.Types.DoubleType.get();
+            case VARCHAR -> org.apache.iceberg.types.Types.StringType.get();
+            case DATE -> org.apache.iceberg.types.Types.DateType.get();
+            default -> throw new IllegalArgumentException("Unsupported grouped materialization target type");
+        };
+    }
+
+    @Override
     public Publication publication(UUID tableUuid, String tableRoot, MetadataObject metadata,
             Optional<MetadataObject> previous) {
         var current = original(tableUuid, tableRoot, metadata);

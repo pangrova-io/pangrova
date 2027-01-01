@@ -29,6 +29,8 @@ import java.util.regex.Pattern;
 public final class MaterializationAffectedKeyPredicate {
     private static final String COMPARISON = "extension:io.substrait:functions_comparison";
     private static final String BOOLEAN = "extension:io.substrait:functions_boolean";
+    private static final String AGGREGATE = "extension:io.substrait:functions_aggregate_generic";
+    private static final Set<String> AGGREGATES = Set.of("count", "sum0", "min", "max");
     private static final Pattern SIGNATURE = Pattern.compile("[a-z0-9]+(_[a-z0-9]+)*");
     private static final int MAX_KEYS = 16_384;
     private static final int MAX_EXPRESSION_BYTES = 256 * 1024;
@@ -39,26 +41,121 @@ public final class MaterializationAffectedKeyPredicate {
     /** Verify both interval predicates against the exact signed membership. */
     public static void require(ChangeSetMode mode, Plan plan, Expression baseCondition, Expression targetCondition,
             io.substrait.proto.NamedStruct schema, MaterializationGroupedMembership grouped) {
+        require(mode, plan, baseCondition, targetCondition, schema, schema, grouped);
+    }
+
+    /** Base and target filters operate before/after aggregation on their own schemas. */
+    public static void require(ChangeSetMode mode, Plan plan, Expression baseCondition, Expression targetCondition,
+            io.substrait.proto.NamedStruct baseSchema, io.substrait.proto.NamedStruct targetSchema,
+            MaterializationGroupedMembership grouped) {
         if (mode != ChangeSetMode.AFFECTED_KEY && mode != ChangeSetMode.CDC) throw denied();
         if (grouped == null || grouped.fields().isEmpty() || grouped.keys().isEmpty()
                 || grouped.keys().size() > MAX_KEYS || baseCondition == null || targetCondition == null
                 || baseCondition.getSerializedSize() > MAX_EXPRESSION_BYTES
                 || targetCondition.getSerializedSize() > MAX_EXPRESSION_BYTES
                 || !plan.getUnknownFields().asMap().isEmpty() || plan.hasAdvancedExtensions()
-                || schema == null || schema.getNamesCount() == 0
-                || schema.getNamesCount() != schema.getStruct().getTypesCount()) {
+                || !validSchema(baseSchema) || !validSchema(targetSchema)) {
             throw denied();
         }
         var functions = functions(plan);
-        var layout = layout(schema, grouped);
+        var baseLayout = layout(baseSchema, grouped);
+        var targetLayout = layout(targetSchema, grouped);
         var used = new HashSet<Integer>();
-        var expectedTarget = expectedTarget(layout, grouped);
-        var parsedTarget = node(targetCondition, functions, layout, used, 0);
-        var expectedBase = negation(expectedTarget);
-        var parsedBase = node(baseCondition, functions, layout, used, 0);
-        if (!canonical(expectedTarget).equals(canonical(parsedTarget))
-                || !canonical(expectedBase).equals(canonical(parsedBase))
-                || !used.equals(functions.keySet())) {
+        var expectedTarget = expectedTarget(targetLayout, grouped);
+        var parsedTarget = node(targetCondition, functions, targetLayout, used, 0);
+        var expectedBase = negation(expectedTarget(baseLayout, grouped));
+        var parsedBase = node(baseCondition, functions, baseLayout, used, 0);
+        var measures = referencedFunctions(plan, true);
+        var referenced = referencedFunctions(plan, false);
+        if (!java.util.Collections.disjoint(used, measures)) throw denied();
+        var all = new HashSet<Integer>(used);
+        all.addAll(referenced);
+        if (!all.equals(functions.keySet())) throw denied();
+        if (!equivalent(expectedTarget, parsedTarget, targetLayout)
+                || !equivalent(expectedBase, parsedBase, baseLayout)) {
+            throw denied();
+        }
+    }
+
+    private static boolean validSchema(io.substrait.proto.NamedStruct schema) {
+        return schema != null && schema.getUnknownFields().asMap().isEmpty()
+                && schema.getNamesCount() > 0
+                && schema.getNamesCount() == schema.getStruct().getTypesCount()
+                && schema.getStruct().getUnknownFields().asMap().isEmpty();
+    }
+
+    /** Function anchors actually referenced by plan relations; optionally measures only. */
+    private static Set<Integer> referencedFunctions(Plan plan, boolean measuresOnly) {
+        var anchors = new HashSet<Integer>();
+        for (var relation : plan.getRelationsList()) {
+            if (relation.hasRoot()) collectReferences(relation.getRoot().getInput(), anchors, measuresOnly, 0);
+        }
+        return anchors;
+    }
+
+    private static void collectReferences(io.substrait.proto.Rel rel, Set<Integer> anchors,
+            boolean measuresOnly, int depth) {
+        if (depth > 8) throw denied();
+        if (rel.getUnknownFields().asMap().isEmpty() == false) throw denied();
+        if (rel.hasAggregate()) {
+            var aggregate = rel.getAggregate();
+            for (var measure : aggregate.getMeasuresList()) {
+                if (!measure.hasMeasure()) throw denied();
+                int anchor = measure.getMeasure().getFunctionReference();
+                anchors.add(anchor);
+                if (!measuresOnly) {
+                    for (var argument : measure.getMeasure().getArgumentsList()) {
+                        if (argument.hasValue()) collectExpression(argument.getValue(), anchors, 0);
+                    }
+                }
+            }
+            collectReferences(aggregate.getInput(), anchors, measuresOnly, depth + 1);
+            if (!measuresOnly) {
+                for (var expression : aggregate.getGroupingExpressionsList()) {
+                    collectExpression(expression, anchors, 0);
+                }
+            }
+            return;
+        }
+        if (rel.hasProject()) {
+            collectReferences(rel.getProject().getInput(), anchors, measuresOnly, depth + 1);
+            if (!measuresOnly) {
+                for (var expression : rel.getProject().getExpressionsList()) {
+                    collectExpression(expression, anchors, 0);
+                }
+            }
+            return;
+        }
+        if (rel.hasFilter()) {
+            collectReferences(rel.getFilter().getInput(), anchors, measuresOnly, depth + 1);
+            if (!measuresOnly) collectExpression(rel.getFilter().getCondition(), anchors, 0);
+            return;
+        }
+        if (rel.hasSet()) {
+            for (var input : rel.getSet().getInputsList()) {
+                collectReferences(input, anchors, measuresOnly, depth + 1);
+            }
+        }
+    }
+
+    private static void collectExpression(Expression expression, Set<Integer> anchors, int depth) {
+        if (depth > 16 || expression.getUnknownFields().asMap().isEmpty() == false) throw denied();
+        if (expression.hasScalarFunction()) {
+            var call = expression.getScalarFunction();
+            anchors.add(call.getFunctionReference());
+            for (var argument : call.getArgumentsList()) {
+                if (argument.hasValue()) collectExpression(argument.getValue(), anchors, depth + 1);
+            }
+        } else if (expression.hasCast()) {
+            collectExpression(expression.getCast().getInput(), anchors, depth + 1);
+        } else if (expression.hasIfThen()) {
+            var condition = expression.getIfThen();
+            for (var clause : condition.getIfsList()) {
+                if (clause.hasIf()) collectExpression(clause.getIf(), anchors, depth + 1);
+                if (clause.hasThen()) collectExpression(clause.getThen(), anchors, depth + 1);
+            }
+            if (condition.hasElse()) collectExpression(condition.getElse(), anchors, depth + 1);
+        } else if (!expression.hasSelection() && !expression.hasLiteral()) {
             throw denied();
         }
     }
@@ -377,14 +474,14 @@ public final class MaterializationAffectedKeyPredicate {
     }
 
     private static Map<Integer, String> functions(Plan plan) {
-        if (plan.getExtensionUrnsCount() == 0 || plan.getExtensionUrnsCount() > 2
-                || plan.getExtensionsCount() == 0 || plan.getExtensionsCount() > 32) {
+        if (plan.getExtensionUrnsCount() == 0 || plan.getExtensionUrnsCount() > 3
+                || plan.getExtensionsCount() == 0 || plan.getExtensionsCount() > 64) {
             throw denied();
         }
         var urns = new HashMap<Integer, String>();
         for (var urn : plan.getExtensionUrnsList()) {
             if (!urn.getUnknownFields().asMap().isEmpty()
-                    || !Set.of(COMPARISON, BOOLEAN).contains(urn.getUrn())
+                    || !Set.of(COMPARISON, BOOLEAN, AGGREGATE).contains(urn.getUrn())
                     || urns.put(urn.getExtensionUrnAnchor(), urn.getUrn()) != null) {
                 throw denied();
             }
@@ -403,6 +500,7 @@ public final class MaterializationAffectedKeyPredicate {
                 case "equal", "not_equal" -> COMPARISON.equals(urn);
                 case "is_null", "is_not_null" -> COMPARISON.equals(urn);
                 case "and", "or", "not" -> BOOLEAN.equals(urn);
+                case "count", "sum0", "min", "max" -> AGGREGATE.equals(urn);
                 default -> false;
             };
             if (!allowed || (!signature.isEmpty() && !SIGNATURE.matcher(signature).matches())
@@ -419,6 +517,196 @@ public final class MaterializationAffectedKeyPredicate {
                 && type.getBool().getTypeVariationReference() == 0
                 && (type.getBool().getNullability() == Type.Nullability.NULLABILITY_REQUIRED
                     || type.getBool().getNullability() == Type.Nullability.NULLABILITY_NULLABLE);
+    }
+
+    private static boolean equivalent(Node expected, Node parsed, Layout layout) {
+        var literals = new HashMap<Integer, java.util.TreeSet<String>>();
+        collect(expected, literals);
+        collect(parsed, literals);
+        var mdd = new Mdd(layout, literals);
+        return mdd.accepted(expected) == mdd.accepted(parsed);
+    }
+
+    private static void collect(Node node, Map<Integer, java.util.TreeSet<String>> literals) {
+        if (node instanceof Node.Equal value) {
+            literals.computeIfAbsent(value.ordinal(), key -> new java.util.TreeSet<>()).add(value.value());
+        } else if (node instanceof Node.NotEqual value) {
+            literals.computeIfAbsent(value.ordinal(), key -> new java.util.TreeSet<>()).add(value.value());
+        } else if (node instanceof Node.And value) {
+            for (var operand : value.operands()) collect(operand, literals);
+        } else if (node instanceof Node.Or value) {
+            for (var operand : value.operands()) collect(operand, literals);
+        } else if (!(node instanceof Node.NullField) && !(node instanceof Node.NotNullField)) {
+            throw denied();
+        }
+    }
+
+    /** Reduced multi-valued decision diagram with SQL three-valued leaves. */
+    private static final class Mdd {
+        private static final int T = 0, F = 1, U = 2, MAX_NODES = 500_000;
+        private final Map<Integer, Integer> variables = new HashMap<>();
+        private final Map<Integer, List<String>> literals = new HashMap<>();
+        private final Map<Key, Integer> unique = new HashMap<>();
+        private final List<Key> nodes = new ArrayList<>();
+        private final Map<Long, Integer> memo = new HashMap<>();
+
+        private record Key(int var, int defaultChild, List<Integer> deviations) {}
+
+        Mdd(Layout layout, Map<Integer, java.util.TreeSet<String>> source) {
+            for (int index = 0; index < layout.fields().size(); index++) {
+                int ordinal = layout.fields().get(index).ordinal();
+                if (variables.put(ordinal, index) != null) throw denied();
+                literals.put(index, List.copyOf(source.getOrDefault(ordinal, new java.util.TreeSet<>())));
+            }
+            for (int ordinal : source.keySet()) if (!variables.containsKey(ordinal)) throw denied();
+        }
+
+        int accepted(Node node) {
+            return accepted(fromNode(node, 0), new HashMap<>());
+        }
+
+        private int accepted(int id, Map<Integer, Integer> cache) {
+            if (id == T) return T;
+            if (id == F || id == U) return F;
+            var done = cache.get(id);
+            if (done != null) return done;
+            var key = nodes.get(id - 3);
+            var deviations = new ArrayList<Integer>();
+            int def = accepted(key.defaultChild(), cache);
+            for (int index = 0; index < key.deviations().size(); index += 2) {
+                int cls = key.deviations().get(index);
+                int child = accepted(key.deviations().get(index + 1), cache);
+                if (child != def) { deviations.add(cls); deviations.add(child); }
+            }
+            int result = mk(key.var(), def, deviations);
+            cache.put(id, result);
+            return result;
+        }
+
+        private int fromNode(Node node, int depth) {
+            if (depth > MAX_DEPTH) throw denied();
+            if (node instanceof Node.NullField value) return atomIsNull(value.ordinal(), true);
+            if (node instanceof Node.NotNullField value) return atomIsNull(value.ordinal(), false);
+            if (node instanceof Node.Equal value) return atomComparison(value.ordinal(), value.value(), false);
+            if (node instanceof Node.NotEqual value) return atomComparison(value.ordinal(), value.value(), true);
+            if (node instanceof Node.And value) return fold(value.operands(), true, depth + 1);
+            if (node instanceof Node.Or value) return fold(value.operands(), false, depth + 1);
+            throw denied();
+        }
+
+        private int fold(List<Node> operands, boolean and, int depth) {
+            int result = and ? T : F;
+            for (var operand : operands) {
+                int next = fromNode(operand, depth + 1);
+                result = apply(and ? 1 : 2, result, next);
+            }
+            return result;
+        }
+
+        private int atomIsNull(int ordinal, boolean isNull) {
+            int var = variable(ordinal);
+            int cls = nullClass(var);
+            int deviation = isNull ? T : F;
+            int def = isNull ? F : T;
+            return mk(var, def, List.of(cls, deviation));
+        }
+
+        private int atomComparison(int ordinal, String value, boolean notEqual) {
+            int var = variable(ordinal);
+            int classIndex = literals.get(var).indexOf(value);
+            if (classIndex < 0) throw denied();
+            int nullClass = nullClass(var);
+            if (notEqual) return mk(var, T, List.of(classIndex, F, nullClass, U));
+            return mk(var, F, List.of(classIndex, T, nullClass, U));
+        }
+
+        private int variable(int ordinal) {
+            var var = variables.get(ordinal);
+            if (var == null) throw denied();
+            return var;
+        }
+
+        private int nullClass(int var) { return literals.get(var).size(); }
+
+        private int apply(int operation, int left, int right) {
+            if (left <= U && right <= U) return terminal(operation, left, right);
+            long key = ((long) operation << 40) | ((long) left << 20) | right;
+            var done = memo.get(key);
+            if (done != null) return done;
+            int leftVar = left <= U ? Integer.MAX_VALUE : nodes.get(left - 3).var();
+            int rightVar = right <= U ? Integer.MAX_VALUE : nodes.get(right - 3).var();
+            int var = Math.min(leftVar, rightVar);
+            int leftDef = left <= U ? left : leftVar == var ? nodes.get(left - 3).defaultChild() : left;
+            int rightDef = right <= U ? right : rightVar == var ? nodes.get(right - 3).defaultChild() : right;
+            int def = apply(operation, leftDef, rightDef);
+            var candidates = new java.util.TreeSet<Integer>();
+            if (leftVar == var) {
+                var deviations = nodes.get(left - 3).deviations();
+                for (int i = 0; i < deviations.size(); i += 2) candidates.add(deviations.get(i));
+            }
+            if (rightVar == var) {
+                var deviations = nodes.get(right - 3).deviations();
+                for (int i = 0; i < deviations.size(); i += 2) candidates.add(deviations.get(i));
+            }
+            var deviations = new ArrayList<Integer>();
+            for (int cls : candidates) {
+                int leftChild = left <= U ? left : childAt(left, var, cls);
+                int rightChild = right <= U ? right : childAt(right, var, cls);
+                int child = apply(operation, leftChild, rightChild);
+                if (child != def) { deviations.add(cls); deviations.add(child); }
+            }
+            int result = mk(var, def, deviations);
+            memo.put(key, result);
+            return result;
+        }
+
+        private int childAt(int id, int var, int cls) {
+            var key = nodes.get(id - 3);
+            if (key.var() != var) return id;
+            var deviations = key.deviations();
+            for (int i = 0; i < deviations.size(); i += 2) {
+                if (deviations.get(i) == cls) return deviations.get(i + 1);
+            }
+            return key.defaultChild();
+        }
+
+        private static int terminal(int operation, int left, int right) {
+            if (operation == 1) {
+                if (left == F || right == F) return F;
+                if (left == T && right == T) return T;
+                return U;
+            }
+            if (left == T || right == T) return T;
+            if (left == F && right == F) return F;
+            return U;
+        }
+
+        private int mk(int var, int defaultChild, List<Integer> deviations) {
+            var normalized = new ArrayList<Integer>();
+            for (int index = 0; index < deviations.size(); index += 2) {
+                int cls = deviations.get(index);
+                int child = deviations.get(index + 1);
+                if (child != defaultChild) { normalized.add(cls); normalized.add(child); }
+            }
+            if (normalized.isEmpty()) return defaultChild;
+            // Canonical sorted deviations (candidate sets are already sorted, but
+            // accept any order from recursive constructions).
+            var pairs = new ArrayList<int[]>();
+            for (int index = 0; index < normalized.size(); index += 2) {
+                pairs.add(new int[]{normalized.get(index), normalized.get(index + 1)});
+            }
+            pairs.sort(java.util.Comparator.comparingInt(pair -> pair[0]));
+            var flat = new ArrayList<Integer>(pairs.size() * 2);
+            for (var pair : pairs) { flat.add(pair[0]); flat.add(pair[1]); }
+            var key = new Key(var, defaultChild, List.copyOf(flat));
+            var existing = unique.get(key);
+            if (existing != null) return existing;
+            if (nodes.size() >= MAX_NODES) throw denied();
+            int id = nodes.size() + 3;
+            nodes.add(key);
+            unique.put(key, id);
+            return id;
+        }
     }
 
     private static IllegalArgumentException denied() {

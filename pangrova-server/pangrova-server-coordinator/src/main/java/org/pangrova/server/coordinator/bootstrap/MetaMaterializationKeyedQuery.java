@@ -32,9 +32,10 @@ import java.util.Optional;
  * normal form over the directly exposed grouping keys, matching
  * {@code MaterializationAffectedKeyPredicate}.
  *
- * <p>The SQL is produced here but cannot be installed while the Worker task
- * contract cannot represent a derived grouped target relation; that protocol
- * owner remains explicit.</p>
+ * <p>The real planner lowers this query to a base Filter->Read and a target
+ * Project/Aggregate/Filter->Read shape accepted by the grouped interval task
+ * contract. SQL keyed/CDC refresh remains gated in the session until complete
+ * real MetaServer/Worker interval execution is proven end-to-end.</p>
  */
 final class MetaMaterializationKeyedQuery {
     private static final String TARGET_ALIAS = "__pangrova_keyed_target";

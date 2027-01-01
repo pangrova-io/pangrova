@@ -27,7 +27,9 @@ import java.util.Set;
 public final class MaterializationFullPlan {
     private static final String BOOLEAN="extension:io.substrait:functions_boolean";
     private static final String COMPARISON="extension:io.substrait:functions_comparison";
+    private static final String AGGREGATE="extension:io.substrait:functions_aggregate_generic";
     private static final Set<String> COMPARISONS=Set.of("equal","not_equal","lt","lte","gt","gte");
+    private static final Set<String> AGGREGATES=Set.of("count","sum0","min","max");
     private MaterializationFullPlan(){}
 
     public enum ComparisonOp {
@@ -58,19 +60,52 @@ public final class MaterializationFullPlan {
     }
 
     /** Declared SQL shape, not a separately granted source. */
-    public record Expected(List<String> projection,Optional<Predicate> predicate){
+    public enum AggregateKind { GROUP, COUNT_STAR, COUNT, SUM, MIN, MAX }
+    public record OutputColumn(String name,PangrovaType type,AggregateKind kind,String sourceColumn){
+        public OutputColumn{
+            if(name==null||name.isEmpty()||type==null||kind==null)throw denied();
+            if(kind==AggregateKind.GROUP&&!name.equals(sourceColumn))throw denied();
+            if(kind!=AggregateKind.GROUP&&kind!=AggregateKind.COUNT_STAR&&(sourceColumn==null||sourceColumn.isEmpty()))throw denied();
+            if(kind==AggregateKind.COUNT_STAR&&sourceColumn!=null)throw denied();
+        }
+    }
+    public record Grouped(List<String> grouping,List<OutputColumn> output){
+        public Grouped{
+            grouping=List.copyOf(grouping);
+            output=List.copyOf(output);
+            if(grouping.isEmpty()||grouping.size()>16||output.isEmpty()||output.size()>1024
+                    ||new HashSet<>(grouping).size()!=grouping.size()
+                    ||new HashSet<>(output.stream().map(OutputColumn::name).toList()).size()!=output.size())throw denied();
+            var groups=output.stream().filter(column->column.kind()==AggregateKind.GROUP).map(OutputColumn::name).collect(java.util.stream.Collectors.toSet());
+            if(groups.size()!=grouping.size()||!groups.containsAll(grouping))throw denied();
+        }
+        public boolean matches(Grouped other){
+            return other!=null&&new HashSet<>(grouping).equals(new HashSet<>(other.grouping))&&output.equals(other.output);
+        }
+    }
+    public record Expected(List<String> projection,Optional<Predicate> predicate,Optional<Grouped> grouped){
         public Expected{
             projection=List.copyOf(projection);
             predicate=java.util.Objects.requireNonNull(predicate);
+            grouped=java.util.Objects.requireNonNull(grouped);
             if(projection.isEmpty()||projection.size()>1024||new HashSet<>(projection).size()!=projection.size())throw denied();
+            if(grouped.isPresent()){
+                var exact=grouped.get();
+                if(!projection.equals(exact.output().stream().map(OutputColumn::name).toList()))throw denied();
+            }
         }
+        public Expected(List<String> projection,Optional<Predicate> predicate){this(projection,predicate,Optional.empty());}
     }
 
     public record Shape(List<String> physicalFields,List<Type> physicalTypes,Expected result,boolean directIdentity){
         public Shape{physicalFields=List.copyOf(physicalFields);physicalTypes=List.copyOf(physicalTypes);}
         public void require(ConnectorTableMetadata actual,Expected expected){
-            if(!result.equals(expected)||!actual.columns().containsAll(physicalFields)
-                    ||!actual.columns().containsAll(result.projection()))throw denied();
+            boolean sameShape=result.projection().equals(expected.projection())
+                    &&result.predicate().equals(expected.predicate())
+                    &&result.grouped().isPresent()==expected.grouped().isPresent()
+                    &&(result.grouped().isEmpty()||result.grouped().get().matches(expected.grouped().orElse(null)));
+            if(!sameShape||!actual.columns().containsAll(physicalFields))throw denied();
+            if(result.grouped().isEmpty()&&!actual.columns().containsAll(result.projection()))throw denied();
             // Exact original order matters: do not infer ordinals from the
             // requested output. A pruned physical roster is a subsequence.
             var selected=actual.columns().stream().filter(physicalFields::contains).toList();
@@ -83,6 +118,26 @@ public final class MaterializationFullPlan {
                 if(!column.name().equals(field)||!compatible(column.type(),physicalTypes.get(i)))throw denied();
             }
             result.predicate().ifPresent(p->requirePredicateFields(p,columns));
+            if(result.grouped().isPresent())requireGroupedFields(actual,result.grouped().get());
+        }
+    }
+
+    private static void requireGroupedFields(ConnectorTableMetadata actual,Grouped grouped){
+        var columns=actual.typedColumns();
+        if(columns.size()!=actual.columns().size())throw denied();
+        var source=new HashMap<String,PangrovaType>();
+        for(var column:columns)if(source.put(column.name(),column.type())!=null)throw denied();
+        for(var output:grouped.output()){
+            var type=output.type();
+            switch(output.kind()){
+                case GROUP -> { if(!type.equals(source.get(output.sourceColumn())))throw denied(); }
+                case COUNT_STAR -> { if(type!=PangrovaType.BIGINT)throw denied(); }
+                case COUNT -> { if(!source.containsKey(output.sourceColumn())||type!=PangrovaType.BIGINT)throw denied(); }
+                case SUM -> {
+                    if(source.get(output.sourceColumn())!=PangrovaType.BIGINT||type!=PangrovaType.BIGINT)throw denied();
+                }
+                case MIN,MAX -> { if(type!=source.get(output.sourceColumn()))throw denied(); }
+            }
         }
     }
 
@@ -90,7 +145,7 @@ public final class MaterializationFullPlan {
         if(task.getSplitsCount()==0)throw denied();
         var source=task.getSplits(0).getSourceId();var plan=ManagedReadPlan.parse(task.getSubstraitPlan());
         if(plan.getRelationsCount()!=1||!plan.getRelations(0).hasRoot()||plan.hasAdvancedExtensions()
-                ||plan.getExtensionsCount()>16||plan.getExtensionUrnsCount()>2)throw denied();
+                ||plan.getExtensionsCount()>64||plan.getExtensionUrnsCount()>3)throw denied();
         var root=plan.getRelations(0).getRoot();
         var relation=root.getInput();
         var output=task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getOutputHandle().getWriteColumnNamesList();
@@ -106,7 +161,22 @@ public final class MaterializationFullPlan {
             return new Shape(schema.getNamesList(),schema.getStruct().getTypesList(),new Expected(output,Optional.empty()),true);
         }
         strict(plan,0);
-        var checker=new Checker(source,functions(plan));
+        var declaredFunctions=functions(plan);
+        if(MaterializationGroupedPlan.containsAggregate(root.getInput())){
+            var parsed=MaterializationGroupedPlan.inspect(root.getInput(),source,root.getNamesList(),declaredFunctions);
+            var checker=new Checker(source,declaredFunctions);
+            checker.fields=parsed.sourceFields();checker.types=parsed.sourceSchema().getStruct().getTypesList();
+            var predicate=parsed.filter()==null?null:checker.predicate(parsed.filter(),parsed.sourceFields(),0);
+            var used=new HashSet<>(checker.used);
+            if(!union(used,parsed.aggregateFunctions()).equals(declaredFunctions.keySet()))throw denied();
+            if(!output.equals(root.getNamesList()))throw denied();
+            var grouped=new Grouped(parsed.grouped().grouping(),parsed.grouped().output().stream()
+                    .map(column->new OutputColumn(column.name(),column.type(),
+                            AggregateKind.valueOf(column.kind().name()),column.sourceColumn())).toList());
+            var expected=new Expected(root.getNamesList(),Optional.ofNullable(predicate),Optional.of(grouped));
+            return new Shape(parsed.sourceFields(),parsed.sourceSchema().getStruct().getTypesList(),expected,false);
+        }
+        var checker=new Checker(source,declaredFunctions);
         var selected=checker.visit(root.getInput(),0);
         if(checker.fields==null||!checker.used.equals(checker.functions.keySet())
                 ||!selected.names.equals(root.getNamesList()))throw denied();
@@ -199,6 +269,10 @@ public final class MaterializationFullPlan {
         }
     }
 
+    private static Set<Integer> union(Set<Integer> left,Set<Integer> right){
+        var all=new HashSet<Integer>(left);all.addAll(right);return all;
+    }
+
     private static int field(Expression e,int size){
         if(!e.hasSelection()||!e.getSelection().hasRootReference()||!e.getSelection().hasDirectReference()
                 ||!e.getSelection().getDirectReference().hasStructField())throw denied();
@@ -230,19 +304,21 @@ public final class MaterializationFullPlan {
         if(result.isEmpty())throw denied();return List.copyOf(result);
     }
 
-    private static Map<Integer,String> functions(Plan plan){
+    static Map<Integer,String> functions(Plan plan){
         var urns=new HashMap<Integer,String>();
         for(var urn:plan.getExtensionUrnsList()){
-            if(!Set.of(BOOLEAN,COMPARISON).contains(urn.getUrn())||urns.put(urn.getExtensionUrnAnchor(),urn.getUrn())!=null)throw denied();
+            if(!Set.of(BOOLEAN,COMPARISON,AGGREGATE).contains(urn.getUrn())||urns.put(urn.getExtensionUrnAnchor(),urn.getUrn())!=null)throw denied();
         }
         var map=new HashMap<Integer,String>();
         for(var ext:plan.getExtensionsList()){
             if(!ext.hasExtensionFunction())throw denied();var f=ext.getExtensionFunction();var name=f.getName().split(":",-1);
             if(name.length!=2)throw denied();
             var urn=urns.get(f.getExtensionUrnReference());var kind=name[0];var signature=name[1];
-            boolean allowed=COMPARISONS.contains(kind)&&COMPARISON.equals(urn)&&(signature.isEmpty()||signature.equals("i64_i64"))
-                    ||Set.of("and","or","not").contains(kind)&&BOOLEAN.equals(urn)&&(signature.isEmpty()||signature.matches("bool(_bool){0,63}"))
-                    ||Set.of("is_null","is_not_null").contains(kind)&&COMPARISON.equals(urn)&&(signature.isEmpty()||signature.equals("bool"));
+            boolean wellFormed=signature.isEmpty()||signature.matches("[a-z0-9]+(_[a-z0-9]+)*");
+            boolean allowed=wellFormed&&(COMPARISONS.contains(kind)&&COMPARISON.equals(urn)
+                    ||Set.of("and","or","not").contains(kind)&&BOOLEAN.equals(urn)
+                    ||Set.of("is_null","is_not_null").contains(kind)&&COMPARISON.equals(urn)
+                    ||AGGREGATES.contains(kind)&&AGGREGATE.equals(urn));
             if(!allowed||map.put(f.getFunctionAnchor(),kind)!=null)throw denied();
         }
         return Map.copyOf(map);
@@ -261,7 +337,7 @@ public final class MaterializationFullPlan {
         }
     }
 
-    private static boolean compatible(PangrovaType actual,Type type){
+    static boolean compatible(PangrovaType actual,Type type){
         return switch(actual){
             case BOOLEAN->type.hasBool();case TINYINT->type.hasI8();case SMALLINT->type.hasI16();case INTEGER->type.hasI32();
             case BIGINT->type.hasI64();case FLOAT->type.hasFp32();case DOUBLE->type.hasFp64();case VARCHAR->type.hasString();

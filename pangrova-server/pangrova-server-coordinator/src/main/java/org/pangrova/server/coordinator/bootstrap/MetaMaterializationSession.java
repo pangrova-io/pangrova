@@ -121,17 +121,6 @@ final class MetaMaterializationSession {
                 "Materialization declaration not found");
     }
 
-    private static PangrovaException groupedUnavailable() {
-        return new PangrovaException(PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
-                "Grouped materialization target requires protocol/connector derived-plan and output-schema support");
-    }
-
-    private void requireInstallableGrouped(Query query) {
-        if (!MetaMaterializationProjection.groupedShape(query)) return;
-        source(query);
-        throw groupedUnavailable();
-    }
-
     private static PangrovaException failure(IOException cause) {
         return new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
                 "Materialization operation could not be confirmed", cause);
@@ -332,7 +321,8 @@ final class MetaMaterializationSession {
     }
 
     private record Input(Source source, long head, MetaIcebergPlanningRead.Declaration declaration,
-                         List<String> projection, IcebergInputReader.Input originalSource) {}
+                         List<String> projection, IcebergInputReader.Input originalSource,
+                         Optional<MetaMaterializationProjection.Grouped> grouped) {}
 
     private org.pangrova.connector.api.metadata.table.QualifiedTableName sourceName(Query query) {
         if (query.from().size() != 1 || query.selectItems().isEmpty() || query.distinct() || !query.joins().isEmpty()
@@ -358,11 +348,12 @@ final class MetaMaterializationSession {
             if(!(evidence.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context original)
                     ||!original.request.equals(request)||!original.pin.capture().logical().equals(table))throw denied();
             var schema=selected.binding().declaration().requireExactDeclaration().typedColumns();
-            var projection=MetaMaterializationProjection.groupedShape(query)
-                    ?MetaMaterializationProjection.grouped(query,schema,original.input.columns()).output()
-                    :MetaMaterializationProjection.select(query,schema,original.input.columns());
+            var grouped=MetaMaterializationProjection.groupedShape(query)
+                    ?Optional.of(MetaMaterializationProjection.grouped(query,schema,original.input.columns())):Optional.<MetaMaterializationProjection.Grouped>empty();
+            var projection=grouped.map(MetaMaterializationProjection.Grouped::output)
+                    .orElseGet(()->MetaMaterializationProjection.select(query,schema,original.input.columns()));
             var source=Source.logical(request.logical(),original.pin.capture().catalogIncarnation(),original.pin.capture().incarnation());
-            return new Input(source,original.pin.capture().generationRevision(),new MetaIcebergPlanningRead.Declaration(selected.binding(),original.metadata),projection,original.input);
+            return new Input(source,original.pin.capture().generationRevision(),new MetaIcebergPlanningRead.Declaration(selected.binding(),original.metadata),projection,original.input,grouped);
         }
         var catalog = access.catalog(table.catalog()).orElseThrow(MetaMaterializationSession::denied);
         config.projection().requireCurrent(scope.tenant(), List.of(catalog));
@@ -385,13 +376,15 @@ final class MetaMaterializationSession {
         var declaration = new MetaIcebergPlanningRead(config.projection(), config.secrets())
                 .declaration(table, catalog, access, input);
         var columns = declaration.selection().declaration().requireExactDeclaration().typedColumns();
-        var projection = MetaMaterializationProjection.groupedShape(query)
-                ?MetaMaterializationProjection.grouped(query, columns, input.columns()).output()
-                :MetaMaterializationProjection.select(query, columns, input.columns());
+        var grouped = MetaMaterializationProjection.groupedShape(query)
+                ?Optional.of(MetaMaterializationProjection.grouped(query, columns, input.columns()))
+                :Optional.<MetaMaterializationProjection.Grouped>empty();
+        var projection = grouped.map(MetaMaterializationProjection.Grouped::output)
+                .orElseGet(() -> MetaMaterializationProjection.select(query, columns, input.columns()));
         requireCurrent();
         var source = new Source(new Name(table.catalog(), table.schema(), table.table()), catalog.incarnationId(),
                 input.uuid());
-        return new Input(source, input.snapshot().headRevision(), declaration, projection,input);
+        return new Input(source, input.snapshot().headRevision(), declaration, projection,input,grouped);
     }
 
     private Source sourceIdentity(Query query){
@@ -436,7 +429,6 @@ final class MetaMaterializationSession {
         var definition = original(row);
         if (!definition.groups().equals(context.session().userIdentity().groups().stream().sorted().toList())
                 || !(new AntlrSqlParser().parse(definition.sql()) instanceof Query query)) throw denied();
-        requireInstallableGrouped(query);
         if(definition.mode()==RefreshMode.AUTO||definition.mode()==RefreshMode.INCREMENTAL){
             if(row.active().isPresent())prepareInterval(row,definition,query);
         }else if(definition.mode()!=null&&definition.mode()!=RefreshMode.FULL&&definition.mode()!=RefreshMode.SNAPSHOT){
@@ -473,11 +465,12 @@ final class MetaMaterializationSession {
         var previous=storage.retained(scope,row.name(),active.id(),deadline,access.workflow());
         var before=previous.selection(1);
         var source=source(query);
-        // APPEND execution currently admits one exact identity-projected
-        // UNION ALL stage. A nontrivial filter/projection requires its own
-        // independently qualified Native expression plan, not a late FULL scan.
-        if(query.where().isPresent()||!source.projection().equals(source.declaration().selection().declaration().requireExactDeclaration().columns()))
-            throw unavailable();
+        // Interval execution admits the exact original projection. A grouped
+        // definition has its own typed output schema; ordinary intervals keep
+        // the exact identity source roster.
+        var identityProjection=source.grouped().map(grouped->source.projection().equals(grouped.output()))
+                .orElseGet(()->source.projection().equals(source.declaration().selection().declaration().requireExactDeclaration().columns()));
+        if(query.where().isPresent()||!identityProjection)throw unavailable();
         var actual=source.originalSource();
         if(!previous.incarnation().equals(row.incarnation())||!before.source().equals(row.sources().get(0).name())
                 ||!before.tableUuid().equals(row.sources().get(0).tableUuid())||!source.source().equals(row.sources().get(0))
@@ -515,17 +508,12 @@ final class MetaMaterializationSession {
             var plan=admitted.plan();
             if(plan.mode()!=mode)throw unavailable();
             if(keyed){
-                // Grouped membership, dual predicates and this SQL builder are
-                // qualified, but the current protocol/connector owners cannot
-                // represent a derived grouped target: MaterializationFullPlan
-                // rejects AggregateRel for the initial generation,
-                // MaterializationIntervalTaskContract.roles requires a direct
-                // filtered Read target, MaterializationAffectedKeyPredicate.functions
-                // rejects aggregate extension functions, the Worker keyed branch
-                // requires target source columns to equal the output, and
-                // ManagedIcebergDeclaration.prepareRefresh only projects source
-                // columns into the candidate target schema. Keep SQL keyed/CDC
-                // fail-closed until those owners accept the grouped derived target.
+                // Grouped definition validation, derived target SQL, protocol
+                // task contracts, Worker declaration checks and the connector
+                // typed target schema are installed and proven by focused
+                // tests. Keep SQL keyed/CDC refresh fail-closed until the
+                // complete real MetaServer/Worker keyed interval execution is
+                // exercised end-to-end; append and partition bytes are untouched.
                 throw unavailable();
             }
             if(mode==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY){
@@ -577,10 +565,15 @@ final class MetaMaterializationSession {
         var root = MetaRefreshStorage.root(descriptor.properties(), scope.tenant(), context.queryId());
         var input = source.declaration();
         var originalFull=dependencyReader==null&&intervalRequest==null&&source.originalSource().nativeEvidence().isPresent()
-                ?Optional.of(MetaMaterializationOriginalFullPlan.expected(query,input.selection().declaration().requireExactDeclaration(),source.projection()))
+                ?Optional.of(MetaMaterializationOriginalFullPlan.expected(query,input.selection().declaration().requireExactDeclaration(),source.projection(),source.grouped()))
                 :Optional.<org.pangrova.protocol.catalog.MaterializationFullPlan.Expected>empty();
-        var draft = MetaIcebergOriginals.decoder().prepareRefresh(input.selection(), input.original(),
-                source.projection(), root);
+        var decoder=MetaIcebergOriginals.decoder();
+        var draft = source.grouped().isPresent()
+                ? decoder.prepareGroupedRefresh(input.selection(),input.original(),
+                        source.grouped().orElseThrow().columns().stream()
+                                .map(column->new org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.OutputColumn(
+                                        column.name(),column.type())).toList(),root)
+                : decoder.prepareRefresh(input.selection(), input.original(), source.projection(), root);
         var permit = new DdlPermit(binding.owner(), binding.acceptanceSha256(), scope.authorizationRevision(),
                 Optional.empty());
         var prepared = new CreateTable(InternalNamespace.SCHEMA_NAME, table, draft.tableUuid(), root,
@@ -644,7 +637,6 @@ final class MetaMaterializationSession {
         config.projection().requireCurrent(scope.tenant(), List.of(target));
         var bound = MetaMaterializationProjection.bind(query, SessionTableNames.defaultCatalog(context.session()),
                 SessionTableNames.defaultSchema(context.session()));
-        requireInstallableGrouped(bound);
         var uuid = ByteBuffer.wrap(HexFormat.of().parseHex(Sha256Digests.sha256Hex(context.queryId())));
         var identity = new Identity(scope.tenant(), scope.principal(), name, target.incarnationId(), target.revision(),
                 new UUID(uuid.getLong(), uuid.getLong()), dynamic, List.of(sourceIdentity(bound)));
@@ -681,7 +673,6 @@ final class MetaMaterializationSession {
         // needs the independent reverse-edge/schedule replacement proof.
         var bound=MetaMaterializationProjection.bind(query,SessionTableNames.defaultCatalog(context.session()),
                 SessionTableNames.defaultSchema(context.session()));
-        requireInstallableGrouped(bound);
         if(!row.sources().equals(List.of(sourceIdentity(bound)))||!Duration.ofMillis(previous.lagMillis()).equals(lag))
             throw unavailable();
         var active=row.active().orElseThrow();
@@ -710,7 +701,6 @@ final class MetaMaterializationSession {
         var original=original(row);
         if(!original.groups().equals(context.session().userIdentity().groups().stream().sorted().toList())
                 ||!(new AntlrSqlParser().parse(original.sql()) instanceof Query query))throw denied();
-        requireInstallableGrouped(query);
         var active=row.active().orElseThrow();
         var retained=access.runtime().materializationAuthority().retained(scope,name,active.id(),deadline,access.workflow());
         if(!retained.incarnation().equals(row.incarnation())||!retained.generation().equals(active.id()))throw denied();

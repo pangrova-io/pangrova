@@ -199,6 +199,51 @@ class IcebergManagedDeclarationTest {
     }
 
     @Test
+    void groupedRefreshCreatesTheTypedDerivedTargetSchemaInsteadOfASourceCopy() throws Exception {
+        var data = original(new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "note", Types.StringType.get()),
+                Types.NestedField.optional(3, "price", Types.DoubleType.get())));
+        var source = decoder.bind(TABLE, data.uuid(), data.root(), data.snapshot(),
+                Map.of(1, "id", 2, "note", 3, "price"), data.metadata());
+        var target = "s3://bucket/lake/private/grouped";
+        var output = List.of(
+                new org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.OutputColumn(
+                        "note", org.pangrova.types.enums.PangrovaType.VARCHAR),
+                new org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.OutputColumn(
+                        "total", org.pangrova.types.enums.PangrovaType.BIGINT));
+        var draft = decoder.prepareGroupedRefresh(source, data.metadata(), output, target);
+        var actual = org.apache.iceberg.TableMetadataParser.read(
+                new org.apache.iceberg.inmemory.InMemoryInputFile(draft.metadataUri(), draft.bytes()));
+        assertThat(actual.schema().columns()).extracting(Types.NestedField::name)
+                .containsExactly("note", "total");
+        assertThat(actual.schema().findField("note").type()).isEqualTo(Types.StringType.get());
+        assertThat(actual.schema().findField("total").type()).isEqualTo(Types.LongType.get());
+        assertThat(actual.schema().findField("note").isOptional()).isTrue();
+        assertThat(actual.schema().findField("total").isOptional()).isTrue();
+        assertThat(actual.currentSnapshot()).isNull();
+        var empty = decoder.publication(draft.tableUuid(), target,
+                object(target, draft.metadataUri(), "seed-grouped", draft.bytes()), java.util.Optional.empty());
+        assertThat(empty.fields()).isEqualTo(Map.of(1, "note", 2, "total"));
+        for (var invalid : List.of(
+                List.<org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.OutputColumn>of(),
+                List.of(new org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.OutputColumn(
+                        "note", org.pangrova.types.enums.PangrovaType.VARCHAR),
+                        new org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.OutputColumn(
+                                "note", org.pangrova.types.enums.PangrovaType.BIGINT)),
+                List.of(new org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.OutputColumn(
+                        "unsupported", org.pangrova.types.enums.PangrovaType.UUID)))) {
+            assertThatThrownBy(() -> decoder.prepareGroupedRefresh(source, data.metadata(), invalid, target))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> new org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.OutputColumn(
+                " ", org.pangrova.types.enums.PangrovaType.BIGINT)).isInstanceOf(IllegalArgumentException.class);
+        for (var root : List.of(data.root(), data.root() + "/child", "s3://bucket/lake", target + "/../other")) {
+            assertThatThrownBy(() -> decoder.prepareGroupedRefresh(source, data.metadata(), output, root))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void refusesChangedSourceVersionForeignFieldsAndOverlappingRoots() throws Exception {
         var data = original();
         var source = decoder.bind(TABLE, data.uuid(), data.root(), data.snapshot(), FIELDS, data.metadata());

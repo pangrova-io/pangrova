@@ -27,12 +27,32 @@ record MetaMaterializationOriginalFullPlan(Intent intent,ConnectorTableMetadata 
                 ||intent.sources().size()!=1||intent.sources().get(0).logical())throw denied();
     }
 
-    static Expected expected(Query query,ConnectorTableMetadata original,List<String> projection){
+    static Expected expected(Query query,ConnectorTableMetadata original,List<String> projection,
+            java.util.Optional<MetaMaterializationProjection.Grouped> grouped){
         // The owning session already bound the actual FROM and checked
         // original ACL/typed field IDs via MetaMaterializationProjection.
-        if(!original.columns().containsAll(projection)||query.from().size()!=1)throw denied();
+        if(query.from().size()!=1)throw denied();
         var table=query.from().get(0).name().parts();
         var condition=query.where().map(predicate->predicate(predicate,table,original,0));
+        if(grouped.isPresent()){
+            var exact=grouped.get();
+            if(!exact.output().equals(projection))throw denied();
+            var typed=new java.util.HashMap<String,PangrovaType>();
+            for(var column:original.typedColumns())typed.put(column.name(),column.type());
+            for(var column:exact.columns()){
+                if(column.kind()==MaterializationFullPlan.AggregateKind.GROUP){
+                    if(!column.name().equals(column.sourceColumn())
+                            ||typed.get(column.sourceColumn())!=column.type())throw denied();
+                }else if(column.kind()==MaterializationFullPlan.AggregateKind.COUNT_STAR){
+                    if(column.type()!=PangrovaType.BIGINT)throw denied();
+                }else if(column.kind()==MaterializationFullPlan.AggregateKind.COUNT
+                        ||column.kind()==MaterializationFullPlan.AggregateKind.SUM){
+                    if(typed.get(column.sourceColumn())!=PangrovaType.BIGINT||column.type()!=PangrovaType.BIGINT)throw denied();
+                }else if(typed.get(column.sourceColumn())!=column.type())throw denied();
+            }
+            return new Expected(projection,condition,java.util.Optional.of(exact.full()));
+        }
+        if(!original.columns().containsAll(projection))throw denied();
         return new Expected(projection,condition);
     }
 

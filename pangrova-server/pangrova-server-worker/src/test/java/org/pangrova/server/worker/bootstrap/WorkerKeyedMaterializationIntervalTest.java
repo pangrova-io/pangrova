@@ -67,6 +67,54 @@ class WorkerKeyedMaterializationIntervalTest {
                 .isInstanceOf(SecurityException.class);
     }
 
+    @Test void keyedWorkerDeclarationsBindBaseOutputAndTargetSourceSchemasSeparately(){
+        var membership=membership("eu");
+        var plan=expressions(membership);
+        var baseSchema=NamedStruct.newBuilder().addNames("region").addNames("total").setStruct(Type.Struct.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED)
+                .addTypes(Type.newBuilder().setString(Type.String.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))
+                .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))).build();
+        var targetSchema=NamedStruct.newBuilder().addNames("id").addNames("region").addNames("amount")
+                .setStruct(Type.Struct.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))
+                        .addTypes(Type.newBuilder().setString(Type.String.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))
+                        .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))).build();
+        var filter=plan.roles().keyedFilter().orElseThrow();
+        var roles=new Roles(java.util.List.of(),java.util.List.of(),java.util.Optional.empty(),
+                java.util.Optional.of(new KeyedFilter(filter.plan(),baseSchema,targetSchema,
+                        filter.baseCondition(),filter.targetCondition())));
+        var base=metadata("__pangrova_materializations","base",List.of("region","total"),
+                List.of(column("region",org.pangrova.types.enums.PangrovaType.VARCHAR),
+                        column("total",org.pangrova.types.enums.PangrovaType.BIGINT)));
+        var target=metadata("raw","items",List.of("id","region","amount"),
+                List.of(column("id",org.pangrova.types.enums.PangrovaType.BIGINT),
+                        column("region",org.pangrova.types.enums.PangrovaType.VARCHAR),
+                        column("amount",org.pangrova.types.enums.PangrovaType.BIGINT)));
+        assertThatCode(()->MaterializationIntervalTaskContract.requireKeyedDeclarations(roles,base,target))
+                .doesNotThrowAnyException();
+        // The earlier failure mode: target source columns claimed to be the output schema.
+        assertThatThrownBy(()->MaterializationIntervalTaskContract.requireKeyedDeclarations(roles,base,base))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(()->MaterializationIntervalTaskContract.requireKeyedDeclarations(roles,target,target))
+                .isInstanceOf(IllegalArgumentException.class);
+        var changedType=metadata("raw","items",List.of("id","region","amount"),
+                List.of(column("id",org.pangrova.types.enums.PangrovaType.BIGINT),
+                        column("region",org.pangrova.types.enums.PangrovaType.BIGINT),
+                        column("amount",org.pangrova.types.enums.PangrovaType.BIGINT)));
+        assertThatThrownBy(()->MaterializationIntervalTaskContract.requireKeyedDeclarations(roles,base,changedType))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+    private static org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column column(
+            String name,org.pangrova.types.enums.PangrovaType type){
+        return new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(name,type);
+    }
+    private static org.pangrova.connector.api.metadata.table.ConnectorTableMetadata metadata(
+            String schema,String table,List<String> names,
+            List<org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column> columns){
+        return new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata(
+                new org.pangrova.connector.api.metadata.table.SchemaTableName(schema,table),names,columns,java.util.Map.of());
+    }
+
     private static MaterializationGroupedMembership membership(String value){
         return MaterializationGroupedMembership.create(ChangeSetMode.CDC,BASE_GENERATION,17,23,"tenant",
                 "lake","raw","items",SOURCE,

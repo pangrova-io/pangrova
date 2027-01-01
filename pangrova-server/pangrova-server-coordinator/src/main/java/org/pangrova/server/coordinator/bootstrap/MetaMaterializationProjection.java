@@ -23,6 +23,8 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.pangrova.planner.analysis.PlannedQuery;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
+import org.pangrova.protocol.catalog.MaterializationFullPlan;
+import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.security.api.exception.AccessDeniedException;
 
 import java.util.ArrayList;
@@ -82,13 +84,30 @@ final class MetaMaterializationProjection {
      * group keys must remain unaliased so the signed grouped membership can name
      * the same output columns in both interval predicates.
      */
-    record Grouped(List<String> grouping, List<String> output, List<String> types) {
+    record OutputColumn(String name, PangrovaType type, MaterializationFullPlan.AggregateKind kind,
+            String sourceColumn) {
+        OutputColumn {
+            if (name == null || name.isEmpty() || type == null || kind == null) throw denied();
+            if (kind == MaterializationFullPlan.AggregateKind.GROUP && !name.equals(sourceColumn)) throw denied();
+            if (kind != MaterializationFullPlan.AggregateKind.GROUP
+                    && kind != MaterializationFullPlan.AggregateKind.COUNT_STAR
+                    && (sourceColumn == null || sourceColumn.isEmpty())) throw denied();
+            if (kind == MaterializationFullPlan.AggregateKind.COUNT_STAR && sourceColumn != null) throw denied();
+        }
+    }
+    record Grouped(List<String> grouping, List<String> types, List<OutputColumn> columns) {
         Grouped {
             grouping = List.copyOf(grouping);
-            output = List.copyOf(output);
             types = List.copyOf(types);
-            if (grouping.isEmpty() || grouping.size() > 16 || output.isEmpty()
-                    || output.size() != types.size()) throw denied();
+            columns = List.copyOf(columns);
+            if (grouping.isEmpty() || grouping.size() > 16 || columns.isEmpty()
+                    || columns.size() > 1024 || columns.size() != types.size()) throw denied();
+        }
+        List<String> output() { return columns.stream().map(OutputColumn::name).toList(); }
+        MaterializationFullPlan.Grouped full() {
+            return new MaterializationFullPlan.Grouped(grouping, columns.stream()
+                    .map(column -> new MaterializationFullPlan.OutputColumn(column.name(), column.type(),
+                            column.kind(), column.sourceColumn())).toList());
         }
     }
 
@@ -115,9 +134,19 @@ final class MetaMaterializationProjection {
                 || query.limit().isPresent() || query.offset().isPresent()) throw unavailableGrouped();
         var relation = source.name().parts();
         var fields = fields(schema, authorized);
+        var sourceTypes = new HashMap<String, PangrovaType>();
+        for (var column : schema) sourceTypes.put(column.name(), column.type());
         var grouping = MetaMaterializationIntervalRead.groupingColumns(query);
-        if (grouping.isEmpty()) throw unavailableGrouped();
+        if (grouping.isEmpty() || grouping.size() > 16) throw unavailableGrouped();
+        for (var key : grouping) {
+            requireReadable(key, fields);
+            if (!Set.of(PangrovaType.BOOLEAN, PangrovaType.INTEGER, PangrovaType.BIGINT,
+                    PangrovaType.VARCHAR, PangrovaType.DATE).contains(sourceTypes.get(key))) {
+                throw unavailableGrouped();
+            }
+        }
         var output = new ArrayList<String>();
+        var pending = new ArrayList<PendingColumn>();
         var groupOutputs = new HashSet<String>();
         for (var item : query.selectItems()) {
             if (!(item instanceof ExpressionItem expression)) throw unavailableGrouped();
@@ -129,12 +158,53 @@ final class MetaMaterializationProjection {
                     throw unavailableGrouped();
                 }
                 requireReadable(name, fields);
-            } else if (value instanceof FunctionCall || value instanceof StarFunctionCall) {
+                pending.add(new PendingColumn(name, MaterializationFullPlan.AggregateKind.GROUP, name));
+            } else if (value instanceof StarFunctionCall star) {
                 var alias = expression.alias().orElseThrow(MetaMaterializationProjection::unavailableGrouped);
                 if (alias.isBlank() || alias.indexOf('\0') >= 0 || !output.add(alias)) {
                     throw unavailableGrouped();
                 }
-                requireAggregate(value, relation, fields, 0);
+                if (star.window().isPresent() || star.filter().isPresent()
+                        || star.name().parts().size() != 1
+                        || !"COUNT".equalsIgnoreCase(star.name().parts().get(0))) throw unavailableGrouped();
+                pending.add(new PendingColumn(alias, MaterializationFullPlan.AggregateKind.COUNT_STAR, null));
+            } else if (value instanceof FunctionCall call) {
+                var alias = expression.alias().orElseThrow(MetaMaterializationProjection::unavailableGrouped);
+                if (alias.isBlank() || alias.indexOf('\0') >= 0 || !output.add(alias)) {
+                    throw unavailableGrouped();
+                }
+                if (call.distinct() || call.filter().isPresent() || call.name().parts().size() != 1
+                        || call.arguments().size() != 1) throw unavailableGrouped();
+                var name = call.name().parts().get(0).toUpperCase(Locale.ROOT);
+                var kind = switch (name) {
+                    case "COUNT" -> MaterializationFullPlan.AggregateKind.COUNT;
+                    case "SUM" -> MaterializationFullPlan.AggregateKind.SUM;
+                    case "MIN" -> MaterializationFullPlan.AggregateKind.MIN;
+                    case "MAX" -> MaterializationFullPlan.AggregateKind.MAX;
+                    default -> throw unavailableGrouped();
+                };
+                if (!(call.arguments().get(0) instanceof Identifier id)) throw unavailableGrouped();
+                var column = columnName(id, relation, fields);
+                requireReadable(column, fields);
+                var sourceType = sourceTypes.get(column);
+                if (sourceType == null) throw denied();
+                switch (kind) {
+                    case COUNT -> {
+                        if (!Set.of(PangrovaType.BOOLEAN, PangrovaType.INTEGER, PangrovaType.BIGINT,
+                                PangrovaType.FLOAT, PangrovaType.DOUBLE, PangrovaType.VARCHAR,
+                                PangrovaType.DATE).contains(sourceType)) throw unavailableGrouped();
+                    }
+                    case SUM -> {
+                        if (sourceType != PangrovaType.BIGINT) throw unavailableGrouped();
+                    }
+                    case MIN, MAX -> {
+                        if (!Set.of(PangrovaType.BOOLEAN, PangrovaType.INTEGER, PangrovaType.BIGINT,
+                                PangrovaType.FLOAT, PangrovaType.DOUBLE, PangrovaType.VARCHAR,
+                                PangrovaType.DATE).contains(sourceType)) throw unavailableGrouped();
+                    }
+                    default -> throw unavailableGrouped();
+                }
+                pending.add(new PendingColumn(alias, kind, column));
             } else {
                 throw unavailableGrouped();
             }
@@ -150,7 +220,43 @@ final class MetaMaterializationProjection {
         var outputTypes = planned.queryOutputColumnTypeNames();
         if (outputNames.size() != output.size() || outputTypes.size() != output.size()
                 || !outputNames.equals(output)) throw denied();
-        return new Grouped(grouping, outputNames, outputTypes);
+        var columns = new ArrayList<OutputColumn>();
+        for (int index = 0; index < pending.size(); index++) {
+            var column = pending.get(index);
+            var type = logicalType(outputTypes.get(index));
+            if (column.kind() == MaterializationFullPlan.AggregateKind.GROUP) {
+                if (type != sourceTypes.get(column.sourceColumn())) throw denied();
+            } else if (column.kind() == MaterializationFullPlan.AggregateKind.COUNT_STAR
+                    || column.kind() == MaterializationFullPlan.AggregateKind.COUNT) {
+                if (type != PangrovaType.BIGINT) throw denied();
+            } else if (column.kind() == MaterializationFullPlan.AggregateKind.SUM) {
+                if (type != PangrovaType.BIGINT || sourceTypes.get(column.sourceColumn()) != PangrovaType.BIGINT) {
+                    throw unavailableGrouped();
+                }
+            } else {
+                if (type != sourceTypes.get(column.sourceColumn())) throw denied();
+            }
+            columns.add(new OutputColumn(column.name(), type, column.kind(), column.sourceColumn()));
+        }
+        return new Grouped(grouping, List.copyOf(outputTypes), List.copyOf(columns));
+    }
+
+    private record PendingColumn(String name, MaterializationFullPlan.AggregateKind kind, String sourceColumn) {}
+
+    private static PangrovaType logicalType(String planned) {
+        return switch (planned) {
+            case "BOOLEAN" -> PangrovaType.BOOLEAN;
+            case "TINYINT" -> PangrovaType.TINYINT;
+            case "SMALLINT" -> PangrovaType.SMALLINT;
+            case "INT" -> PangrovaType.INTEGER;
+            case "BIGINT" -> PangrovaType.BIGINT;
+            case "FLOAT" -> PangrovaType.FLOAT;
+            case "DOUBLE" -> PangrovaType.DOUBLE;
+            case "VARCHAR" -> PangrovaType.VARCHAR;
+            case "DATE" -> PangrovaType.DATE;
+            case "VARBINARY" -> PangrovaType.VARBINARY;
+            default -> throw unavailableGrouped();
+        };
     }
 
     private static PlannedQuery plan(Query query, List<String> relation, List<Column> schema) {
@@ -167,55 +273,6 @@ final class MetaMaterializationProjection {
         } catch (RuntimeException invalid) {
             throw unavailableGrouped();
         }
-    }
-
-    private static void requireAggregate(Expression expression, List<String> relation,
-            Map<String, IcebergInputReader.Column> fields, int depth) {
-        if (depth > 8) throw unavailableGrouped();
-        if (expression instanceof StarFunctionCall star) {
-            if (star.window().isPresent() || star.filter().isPresent()
-                    || star.name().parts().size() != 1
-                    || !"COUNT".equalsIgnoreCase(star.name().parts().get(0))) throw unavailableGrouped();
-            return;
-        }
-        if (!(expression instanceof FunctionCall call) || call.distinct()
-                || call.filter().isPresent() || call.name().parts().size() != 1
-                || !Set.of("COUNT", "SUM", "MIN", "MAX", "AVG")
-                        .contains(call.name().parts().get(0).toUpperCase(Locale.ROOT))
-                || call.arguments().isEmpty()) throw unavailableGrouped();
-        for (var argument : call.arguments()) {
-            requireAggregateArgument(argument, relation, fields, depth + 1);
-        }
-    }
-
-    private static void requireAggregateArgument(Expression expression, List<String> relation,
-            Map<String, IcebergInputReader.Column> fields, int depth) {
-        if (depth > 8) throw unavailableGrouped();
-        if (expression instanceof Identifier id) {
-            requireReadable(columnName(id, relation, fields), fields);
-            return;
-        }
-        if (expression instanceof Literal) return;
-        if (expression instanceof BinaryExpression binary) {
-            requireAggregateArgument(binary.left(), relation, fields, depth + 1);
-            requireAggregateArgument(binary.right(), relation, fields, depth + 1);
-            return;
-        }
-        if (expression instanceof UnaryMinusExpression unary) {
-            requireAggregateArgument(unary.operand(), relation, fields, depth + 1);
-            return;
-        }
-        if (expression instanceof CastExpression cast) {
-            requireAggregateArgument(cast.operand(), relation, fields, depth + 1);
-            return;
-        }
-        if (expression instanceof FunctionCall call && !call.distinct() && call.filter().isEmpty()) {
-            for (var argument : call.arguments()) {
-                requireAggregateArgument(argument, relation, fields, depth + 1);
-            }
-            return;
-        }
-        throw unavailableGrouped();
     }
 
     private static Map<String, IcebergInputReader.Column> fields(List<Column> schema,

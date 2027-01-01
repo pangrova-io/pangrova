@@ -25,9 +25,17 @@ public final class MaterializationIntervalTaskContract {
 
     public record PartitionFilter(io.substrait.proto.Plan plan,io.substrait.proto.NamedStruct schema,
             io.substrait.proto.Expression condition){}
-    /** Keyed/CDC dual predicates over the signed exact grouped membership. */
-    public record KeyedFilter(io.substrait.proto.Plan plan,io.substrait.proto.NamedStruct schema,
-            io.substrait.proto.Expression baseCondition,io.substrait.proto.Expression targetCondition){}
+    /** Keyed/CDC dual predicates over the signed exact grouped membership.
+     * Base filters apply to the materialized output schema; target filters are
+     * pushed below aggregation and apply to the original source schema. */
+    public record KeyedFilter(io.substrait.proto.Plan plan,io.substrait.proto.NamedStruct baseSchema,
+            io.substrait.proto.NamedStruct targetSchema,
+            io.substrait.proto.Expression baseCondition,io.substrait.proto.Expression targetCondition){
+        public KeyedFilter(io.substrait.proto.Plan plan,io.substrait.proto.NamedStruct schema,
+                io.substrait.proto.Expression baseCondition,io.substrait.proto.Expression targetCondition){
+            this(plan,schema,schema,baseCondition,targetCondition);
+        }
+    }
     public record Roles(List<DataSplit> base,List<DataSplit> target,java.util.Optional<PartitionFilter> partitionFilter,
             java.util.Optional<KeyedFilter> keyedFilter){
         public Roles{base=List.copyOf(base);target=List.copyOf(target);}
@@ -86,6 +94,25 @@ public final class MaterializationIntervalTaskContract {
             baseCondition=baseRead.getFilter();
         }
         if(!baseRead.getUnknownFields().asMap().isEmpty())throw denied();
+        ManagedReadPlan.requireNamedTable(baseRead.toBuilder().clearFilter().build(),baseId);
+        if(MaterializationGroupedPlan.containsAggregate(targetRel)){
+            if(baseCondition==null)throw denied();
+            var functions=MaterializationFullPlan.functions(plan);
+            var parsed=MaterializationGroupedPlan.inspect(targetRel,targetId,root.getNamesList(),functions);
+            if(parsed.filter()==null)throw denied();
+            var write=task.getExecutionOptions().getWrite();var binding=write.getOutputBinding().getConnector();
+            var names=binding.getOutputHandle().getWriteColumnNamesList();
+            if(names.isEmpty()||!names.equals(root.getNamesList())
+                    ||!names.equals(baseRead.getBaseSchema().getNamesList())
+                    ||!MaterializationGroupedPlan.sameScalarSchema(baseRead.getBaseSchema(),parsed.outputSchema())
+                    ||base.stream().anyMatch(split->!MaterializationTaskContract.validIdentityPartitions(split,names))
+                    ||target.stream().anyMatch(split->!MaterializationTaskContract.validIdentityPartitions(split,parsed.sourceFields()))
+                    ||baseRead.getCommon().hasEmit()||!binding.getCatalog().equals(catalog)
+                    ||!String.join(".",catalog.getCatalogName(),BASE_SCHEMA,MaterializationTaskContract.candidate(task.getAttempt().getQueryOrJobId()))
+                            .equals(write.getTargetTable()))throw denied();
+            var keyed=new KeyedFilter(plan,baseRead.getBaseSchema(),parsed.sourceSchema(),baseCondition,parsed.filter());
+            return new Roles(base,target,java.util.Optional.<PartitionFilter>empty(),java.util.Optional.of(keyed));
+        }
         Expression targetCondition=null;
         if(targetRel.hasFilter()){
             var filter=targetRel.getFilter();
@@ -97,7 +124,7 @@ public final class MaterializationIntervalTaskContract {
         var targetRead=targetRel.getRead();
         if(!targetRead.getUnknownFields().asMap().isEmpty())throw denied();
         if(targetCondition!=null&&baseCondition==null)throw denied();
-        ManagedReadPlan.requireNamedTable(baseRead.toBuilder().clearFilter().build(),baseId);
+        if(targetCondition!=null)throw denied();
         ManagedReadPlan.requireNamedTable(targetRead,targetId);
         if(targetCondition==null){
             if(baseCondition==null){
@@ -117,7 +144,7 @@ public final class MaterializationIntervalTaskContract {
                 :java.util.Optional.<PartitionFilter>empty();
         var keyedFilter=targetCondition==null
                 ?java.util.Optional.<KeyedFilter>empty()
-                :java.util.Optional.of(new KeyedFilter(plan,baseRead.getBaseSchema(),baseCondition,targetCondition));
+                :java.util.Optional.of(new KeyedFilter(plan,baseRead.getBaseSchema(),targetRead.getBaseSchema(),baseCondition,targetCondition));
         return new Roles(base,target,partitionFilter,keyedFilter);
     }
 
@@ -129,7 +156,31 @@ public final class MaterializationIntervalTaskContract {
         var keyed=roles.keyedFilter().orElseThrow(MaterializationIntervalTaskContract::denied);
         if(roles.partitionFilter().isPresent()||grouped==null)throw denied();
         MaterializationAffectedKeyPredicate.require(mode,keyed.plan(),keyed.baseCondition(),keyed.targetCondition(),
-                keyed.schema(),grouped);
+                keyed.baseSchema(),keyed.targetSchema(),grouped);
+    }
+
+    /** Worker declaration check: the base generation carries the exact
+     * materialized output schema and the target endpoint carries the exact
+     * original source schema of the grouped plan, never the reverse. */
+    public static void requireKeyedDeclarations(Roles roles,org.pangrova.connector.api.metadata.table.ConnectorTableMetadata base,
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata target){
+        var keyed=roles.keyedFilter().orElseThrow(MaterializationIntervalTaskContract::denied);
+        if(base==null||target==null)throw denied();
+        var baseColumns=base.typedColumns();var targetColumns=target.typedColumns();
+        if(baseColumns.size()!=base.columns().size()||targetColumns.size()!=target.columns().size()
+                ||base.columns().isEmpty()||target.columns().isEmpty()
+                ||!base.columns().equals(keyed.baseSchema().getNamesList())
+                ||!target.columns().equals(keyed.targetSchema().getNamesList()))throw denied();
+        requireSchema(baseColumns,keyed.baseSchema());
+        requireSchema(targetColumns,keyed.targetSchema());
+    }
+    private static void requireSchema(java.util.List<org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column> columns,
+            io.substrait.proto.NamedStruct schema){
+        if(columns.size()!=schema.getNamesCount()||schema.getNamesCount()!=schema.getStruct().getTypesCount())throw denied();
+        for(int index=0;index<columns.size();index++){
+            if(!columns.get(index).name().equals(schema.getNames(index))
+                    ||!MaterializationFullPlan.compatible(columns.get(index).type(),schema.getStruct().getTypes(index)))throw denied();
+        }
     }
 
     private static boolean sameRole(List<DataSplit> splits){
