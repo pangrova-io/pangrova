@@ -500,9 +500,12 @@ predicates. The seed and publication carry the same interval commitment under
 the original query owner. The new head becomes visible only after MetaServer
 accepts the publication. The existing head stays visible on refusal.
 
-This path requires a single direct source, no SQL `WHERE` filter and at least
-one affected key. An unchanged source head or empty key set cannot authorize a
-base-only publication, append or full refresh.
+This path requires a single direct source, no SQL `WHERE` filter and distinct
+before and target snapshots. Both physical inputs need verified file rosters.
+When the connector proves an empty key set, the Worker still verifies both
+scans. The base predicate retains every group and the target predicate selects
+none. Publication advances the source endpoint without changing result rows.
+Missing evidence, identical snapshots and omitted affected keys are rejected.
 
 A scheduled refresh binds the original occurrence to the definer, declaration
 incarnation, definition revision, object epoch, active generation and ACL
@@ -511,6 +514,14 @@ Worker read and publication must reference that preparation and the exact
 retained endpoints. MetaServer checks the active maintenance holder and the
 occurrence lease again at commit. This grant cannot issue foreground SQL or
 refresh a different declaration.
+
+For a scheduled full refresh over an upstream materialization, the same
+occurrence signs one dependency write. It names the downstream definition and
+the exact logical input at the original publication cut. MetaServer verifies
+the direct dependency, upstream incarnation, access and reader pin before
+authorizing the private output. The Worker reads that pinned generation, even
+if its underlying source has been updated separately. An ordinary foreground
+reader cannot supply this grant.
 
 
 V228 extends the original retained execution to single-source Iceberg

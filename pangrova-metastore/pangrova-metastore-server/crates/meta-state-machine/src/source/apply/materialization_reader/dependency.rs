@@ -36,7 +36,7 @@ fn matches(request: &Request, intent: &ReaderIntent) -> bool {
 
 /// CREATE can acquire under its exact original Pending draft before that
 /// declaration advances the materialization clock. Later reads recheck the
-/// committed CREATE claim. Manual refresh signs one immutable dependency
+/// committed CREATE claim. Manual and scheduled refreshes sign one immutable dependency
 /// subject before preparing the native output metadata.
 pub(super) fn authorize(
     selected: &mut Selected<'_, '_>,
@@ -59,16 +59,7 @@ pub(super) fn authorize(
     }
     // Keep the original DDL subject issuer, live coordinator work, admission,
     // original execution lease and current effective ACL gate unchanged.
-    let Some(auth) = statement::authorize(
-        selected,
-        &intent.owner,
-        intent.acceptance,
-        subject,
-        intent.authorization_revision,
-        route,
-        now,
-        provider,
-    )?
+    let Some(auth) = statement::authorize_dependency(selected, intent, subject, route, now, provider)?
     else {
         return Ok(None);
     };

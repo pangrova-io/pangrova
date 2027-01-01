@@ -104,7 +104,7 @@ final class MetaMaterializationIntervalRead {
         RoleSplits roles(SelectedTableRead selectedBase,SelectedTableRead selectedTarget)throws IOException{
             requireCurrent.run();
             if(plan.mode()==ChangeSetMode.AFFECTED_KEY||plan.mode()==ChangeSetMode.CDC){
-                if(grouped==null||grouped.keys().isEmpty())throw denied();
+                if(grouped==null||!grouped.equals(original.request().grouped()))throw denied();
                 var baseFiles=splits(selectedBase,base,original.role(3));
                 var targetFiles=splits(selectedTarget,target,original.role(1));
                 if(baseFiles.isEmpty()||targetFiles.isEmpty())throw denied();
@@ -216,7 +216,7 @@ final class MetaMaterializationIntervalRead {
             MaterializationGroupedMembership grouped){
         var request=original.request();
         if((request.mode()!=ChangeSetMode.AFFECTED_KEY&&request.mode()!=ChangeSetMode.CDC)
-                ||grouped==null||!grouped.equals(request.grouped())||grouped.keys().isEmpty())throw denied();
+                ||grouped==null||!grouped.equals(request.grouped()))throw denied();
         var target=original.role(1).wire();var before=original.role(2).wire();
         if(before.getRole()!=2||target.getRole()!=1||before.getSnapshotId()!=request.beforeSnapshot()
                 ||target.getSnapshotId()!=request.targetSnapshot()
@@ -251,11 +251,10 @@ final class MetaMaterializationIntervalRead {
                         .collect(java.util.stream.Collectors.toSet()).equals(java.util.Set.copyOf(groupingColumns))) {
             throw denied();
         }
-        var value = MaterializationGroupedMembership.create(mode, baseGeneration, before.snapshot(), target.snapshot(),
+        // A proven zero-tuple membership still binds the two distinct original
+        // snapshots and the full grouping layout. Absent evidence failed above.
+        return MaterializationGroupedMembership.create(mode, baseGeneration, before.snapshot(), target.snapshot(),
                 tenant, source.catalog(), source.schema(), source.table(), tableUuid, proven);
-        // The dual-scan contract needs both roles. Reject an empty set before acquiring any physical hold.
-        if (value.keys().isEmpty()) throw unavailableGrouped(mode);
-        return value;
     }
 
     private static ManagedIcebergDeclaration.IntervalEndpoint endpoint(Endpoint endpoint,Map<String,String> properties,

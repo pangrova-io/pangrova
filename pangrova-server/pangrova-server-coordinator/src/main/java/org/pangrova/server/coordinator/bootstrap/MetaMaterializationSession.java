@@ -50,7 +50,9 @@ import org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory.Cr
 import org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
+import org.pangrova.metastore.client.MaterializationDefinitionClient;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Seed;
+import org.pangrova.metastore.client.MaterializationReaderClient;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreateTable;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.DdlPermit;
 import org.pangrova.materialization.api.domain.InternalNamespace;
@@ -400,9 +402,29 @@ final class MetaMaterializationSession {
         return Source.logical(name,upstream.catalogIncarnation(),upstream.incarnation());
     }
 
+    /** The immutable reader and the private output refer to the same original dependency write. */
+    static void requireDependency(MaterializationReaderClient.Request reader, Intent intent) {
+        if (reader == null || reader.dependency().isEmpty() || !reader.owner().equals(intent.owner())
+                || !reader.acceptanceSha256().equals(intent.acceptanceSha256()) || !reader.scope().equals(intent.scope())
+                || !intent.dependency().equals(Optional.of(MaterializationDefinitionClient.DependencySeedBinding.original(reader)))) {
+            throw new SecurityException("Changed original dependency pin/subject");
+        }
+        var dependency = reader.dependency().orElseThrow();
+        if (!dependency.downstream().equals(intent.name()) || !dependency.incarnation().equals(intent.incarnation())
+                || !dependency.catalogIncarnation().equals(intent.catalogIncarnation()) || dependency.epoch() != intent.epoch()
+                || intent.sources().size() != 1 || !intent.sources().get(0).logical()
+                || !intent.sources().get(0).name().equals(reader.logical())) {
+            throw new SecurityException("Changed dependency destination");
+        }
+        String definition;
+        if (intent.operation() instanceof Seed seed) definition = seed.definitionSha256();
+        else if (intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh) definition = refresh.definitionSha256();
+        else throw new SecurityException("Unexpected dependency write");
+        if (!definition.equals(dependency.definitionSha256())) throw new SecurityException("Changed dependency definition");
+    }
+
     private void selectDependency(Identity id,String digest,long epoch,Optional<String> originalCreate){
         if(id.sources().size()!=1||!id.sources().get(0).logical())return;
-        if(scheduled.isPresent())throw unavailable(); // current maintenance identity must not borrow foreground attestation
         var source=id.sources().get(0);
         var original=new org.pangrova.metastore.client.MaterializationReaderClient.Request(binding.owner(),binding.acceptanceSha256(),scope,source.name());
         var write=originalCreate.isPresent()
@@ -410,7 +432,11 @@ final class MetaMaterializationSession {
                 :org.pangrova.metastore.client.MaterializationReaderClient.DependencyWrite.refresh(original,id.name(),id.catalog(),id.incarnation(),digest,epoch);
         var exact=new org.pangrova.metastore.client.MaterializationReaderClient.Request(binding.owner(),binding.acceptanceSha256(),scope,source.name(),Optional.of(write));
         if(dependencyReader!=null){if(!dependencyReader.equals(exact))throw denied();return;}
-        CoordinatorMetaSqlSessionAdmission.attestDependencyRead(context,access.runtime(),exact,deadline,access.workflow());
+        if (scheduled.isPresent()) {
+            scheduled.orElseThrow().attestDependency(context, access.runtime(), exact, deadline, access.workflow());
+        } else {
+            CoordinatorMetaSqlSessionAdmission.attestDependencyRead(context, access.runtime(), exact, deadline, access.workflow());
+        }
         var selected=config.dependencyReader().apply(context,exact).snapshotEvidence().orElseThrow(MetaMaterializationSession::denied);
         if(!(selected.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context originalRead)
                 ||!originalRead.request.equals(exact)||!originalRead.pin.capture().incarnation().equals(source.logicalIncarnation()))throw denied();

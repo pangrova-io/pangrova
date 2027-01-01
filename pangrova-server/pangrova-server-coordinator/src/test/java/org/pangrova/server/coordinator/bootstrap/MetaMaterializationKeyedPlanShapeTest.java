@@ -115,6 +115,28 @@ class MetaMaterializationKeyedPlanShapeTest {
     }
 
     @Test
+    void provenEmptyIntervalStillCarriesBothPhysicalReadsAndExactComplementaryFilters() throws Exception {
+        var query = (Query) new AntlrSqlParser().parse(
+                "SELECT region, SUM(amount) AS total FROM lake.sales.orders GROUP BY region");
+        for (var mode : List.of(ChangeSetMode.CDC, ChangeSetMode.AFFECTED_KEY)) {
+            var fields = List.of(new Field(1, "region", Scalar.STRING));
+            var empty = MaterializationGroupedMembership.create(mode, GENERATION, 17, 23,
+                    "tenant", "lake", "sales", "orders", SOURCE, fields, List.of());
+            var sql = new AstPrinter().print(MetaMaterializationKeyedQuery.prepare(
+                    request(mode, empty), query, projection(query), INPUT, OUTPUT, empty));
+            var planned = new PangrovaPlanner(schema(), List.of("lake", "sales")).planDefinition(sql);
+            var converted = new SubstraitConverter().convertWithResult(planned.plan(), planned.preOptimizationColumnNames());
+            var proto = Plan.parseFrom(new SubstraitPlanSerializer().toProto(converted.plan()).toByteArray());
+            var roles = MaterializationIntervalTaskContract.roles(keyedTask(proto));
+            MaterializationIntervalTaskContract.requireKeyedPlan(roles, mode, empty);
+            var omitted = MaterializationGroupedMembership.create(mode, GENERATION, 17, 23,
+                    "tenant", "lake", "sales", "orders", SOURCE, fields, List.of(List.of("eu")));
+            assertThatThrownBy(() -> MaterializationIntervalTaskContract.requireKeyedPlan(roles, mode, omitted))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void realPlannerKeyedRefreshMatchesGroupedProjectionAndDualPredicateRoles() throws Exception {
         var parser = new AntlrSqlParser();
         var query = (Query) parser.parse(

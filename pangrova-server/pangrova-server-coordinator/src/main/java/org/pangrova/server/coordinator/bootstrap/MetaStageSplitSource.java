@@ -150,8 +150,19 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
     private SelectedSplit prepareDependencyMaterialization(SplitSourceDescriptor source,QuerySession session,SelectedTableRead selected,
             MetaMaterializationNativeRead.Context dependency){
         var state=states.apply(session.queryId());var owner=session.queryAuthority().orElseThrow();
-        var authority=session.sqlSessionAdmission().orElseThrow(()->new SecurityException("Dependency write requires original foreground owner"));
-        authority.requireQuery(session);var intent=CoordinatorMetaSqlSessionAdmission.requireRefresh(authority);
+        var authority = session.originalStatementAuthority().orElseThrow();
+        org.pangrova.metastore.client.MaterializationDefinitionClient.Intent intent;
+        if (authority instanceof MetaScheduledMaterializationRun run) {
+            if (state == null || state.scheduledMaterializationRefresh().orElse(null) != run
+                    || session.sqlSessionAdmission().isPresent()) throw new SecurityException("Changed scheduled dependency owner");
+            intent = run.refresh();
+            run.requireDependency(intent, dependency.request);
+        } else {
+            var admitted = session.sqlSessionAdmission().orElseThrow();
+            if (authority != admitted) throw new SecurityException("Changed dependency owner");
+            admitted.requireQuery(session);
+            intent = CoordinatorMetaSqlSessionAdmission.requireRefresh(admitted);
+        }
         if(state==null||state.connectorAuthority()!=owner||owner.isClosed()||state.isTerminal()||!state.hasJournalOwnership()||!state.hasJournalPublisher()
                 ||session.internalMaterializationExecution()||session.stageImportWrite().isPresent()||!dependency.queryId().equals(session.queryId())
                 ||!intent.owner().anchor().equals(state.journalGrant())||intent.dependency().isEmpty()

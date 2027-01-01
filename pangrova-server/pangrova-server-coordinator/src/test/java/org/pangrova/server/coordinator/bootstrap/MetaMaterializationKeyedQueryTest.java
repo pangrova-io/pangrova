@@ -67,8 +67,8 @@ class MetaMaterializationKeyedQueryTest {
         assertThatThrownBy(() -> MetaMaterializationKeyedQuery.refresh(
                 ChangeSetMode.AFFECTED_KEY, query, TARGET, null)).isInstanceOf(SecurityException.class);
         var emptyKeys = membership(ChangeSetMode.AFFECTED_KEY, List.of());
-        assertThatThrownBy(() -> MetaMaterializationKeyedQuery.refresh(
-                ChangeSetMode.AFFECTED_KEY, query, TARGET, emptyKeys)).isInstanceOf(SecurityException.class);
+        var empty = MetaMaterializationKeyedQuery.refresh(ChangeSetMode.AFFECTED_KEY, query, TARGET, emptyKeys);
+        assertThat(empty.queries()).hasSize(2).allMatch(branch -> branch.where().isPresent());
         for (var mismatched : List.of(
                 membership(ChangeSetMode.AFFECTED_KEY, List.of(List.of("eu")), "city"),
                 membership(ChangeSetMode.AFFECTED_KEY, List.of(List.of("eu", "2")), "region", "amount"))) {

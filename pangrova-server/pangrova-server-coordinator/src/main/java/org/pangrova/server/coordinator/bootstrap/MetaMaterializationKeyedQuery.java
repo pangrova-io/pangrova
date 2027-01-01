@@ -78,7 +78,7 @@ final class MetaMaterializationKeyedQuery {
         if (mode != ChangeSetMode.AFFECTED_KEY && mode != ChangeSetMode.CDC) throw denied();
         if (query == null || base == null || grouped == null
                 || grouped.fields().isEmpty() || grouped.fields().size() > 16
-                || grouped.keys().isEmpty() || grouped.keys().size() > 16_384) throw denied();
+                || grouped.keys().size() > 16_384) throw denied();
         if (query.from().size() != 1 || query.from().get(0).name() == null
                 || !query.from().get(0).equals(new TableRef(query.from().get(0).name()))
                 || query.from().get(0).name().parts().size() != 3
@@ -116,6 +116,16 @@ final class MetaMaterializationKeyedQuery {
 
     /** Exact membership predicate or its total negation over the signed tuples. */
     private static Expression groupedCondition(MaterializationGroupedMembership grouped, boolean target) {
+        if (grouped.keys().isEmpty()) {
+            // Preserve both original scans. A constant filter would erase the
+            // target scan, taking its independent file and owner proof with it.
+            // IS NULL and IS NOT NULL always differ, including for null keys.
+            var key = new Identifier(List.of(grouped.fields().get(0).name()));
+            var bool = DataTypeSpec.PrimitiveType.of(BaseType.BOOLEAN);
+            return compare(new CastExpression(new IsNullExpression(key, false), bool),
+                    target ? BinaryExpressionOperator.EQUAL : BinaryExpressionOperator.NOT_EQUAL,
+                    new CastExpression(new IsNullExpression(key, true), bool));
+        }
         var keys = new ArrayList<Expression>();
         for (var key : grouped.keys()) {
             if (key.size() != grouped.fields().size()) throw denied();

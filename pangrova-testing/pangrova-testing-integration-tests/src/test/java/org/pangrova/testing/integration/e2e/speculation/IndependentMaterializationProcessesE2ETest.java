@@ -97,6 +97,43 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void scheduledDownstreamRefreshReadsOnlyThePublishedUpstreamAfterRestart() throws Exception {
+        try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
+            try {
+                processes.enableScheduledMaterializations();
+                IndependentMaterializationFixture.start(processes, storage);
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1)", GRPC_TLS);
+                processes.query("CREATE MATERIALIZED VIEW " + VIEW + " AS SELECT id FROM " + SOURCE, GRPC_TLS);
+                var first = assertPublished(processes, VIEW, "FULL", null, 1L);
+                processes.query("CREATE DYNAMIC TABLE " + DYNAMIC
+                        + " REFRESH_MODE = SNAPSHOT AS SELECT id FROM " + VIEW, GRPC_TLS);
+                var original = assertPublished(processes, DYNAMIC, "FULL", null, 1L);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SET TARGET_LAG = 'PT10S'", GRPC_TLS);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SUSPEND", GRPC_TLS);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (2)", GRPC_TLS);
+                processes.query("REFRESH MATERIALIZED VIEW " + VIEW, GRPC_TLS);
+                var upstream = assertPublished(processes, VIEW, "FULL", null, 1L, 2L);
+                assertThat(upstream).isNotEqualTo(first);
+                // Reading through to the physical origin instead of the upstream pin would leak row 3.
+                processes.command("INSERT INTO " + SOURCE + " VALUES (3)", GRPC_TLS);
+                processes.restartQueryCoordinator();
+                assertThat(assertPublished(processes, DYNAMIC, "FULL", null, 1L)).isEqualTo(original);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " RESUME", GRPC_TLS);
+                Awaitility.await("scheduled downstream publication").atMost(Duration.ofSeconds(75))
+                        .untilAsserted(() -> assertScheduledPublication(processes, original));
+                assertThat(assertPublished(processes, DYNAMIC, "FULL", null, 1L, 2L)).isNotEqualTo(original);
+                assertThat(assertPublished(processes, VIEW, "FULL", null, 1L, 2L)).isEqualTo(upstream);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Scheduled dependency diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void scheduledSnapshotCdcReusesThePublishedEndpointsAfterRestart() throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
             try {

@@ -49,7 +49,7 @@ public final class MaterializationAffectedKeyPredicate {
             io.substrait.proto.NamedStruct baseSchema, io.substrait.proto.NamedStruct targetSchema,
             MaterializationGroupedMembership grouped) {
         if (mode != ChangeSetMode.AFFECTED_KEY && mode != ChangeSetMode.CDC) throw denied();
-        if (grouped == null || grouped.fields().isEmpty() || grouped.keys().isEmpty()
+        if (grouped == null || grouped.fields().isEmpty()
                 || grouped.keys().size() > MAX_KEYS || baseCondition == null || targetCondition == null
                 || baseCondition.getSerializedSize() > MAX_EXPRESSION_BYTES
                 || targetCondition.getSerializedSize() > MAX_EXPRESSION_BYTES
@@ -200,6 +200,10 @@ public final class MaterializationAffectedKeyPredicate {
     }
 
     private static Node expectedTarget(Layout layout, MaterializationGroupedMembership grouped) {
+        if (grouped.keys().isEmpty()) {
+            int field = layout.fields().get(0).ordinal();
+            return Node.and(List.of(new Node.NullField(field), new Node.NotNullField(field)));
+        }
         var terms = new ArrayList<Node>();
         for (var key : grouped.keys()) {
             if (key.size() != layout.fields().size()) throw denied();
@@ -360,6 +364,15 @@ public final class MaterializationAffectedKeyPredicate {
             if (args.size() != 2) throw denied();
             var left = parseValue(args.get(0), functions, layout, used, depth + 1);
             var right = parseValue(args.get(1), functions, layout, used, depth + 1);
+            // Empty membership uses a comparison of opposite, total null
+            // tests on the same signed key. No arbitrary Boolean operand or
+            // comparison across fields can establish this proof.
+            if (left instanceof BoolValue a && right instanceof BoolValue b
+                    && (a.node() instanceof Node.NullField || a.node() instanceof Node.NotNullField)
+                    && negation(a.node()).equals(b.node())) {
+                var pair = List.of(a.node(), b.node());
+                return new BoolValue(name.equals("equal") ? Node.and(pair) : Node.or(pair));
+            }
             FieldValue field;
             ConstValue constant;
             if (left instanceof FieldValue lf && right instanceof ConstValue rc) {

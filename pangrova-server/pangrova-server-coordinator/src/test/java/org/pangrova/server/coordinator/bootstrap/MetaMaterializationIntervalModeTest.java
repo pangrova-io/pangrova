@@ -12,6 +12,7 @@ import org.pangrova.metastore.client.MaterializationAuthorityClient.Name;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Scope;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Source;
 import org.pangrova.metastore.client.MaterializationIntervalClient.Request;
+import org.pangrova.metastore.client.MaterializationReaderClient;
 import org.pangrova.metastore.client.MaterializationScheduleReader.Due;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
@@ -81,6 +82,30 @@ class MetaMaterializationIntervalModeTest {
                 scheduled("alice", 40, 3, 1, base, 2))) {
             assertThat(MetaScheduledMaterializationRun.matchesOccurrence(stale, request)).isFalse();
         }
+    }
+
+    @Test
+    void scheduledDependencyNeverAcceptsAnOrdinaryReaderOrAnotherOccurrence() {
+        var base = new UUID(5, 9);
+        var due = scheduled("alice", 40, 3, 1, base, 1);
+        var reader = new MaterializationReaderClient.Request(
+                new DdlOwner(new org.pangrova.execution.api.ownership.ExecutionAnchor(due.original().queryId(),
+                        "coord", "inc", 3, Instant.ofEpochSecond(41), Instant.ofEpochSecond(200)), "19".repeat(32), 1),
+                "21".repeat(32), new Scope("tenant", "alice", 1, 5), new Name("lake", "sales", "upstream"));
+        assertThat(MetaScheduledMaterializationRun.matchesDependency(due, reader)).isFalse();
+        var write = MaterializationReaderClient.DependencyWrite.refresh(reader, due.name(), due.catalogIncarnation(),
+                due.original().incarnation(), "26".repeat(32), 2);
+        var pin = new MaterializationReaderClient.Request(reader.owner(), reader.acceptanceSha256(), reader.scope(),
+                reader.logical(), Optional.of(write));
+        assertThat(MetaScheduledMaterializationRun.matchesDependency(due, pin)).isTrue();
+        for (var stale : List.of(scheduled("bob", 40, 3, 1, base, 1), scheduled("alice", 39, 3, 1, base, 1),
+                scheduled("alice", 40, 3, 2, base, 1), scheduled("alice", 40, 3, 1, base, 2))) {
+            assertThat(MetaScheduledMaterializationRun.matchesDependency(stale, pin)).isFalse();
+        }
+        var changed = new MaterializationReaderClient.Request(reader.owner(), reader.acceptanceSha256(), reader.scope(),
+                new Name("lake", "sales", "other"), Optional.of(write));
+        assertThatThrownBy(changed::digest).isInstanceOfSatisfying(io.grpc.StatusRuntimeException.class,
+                failure -> assertThat(failure.getStatus().getCode()).isEqualTo(io.grpc.Status.Code.DATA_LOSS));
     }
 
     private static Due scheduled(String principal, long second, long revision, long epoch, UUID base, long acl) {

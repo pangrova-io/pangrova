@@ -67,7 +67,7 @@ class MaterializationAffectedKeyPredicateTest {
         var badPlan=badFunction.planWithName(EQUAL,"gt:i64_i64");
         assertThatThrownBy(()->MaterializationAffectedKeyPredicate.require(ChangeSetMode.AFFECTED_KEY,
                 badPlan,functionBase,functionTarget,schema(),grouped)).isInstanceOf(IllegalArgumentException.class);
-        // Empty membership is never a keyed interval predicate.
+        // An empty membership cannot authorize a nonempty target predicate.
         var empty=MaterializationGroupedMembership.create(ChangeSetMode.AFFECTED_KEY,UUID.randomUUID(),1,2,"tenant",
                 "lake","db","events",TABLE,grouped.fields(),List.of());
         var emptyPlan=new Expressions();
@@ -75,6 +75,33 @@ class MaterializationAffectedKeyPredicateTest {
         var emptyBase=emptyPlan.call(NOT,emptyTarget);
         assertThatThrownBy(()->MaterializationAffectedKeyPredicate.require(ChangeSetMode.AFFECTED_KEY,
                 emptyPlan.plan(),emptyBase,emptyTarget,schema(),empty)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void provenEmptyRequiresTheWholeBaseAndNoTargetRowsEvenForNullableGroups() {
+        for (var mode : List.of(ChangeSetMode.AFFECTED_KEY, ChangeSetMode.CDC)) {
+            var full = grouped(mode);
+            var empty = MaterializationGroupedMembership.create(mode, UUID.randomUUID(), 1, 2, "tenant",
+                    "lake", "db", "events", TABLE, full.fields(), List.of());
+            var e = new Expressions();
+            var absent = e.call(IS_NULL, e.field(0));
+            var present = e.call(IS_NOT_NULL, e.field(0));
+            var target = e.call(EQUAL, absent, present);
+            var base = e.call(NOT_EQUAL, absent, present);
+            var plan = e.plan();
+            assertThatCode(() -> MaterializationAffectedKeyPredicate.require(mode, plan, base, target, schema(), empty))
+                    .doesNotThrowAnyException();
+            for (var invalid : List.of(full, empty)) {
+                assertThatThrownBy(() -> MaterializationAffectedKeyPredicate.require(mode, plan, target, base,
+                        schema(), invalid)).isInstanceOf(IllegalArgumentException.class);
+            }
+            assertThatThrownBy(() -> MaterializationAffectedKeyPredicate.require(mode, plan, base, target,
+                    schema(), full)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> MaterializationAffectedKeyPredicate.require(mode, plan, base, target,
+                    schema(), null)).isInstanceOf(IllegalArgumentException.class);
+            var foreign = e.call(EQUAL, absent, e.call(IS_NOT_NULL, e.field(1)));
+            assertThatThrownBy(() -> MaterializationAffectedKeyPredicate.require(mode, plan, base, foreign,
+                    schema(), empty)).isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     @Test void optimizerSimplifiedSargAndDistributedComplementRemainExactProofs(){

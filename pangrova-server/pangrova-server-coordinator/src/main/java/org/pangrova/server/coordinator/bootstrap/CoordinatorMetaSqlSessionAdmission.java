@@ -302,22 +302,6 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         if(!admitted.materializationDependency.compareAndSet(null,reader))throw new SecurityException("Dependency owner was already attested");
     }
 
-    private static void requireOriginalMaterializationDependency(Original admitted,org.pangrova.metastore.client.MaterializationDefinitionClient.Intent intent){
-        var reader=admitted.materializationDependency.get();
-        if(reader==null||reader.dependency().isEmpty()||!reader.owner().equals(intent.owner())||!reader.acceptanceSha256().equals(intent.acceptanceSha256())
-                ||!reader.scope().equals(intent.scope())||intent.dependency().isEmpty()||!intent.dependency().orElseThrow().equals(
-                        org.pangrova.metastore.client.MaterializationDefinitionClient.DependencySeedBinding.original(reader)))throw new SecurityException("Changed original dependency pin/subject");
-        var dependency=reader.dependency().orElseThrow();
-        if(!dependency.downstream().equals(intent.name())||!dependency.incarnation().equals(intent.incarnation())
-                ||!dependency.catalogIncarnation().equals(intent.catalogIncarnation())||dependency.epoch()!=intent.epoch()
-                ||intent.sources().size()!=1||!intent.sources().get(0).logical()||!intent.sources().get(0).name().equals(reader.logical()))throw new SecurityException("Changed dependency destination");
-        String definition;
-        if(intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Seed seed)definition=seed.definitionSha256();
-        else if(intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh refresh)definition=refresh.definitionSha256();
-        else throw new SecurityException("Unexpected dependency write");
-        if(!definition.equals(dependency.definitionSha256()))throw new SecurityException("Changed dependency definition");
-    }
-
     static void attestMaterializationInterval(StatementExecutionContext context,CoordinatorMetaRuntime runtime,
             org.pangrova.metastore.client.MaterializationIntervalClient.Request request,Instant expires,MetaCallDeadline workflow){
         var selection=context.session().sqlSessionAdmission().orElseThrow();
@@ -420,7 +404,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 verifiedAdmission(selection,runtime.sourceIssuerAuthority(),intent.owner(),intent.scope().tenant(),intent.scope().principal(),
                         selection.queryId(),expires,workflow,admitted.foreground);
             } else if(intent.dependency().isPresent()){
-                requireOriginalMaterializationDependency(admitted,intent);
+                MetaMaterializationSession.requireDependency(admitted.materializationDependency.get(), intent);
                 if(intent.bootstrapCreateSha256().isPresent())requireOriginalMaterializationCreate(admitted,intent);
                 verifiedAdmission(selection,runtime.sourceIssuerAuthority(),intent.owner(),intent.scope().tenant(),intent.scope().principal(),
                         selection.queryId(),expires,workflow,admitted.foreground);

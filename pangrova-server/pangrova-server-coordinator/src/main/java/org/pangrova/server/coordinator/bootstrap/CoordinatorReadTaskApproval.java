@@ -569,17 +569,21 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                             output,authorization,original.revision(),original.request().scope().minimumPublicationRevision()));
         }
         if(intent.dependency().isPresent()){
-            if(scheduled.isPresent()||materializationPins==null||!(state.requireSelectedReadPlan() instanceof MetaMaterializationReadEvidence evidence))
+            if(materializationPins==null||!(state.requireSelectedReadPlan() instanceof MetaMaterializationReadEvidence evidence))
                 throw new SecurityException("Missing original dependency task evidence");
             var dependency=evidence.context();var pin=materializationPins.apply(state.connectorAuthority(),evidence.selected());
             if(!pin.equals(dependency.pin)||dependency.request.dependency().isEmpty()||!task.getSplitsList().equals(evidence.splits())
                     ||!Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()).equals(evidence.planSha256())
                     ||grant.getObjectStoreReadBytes()<=Math.addExact(refresh.metadata().revision().sizeBytes(),dependency.input.metadata().sizeBytes()))
                 throw new SecurityException("Changed complete original dependency source roster");
+            scheduled.ifPresent(run -> run.requireDependency(intent, dependency.request));
             var selected=dependency.reselect();var observed=dependency.currentObservation();
-            var commitment=state.journalAcceptanceSha256(event);var admitted=session.orElseThrow();
-            var binding=CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admitted);
-            requireInsertAcceptance(event,state.journalGrant(),binding,dependency.target,admitted.scopedRequestFingerprint(),commitment);
+            var commitment=state.journalAcceptanceSha256(event);
+            var binding = scheduled.map(MetaScheduledMaterializationRun::binding)
+                    .orElseGet(() -> CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session.orElseThrow()));
+            var scoped = scheduled.map(MetaScheduledMaterializationRun::scopedRequestFingerprint)
+                    .orElseGet(() -> session.orElseThrow().scopedRequestFingerprint());
+            requireInsertAcceptance(event,state.journalGrant(),binding,dependency.target,scoped,commitment);
             var output=Sha256Digests.sha256Hex(write.writeOutputBinding());var authorization=org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.authorizationSha256(approval.receipt());
             return new Selection(commitment,ReadTaskApproval.dependencyMaterialization(dependency.target,selected,task,intent,output,authorization,
                     dependency.request,observed,dependency.fields),ReadTaskWindow.Source.dependencyMaterialization(task,dependency.request.digest(),

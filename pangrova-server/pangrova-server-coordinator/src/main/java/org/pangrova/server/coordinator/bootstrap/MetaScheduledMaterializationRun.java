@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.metastore.client.MaterializationDefinitionClient;
 import org.pangrova.metastore.client.MaterializationIntervalClient;
+import org.pangrova.metastore.client.MaterializationReaderClient;
 import org.pangrova.metastore.client.MaterializationScheduleReader.Due;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
@@ -37,6 +38,7 @@ final class MetaScheduledMaterializationRun implements ScheduledMaterializationR
     private final QuerySession session;
     private final MetaRefreshAdmission refresh = new MetaRefreshAdmission();
     private final AtomicReference<String> seed = new AtomicReference<>();
+    private final AtomicReference<MaterializationReaderClient.Request> dependency = new AtomicReference<>();
     private final AtomicReference<String> submittedSubject = new AtomicReference<>();
     private final AtomicReference<MetaMaterializationIntervalRead.Admitted> interval = new AtomicReference<>();
     private final AtomicReference<MetaMaterializationOriginalFullPlan> originalFullPlan=new AtomicReference<>();
@@ -152,6 +154,37 @@ final class MetaScheduledMaterializationRun implements ScheduledMaterializationR
         return plan;
     }
 
+    void attestDependency(StatementExecutionContext context, CoordinatorMetaRuntime runtime,
+            MaterializationReaderClient.Request reader, Instant expires, MetaCallDeadline workflow) {
+        var grant = original(context);
+        if (context.session().maintenanceStatementAuthority().orElse(null) != this
+                || context.session().sqlSessionAdmission().isPresent()
+                || !reader.owner().equals(grant.owner()) || !reader.acceptanceSha256().equals(grant.acceptanceSha256())
+                || reader.scope().minimumPublicationRevision() != context.session().publicationRevision().orElseThrow()
+                || !matchesDependency(due, reader) || seed.get() != null) throw denied();
+        var original = MaterializationDefinitionClient.DependencySeedBinding.original(reader);
+        issueSubject(runtime, original.originalSubjectSha256(), expires, workflow);
+        if (!dependency.compareAndSet(null, reader)) throw denied();
+    }
+
+    static boolean matchesDependency(Due due, MaterializationReaderClient.Request reader) {
+        var run = due.original();
+        var write = reader.dependency().orElse(null);
+        return write != null && write.epoch() > 1 && write.epoch() == Math.incrementExact(run.objectEpoch())
+                && write.downstream().equals(due.name()) && write.catalogIncarnation().equals(due.catalogIncarnation())
+                && write.incarnation().equals(run.incarnation())
+                && reader.owner().anchor().executionId().equals(run.queryId())
+                && reader.scope().tenant().equals(due.tenant()) && reader.scope().principal().equals(due.principal())
+                && reader.scope().authorizationRevision() == run.authorizationRevision();
+    }
+
+    void requireDependency(MaterializationDefinitionClient.Intent intent, MaterializationReaderClient.Request reader) {
+        requireHolder();
+        if (reader == null || !reader.equals(dependency.get()) || intent.interval().isPresent()
+                || !intent.subjectStatementSha256().equals(submittedSubject.get())) throw denied();
+        MetaMaterializationSession.requireDependency(reader, intent);
+    }
+
     /** An occurrence authorizes one subject. Incremental refresh signs the original
      * interval before acquiring its holds. The seed consumes that same subject. */
     void attestInterval(StatementExecutionContext context, CoordinatorMetaRuntime runtime,
@@ -227,7 +260,7 @@ final class MetaScheduledMaterializationRun implements ScheduledMaterializationR
             Instant expires, MetaCallDeadline workflow) {
         requireHolder();
         var event = Objects.requireNonNull(accepted, "Missing original scheduled refresh acceptance");
-        if (intent.bootstrapCreateSha256().isPresent() || intent.dependency().isPresent()
+        if (intent.bootstrapCreateSha256().isPresent() || intent.dependency().isPresent() && intent.interval().isPresent()
                 || intent.modeChange().isPresent() || !intent.owner().equals(event.initial().owner())
                 || !intent.acceptanceSha256().equals(event.initial().acceptanceSha256())
                 || !intent.scope().tenant().equals(due.tenant()) || !intent.scope().principal().equals(due.principal())
@@ -241,12 +274,15 @@ final class MetaScheduledMaterializationRun implements ScheduledMaterializationR
         if (intent.interval().isPresent()) {
             requireInterval(intent, interval.get());
             verifiedAdmission(runtime.sourceIssuerAuthority(), expires, workflow);
-        } else if (interval.get() != null) {
+        } else if (intent.dependency().isPresent()) {
+            requireDependency(intent, dependency.get());
+            verifiedAdmission(runtime.sourceIssuerAuthority(), expires, workflow);
+        } else if (interval.get() != null || dependency.get() != null) {
             throw denied();
         }
         if (intent.operation() instanceof MaterializationDefinitionClient.Seed) {
             if (!seed.compareAndSet(null, intent.statementSha256())) throw denied();
-            if (intent.interval().isEmpty()) issueSubject(runtime, intent.statementSha256(), expires, workflow);
+            if (intent.interval().isEmpty() && intent.dependency().isEmpty()) issueSubject(runtime, intent.statementSha256(), expires, workflow);
         } else if (intent.operation() instanceof MaterializationDefinitionClient.Refresh) {
             refresh.freeze(intent, () -> {
                 if (!intent.statementSha256().equals(seed.get())) throw denied();

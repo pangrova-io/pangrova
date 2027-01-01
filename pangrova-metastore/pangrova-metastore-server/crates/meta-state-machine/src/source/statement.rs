@@ -3,11 +3,12 @@
 //! execution owner and current ACL cut, both before dispatch and during Apply.
 use super::*;
 use meta_protocol::command::InstantValue;
-use meta_protocol::source::materialization::{IntervalPreparationIntent, Seed};
+use meta_protocol::source::materialization::{IntervalPreparationIntent, ReaderIntent, Seed};
 
 /// Only these exact operations may use a scheduled occurrence instead of foreground DDL.
 enum ScheduledWrite<'a> {
     Prepare(&'a IntervalPreparationIntent),
+    Dependency(&'a ReaderIntent),
     Refresh(&'a Seed),
 }
 
@@ -50,6 +51,19 @@ pub(super) fn authorize_interval(
         Some(ScheduledWrite::Prepare(intent)))
 }
 
+pub(super) fn authorize_dependency(
+    selected: &mut Selected<'_, '_>,
+    intent: &ReaderIntent,
+    subject: SourceSubjectAttestation,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SourceAuthorization>> {
+    authorize_inner(selected, &intent.owner, intent.acceptance, subject,
+        intent.authorization_revision, route, now, provider,
+        Some(ScheduledWrite::Dependency(intent)))
+}
+
 fn authorize_inner(
     selected: &mut Selected<'_, '_>,
     execution: &published::DdlExecutionOwner,
@@ -86,28 +100,43 @@ fn authorize_inner(
     }
     let mut horizon = owner.member_expires_at.min(owner.anchor.anchor.expires_at);
     if let meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(run) = admission.origin {
-        // One immutable subject is issued for the interval. It also authorizes the
-        // exact seed and freeze, whose persisted preparation is checked by authorize_seed.
-        let (request, digest) = match scheduled_write {
+        let Some(current) = selected.scheduled_materialization(run, &admission.owner, Some(execution), now)?
+        else { return Ok(None); };
+        let declaration = &current.declaration;
+        // A dependency pin or interval preparation and its seed must use the same
+        // signed subject. The seed also rechecks the persisted original pin or holds.
+        let (epoch, digest) = match scheduled_write {
             Some(ScheduledWrite::Prepare(intent))
                 if intent.base_generation == run.generation
+                    && intent.request.identity == declaration.identity
                     && intent.definition_revision == run.definition_revision =>
             {
-                (&intent.request, intent.digest().map_err(err)?)
+                (intent.request.epoch, intent.digest().map_err(err)?)
+            }
+            Some(ScheduledWrite::Dependency(intent)) => {
+                let Some(dep) = &intent.dependency else { return Ok(None); };
+                if dep.epoch <= 1 || dep.downstream.name != declaration.identity.name
+                    || dep.downstream.incarnation != declaration.identity.incarnation
+                    || dep.downstream.catalog_incarnation != declaration.identity.catalog_incarnation
+                    || dep.definition_sha256 != declaration.original.content_sha256
+                    || dep.original_subject_sha256 != subject.statement_sha256
+                {
+                    return Ok(None);
+                }
+                (dep.epoch, dep.refresh_subject_sha256(intent).map_err(err)?)
             }
             Some(ScheduledWrite::Refresh(seed))
                 if seed.bootstrap_create_sha256.is_none() && seed.mode_change.is_none()
-                    && seed.dependency.is_none()
+                    && seed.request.identity == declaration.identity
+                    && seed.definition_sha256 == declaration.original.content_sha256
+                    && !(seed.dependency.is_some() && seed.interval.is_some())
                     && seed.interval.as_ref().is_none_or(|v| v.base_generation == run.generation) =>
             {
-                (&seed.request, seed.subject_statement_sha256().map_err(err)?)
+                (seed.request.epoch, seed.subject_statement_sha256().map_err(err)?)
             }
             _ => return Ok(None),
         };
-        let Some(current) = selected.scheduled_materialization(run, &admission.owner, Some(execution), now)?
-        else { return Ok(None); };
-        if current.schedule.lease.is_none() || current.declaration.identity != request.identity
-            || current.declaration.epoch.checked_add(1) != Some(request.epoch)
+        if current.schedule.lease.is_none() || declaration.epoch.checked_add(1) != Some(epoch)
             || authorization_revision != run.authorization_revision
             || digest != subject.statement_sha256
             || !journal::permits_active_statement(selected, execution, acceptance_sha256, &admission, now, provider)?
