@@ -82,6 +82,15 @@ class LocalVerifiedMediaCache:
         path = Path(root)
         if not path.is_absolute():
             raise ValueError("Local verified media cache requires an absolute root")
+        current = Path(path.anchor)
+        for part in path.parts[1:]:
+            current /= part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError("Local verified media cache root must not traverse links")
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
         resolved = path.resolve(strict=True)
         if resolved != path:
@@ -106,8 +115,58 @@ class LocalVerifiedMediaCache:
         return self.root / key[:2] / key
 
     @staticmethod
-    def _remove_entry(directory: Path) -> None:
-        if not directory.is_dir():
+    def _is_real_dir(path: Path) -> bool:
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        return stat.S_ISDIR(info.st_mode)
+
+    def _safe_entry_dir(self, identity: ExactFileIdentity) -> Path | None:
+        directory = self._entry_dir(identity)
+        if directory.parent.parent != self.root or not self._is_real_dir(directory.parent):
+            return None
+        return directory if self._is_real_dir(directory) else None
+
+    def _prepare_entry_dir(self, identity: ExactFileIdentity) -> Path:
+        directory = self._entry_dir(identity)
+        prefix = directory.parent
+        if prefix.parent != self.root:
+            raise OSError("Local verified media cache path escapes its root")
+        for component in (prefix, directory):
+            if self._is_real_dir(component):
+                continue
+            try:
+                info = component.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISDIR(info.st_mode):
+                    raise OSError("Local verified media cache path is not a real directory")
+            try:
+                component.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            if not self._is_real_dir(component):
+                raise OSError("Local verified media cache path is not a real directory")
+            os.chmod(component, 0o700)
+        return directory
+
+    @classmethod
+    def _remove_entry(cls, directory: Path) -> None:
+        prefix = directory.parent
+        if not cls._is_real_dir(prefix):
+            return
+        try:
+            info = directory.lstat()
+        except OSError:
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            # Remove only the exact poisoned cache path (a symlink itself, never its target).
+            try:
+                directory.unlink()
+            except OSError:
+                pass
             return
         for path in list(directory.iterdir()):
             if (path.name in ("entry.bin", "entry.sha256")
@@ -145,14 +204,22 @@ class LocalVerifiedMediaCache:
 
     def _load_entry(self, identity: ExactFileIdentity) -> bytes | None:
         directory = self._entry_dir(identity)
+        if self._safe_entry_dir(identity) is None:
+            try:
+                exists = directory.lstat() is not None
+            except OSError:
+                exists = False
+            if exists:
+                self.corruptions += 1
+                self._remove_entry(directory)
+            return None
         data = self._read_regular(directory / "entry.bin", identity.length)
         sidecar = self._read_regular(directory / "entry.sha256", 65)
         if (data is None or sidecar is None or len(data) != identity.length
                 or hashlib.sha256(data).hexdigest() != identity.sha256
                 or sidecar != (identity.sha256 + "\n").encode("ascii")):
-            if directory.exists():
-                self._remove_entry(directory)
-                self.corruptions += 1
+            self._remove_entry(directory)
+            self.corruptions += 1
             return None
         return data
 
@@ -183,14 +250,14 @@ class LocalVerifiedMediaCache:
         except OSError:
             return entries
         for prefix in prefixes:
-            if prefix.is_symlink() or not prefix.is_dir():
+            if not self._is_real_dir(prefix):
                 continue
             try:
                 children = list(prefix.iterdir())
             except OSError:
                 continue
             for entry in children:
-                if entry.is_symlink() or not entry.is_dir():
+                if not self._is_real_dir(entry):
                     continue
                 data = entry / "entry.bin"
                 try:
@@ -224,9 +291,7 @@ class LocalVerifiedMediaCache:
     def _store(self, identity: ExactFileIdentity, data: bytes) -> None:
         if identity.length > self.max_entry_bytes:
             return
-        directory = self._entry_dir(identity)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(directory, 0o700)
+        directory = self._prepare_entry_dir(identity)
         # The sidecar is replaced only after verified bytes are durable; readers reject an old sidecar.
         sidecar = directory / "entry.sha256"
         try:

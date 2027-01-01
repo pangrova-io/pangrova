@@ -394,3 +394,52 @@ def test_scope_separation_and_factory_fail_closed(tmp_path):
         create_cache("JUICEFS", backend=backend)
     with pytest.raises(ValueError):
         create_cache("LOCAL", root=root, backend=type("Bad", (), {"read": None})())
+
+
+def test_symlinked_entry_or_prefix_directory_cannot_escape_cache_root(tmp_path):
+    payload = b"authorized-media-bytes"
+    identity = _identity(payload)
+    loader = _Loader(payload)
+    authorization = _Authorization()
+    cache = LocalVerifiedMediaCache(tmp_path / "cache")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "entry.bin").write_bytes(b"poison")
+    (outside / "entry.sha256").write_bytes(b"0" * 64 + b"\n")
+    outside_before = {path.name: path.read_bytes() for path in outside.iterdir()}
+    entry = _entry_dir(cache.root, identity)
+    entry.parent.mkdir(mode=0o700)
+    os.symlink(outside, entry)
+
+    assert cache.read(identity, loader, authorization).read_all() == payload
+    assert loader.calls == 1
+    assert {path.name: path.read_bytes() for path in outside.iterdir()} == outside_before
+    assert not entry.is_symlink() and entry.is_dir()
+    assert (entry / "entry.bin").read_bytes() == payload
+    assert (entry / "entry.sha256").read_bytes() == (identity.sha256 + "\n").encode("ascii")
+
+    second_payload = b"authorized-second-window"
+    second = _identity(second_payload, version="object-v2")
+    cache_two = LocalVerifiedMediaCache(tmp_path / "cache-two")
+    outside_prefix = tmp_path / "outside-prefix"
+    (outside_prefix / second.cache_key).mkdir(parents=True)
+    (outside_prefix / second.cache_key / "entry.bin").write_bytes(b"poison")
+    (outside_prefix / second.cache_key / "entry.sha256").write_bytes(b"0" * 64 + b"\n")
+    prefix_before = {str(path.relative_to(outside_prefix)): path.read_bytes()
+                     for path in outside_prefix.rglob("*") if path.is_file()}
+    prefix = cache_two.root / second.cache_key[:2]
+    os.symlink(outside_prefix, prefix)
+    second_loader = _Loader(second_payload)
+    assert cache_two.read(second, second_loader, authorization).read_all() == second_payload
+    assert second_loader.calls == 1
+    assert {str(path.relative_to(outside_prefix)): path.read_bytes()
+            for path in outside_prefix.rglob("*") if path.is_file()} == prefix_before
+    assert prefix.is_symlink()
+
+    linked_parent = tmp_path / "linked-parent"
+    os.symlink(outside, linked_parent)
+    with pytest.raises(ValueError, match="traverse"):
+        LocalVerifiedMediaCache(linked_parent / "cache")
+    assert not (outside / "cache").exists()
+    assert {path.name: path.read_bytes() for path in outside.iterdir()} == outside_before

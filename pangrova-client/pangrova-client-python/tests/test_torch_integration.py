@@ -19,7 +19,7 @@ from pangrova import Client
 from pangrova.dataset_client import get_materialized_dataset_manifest, get_snapshot_dataset_manifest
 from pangrova.dataset_tensor import DatasetTensorLayout, DatasetVariableTensorLayout
 from pangrova.errors import ProtocolError
-from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
+from pangrova.integrations import ApplicationCheckpoint, InputSelection, ReadBudget, WorkerClientFactory
 from pangrova.integrations.torch import PangrovaIterableDataset, convert_arrow_batch, numeric_tensors
 from test_dataset_client import FixtureFlight, FixtureRest
 
@@ -147,6 +147,131 @@ class TorchConversionTest(unittest.TestCase):
         bad = pa.record_batch([pa.array([[1.0, None]], type=schema.field(0).type)], schema=schema)
         with self.assertRaises(ValueError):
             convert_arrow_batch(bad, manifest, manifest.columns, output_max_bytes=100)
+
+
+class TorchCheckpointIntegrityTest(unittest.TestCase):
+    def _enrolled(self, directory):
+        from test_integration_contract import IntegrationContractTest
+        from pangrova.integrations import LocalCheckpointStore
+        from pangrova.integrations.torch_checkpoint import LocalTorchCheckpoint
+        fixture = IntegrationContractTest()
+        fixture.setUp()
+        initial = ApplicationCheckpoint.begin(fixture.select().shard(0, 1), "local", epoch=7)
+        store = LocalCheckpointStore(Path(directory) / "app.sqlite")
+        local = LocalTorchCheckpoint(store, max_bytes=65536)
+        store.enroll(initial)
+        return initial, initial.cursor.advance(0, 3), store, local
+
+    def test_torch_state_table_triggers_and_schema_are_owned_by_the_same_transaction(self):
+        from contextlib import closing
+        import sqlite3
+        from tempfile import TemporaryDirectory
+        from pangrova.dataset import DatasetReadError
+        from pangrova.integrations.torch_checkpoint import TorchCPUState
+        with patch.dict(os.environ, {"WORLD_SIZE": "1"}), TemporaryDirectory() as raw:
+            initial, first, store, local = self._enrolled(Path(raw).resolve())
+            model = torch.nn.Linear(1, 1)
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
+            payload = TorchCPUState.capture(model, optimizer, max_bytes=65536)
+            with closing(sqlite3.connect(store.database)) as con, con:
+                con.execute("""CREATE TRIGGER suppress_state BEFORE INSERT ON application_torch_cpu_state
+                               BEGIN SELECT RAISE(IGNORE); END""")
+            with self.assertRaisesRegex(DatasetReadError, "state-table triggers"):
+                local.acknowledge(initial, first, payload)
+            self.assertEqual(store.read(initial), initial)
+            with closing(sqlite3.connect(store.database)) as con:
+                self.assertEqual(con.execute("SELECT COUNT(*) FROM application_torch_cpu_state").fetchone(), (0,))
+            with closing(sqlite3.connect(store.database)) as con, con:
+                con.execute("DROP TRIGGER suppress_state")
+            committed = local.acknowledge(initial, first, payload)
+            self.assertEqual(local.read(committed), (committed, payload))
+
+    def test_incompatible_or_tampered_state_table_is_rejected_without_mutation(self):
+        from contextlib import closing
+        import sqlite3
+        from tempfile import TemporaryDirectory
+        from pangrova.dataset import DatasetReadError
+        from pangrova.integrations import LocalCheckpointStore
+        from pangrova.integrations.torch_checkpoint import LocalTorchCheckpoint
+        from test_integration_contract import IntegrationContractTest
+        with patch.dict(os.environ, {"WORLD_SIZE": "1"}), TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            fixture = IntegrationContractTest()
+            fixture.setUp()
+            initial = ApplicationCheckpoint.begin(fixture.select().shard(0, 1), "local", epoch=7)
+            database = root / "app.sqlite"
+            store = LocalCheckpointStore(database)
+            store.enroll(initial)
+            with closing(sqlite3.connect(database)) as con, con:
+                con.execute("""CREATE TABLE application_torch_cpu_state (
+                            output_key TEXT PRIMARY KEY NOT NULL, state BLOB NOT NULL)""")
+                con.execute("CREATE TABLE application_records(value TEXT)")
+                con.execute("INSERT INTO application_records VALUES ('preserved')")
+                schema = con.execute("SELECT sql FROM sqlite_schema ORDER BY name").fetchall()
+                rows = con.execute("SELECT * FROM application_torch_cpu_state").fetchall()
+            with self.assertRaisesRegex(DatasetReadError, "state table schema"):
+                LocalTorchCheckpoint(store, max_bytes=65536)
+            with closing(sqlite3.connect(database)) as con:
+                self.assertEqual(con.execute("SELECT sql FROM sqlite_schema ORDER BY name").fetchall(), schema)
+                self.assertEqual(con.execute("SELECT * FROM application_torch_cpu_state").fetchall(), rows)
+                self.assertEqual(con.execute("SELECT * FROM application_records").fetchall(), [("preserved",)])
+
+    def test_failed_restore_of_incompatible_or_corrupt_state_preserves_target_objects(self):
+        from hashlib import sha256
+        from tempfile import TemporaryDirectory
+        from pangrova.dataset import DatasetReadError
+        from pangrova.integrations.torch_checkpoint import TorchCPUState
+        with patch.dict(os.environ, {"WORLD_SIZE": "1"}), TemporaryDirectory() as raw:
+            initial, first, _, _ = self._enrolled(Path(raw).resolve())
+            torch.manual_seed(31337)
+            source_model = torch.nn.Sequential(torch.nn.Linear(1, 1), torch.nn.Linear(1, 1))
+            source_optimizer = torch.optim.SGD(source_model.parameters(), lr=0.3, momentum=0.9)
+            source_model(torch.ones((1, 1))).sum().backward()
+            source_optimizer.step()
+            payload = TorchCPUState.capture(source_model, source_optimizer, max_bytes=65536)
+            checkpoint = payload.candidate(initial, first)
+            self.assertEqual(checkpoint.model_state_sha256, sha256(payload.model_optimizer).hexdigest())
+            incompatible_model = torch.nn.Sequential(torch.nn.Linear(1, 1), torch.nn.Linear(2, 1))
+            incompatible_optimizer = torch.optim.SGD(incompatible_model.parameters(), lr=0.9, momentum=0.9)
+            wrong_optimizer_model = torch.nn.Sequential(torch.nn.Linear(1, 1), torch.nn.Linear(1, 1))
+            wrong_optimizer = torch.optim.Adam(wrong_optimizer_model.parameters(), lr=0.123)
+            torch.rand(3)
+            expected_rng = torch.get_rng_state().clone()
+
+            def assert_unchanged(model, optimizer, model_before, optimizer_before):
+                for name, value in model_before.items():
+                    self.assertTrue(torch.equal(model.state_dict()[name], value), name)
+                actual = optimizer.state_dict()
+                self.assertEqual(actual["state"], optimizer_before["state"])
+                self.assertEqual(actual["param_groups"], optimizer_before["param_groups"])
+                self.assertTrue(torch.equal(torch.get_rng_state(), expected_rng))
+
+            model_before = {name: value.clone() for name, value in incompatible_model.state_dict().items()}
+            optimizer_before = incompatible_optimizer.state_dict()
+            with self.assertRaises(DatasetReadError):
+                payload.restore(checkpoint, incompatible_model, incompatible_optimizer, max_bytes=65536)
+            assert_unchanged(incompatible_model, incompatible_optimizer, model_before, optimizer_before)
+
+            model_before = {name: value.clone() for name, value in wrong_optimizer_model.state_dict().items()}
+            optimizer_before = wrong_optimizer.state_dict()
+            with self.assertRaises(DatasetReadError):
+                payload.restore(checkpoint, wrong_optimizer_model, wrong_optimizer, max_bytes=65536)
+            assert_unchanged(wrong_optimizer_model, wrong_optimizer, model_before, optimizer_before)
+
+            corrupt = replace(payload, model_optimizer=b"not-a-torch-state-payload")
+            corrupt_checkpoint = replace(checkpoint, model_state_sha256=sha256(corrupt.model_optimizer).hexdigest())
+            with self.assertRaises(DatasetReadError):
+                corrupt.restore(corrupt_checkpoint, wrong_optimizer_model, wrong_optimizer, max_bytes=65536)
+            assert_unchanged(wrong_optimizer_model, wrong_optimizer, model_before, optimizer_before)
+
+            restored_model = torch.nn.Sequential(torch.nn.Linear(1, 1), torch.nn.Linear(1, 1))
+            restored_optimizer = torch.optim.SGD(restored_model.parameters(), lr=1.0, momentum=0.9)
+            payload.restore(checkpoint, restored_model, restored_optimizer, max_bytes=65536)
+            for actual, wanted in zip(restored_model.parameters(), source_model.parameters(), strict=True):
+                self.assertTrue(torch.equal(actual, wanted))
+            self.assertEqual(restored_optimizer.param_groups[0]["lr"], 0.3)
+            self.assertTrue(torch.equal(torch.get_rng_state(),
+                                        torch.tensor(list(payload.torch_rng), dtype=torch.uint8)))
 
 
 class TorchFlightTest(unittest.TestCase):

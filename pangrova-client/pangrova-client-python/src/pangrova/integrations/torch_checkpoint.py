@@ -8,6 +8,7 @@ Never treat one rank's checkpoint as a global DDP commit.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
@@ -19,6 +20,51 @@ import torch
 
 from ._checkpoint import ApplicationCheckpoint, LocalCheckpointStore
 from ..dataset import DatasetReadError
+
+_STATE_TABLE = "application_torch_cpu_state"
+
+
+def _require_state_schema(con):
+    """Own one exact main table; never adopt a shadowed view, trigger or old schema."""
+    columns = tuple((row[1], row[2].upper(), row[3], row[4], row[5])
+                    for row in con.execute(f"PRAGMA main.table_info({_STATE_TABLE})"))
+    current = (("output_key", "TEXT", 1, None, 1), ("state", "BLOB", 1, None, 0),
+               ("rng", "BLOB", 1, None, 0))
+    if columns != current:
+        raise DatasetReadError("Unexpected application Torch state table schema")
+    owner = con.execute("""SELECT type FROM main.sqlite_schema
+                         WHERE name=? COLLATE NOCASE""", (_STATE_TABLE,)).fetchone()
+    if owner != ("table",):
+        raise DatasetReadError("Original application Torch state must be its authoritative table")
+    if con.execute("""SELECT 1 FROM main.sqlite_schema WHERE type='trigger'
+                    AND tbl_name=? COLLATE NOCASE LIMIT 1""", (_STATE_TABLE,)).fetchone():
+        raise DatasetReadError("Application Torch state-table triggers are not supported")
+
+
+def _ensure_state_table(con):
+    existing = con.execute("""SELECT type FROM main.sqlite_schema
+                            WHERE name=? COLLATE NOCASE""", (_STATE_TABLE,)).fetchone()
+    if existing is None:
+        con.execute(f"""CREATE TABLE main.{_STATE_TABLE} (
+                    output_key TEXT PRIMARY KEY NOT NULL, state BLOB NOT NULL, rng BLOB NOT NULL)""")
+    _require_state_schema(con)
+
+
+def _snapshot_model(model):
+    return {name: value.detach().clone() if isinstance(value, torch.Tensor) else copy.deepcopy(value)
+            for name, value in model.state_dict().items()}
+
+
+def _validate_model_target(model, candidate):
+    current = model.state_dict()
+    if not isinstance(candidate, dict) or set(candidate) != set(current):
+        raise DatasetReadError("Training-state model differs from the target model")
+    for name, value in current.items():
+        proposed = candidate[name]
+        if isinstance(value, torch.Tensor):
+            if (not isinstance(proposed, torch.Tensor) or proposed.device.type != "cpu"
+                    or proposed.shape != value.shape or proposed.dtype != value.dtype):
+                raise DatasetReadError("Training-state model tensor differs from the target model")
 
 
 class _BoundedBuffer(BytesIO):
@@ -107,12 +153,33 @@ class TorchCPUState:
         self._restore_verified(model, optimizer)
 
     def _restore_verified(self, model, optimizer):
-        value = torch.load(BytesIO(self.model_optimizer), weights_only=True, map_location="cpu")
+        try:
+            value = torch.load(BytesIO(self.model_optimizer), weights_only=True, map_location="cpu")
+        except Exception as exc:
+            raise DatasetReadError("Invalid training-state payload") from exc
         if type(value) is not dict or set(value) != {"model", "optimizer"}:
             raise DatasetReadError("Invalid training-state payload")
-        model.load_state_dict(value["model"], strict=True)
-        optimizer.load_state_dict(value["optimizer"])
-        torch.set_rng_state(torch.tensor(list(self.torch_rng), dtype=torch.uint8))
+        # Refuse obvious model incompatibility before any live tensor is changed;
+        # remaining load-hook/optimizer failures roll the whole set back below.
+        _validate_model_target(model, value["model"])
+        model_backup = _snapshot_model(model)
+        optimizer_backup = copy.deepcopy(optimizer.state_dict())
+        rng_backup = torch.get_rng_state().clone()
+        try:
+            model.load_state_dict(value["model"], strict=True)
+            optimizer.load_state_dict(value["optimizer"])
+            torch.set_rng_state(torch.tensor(list(self.torch_rng), dtype=torch.uint8))
+        except Exception as exc:
+            try:
+                model.load_state_dict(model_backup, strict=True)
+                optimizer.load_state_dict(optimizer_backup)
+                torch.set_rng_state(rng_backup)
+            except Exception as rollback_exc:
+                raise DatasetReadError("Training-state restore could not be rolled back") from rollback_exc
+            if isinstance(exc, DatasetReadError):
+                raise
+            raise DatasetReadError(
+                "Verified training-state payload is incompatible with the target model or optimizer") from exc
 
 
 def _require_local_training():
@@ -134,8 +201,8 @@ class LocalTorchCheckpoint:
         self.store, self.max_bytes = store, max_bytes
         _require_local_training()
         with closing(sqlite3.connect(store.database)) as con, con:
-            con.execute("""CREATE TABLE IF NOT EXISTS application_torch_cpu_state (
-                        output_key TEXT PRIMARY KEY NOT NULL, state BLOB NOT NULL, rng BLOB NOT NULL)""")
+            con.execute("BEGIN IMMEDIATE")
+            _ensure_state_table(con)
 
     def acknowledge(self, previous: ApplicationCheckpoint, cursor, payload: TorchCPUState):
         _require_local_training()
@@ -146,8 +213,14 @@ class LocalTorchCheckpoint:
             # A process may have joined a group after constructing this
             # adapter, or while waiting for the original transaction.
             _require_local_training()
-            con.execute("INSERT INTO application_torch_cpu_state VALUES (?, ?, ?)",
-                        (key, payload.model_optimizer, payload.torch_rng))
+            _require_state_schema(con)
+            changed = con.execute(
+                f"INSERT INTO main.{_STATE_TABLE} (output_key, state, rng) VALUES (?, ?, ?)",
+                (key, payload.model_optimizer, payload.torch_rng))
+            stored = con.execute(
+                f"SELECT state, rng FROM main.{_STATE_TABLE} WHERE output_key=?", (key,)).fetchone()
+            if changed.rowcount != 1 or stored != (payload.model_optimizer, payload.torch_rng):
+                raise DatasetReadError("Application Torch state did not persist its exact original payload")
             _require_local_training()
 
         return self.store.acknowledge(previous, candidate, write)
@@ -157,9 +230,12 @@ class LocalTorchCheckpoint:
         checkpoint = self.store.read(key)
         if checkpoint.output_key is None:
             raise DatasetReadError("No application-confirmed training state")
-        with closing(sqlite3.connect(self.store.database)) as con:
-            row = con.execute("SELECT state, rng FROM application_torch_cpu_state WHERE output_key=?",
-                              (checkpoint.output_key,)).fetchone()
+        with closing(sqlite3.connect(self.store.database)) as con, con:
+            con.execute("BEGIN")
+            _require_state_schema(con)
+            row = con.execute(
+                f"SELECT state, rng FROM main.{_STATE_TABLE} WHERE output_key=?",
+                (checkpoint.output_key,)).fetchone()
         if row is None:
             raise DatasetReadError("Confirmed training state is absent")
         payload = TorchCPUState(*row)
