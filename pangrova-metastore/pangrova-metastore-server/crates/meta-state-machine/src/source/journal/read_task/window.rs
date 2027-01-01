@@ -46,7 +46,7 @@ impl Issued {
         if approval.iceberg_cdc {
             return Self::IcebergCdc(revision);
         }
-        if let Some((coordinates, _)) = approval.remote_shuffle {
+        if let Some((coordinates, _, _)) = approval.remote_shuffle {
             return Self::RemoteShuffle(revision, coordinates);
         }
         if approval.embedding.is_some() {

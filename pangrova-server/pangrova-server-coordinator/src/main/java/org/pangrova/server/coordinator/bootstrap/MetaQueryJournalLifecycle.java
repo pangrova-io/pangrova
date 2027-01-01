@@ -228,10 +228,14 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort, Quer
             var previous = retained(current);
             if (previous.isPresent()) return new QueryAcceptanceAdmission(false, previous.orElseThrow());
             var receipt = QueryAcceptance.pending(scoped, id, retentionMs);
+            var originalDeadline = recoverable && scoped.explicitKey() && checkpoints != null
+                    ? checkpoints.recoveryTimeout().flatMap(timeout -> MetaReadAdmission.originalReadDeadline(
+                            state.getSql(), binding.request().rawSha256(), state.getCreatedAt(), timeout, retentionMs))
+                    : Optional.<Instant>empty();
             var initial = accepted.publishOrdinary(subject, binding.request().rawSha256(), scoped, anchor,
-                    retentionMs, current);
+                    retentionMs, current, originalDeadline);
             bind(state, initial, scoped, receipt);
-            if (recoverable && scoped.explicitKey() && checkpoints != null) {
+            if (originalDeadline.isPresent()) {
                 var event = initial.eventId();
                 state.bindLiveReadCheckpointPermit(new QueryStateMachine.LiveReadCheckpointPermit(event,
                         bytes -> checkpoints.freezeLiveReadCheckpoint(anchor, event, bytes),
@@ -476,7 +480,8 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort, Quer
         var subject = new SourceIssuerIntentCodec.Owner(tenant, request.principal());
         var attempt = new ReservationAttempt();
         var claim = Objects.requireNonNull(owner.journalGrant());
-        owner.bindJoinedTerminal(event -> {
+        String commitment = accepted.joinedCommitment(claim, request, subject, checkpoints.select(claim).event());
+        owner.bindJoinedTerminal(commitment, event -> {
             var grant = currentGrant.apply(event.queryId()).orElseThrow();
             if (!MetaExecutionGrants.sameOrRenewed(claim, grant)) {
                 throw new IllegalStateException("Original result successor changed before terminal publication");

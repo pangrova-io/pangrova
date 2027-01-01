@@ -193,6 +193,20 @@ and request fingerprint to resume that read. Observing a finalized partition
 does not authorize dispatch. The replacement cannot resend a predecessor's
 task or change an issued partition range or deadline.
 
+An ordinary read with an explicit key and no selected SQL session freezes
+its recovery deadline at the earlier of the query timeout and the retention
+deadline, measured from the original query creation. Each RPC still obeys
+its own transport limit and the current owner's lease. A retry never renews
+the original admission. Recovery requires a fresh authenticated request,
+a positive MetaServer recovery observation and a successful conditional
+claim on the expired execution. The Coordinator rechecks the original
+snapshot, deployment, plan and access policy before dispatch. The signed
+Worker selection distinguishes source scans from exchange consumers.
+A successor can issue only an unissued exchange consumer with no file splits.
+After all task exits and window releases, the successor seals the execution
+and publishes its terminal event against the original acceptance. History
+retains both the initial owner and the terminal successor.
+
 Read admission pins the selected publication in MetaServer. Keep clocks synchronized
 so the service can stop using an authorization before its expiry.
 

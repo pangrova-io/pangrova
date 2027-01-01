@@ -61,6 +61,23 @@ class MetaTableFreeReadTaskTest {
             Instant.now(), Instant.now().plusSeconds(30));
 
     @Test
+    void originalReadAdmissionUsesOnlyTheOriginalBoundedStatementWindow() {
+        var start = Instant.parse("2026-09-20T01:02:03Z");
+        var read = "SELECT COUNT(*) FROM lake.sales.orders";
+        var raw = QueryRequestFingerprint.request(new SubmitQueryRequest(read, Map.of()));
+        var timeout = Duration.ofMinutes(2);
+        assertThat(MetaReadAdmission.originalReadDeadline(read, raw, start, timeout, 300_000))
+                .contains(start.plus(timeout));
+        assertThat(MetaReadAdmission.originalReadDeadline(read, raw, start, timeout, 9_000))
+                .contains(start.plusSeconds(9));
+        assertThat(MetaReadAdmission.originalReadDeadline(read + " ", raw, start, timeout, 300_000)).isEmpty();
+        assertThat(MetaReadAdmission.originalReadDeadline(read, raw, start, Duration.ZERO, 300_000)).isEmpty();
+        var insert = "INSERT INTO lake.sales.orders VALUES (1)";
+        var write = QueryRequestFingerprint.request(new SubmitQueryRequest(insert, Map.of()));
+        assertThat(MetaReadAdmission.originalReadDeadline(insert, write, start, timeout, 300_000)).isEmpty();
+    }
+
+    @Test
     void managedReadMustKeepExactlyTheSessionOriginallyAccepted() {
         String sql = "SELECT COUNT(*) FROM lake.sales.orders";
         var subject = new SourceIssuerIntentCodec.Owner(TENANT, PRINCIPAL);

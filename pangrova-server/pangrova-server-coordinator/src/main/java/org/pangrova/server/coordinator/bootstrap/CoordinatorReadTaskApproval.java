@@ -186,9 +186,10 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
     static ByteString generation(CoordinatorMetaRuntime runtime, TaskRequest task,
             TaskAdmissionSealRequest seal, WorkerInfo worker) {
         var expires = Instant.ofEpochMilli(seal.getDeadlineEpochMs());
-        var workflow = MetaCallDeadline.start(expires, Duration.ofSeconds(5));
+        var limit = Instant.ofEpochMilli(Math.min(seal.getDeadlineEpochMs(), Instant.now().plusSeconds(5).toEpochMilli()));
+        var workflow = MetaCallDeadline.start(limit, Duration.ofSeconds(5));
         runtime.requireConfirmedReady(workflow);
-        var selected = runtime.generationJobs().selection(task, expires, workflow);
+        var selected = runtime.generationJobs().selection(task, limit, workflow);
         try {
             var signature = signed(runtime, task, seal, worker, selected.prefix(), selected.submissionSha256(), expires);
             runtime.requireConfirmedReady(workflow);
@@ -249,6 +250,10 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
     private Selection select(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
             WorkerInfo worker, ByteString embedding) {
         var task = request.taskRequest();
+        if (state != null && state.hasJoinedTerminal()
+                && !org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
+            throw new SecurityException("Recovered read cannot start a new source");
+        }
         if (!managedInsert(task) && !task.getSplitsList().isEmpty() && task.getSplits(0).hasIcebergExactTableRoot()
                 && !org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task) && embedding.isEmpty()
                 && org.pangrova.protocol.catalog.IcebergProjectedTask.candidate(task)
@@ -298,8 +303,16 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             return materializationReader(state, request, seal);
         }
         if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
-            var admission = MetaReadAdmission.require(state, tasks, request);
-            var evidence = MetaIcebergReadEvidence.require(state);
+            MetaIcebergReadEvidence evidence;
+            String commitment;
+            if (state != null && state.hasJoinedTerminal()) {
+                evidence = MetaReadAdmission.requireJoinedConsumer(state, tasks, request);
+                commitment = state.joinedAcceptanceSha256();
+            } else {
+                var admission = MetaReadAdmission.require(state, tasks, request);
+                evidence = MetaIcebergReadEvidence.require(state);
+                commitment = state.journalAcceptanceSha256(admission);
+            }
             if (!embedding.isEmpty() || evidence.quality().isPresent() || evidence.index().isPresent()
                     || !CanonicalTaskAdmissionSeals.create(task).equals(seal)
                     || task.getExchangeInputsCount() == 0
@@ -309,8 +322,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             }
             var selection = ReadTaskApproval.remoteShuffle(evidence.target(), evidence.input(), task,
                     evidence.split(), transportLeaf(worker), worker.copyTaskTlsPort());
-            return new Selection(state.journalAcceptanceSha256(admission), selection,
-                    ReadTaskWindow.Source.remoteShuffle(task));
+            return new Selection(commitment, selection, ReadTaskWindow.Source.remoteShuffle(task));
         }
         if (managedInsert(task)) return insert(state, request, seal);
         if (!embedding.isEmpty()) {

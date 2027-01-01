@@ -45,7 +45,16 @@ public final class RetainedQueryRecoveryPlanner {
     }
 
     /** The source-free output and its matching durable issuance gate; no dispatch or repository changes yet. */
-    public record Prepared(AuthorizedStageGraph.SerializedStage result, OriginalResultIssuanceGate issuance) {}
+    public record Prepared(AuthorizedStageGraph.SerializedStage result, OriginalResultIssuanceGate issuance,
+            VerifiedInputs inputs) {}
+
+    /** Evidence for authorizing exchange consumers, never a new source stage. */
+    public record VerifiedInputs(List<org.pangrova.planner.analysis.SplitSourceDescriptor> sources,
+            QuerySession session, String planSha256) {
+        public VerifiedInputs {
+            sources = List.copyOf(sources);
+        }
+    }
 
     /** Recompiles the exact retained input and checks the existing provider publication without granting execution. */
     public static Optional<Prepared> prepare(ExecutionAnchor claim, OrdinaryQueryRetry retry,
@@ -71,7 +80,7 @@ public final class RetainedQueryRecoveryPlanner {
                 provider, sameOwnerCompute);
         var issuance = new OriginalResultIssuanceGate(journal, claim, original.admission().tenant(), retry.request(),
                 original.checkpoint(), verified, original.fresh().session());
-        return Optional.of(new Prepared(verified.frontier().terminal(), issuance));
+        return Optional.of(new Prepared(verified.frontier().terminal(), issuance, original.inputs()));
     }
 
     /** Uses the same original protected recompile; reserves a plan but never dispatches or issues a grant. */
@@ -113,7 +122,7 @@ public final class RetainedQueryRecoveryPlanner {
             throw new IOException("Original adaptive reservation was not confirmed under the active claim");
         }
         return Optional.of(new PreparedAdaptive(tasks, journal, claim, tenant, retry.request(),
-                original.checkpoint(), decision.graphSha256(), bytes));
+                original.checkpoint(), decision.graphSha256(), bytes, original.inputs()));
     }
 
     /** Opaque qualified pieces of the original computation; no source/table writer is exposed. */
@@ -126,10 +135,14 @@ public final class RetainedQueryRecoveryPlanner {
         private final LiveReadCheckpointJournal.Checkpoint checkpoint;
         private final String graphSha256;
         private final byte[] layout;
+        private final VerifiedInputs inputs;
+
+        public VerifiedInputs inputs() { return inputs; }
 
         private PreparedAdaptive(OriginalAdaptiveComputeTasks tasks, LiveReadCheckpointJournal journal,
                 ExecutionAnchor claim, String tenant, org.pangrova.query.api.journal.QueryAcceptanceRequest retry,
-                LiveReadCheckpointJournal.Checkpoint checkpoint, String graphSha256, byte[] layout) {
+                LiveReadCheckpointJournal.Checkpoint checkpoint, String graphSha256, byte[] layout, VerifiedInputs inputs) {
+            this.inputs = inputs;
             this.tasks = tasks;
             this.journal = journal;
             this.claim = claim;
@@ -214,7 +227,11 @@ public final class RetainedQueryRecoveryPlanner {
 
     private record Original(LiveQueryRecoveryAdmission admission, LiveReadCheckpointJournal.Checkpoint checkpoint,
             LiveQueryRecoveryCheckpoint frozen, Compilation fresh, AuthorizedStageGraph graph,
-            SnapshotReadFence exactInputs, ShuffleExecutionOwner owner) {}
+            SnapshotReadFence exactInputs, ShuffleExecutionOwner owner) {
+        VerifiedInputs inputs() {
+            return new VerifiedInputs(fresh.compiledPlan().splitSources(), fresh.session(), exactInputs.planSha256());
+        }
+    }
 
     private static Optional<Original> observeOriginal(ExecutionAnchor claim, OrdinaryQueryRetry retry,
             LiveReadCheckpointJournal journal, CatalogRegistry catalogs,

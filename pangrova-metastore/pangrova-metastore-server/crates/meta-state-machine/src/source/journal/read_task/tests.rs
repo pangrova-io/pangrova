@@ -99,9 +99,7 @@ fn exact_attempt_binds_both_processes_owner_and_epoch() {
     }
 }
 
-#[test]
-fn accepted_event_never_authorizes_another_principal_owner_assignment_or_terminal_query() {
-    let intent = intent();
+fn accepted_read() -> (ReadTaskApproval, QueryJournalAcceptance) {
     let approval = ReadTaskApproval {
         generation: None,
         projected: None, native_ann: None,
@@ -134,7 +132,7 @@ fn accepted_event_never_authorizes_another_principal_owner_assignment_or_termina
             nano: 0,
         },
     };
-    let mut accepted = QueryJournalAcceptance {
+    let accepted = QueryJournalAcceptance {
         original_owner: published::DdlExecutionOwner {
             execution_id: "query".into(),
             owner_id: "owner".into(),
@@ -168,6 +166,58 @@ fn accepted_event_never_authorizes_another_principal_owner_assignment_or_termina
         },
         terminal: None,
     };
+    (approval, accepted)
+}
+
+#[test]
+fn only_the_original_exchange_consumer_can_request_a_successor_check() {
+    use meta_protocol::managed::iceberg::{IcebergSnapshot, IcebergTaskSelection};
+    let (mut approval, mut accepted) = accepted_read();
+    let mut next = intent();
+    next.fencing_token += 1;
+    next.owner_id = "successor".into();
+    next.owner_incarnation = "new".into();
+    approval.coordinator_certificate_sha256 = [31; 32];
+    approval.coordinator_enrollment_revision = 11;
+    approval.remote_shuffle = Some(([0; 8], 9001, true));
+    assert!(approval.exchange_successor(&next, &accepted).is_none());
+    approval.iceberg = Some(Box::new(IcebergTaskSelection {
+        authorization_revision: 12,
+        catalog: "catalog".into(),
+        catalog_incarnation: "inc".into(),
+        catalog_revision: 1,
+        schema: "schema".into(),
+        table: "table".into(),
+        table_uuid: [3; 16],
+        snapshot: IcebergSnapshot { head_revision: 2, snapshot_id: 9, head_sha256: [4; 32] },
+        roster_sha256: [5; 32],
+        data_sha256: [6; 32],
+    }));
+    let successor = approval.exchange_successor(&next, &accepted).unwrap();
+    assert_eq!(successor.owner_id, next.owner_id);
+    assert_eq!(successor.coordinator_certificate_sha256, [31; 32]);
+    assert_eq!(successor.fence, next.fencing_token);
+    assert!(!approval.matches(&next, &accepted));
+    assert!(approval.exchange_successor(&intent(), &accepted).is_none());
+    for bad in [
+        ReadTaskApproval { remote_shuffle: None, ..approval.clone() },
+        ReadTaskApproval { remote_shuffle: Some(([0; 8], 9001, false)), ..approval.clone() },
+        ReadTaskApproval { insert: Some(([[1; 32]; 2], None)), ..approval.clone() },
+        ReadTaskApproval { iceberg_cdc: true, ..approval.clone() },
+        ReadTaskApproval { tenant: "other".into(), ..approval.clone() },
+        ReadTaskApproval { principal: "other".into(), ..approval.clone() },
+        ReadTaskApproval { acceptance_sha256: [8; 32], ..approval.clone() },
+    ] {
+        assert!(bad.exchange_successor(&next, &accepted).is_none());
+    }
+    accepted.explicit_key = false;
+    assert!(approval.exchange_successor(&next, &accepted).is_none());
+}
+
+#[test]
+fn accepted_event_never_authorizes_another_principal_owner_assignment_or_terminal_query() {
+    let intent = intent();
+    let (approval, mut accepted) = accepted_read();
     assert!(approval.matches(&intent, &accepted));
     for changed in [
         ReadTaskApproval {

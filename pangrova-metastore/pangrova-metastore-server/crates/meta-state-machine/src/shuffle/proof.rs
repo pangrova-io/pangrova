@@ -94,7 +94,7 @@ pub(super) fn admission_digest(accepted: &acceptance::QueryJournalAcceptance) ->
 }
 
 impl Selection<'_, '_, '_> {
-    fn accepted_read(
+    pub(super) fn accepted_read(
         &mut self,
         query: &str,
         anchor: &AnchorState,

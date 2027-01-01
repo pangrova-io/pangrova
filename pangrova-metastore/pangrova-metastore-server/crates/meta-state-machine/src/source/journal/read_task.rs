@@ -28,8 +28,8 @@ pub(in crate::source) use quality::{original_child_expiry, write_source_expiry, 
 pub struct ReadTaskApproval {
     /// Original submission job, issued ordinal and page ID. Its durable issue is the dispatch.
     pub generation: Option<(String, u16, String)>,
-    /// Signed original stage and physical partition, both in network byte order.
-    pub remote_shuffle: Option<([u8; 8], u16)>,
+    /// Signed stage/partition coordinates, receiver port and exchange-only purpose.
+    pub remote_shuffle: Option<([u8; 8], u16, bool)>,
     pub realtime_event: Option<i64>,
     pub iceberg_cdc: bool,
     pub native_ann: Option<meta_protocol::source::generation::ann_task::Task>,
@@ -77,6 +77,45 @@ impl ReadTaskApproval {
             ->Option<scalar::ScalarSelection> {
         let s=scalar::ScalarSelection{id:meta_protocol::source::indexing::build::Id{index,generation},epoch,artifact,field,value};
         s.valid().then_some(s)
+    }
+
+    /// Only an exchange consumer can request a successor fence. The admission
+    /// and principal stay with the original read. The replacement certificate
+    /// is checked against its selected enrollment and live anchor below.
+    fn exchange_successor(
+        &self,
+        intent: &WorkerExecutionProofIntent,
+        accepted: &journal::QueryJournalAcceptance,
+    ) -> Option<published::DdlExecutionOwner> {
+        let old = &accepted.original_owner;
+        if !matches!(self.remote_shuffle, Some((_, _, true)))
+            || self.iceberg.is_none()
+            || self.generation.is_some() || self.iceberg_cdc || self.realtime_event.is_some()
+            || self.native_ann.is_some() || self.indexed.is_some() || self.projected.is_some()
+            || self.lance_ordinary.is_some() || self.embedding.is_some()
+            || self.ordinary_scalar.is_some() || self.lance_quality.is_some()
+            || self.dataset_snapshot.is_some() || self.dataset_flight.is_some()
+            || self.protected_lance.is_some() || self.external_lance.is_some()
+            || self.paimon_read.is_some() || self.paimon.is_some()
+            || self.materialization.is_some() || self.materialization_empty.is_some()
+            || self.materialization_native || self.materialization_full.is_some()
+            || self.materialization_reader.is_some() || self.insert.is_some() || self.quality.is_some()
+            || !accepted.explicit_key || accepted.terminal.is_some()
+            || accepted.assignment_statement_sha256.is_some()
+            || accepted.accepted.acceptance_sha256 != self.acceptance_sha256
+            || accepted.subject.tenant != self.tenant || accepted.subject.principal != self.principal
+            || old.execution_id != intent.execution || old.fence >= intent.fencing_token
+        {
+            return None;
+        }
+        Some(published::DdlExecutionOwner {
+            execution_id: intent.execution.clone(),
+            owner_id: intent.owner_id.clone(),
+            owner_incarnation: intent.owner_incarnation.clone(),
+            fence: intent.fencing_token,
+            coordinator_certificate_sha256: self.coordinator_certificate_sha256,
+            coordinator_enrollment_revision: self.coordinator_enrollment_revision,
+        })
     }
 
     fn matches(
@@ -393,7 +432,10 @@ fn no_other_work(
             issued,
             window::Issued::RealtimeEvent(_) | window::Issued::IcebergCdc(_)
         );
+    let exchange = matches!(issued, window::Issued::RemoteShuffle(..));
+    let resumed = exchange && anchor.recovery_drain_state == 1;
     let local = match &anchor.coordinator_work {
+        Some(work) if resumed => work.exited,
         Some(work) => {
             needs_work
                 && !work.exited
@@ -403,7 +445,8 @@ fn no_other_work(
         None => !needs_work,
     };
     if anchor.retired
-        || anchor.recovery_drain_state != 0
+        || anchor.recovery_drain_state != 0 && !resumed
+        || exchange && anchor.shuffle_sealed
         || !local
         || anchor.quality_parent.is_some() != matches!(issued, window::Issued::Quality(..))
         || selected.subject(query.as_bytes())?.is_some() != refresh
@@ -511,7 +554,7 @@ pub fn read_accepted_task_authority(
             worker_fence:worker.fence,
         }));
     }
-    if let Some((coordinates, port)) = approval.remote_shuffle {
+    if let Some((coordinates, port, _)) = approval.remote_shuffle {
         use meta_protocol::root::directory::SHUFFLE_CUSTODY_SCOPE;
         let Ok(attempt) =
             decode_canonical_attempt(&intent.canonical_attempt_body, &intent.attempt_sha256)
@@ -663,7 +706,8 @@ pub fn read_accepted_task_authority(
     let Some(accepted) = record.active_accepted() else {
         return Ok(None);
     };
-    if !approval.matches(intent, accepted) {
+    let successor = approval.exchange_successor(intent, accepted);
+    if successor.is_none() && !approval.matches(intent, accepted) {
         return Ok(None);
     }
     let expected = QueryJournalIdempotency::for_record(&record, max).map_err(err)?;
@@ -678,14 +722,26 @@ pub fn read_accepted_task_authority(
     if index != Some((revision, expected)) {
         return Err(err("read task journal primary/index mismatch"));
     }
-    let Some(owner) = selected.ddl_owner_purpose(
-        &accepted.original_owner,
-        &execution,
-        now,
-        CoordinatorPurpose::ExistingExecutionRead,
-    )?
-    else {
-        return Ok(None);
+    let owner = if let Some(expected) = successor {
+        let Some(current) = shuffle_successor(&mut selected, &execution, &expected, now)? else {
+            return Ok(None);
+        };
+        if !crate::shuffle::continuation(
+            view, g, applied, &current.anchor, &record, |key| selected.get(key),
+        )? || selected.exhausted {
+            return Ok(None);
+        }
+        current
+    } else {
+        let Some(current) = selected.ddl_owner_purpose(
+            &accepted.original_owner,
+            &execution,
+            now,
+            CoordinatorPurpose::ExistingExecutionRead,
+        )? else {
+            return Ok(None);
+        };
+        current
     };
     let borrowed = if approval.quality.is_some() {
         if !quality::live_work(&owner.anchor, &approval.tenant, now)

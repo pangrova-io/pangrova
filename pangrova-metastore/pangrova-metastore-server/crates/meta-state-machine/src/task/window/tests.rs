@@ -200,18 +200,19 @@ fn advance_window(
     let command =
         TaskWindowCommand::from_intent(&intent, route(), [7; 32], 1, instant(now), 1, None)
             .unwrap();
+    let mut batch = AtomicBatch::new(limits);
     let plan = plan_action(
         &db.read_view().unwrap(),
         1,
-        revision - 1,
+        meta_protocol::storage::PersistedLogId { term: 1, node_id: 1, index: revision - 1 },
         revision,
         &command,
         &intent,
         lease,
         apply,
+        &mut batch,
     )
     .unwrap()?;
-    let mut batch = AtomicBatch::new(limits);
     batch
         .compare(Family::State, &plan.root_key, plan.root_old.as_deref())
         .unwrap();
@@ -512,6 +513,45 @@ fn compaction_takeover_only_settles_its_original_dispatched_slot() {
         assert_eq!(
             advance_window(db, limits, &ordinary, 17, 21, &next, cancel([7; 32], true)),
             Err(Reject::StaleOwnerFence)
+        );
+    });
+}
+
+#[test]
+fn recovery_fence_and_shuffle_coordinates_alone_do_not_create_work() {
+    with_db("resume-without-proof", |db, limits| {
+        let (mut id, mut lease) = execution();
+        id.window_id = meta_protocol::task::window::SHUFFLE_WINDOW_PREFIX.to_vec();
+        id.window_id.extend(2u32.to_be_bytes());
+        id.window_id.extend(1u32.to_be_bytes());
+        lease.query_tenant = Some("tenant".into());
+        lease.recovery_drain_state = 1;
+        let open = Action::Open {
+            owner_fence: TaskWindowOwnerFence::from_anchor(&lease).unwrap(),
+            scope_fence: TaskWindowScopeFence::from_route(&route()).unwrap(),
+            reserved_credits: 1,
+            slot_count: 1,
+            expected_slots: 1,
+            plan_roster_sha256: [1; 32],
+            participant_set_sha256: [2; 32],
+            roster_manifest: ImmutableObjectRef {
+                provider: ObjectProvider::S3,
+                scope_sha256: [4; 32],
+                object_key: "a/roster".into(),
+                version_id: "v1".into(),
+                size_bytes: 64,
+                content_sha256: [1; 32],
+            },
+            expires_at: instant(15),
+        };
+        assert_eq!(
+            advance_window(db, limits, &id, 10, 11, &lease, open.clone()),
+            Err(Reject::PermissionDenied)
+        );
+        lease.recovery_drain_state = 0;
+        assert_eq!(
+            advance_window(db, limits, &id, 10, 11, &lease, open),
+            Ok((1, 1, 1, 0))
         );
     });
 }

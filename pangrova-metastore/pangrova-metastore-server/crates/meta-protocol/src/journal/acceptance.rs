@@ -1026,6 +1026,9 @@ impl QueryJournalRecord {
         &self,
         admission: &OriginalQueryAdmission,
     ) -> Result<(), CodecError> {
+        if self.shuffle_successor().is_some() && admission.origin != QueryOrigin::Ordinary {
+            return Err(CodecError::Inconsistent);
+        }
         match self {
             Self::Closed { original, proof } => {
                 if admission.origin.maintenance_term().map(|t| t.0) != Some(proof.original_epoch) {
@@ -3386,7 +3389,27 @@ mod tests {
         assert_eq!(restored, terminal);
         assert_eq!(restored.shuffle_successor(), resumed.then_some(&signer));
         assert_eq!(&restored.accepted().unwrap().original_owner, owner);
-        assert!(restored.reserve_terminal(terminal_draft, &policy, &current, &route, at(21), log(11)).is_err());
+        restored.require_original_admission(&q).unwrap();
+        if resumed {
+            let mut value = restored.accepted().unwrap().clone();
+            let encodes = |v: &QueryJournalAcceptance| v.append(&mut Vec::new(), 4096).is_ok();
+            assert!(encodes(&value));
+            value.explicit_key = false;
+            assert!(!encodes(&value));
+            value.explicit_key = true;
+            value.assignment_statement_sha256 = Some([2; 32]);
+            assert!(!encodes(&value));
+            value.assignment_statement_sha256 = None;
+            value.terminal.as_mut().unwrap().successor = Some(owner.clone());
+            assert!(!encodes(&value));
+            let mut other = signer.clone();
+            other.execution_id.push('x');
+            value.terminal.as_mut().unwrap().successor = Some(other);
+            assert!(!encodes(&value));
+        }
+        assert!(restored
+            .reserve_terminal(terminal_draft, &policy, &current, &route, at(21), log(11))
+            .is_err());
         assert_eq!(terminal.future_receipt_count(), 0);
         let ti = QueryJournalIdempotency::for_record(&terminal, 4096).unwrap();
         assert_eq!(ai, ti);

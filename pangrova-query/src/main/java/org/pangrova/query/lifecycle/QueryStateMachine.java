@@ -891,14 +891,41 @@ public class QueryStateMachine {
 
     private volatile java.util.function.BooleanSupplier joinedResultCleanup;
     private volatile java.util.function.Consumer<QueryStateEvent> joinedTerminal;
+    private String joinedCommitment;
 
     /** The successor may finish this accepted read but cannot reserve fresh statement work. */
-    public synchronized void bindJoinedTerminal(java.util.function.Consumer<QueryStateEvent> terminal) {
+    public synchronized void bindJoinedTerminal(String commitment, java.util.function.Consumer<QueryStateEvent> terminal) {
         if (joinedResultCleanup == null || joinedTerminal != null || journalPublisher != null
                 || status.state() != QueryState.QUEUED || hasJournalOwnership()) {
             throw new IllegalStateException("Expected an unissued joined result");
         }
+        org.pangrova.common.crypto.Sha256Digests.requireSha256(commitment, "original acceptance");
+        joinedCommitment = commitment;
         joinedTerminal = java.util.Objects.requireNonNull(terminal);
+    }
+
+    /** A pending successor can sign only the retained exchange consumer, before its issuance commits. */
+    public synchronized void bindJoinedReadPlan(SelectedReadPlan plan) {
+        if (!hasJoinedTerminal() || hasJournalOwnership() || status.state() != QueryState.SCHEDULING
+                || selectedReadPlan != null || connectorAuthority == null || connectorAdmissionClosed()
+                || connectorAuthority.isClosed() || !connectorAuthority.queryId().equals(journalGrant.executionId())
+                || !isOwnedBy(plan.selection().principal()) || !plan.selection().tenant().equals(getTenantId())) {
+            throw new SecurityException("Recovered read owner or input changed");
+        }
+        selectedReadPlan = plan;
+    }
+
+    public synchronized SelectedReadPlan joinedReadPlan() {
+        if (!hasJoinedTerminal() || selectedReadPlan == null || connectorAdmissionClosed()
+                || connectorAuthority.isClosed() || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Recovered read is no longer live");
+        }
+        return selectedReadPlan;
+    }
+
+    public synchronized String joinedAcceptanceSha256() {
+        joinedReadPlan();
+        return joinedCommitment;
     }
 
     public boolean hasJoinedTerminal() {

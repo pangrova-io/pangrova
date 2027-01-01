@@ -57,7 +57,8 @@ public final class RemoteShuffleAdmission {
         if (caller.size() != DIGEST || workerPort <= 0 || workerPort > 65535) throw denied();
         if (task.getSplitsCount() > 0 && !task.getSplits(0).equals(admitted)) throw denied();
         return prefix(task).concat(caller)
-                .concat(ByteString.copyFrom(ByteBuffer.allocate(Short.BYTES).putShort((short) workerPort).array()))
+                .concat(ByteString.copyFrom(ByteBuffer.allocate(Short.BYTES + 1).putShort((short) workerPort)
+                        .put(inputKind(task)).array()))
                 .concat(task.getSubstraitPlanChecksum().getDigest()).concat(snapshot(admitted));
     }
 
@@ -94,14 +95,21 @@ public final class RemoteShuffleAdmission {
         var prefix = prefix(task);
         int offset = prefix.size() + DIGEST + Short.BYTES;
         if (approval.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES
-                || approval.size() <= offset + 2 * DIGEST + Long.BYTES || !approval.startsWith(prefix)) throw denied();
-        var source = approval.substring(offset);
+                || approval.size() <= offset + 1 + 2 * DIGEST + Long.BYTES || !approval.startsWith(prefix)) throw denied();
+        if (approval.byteAt(offset) != inputKind(task)) throw denied();
+        var source = approval.substring(offset + 1);
         var plan = task.getSubstraitPlanChecksum().getDigest();
         if (!source.startsWith(plan)
                 || task.getSplitsCount() == 1 && !source.startsWith(plan.concat(snapshot(task.getSplits(0))))) {
             throw denied();
         }
         return CanonicalTaskAdmissionSeals.create(task);
+    }
+
+    private static byte inputKind(TaskRequest task) {
+        if (task.getExchangeInputsCount() > 0 && task.getSplitsCount() == 0) return 1;
+        if (task.getExchangeInputsCount() == 0) return 0; // A nonzero producer partition may be empty.
+        throw denied();
     }
 
     private static ByteString prefix(TaskRequest task) {

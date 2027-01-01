@@ -222,11 +222,20 @@ reservation requires separate exit proof. The successor keeps the anchor
 and tenant slot in this case. A committed write row remains available while
 the SQL execution is active, even after deferred work acknowledges it.
 
-Before publishing a terminal state in remote Shuffle mode, the Coordinator
-seals cleanup with one database call. The function locks the exact live execution
-anchor and then reads the scope in a fresh PostgreSQL snapshot. A registration
-that finished while the seal waited is included in the owner check. An expired
-or superseded grant stops local terminal publication. [PostgreSQL function volatility](https://www.postgresql.org/docs/16/xfunc-volatility.html)
+The remote Shuffle recovery path keeps the original SQL acceptance and
+idempotency key unchanged. An explicit-key ordinary read can transfer
+terminal authority to its exact replacement only after the owner seals
+Shuffle and Meta verifies the original tenant, admission, proof and task
+roster. Each prior window must be released. Each successor window also
+requires its own exit receipt. A recovery lease alone cannot start more
+work or authorize a write.
+
+The terminal event records the successor separately from the first
+Coordinator. Meta checks the live successor at reservation, provider start,
+verification and commit. A previous starter can acknowledge only its
+original transfer. A lost response requires looking up the original
+operation. Snapshot recovery verifies both historical actors and keeps an
+unfinished transfer pending.
 
 Terminal Worker reports and query outcome inserts use the original execution grant in
 the same statement that records the event. Journal retirement also checks that

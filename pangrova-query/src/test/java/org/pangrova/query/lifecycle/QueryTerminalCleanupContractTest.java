@@ -30,7 +30,7 @@ class QueryTerminalCleanupContractTest {
                 Instant.now(), Instant.now().plusSeconds(60)));
         state.bindJoinedResultCleanup(() -> fixture.events.add("remote"));
         var published = new ArrayList<QueryStateEvent>();
-        state.bindJoinedTerminal(event -> {
+        state.bindJoinedTerminal("a".repeat(64), event -> {
             published.add(event);
             if (published.size() == 1) throw new IllegalStateException("Unknown successor terminal");
         });

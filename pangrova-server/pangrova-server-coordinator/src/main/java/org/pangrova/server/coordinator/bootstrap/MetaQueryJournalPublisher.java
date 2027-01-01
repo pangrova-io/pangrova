@@ -302,10 +302,20 @@ final class MetaQueryJournalPublisher {
 
     InitialQueryEvent publishOrdinary(SourceIssuerIntentCodec.Owner subject, String rawFingerprint,
             QueryAcceptanceRequest request, ExecutionAnchor anchor, long retentionMs, Runnable requireCurrent) {
+        return publishOrdinary(subject, rawFingerprint, request, anchor, retentionMs, requireCurrent, Optional.empty());
+    }
+
+    InitialQueryEvent publishOrdinary(SourceIssuerIntentCodec.Owner subject, String rawFingerprint,
+            QueryAcceptanceRequest request, ExecutionAnchor anchor, long retentionMs, Runnable requireCurrent,
+            Optional<Instant> originalReadDeadline) {
         var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), anchor.expiresAt());
+        // The RPC is bounded by this owner, even if the retained query can outlive the owner.
+        // A successor must independently prove the live original freeze and a new execution fence.
+        var freeze = originalReadDeadline.orElse(deadline);
+        if (freeze.isBefore(deadline)) deadline = freeze;
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         return publishSessionless(subject, new SourceIssuerIntentCodec.Ordinary(), rawFingerprint, request, anchor,
-                retentionMs, requireCurrent, deadline, deadline, workflow).initial();
+                retentionMs, requireCurrent, deadline, freeze, workflow).initial();
     }
 
     record ScheduledEvent(InitialQueryEvent initial, QueryAcceptanceRequest request,
@@ -1193,6 +1203,47 @@ final class MetaQueryJournalPublisher {
         return deadline;
     }
 
+    /** Re-read the signed original before admitting only the retained exchange consumers. */
+    String joinedCommitment(ExecutionAnchor grant, QueryAcceptanceRequest request,
+            SourceIssuerIntentCodec.Owner subject, UUID admission) {
+        var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), grant.expiresAt());
+        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        requireProcess(() -> authorities.requireExistingExecution().accept(workflow));
+        var process = authorities.process();
+        var fence = process.currentProcessFence();
+        process.requireOwner(grant, grant.executionId(), deadline);
+        try {
+            var accepted = joinedAcceptance(grant, request, subject, admission, deadline, workflow);
+            if (accepted.record().terminal().isPresent() || !fence.equals(process.currentProcessFence())) {
+                throw new IllegalStateException("Original read no longer admits recovered tasks");
+            }
+            return accepted.record().accepted().acceptanceSha256();
+        } catch (IOException failure) {
+            throw new IllegalStateException("Original read acceptance is unavailable", failure);
+        }
+    }
+
+    private QueryJournalAuthorityClient.VerifiedAcceptance joinedAcceptance(ExecutionAnchor grant,
+            QueryAcceptanceRequest request, SourceIssuerIntentCodec.Owner subject, UUID admission,
+            Instant deadline, MetaCallDeadline workflow) throws IOException {
+        var read = readAcceptance(subject, request, deadline, workflow);
+        if (!(read instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted)) {
+            throw new IllegalStateException("Original read acceptance is unavailable");
+        }
+        accepted.requireLive(workflow);
+        var record = accepted.record();
+        if (!request.explicitKey() || !matchesRequest(record, subject, request)
+                || !record.owner().queryId().equals(grant.executionId())
+                || record.assignmentStatementSha256().isPresent()
+                || !record.accepted().eventId().equals(admission)
+                || record.owner().originalFence() >= grant.fencingToken()
+                || !record.accepted().acceptanceSha256().equals(QueryJournalIntentCodec.eventAcceptanceSha256(
+                        record.sqlAdmissionSha256(), admission))) {
+            throw new IllegalStateException("Original read acceptance differs from the successor");
+        }
+        return accepted;
+    }
+
     /** The acceptance continues to identify its initial owner. Only the terminal frame belongs to the
      * adopted successor, under the same authenticated request and original acceptance commitment. */
     void joinedTerminal(ExecutionAnchor grant, QueryAcceptanceRequest request,
@@ -1205,22 +1256,11 @@ final class MetaQueryJournalPublisher {
         var fence = process.currentProcessFence();
         var owner = process.requireOwner(grant, event.queryId(), deadline);
         try {
-            var read = readAcceptance(subject, request, deadline, workflow);
-            if (!(read instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted)) {
-                throw new IllegalStateException("Original read acceptance is unavailable");
+            var accepted = joinedAcceptance(grant, request, subject, admission, deadline, workflow);
+            if (!fence.equals(process.currentProcessFence())) {
+                throw new IllegalStateException("Original read successor changed");
             }
-            accepted.requireLive(workflow);
             var record = accepted.record();
-            if (!request.explicitKey() || !matchesRequest(record, subject, request)
-                    || !record.owner().queryId().equals(event.queryId())
-                    || record.assignmentStatementSha256().isPresent()
-                    || !record.accepted().eventId().equals(admission)
-                    || record.owner().originalFence() >= grant.fencingToken()
-                    || !record.accepted().acceptanceSha256().equals(QueryJournalIntentCodec.eventAcceptanceSha256(
-                            record.sqlAdmissionSha256(), admission))
-                    || !fence.equals(process.currentProcessFence())) {
-                throw new IllegalStateException("Original read acceptance differs from the successor");
-            }
             var state = TerminalState.valueOf(event.state());
             var fields = new TerminalFields(owner, state, event.context().eventId(),
                     event.context().timestampMs(), record.accepted().acceptanceSha256());

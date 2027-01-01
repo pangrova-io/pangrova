@@ -27,7 +27,8 @@ import java.util.function.Consumer;
 record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dispatcher,
         QueryDurableRecovery cleanup, LiveReadCheckpointJournal journal,
         CatalogRegistry catalogs, RecoverableShuffleControl provider, CoordinatorOriginalResultRelease release,
-        Optional<CoordinatorOriginalAdaptiveRelease> adaptive, ScheduledExecutorService deadlines, Executor submit)
+        Optional<CoordinatorOriginalAdaptiveRelease> adaptive, ScheduledExecutorService deadlines, Executor submit,
+        MetaIcebergStageSplits splits)
         implements RecoveredTaskDrainPoll.OrdinaryReadContinuation {
     private static final long EXIT_RETRY_DELAY_MS = 50;
     private static final long MAX_EXIT_WAIT_SECONDS = 10;
@@ -43,6 +44,7 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
         Objects.requireNonNull(adaptive);
         Objects.requireNonNull(deadlines);
         Objects.requireNonNull(submit);
+        Objects.requireNonNull(splits);
         adaptive.ifPresent(qualified -> {
             if (!release.equals(qualified.output())) {
                 throw new IllegalArgumentException("Adaptive handoff must use the same deployed output role");
@@ -62,7 +64,7 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
                 if (candidate.isPresent()) {
                     var exact = candidate.orElseThrow();
                     var role = adaptive.orElseThrow();
-                    return attach(claim, retry, (state, committed, result) ->
+                    return attach(claim, retry, exact.inputs(), (state, committed, result) ->
                             dispatcher.continueOriginalCompute(state, exact, provider, role::supports, committed)
                                     .thenCompose(receipt -> continueAfterCompute(
                                             claim, retry, state, receipt, result)));
@@ -70,7 +72,7 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
             }
             var plan = dispatcher.prepareRecoveredOrdinaryOutput(claim, retry, journal, catalogs, provider);
             if (plan.isEmpty()) return ReadContinuationOutcome.UNSUPPORTED;
-            return attach(claim, retry, (state, committed, result) ->
+            return attach(claim, retry, plan.orElseThrow().inputs(), (state, committed, result) ->
                     dispatchResult(state, plan.orElseThrow(), committed, result));
         } catch (IOException waitingOnWitness) {
             return ReadContinuationOutcome.TEMPORARILY_UNAVAILABLE;
@@ -81,9 +83,18 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
     }
 
     private ReadContinuationOutcome attach(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry,
-            QueryManager.RecoveredReadDispatch dispatch) {
-        var issued = manager.continueRecoveredRead(claim, retry, dispatch,
-                owner -> cleanup.cleanupJoinedResult(owner, journal));
+            RetainedQueryRecoveryPlanner.VerifiedInputs inputs, QueryManager.RecoveredReadDispatch dispatch) {
+        if (inputs.sources().size() != 1 || inputs.session().sqlSessionAdmission().isPresent()
+                || !claim.executionId().equals(inputs.session().queryId())) return ReadContinuationOutcome.UNSUPPORTED;
+        var source = inputs.sources().get(0);
+        var selected = source.relationAuthority().selected().orElseThrow();
+        var verified = splits.prepare(source, inputs.session(), Optional.empty());
+        var evidence = new MetaIcebergReadEvidence(selected, verified.target(), verified.input(), inputs.planSha256(),
+                verified.split().data(), Optional.empty(), verified.quality(), verified.index());
+        var issued = manager.continueRecoveredRead(claim, retry, (state, committed, result) -> {
+            state.bindJoinedReadPlan(evidence);
+            return dispatch.dispatch(state, committed, result);
+        }, owner -> cleanup.cleanupJoinedResult(owner, journal));
         // This synchronous boundary is durable issuance, not Worker ACK or end of the user stream.
         return issued.toCompletableFuture().getNow(false) ? ReadContinuationOutcome.STARTED
                 : ReadContinuationOutcome.TEMPORARILY_UNAVAILABLE;

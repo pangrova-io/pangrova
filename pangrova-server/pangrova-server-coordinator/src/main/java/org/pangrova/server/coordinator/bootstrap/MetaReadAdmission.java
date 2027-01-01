@@ -19,6 +19,24 @@ final class MetaReadAdmission {
 
     private MetaReadAdmission() {}
 
+    /** Freeze once at initial SQL acceptance. Replays cannot reset the query or retention clock. */
+    static Optional<java.time.Instant> originalReadDeadline(String sql, String raw, java.time.Instant created,
+            java.time.Duration timeout, long retentionMs) {
+        if (sql == null || sql.length() > MAX_SQL_LENGTH || timeout.isNegative() || timeout.isZero()
+                || retentionMs <= 0 || !QueryRequestFingerprint.request(new SubmitQueryRequest(sql, Map.of())).equals(raw)) {
+            return Optional.empty();
+        }
+        try {
+            if (!(new org.pangrova.parser.syntax.AntlrSqlParser().parse(sql)
+                    instanceof org.pangrova.parser.api.ast.Query)) return Optional.empty();
+        } catch (RuntimeException invalid) {
+            return Optional.empty();
+        }
+        var retention = java.time.Duration.ofMillis(retentionMs);
+        return Optional.of(created.plus(timeout.compareTo(retention) <= 0 ? timeout : retention)
+                .truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+    }
+
     static QueryStateEvent require(QueryStateMachine state, CoordinatorTaskTracker tracker,
             SubmitTaskRequest request) {
         var event = requireIssued(state, tracker, request);
@@ -49,10 +67,31 @@ final class MetaReadAdmission {
 
     static QueryStateEvent requireIssued(QueryStateMachine state, CoordinatorTaskTracker tracker,
             SubmitTaskRequest request) {
+        if (state == null || !state.hasJournalOwnership() || state.hasJoinedTerminal()) throw denied();
+        requireTask(state, tracker, request);
+        var event = state.journalEvent(QueryState.QUEUED, () -> { throw denied(); });
+        if (!state.journalGrant().executionId().equals(event.queryId())
+                || !event.context().coordinatorId().equals(state.journalGrant().ownerId())) throw denied();
+        return event;
+    }
+
+    static MetaIcebergReadEvidence requireJoinedConsumer(QueryStateMachine state, CoordinatorTaskTracker tracker,
+            SubmitTaskRequest request) {
+        requireTask(state, tracker, request);
+        var task = request.taskRequest();
+        if (!org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)
+                || task.getExchangeInputsCount() == 0 || task.getSplitsCount() != 0
+                || !(state.joinedReadPlan() instanceof MetaIcebergReadEvidence evidence)
+                || evidence.session().isPresent()) throw denied();
+        return evidence;
+    }
+
+    private static void requireTask(QueryStateMachine state, CoordinatorTaskTracker tracker,
+            SubmitTaskRequest request) {
         var task = request.taskRequest();
         var attempt = task.getAttempt();
         var security = task.getSecurity();
-        if (state == null || !state.hasJournalOwnership()
+        if (state == null
                 || !state.isOwnedBy(security.getPrincipal()) || !security.getTenantId().equals(state.getTenantId())
                 || request.copySourceRead() != null || !request.taskApproval().isEmpty()
                 || !request.equals(tracker.getTaskRequest(attempt.getTaskId()))) {
@@ -62,18 +101,14 @@ final class MetaReadAdmission {
         if (phase != QueryState.SCHEDULING && phase != QueryState.RUNNING) {
             throw denied();
         }
-        var event = state.journalEvent(QueryState.QUEUED, () -> { throw denied(); });
         var owner = attempt.getExecutionOwner();
         var grant = state.journalGrant();
-        if (grant == null || !grant.executionId().equals(event.queryId())
-                || !event.queryId().equals(attempt.getQueryOrJobId())
-                || !owner.getOwnerId().equals(event.context().coordinatorId())
+        if (grant == null || !grant.executionId().equals(attempt.getQueryOrJobId())
                 || !owner.getOwnerId().equals(grant.ownerId())
                 || !owner.getOwnerIncarnation().equals(grant.ownerIncarnation())
                 || owner.getFencingToken() != grant.fencingToken()) {
             throw denied();
         }
-        return event;
     }
 
     static void requireFingerprint(QueryStateEvent event, SourceIssuerIntentCodec.Owner subject,

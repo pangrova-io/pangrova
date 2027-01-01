@@ -1527,7 +1527,7 @@ final class QueryBootstrap {
                     || !held.ownerId().equals(coordinationService.getLocalNodeId())) return Optional.empty();
             var local = coordinationService.requireExecutionAnchor(original.queryId());
             return MetaExecutionGrants.sameOrRenewed(local, held) ? Optional.of(held) : Optional.empty();
-        }, durableRecovery::sealJoinedResult);
+        }, durableRecovery::sealJoinedResult, Duration.ofSeconds(config.queryTimeoutSeconds()));
         queryManager.bindOrdinaryRetryObserver(request -> {
             var id = request.original().receipt().queryId();
             if (queryManager.getStateMachine(id) != null) return;
@@ -1546,12 +1546,14 @@ final class QueryBootstrap {
     synchronized void installOrdinaryQueryContinuation(CoordinatorOriginalResultRelease release,
             java.util.Optional<CoordinatorOriginalAdaptiveRelease> adaptive) {
         if (!(stateJournal instanceof org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal journal)
-                || metadataBootstrap == null || queryExecutionBootstrap == null) {
+                || metadataBootstrap == null || queryExecutionBootstrap == null
+                || !(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source)) {
             throw new IllegalStateException("Original result continuation requires the existing durable query owner");
         }
         var runtime = new OriginalReadContinuationRuntime(queryManager, queryDispatcher, durableRecovery, journal,
                 metadataBootstrap.catalogRegistry(), queryExecutionBootstrap.originalResultRecoveryProvider(), release,
-                adaptive, submitDeadlines, asyncSubmitExecutor);
+                adaptive, submitDeadlines, asyncSubmitExecutor,
+                new MetaIcebergStageSplits(source, metaCatalogProjection, secretResolver));
         taskTracker.addExecutionDrainListener(actual -> {
             var compact = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                     .compactExecutionDrainReceipt(actual);

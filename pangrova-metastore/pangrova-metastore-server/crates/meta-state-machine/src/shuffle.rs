@@ -2,6 +2,8 @@
 //! writes select the same authority. All comparisons and updates are staged
 //! into the caller's single apply batch under the execution owner fence.
 mod authority;
+mod continuation;
+pub(crate) use continuation::continuation;
 mod proof;
 pub(crate) use proof::dispatched;
 pub use proof::{resumable_shuffle, Evidence};

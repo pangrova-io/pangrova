@@ -36,12 +36,21 @@ abstract class MetaReadCheckpoints implements LiveReadCheckpointJournal, Recover
     }
 
     private volatile OriginalRecovery recovery;
+    private java.time.Duration queryTimeout;
+
+    final Optional<java.time.Duration> recoveryTimeout() {
+        return recovery == null ? Optional.empty() : Optional.of(queryTimeout);
+    }
 
     private java.util.function.Consumer<ExecutionAnchor> seal;
 
     final synchronized void bindOriginalRecovery(OriginalRecovery authority,
-            java.util.function.Consumer<ExecutionAnchor> seal) {
+            java.util.function.Consumer<ExecutionAnchor> seal, java.time.Duration queryTimeout) {
+        if (queryTimeout.isNegative() || queryTimeout.isZero()) {
+            throw new IllegalArgumentException("Recovered reads require a bounded query timeout");
+        }
         if (recovery != null) throw new IllegalStateException("Original read recovery is already installed");
+        this.queryTimeout = queryTimeout;
         this.seal = java.util.Objects.requireNonNull(seal);
         recovery = java.util.Objects.requireNonNull(authority);
     }

@@ -44,13 +44,15 @@ fn delta(value: u64) -> io::Result<i64> {
 pub(super) fn plan_action(
     view: &ReadView<'_>,
     g: u64,
-    previous: u64,
+    before: meta_protocol::storage::PersistedLogId,
     revision: u64,
     command: &TaskWindowCommand,
     intent: &TaskWindowIntent,
     anchor: &AnchorState,
     capacity: crate::CommittedCapacity,
+    batch: &mut meta_storage::AtomicBatch,
 ) -> Plan<Prepared> {
+    let previous = before.index;
     let identity = &intent.identity;
     let owner_fence = intent.action.owner_fence();
     let anchor_fence = TaskWindowOwnerFence::from_anchor(anchor).map_err(err)?;
@@ -67,15 +69,22 @@ pub(super) fn plan_action(
     if command.observed_at < anchor.anchor.acquired_at {
         return Ok(Err(TaskWindowRejection::ClockRegression));
     }
-    // A borrowed query slot has no generic task authority. An expired
-    // execution's successor can settle evidence, never open or dispatch work.
-    if !super::quality::settling(&intent.action)
-        && (anchor.recovery_drain_state != 0
-            || anchor.retired
-            || anchor.shuffle_sealed
-            || !super::quality::permitted(view, g, anchor, intent, capacity)?)
-    {
-        return Ok(Err(TaskWindowRejection::PermissionDenied));
+    // Settlement stays available to a recovery fence. New work requires
+    // either the original anchor or the exact adopted Shuffle checkpoint.
+    if !super::quality::settling(&intent.action) {
+        if anchor.retired || anchor.shuffle_sealed
+            || !super::quality::permitted(view, g, anchor, intent, capacity)?
+        {
+            return Ok(Err(TaskWindowRejection::PermissionDenied));
+        }
+        if anchor.recovery_drain_state != 0 {
+            let mut selection = crate::shuffle::Selection {
+                view, g, before, at: command.observed_at, batch,
+            };
+            if !selection.permits_continuation_window(anchor, intent)? {
+                return Ok(Err(TaskWindowRejection::PermissionDenied));
+            }
+        }
     }
     let anchor_live = command.observed_at < anchor.anchor.expires_at;
     let current_scope = TaskWindowScopeFence::from_route(&command.route).map_err(err)?;

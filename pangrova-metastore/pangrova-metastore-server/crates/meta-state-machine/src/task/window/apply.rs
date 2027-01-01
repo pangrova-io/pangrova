@@ -175,7 +175,7 @@ pub(crate) fn stage(
         return Ok(reject(TaskWindowRejection::PermissionDenied));
     }
     let prepared = match transition::plan_action(
-        view, g, prev, revision, command, &intent, &anchor, snapshot,
+        view, g, before, revision, command, &intent, &anchor, snapshot, batch,
     )? {
         Ok(value) => value,
         Err(reason) => return Ok(reject(reason)),
