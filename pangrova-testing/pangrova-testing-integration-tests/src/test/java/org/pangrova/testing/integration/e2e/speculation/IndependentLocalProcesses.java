@@ -2713,6 +2713,20 @@ final class IndependentLocalProcesses implements AutoCloseable {
         grants.requirePublished(security.meta(), coordinatorId(), nativeAllocation);
     }
 
+    void requireMaterializationSources() throws IOException {
+        if (!ownsSecurity || !materializationDefinitions || nativeProofReader == null || nativeProofWriter == null) {
+            throw new IllegalStateException("Expected the original managed materialization host");
+        }
+        var grants = security.icebergFirstRead().orElseThrow();
+        if (nativeAllocation != null) {
+            requireNativePair();
+            if (!grants.catalog().name().equals(installedNativeCatalog)) {
+                throw new IllegalStateException("Unconfirmed materialization writer qualification");
+            }
+        }
+        grants.requirePublished(security.meta(), coordinatorId(), nativeAllocation);
+    }
+
     org.pangrova.filesystem.api.object.ObjectLocation materializationArchive() {
         if (!materializationDefinitions || nativeProofReader == null) {
             throw new IllegalStateException("No materialization archive was provisioned");

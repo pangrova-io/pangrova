@@ -127,7 +127,11 @@ final class NativeProofReaderFixture {
         requireLocal(data, dataPrefix, storageEndpoint);
         var reader = new NativeProofReaderFixture(application);
         var witness = new NativeProofReaderFixture(observer);
-        if (!reader.location.revisionScopeSha256().equals(roles.proofScope())
+        if (!"minio".equals(roles.account())
+                || !roles.proofWriterId().equals("minio:user:" + publisher.get(WRITER + "access-key-id"))
+                || !roles.observerId().equals("minio:user:" + observer.get(READER + "access-key-id"))
+                || !roles.observerId().equals("minio:user:" + data.get(dataPrefix + "access-key-id"))
+                || !reader.location.revisionScopeSha256().equals(roles.proofScope())
                 || !reader.location.revisionScopeSha256().equals(witness.location.revisionScopeSha256())
                 || !roles.proofRoot().equals(observer.get(READER + "root-uri"))
                 || !alias.equals(roles.observer().get(PEER + "data-aliases"))

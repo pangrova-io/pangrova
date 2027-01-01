@@ -17,6 +17,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.metastore.client.LanceDeclarationClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -339,6 +340,11 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner, Ordin
         return new Row(row.key(), row.principal(), row.expires(), row.document(), holds, row.intent(), row.control());
     }
 
+    /** A managed Blob selector is direct-read only. It cannot supply a materialized S3 input. */
+    static boolean requiresLocalExport(DatasetSourceHold member) {
+        return "LANCE".equals(member.source().format()) && member.source().location().startsWith("s3://");
+    }
+
     static boolean coLocated(Hold hold) {
         return hold.lance().filter(TrainingDatasetClient.LanceHold::coLocated).isPresent();
     }
@@ -413,7 +419,13 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner, Ordin
             throw new SecurityException("Dataset source is no longer held by this version");
         }
         checkIntent(document, row, version.intent().orElseThrow());
-        if (!coLocated(row.holds().get(index))) return false;
+        if (!coLocated(row.holds().get(index))) {
+            if (document.definition().strategy() == TrainingDatasetReadStrategy.MATERIALIZED
+                    && requiresLocalExport(member)) {
+                throw new SecurityException("An external pin cannot authorize an ordinary S3 Lance export");
+            }
+            return false;
+        }
         requireDeclaration(call, selected, member);
         return true;
     }
@@ -435,7 +447,10 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner, Ordin
         int index = document.holds().indexOf(hold);
         if (index < 0) throw new SecurityException("Foreign Training Dataset source");
         var phase = row.holds().get(index).phase();
-        if (coLocated(row.holds().get(index))) throw new SecurityException("Ordinary Lance requires its original hold path");
+        if (coLocated(row.holds().get(index)) || document.definition().strategy() == TrainingDatasetReadStrategy.MATERIALIZED
+                && requiresLocalExport(hold)) {
+            throw new SecurityException("Ordinary Lance requires its original hold path");
+        }
         if (phase == Phase.PINNED) return version(row, document);
         if (phase != Phase.INTENDED) throw new IllegalStateException("Original source pin remains unresolved");
         var started = transition(row, index, Phase.ENTERED);

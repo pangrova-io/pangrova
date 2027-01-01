@@ -18,6 +18,7 @@ import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
+import org.pangrova.metastore.client.LanceDeclarationClient;
 import org.pangrova.metastore.client.LanceDeclarationClient.Observed;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
@@ -82,6 +83,12 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
             }
             var row = MetaNativeDatasetAuthorities.lanceHead(access, authority.projection(), descriptor,
                     table, session.getUser());
+            // A by-name lookup has no request UUID. Verify the physical identity before
+            // passing it to a write grant, even when the logical name has moved back.
+            if (!row.uuid().equals(LanceDeclarationClient.originalPhysicalUuid(query.tenantId(),
+                    descriptor.name(), descriptor.incarnationId(), row.physicalId(), row.generation()))) {
+                throw new SecurityException("Lance INSERT physical table identity changed");
+            }
             if (row.nameBinding().isPresent() && (query.sqlSessionAdmission().isEmpty()
                     || query.stageImportWrite().isPresent() || query.retainedFileAuthority().isPresent()
                     || row.blobParent().isPresent() || !row.uri().startsWith("s3://")

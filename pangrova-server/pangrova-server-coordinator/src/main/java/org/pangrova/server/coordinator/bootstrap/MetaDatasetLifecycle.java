@@ -145,10 +145,7 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
                 || !inputs.outputSchemaSha256().equals(edit.definition().outputSchemaSha256())) {
             throw new IllegalArgumentException("Dataset export differs from its frozen source vector or output schema");
         }
-        if (edit.before().row().holds().isEmpty() || edit.before().row().holds().stream()
-                .anyMatch(hold -> hold.phase() != TrainingDatasetClient.Phase.PINNED)) {
-            throw new IllegalStateException("Dataset export requires every enrolled source pin");
-        }
+        requireExportPins(edit.document().holds(), edit.before().row().holds());
         edit.live(intent, now);
         var id = key.id();
         var source = edit.definition().source();
@@ -174,6 +171,22 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         ledger.export = binding;
         ledger.pages = pages.stream().map(GenerationPage::pageId).toList();
         return edit.commit(Optional.of(original));
+    }
+
+    /** Replays must match every original owner too, even when a different input is primary. */
+    static void requireExportPins(List<DatasetSourceHold> members, List<TrainingDatasetClient.Hold> originals) {
+        if (members.isEmpty() || members.size() != originals.size()) {
+            throw new IllegalStateException("Dataset export requires its complete original source vector");
+        }
+        for (int i = 0; i < members.size(); i++) {
+            var original = originals.get(i);
+            var member = members.get(i);
+            // Edit.of already verified every immutable digest against this exact ordered document.
+            if (original.phase() != TrainingDatasetClient.Phase.PINNED || !original.source().equals(member.source().id())
+                    || coLocated(original) != requiresLocalExport(member)) {
+                throw new IllegalStateException("Dataset export requires every original source pin");
+            }
+        }
     }
 
     private static void verifySnapshot(Edit edit, SnapshotPublication publication, Intent intent, Instant now) {

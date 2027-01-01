@@ -815,12 +815,17 @@ final class TrainingDatasetSourceRetention {
                     memberCount);
         } else {
             var session = retainedSession(version, hold.source());
-            if (ordinaryLance.isPresent() && ConnectorFormat.LANCE.formatName().equals(hold.source().format())
+            if (ConnectorFormat.LANCE.formatName().equals(hold.source().format())
                     && hold.source().location().startsWith("s3://")) {
+                var owner = ordinaryLance.orElseThrow(() ->
+                        new IllegalStateException("S3 Lance requires its original Dataset hold authority"));
                 var deployment = deployment(name(hold.source()), session, hold.catalogSha256());
-                if (ordinaryLance.orElseThrow().validateOrdinaryLanceHold(version, hold)) {
-                    deployment.verifyCurrent();
-                    return;
+                boolean local = owner.validateOrdinaryLanceHold(version, hold);
+                deployment.verifyCurrent();
+                if (local) return;
+                // Only an explicitly acknowledged external snapshot (e.g. Blob) may use its provider.
+                if (version.definition().strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
+                    throw new IllegalStateException("S3 Lance export lacks its original Meta hold");
                 }
             }
             validate(hold.source(), hold.owner(), session, hold.catalogSha256());

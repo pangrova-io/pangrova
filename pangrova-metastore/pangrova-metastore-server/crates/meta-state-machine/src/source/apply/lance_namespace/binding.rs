@@ -98,8 +98,17 @@ impl SelectedHead {
         let Some((frozen, grant)) = s.admission_record(execution.as_bytes())? else {
             return Ok(false);
         };
+        // Compare the ACL row's applied index with the original SQL admission,
+        // never its logical policy number. A revoke/regrant must not revive
+        // a pending write just because the current privileges look identical.
+        let Some((authorized_at, AclCell::AuthorizationRevision(_))) =
+            s.acl_record(AclIdentity::AuthorizationRevision)?
+        else {
+            return Ok(false);
+        };
         let name = &self.current.name;
-        if !self.current.head.source.dataset_uri.starts_with("s3://")
+        if authorized_at >= frozen
+            || !self.current.head.source.dataset_uri.starts_with("s3://")
             || bound_at >= frozen
             || grant.owner.tenant != name.table.tenant
             || grant.owner.principal != principal

@@ -3328,6 +3328,9 @@ public final class TrainingDatasetStatementService {
                     checkOwner.run();
                     continue;
                 }
+                if (version.definition().strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
+                    throw invalid("A direct-only Lance selection cannot acquire an export hold");
+                }
             }
             reserved = lifecycle.confirmSourceHold(key, intent, hold,
                     member -> {

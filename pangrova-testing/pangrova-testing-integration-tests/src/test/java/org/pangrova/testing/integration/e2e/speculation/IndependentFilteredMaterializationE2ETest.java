@@ -1,14 +1,11 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.client.jdbc.exception.PangrovaSQLException;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.worker.function.NativeFunctionConfig;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.UUID;
 
@@ -19,37 +16,24 @@ import static org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS;
 /** Cross-check SQL output, sealed native captures and the target lag across a Coordinator restart. */
 @E2ETest
 class IndependentFilteredMaterializationE2ETest extends ContainerTestBase {
-    private static final String SOURCE = "lake.db.filter_source";
-    private static final String DYNAMIC = "lake.db.filter_result";
+    private static final String SOURCE = "spec_catalog.default.filter_source";
+    private static final String DYNAMIC = "spec_catalog.default.filter_result";
 
     @Test
-    void explicitRefreshUsesTheProtectedPredicateAndLagChangesDoNotRepublish(@TempDir Path reports) throws Exception {
-        try (var objects = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+    void explicitRefreshUsesTheProtectedPredicateAndLagChangesDoNotRepublish() throws Exception {
+        try (var storage = new IndependentStageStorage();
                 var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
-            var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects);
             processes.allowCatalog("lake", "db");
-            processes.enableOrdinaryWriteReceipts();
-            processes.enableMaterializationDefinitions();
-            processes.startCoordinatorAndFirstWorker();
+            IndependentMaterializationFixture.start(processes, storage, SOURCE, "id", "price");
             // The same principal has CREATE authority but a COMBINED host has no publication credentials.
             var rejected = processes.executeSql("CREATE CATALOG lake WITH ('connector'='iceberg','type'='meta',"
                     + "'warehouse'='s3://fixture-bucket/warehouse')", GRPC_TLS);
             assertThat(rejected.exitCode()).isNotZero();
             assertThat(rejected.errors()).contains("Meta authorization does not cover CREATE CATALOG");
-            IndependentIcebergWriteE2ETest.declareCatalog(processes, endpoint, "lake", "warehouse");
-            processes.command("CREATE SCHEMA lake.db", GRPC_TLS);
-            Path report;
-            try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-                sql.execute("CREATE TABLE lake.db.filter_probe (id BIGINT) WITH ('format-version'='2')");
-                var refusal = assertThrows(SQLException.class,
-                        () -> sql.execute("INSERT INTO lake.db.filter_probe VALUES (1)"));
-                assertThat(refusal.getMessage()).containsIgnoringCase("Iceberg");
-                report = Files.writeString(reports.resolve("iceberg-refusal.txt"), refusal.getMessage());
-            }
-            processes.enrollIcebergWrites("lake", report);
             processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, price BIGINT) WITH ('format-version'='2')",
                     GRPC_TLS);
             processes.command("INSERT INTO " + SOURCE + " VALUES (1, 5), (2, 25), (3, 20)", GRPC_TLS);
+            processes.requireMaterializationSources();
             processes.query("CREATE DYNAMIC TABLE " + DYNAMIC + " REFRESH_MODE = FULL AS SELECT id FROM "
                     + SOURCE + " WHERE price > 20", GRPC_TLS);
             processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
@@ -75,6 +59,16 @@ class IndependentFilteredMaterializationE2ETest extends ContainerTestBase {
             }
             requireOnlyRow(processes, 2L);
             processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SUSPEND", GRPC_TLS);
+            // A successful retained read alone would not prove that the successor was
+            // authorized to append. The suspended view must still expose the old capture.
+            processes.command("INSERT INTO " + SOURCE + " VALUES (4, 30)", GRPC_TLS);
+            processes.requireMaterializationSources();
+            try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                    var data = sql.executeQuery("SELECT id FROM " + SOURCE + " WHERE price > 25")) {
+                assertThat(data.next()).isTrue();
+                assertThat(data.getLong(1)).isEqualTo(4L);
+                assertThat(data.next()).isFalse();
+            }
             try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                 var refusal = assertThrows(PangrovaSQLException.class,
                         () -> sql.execute("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH"));

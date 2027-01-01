@@ -30,6 +30,26 @@ class MetaDatasetLanceHoldTest {
     }
 
     @Test
+    void everyOrdinaryS3ExportMemberRequiresItsOwnAtomicPin() {
+        var first = member("first");
+        var second = member("second");
+        var members = List.of(first, second);
+        var left = intended(first).pinOrdinaryLance();
+        var right = intended(second).pinOrdinaryLance();
+        MetaDatasetLifecycle.requireExportPins(members, List.of(left, right));
+        assertThatThrownBy(() -> MetaDatasetLifecycle.requireExportPins(members, List.of(right, left)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> MetaDatasetLifecycle.requireExportPins(members, List.of(left)))
+                .isInstanceOf(IllegalStateException.class);
+        for (var phase : TrainingDatasetClient.Phase.values()) {
+            // Even an external ACK for the exact same immutable declaration cannot supply a reverse hold.
+            var external = intended(second).at(phase);
+            assertThatThrownBy(() -> MetaDatasetLifecycle.requireExportPins(members, List.of(left, external)))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
     void onlyTheClosedOriginalIntentProvesNoExternalPermitWasIssued() {
         var planned = member("planned");
         var issued = member("issued");
