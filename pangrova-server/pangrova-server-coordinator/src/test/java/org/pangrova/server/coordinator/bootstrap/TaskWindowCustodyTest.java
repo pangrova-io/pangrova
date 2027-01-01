@@ -12,6 +12,10 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -51,6 +55,38 @@ final class TaskWindowCustodyTest {
         }
     }
 
+
+    @Test
+    void concurrentDispatchersPublishOneCompleteOriginalAndOnlyOneMaySend() throws Exception {
+        var process = ProcessIncarnationStore.open(root);
+        try (AutoCloseable release = () -> process.closeAfterDrain(() -> {})) {
+            String incarnation = process.identity().incarnationId();
+            var first = TaskWindowCustody.begin(root, incarnation, "q");
+            var second = TaskWindowCustody.current(root, incarnation, "q", ByteString.EMPTY);
+            byte[] original = new byte[256 * 1024];
+            original[original.length - 1] = 1;
+            var barrier = new CyclicBarrier(2);
+            var pool = Executors.newFixedThreadPool(2);
+            try {
+                Callable<Boolean> writer = () -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return first.saveOnce("task-request", original);
+                };
+                var result = pool.submit(writer);
+                var other = pool.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return second.saveOnce("task-request", original);
+                });
+                assertThat(result.get(10, TimeUnit.SECONDS)).isNotEqualTo(other.get(10, TimeUnit.SECONDS));
+            } finally {
+                pool.shutdownNow();
+            }
+            assertThat(second.originalBytes("task-request", original.length).orElseThrow()).isEqualTo(original);
+            assertThat(second.saveOnce("task-request", original)).isFalse();
+            assertThatThrownBy(() -> first.saveOnce("task-request", new byte[] {2}))
+                    .isInstanceOf(IOException.class).hasMessageContaining("Changed original");
+        }
+    }
 
     @Test
     void successorReadsExactOriginalForResolutionButCannotAdoptOrRewrite() throws Exception {

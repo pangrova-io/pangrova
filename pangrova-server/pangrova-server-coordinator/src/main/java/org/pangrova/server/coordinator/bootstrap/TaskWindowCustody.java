@@ -7,6 +7,7 @@ import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -117,14 +118,22 @@ record TaskWindowCustody(Path directory, Object fileKey, ProcessIncarnationStore
     }
 
     private static void writeNew(Path target, byte[] bytes) throws IOException {
-        try (var channel = FileChannel.open(target, StandardOpenOption.CREATE_NEW,
-                StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-            var buffer = ByteBuffer.wrap(bytes);
-            while (buffer.hasRemaining()) {
-                if (channel.write(buffer) <= 0) throw new IOException("Incomplete task window record");
+        // Publish only a complete, forced record. CREATE_NEW on the final name would
+        // expose an empty or partial request to another dispatcher in the same process.
+        Path pending = Files.createTempFile(target.getParent(), ".pending-", ".tmp");
+        try {
+            try (var channel = FileChannel.open(pending, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                var buffer = ByteBuffer.wrap(bytes);
+                while (buffer.hasRemaining()) {
+                    if (channel.write(buffer) <= 0) throw new IOException("Incomplete task window record");
+                }
+                channel.force(true);
             }
-            channel.force(true);
+            Files.createLink(target, pending);
+        } finally {
+            Files.deleteIfExists(pending);
         }
+        sync(target.getParent());
     }
 
     void requireCurrent() throws IOException {
@@ -153,38 +162,22 @@ record TaskWindowCustody(Path directory, Object fileKey, ProcessIncarnationStore
             throw new IOException("Invalid task window original");
         }
         writeNew(directory.resolve(action), original);
-        sync(directory);
         requireCurrent();
     }
 
-    /** Idempotently store one exact original under the current process before external dispatch. */
-    void saveOnce(String action, byte[] original) throws IOException {
-        requireCurrent();
-        if (recovered) throw new IOException("Recovered task window custody cannot adopt a new original");
-        if (!action.matches("[a-z][a-z-]{0,31}") || DOMAIN.equals(action)) {
-            throw new IllegalArgumentException("Invalid window action");
-        }
-        if (original == null || original.length == 0 || original.length > MAX_RECORD) {
-            throw new IOException("Invalid task window original");
-        }
-        Path target = directory.resolve(action);
+    /** Only the creator can proceed to first dispatch. A matching duplicate is for lookup only. */
+    boolean saveOnce(String action, byte[] original) throws IOException {
         try {
-            byte[] existing = readFile(target, MAX_RECORD);
-            if (!Arrays.equals(existing, original)) throw new IOException("Changed original task window record");
-            return;
-        } catch (NoSuchFileException absent) {
-            // Persist the first write below.
-        }
-        try {
-            writeNew(target, original);
-        } catch (java.nio.file.FileAlreadyExistsException raced) {
-            if (!Arrays.equals(readFile(target, MAX_RECORD), original)) {
-                throw new IOException("Changed original task window record");
+            save(action, original);
+            return true;
+        } catch (FileAlreadyExistsException existing) {
+            requireCurrent();
+            if (!Arrays.equals(readFile(directory.resolve(action), MAX_RECORD), original)) {
+                throw new IOException("Changed original task window record", existing);
             }
-            return;
+            requireCurrent();
+            return false;
         }
-        sync(directory);
-        requireCurrent();
     }
 
     /** Exact bytes retained under the original action name; absence is explicit. */
