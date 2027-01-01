@@ -73,7 +73,7 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
     current: published::SourceHead,declaration:Declaration,expires:InstantValue,now:InstantValue, projection:Projection)
     ->io::Result<Option<Observation>> {
     if held.key.tenant!=table.tenant || held.version==0 || held.version>current.version || held.version>256
-        || current.ordinary.is_none() || current.accepted.is_some() || !s.lance_rules_absent(&current.source)?
+        || current.ordinary.is_none() || current.accepted.is_some()
         || !projection.accepts(dataset.control.stage, held.include_members,
             dataset.holds.iter().all(|h| h.phase == 3))
     { return Ok(None); }
@@ -122,8 +122,9 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
     }) {
         return Ok(None);
     }
-    // The S3 Dataset owns the selected publication, not the historical writers' roles.
-    // Reconstruct every committed winner. Keep the external and indexed path writer-bound.
+    // The selected S3 publication already passed its write gate. Rules installed later
+    // govern new writes. Reconstruct its committed winners under the live Dataset grant.
+    // External and indexed reads keep their own rule and original publisher checks.
     let roster = if ordinary_s3 {
         lance_ordinary_slot::accepted_dataset_members(s, &DatasetCut(&head))?
     } else {

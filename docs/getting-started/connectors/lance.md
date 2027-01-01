@@ -319,6 +319,8 @@ the target dataset. MetaServer checks the current grants and the
 original dataset declaration against the selected table ID, version,
 manifest and schema. Different authorized users may have written the
 source appends. Each append must still match its committed receipt.
+New write quality rules apply to future commits. They do not invalidate
+an earlier snapshot that the reader is still authorized to use.
 
 During partition planning, the Coordinator checks the requesting query
 before and after the Worker reads the manifest. It uses the count and
