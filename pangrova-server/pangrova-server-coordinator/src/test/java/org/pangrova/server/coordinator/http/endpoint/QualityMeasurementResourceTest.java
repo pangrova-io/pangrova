@@ -2,12 +2,14 @@ package org.pangrova.server.coordinator.http.endpoint;
 
 import jakarta.ws.rs.ForbiddenException;
 import jakarta.ws.rs.NotFoundException;
+import jakarta.ws.rs.ServiceUnavailableException;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import org.glassfish.jersey.internal.MapPropertiesDelegate;
 import org.glassfish.jersey.server.ContainerRequest;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.server.coordinator.http.endpoint.QualityMeasurementResource.Measurement;
 import org.pangrova.server.coordinator.http.endpoint.QualityMeasurementResource.Target;
@@ -57,6 +59,25 @@ class QualityMeasurementResourceTest {
         assertThatThrownBy(() -> read(route, "write", caller("other"))).isInstanceOf(ForbiddenException.class);
         revoke.set(true);
         assertThatThrownBy(() -> read(route, "write", owner)).isInstanceOf(ForbiddenException.class);
+    }
+
+    @Test
+    void hiddenAuthorityDoesNotMaskMembershipRevocationOrBackendFailure() {
+        var revoked = new AtomicBoolean();
+        var route = new QualityMeasurementResource((principal, claim) ->
+                QueryAccess.scoped(principal, claim, () -> {
+                    if (revoked.get()) throw new ForbiddenException("revoked");
+                }), (identity, tenant, target) -> {
+                    if (target.execution().equals("missing")) return Optional.empty();
+                    if (target.execution().equals("unavailable")) throw new ServiceUnavailableException();
+                    if (target.execution().equals("revoked")) revoked.set(true);
+                    throw new AuthorizationDeniedException("No schema permission");
+                });
+        var owner = caller("tenant");
+        assertThatThrownBy(() -> read(route, "missing", owner)).isInstanceOf(NotFoundException.class);
+        assertThatThrownBy(() -> read(route, "hidden", owner)).isInstanceOf(NotFoundException.class);
+        assertThatThrownBy(() -> read(route, "unavailable", owner)).isInstanceOf(ServiceUnavailableException.class);
+        assertThatThrownBy(() -> read(route, "revoked", owner)).isInstanceOf(ForbiddenException.class);
     }
 
     @Test

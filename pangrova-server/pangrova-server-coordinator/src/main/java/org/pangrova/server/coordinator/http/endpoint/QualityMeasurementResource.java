@@ -13,6 +13,7 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.util.Objects;
@@ -75,7 +76,13 @@ public final class QualityMeasurementResource {
         var id = UUID.fromString(tableId);
         if (!id.toString().equals(tableId)) throw new IllegalArgumentException("Canonical table_id required");
         access.requireCurrent();
-        var measurement = history.read(user, tenant, new Target(execution, rule, catalog, schema, table, id));
+        Optional<Measurement> measurement;
+        try {
+            measurement = history.read(user, tenant, new Target(execution, rule, catalog, schema, table, id));
+        } catch (AuthorizationDeniedException hidden) {
+            // A missing schema grant must reveal no more than a hidden rule or table UUID.
+            measurement = Optional.empty();
+        }
         access.requireCurrent();
         var row = measurement.orElseThrow(NotFoundException::new);
         if (row.ruleId() != rule || row.committedRevision() <= rule
