@@ -821,6 +821,91 @@ SHOW EMBEDDING MODELS;
 
 ---
 
+## Native AI Model DDL
+
+Native `AI_COMPLETE` and `MULTIMODAL` models use the same `MODEL` privileges and
+exact Worker deployment fence as embedding models. The model catalog stores the
+kind, provider route, upstream model identity, capability set, generation limits
+and deployment signature; credentials remain opaque secret references.
+
+### CREATE AI MODEL
+
+**Synopsis:**
+
+```sql
+CREATE AI MODEL model_name (
+    kind = 'AI_COMPLETE' | 'MULTIMODAL',
+    provider = 'provider_type',
+    endpoint = 'endpoint_url',
+    model = 'upstream_model',
+    capabilities = 'capability[,capability...]',
+    max_output_tokens = integer
+    [, max_media_bytes = integer]
+    [, authentication = 'bearer' | 'none']
+    [, api_key_secret = 'env://MODEL_TOKEN']
+    [, max_batch_size = batch_size]
+    [, max_requests_per_second = rate_limit]
+);
+```
+
+**Description:** Registers a new native AI model configuration at version zero after
+binding it to one active Worker deployment whose advertised capability, limits and
+deployment identity match the request. `MULTIMODAL` requires a positive
+`max_media_bytes`; `AI_COMPLETE` must not declare a non-zero media-byte limit.
+Capabilities are canonicalized from the comma-separated list. When
+`max_batch_size` is omitted, the selected Worker deployment's advertised batch
+limit is recorded; `max_requests_per_second` defaults to `100`.
+
+**Example:**
+
+```sql
+CREATE AI MODEL chat_model (
+    kind = 'AI_COMPLETE',
+    provider = 'openai-compatible',
+    endpoint = 'https://models.example.test/v1/chat/completions',
+    model = 'chat-model-v1',
+    capabilities = 'json-output,text-generation',
+    max_output_tokens = 1024,
+    api_key_secret = 'vault://chat-key',
+    max_batch_size = 16,
+    max_requests_per_second = 50
+);
+```
+
+**Notes:**
+- Requires `MANAGE_MODEL` on the named model and an authenticated tenant member
+- Model names are unique across embedding, `AI_COMPLETE` and `MULTIMODAL` kinds in one tenant
+- A registered model cannot change kind, provider, upstream model identity, capabilities or media/output limits by `ALTER`
+
+### ALTER AI MODEL
+
+**Synopsis:**
+
+```sql
+ALTER AI MODEL model_name SET (
+    expected_version = integer,
+    property = value [, ...]
+);
+```
+
+**Description:** Creates the next catalog revision with optimistic concurrency and a
+new exact Worker deployment fence. `expected_version` is mandatory. Mutable
+properties are `endpoint`, `api_key_secret`, `max_batch_size` and
+`max_requests_per_second`. A stale version, missing deployment or mismatched
+advertised contract leaves the current revision unchanged.
+
+**Example:**
+
+```sql
+ALTER AI MODEL chat_model SET (
+    expected_version = 0,
+    endpoint = 'https://models.example.test/v1/chat-v2',
+    max_batch_size = 8
+);
+```
+
+---
+
 ## Auto-Embedding (Generated Columns)
 
 Generated embedding values use the durable artifact materialization path.

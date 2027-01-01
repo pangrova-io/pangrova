@@ -15,6 +15,10 @@ import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.scheduler.placement.ExactModelResolver;
 import org.pangrova.ai.control.model.EmbeddingModelExecutionAdmission;
+import org.pangrova.ai.api.model.AiModelCatalogDescriptor;
+import org.pangrova.ai.api.model.AiModelKind;
+import org.pangrova.ai.control.model.AiModelExecutionAdmission;
+import org.pangrova.ai.control.model.AiModelRegistry;
 import org.pangrova.ai.control.embedding.EmbeddingModelRegistry;
 import org.pangrova.ai.control.exception.ModelNotFoundException;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -41,6 +45,7 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     private final CacheAffinityAssigner cacheAffinityAssigner;
     private final SpillBudget spillBudget;
     private final EmbeddingModelRegistry embeddingModelRegistry;
+    private final AiModelRegistry aiModelRegistry;
     private final ModelAccessControl modelAuthority;
     private final ToIntFunction<WorkerInfo> localPlacementLoad;
     private final Function<WorkerInfo, PreparedWorkerGrants> preparedGrants;
@@ -62,7 +67,8 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             CacheAffinityAssigner cacheAffinityAssigner,
             SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry) {
-        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry, worker -> 0);
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget,
+                embeddingModelRegistry, worker -> 0, worker -> 0L);
     }
 
     /** Uses local task ownership to cover the gap between Worker heartbeats. */
@@ -73,8 +79,22 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry,
             ToIntFunction<WorkerInfo> localPlacementLoad) {
-        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
-                localPlacementLoad, worker -> 0L);
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget,
+                embeddingModelRegistry, null, localPlacementLoad, worker -> 0L);
+    }
+
+    private DefaultWorkerSelector(
+            WorkerManager workerManager,
+            TaskScheduler taskScheduler,
+            CacheAffinityAssigner cacheAffinityAssigner,
+            SpillBudget spillBudget,
+            EmbeddingModelRegistry embeddingModelRegistry,
+            AiModelRegistry aiModelRegistry,
+            ToIntFunction<WorkerInfo> localPlacementLoad,
+            ToLongFunction<WorkerInfo> preparedGrantBytes) {
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget,
+                embeddingModelRegistry, aiModelRegistry, null, localPlacementLoad,
+                aggregateOnly(preparedGrantBytes), ignored -> true, null);
     }
 
     /** Uses unentered bytes for sizing only; aggregate observations do not authorize capacity deferral. */
@@ -82,8 +102,8 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry, ToIntFunction<WorkerInfo> localPlacementLoad,
             ToLongFunction<WorkerInfo> preparedGrantBytes) {
-        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry, null,
-                localPlacementLoad, aggregateOnly(preparedGrantBytes), ignored -> true, null);
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget,
+                embeddingModelRegistry, null, localPlacementLoad, preparedGrantBytes);
     }
 
     private static Function<WorkerInfo, PreparedWorkerGrants> aggregateOnly(ToLongFunction<WorkerInfo> bytes) {
@@ -97,16 +117,26 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             EmbeddingModelRegistry embeddingModelRegistry, ToIntFunction<WorkerInfo> localPlacementLoad,
             Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
             Predicate<PreparedWorkerGrants.Attempt> retainedGrant) {
-        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry, null,
-                localPlacementLoad, preparedGrants, retainedGrant, null);
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget,
+                embeddingModelRegistry, null, null, localPlacementLoad, preparedGrants, retainedGrant, null);
     }
 
     /** Placement without local grant witnesses still requires the model authority. */
     public DefaultWorkerSelector(WorkerManager workerManager, TaskScheduler taskScheduler,
             CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry, ModelAccessControl modelAuthority) {
-        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
-                modelAuthority, worker -> 0, aggregateOnly(worker -> 0L), ignored -> true, null);
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget,
+                embeddingModelRegistry, null, modelAuthority);
+    }
+
+    /** Placement without local grant witnesses uses both installed catalogs and the model authority. */
+    public DefaultWorkerSelector(WorkerManager workerManager, TaskScheduler taskScheduler,
+            CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
+            EmbeddingModelRegistry embeddingModelRegistry, AiModelRegistry aiModelRegistry,
+            ModelAccessControl modelAuthority) {
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget,
+                embeddingModelRegistry, aiModelRegistry, modelAuthority, worker -> 0,
+                aggregateOnly(worker -> 0L), ignored -> true, null);
     }
 
     /** Requires the invoking principal to hold USAGE MODEL before a governed model is placed. */
@@ -116,8 +146,22 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             ToIntFunction<WorkerInfo> localPlacementLoad,
             Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
             Predicate<PreparedWorkerGrants.Attempt> retainedGrant) {
-        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
-                modelAuthority, localPlacementLoad, preparedGrants, retainedGrant, null);
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget,
+                embeddingModelRegistry, null, modelAuthority, localPlacementLoad,
+                preparedGrants, retainedGrant, null);
+    }
+
+    /** Requires both the exact catalogs and the invoking principal's model usage authority. */
+    public DefaultWorkerSelector(WorkerManager workerManager, TaskScheduler taskScheduler,
+            CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
+            EmbeddingModelRegistry embeddingModelRegistry, AiModelRegistry aiModelRegistry,
+            ModelAccessControl modelAuthority,
+            ToIntFunction<WorkerInfo> localPlacementLoad,
+            Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
+            Predicate<PreparedWorkerGrants.Attempt> retainedGrant) {
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget,
+                embeddingModelRegistry, aiModelRegistry, modelAuthority, localPlacementLoad,
+                preparedGrants, retainedGrant, null);
     }
 
     private DefaultWorkerSelector(
@@ -126,6 +170,7 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             CacheAffinityAssigner cacheAffinityAssigner,
             SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry,
+            AiModelRegistry aiModelRegistry,
             ModelAccessControl modelAuthority,
             ToIntFunction<WorkerInfo> localPlacementLoad,
             Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
@@ -136,6 +181,7 @@ public final class DefaultWorkerSelector implements WorkerSelector {
         this.cacheAffinityAssigner = cacheAffinityAssigner;
         this.spillBudget = spillBudget;
         this.embeddingModelRegistry = embeddingModelRegistry;
+        this.aiModelRegistry = aiModelRegistry;
         this.modelAuthority = modelAuthority;
         this.localPlacementLoad = java.util.Objects.requireNonNull(localPlacementLoad, "localPlacementLoad");
         this.preparedGrants = java.util.Objects.requireNonNull(preparedGrants, "preparedGrants");
@@ -161,8 +207,8 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     @Override
     public WorkerSelector bindStagePlacement(String tenantId) {
         return new DefaultWorkerSelector(workerManager, taskScheduler.bindTenant(tenantId),
-                cacheAffinityAssigner, spillBudget, embeddingModelRegistry, modelAuthority, localPlacementLoad,
-                preparedGrants, retainedGrant, measureCapacity());
+                cacheAffinityAssigner, spillBudget, embeddingModelRegistry, aiModelRegistry,
+                modelAuthority, localPlacementLoad, preparedGrants, retainedGrant, measureCapacity());
     }
 
     @Override
@@ -481,23 +527,47 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             org.pangrova.protocol.v2.CapabilityRef capability,
             org.pangrova.security.api.identity.UserIdentity user) {
         requireModelUsage(user, modelName);
-        org.pangrova.ai.api.embedding.EmbeddingModelDescriptor descriptor = null;
         if (EmbeddingModelExecutionAdmission.isEmbeddingCapability(capability)) {
             if (embeddingModelRegistry == null) {
                 throw new PangrovaException(PangrovaErrorCode.AI_EMBEDDING_CATALOG_UNAVAILABLE,
                         "Embedding model catalog is not configured; governed model invocation is denied");
             }
-            descriptor = embeddingModelRegistry.find(modelName, user)
-                    .orElseThrow(() -> new ModelNotFoundException(modelName));
+            org.pangrova.ai.api.embedding.EmbeddingModelDescriptor descriptor =
+                    embeddingModelRegistry.find(modelName, user)
+                            .orElseThrow(() -> new ModelNotFoundException(modelName));
+            org.pangrova.protocol.v2.ModelAvailability availability = resolveWorkerModel(
+                    modelName, capability);
+            EmbeddingModelExecutionAdmission.requireCompatible(descriptor, availability);
+            return availability;
         }
-        org.pangrova.protocol.v2.ModelAvailability availability = ExactModelResolver.resolve(
+        if (AiModelExecutionAdmission.isGenerationCapability(capability)) {
+            AiModelCatalogDescriptor descriptor = null;
+            if (aiModelRegistry != null) {
+                descriptor = aiModelRegistry.find(modelName, user)
+                        .orElseThrow(() -> new ModelNotFoundException(modelName));
+                AiModelKind expected = AiModelExecutionAdmission.kindFor(capability);
+                if (descriptor.kind() != expected) {
+                    throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
+                            "AI model '" + modelName + "' is registered as " + descriptor.kind()
+                                    + " and cannot serve " + capability.getCapabilityId());
+                }
+            }
+            org.pangrova.protocol.v2.ModelAvailability availability = resolveWorkerModel(
+                    modelName, capability);
+            if (descriptor != null) {
+                AiModelExecutionAdmission.requireCompatible(descriptor, availability);
+            }
+            return availability;
+        }
+        return resolveWorkerModel(modelName, capability);
+    }
+
+    private org.pangrova.protocol.v2.ModelAvailability resolveWorkerModel(
+            String modelName, org.pangrova.protocol.v2.CapabilityRef capability) {
+        return ExactModelResolver.resolve(
                 workerManager.getActiveWorkers().stream()
                         .map(org.pangrova.coordinator.worker.WorkerInfo::capabilityInventory).toList(),
-                                modelName, capability);
-        if (descriptor != null) {
-            EmbeddingModelExecutionAdmission.requireCompatible(descriptor, availability);
-        }
-        return availability;
+                modelName, capability);
     }
 
     /**

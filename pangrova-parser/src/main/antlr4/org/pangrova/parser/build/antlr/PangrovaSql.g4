@@ -99,6 +99,8 @@ statement
     | alterEmbeddingModel            #alterEmbeddingModelStatement
     | dropEmbeddingModel             #dropEmbeddingModelStatement
     | showEmbeddingModels            #showEmbeddingModelsStatement
+    | createAiModel                  #createAiModelStatement
+    | alterAiModel                   #alterAiModelStatement
     | backfillColumn                 #backfillColumnStatement
     | cancelBackfill                 #cancelBackfillStatement
     | showBackfillStatus             #showBackfillStatusStatement
@@ -977,6 +979,24 @@ embeddingProperty
     : key=identifier EQ value=(STRING_LITERAL | INTEGER_LITERAL)
     ;
 
+// --- Native AI Model DDL ---
+
+createAiModel
+    : CREATE AI MODEL modelName=identifier LPAREN aiModelPropertyList RPAREN
+    ;
+
+alterAiModel
+    : ALTER AI MODEL modelName=identifier SET LPAREN aiModelPropertyList RPAREN
+    ;
+
+aiModelPropertyList
+    : aiModelProperty (COMMA aiModelProperty)*
+    ;
+
+aiModelProperty
+    : key=identifier EQ value=(STRING_LITERAL | INTEGER_LITERAL)
+    ;
+
 // --- Backfill Operations ---
 
 backfillColumn
@@ -1565,6 +1585,7 @@ MATCH       : M A T C H;
 EMBEDDING   : E M B E D D I N G;
 MODELS      : M O D E L S;
 MODEL       : M O D E L;
+AI          : A I;
 GENERATED   : G E N E R A T E D;
 ALWAYS      : A L W A Y S;
 AI_EMBED    : A I '_' E M B E D;
@@ -1852,7 +1873,7 @@ nonReservedKeyword
     | BRANCH | TAG | SORTED | SORT | ZORDER
     | BRANCHES | TAGS | MAIN | USE | UNSET
     | CHANGES | MATCH
-    | EMBEDDING | MODEL | MODELS
+    | EMBEDDING | MODEL | MODELS | AI
     | GENERATED | ALWAYS | SYNC | ASYNC
     | RERANK | RRF | LINEAR_COMBINATION | CROSS_ENCODER
     | BACKFILL | BATCH_SIZE | CONCURRENCY | CANCEL

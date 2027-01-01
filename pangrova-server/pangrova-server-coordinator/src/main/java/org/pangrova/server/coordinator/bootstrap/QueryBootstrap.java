@@ -276,6 +276,7 @@ final class QueryBootstrap {
             generatedValueMaterialization;
     private org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
+    private org.pangrova.ai.control.model.AiModelRegistry aiModelRegistry;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
     private CoordinatorNativeIndexReadDeployment nativeIndexReader;
 
@@ -834,6 +835,7 @@ final class QueryBootstrap {
                 materializationReaderOwners::planning);
         taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
         embeddingModelRegistry = config.embeddingEnabled() ? new MetaEmbeddingRegistry(metaRuntime) : null;
+        aiModelRegistry = metaRuntime == null ? null : new MetaAiModelRegistry(metaRuntime);
         auditEmitter = runtimeFactory.createAuditEmitter(new MetaSecurityAudit(metaRuntime));
         metaGovernanceAudit = metaRuntime == null ? null
                 : new MetaGovernanceAuditTrail(new MetaSecurityAudit(metaRuntime));
@@ -1032,7 +1034,7 @@ final class QueryBootstrap {
                 writeCommitTracker, generatedValueMaterialization,
                 featureViewService, materializationFactory.createTrainingDataset(
                         catalog, auditEmitter(), this::validateArtifactSnapshot),
-                embeddingModelRegistry,
+                embeddingModelRegistry, aiModelRegistry,
                 durableRecovery::resolveShuffleOwner, auditEmitter,
                 sqlSessions, fileServices, copySourceReads());
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);

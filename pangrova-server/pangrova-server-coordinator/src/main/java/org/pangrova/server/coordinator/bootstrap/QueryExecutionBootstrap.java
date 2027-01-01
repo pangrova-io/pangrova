@@ -117,6 +117,7 @@ final class QueryExecutionBootstrap {
 
     private final org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
+    private final org.pangrova.ai.control.model.AiModelRegistry aiModelRegistry;
     private final org.pangrova.security.audit.AuditEventEmitter auditEmitter;
 
     private RemoteTaskDispatcher remoteTaskDispatcher;
@@ -253,6 +254,7 @@ final class QueryExecutionBootstrap {
                                  trainingDatasetServiceFactory,
                          org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                                  embeddingModelRegistry,
+                         org.pangrova.ai.control.model.AiModelRegistry aiModelRegistry,
                          org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver,
                          org.pangrova.security.audit.AuditEventEmitter auditEmitter,
                          org.pangrova.query.api.session.SqlSessionStore sqlSessions,
@@ -275,6 +277,7 @@ final class QueryExecutionBootstrap {
         this.featureViewServiceFactory = featureViewServiceFactory;
         this.trainingDatasetServiceFactory = trainingDatasetServiceFactory;
         this.embeddingModelRegistry = embeddingModelRegistry;
+        this.aiModelRegistry = aiModelRegistry;
         this.auditEmitter = auditEmitter;
     }
 
@@ -370,7 +373,7 @@ final class QueryExecutionBootstrap {
                 coordinationService != null ? config.coordinatorId() : null,
                 stateJournal,
                 stageReads,
-                embeddingModelRegistry, publishedReads, generatedValueReads,
+                embeddingModelRegistry, aiModelRegistry, publishedReads, generatedValueReads,
                 nativeReadReceiptPorts);
         // Late-binding reference: MERGE and INSERT SELECT dispatch functions need
         // QueryDispatcher, but QueryDispatcher needs StatementDispatcher. Resolve
@@ -502,6 +505,9 @@ final class QueryExecutionBootstrap {
             List<StatementCompletionListener> listeners) {
         if (embeddingModelRegistry != null) {
             EmbeddingModelTaskRegistrar.register(metadataFactory, embeddingModelRegistry, requireWorkerManager());
+        }
+        if (aiModelRegistry != null) {
+            AiModelTaskRegistrar.register(metadataFactory, aiModelRegistry, requireWorkerManager());
         }
         registerStorageProfileTasks(metadataFactory, accessControl);
         registerFileSpaceTasks(metadataFactory, accessControl, auditEmitter);

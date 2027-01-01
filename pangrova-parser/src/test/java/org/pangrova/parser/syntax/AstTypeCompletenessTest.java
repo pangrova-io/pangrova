@@ -191,6 +191,7 @@ class AstTypeCompletenessTest {
             case ALTER_DYNAMIC_TABLE -> "adt";
             case ALTER_MATERIALIZED_VIEW -> "amv";
             case ALTER_EMBEDDING_MODEL -> "aem";
+            case ALTER_AI_MODEL -> "aam";
             case ALTER_INDEX -> "ai";
             case ALTER_STAGE -> "astg";
             case ALTER_VOLUME -> "avol";
@@ -199,6 +200,7 @@ class AstTypeCompletenessTest {
             case CANCEL_BACKFILL -> "cb";
             case CREATE_BRANCH -> "cbr";
             case CREATE_EMBEDDING_MODEL -> "cem";
+            case CREATE_AI_MODEL -> "cam";
             case CREATE_INDEX -> "ci";
             case CREATE_SCHEMA -> "cs";
             case CREATE_SEMANTIC_VIEW -> "csv";

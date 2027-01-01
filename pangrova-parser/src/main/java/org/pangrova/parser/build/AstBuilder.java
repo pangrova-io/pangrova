@@ -594,6 +594,14 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
     public Statement visitShowEmbeddingModelsStatement(PangrovaSqlParser.ShowEmbeddingModelsStatementContext ctx) {
         return (Statement) extDdl.visitShowEmbeddingModels(ctx.showEmbeddingModels());
     }
+    @Override
+    public Statement visitCreateAiModelStatement(PangrovaSqlParser.CreateAiModelStatementContext ctx) {
+        return (Statement) extDdl.visitCreateAiModel(ctx.createAiModel());
+    }
+    @Override
+    public Statement visitAlterAiModelStatement(PangrovaSqlParser.AlterAiModelStatementContext ctx) {
+        return (Statement) extDdl.visitAlterAiModel(ctx.alterAiModel());
+    }
     @Override public Statement visitBackfillColumnStatement(PangrovaSqlParser.BackfillColumnStatementContext ctx) {
         return (Statement) extDdl.visitBackfillColumn(ctx.backfillColumn());
     }

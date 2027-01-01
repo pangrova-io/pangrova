@@ -45,9 +45,34 @@ public record QueryDispatcherContext(
         StageSplitSource stageSplitSource,
         org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                 embeddingModelRegistry,
+        org.pangrova.ai.control.model.AiModelRegistry aiModelRegistry,
         org.pangrova.generation.publication.read.PublishedGenerationBindingResolver artifactBindingResolver,
         org.pangrova.coordinator.generation.read.GeneratedValueReadResolver generatedValueReadResolver,
         org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceiptPorts) {
+
+    /** Compatibility shape for callers without a native AI model catalog. */
+    public QueryDispatcherContext(
+            SqlCompiler compiler,
+            SecurityContextBundle security,
+            SchedulingContextBundle scheduling,
+            CatalogRegistry catalogRegistry,
+            LineageEventEmitter lineageEmitter,
+            long taskTimeoutSeconds,
+            AdaptiveQueryConfig adaptiveQueryConfig,
+            ShuffleLifecycleManager shuffleLifecycleManager,
+            HighAvailabilityCoordinationService haService,
+            String coordinatorId,
+            QueryStateJournal stateJournal,
+            StageSplitSource stageSplitSource,
+            org.pangrova.ai.control.embedding.EmbeddingModelRegistry embeddingModelRegistry,
+            org.pangrova.generation.publication.read.PublishedGenerationBindingResolver artifactBindingResolver,
+            org.pangrova.coordinator.generation.read.GeneratedValueReadResolver generatedValueReadResolver,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceiptPorts) {
+        this(compiler, security, scheduling, catalogRegistry, lineageEmitter, taskTimeoutSeconds,
+                adaptiveQueryConfig, shuffleLifecycleManager, haService, coordinatorId, stateJournal,
+                stageSplitSource, embeddingModelRegistry, null, artifactBindingResolver,
+                generatedValueReadResolver, nativeReadReceiptPorts);
+    }
 
     /** Compatibility shape for callers without Native exact read-receipt planning. */
     public QueryDispatcherContext(
@@ -68,7 +93,8 @@ public record QueryDispatcherContext(
             org.pangrova.coordinator.generation.read.GeneratedValueReadResolver generatedValueReadResolver) {
         this(compiler, security, scheduling, catalogRegistry, lineageEmitter, taskTimeoutSeconds,
                 adaptiveQueryConfig, shuffleLifecycleManager, haService, coordinatorId, stateJournal,
-                stageSplitSource, embeddingModelRegistry, artifactBindingResolver, generatedValueReadResolver,
+                stageSplitSource, embeddingModelRegistry, null, artifactBindingResolver,
+                generatedValueReadResolver,
                 new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts());
     }
 
@@ -159,7 +185,7 @@ public record QueryDispatcherContext(
         return new QueryDispatcherContext(
                 compiler, security, scheduling,
                 catalogRegistry, lineageEmitter, taskTimeoutSeconds,
-                null, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null, null, null,
                 new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts());
     }
 }

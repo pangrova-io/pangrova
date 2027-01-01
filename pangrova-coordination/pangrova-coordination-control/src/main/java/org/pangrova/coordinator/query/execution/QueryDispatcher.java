@@ -659,7 +659,8 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.workerManager(), deps.taskScheduler(), deps.cacheAffinityAssigner(),
                 deps.spillBudget() != null
                         ? deps.spillBudget() : new SpillBudget(0),
-                deps.embeddingModelRegistry(), modelAuthority(deps), deps.taskTracker()::placementLoad,
+                deps.embeddingModelRegistry(), deps.aiModelRegistry(), modelAuthority(deps),
+                deps.taskTracker()::placementLoad,
                 deps.taskTracker()::preparedWorkerGrants, deps.taskTracker()::retainsWorkerGrant);
     }
 
