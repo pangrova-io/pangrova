@@ -8,6 +8,7 @@ import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.coordinator.materialization.MaterializationDeclarations;
 import org.pangrova.materialization.api.identity.StrategyId;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Interval;
+import org.pangrova.metastore.client.MaterializationDefinitionClient.FirstSnapshot;
 import org.pangrova.metastore.client.MaterializationIntervalClient.Request;
 import org.pangrova.coordinator.materialization.MaterializationHistoryRows;
 import org.pangrova.materialization.api.domain.AttemptId;
@@ -96,6 +97,7 @@ final class MetaMaterializationSession {
     /** The submitted SQL and the two signed writes must describe the very same held change set. */
     private record PreparedInterval(Request request, Interval selection, SetQuery query) {}
     private PreparedInterval preparedInterval;
+    private FirstSnapshot firstSnapshot;
     private org.pangrova.metastore.client.MaterializationDefinitionClient.ModeChange modeChange;
 
     MetaMaterializationSession(StatementExecutionContext context, MetaMaterializations config) {
@@ -483,7 +485,7 @@ final class MetaMaterializationSession {
 
     private void prepareInterval(Declaration row, ChangeSetMode mode, Query query) {
         if (row.sources().size() != 1 || row.sources().get(0).logical()
-                || preparedInterval != null || dependencyReader != null) throw unavailable();
+                || preparedInterval != null || firstSnapshot != null || dependencyReader != null) throw unavailable();
         // The planned grouping selection comes from the original query, never
         // from the request or a caller label. A keyed definition without
         // directly exposed grouping columns fails closed here.
@@ -503,9 +505,23 @@ final class MetaMaterializationSession {
         var actual=source.originalSource();
         if(!previous.generation().equals(active.id())||!previous.incarnation().equals(row.incarnation())||!before.source().equals(row.sources().get(0).name())
                 ||!before.tableUuid().equals(row.sources().get(0).tableUuid())||!source.source().equals(row.sources().get(0))
-                ||before.snapshot().isEmpty()||(!keyed&&actual.nativeEvidence().isEmpty())||actual.snapshot().snapshotId()<=0
-                ||before.snapshot().orElseThrow()==actual.snapshot().snapshotId()||before.headRevision()>=actual.snapshot().headRevision())
-            throw unavailable();
+                || (!keyed && actual.nativeEvidence().isEmpty()) || actual.snapshot().snapshotId() <= 0
+                || before.headRevision() >= actual.snapshot().headRevision()) throw unavailable();
+        if (before.snapshot().isEmpty()) {
+            // An empty declaration is evidence of no prior rows, not a readable historical table.
+            // The first APPEND is the sole input. Meta must match the original declaration and
+            // its committed child again at admission, freeze and publication.
+            if (!keyed || before.headRevision() != 1 || actual.snapshot().headRevision() != 2
+                    || previous.baseGeneration().isPresent() || previous.sources().size() != 1
+                    || !before.root().equals(actual.table().location()) || !before.tableUuid().equals(actual.uuid())
+                    || actual.nativeEvidence().isEmpty() || actual.membershipSha256().isEmpty()
+                    || actual.rowFilter().isPresent() || actual.columns().isEmpty()
+                    || actual.columns().stream().anyMatch(c -> !c.readable() || c.requiresMask())) throw unavailable();
+            firstSnapshot = new FirstSnapshot(mode, active.id(), HexFormat.of().formatHex(before.useSha256().toByteArray()),
+                    actual.snapshot().snapshotId(), actual.snapshot().headSha256());
+            return;
+        }
+        if (before.snapshot().orElseThrow() == actual.snapshot().snapshotId()) throw unavailable();
         var archive=config.intervalProofReader().orElseThrow(MetaMaterializations::unavailable).archive();
         var catalog=access.catalog(source.source().name().catalog()).orElseThrow(MetaMaterializationSession::denied);
         var descriptor=config.projection().getCatalogDescriptor(catalog.name()).filter(catalog::matches)
@@ -573,6 +589,11 @@ final class MetaMaterializationSession {
         selectDependency(id,digest,epoch,bootstrap);
         var source = source(query);
         var intervalRequest = preparedInterval == null ? null : preparedInterval.request();
+        if (firstSnapshot != null && (epoch < 2 || bootstrap.isPresent() || intervalRequest != null
+                || modeChange != null || dependencyReader != null || source.grouped().isEmpty()
+                || source.head() != 2 || source.originalSource().nativeEvidence().isEmpty()
+                || source.originalSource().snapshot().snapshotId() != firstSnapshot.targetSnapshot()
+                || !source.originalSource().snapshot().headSha256().equals(firstSnapshot.targetHeadSha256()))) throw denied();
         if(intervalRequest!=null&&(!source.source().equals(intervalRequest.source())
                 ||source.head()!=intervalRequest.targetHeadRevision()||source.originalSource().snapshot().snapshotId()!=intervalRequest.targetSnapshot()
                 ||!source.originalSource().snapshot().headSha256().equals(intervalRequest.targetHeadSha256())))
@@ -589,7 +610,9 @@ final class MetaMaterializationSession {
         var table = MaterializationTaskContract.candidate(context.queryId());
         var root = MetaRefreshStorage.root(descriptor.properties(), scope.tenant(), context.queryId());
         var input = source.declaration();
-        var originalFull=dependencyReader==null&&intervalRequest==null&&source.originalSource().nativeEvidence().isPresent()
+        var originalFull=dependencyReader==null&&intervalRequest==null
+                && (source.originalSource().nativeEvidence().isPresent()
+                        || source.originalSource().snapshot().emptyDeclarationProof().isPresent())
                 ?Optional.of(MetaMaterializationOriginalFullPlan.expected(query,input.selection().declaration().requireExactDeclaration(),source.projection(),source.grouped()))
                 :Optional.<org.pangrova.protocol.catalog.MaterializationFullPlan.Expected>empty();
         var decoder=MetaIcebergOriginals.decoder();
@@ -814,7 +837,7 @@ final class MetaMaterializationSession {
                 ? Optional.ofNullable(preparedInterval).map(PreparedInterval::selection) : Optional.<Interval>empty();
         var intent = new Intent(binding.owner(), binding.acceptanceSha256(), scope, id.name(), id.catalog(),
                 id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation, initialLag, bootstrap,interval,dependency,
-                Optional.ofNullable(modeChange));
+                Optional.ofNullable(modeChange), Optional.ofNullable(firstSnapshot));
         attestOriginal(intent);
         requireCurrent();
         return intent;

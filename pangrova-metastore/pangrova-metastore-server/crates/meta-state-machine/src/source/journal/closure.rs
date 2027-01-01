@@ -64,7 +64,8 @@ pub(crate) fn verified_scheduled(
     if let QueryJournalRecord::Accepted {
         value,
         terminal_proof: Some(_),
-        write_commit: Some(link),
+        write_commit,
+        custody,
         terminal_transfer: None,
         ..
     } = &record
@@ -72,8 +73,12 @@ pub(crate) fn verified_scheduled(
         let Some(end) = value.terminal.as_ref() else {
             return Ok(None);
         };
+        let write = match (end.state, write_commit) {
+            (journal::TerminalQueryState::Finished, Some(link)) => Some(link),
+            (journal::TerminalQueryState::Failed, None) if custody.frames().is_empty() => None,
+            _ => return Ok(None),
+        };
         if end.successor.is_some()
-            || end.state != journal::TerminalQueryState::Finished
             || !anchor
                 .coordinator_work
                 .as_ref()
@@ -91,16 +96,7 @@ pub(crate) fn verified_scheduled(
         let query::QueryOrigin::ScheduledCdc(run) = admission.origin else {
             return Ok(None);
         };
-        if run.term >= successor
-            || !crate::task::window::execution_drained(
-                view,
-                g,
-                id,
-                before.index,
-                capacity,
-                budget.bytes,
-            )?
-        {
+        if run.term >= successor {
             return Ok(None);
         }
         require_journal_owner(
@@ -109,16 +105,25 @@ pub(crate) fn verified_scheduled(
             anchor.coordinator_work.as_ref(),
             false,
         )?;
-        let mut selected =
-            Selected::at_prior_committed(view, g, before, hard.membership.clone(), capacity);
-        let Some(receipt) = super::write::selected_commit(&mut selected, link)? else {
-            return Ok(None);
-        };
-        if selected.exhausted || receipt.acceptance_sha256 != value.accepted.acceptance_sha256 {
+        if let Some(link) = write {
+            if !crate::task::window::execution_drained(
+                view, g, id, before.index, capacity, budget.bytes,
+            )? {
+                return Ok(None);
+            }
+            let mut selected =
+                Selected::at_prior_committed(view, g, before, hard.membership.clone(), capacity);
+            let Some(receipt) = super::write::selected_commit(&mut selected, link)? else {
+                return Ok(None);
+            };
+            if selected.exhausted || receipt.acceptance_sha256 != value.accepted.acceptance_sha256 {
+                return Ok(None);
+            }
+            selected.compare(batch)?;
+        } else if !crate::task::window::execution_unissued(view, g, id, capacity)? {
             return Ok(None);
         }
         let identity = record.verified_cdc_identity(&admission, max).map_err(err)?;
-        selected.compare(batch)?;
         batch.compare(Family::State, &ak, Some(&av)).map_err(err)?;
         return Ok(Some(VerifiedReservation {
             key,

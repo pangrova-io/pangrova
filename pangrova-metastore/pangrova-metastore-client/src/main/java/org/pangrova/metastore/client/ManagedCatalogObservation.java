@@ -15,7 +15,7 @@ final class ManagedCatalogObservation {
             String incarnation, long catalogRevision, Instant deadline) {
         if(response.hasObservation()&&(response.getObservation().hasRetainedIcebergOriginal()||response.getObservation().hasMaterializationNativeOriginal()||response.getObservation().hasManagedNativeSlot()))
             throw invalid("Foreign private materialization REDO observation");
-        return requireIdentity(route,response,catalog,incarnation,catalogRevision,deadline);
+        return requireNonDrop(route,response,catalog,incarnation,catalogRevision,deadline);
     }
 
     static Instant requireNativeSlot(ReadRoute route,ReadManagedIcebergCatalogResponse response,String catalog,
@@ -25,7 +25,7 @@ final class ManagedCatalogObservation {
                 ||v.hasOrdinaryNativeOriginal()||v.hasOrdinaryIcebergAppend()||v.hasOrdinaryIcebergPreparation()
                 ||v.hasPaimonSchema()||v.hasVisibleTables()||v.hasVisibleNamespaces()||v.getTablesCount()!=0||v.getNamespacesCount()!=0)
             throw invalid("Foreign or mixed native slot observation");
-        return requireIdentity(route,response,catalog,incarnation,catalogRevision,deadline);
+        return requireNonDrop(route,response,catalog,incarnation,catalogRevision,deadline);
     }
 
     static Instant requirePrivate(ReadRoute route,ReadManagedIcebergCatalogResponse response,String catalog,
@@ -37,7 +37,7 @@ final class ManagedCatalogObservation {
                 ||value.hasOrdinaryIcebergAppend()||value.hasOrdinaryIcebergPreparation()||value.hasPaimonSchema()
                 ||value.hasVisibleTables()||value.hasVisibleNamespaces()||value.getTablesCount()!=0||value.getNamespacesCount()!=0)
             throw invalid("Foreign private materialization REDO observation");
-        return requireIdentity(route,response,catalog,incarnation,catalogRevision,deadline);
+        return requireNonDrop(route,response,catalog,incarnation,catalogRevision,deadline);
     }
 
     static Instant requireRetained(ReadRoute route,ReadManagedIcebergCatalogResponse response,String catalog,
@@ -47,7 +47,25 @@ final class ManagedCatalogObservation {
                 ||v.hasManagedNativeSlot()||v.hasOrdinaryNativeOriginal()||v.hasOrdinaryIcebergAppend()||v.hasOrdinaryIcebergPreparation()
                 ||v.hasPaimonSchema()||v.hasVisibleTables()||v.hasVisibleNamespaces()||v.getTablesCount()!=0||v.getNamespacesCount()!=0)
             throw invalid("Foreign or mixed retained Iceberg observation");
-        return requireIdentity(route,response,catalog,incarnation,revision,deadline);
+        return requireNonDrop(route,response,catalog,incarnation,revision,deadline);
+    }
+
+    static Instant requirePaimonDrop(ReadRoute route, ReadManagedIcebergCatalogResponse response,
+            String catalog, String incarnation, long catalogRevision, Instant deadline) {
+        var v = response.getObservation();
+        if (v.getPresent() != v.hasPaimonDrop() || v.hasPaimonSchema() || v.hasRetainedIcebergOriginal()
+                || v.hasMaterializationNativeOriginal() || v.hasManagedNativeSlot() || v.hasOrdinaryNativeOriginal()
+                || v.hasOrdinaryIcebergAppend() || v.hasOrdinaryIcebergPreparation() || v.hasVisibleTables()
+                || v.hasVisibleNamespaces() || v.getTablesCount() != 0 || v.getNamespacesCount() != 0) {
+            throw invalid("Mixed Paimon DROP projection");
+        }
+        return requireIdentity(route, response, catalog, incarnation, catalogRevision, deadline);
+    }
+
+    private static Instant requireNonDrop(ReadRoute route, ReadManagedIcebergCatalogResponse response,
+            String catalog, String incarnation, long catalogRevision, Instant deadline) {
+        if (response.getObservation().hasPaimonDrop()) throw invalid("Unexpected Paimon DROP projection");
+        return requireIdentity(route, response, catalog, incarnation, catalogRevision, deadline);
     }
 
     private static Instant requireIdentity(ReadRoute route,ReadManagedIcebergCatalogResponse response,String catalog,

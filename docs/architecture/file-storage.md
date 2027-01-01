@@ -967,6 +967,13 @@ segment retains its version and checksum. An uncertain delete is followed
 only by observation of that exact version. Neither the source FILE nor
 the previous Blob snapshot belongs to this cleanup.
 
+For a published managed Blob table, quality counts and samples may read
+only declared scalar columns. The borrowed query pins the S3 manifest and
+the complete accepted root. The Worker verifies the original frame chain
+and field IDs before reading. The Blob field itself is excluded. A missing
+frame, a changed declaration, more than 64 versions or more than 128
+partitions prevents the read. Ordinary Lance reads keep their own limits.
+
 A private retained FILE window uses the Stage journal independently of SQL
 output tasks. The issuance contains the original task seal, Worker process,
 registration fence, endpoint, inventory digest, range and checksum. Before

@@ -14,6 +14,8 @@ use crate::{
     storage::{self, CodecError, Cursor, Kind},
 };
 
+mod first_snapshot;
+pub use first_snapshot::FirstSnapshot;
 mod interval;
 pub use interval::*;
 mod interval_preparation;
@@ -58,6 +60,7 @@ const SEED: u8 = 9;
 const BOOTSTRAP_SEED_PAYLOAD: u8 = 20;
 const INTERVAL_SEED_PAYLOAD:u8=25;
 const MODE_CHANGE_SEED_PAYLOAD:u8=31;
+const FIRST_SNAPSHOT_SEED_PAYLOAD: u8 = 33;
 const SEED_ROOT: u8 = 10;
 const SEED_UUID: u8 = 11;
 // Persistent payload versions carrying the actual accepted timestamp.
@@ -386,7 +389,7 @@ impl MaterializationCell {
             }
             Self::SeedClaim(claim) => claim.append(&mut p)?,
             Self::Seed(row) => {
-                p.push(if row.seed.mode_change.is_some(){MODE_CHANGE_SEED_PAYLOAD}else if row.seed.dependency.is_some(){dependency_reader::DEPENDENCY_SEED_PAYLOAD}else if row.seed.interval.is_some(){INTERVAL_SEED_PAYLOAD}else if row.seed.bootstrap_create_sha256.is_some() { BOOTSTRAP_SEED_PAYLOAD } else { SEED });
+                p.push(row.payload());
                 row.append(&mut p, revision)?;
             }
             Self::Refresh {
@@ -460,11 +463,9 @@ impl MaterializationCell {
             CLOCK => Self::Clock(string(&mut r)?),
             HEAD => Self::Head(Box::new(MaterializationHead::read(&mut r)?)),
             tag @ (SEED_ROOT | SEED_UUID) => Self::SeedClaim(SeedClaim::read(tag, &mut r)?),
-            SEED => Self::Seed(Box::new(SeedSlot::read(&mut r, false,false,false,false)?)),
-            dependency_reader::DEPENDENCY_SEED_PAYLOAD=>Self::Seed(Box::new(SeedSlot::read(&mut r,false,false,true,false)?)),
-            INTERVAL_SEED_PAYLOAD=>Self::Seed(Box::new(SeedSlot::read(&mut r,false,true,false,false)?)),
-            MODE_CHANGE_SEED_PAYLOAD=>Self::Seed(Box::new(SeedSlot::read(&mut r,false,false,false,true)?)),
-            BOOTSTRAP_SEED_PAYLOAD => Self::Seed(Box::new(SeedSlot::read(&mut r, true,false,false,false)?)),
+            payload @ (SEED | BOOTSTRAP_SEED_PAYLOAD | INTERVAL_SEED_PAYLOAD
+                | dependency_reader::DEPENDENCY_SEED_PAYLOAD | MODE_CHANGE_SEED_PAYLOAD
+                | FIRST_SNAPSHOT_SEED_PAYLOAD) => Self::Seed(Box::new(SeedSlot::read(&mut r, payload)?)),
             REFRESH | CAPTURE => return Err(CodecError::Schema),
             ACCEPTED_REFRESH_PAYLOAD => Self::Refresh {
                 original: Box::new(Refresh::read(&mut r)?),

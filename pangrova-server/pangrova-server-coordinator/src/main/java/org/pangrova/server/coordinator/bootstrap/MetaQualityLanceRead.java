@@ -81,7 +81,10 @@ final class MetaQualityLanceRead {
         var blob=original.blobParent().map(b->java.util.OptionalInt.of(b.field())).orElseGet(java.util.OptionalInt::empty);
         var shape=MetaLanceCreation.installed(plugins,format->format.qualitySelection(key.catalog(),declaration,
                 snapshot,original.rows(),physical.fields(),blob));
-        var binding=shape.withHandle(new Handle(issuer.queryId(),root.fingerprint(),original.version()));
+        var binding=new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(
+                new Handle(issuer.queryId(),root.fingerprint(),original.version()),shape.declaration(),shape.statistics(),
+                shape.state(),shape.snapshotId(),"lance-quality-v17:"+hold.sha256(),shape.schemaIdentity(),
+                shape.statisticsVersion(),shape.physicalOwner());
         var exact=binding.schemaIdentity().orElseThrow(MetaQualityLanceRead::denied);
         if(!binding.declaration().requireExactDeclaration().table().equals(table.table())
                 || binding.physicalOwner().isEmpty() || binding.snapshotId().orElseThrow()!=original.version())throw denied();
@@ -149,7 +152,7 @@ final class MetaQualityLanceRead {
             var q=org.pangrova.protocol.v2.DatasetScanPartitionsRequest.newBuilder().setCatalog(catalog)
                     .setSecurity(org.pangrova.protocol.v2.SecurityContext.newBuilder().setTenantId(a.tenant()).setPrincipal(a.principal()))
                     .setDatasetUri(source.datasetUri()).setVersion(original.version()).setDeadlineEpochMs(deadline.toEpochMilli())
-                    .setPageSize(256).setMetadataBudgetBytes(body.size()).setPhysicalSchemaSha256(checksum.setDigest(
+                    .setPageSize(root.blob() ? 128 : 256).setMetadataBudgetBytes(body.size()).setPhysicalSchemaSha256(checksum.setDigest(
                             com.google.protobuf.ByteString.copyFrom(original.schema().toByteArray())))
                     .setRetainedManifest(org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder().setRelativePath("_pangrova/prepared/"+root.fingerprint()+".manifest")
                             .setRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(root.manifest().revision()))

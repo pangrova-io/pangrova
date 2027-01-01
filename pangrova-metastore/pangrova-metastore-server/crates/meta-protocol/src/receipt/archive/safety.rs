@@ -610,6 +610,7 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   |O::Stream(_)
   |O::StageImport(_)
   |O::Cdc(_)
+  |O::PaimonDropEmpty(_)
   |O::PaimonAddColumn(_)
   |O::PaimonCreate(_)
   |O::Privilege(_)

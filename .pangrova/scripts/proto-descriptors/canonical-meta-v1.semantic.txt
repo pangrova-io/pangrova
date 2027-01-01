@@ -3094,6 +3094,7 @@ file {
     field { name: "paimon_publication" number: 55 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonPublication" }
     field { name: "paimon_create" number: 36 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonCreate" }
     field { name: "paimon_add_column" number: 40 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonAddColumn" }
+    field { name: "paimon_drop_empty" number: 90 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonDropEmpty" }
     field { name: "privilege" number: 31 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "privilege" }
     field { name: "embedding" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "embedding" }
     field { name: "ai_model" number: 88 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "aiModel" }
@@ -3548,6 +3549,7 @@ file {
     field { name: "paimon_publication_sha256" number: 57 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "paimonPublicationSha256" }
     field { name: "paimon_create" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePaimonCreateOutcome" oneof_index: 0 json_name: "paimonCreate" }
     field { name: "paimon_add_column" number: 43 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePaimonAddColumnOutcome" oneof_index: 0 json_name: "paimonAddColumn" }
+    field { name: "paimon_drop_empty_sha256" number: 93 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "paimonDropEmptySha256" }
     field { name: "privilege" number: 34 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePrivilegeOutcome" oneof_index: 0 json_name: "privilege" }
     field { name: "index" number: 38 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceIndexOutcome" oneof_index: 0 json_name: "index" }
     field { name: "embedding" number: 42 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceEmbeddingOutcome" oneof_index: 0 json_name: "embedding" }
@@ -4104,6 +4106,7 @@ file {
     field { name: "visible_namespaces" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergVisibleNamespaces" oneof_index: 0 json_name: "visibleNamespaces" }
     field { name: "visible_tables" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergVisibleTables" oneof_index: 0 json_name: "visibleTables" }
     field { name: "paimon_schema" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonSchemaQuery" oneof_index: 0 json_name: "paimonSchema" }
+    field { name: "paimon_drop" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonDropQuery" oneof_index: 0 json_name: "paimonDrop" }
     field { name: "ordinary_iceberg_append" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryIcebergAppend" }
     field { name: "ordinary_iceberg_preparation" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryIcebergPreparation" }
     field { name: "ordinary_native_original" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryNativeOriginal" }
@@ -4117,6 +4120,21 @@ file {
     field { name: "canonical_intent" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalIntent" }
     field { name: "pin_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "pinRevision" }
     field { name: "pin_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "pinSha256" }
+  }
+  message_type {
+    name: "ManagedPaimonDropQuery"
+    field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+    field { name: "table" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "authorization_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+  }
+  message_type {
+    name: "ManagedPaimonDropObservation"
+    field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+    field { name: "table" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "table_uuid" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
+    field { name: "declaration_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "declarationSha256" }
+    field { name: "schema_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "schemaRevision" }
+    field { name: "authorization_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
   }
   message_type {
     name: "ManagedPaimonSchemaQuery"
@@ -4297,6 +4315,7 @@ file {
     field { name: "visible_namespaces" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames" json_name: "visibleNamespaces" }
     field { name: "visible_tables" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableNames" json_name: "visibleTables" }
     field { name: "paimon_schema" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonSchemaObservation" json_name: "paimonSchema" }
+    field { name: "paimon_drop" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonDropObservation" json_name: "paimonDrop" }
     field { name: "ordinary_iceberg_append" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryIcebergAppend" proto3_optional: true }
     field { name: "ordinary_iceberg_preparation" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "ordinaryIcebergPreparation" proto3_optional: true }
     field { name: "ordinary_native_original" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 2 json_name: "ordinaryNativeOriginal" proto3_optional: true }
@@ -6628,6 +6647,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_PAIMON_PUBLICATION" number: 74 }
     value { name: "SOURCE_INTENT_KIND_PAIMON_CREATE" number: 55 }
     value { name: "SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN" number: 59 }
+    value { name: "SOURCE_INTENT_KIND_PAIMON_DROP_EMPTY" number: 110 }
     value { name: "SOURCE_INTENT_KIND_PRIVILEGE" number: 50 }
     value { name: "SOURCE_INTENT_KIND_EMBEDDING" number: 58 }
     value { name: "SOURCE_INTENT_KIND_AI_MODEL" number: 108 }

@@ -1921,6 +1921,7 @@ pub enum SourceIntent {
     Stream(Box<crate::source::stream::Intent>),
     StageImport(Box<crate::source::file::import::Request>),
     Cdc(Box<crate::source::cdc::Intent>),
+    PaimonDropEmpty(Box<crate::source::paimon::retirement::DropEmpty>),
     PaimonAddColumn(Box<crate::source::paimon::AddColumnIntent>),
     PaimonCreate(Box<crate::source::paimon::CreateIntent>),
     Privilege(Box<crate::source::acl::privilege::PrivilegeIntent>),
@@ -2013,6 +2014,7 @@ impl SourceIntent {
             | Self::Stream(_)
             | Self::StageImport(_)
             | Self::Cdc(_)
+            | Self::PaimonDropEmpty(_)
             | Self::PaimonAddColumn(_)
             | Self::PaimonCreate(_)
             | Self::Privilege(_)
@@ -2081,6 +2083,7 @@ impl SourceIntent {
             SourceIntent::Stream(_) => 56,
             SourceIntent::StageImport(_) => 64,
             SourceIntent::Cdc(_) => 51,
+            SourceIntent::PaimonDropEmpty(_) => 110,
             SourceIntent::PaimonAddColumn(_) => 59,
             SourceIntent::PaimonCreate(_) => 55,
             SourceIntent::Privilege(_) => 50,
@@ -2184,6 +2187,7 @@ impl SourceIntent {
             SourceIntent::Stream(i) => i.append(p)?,
             SourceIntent::StageImport(i) => i.append(p)?,
             SourceIntent::Cdc(i) => i.append(p)?,
+            SourceIntent::PaimonDropEmpty(i) => i.append(p)?,
             SourceIntent::PaimonAddColumn(i) => i.append(p)?,
             SourceIntent::PaimonCreate(i) => i.append(p)?,
             SourceIntent::Privilege(i) => i.append(p)?,
@@ -2284,6 +2288,7 @@ impl SourceIntent {
                 SourceIntent::StageImport(Box::new(crate::source::file::import::Request::read(r)?))
             }
             51 => SourceIntent::Cdc(Box::new(crate::source::cdc::Intent::read(r)?)),
+            110 => SourceIntent::PaimonDropEmpty(Box::new(crate::source::paimon::retirement::DropEmpty::read(r)?)),
             59 => SourceIntent::PaimonAddColumn(Box::new(
                 crate::source::paimon::AddColumnIntent::read(r)?,
             )),
@@ -2549,6 +2554,7 @@ impl SourceIntent {
             (Self::Cdc(i), SourceOutcome::Cdc(o)) => {
                 i.owner.stream_id == o.stream_id && i.registration.is_some() == o.registered
             }
+            (Self::PaimonDropEmpty(i), SourceOutcome::PaimonDropEmpty(d)) => i.statement_sha256()? == *d,
             (Self::PaimonAddColumn(i), SourceOutcome::PaimonAddColumn(d)) => {
                 i.evolution.commitment()? == *d
             }
@@ -2762,6 +2768,7 @@ impl SourceIntent {
                 (Role::Coordinator, certificate, Some(enrollment))
             }
             Self::Cdc(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::PaimonDropEmpty(i) => i.transport_subject(),
             Self::PaimonAddColumn(i) => i.transport_subject(),
             Self::PaimonCreate(i) => i.transport_subject(),
             Self::Privilege(i) => i.transport_subject(),
@@ -2910,6 +2917,7 @@ impl SourceAuthorityCommand {
             SourceIntent::Materialization(i) => Some(i.operation_id()?),
             SourceIntent::Stream(i) => Some(i.operation_id()?),
             SourceIntent::Semantic(i) => Some(i.operation_id()?),
+            SourceIntent::PaimonDropEmpty(i) => Some(i.operation_id()?),
             SourceIntent::PaimonAddColumn(i) => Some(i.operation_id()?),
             SourceIntent::PaimonCreate(i) => Some(i.operation_id()?),
             SourceIntent::TenantMembership(i) => Some(i.operation_id()?),
@@ -3172,6 +3180,7 @@ pub enum SourceOutcome {
     Stream(crate::source::stream::Outcome),
     StageImport(Hash),
     Cdc(crate::source::cdc::Outcome),
+    PaimonDropEmpty(Hash),
     PaimonAddColumn(Hash),
     PaimonCreate(Hash),
     Privilege(crate::source::acl::privilege::PrivilegeOutcome),
@@ -3210,6 +3219,7 @@ impl SourceAuthorityReceipt {
                 | SourceOutcome::NativeOriginInspection(_)
                 | SourceOutcome::NativeProofPolicyQualified { .. }
                 | SourceOutcome::ManagedIcebergCatalog(_)
+                | SourceOutcome::PaimonDropEmpty(_)
                 | SourceOutcome::PaimonAddColumn(_)
                 | SourceOutcome::PaimonCreate(_)
         ) {
@@ -3581,6 +3591,11 @@ impl SourceAuthorityReceipt {
                 p.push(28);
                 o.append(&mut p)?;
             }
+            SourceOutcome::PaimonDropEmpty(d) => {
+                p.push(107);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
             SourceOutcome::PaimonAddColumn(d) => {
                 p.push(36);
                 crate::source::session::require_hash(&d)?;
@@ -3903,6 +3918,7 @@ impl SourceAuthorityReceipt {
             33 => SourceOutcome::Stream(crate::source::stream::Outcome::read(&mut r)?),
             41 => SourceOutcome::StageImport(hash(&mut r)?),
             28 => SourceOutcome::Cdc(crate::source::cdc::Outcome::read(&mut r)?),
+            107 => SourceOutcome::PaimonDropEmpty(hash(&mut r)?),
             36 => SourceOutcome::PaimonAddColumn(hash(&mut r)?),
             32 => SourceOutcome::PaimonCreate(hash(&mut r)?),
             27 => SourceOutcome::Privilege(crate::source::acl::privilege::PrivilegeOutcome::read(

@@ -602,6 +602,9 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             }
             scheduled.ifPresent(MetaScheduledMaterializationRun::requireHolder);
             var evidence=MetaEmptyMaterializationEvidence.require(state);
+            var definition = scheduled.map(run -> run.requireOriginalFullPlan(intent))
+                    .orElseGet(() -> CoordinatorMetaSqlSessionAdmission.requireMaterializationFullPlan(session.orElseThrow(), intent));
+            definition.require(intent, task);
             var selected=evidence.selection();
             selected.recheckOriginal(state.connectorAuthority());
             var input=selected.original();

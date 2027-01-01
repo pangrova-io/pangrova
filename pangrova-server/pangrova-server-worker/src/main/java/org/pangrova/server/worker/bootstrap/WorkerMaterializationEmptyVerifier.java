@@ -44,9 +44,17 @@ record WorkerMaterializationEmptyVerifier(WorkerCatalogRuntime catalogs) impleme
                         },()->Duration.ofNanos(workflow.remainingNanos()),cancellation,guard);
                 var codecs=ServiceLoader.load(ManagedIcebergDeclaration.class).stream().limit(2).toList();
                 if(codecs.size()!=1)throw denied();
-                var sdk=codecs.get(0).get().publication(original.uuid(),original.root(),new MetadataObject(receipt,bytes),
-                        Optional.empty());
-                if(sdk.snapshot().isPresent()||sdk.sequence()!=0||!sdk.fields().equals(original.fields()))throw denied();
+                var sdk = codecs.get(0).get();
+                var metadata = new MetadataObject(receipt, bytes);
+                String[] source = selected.source().split("[.]", -1);
+                if (source.length != 3) throw denied();
+                var declaration = sdk.bindEmptyDeclaration(
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName(source[1], source[2]),
+                        original.uuid(), original.root(), original.fields(), metadata);
+                if (declaration.snapshotId().isPresent() || declaration.statistics().sourceWorkUnits() != 0
+                        || declaration.statistics().rowCount() != 0 || declaration.statistics().dataSize() != 0) throw denied();
+                var shape = org.pangrova.protocol.catalog.MaterializationFullPlan.inspect(task);
+                shape.require(declaration.declaration().requireExactDeclaration(), shape.result());
             }finally{cancellation.shutdownNow();}
         }
         guard.run();

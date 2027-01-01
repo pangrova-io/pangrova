@@ -5,7 +5,11 @@ use super::*;
 use meta_protocol::{
     command::InstantValue,
     execution::owner::LeadershipPurpose,
-    managed::iceberg::{IcebergWritePermit, ManagedIcebergCatalogIntent},
+    managed::iceberg::{
+        ColumnTags, IcebergInputProvenance, IcebergInputRequest, IcebergReadPurpose,
+        IcebergWritePermit, ManagedIcebergCatalogIntent,
+    },
+    source::acl::ReadColumn,
     source::stream::{
         self,
         checkpoint::{self, Enrollment, WatermarkPolicy},
@@ -41,13 +45,14 @@ pub(super) fn plan(
     {
         return Err(PlanError::Denied);
     }
+    let writer = permit.selection(intent).map_err(|_| PlanError::Denied)?;
     let Some(window) = crate::source::journal::cdc::active(
         selected,
         &permit.owner.execution_id,
         &intent.tenant,
         &intent.principal,
         cmd.observed_at,
-        None,
+        Some(&writer),
     )?
     else {
         return Err(PlanError::Denied);
@@ -70,11 +75,47 @@ pub(super) fn plan(
     {
         return Err(PlanError::Denied);
     }
-    let target = permit
-        .selection(intent)
-        .map_err(|_| PlanError::Denied)?
-        .scope
-        .target;
+    // Column tags can change without advancing the metadata head or the ACL
+    // revision. Reopen the exact signed parent in the same cut as the catalog
+    // CAS and offset update, even when the rule roster is empty.
+    let target = writer.scope.target;
+    let request = IcebergInputRequest {
+        tenant: target.tenant.clone(),
+        principal: writer.scope.principal,
+        authorization_revision: writer.scope.authorization_revision,
+        catalog: target.catalog.clone(),
+        catalog_incarnation: target.catalog_incarnation,
+        catalog_revision: writer.scope.catalog_revision,
+        schema: target.schema.clone(),
+        table: target.table.clone(),
+        table_uuid: Some(target.table_uuid),
+        snapshot: None,
+        purpose: IcebergReadPurpose::Write,
+    };
+    request.validate().map_err(|_| PlanError::Denied)?;
+    let Some(input) = crate::source::read::select_iceberg_input(
+        selected,
+        &request,
+        cmd.observed_at,
+        window.until.min(cmd.absolute_deadline),
+        true,
+    )? else {
+        return Err(PlanError::Denied);
+    };
+    if selected.exhausted
+        || input.valid_through <= cmd.observed_at
+        || input.snapshot.head_revision != writer.expected_head_revision
+        || input.snapshot.snapshot_id == 0
+        || input.provenance != IcebergInputProvenance::SignedMetadata
+        || input.policy.members.is_empty()
+        || !unrestricted(
+            &input.table.column_tags,
+            input.policy.row_filter.as_deref(),
+            &input.policy.columns,
+        )
+    {
+        return Err(PlanError::Denied);
+    }
     let table = meta_protocol::source::acl::TableIdentity {
         tenant: target.tenant,
         catalog: target.catalog,
@@ -94,6 +135,13 @@ pub(super) fn plan(
         Publication::Iceberg,
         revision,
     )
+}
+
+fn unrestricted(tags: &ColumnTags, filter: Option<&str>, columns: &[ReadColumn]) -> bool {
+    !tags.requires_mask()
+        && filter.is_none()
+        && !columns.is_empty()
+        && columns.iter().all(|column| column.readable && column.mask.is_none())
 }
 
 /// The format owner supplies an already verified publication and held leadership.
@@ -345,6 +393,35 @@ mod tests {
             epoch_second: second,
             nano: 0,
         }
+    }
+    #[test]
+    fn iceberg_cdc_rechecks_current_column_policy_even_when_the_head_is_unchanged() {
+        use meta_protocol::managed::iceberg::ColumnTagChange;
+        let mut columns = [ReadColumn {
+            field_id: 1,
+            name: "email".into(),
+            readable: true,
+            mask: None,
+        }];
+        let tags = ColumnTags::default();
+        let change = ColumnTagChange {
+            authorization_revision: 3,
+            expected_tag_revision: tags.revision,
+            field_id: 1,
+            column: "email".into(),
+            key: "pii_type".into(),
+            value: Some("PII_EMAIL".into()),
+        };
+        assert!(unrestricted(&tags, None, &columns));
+        let protected = tags.changed(&change).unwrap();
+        assert!(!unrestricted(&protected, None, &columns));
+        assert!(!unrestricted(&tags, Some("id > 7"), &columns));
+        assert!(!unrestricted(&tags, None, &[]));
+        columns[0].mask = Some("NULL".into());
+        assert!(!unrestricted(&tags, None, &columns));
+        columns[0].mask = None;
+        columns[0].readable = false;
+        assert!(!unrestricted(&tags, None, &columns));
     }
     fn sample() -> (Enrollment, Selection) {
         let initial = Enrollment {

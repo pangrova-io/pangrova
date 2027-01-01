@@ -11,7 +11,7 @@ mod transition;
 
 pub(crate) use apply::stage;
 pub use selection::{compaction_successor, read_window};
-pub(crate) use selection::{execution_drained, execution_windows};
+pub(crate) use selection::{execution_drained, execution_unissued, execution_windows};
 
 // Invalid selected state aborts apply. A rejected operation returns a typed result.
 type Plan<T> = io::Result<Result<T, TaskWindowRejection>>;

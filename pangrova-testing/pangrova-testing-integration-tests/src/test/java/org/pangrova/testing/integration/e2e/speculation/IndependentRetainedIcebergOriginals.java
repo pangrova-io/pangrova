@@ -17,9 +17,6 @@ import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteParent;
 import org.pangrova.server.bootstrap.IcebergMembershipArchiveReader;
-import org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings;
-import org.pangrova.config.PangrovaConfiguration;
-import org.pangrova.config.YamlConfigLoader;
 
 /** Keyed original observations from the independent process and its separately provisioned proof reader. */
 final class IndependentRetainedIcebergOriginals {
@@ -71,10 +68,7 @@ final class IndependentRetainedIcebergOriginals {
             var evidence=origin.nativeEvidence().orElseThrow();
             // The observer's own deployment configuration, never the data writer, business OSS fixture,
             // source-frame or query journal credentials. Namespace/provider/scope must match the signed cut.
-            var config=System.getProperty("pangrova.e2e.iceberg.native-proof-reader-config");
-            if(config==null||config.isBlank())throw new IllegalStateException("Original independent native proof reader is not provisioned");
-            var cfg=PangrovaConfiguration.fromYaml(YamlConfigLoader.load(java.nio.file.Path.of(config)));
-            var route=MetaPrivateObjectRouteSettings.read(cfg,MetaPrivateObjectRouteSettings.Purpose.NATIVE_PROOF_READER);
+            var route=NativeProofReaderFixture.configured().location();
             var flow=MetaCallDeadline.start(origin.expiresAt(),Duration.ofSeconds(5));
             Runnable recheck=()->{try{
                 var renewed=a.meta().retainedIcebergOriginal(a.coordinator(),d,SCHEMA,TABLE,id,head,snapshot);

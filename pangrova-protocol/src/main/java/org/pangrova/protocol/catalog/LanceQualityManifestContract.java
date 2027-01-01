@@ -12,6 +12,7 @@ public final class LanceQualityManifestContract {
     public static LanceQualityPin require(DatasetScanPartitionsRequest q,boolean signed){
         if(q.hasProtectedManifestInput() || q.hasOrdinaryScalarManifest() || !q.hasQualityManifest())throw new IllegalArgumentException("Missing exact borrowed quality manifestation");
         var s=q.getQualityManifest();var pin=LanceQualityPin.decode(s.getOriginalQualityPin());
+        LanceQualityTaskContract.requirePartitionBudget(pin, q.getPageSize());
         LancePrivateManifestPage.request(q,signed,true,pin.version(),pin.fingerprint(),pin.manifest(),s.getUnknownFields(),
                 s.getOriginalChildId(),s.getOriginalParentAcceptanceSha256(),s.getCoordinatorApproval(),s.getManifestDocument());
         return pin;

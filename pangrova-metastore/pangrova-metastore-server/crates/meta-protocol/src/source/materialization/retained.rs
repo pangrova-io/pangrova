@@ -197,6 +197,11 @@ impl RetainedSourceUse {
         match (&self.logical, source) {
             (None, MaterializationSource::Iceberg(original)) => {
                 self.source == *original && refresh.source_heads.as_slice() == [self.head_revision]
+                    && refresh.first_snapshot.as_ref().is_none_or(|first| {
+                        self.head_revision == 2 && self.snapshot == Some(first.target_snapshot)
+                            && self.head_sha256 == first.target_head_sha256
+                            && matches!(self.proof, OriginalSourceProof::Native { .. })
+                    })
             }
             (Some(logical), MaterializationSource::Logical(original)) => {
                 logical.original == *original

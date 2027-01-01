@@ -339,6 +339,11 @@ pub enum ManagedIcebergCatalogQuery {
         pin: [u8; 32],
         purpose: PaimonSchemaPurpose,
     },
+    PaimonDrop {
+        namespace: String,
+        table: String,
+        authorization_revision: u64,
+    },
     PaimonSchema {
         namespace: String,
         table: String,

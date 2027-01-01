@@ -261,6 +261,7 @@ final class MetaScheduledMaterializationRun implements ScheduledMaterializationR
         requireHolder();
         var event = Objects.requireNonNull(accepted, "Missing original scheduled refresh acceptance");
         if (intent.bootstrapCreateSha256().isPresent() || intent.dependency().isPresent() && intent.interval().isPresent()
+                || intent.firstSnapshot().filter(first -> !first.baseGeneration().equals(origin().generation())).isPresent()
                 || intent.modeChange().isPresent() || !intent.owner().equals(event.initial().owner())
                 || !intent.acceptanceSha256().equals(event.initial().acceptanceSha256())
                 || !intent.scope().tenant().equals(due.tenant()) || !intent.scope().principal().equals(due.principal())

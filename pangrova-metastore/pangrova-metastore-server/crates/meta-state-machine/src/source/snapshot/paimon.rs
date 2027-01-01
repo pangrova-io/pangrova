@@ -4,7 +4,7 @@
 use super::{err, SourceCell, SourceRelativeValue, SourceSnapshotContext};
 use meta_protocol::{
     managed::format::{ManagedFormat, NativeNameIndex},
-    source::{paimon::PaimonCell, publication::source_head_identity_key},
+    source::paimon::{self, PaimonCell},
 };
 use std::io;
 
@@ -32,7 +32,7 @@ impl SourceSnapshotContext<'_, '_> {
     pub(super) fn check_paimon_reader(&mut self, at: u64, cell: &meta_protocol::source::paimon::reader::Cell) -> io::Result<()> {
         use meta_protocol::{
             journal::{acceptance::{query_acceptance_key, QueryJournalRecord}, provider::MAX_JOURNAL_EVENT_BYTES},
-            source::paimon::{publication as native, reader::Cell},
+            source::paimon::reader::Cell,
             state::{authoritative_anchor_key, AnchorState},
         };
         let (pin, peer) = match cell {
@@ -140,34 +140,64 @@ impl SourceSnapshotContext<'_, '_> {
     pub(super) fn check_paimon(&mut self, at: u64, cell: &PaimonCell) -> io::Result<()> {
         match cell {
             PaimonCell::Declaration(d) => {
-                let identity = d.identity();
-                self.managed_identity(&identity, ManagedFormat::Paimon)?;
                 let schema = self.paimon_peer(at, d.schema_key(self.generation).map_err(err)?)?;
-                if !matches!(schema.as_ref(),PaimonCell::Schema(peer,_,_) if peer==d) {
+                if !matches!(schema.as_ref(), PaimonCell::Schema(peer, _, _) if peer == d) {
                     return Err(err("Paimon schema differs from declaration"));
                 }
+            }
+            PaimonCell::Schema(d, _, _) => {
+                let identity = d.identity();
+                self.managed_identity(&identity, ManagedFormat::Paimon)?;
                 for i in NativeNameIndex::for_head(&identity, ManagedFormat::Paimon).map_err(err)? {
                     let want = PaimonCell::Reservation(i);
                     if *self.paimon_peer(at, want.key(self.generation).map_err(err)?)? != want {
                         return Err(err("Paimon reservation differs from declaration"));
                     }
                 }
-            }
-            PaimonCell::Schema(d, _, _) => {
-                if *self.paimon_peer(at, d.name_key(self.generation).map_err(err)?)?
+                let key = paimon::retirement::retired_key(self.generation, d.uuid).map_err(err)?;
+                if let Some(row) = self.optional_record(key)? {
+                    if row.revision <= at || !matches!(row.value,
+                        SourceRelativeValue::Source(SourceCell::Paimon(peer))
+                            if matches!(peer.as_ref(), PaimonCell::Retired(original, _) if original == d))
+                    {
+                        return Err(err("Paimon schema differs from its retired declaration"));
+                    }
+                } else if *self.paimon_peer(at, d.name_key(self.generation).map_err(err)?)?
                     != PaimonCell::Declaration(d.clone())
                 {
                     return Err(err("Paimon schema has no matching declaration"));
                 }
             }
             PaimonCell::Reservation(index) => {
-                let i = &index.identity;
-                let key =
-                    source_head_identity_key(self.generation, &i.table, &i.deployment_incarnation)
-                        .map_err(err)?;
+                let key = paimon::schema_key(self.generation, index.identity.table_uuid).map_err(err)?;
                 let peer = self.paimon_peer(at, key)?;
-                if !matches!(peer.as_ref(),PaimonCell::Declaration(d) if &d.identity()==i) {
-                    return Err(err("Paimon reservation has no matching declaration"));
+                if !matches!(peer.as_ref(), PaimonCell::Schema(d, _, _) if d.identity() == index.identity) {
+                    return Err(err("Paimon reservation has no matching schema"));
+                }
+            }
+            PaimonCell::Retired(d, schema_revision) => {
+                let original = self.optional_record(d.schema_key(self.generation).map_err(err)?)?
+                    .ok_or_else(|| err("retired Paimon declaration lost its schema"))?;
+                if original.revision >= at || !matches!(original.value,
+                    SourceRelativeValue::Source(SourceCell::Paimon(peer))
+                        if matches!(peer.as_ref(), PaimonCell::Schema(bound, _, _) if bound == d))
+                {
+                    return Err(err("retired Paimon identity differs from its original schema"));
+                }
+                let evolution = self.optional_record(paimon::evolution_key(self.generation, d.uuid).map_err(err)?)?;
+                if *schema_revision >= at
+                    || evolution.map_or(original.revision, |row| row.revision) != *schema_revision
+                    || self.optional_record(paimon::publication::head_key(self.generation, &d.uuid).map_err(err)?)?.is_some()
+                {
+                    return Err(err("retired Paimon schema was changed or published"));
+                }
+                if let Some(name) = self.optional_record(d.name_key(self.generation).map_err(err)?)? {
+                    if name.revision <= at || !matches!(name.value,
+                        SourceRelativeValue::Source(SourceCell::Paimon(peer))
+                            if matches!(peer.as_ref(), PaimonCell::Declaration(next) if next.uuid != d.uuid && next.root != d.root))
+                    {
+                        return Err(err("retired Paimon declaration is still bound"));
+                    }
                 }
             }
         }

@@ -35,10 +35,7 @@ public record LiveShuffleAuthority(Path certificate, Path clientRoot, Path trust
         return Files.writeString(trustFile, Files.readString(root) + "\n" + Files.readString(clientRoot));
     }
 
-    void serve(int port, MetaRoute custody, MetaRoute execution, long enrollment, LiveShuffleJournal journal,
-            ExecutionOwnerClient owner,
-            ExecutionOwnerClient standby)
-            throws IOException {
+    void writeDeployment(int port, MetaRoute custody, MetaRoute execution, long enrollment) throws IOException {
         replies.writeInt(port);
         replies.writeUTF(new String(custody.clusterIncarnation(), StandardCharsets.UTF_8));
         replies.writeUTF(new String(custody.groupId(), StandardCharsets.UTF_8));
@@ -46,6 +43,13 @@ public record LiveShuffleAuthority(Path certificate, Path clientRoot, Path trust
         writeRoute(execution);
         replies.writeLong(enrollment);
         replies.flush();
+    }
+
+    void serve(int port, MetaRoute custody, MetaRoute execution, long enrollment, LiveShuffleJournal journal,
+            ExecutionOwnerClient owner,
+            ExecutionOwnerClient standby)
+            throws IOException {
+        writeDeployment(port, custody, execution, enrollment);
         var commands = new DataInputStream(System.in);
         while (true) {
             int operation = commands.read();

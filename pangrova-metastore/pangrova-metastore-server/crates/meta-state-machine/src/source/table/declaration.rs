@@ -219,6 +219,19 @@ fn authorized_at(
     Ok(Some(value))
 }
 
+pub(in crate::source) fn drop_scope(catalog: &CatalogDescriptor, tenant: &str) -> bool {
+    use meta_protocol::{
+        managed::format::ManagedNativeAuthority,
+        source::catalog::{CatalogState, CatalogType, DeploymentUse},
+    };
+    catalog.provider == "paimon"
+        && matches!(&catalog.native_format_owner, Some(ManagedNativeAuthority::InternalMetaManaged { .. }))
+        && catalog.catalog_type == CatalogType::Connector
+        && catalog.deployment_use == DeploymentUse::Serving
+        && catalog.state == CatalogState::Active
+        && (catalog.allowed_tenants.is_empty() || catalog.allowed_tenants.iter().any(|t| t == tenant))
+}
+
 pub(in crate::source) fn unpublished(
     selected: &mut Selected<'_, '_>,
     uuid: &[u8; 16],

@@ -226,6 +226,23 @@ pub(super) fn load_window(
     }))
 }
 
+/// A released task still has an immutable root. Even that evidence disqualifies
+/// an execution from the pre-dispatch rejection path.
+pub(crate) fn execution_unissued(
+    view: &ReadView<'_>,
+    generation: u64,
+    execution: &str,
+    capacity: crate::CommittedCapacity,
+) -> io::Result<bool> {
+    let (lo, hi) =
+        meta_protocol::task::window::execution_roots_range(generation, execution).map_err(err)?;
+    let mut roots = view
+        .state_cursor(StateFamily::State, ScanStart::Inclusive(&lo), Some(&hi))
+        .map_err(err)?;
+    let first = roots.next_page(1, capacity.page_bytes()).map_err(err)?;
+    Ok(first.records.is_empty() && !first.has_more)
+}
+
 /// A released root is positive evidence only together with its complete slot set.
 pub(crate) fn execution_drained(
     view: &ReadView<'_>,

@@ -9,6 +9,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
 import org.pangrova.testing.testkit.MetaFixtureProcess;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sts.StsClient;
 
@@ -31,6 +32,8 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import org.pangrova.testing.testkit.MetaShuffleAuthority;
 import java.util.concurrent.TimeUnit;
 
 import static org.awaitility.Awaitility.await;
@@ -48,12 +51,27 @@ final class ProcessMetaAuthority implements AutoCloseable {
     private final String frameScope;
     enum Role { QUERY, COMBINED, MAINTENANCE, WORKER }
 
-    record Features(boolean combined, boolean streams, boolean materializations, boolean generated) {
-        void write(DataOutputStream out) throws IOException {
+    record ShuffleIdentity(Path certificate, Path root) {}
+    record ShuffleDeployment(MetaShuffleAuthority.Deployment deployment, Path trust) {}
+
+    private final Optional<ShuffleDeployment> shuffle;
+    ShuffleDeployment shuffle() {
+        return shuffle.orElseThrow(() -> new IllegalStateException("No enrolled Shuffle service"));
+    }
+
+    record Features(boolean combined, boolean streams, boolean materializations, boolean generated,
+            Optional<ShuffleIdentity> shuffle) {
+        void write(DataOutputStream out, Path shuffleTrust) throws IOException {
             out.writeBoolean(combined);
             out.writeBoolean(streams);
             out.writeBoolean(materializations);
             out.writeBoolean(generated);
+            if (shuffle.isPresent()) {
+                var service = shuffle.orElseThrow();
+                out.writeUTF(service.certificate().toAbsolutePath().toString());
+                out.writeUTF(service.root().toAbsolutePath().toString());
+                out.writeUTF(shuffleTrust.toString());
+            }
         }
     }
 
@@ -86,14 +104,22 @@ final class ProcessMetaAuthority implements AutoCloseable {
                         journal.revisionScopeSha256(), journal.baseKey()));
                 if (principals.paimonFirstRead().isPresent()) args.add("paimon-first-read");
                 principals.indexRetirement().ifPresent(p->args.addAll(p.publicStartup()));
+                if (features.shuffle().isPresent()) args.add("shuffle-fleet");
                 started = MetaFixtureProcess.start(work, MAIN, args.toArray(String[]::new));
             }
             process = started;
             replies = new DataInputStream(process.getInputStream());
             commands = new DataOutputStream(process.getOutputStream());
-            features.write(commands);
+            var shuffleTrust = work.resolve("shuffle-trust.pem");
+            features.write(commands, shuffleTrust);
             principals.writeRoster(commands);
             commands.flush();
+            if (features.shuffle().isPresent()) {
+                response();
+                shuffle = Optional.of(new ShuffleDeployment(MetaShuffleAuthority.Deployment.read(replies), shuffleTrust));
+            } else {
+                shuffle = Optional.empty();
+            }
             if (principals.paimonFirstRead().isPresent()) {
                 principals.paimonFirstRead().orElseThrow().install(config, objects, replies, commands, process);
             }
@@ -1211,12 +1237,18 @@ final class ProcessMetaAuthority implements AutoCloseable {
         Process start(String settings) throws IOException;
     }
 
-    synchronized Process start(Role role, String name, Path ledger, Launch launch) throws IOException {
+    synchronized Process start(Role role, String name, Path ledger, TestTlsAuthority.Identity application,
+            Launch launch) throws IOException {
         boolean worker = role == Role.WORKER;
         var previous = latest(ledger);
         commands.write(1);
         commands.writeUTF(name);
         commands.writeUTF(role.name());
+        if (shuffle.isPresent()) {
+            // Private local fixture pipe only. The child uses the files of this exact application launch.
+            commands.writeUTF(application.certificateChain().toRealPath().toString());
+            commands.writeUTF(application.privateKey().toRealPath().toString());
+        }
         commands.flush();
         response();
         var config = new HashMap<String, String>();
@@ -1230,8 +1262,11 @@ final class ProcessMetaAuthority implements AutoCloseable {
         }
         var deployment = PangrovaConfiguration.fromYaml(config);
         String leaf;
+        MetaDeploymentSettings bound;
         if (worker) {
-            leaf = MetaDeploymentSettings.selectWorker(deployment).orElseThrow().leafSha256();
+            var selected = MetaDeploymentSettings.selectWorker(deployment).orElseThrow();
+            leaf = selected.leafSha256();
+            bound = selected.deployment();
         } else {
             var selected = MetaDeploymentSettings.selectCoordinator(deployment).orElseThrow();
             if (selected.catalogConfigProvider().isPresent() != (role == Role.QUERY)
@@ -1240,8 +1275,13 @@ final class ProcessMetaAuthority implements AutoCloseable {
                 throw new IOException("Unexpected Meta provider assignment for " + role);
             }
             leaf = selected.leafSha256();
+            bound = selected.deployment();
             config.putAll(routes);
             config.putAll(role == Role.QUERY ? catalogWrites : catalogReads);
+        }
+        if (shuffle.isPresent() && (!Files.isSameFile(bound.certificateChain(), application.certificateChain())
+                || !Files.isSameFile(bound.privateKey(), application.privateKey()))) {
+            throw new IOException("Fleet enrollment replaced this process's application identity");
         }
         var ready = Path.of(config.get("meta.client." + (worker ? "worker" : "coordinator")
                 + ".enrollment-ready-directory"));

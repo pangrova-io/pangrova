@@ -162,9 +162,16 @@ record MetaStreamCheckpoints(CoordinatorMetaRuntime runtime, Scope scope, Defini
     }
 
     /** The scheduled writer must prove its exact execution even when the current head is already newer. */
-    void acknowledgeOriginal(StreamState stream, MetaScheduledCdc.Grant grant,
-            CdcSourceCommitIdentity source, String fingerprint) {
-        require(stream);
+    void acknowledgeOriginal(MetaScheduledCdc.Grant grant, CdcSourceCommitIdentity source, String fingerprint) {
+        var origin = grant.origin();
+        if (!origin.checkpoint().equals(original.checkpoint()) || origin.streamEpoch() != original.epoch()
+                || !origin.definition().equals(original.digest()) || origin.term() != term
+                || origin.generation() != holder.getGeneration() || origin.token() != holder.getToken()
+                || origin.authorizationRevision() != scope.authorizationRevision()
+                || !grant.initial().subject().equals(new org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner(
+                        scope.tenant(), scope.principal()))) {
+            throw new SecurityException("CDC publication belongs to another stream or maintenance grant");
+        }
         var row = read();
         StreamCheckpointClient.requireTable(row.progress(), grant.tableUuid());
         var receipt = committed(row, fingerprint);

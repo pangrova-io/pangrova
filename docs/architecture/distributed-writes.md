@@ -586,52 +586,41 @@ matching fingerprint instead of re-attempting the commit, and a different intent
 id is not skipped by an older decision. If the quarantine decision cannot be persisted, the intent
 stays eligible and the next pass retries it; recovery still reports the intent as quarantined.
 
-The `COMBINED` and `MAINTENANCE` roles share the journal and connector commit
-context when CDC is enabled. `MAINTENANCE` stages admitted ranges with a local
-page sink.
-Its recovery acquires the exact execution anchor before consulting the catalog
-reconciler. Recovered offsets advance only while the PostgreSQL stream revision
-matches the running definition.
-
-Participant rollback now claims `PREPARED → ROLLING_BACK` before aborting staged
-files; otherwise a concurrent publisher could claim `COMMITTING` between the
-state read and file deletion. PostgreSQL tests exercise this interleaving.
-The JDBC intent stores every exact topic/partition start/end range in
-`offset_ranges`. The COMMITTED state transition exposes the entire checkpoint
-for recovery at once; source acknowledgement follows that durable transition.
-Checkpoint identities include starting offsets and topics, and reuse of an
-explicit batch identity with different ranges is rejected. Failed batches remain
-pending rather than polling past unpublished data. Recovery uses the recorded
-topics and committed next offsets, overriding stale startup offsets for those
-partitions. This does not resolve ambiguous external catalog publication.
-
-Migration V73 retains old representative columns as reconciliation evidence.
-Old active/committed records without complete source checkpoints cannot be safely
-reconstructed and explicitly block recovery until reconciled against actual
-source and catalog history. The migration never substitutes a stream ID for a topic.
-
 <span id="cdc-repair-contract-identity-implemented-execution-pending" />
 
 ### Worker CDC Publication and Recovery
 
 <!-- behaviour: streaming.cdc-offset-acknowledgement -->
 
-The durable write intent now binds tenant, stream ID, source ownership epoch, exact
-topic/partition offset ranges, target table UUID, base snapshot, and canonical output
-binding, and derives a distinct CDC contract fingerprint from that identity. Migration
-`V116__cdc_write_commit_identity.sql` persists the source identity with the journal and
-rejects later mutation. The Worker completion path accepts a CDC result only as a successful
-`WORKER_EXECUTED` report with `WORKER_TASK_COMPLETED` drain evidence and no Native task
-statistics; Native task reports keep their existing `NATIVE` contract. When a Coordinator
-hosts both streaming and query roles, the streaming scheduler selects the supervised Worker
-CDC runtime and disables the local Coordinator pipeline; leadership loss blocks publication
-and offset acknowledgement. The Worker runtime writes the exact bound task
-issuance under the current execution anchor before HTTP. That write verifies
-execution ownership atomically. The stream identity and maintenance epoch are
-checked separately. On failure, the Coordinator yields its anchor so the
-successor can reconcile any admitted attempt even if publication never began.
-Successful completion removes the task journal facts after each Worker owner
-has drained and publication and acknowledgement have finished. A reusable Worker
+When streaming and source frames are configured on a maintenance-capable
+Coordinator, the current maintenance leader discovers enrolled definitions
+through MetaServer. Each scheduled occurrence binds one partition range,
+the original creator and tenant, the stream epoch and definition, the stable
+target UUID, and the execution grant. `MetaCdcSink` selects the managed
+Iceberg append path or the event-table path. The target must independently
+authorize the operation. Other formats and mutation modes supported by
+individual connectors do not automatically qualify for scheduled dispatch.
+
+The Worker must return the original task result and drain proof. Publication
+advances the table and checkpoint together. The Coordinator matches the
+committed source range, query ID, fingerprint and target against the original
+history before submitting the terminal. A later checkpoint cannot substitute
+for the selected receipt. If the proof read fails, discovery can re-read it
+under the same grant. If the terminal response is lost, only the original
+terminal is looked up. Neither path resubmits the task or publication.
+
+A succeeding maintenance term may close a verified, unaccepted initial
+reservation after expiry. For a successful write, it requires the original
+commit, positive drain, Coordinator exit, and a verified or already committed
+terminal. It releases the matching tenant slot and expiry index in the same
+MetaServer operation and preserves the historical fence. Missing evidence
+leaves the execution unresolved. A committed pre-dispatch failure can release
+its slot only without a write, reserved write frames or even a released task
+window. External acknowledgements are separate.
+
+#### Connector and task capabilities
+
+A reusable Worker
 range ingestor seeks each admitted partition start, filters records to the exact intervals,
 decodes and stages each batch, and returns commit fragments without publishing the catalog
 or acknowledging source offsets. Empty polls probe exact source end offsets and only complete

@@ -3,6 +3,7 @@
 //! Only the native commit transaction can turn the reservation into a generation.
 pub(in crate::source) mod native;
 mod dependency_terminal;
+mod first_snapshot;
 pub(in crate::source) mod native_admit;
 use super::*;
 use meta_protocol::{
@@ -79,6 +80,12 @@ pub(super) fn authorize_seed(
     else {
         return Ok(None);
     };
+    if let Some(first) = &refresh.first_snapshot {
+        let Some(through) = auth.expires_at else { return Ok(None) };
+        if !first_snapshot::current(selected, refresh, first, route, now, through, provider)? {
+            return Ok(None);
+        }
+    }
     if refresh.interval.is_some()&&!super::interval_preparation::seed_authorized(refresh,selected,route,now,provider)?{
         return Ok(None)
     }

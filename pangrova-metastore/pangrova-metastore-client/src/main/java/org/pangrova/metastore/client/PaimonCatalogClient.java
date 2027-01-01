@@ -6,6 +6,7 @@ import io.grpc.Status;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.ManagedPaimonDropQuery;
 import org.pangrova.protocol.meta.v1.ManagedPaimonSchemaObservation;
 import org.pangrova.protocol.meta.v1.ManagedPaimonSchemaQuery;
 import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogRequest;
@@ -20,6 +21,7 @@ import org.pangrova.protocol.meta.v1.SourceIntentKind;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
@@ -514,6 +516,64 @@ public final class PaimonCatalogClient {
             MetaCallDeadline workflow) {
         org.pangrova.common.connector.SnapshotPinTags.requireTrainingDatasetOwnerId(owner);
         return PaimonPublicationReader.read(channel, route, schema, true, null, owner, deadline, workflow);
+    }
+
+    /** Authorized absence is distinct from an unavailable, published or foreign table. */
+    public Optional<PaimonTableRetirement> selectDrop(SourceCatalogIntentCodec.DdlOwner owner, String acceptance,
+            String tenant, String actor, String catalog, String incarnation, long catalogRevision,
+            String schema, String table, long authorizationRevision, Instant deadline, MetaCallDeadline workflow) {
+        if (!certificate.equals(owner.coordinatorCertificate())) throw Status.PERMISSION_DENIED.asRuntimeException();
+        workflow.limit(deadline);
+        var selector = ManagedPaimonDropQuery.newBuilder().setNamespace(schema).setTable(table)
+                .setAuthorizationRevision(authorizationRevision);
+        var request = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
+                .setTenant(tenant).setPrincipal(actor).setCatalog(catalog)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setPaimonDrop(selector).build();
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadManagedIcebergCatalogMethod(),
+                ReadManagedIcebergCatalogResponse.parser(), MAX_FRAME);
+        var response = MetaClient.unary(channel, method, request, MAX_FRAME, workflow);
+        if (response.hasUnavailable()) {
+            if (response.getUnavailable().getReason() == Reason.PERMISSION_DENIED) {
+                throw new SecurityException("Paimon DROP is not authorized");
+            }
+            throw new IllegalStateException("Paimon unpublished identity unavailable");
+        }
+        var expires = ManagedCatalogObservation.requirePaimonDrop(route, response, catalog, incarnation,
+                catalogRevision, deadline);
+        workflow.limit(expires);
+        var value = response.getObservation();
+        if (!value.getPresent()) return Optional.empty();
+        var row = value.getPaimonDrop();
+        if (!schema.equals(row.getNamespace()) || !table.equals(row.getTable())
+                || row.getTableUuid().size() != 2 * Long.BYTES || authorizationRevision != row.getAuthorizationRevision()
+                || row.getSchemaRevision() <= 0
+                || Long.compareUnsigned(row.getSchemaRevision(), value.getApplied().getIndex()) > 0) {
+            throw invalid("Paimon DROP observation differs from the selected table");
+        }
+        var id = row.getTableUuid().asReadOnlyByteBuffer();
+        return Optional.of(new PaimonTableRetirement(owner, acceptance, tenant, actor, authorizationRevision,
+                catalog, schema, table, incarnation, catalogRevision, new UUID(id.getLong(), id.getLong()),
+                SourceAuthorityChecks.digest(row.getDeclarationSha256()), row.getSchemaRevision(), expires));
+    }
+
+    /** Commit the original name removal once. An unknown response may only resolve that original. */
+    public long dropEmpty(PaimonTableRetirement intent, MetaCallDeadline workflow) {
+        if (!certificate.equals(intent.owner().coordinatorCertificate())) throw Status.PERMISSION_DENIED.asRuntimeException();
+        workflow.limit(intent.deadline());
+        var request = intent.request(route);
+        try {
+            var row = SourceMutation.submit(channel, request, intent.deadline(), workflow, MAX_FRAME);
+            SourceAuthorityChecks.requireReceipt(request, row);
+            if (!row.hasPaimonDropEmptySha256() || !SourceAuthorityChecks.digestMatches(
+                    intent.statementSha256(), row.getPaimonDropEmptySha256())
+                    || row.getAppliedRevision() <= intent.schemaRevision()) {
+                throw invalid("Paimon receipt does not bind the original DROP");
+            }
+            return row.getAppliedRevision();
+        } catch (SourceMutation.Declined declined) {
+            if (declined.reason() == Reason.CONFLICT) throw new Conflict(declined);
+            throw declined;
+        }
     }
 
     public record AddColumn(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,

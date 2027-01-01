@@ -36,6 +36,7 @@ pub struct Refresh {
     pub interval:Option<Interval>,
     pub dependency:Option<DependencySeedBinding>,
     pub mode_change:Option<ModeChangeBinding>,
+    pub first_snapshot: Option<FirstSnapshot>,
 }
 
 pub fn refresh_key(g: u64, execution: &str) -> Result<Vec<u8>, CodecError> {
@@ -147,7 +148,7 @@ impl Refresh {
             request: self.request.clone(),
             definition_sha256: self.definition_sha256,
             bootstrap_create_sha256: self.bootstrap_create_sha256,
-            interval:self.interval.clone(),dependency:self.dependency.clone(),mode_change:self.mode_change.clone(),
+            interval:self.interval.clone(),dependency:self.dependency.clone(),mode_change:self.mode_change.clone(),first_snapshot:self.first_snapshot.clone(),
             source_heads: self.source_heads.clone(),
             prepared: self.prepared.clone(),
             target: crate::object::ImmutableObjectTarget {
@@ -200,13 +201,18 @@ impl Refresh {
         append_bootstrap(p, &self.request, self.bootstrap_create_sha256)?;
         interval::append_interval(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref())?;
         dependency_reader::append_seed(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref())?;
-        mode_change::append_binding(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref(),self.mode_change.as_ref())
+        mode_change::append_binding(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref(),self.mode_change.as_ref())?;
+        if let Some(first) = &self.first_snapshot {
+            first.append(p, &self.request, &self.source_heads, self.bootstrap_create_sha256.is_none()
+                && self.interval.is_none() && self.dependency.is_none() && self.mode_change.is_none())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let request = Request::read(r)?;
         let definition_sha256 = hash(r)?;
-        let source_heads = (0..request.identity.sources.len())
+        let source_heads: Vec<u64> = (0..request.identity.sources.len())
             .map(|_| r.u64())
             .collect::<Result<_, _>>()?;
         let prepared = Box::new(ManagedIcebergTable::read(r)?);
@@ -215,13 +221,15 @@ impl Refresh {
         let interval=interval::read_interval(r,&request,bootstrap_create_sha256)?;
         let dependency=dependency_reader::read_seed(r,&request,bootstrap_create_sha256,interval.as_ref())?;
         let mode_change=mode_change::read_binding(r,&request,bootstrap_create_sha256,interval.as_ref(),dependency.as_ref())?;
+        let first_snapshot = FirstSnapshot::read(r, &request, &source_heads, bootstrap_create_sha256.is_none()
+            && interval.is_none() && dependency.is_none() && mode_change.is_none())?;
         Ok(Self {
             request,
             definition_sha256,
             source_heads,
             prepared,
             metadata,
-            bootstrap_create_sha256,interval,dependency,mode_change,
+            bootstrap_create_sha256,interval,dependency,mode_change,first_snapshot,
         })
     }
 
@@ -431,7 +439,7 @@ mod tests {
     fn refresh() -> Refresh {
         Refresh {
             bootstrap_create_sha256: None,
-            mode_change:None,
+            mode_change:None,first_snapshot:None,
             interval:None,dependency:None,
             request: Request {
                 owner: DdlExecutionOwner {
@@ -500,6 +508,58 @@ mod tests {
             source_heads: vec![7],
         }
     }
+    #[test]
+    fn first_positive_snapshot_requires_one_native_input_and_the_retained_empty_parent() {
+        use crate::object::transfer::OriginalAction;
+        let mut original = refresh();
+        original.source_heads = vec![2];
+        original.request.epoch = 2;
+        let full = original.operation_id().unwrap();
+        let now = InstantValue { epoch_second: 110, nano: 0 };
+        for kind in [IntervalKind::AffectedKey, IntervalKind::Cdc] {
+            let mut next = original.clone();
+            next.first_snapshot = Some(FirstSnapshot {
+                kind,
+                base_generation: uuid(7, 9),
+                before_retained_use_sha256: [0x53; 32],
+                target_snapshot: 73,
+                target_head_sha256: [0x54; 32],
+            });
+            assert_ne!(full, next.operation_id().unwrap());
+            let mut bytes = Vec::new();
+            next.append(&mut bytes).unwrap();
+            let mut expected = vec![0x74, kind as u8];
+            expected.extend(7u64.to_be_bytes());
+            expected.extend(9u64.to_be_bytes());
+            expected.extend([0x53; 32]);
+            expected.extend(73u64.to_be_bytes());
+            expected.extend([0x54; 32]);
+            assert!(bytes.ends_with(&expected));
+            let mut cursor = Cursor::new(&bytes);
+            assert_eq!(Refresh::read(&mut cursor).unwrap(), next);
+            cursor.finish().unwrap();
+            let intent = SeedIntent { seed: next.seed(), action: OriginalAction::Reserve };
+            assert_ne!(intent.statement_sha256().unwrap(), original.seed().statement_sha256().unwrap());
+            let mut encoded = Vec::new();
+            intent.append(&mut encoded).unwrap();
+            let mut cursor = Cursor::new(&encoded);
+            assert_eq!(SeedIntent::read(&mut cursor).unwrap(), intent);
+            cursor.finish().unwrap();
+            assert_eq!(Attempt::selected_origin(&next, now, None, None).fact.kind, history::RefreshKind::Full);
+            let mut stale = next.clone();
+            stale.source_heads = vec![3];
+            assert!(stale.operation_id().is_err());
+            let mut wrong = next.clone();
+            wrong.first_snapshot.as_mut().unwrap().kind = IntervalKind::AppendOnly;
+            assert!(wrong.operation_id().is_err());
+            let mut changed = next.clone();
+            changed.first_snapshot.as_mut().unwrap().before_retained_use_sha256 = [0x43; 32];
+            assert_ne!(changed.operation_id().unwrap(), next.operation_id().unwrap());
+            next.first_snapshot.as_mut().unwrap().target_snapshot = 0;
+            assert!(next.operation_id().is_err());
+        }
+    }
+
     #[test]
     fn first_generation_keeps_the_original_create_subject_without_reusing_seed_hash() {
         let mut generation = refresh();

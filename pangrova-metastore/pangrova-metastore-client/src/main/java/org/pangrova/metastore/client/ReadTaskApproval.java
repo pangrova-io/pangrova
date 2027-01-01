@@ -258,6 +258,15 @@ public final class ReadTaskApproval {
             TaskRequest task, MaterializationDefinitionClient.Intent intent, String outputSha256,
             String authorizationSha256) {
         boolean nativeInput=input.nativeEvidence().isPresent();
+        if (intent.firstSnapshot().isPresent()) {
+            var first = intent.firstSnapshot().orElseThrow();
+            if (!nativeInput || input.snapshot().headRevision() != 2
+                    || input.snapshot().snapshotId() != first.targetSnapshot()
+                    || !input.snapshot().headSha256().equals(first.targetHeadSha256())
+                    || org.pangrova.protocol.catalog.MaterializationFullPlan.inspect(task).result().grouped().isEmpty()) {
+                throw new SecurityException("Changed original first snapshot aggregate");
+            }
+        }
         var prefix=nativeInput ? org.pangrova.protocol.catalog.MaterializationTaskContract.nativePrefix(task)
                 : org.pangrova.protocol.catalog.MaterializationTaskContract.prefix(task);
         if (!(intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh)

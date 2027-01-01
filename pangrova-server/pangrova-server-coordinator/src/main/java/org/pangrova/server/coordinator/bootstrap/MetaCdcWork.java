@@ -69,15 +69,15 @@ record MetaCdcWork(MetaScheduledCdc scheduled, MetaManagedInsert deployment, Met
                 }, completions, prepared -> {
                     current(checkpoints, selected, currentTerm).requireSelected(selected);
                     return target.publish(grant, prepared, quality, journal, issued.get());
-                }, (source, fingerprint) -> current(checkpoints, selected, currentTerm)
-                        .acknowledgeOriginal(stream, grant, source, fingerprint), TASK, MetaStreamCheckpoints.watermark(selected));
-                var intent = execution.execute(plan, target.plan(), stream, target.session(), snapshot,
+                }, (source, fingerprint) -> scheduled.committed(grant, fingerprint, () ->
+                        current(checkpoints, selected, currentTerm).acknowledgeOriginal(grant, source, fingerprint),
+                        currentTerm), TASK, MetaStreamCheckpoints.watermark(selected));
+                execution.execute(plan, target.plan(), stream, target.session(), snapshot,
                         grant.initial().timestampMillis(), owner.ownerId(), owner.ownerIncarnation(),
                         owner.fencingToken(), () -> {
                             currentTerm.run();
                             return SourceOffsets.observe(reader).inventory();
                         });
-                scheduled.committed(grant, intent.commitFingerprint());
             } catch (RuntimeException failure) {
                 if (issued.get() == null) {
                     try {

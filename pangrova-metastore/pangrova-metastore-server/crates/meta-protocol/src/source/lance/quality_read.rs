@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A borrowed quality child owns one immutable ordinary Lance version. It
+//! A borrowed quality child owns one immutable Lance version for scalar projections. It
 //! never inherits an ordinary SQL, protected-row, or original Blob read grant.
 use super::*;
 use crate::task::window::QualityReadStage;
@@ -178,7 +178,13 @@ impl Original {
         positive(self.head_revision)?;
         // Ordinary revisions are strictly positive. A zero discriminator preserves their
         // existing canonical bytes and digest while giving Blob its own root encoding.
-        if matches!(self.basis,Basis::Blob{..}){p.extend(0u64.to_be_bytes());}
+        if matches!(self.basis,Basis::Blob{..}){
+            if !(2..=65).contains(&self.head_revision) || self.rows==0
+                || self.manifest.provider!=crate::object::ObjectProvider::S3 {
+                return Err(CodecError::Inconsistent);
+            }
+            p.extend(0u64.to_be_bytes());
+        }
         p.extend(self.head_revision.to_be_bytes());
         if self.rows>i64::MAX as u64{return Err(CodecError::Bounds);}
         p.extend(self.rows.to_be_bytes());
@@ -268,5 +274,85 @@ impl Cell {
     }
     pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
         match r.u8()?{1=>Ok(Self::Owner(Pin::read(r)?)),2=>Ok(Self::Version(Pin::read(r)?)),_=>Err(CodecError::Kind)}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::{ImmutableObjectRef, ObjectProvider};
+
+    fn object(key: &str) -> ImmutableObjectRef {
+        ImmutableObjectRef {
+            provider: ObjectProvider::S3,
+            scope_sha256: [1; 32],
+            object_key: key.into(),
+            version_id: "original-version".into(),
+            size_bytes: 372,
+            content_sha256: [2; 32],
+        }
+    }
+
+    fn original(basis: Basis) -> Original {
+        Original {
+            head_revision: 2,
+            rows: 3,
+            declaration: [3; 32],
+            schema: [4; 32],
+            fingerprint: [5; 32],
+            manifest: object("immutable/pages/manifest"),
+            basis,
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Original, CodecError> {
+        let mut r = Cursor::new(bytes);
+        let original = Original::read(&mut r)?;
+        r.finish()?;
+        Ok(original)
+    }
+
+    #[test]
+    fn quality_original_preserves_ordinary_identity_and_requires_a_distinct_blob_closure() {
+        let transaction = object("immutable/pages/transaction");
+        let ordinary = original(Basis::Ordinary {
+            payload: [6; 32],
+            transaction: transaction.clone(),
+        });
+        let mut expected = 2u64.to_be_bytes().to_vec();
+        expected.extend(3u64.to_be_bytes());
+        for digest in 3u8..=6 {
+            expected.extend([digest; 32]);
+        }
+        ordinary.manifest.append(&mut expected, 8 * 1024 * 1024).unwrap();
+        transaction.append(&mut expected, 8 * 1024 * 1024).unwrap();
+        let mut bytes = Vec::new();
+        ordinary.append(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+        assert_eq!(decode(&bytes).unwrap(), ordinary);
+
+        let blob = original(Basis::Blob { commitment: [6; 32] });
+        bytes.clear();
+        blob.append(&mut bytes).unwrap();
+        assert_eq!(decode(&bytes).unwrap(), blob);
+        assert!(decode(&bytes[8..]).is_err());
+        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+        bytes[24 + 96..24 + 128].fill(0);
+        assert!(decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn quality_blob_cannot_exceed_verified_history_or_change_provider() {
+        let mut blob = original(Basis::Blob { commitment: [6; 32] });
+        blob.head_revision = 65;
+        blob.append(&mut Vec::new()).unwrap();
+        blob.head_revision = 66;
+        assert!(blob.append(&mut Vec::new()).is_err());
+        blob.head_revision = 2;
+        blob.rows = 0;
+        assert!(blob.append(&mut Vec::new()).is_err());
+        blob.rows = 1;
+        blob.manifest.provider = ObjectProvider::Oss;
+        assert!(blob.append(&mut Vec::new()).is_err());
     }
 }

@@ -5,6 +5,7 @@ pub use super::publication::source_head_prefix as table_prefix;
 pub mod logical_reader;
 pub mod mutation;
 pub mod publication;
+pub mod retirement;
 pub mod reader;
 pub mod quality_reader;
 use super::{
@@ -174,6 +175,7 @@ fn schema(p: &mut Vec<u8>, body: &[u8], digest: Hash) -> Result<(), CodecError> 
 pub enum PaimonCell {
     Declaration(Box<PaimonDeclaration>),
     Schema(Box<PaimonDeclaration>, Vec<u8>, PaimonReferenceRevision),
+    Retired(Box<PaimonDeclaration>, u64),
     Reservation(NativeNameIndex),
 }
 impl PaimonCell {
@@ -181,6 +183,7 @@ impl PaimonCell {
         match self {
             Self::Declaration(d) => d.name_key(g),
             Self::Schema(d, _, _) => d.schema_key(g),
+            Self::Retired(d, _) => retirement::retired_key(g, d.uuid),
             Self::Reservation(i) => native_name_index_key(g, i),
         }
     }
@@ -199,6 +202,13 @@ impl PaimonCell {
                 }
                 p.extend(reference.0);
                 schema(p, body, d.schema_sha256)
+            }
+            Self::Retired(d, schema_revision) => {
+                p.push(5);
+                d.append(p)?;
+                revision(*schema_revision)?;
+                p.extend(schema_revision.to_be_bytes());
+                Ok(())
             }
             Self::Reservation(i) => {
                 if i.format() != ManagedFormat::Paimon {
@@ -226,6 +236,7 @@ impl PaimonCell {
                     reference,
                 ))
             }
+            5 => Ok(Self::Retired(Box::new(PaimonDeclaration::read(r)?), r.u64()?)),
             3 => Ok(Self::Reservation(NativeNameIndex::read(r)?)),
             _ => Err(CodecError::Kind),
         }

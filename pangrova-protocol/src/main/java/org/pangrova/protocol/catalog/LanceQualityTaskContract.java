@@ -45,8 +45,12 @@ public final class LanceQualityTaskContract {
     public static boolean candidate(TaskRequest task){
         return task.getSplitsList().stream().anyMatch(s->!s.getFileDetail().getScanPartition().getLanceQualityPin().isEmpty());
     }
+    static void requirePartitionBudget(LanceQualityPin pin, int count) {
+        if (count < 1 || count > (pin.blob() ? 128 : 256)) throw invalid();
+    }
     public static java.util.List<DataSplit> requireRoster(TaskRequest task,int purpose,String expression){
         var all=ManagedReadPlan.requireEnvelope(task,256);var first=all.get(0);var initial=first.getFileDetail().getScanPartition();
+        requirePartitionBudget(LanceQualityPin.decode(initial.getLanceQualityPin()), all.size());
         long previous=-1;
         for(var s:all){
             requireSplitId(s);var f=s.getFileDetail().getScanPartition();

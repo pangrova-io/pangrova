@@ -62,7 +62,9 @@ record MetaMaterializationOriginalFullPlan(Intent intent,ConnectorTableMetadata 
                 ||!intent.scope().principal().equals(task.getSecurity().getPrincipal()))throw denied();
         var source=intent.sources().get(0).name();
         String name=String.join(".",source.catalog(),source.schema(),source.table());
-        if(task.getSplitsList().stream().anyMatch(split->!name.equals(split.getSourceId())))throw denied();
+        if (task.getSplitsCount() == 0
+                ? !name.equals(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.source(task))
+                : task.getSplitsList().stream().anyMatch(split -> !name.equals(split.getSourceId()))) throw denied();
         MaterializationFullPlan.inspect(task).require(original,expected);
     }
 

@@ -297,6 +297,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_PAIMON_PUBLICATION = 74;
   SOURCE_INTENT_KIND_PAIMON_CREATE = 55;
   SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN = 59;
+  SOURCE_INTENT_KIND_PAIMON_DROP_EMPTY = 110;
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
   SOURCE_INTENT_KIND_EMBEDDING = 58;
   SOURCE_INTENT_KIND_AI_MODEL = 108;
@@ -370,6 +371,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope paimon_publication = 55;
     IntentEnvelope paimon_create = 36;
     IntentEnvelope paimon_add_column = 40;
+    IntentEnvelope paimon_drop_empty = 90;
     IntentEnvelope privilege = 31;
     IntentEnvelope embedding = 39;
     IntentEnvelope ai_model = 88;
@@ -788,6 +790,7 @@ message SourceAuthorityMutationReceipt {
     bytes paimon_publication_sha256 = 57;
     SourcePaimonCreateOutcome paimon_create = 39;
     SourcePaimonAddColumnOutcome paimon_add_column = 43;
+    bytes paimon_drop_empty_sha256 = 93;
     SourcePrivilegeOutcome privilege = 34;
     SourceIndexOutcome index = 38;
     SourceEmbeddingOutcome embedding = 42;
@@ -1385,6 +1388,7 @@ message ReadManagedIcebergCatalogRequest {
     ManagedIcebergVisibleNamespaces visible_namespaces = 11;
     ManagedIcebergVisibleTables visible_tables = 12;
     ManagedPaimonSchemaQuery paimon_schema = 13;
+    ManagedPaimonDropQuery paimon_drop = 21;
     // Bounded private canonical slot page for the exact live journal owner.
     bytes ordinary_iceberg_append = 14;
     bytes ordinary_iceberg_preparation = 15;
@@ -1403,6 +1407,23 @@ message ManagedPaimonQueryReader {
   bytes canonical_intent = 1;
   uint64 pin_revision = 2;
   bytes pin_sha256 = 3;
+}
+
+// DROP selects only the original unpublished identity. No physical location,
+// schema, file access, or snapshot permission is returned to a DROP holder.
+message ManagedPaimonDropQuery {
+  string namespace = 1;
+  string table = 2;
+  uint64 authorization_revision = 3;
+}
+
+message ManagedPaimonDropObservation {
+  string namespace = 1;
+  string table = 2;
+  bytes table_uuid = 3;
+  bytes declaration_sha256 = 4;
+  uint64 schema_revision = 5;
+  uint64 authorization_revision = 6;
 }
 
 message ManagedPaimonSchemaQuery {
@@ -1576,6 +1597,7 @@ message ManagedIcebergCatalogObservation {
   ManagedIcebergNamespaceNames visible_namespaces = 11;
   ManagedIcebergTableNames visible_tables = 12;
   ManagedPaimonSchemaObservation paimon_schema = 13;
+  ManagedPaimonDropObservation paimon_drop = 21;
   // Original request commitment and exact immutable slot replies.
   optional bytes ordinary_iceberg_append = 14;
   optional bytes ordinary_iceberg_preparation = 15;

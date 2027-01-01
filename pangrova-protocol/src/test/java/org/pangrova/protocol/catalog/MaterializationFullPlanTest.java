@@ -103,12 +103,18 @@ class MaterializationFullPlanTest {
                                 MaterializationFullPlan.AggregateKind.SUM,"amount")))));
         var valid=groupedSumTask(true);
         MaterializationFullPlan.inspect(valid).require(source,expected);
+        var declaration = valid.toBuilder().clearSplits().build();
+        MaterializationFullPlan.inspect(declaration).require(source, expected);
+        MaterializationEmptyTaskContract.prefix(declaration);
+        assertThatThrownBy(() -> MaterializationTaskContract.nativePrefix(declaration)).isInstanceOf(IllegalArgumentException.class);
         MaterializationTaskContract.nativePrefix(valid);
         // Wrong typed output, wrong aggregate semantics or missing grouped shape fails closed.
         var wrongType=new ConnectorTableMetadata(new SchemaTableName("raw","events"),
                 List.of("region","amount"),
                 List.of(new ConnectorTableMetadata.Column("region",PangrovaType.VARCHAR),
                         new ConnectorTableMetadata.Column("amount",PangrovaType.INTEGER)),Map.of());
+        assertThatThrownBy(() -> MaterializationFullPlan.inspect(declaration).require(wrongType,expected))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(()->MaterializationFullPlan.inspect(valid).require(wrongType,expected))
                 .isInstanceOf(IllegalArgumentException.class);
         var changedOutput=new MaterializationFullPlan.Expected(expected.projection(),expected.predicate(),

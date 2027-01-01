@@ -77,7 +77,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private IndependentLocalProcesses catalogPublisher;
     private final ProcessStatusReportRelay reports;
     private final TestTlsAuthority tls;
-    private final TestTlsAuthority.Identity coordinatorIdentity;
+    private TestTlsAuthority.Identity coordinatorIdentity;
+    private final java.util.Set<String> launchedShuffleRoles = new java.util.HashSet<>();
+    private NativeProofReaderFixture nativeProofReader;
     private final TestTlsAuthority.Identity clientIdentity;
     private final Map<String, TestTlsAuthority.Identity> workerIdentities = new LinkedHashMap<>();
     private final Map<String, OwnedProcess> workers = new LinkedHashMap<>();
@@ -328,14 +330,19 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void startCoordinatorAndFirstWorker() throws Exception {
+        var shuffleIdentity = shuffleMode == ShuffleMode.REMOTE
+                ? Optional.of(ProcessRemoteShuffle.identity(tls)) : Optional.<TestTlsAuthority.Identity>empty();
         if (ownsSecurity) {
             security.start(workspace, stageStorage, new ProcessMetaAuthority.Features(
                     queryRole() == Role.COMBINED, cdcKafkaBootstrap != null,
                     materializationDefinitions || scheduledMaterializations,
-                    !functions.configForPlugin("ai-inference").isEmpty()));
+                    !functions.configForPlugin("ai-inference").isEmpty(),
+                    shuffleIdentity.map(service -> new ProcessMetaAuthority.ShuffleIdentity(
+                            service.certificateChain(), tls.root()))));
         }
         if (shuffleMode == ShuffleMode.REMOTE) {
-            remoteShuffle = ProcessRemoteShuffle.start(workspace, tls, availablePort(),
+            remoteShuffle = ProcessRemoteShuffle.start(workspace, shuffleIdentity.orElseThrow(), security.meta().shuffle(),
+                    availablePort(),
                     pairedShuffleServices ? availablePort() : 0,
                     javaExecutable, artifacts);
         }
@@ -1637,6 +1644,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     private void launchQueryCoordinator() throws Exception {
+        if (shuffleMode == ShuffleMode.REMOTE && !launchedShuffleRoles.add(coordinatorId())) {
+            coordinatorIdentity = tls.issueForMappedEndpoint(nodeName + "-coordinator-" + UUID.randomUUID(),
+                    ProcessRemoteShuffle.COORDINATOR_IDENTITY, InetAddress.getByName(COORDINATOR_HOST));
+        }
         String classpath = artifacts.coordinatorClasspath();
         String main = "org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain";
         if (coordinatorQualification != null) {
@@ -2529,6 +2540,18 @@ final class IndependentLocalProcesses implements AutoCloseable {
         enforceExternalOwnership = true;
     }
 
+    void startManagedShuffleSource(IndependentStageStorage storage) throws Exception {
+        if (shuffleMode != ShuffleMode.REMOTE || !ownsSecurity || coordinator != null || nativeProofReader != null) {
+            throw new IllegalStateException("Expected a fresh managed Remote Shuffle host");
+        }
+        nativeProofReader = NativeProofReaderFixture.configured();
+        configureStageStorage(storage);
+        enableOrdinaryWriteReceipts();
+        startCoordinatorAndFirstWorker();
+        ManagedDatasetCatalogFixture.declare(this, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
+        enrollManagedDatasetSource(storage, "spec_catalog");
+    }
+
     void createSourceCatalog() throws Exception {
         String location = warehouse.toString().replace("'", "''");
         String jdbc = hostJdbcUrl().replace("'", "''");
@@ -2550,6 +2573,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     private void startWorker(String id, AfterWorkerLaunch afterLaunch) throws Exception {
+        if (shuffleMode == ShuffleMode.REMOTE && !launchedShuffleRoles.add(id)) {
+            workerIdentities.put(id, tls.issue(id + "-" + UUID.randomUUID(), advertisedAddress, false));
+        }
         long after = System.nanoTime();
         Path spill = Files.createDirectories(workspace.resolve(id + "-spill"));
         Path shuffleSpill = Files.createDirectories(workspace.resolve(id + "-shuffle-spill"));
@@ -3555,8 +3581,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
             builder.environment().remove("OPENLINEAGE_API_KEY");
         }
         Path ledger = workspace.resolve(worker ? "admission-" + name : "coordinator-admission");
-        Process process = security.meta().start(host.role(), worker ? name : coordinatorId(), ledger, settings -> {
-            Files.writeString(config, roleConfiguration(host.yaml() + settings, plugins), StandardCharsets.UTF_8);
+        var application = worker ? workerIdentities.get(name) : coordinatorIdentity;
+        var reader = nativeProofReader != null && (worker || host.role() == Role.QUERY)
+                ? nativeProofReader.deployment() : "";
+        Process process = security.meta().start(host.role(), worker ? name : coordinatorId(), ledger, application, settings -> {
+            Files.writeString(config, roleConfiguration(host.yaml() + settings + reader, plugins), StandardCharsets.UTF_8);
             return builder.start();
         });
         OwnedProcess owner = new OwnedProcess(name, process, config, log);

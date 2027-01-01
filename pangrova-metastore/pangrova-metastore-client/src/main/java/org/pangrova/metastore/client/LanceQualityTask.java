@@ -42,7 +42,7 @@ public final class LanceQualityTask {
         var projected = OrdinaryLanceScalarTaskContract.requirePlan(task.getSubstraitPlan(), split.getSourceId());
         if (input.size() > 96 * 1024) throw denied();
         try (var in = new DataInputStream(input.newInput())) {
-            if (in.readInt() != (pin.blob() ? BLOB : ORDINARY) || !read(in, 2176).equals(canonical)) throw denied();
+            if (in.readInt() != (pin.blob() ? BLOB : ORDINARY) || !read(in, 2187).equals(canonical)) throw denied();
             var source = source(task, split, pin, canonical);
             long rows = in.readLong();
             long total = 0;
@@ -50,7 +50,7 @@ public final class LanceQualityTask {
                 var f = part.getFileDetail().getScanPartition();
                 total = Math.addExact(total, f.hasVisibleRows() ? f.getVisibleRows() : f.getPhysicalRows());
             }
-            if (rows < 0 || rows != total) throw denied();
+            if (rows < 0 || pin.blob() && rows == 0 || rows != total) throw denied();
             var manifest = ImmutableRootRefCodec.readObject(in);
             manifest.requireLimit(8L << 20);
             String prefix = URI.create(source.datasetUri()).getRawPath().substring(1) + "/";

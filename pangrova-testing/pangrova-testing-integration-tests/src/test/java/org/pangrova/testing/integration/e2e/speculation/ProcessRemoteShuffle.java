@@ -3,7 +3,6 @@ package org.pangrova.testing.integration.e2e.speculation;
 import org.pangrova.shuffle.config.ShuffleServiceConfig;
 import org.pangrova.shuffle.server.ShuffleServerRuntime;
 import org.pangrova.testing.integration.e2e.shuffle.ShuffleMetaDeployment;
-import org.pangrova.testing.testkit.MetaShuffleAuthority;
 import org.pangrova.testing.testkit.MinioContainer;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.slf4j.Logger;
@@ -40,7 +39,6 @@ final class ProcessRemoteShuffle implements AutoCloseable {
     private static final String ACCESS_PROPERTY = "aws.accessKeyId";
     private static final String SECRET_PROPERTY = "aws.secretAccessKey";
 
-    private final MetaShuffleAuthority authority;
     private final AutoCloseable runtime;
     private final GenericContainer<?> minio;
     private final S3Client objects;
@@ -49,9 +47,8 @@ final class ProcessRemoteShuffle implements AutoCloseable {
     private final String previousAccess;
     private final String previousSecret;
 
-    private ProcessRemoteShuffle(MetaShuffleAuthority authority, AutoCloseable runtime, GenericContainer<?> minio,
+    private ProcessRemoteShuffle(AutoCloseable runtime, GenericContainer<?> minio,
             S3Client objects, String bucket, String endpoints, String previousAccess, String previousSecret) {
-        this.authority = authority;
         this.runtime = runtime;
         this.minio = minio;
         this.objects = objects;
@@ -61,8 +58,13 @@ final class ProcessRemoteShuffle implements AutoCloseable {
         this.previousSecret = previousSecret;
     }
 
-    static ProcessRemoteShuffle start(Path directory,
-            TestTlsAuthority tls, int port, int secondPort, Path java, LocalRuntimeArtifacts artifacts) throws Exception {
+    static TestTlsAuthority.Identity identity(TestTlsAuthority tls) throws Exception {
+        return tls.issue("local-shuffle", HOST, false);
+    }
+
+    static ProcessRemoteShuffle start(Path directory, TestTlsAuthority.Identity identity,
+            ProcessMetaAuthority.ShuffleDeployment authority, int port, int secondPort,
+            Path java, LocalRuntimeArtifacts artifacts) throws Exception {
         String access = "shuffle-" + UUID.randomUUID().toString().substring(0, 12);
         String secret = UUID.randomUUID().toString();
         String previousAccess = System.getProperty(ACCESS_PROPERTY);
@@ -71,7 +73,6 @@ final class ProcessRemoteShuffle implements AutoCloseable {
                 .withEnv("MINIO_ROOT_USER", access).withEnv("MINIO_ROOT_PASSWORD", secret)
                 .withCommand("server", "/data").waitingFor(Wait.forHttp("/minio/health/ready").forPort(9000));
         S3Client objects = null;
-        MetaShuffleAuthority authority = null;
         try {
             minio.start();
             var endpoint = URI.create("http://" + minio.getHost() + ":" + minio.getMappedPort(9000));
@@ -81,8 +82,6 @@ final class ProcessRemoteShuffle implements AutoCloseable {
                     .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
                     .build();
             objects.createBucket(request -> request.bucket(bucket));
-            var identity = tls.issue("local-shuffle", HOST, false);
-            authority = MetaShuffleAuthority.start(directory, identity.certificateChain(), tls.root());
             var config = config(directory, authority, identity, port, endpoint, bucket);
             AutoCloseable runtime;
             if (artifacts.shuffleExecutable().isPresent()) {
@@ -98,9 +97,9 @@ final class ProcessRemoteShuffle implements AutoCloseable {
             if (secondPort != 0) {
                 endpoints += "," + HOST + ":" + secondPort;
             }
-            return new ProcessRemoteShuffle(authority, runtime, minio, objects, bucket, endpoints, previousAccess, previousSecret);
+            return new ProcessRemoteShuffle(runtime, minio, objects, bucket, endpoints, previousAccess, previousSecret);
         } catch (Exception | Error failure) {
-            try (var failedMinio = minio; var failedObjects = objects; var failedAuthority = authority) {
+            try (var failedMinio = minio; var failedObjects = objects) {
                 // Close the partially initialized fixture in dependency order.
             } catch (Exception cleanup) {
                 failure.addSuppressed(cleanup);
@@ -213,7 +212,7 @@ final class ProcessRemoteShuffle implements AutoCloseable {
         }
     }
 
-    private static ShuffleServiceConfig config(Path directory, MetaShuffleAuthority authority,
+    private static ShuffleServiceConfig config(Path directory, ProcessMetaAuthority.ShuffleDeployment authority,
             TestTlsAuthority.Identity identity, int port, URI endpoint, String bucket) throws Exception {
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);
@@ -238,7 +237,7 @@ final class ProcessRemoteShuffle implements AutoCloseable {
 
     @Override
     public void close() throws Exception {
-        try (minio; objects; authority; runtime) {
+        try (minio; objects; runtime) {
             // Stop services before releasing the object storage fixture.
         } finally {
             restoreCredentials(previousAccess, previousSecret);

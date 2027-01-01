@@ -220,7 +220,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
     private static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host, Scenario workload,
             Optional<Election> election) throws Exception {
-        qualify(temporary, host, workload, election, Optional.empty());
+        var shuffle = host.flatMap(scenario -> scenario.participants() instanceof LiveQueryHostScenario.Fleet<?> fleet
+                ? fleet.authority().shuffleService() : Optional.<LiveShuffleAuthority>empty());
+        qualify(temporary, host, workload, election, shuffle);
     }
 
     static void qualifyShuffle(Path temporary, LiveShuffleAuthority fixture) throws Exception {
@@ -681,7 +683,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var journalSigner = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             var executionPolicy = LiveTaskWindowRecovery.policy(
                     Sha256Digests.sha256().digest(rawPublic(journalSigner)));
-            if (shuffle.isPresent()) {
+            if (shuffle.isPresent() && !fleet) {
                 executionPolicy = executionPolicy.toBuilder().setMaxLeaseMillis(300_000)
                         .setMaxAnchors(64).setMaxProtections(64).build();
             }
@@ -759,35 +761,40 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 var service = enroll(rootAdmin, actor(HexFormat.of().parseHex(leafSha256Hex(fixture.certificate())),
                         RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_SHUFFLE, "shuffle", "shuffle-1", null,
                         List.of(custodyId)), "enroll-shuffle", deadline(10));
-                enroll(rootAdmin, actor(coordALeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
-                        "coordinator-a", "inc-one", null, List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE)),
-                        "enroll-coord-a", deadline(10));
-                var backupEnrollment = enroll(rootAdmin, actor(coordBLeaf,
-                        RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR, "coordinator-b", "inc-two", null,
-                        List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE)),
-                        "enroll-coord-b", deadline(10));
-                var standby = client(clients, authority, coordBId, userPort, userLeafHex);
-                var backup = readyCoordinator(standby, coordRoute, workload, "coordinator-b", "inc-two");
-                var coordinator = client(clients, authority, coordAId, userPort, userLeafHex);
-                var ready = readyCoordinator(coordinator, coordRoute, workload, "coordinator-a", "inc-one");
-                var issuerHash = HexFormat.of().parseHex(leafSha256Hex(issuerId.certificateChain()));
-                var journalHash = HexFormat.of().parseHex(leafSha256Hex(journalId.certificateChain()));
-                enroll(rootAdmin, actor(issuerHash, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER,
-                        "issuer", "inc-issuer", null, List.of(SOURCE_SCOPE)), "enroll-issuer", deadline(10));
-                enroll(rootAdmin, actor(journalHash, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER,
-                        "journal", "inc-journal", null, List.of(executionScope)), "enroll-journal", deadline(10));
-                var providerClient = client(clients, authority, journalId, userPort, userLeafHex);
-                var authenticationClient = client(clients, authority, issuerId, userPort, userLeafHex);
-                var journal = new LiveShuffleJournal(work, executionSpec.getExecutionOwner().getJournalProvider(),
-                        sourceRoute, execution, custody, coordinator, ready, authenticationClient, providerClient,
-                        standby, backupEnrollment.appliedRevision());
-                fixture.serve(userPort, custody, execution, service.appliedRevision(), journal,
-                        coordinator.executionOwner(execution, ready.expectedPrivatePeerFence(), 8),
-                        standby.executionOwner(execution, backup.expectedPrivatePeerFence(), 8));
-                clients.forEach(MetaClient::close);
-                clients.clear();
-                server.stopGracefully();
-                return;
+                if (fleet) {
+                    // Enroll the service alongside the real hosts. Only those hosts may create the query and anchors.
+                    fixture.writeDeployment(userPort, custody, execution, service.appliedRevision());
+                } else {
+                    enroll(rootAdmin, actor(coordALeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                            "coordinator-a", "inc-one", null, List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE)),
+                            "enroll-coord-a", deadline(10));
+                    var backupEnrollment = enroll(rootAdmin, actor(coordBLeaf,
+                            RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR, "coordinator-b", "inc-two", null,
+                            List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE)),
+                            "enroll-coord-b", deadline(10));
+                    var standby = client(clients, authority, coordBId, userPort, userLeafHex);
+                    var backup = readyCoordinator(standby, coordRoute, workload, "coordinator-b", "inc-two");
+                    var coordinator = client(clients, authority, coordAId, userPort, userLeafHex);
+                    var ready = readyCoordinator(coordinator, coordRoute, workload, "coordinator-a", "inc-one");
+                    var issuerHash = HexFormat.of().parseHex(leafSha256Hex(issuerId.certificateChain()));
+                    var journalHash = HexFormat.of().parseHex(leafSha256Hex(journalId.certificateChain()));
+                    enroll(rootAdmin, actor(issuerHash, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER,
+                            "issuer", "inc-issuer", null, List.of(SOURCE_SCOPE)), "enroll-issuer", deadline(10));
+                    enroll(rootAdmin, actor(journalHash, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER,
+                            "journal", "inc-journal", null, List.of(executionScope)), "enroll-journal", deadline(10));
+                    var providerClient = client(clients, authority, journalId, userPort, userLeafHex);
+                    var authenticationClient = client(clients, authority, issuerId, userPort, userLeafHex);
+                    var journal = new LiveShuffleJournal(work, executionSpec.getExecutionOwner().getJournalProvider(),
+                            sourceRoute, execution, custody, coordinator, ready, authenticationClient, providerClient,
+                            standby, backupEnrollment.appliedRevision());
+                    fixture.serve(userPort, custody, execution, service.appliedRevision(), journal,
+                            coordinator.executionOwner(execution, ready.expectedPrivatePeerFence(), 8),
+                            standby.executionOwner(execution, backup.expectedPrivatePeerFence(), 8));
+                    clients.forEach(MetaClient::close);
+                    clients.clear();
+                    server.stopGracefully();
+                    return;
+                }
             }
 
             var workerRoles = qualifyScopedArchiveRole(rootAdmin, workerRoute, anchorFence, recoveryExpiry, adminLeaf);
@@ -920,9 +927,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         var signed=new LanceProtectedRead.Signed(policy,ByteString.copyFrom(sign(operatorKeys.getPrivate(),policy.signingBody())));
                         var until=deadline(10);return adminFinal.sourcePublicationAuthority(sourceRoute).lanceDeclarations().installProtected(signed,until,call(until));
                     });
-                    enrolledFleet.authority().serve((name, sequence, processRole) -> {
+                    enrolledFleet.authority().serve((name, sequence, processRole, application) -> {
                         String suffix = "fleet-" + sequence;
-                        var certificate = authority.issueForMappedEndpoint(suffix, "localhost", loopback);
+                        var certificate = application.isPresent() ? application.orElseThrow()
+                                : authority.issueForMappedEndpoint(suffix, "localhost", loopback);
                         var leaf = HexFormat.of().parseHex(leafSha256Hex(certificate.certificateChain()));
                         var clientConfig = new MetaClientConfig("localhost", userPort, "localhost", CLUSTER, GROUP,
                                 authority.root(), certificate.certificateChain(), certificate.privateKey(), userLeafHex);

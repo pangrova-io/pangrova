@@ -587,6 +587,7 @@ final class QueryBootstrap {
         installWorkerCompaction(policy, grants, deployment.maxActiveRuns(),
                 deployment.leaseTtl());
         if (compactionRecovery != null) {
+            compactionRecovery.installDrains(compactionStages(), queryDispatcher.taskDispatcher());
             factory.ifPresent(paimon -> compactionRecovery.installSealedPaimon(
                     new MetaPaimonSealedRecovery(paimon, moduleBootstrap.tableMaintenanceLease(), deployment.leaseTtl())));
             compactionRecovery.enable();

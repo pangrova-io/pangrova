@@ -85,16 +85,24 @@ impl QueryJournalRecord {
             value,
             terminal_proof: Some(t),
             terminal_transfer: None,
-            write_commit: Some(_),
+            write_commit,
+            custody,
             ..
         } = self
         else {
             return Err(CodecError::Inconsistent);
         };
         let draft = value.terminal_draft()?;
+        // A committed pre-dispatch refusal cannot carry a write or a reserved
+        // object. The execution owner additionally checks for any issued window.
+        let eligible = match draft.state {
+            TerminalQueryState::Finished => write_commit.is_some(),
+            TerminalQueryState::Failed => write_commit.is_none() && custody.frames().is_empty(),
+            TerminalQueryState::Cancelled => false,
+        };
         if !matches!(admission.origin, QueryOrigin::ScheduledCdc(_))
             || draft.owner != value.original_owner
-            || draft.state != TerminalQueryState::Finished
+            || !eligible
         {
             return Err(CodecError::Inconsistent);
         }

@@ -22,27 +22,38 @@ public final class MaterializationEmptyTaskContract {
     private MaterializationEmptyTaskContract() {}
 
     public static String source(TaskRequest task) {
-        if (task.getSplitsCount()!=0 || task.getResourceGrant().getObjectStoreReadBytes()<=0
-                || task.getResourceGrant().getObjectStoreWriteBytes()<=0
-                || !LiteralInsertTask.envelope(task,"iceberg").equals(task)) throw denied();
-        var plan=ManagedReadPlan.parse(task.getSubstraitPlan());
-        if (plan.getRelationsCount()!=1 || plan.getExtensionsCount()!=0 || plan.getExtensionUrnsCount()!=0
-                || plan.hasAdvancedExtensions() || !plan.getUnknownFields().asMap().isEmpty()) throw denied();
-        var root=plan.getRelations(0).getRoot();
-        var read=root.getInput().getRead();
-        String source=String.join(".",read.getNamedTable().getNamesList());
-        ManagedReadPlan.requireNamedTable(read,source);
-        var write=task.getExecutionOptions().getWrite();
-        var output=write.getOutputBinding().getConnector();
-        var fields=output.getOutputHandle().getWriteColumnNamesList();
-        String catalog=output.getCatalog().getCatalogName();
-        if (fields.isEmpty() || !fields.equals(root.getNamesList())
-                || !fields.equals(read.getBaseSchema().getNamesList()) || read.getCommon().hasEmit()
-                || !catalog.equals(read.getNamedTable().getNames(0))
-                || !String.join(".",catalog,PRIVATE_SCHEMA,
-                        MaterializationTaskContract.candidate(task.getAttempt().getQueryOrJobId()))
-                        .equals(write.getTargetTable())) throw denied();
-        return source;
+        return plan(task).source();
+    }
+
+    record EmptyPlan(String source, MaterializationFullPlan.Shape shape) {}
+
+    /** No split names the input. Recover the one name from the original plan, then
+     * validate the same typed executable contract as a nonempty refresh. */
+    static EmptyPlan plan(TaskRequest task) {
+        if (task.getSplitsCount() != 0 || task.getResourceGrant().getObjectStoreReadBytes() <= 0
+                || task.getResourceGrant().getObjectStoreWriteBytes() <= 0
+                || !LiteralInsertTask.envelope(task, "iceberg").equals(task)) throw denied();
+        var plan = ManagedReadPlan.parse(task.getSubstraitPlan());
+        if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) throw denied();
+        var rel = plan.getRelations(0).getRoot().getInput();
+        for (int level = 0; !rel.hasRead(); level++) {
+            if (level >= 8) throw denied();
+            if (rel.hasProject()) rel = rel.getProject().getInput();
+            else if (rel.hasAggregate()) rel = rel.getAggregate().getInput();
+            else if (rel.hasFilter()) rel = rel.getFilter().getInput();
+            else throw denied();
+        }
+        var names = rel.getRead().getNamedTable().getNamesList();
+        if (names.size() != 3) throw denied();
+        String source = String.join(".", names);
+        var shape = MaterializationFullPlan.inspect(task, source, plan);
+        var write = task.getExecutionOptions().getWrite();
+        String catalog = write.getOutputBinding().getConnector().getCatalog().getCatalogName();
+        if (!catalog.equals(names.get(0))
+                || (!shape.directIdentity() && (shape.result().grouped().isEmpty() || PRIVATE_SCHEMA.equalsIgnoreCase(names.get(1))))
+                || !String.join(".", catalog, PRIVATE_SCHEMA, MaterializationTaskContract.candidate(
+                        task.getAttempt().getQueryOrJobId())).equals(write.getTargetTable())) throw denied();
+        return new EmptyPlan(source, shape);
     }
 
     public static ByteString prefix(TaskRequest task) {

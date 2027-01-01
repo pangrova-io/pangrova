@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Bind each unpublished schema transition to its own authenticated original DDL.
+pub(in crate::source) mod retirement;
 use super::*;
 use crate::source::table::LogicalRow;
 use meta_protocol::{

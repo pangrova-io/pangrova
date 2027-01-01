@@ -199,6 +199,47 @@ class MetaStreamDiscoveryTest {
     }
 
     @Test
+    void committedWindowRechecksOnlyTheProofAndHandsOffTheFirstTerminalOnce() {
+        var original = new ExecutionAnchor("window", "a", "first", 1, Instant.EPOCH, Instant.ofEpochSecond(60));
+        var receipts = new MetaScheduledCdc.PendingTerminals();
+        var reads = new AtomicInteger();
+        var submissions = new AtomicInteger();
+        var releases = new java.util.ArrayList<ExecutionAnchor>();
+        assertThatThrownBy(() -> receipts.verifyPublication(original, () -> {
+            if (reads.incrementAndGet() == 1) throw new IllegalStateException("checkpoint unavailable");
+        }, () -> {
+            submissions.incrementAndGet();
+            receipts.retain(original, () -> { });
+            throw new IllegalStateException("lost terminal response");
+        })).hasMessage("checkpoint unavailable");
+        assertThat(submissions).hasValue(0);
+        assertThatThrownBy(() -> receipts.resolveOne(id -> Optional.of(original), releases::add))
+                .hasMessage("lost terminal response");
+        assertThat(releases).isEmpty();
+        receipts.resolveOne(id -> Optional.of(original), releases::add);
+        receipts.resolveOne(id -> Optional.of(original), releases::add);
+        assertThat(reads).hasValue(2);
+        assertThat(submissions).hasValue(1);
+        assertThat(releases).containsExactly(original);
+    }
+
+    @Test
+    void takeoverDuringCommittedWindowProofCannotSubmitATerminal() {
+        var original = new ExecutionAnchor("window", "a", "first", 1, Instant.EPOCH, Instant.ofEpochSecond(60));
+        var current = new AtomicReference<>(original);
+        var receipts = new MetaScheduledCdc.PendingTerminals();
+        var submissions = new AtomicInteger();
+        var reads = new AtomicInteger();
+        assertThatThrownBy(() -> receipts.verifyPublication(original, () -> {
+            if (reads.incrementAndGet() == 1) throw new IllegalStateException("read failed");
+            current.set(new ExecutionAnchor("window", "b", "next", 2, Instant.EPOCH, Instant.ofEpochSecond(90)));
+        }, submissions::incrementAndGet)).hasMessage("read failed");
+        receipts.resolveOne(id -> Optional.of(current.get()), grant -> { throw new AssertionError(grant); });
+        assertThat(reads).hasValue(2);
+        assertThat(submissions).hasValue(0);
+    }
+
+    @Test
     void takeoverBeforeOrDuringTerminalLookupCannotReleaseTheSuccessor() {
         var original = new ExecutionAnchor("window", "a", "first", 1, Instant.EPOCH, Instant.ofEpochSecond(60));
         var successor = new ExecutionAnchor("window", "a", "next", 2, Instant.EPOCH, Instant.ofEpochSecond(90));

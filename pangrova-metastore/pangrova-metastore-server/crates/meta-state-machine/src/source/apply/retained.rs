@@ -32,7 +32,7 @@ fn input(
     input_request(selected,&refresh.request,*expected,now,through,route,provider)
 }
 
-fn input_request(
+pub(super) fn input_request(
     selected:&mut Selected<'_, '_>,
     request:&meta_protocol::source::materialization::Request,expected:u64,
     now:InstantValue,through:InstantValue,route:&MetaScopeRoute,
@@ -129,6 +129,20 @@ fn input_request(
         _ => return Ok(None),
     }
     Ok(Some(input))
+}
+
+/// A settled original is still evidence. It never grants new read authority.
+pub(in crate::source) fn original_custody(
+    selected: &mut Selected<'_, '_>, at: u64, source: &RetainedSourceUse,
+    published_at: InstantValue, now: InstantValue,
+) -> io::Result<bool> {
+    let hold = source.hold().map_err(err)?;
+    let reverse = selected.table_cell::<Cell>(hold.key(selected.generation).map_err(err)?)?;
+    if let Some(released) = &source.released {
+        return Ok(reverse.is_none() && at > released.terminal_revision && released.settled_at <= now
+            && released.execution_id == source.owner.execution_id && released.settled_at >= published_at);
+    }
+    Ok(at == source.held_at.index && reverse == Some((at, Cell::RetainedHold(Box::new(hold)))))
 }
 
 pub(super) fn selected_key(g: u64, execution: &str, role: RetainedRole) -> io::Result<Vec<u8>> {

@@ -131,9 +131,12 @@ epoch, current maintenance term, physical source, contiguous ranges and
 per-range decoding evidence. The version 9 transcript is limited to 128 ranges
 and 48 KiB. The state machine checks the original journal, table identity,
 stream creator, checkpoint and current maintenance holder before it publishes
-the catalog head, receipt and progress in one atomic batch. A gap, overlap,
-changed identity or stale term rejects the publication. Reading an accepted
-receipt again cannot advance offsets.
+the catalog head, receipt and progress in one atomic batch. That same read
+also checks the signed Iceberg parent, the complete column roster, masks,
+row filters and current PII tags. Adding a PII tag after dispatch blocks
+the append even if the table head and ACL revision stay unchanged. A gap,
+overlap, changed identity or stale term rejects the publication. Reading
+an accepted receipt again cannot advance offsets.
 
 The exact stream read returns the enrollment and committed positions from one
 read view. Discovery uses the committed position where present and the initial
@@ -1042,10 +1045,11 @@ See [14 §7](./observability.md) for structured logging format.
 
 
 
-> **CDC execution boundary.** The MetaServer Coordinator currently rejects
-> autonomous CDC dispatch pending Worker authorization and recovery wiring.
-> Kafka supplies partition inventory. An external acknowledgement is separate
-> from the atomic catalog and offset commit in MetaServer.
+> **CDC execution boundary.** A maintenance leader discovers an enrolled stream
+> and binds one partition range to its creator, target UUID and execution grant.
+> A Worker stages the range. MetaServer publishes the table and checkpoint
+> together. A failed receipt lookup permits another read of the same evidence
+> only. See [CDC publication and recovery](distributed-writes.md#worker-cdc-publication-and-recovery).
 
 
 > **TableMaintenance authoritative definition:** Table's internal `org.pangrova.table.api.maintenance.TableMaintenance` is a caller-owned synchronous execution contract. [Query execution §13.2](./query-execution.md) describes the same contract. A scheduler deadline requests cooperative stop and interrupts the original local owner, but keeps its slot until that actual call exits; it does not prove independent Worker drain or format publication.

@@ -168,12 +168,12 @@ pub(super) async fn exercise(
     Box::pin(snapshot(sm, f)).await;
     // Rejection, replay, conflicts and schema-only changes cannot consume another reference.
     assert_eq!(issued(), 1);
-    let d = intent.declaration;
+    let d = intent.declaration.clone();
     let mut rows = vec![
         PaimonCell::Declaration(Box::new(d.clone())),
         PaimonCell::Schema(
             Box::new(d.clone()),
-            intent.schema_json,
+            intent.schema_json.clone(),
             meta_protocol::managed::format::PaimonReferenceRevision::from_sequence(1).unwrap(),
         ),
     ];
@@ -191,6 +191,8 @@ pub(super) async fn exercise(
             (first.applied_revision, SourceCell::Paimon(Box::new(row)))
         );
     }
+    Box::pin(retire_and_recreate(sm, f, &foreground, &intent)).await;
+    assert_eq!(issued(), 2);
 }
 
 async fn evolve(
@@ -268,4 +270,117 @@ async fn evolve(
             SourceCell::PaimonEvolution(Box::new(evolution))
         )
     );
+}
+
+async fn retire_and_recreate(
+    sm: &mut RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    foreground: &Foreground<'_>,
+    original: &CreateIntent,
+) {
+    use meta_protocol::source::paimon::{
+        evolution_key,
+        retirement::{retired_key, DropEmpty},
+    };
+    let db = foreground.db;
+    let d = &original.declaration;
+    let schema = d.schema_key(generation(db)).unwrap();
+    let name = d.name_key(generation(db)).unwrap();
+    let prior_schema = value(db, Family::State, &schema);
+    let revision = SourceCell::decode(&value(
+        db,
+        Family::State,
+        &evolution_key(generation(db), d.uuid).unwrap(),
+    ))
+    .unwrap()
+    .0;
+    let (owner, admission, acceptance_sha256) =
+        Box::pin(foreground.begin(sm, f, 46, "paimon-drop".into())).await;
+    let drop = DropEmpty {
+        owner,
+        acceptance_sha256,
+        actor: admission.owner.clone(),
+        authorization_revision: original.authorization_revision,
+        table: d.table.clone(),
+        incarnation: d.incarnation.clone(),
+        catalog_revision: d.catalog_revision,
+        uuid: d.uuid,
+        declaration_sha256: d.commitment().unwrap(),
+        schema_revision: revision,
+    };
+    let mut request = command(foreground, f, original);
+    request.operation_id = drop.operation_id().unwrap();
+    request.intent = SourceIntent::PaimonDropEmpty(Box::new(drop.clone()));
+    request.intent_sha256 = request.digest().unwrap();
+    denied(Box::pin(submit(sm, f, &request)).await);
+    Box::pin(attest(
+        db,
+        sm,
+        f,
+        foreground.route,
+        &admission,
+        foreground.issuer,
+        drop.statement_sha256().unwrap(),
+    ))
+    .await;
+    Box::pin(work(db, sm, f, &drop.owner)).await;
+    let mut wrong = request.clone();
+    let mut stale = drop.clone();
+    stale.schema_revision -= 1;
+    wrong.intent = SourceIntent::PaimonDropEmpty(Box::new(stale));
+    wrong.intent_sha256 = wrong.digest().unwrap();
+    denied(Box::pin(submit(sm, f, &wrong)).await);
+    assert!(db.read(Family::State, &name).unwrap().is_some());
+    let accepted = receipt(Box::pin(submit(sm, f, &request)).await);
+    assert_eq!(
+        accepted.outcome,
+        SourceOutcome::PaimonDropEmpty(drop.statement_sha256().unwrap())
+    );
+    assert!(db.read(Family::State, &name).unwrap().is_none());
+    assert_eq!(value(db, Family::State, &schema), prior_schema);
+    let key = retired_key(generation(db), d.uuid).unwrap();
+    assert_eq!(
+        SourceCell::decode(&value(db, Family::State, &key)).unwrap(),
+        (
+            accepted.applied_revision,
+            SourceCell::Paimon(Box::new(PaimonCell::Retired(Box::new(d.clone()), revision)))
+        )
+    );
+    Box::pin(snapshot(sm, f)).await;
+
+    let (owner, admission, acceptance_sha256) =
+        Box::pin(foreground.begin(sm, f, 47, "paimon-recreate".into())).await;
+    let mut next = CreateIntent {
+        owner,
+        acceptance_sha256,
+        ..original.clone()
+    };
+    next.declaration.execution_id = next.owner.execution_id.clone();
+    next.declaration.uuid = [2; 16];
+    next.declaration.root = d.root.replace("01", "02");
+    Box::pin(attest(
+        db,
+        sm,
+        f,
+        foreground.route,
+        &admission,
+        foreground.issuer,
+        next.statement_sha256().unwrap(),
+    ))
+    .await;
+    Box::pin(work(db, sm, f, &next.owner)).await;
+    let create = command(foreground, f, &next);
+    let created = receipt(Box::pin(submit(sm, f, &create)).await);
+    assert_eq!(receipt(Box::pin(submit(sm, f, &request)).await), accepted);
+    assert_eq!(
+        SourceCell::decode(&value(db, Family::State, &name)).unwrap(),
+        (
+            created.applied_revision,
+            SourceCell::Paimon(Box::new(PaimonCell::Declaration(Box::new(
+                next.declaration
+            ))))
+        )
+    );
+    assert_eq!(value(db, Family::State, &schema), prior_schema);
+    Box::pin(snapshot(sm, f)).await;
 }

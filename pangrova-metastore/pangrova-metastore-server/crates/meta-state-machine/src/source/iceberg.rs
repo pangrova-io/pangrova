@@ -1001,7 +1001,7 @@ pub(crate) fn read(
             names: Vec::new(),
         });
     }
-    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. } | ManagedIcebergCatalogQuery::PaimonQualityReader { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDataset { .. } | ManagedIcebergCatalogQuery::PaimonPrivateWriter { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDatasetCreate { .. }) {
+    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonDrop { .. } | ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. } | ManagedIcebergCatalogQuery::PaimonQualityReader { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDataset { .. } | ManagedIcebergCatalogQuery::PaimonPrivateWriter { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDatasetCreate { .. }) {
         // Only the names-only SQL projection is common across formats.
         let Some(names) = read.visible_names.as_mut() else {
             return Ok(None);
@@ -1091,6 +1091,33 @@ pub(crate) fn read(
                     && p.membership == original.membership_sha256) { return Ok(None); }
             read.paimon_schema = Some(schema);
             read.present = true;
+        }
+        ManagedIcebergCatalogQuery::PaimonDrop { namespace, table, authorization_revision } => {
+            use super::table::declaration;
+            use meta_protocol::source::{acl::TableIdentity, publication::source_head_identity_key};
+            if !declaration::drop_scope(&descriptor, tenant)
+                || !permitted(Some(namespace), "DROP")
+                || namespace == VisibleNames::RESERVED || VisibleNames::reserved_table(table)
+                || selected.acl(AclIdentity::AuthorizationRevision)?
+                    != Some(AclCell::AuthorizationRevision(*authorization_revision))
+            {
+                return Ok(None);
+            }
+            let name = TableIdentity { tenant: tenant.to_owned(), catalog: catalog.to_owned(),
+                schema: namespace.clone(), table: table.clone() };
+            let key = source_head_identity_key(generation, &name, inc).map_err(err)?;
+            if selected.source(key)?.is_some() {
+                let Some(original) = declaration::resolve(
+                    &mut selected, &descriptor, &name, *authorization_revision,
+                )? else { return Ok(None) };
+                if !declaration::unpublished(&mut selected, &original.declaration.uuid)? {
+                    return Ok(None);
+                }
+                read.present = true;
+                read.paimon_schema = Some(original);
+            } else if selected.exhausted {
+                return Ok(None);
+            }
         }
         ManagedIcebergCatalogQuery::PaimonSchema {
             namespace,

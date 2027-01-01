@@ -486,6 +486,15 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
     }
 
     static void attestPaimon(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            org.pangrova.metastore.client.PaimonTableRetirement intent, MetaCallDeadline workflow) {
+        if (!initialQueryEvent(selection).acceptanceSha256().equals(intent.acceptanceSha256())) {
+            throw new SecurityException("Paimon DROP admission changed");
+        }
+        attestDdl(selection, client, intent.owner(), intent.tenant(), intent.actor(),
+                intent.owner().anchor().executionId(), intent.statementSha256(), intent.deadline(), workflow);
+    }
+
+    static void attestPaimon(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             org.pangrova.metastore.client.PaimonCatalogClient.AddColumn intent,
             Instant expires, MetaCallDeadline workflow) {
         if (!initialQueryEvent(selection).acceptanceSha256().equals(intent.acceptanceSha256())) {

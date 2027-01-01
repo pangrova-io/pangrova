@@ -290,6 +290,11 @@ pub(super) async fn read_managed_iceberg(
             }
             Q::TableById { table_uuid }
         }
+        Query::PaimonDrop(v) => Q::PaimonDrop {
+            namespace: namespace(v.namespace)?,
+            table: namespace(v.table)?,
+            authorization_revision: revision(Some(v.authorization_revision))?,
+        },
         Query::PaimonSchema(v) if v.quality_reader.is_some() => {
             if v.query_reader.is_some() || !v.private_dataset_owner.is_empty()
                 || !v.private_issuer_query_id.is_empty() || !v.private_dataset_create_query_id.is_empty() {
@@ -411,6 +416,7 @@ pub(super) async fn read_managed_iceberg(
     };
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        let drop_projection = matches!(&query, Q::PaimonDrop { .. });
         let v = service
             .root
             .read_managed_iceberg_catalog(
@@ -492,7 +498,18 @@ pub(super) async fn read_managed_iceberg(
                 present: value.present,
                 visible_namespaces,
                 visible_tables,
-                paimon_schema: value.paimon_schema.as_ref().map(|schema| {
+                paimon_drop: value.paimon_schema.as_ref().filter(|_| drop_projection).map(|schema| {
+                    let d = &schema.declaration;
+                    wire::ManagedPaimonDropObservation {
+                        namespace: d.table.schema.clone(),
+                        table: d.table.table.clone(),
+                        table_uuid: d.uuid.to_vec(),
+                        declaration_sha256: schema.declaration_sha256.to_vec(),
+                        schema_revision: schema.schema_revision,
+                        authorization_revision: schema.authorization_revision,
+                    }
+                }),
+                paimon_schema: value.paimon_schema.as_ref().filter(|_| !drop_projection).map(|schema| {
                     let d = &schema.declaration;
                     wire::ManagedPaimonSchemaObservation {
                         raw_read: schema.raw_read,

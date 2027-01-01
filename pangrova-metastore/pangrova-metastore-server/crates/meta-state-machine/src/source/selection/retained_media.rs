@@ -17,6 +17,30 @@ impl Selected<'_, '_> {
         let OriginalTaskSource::LanceRetainedFile { target, .. } = &plan.source else {
             return Ok(false);
         };
+        let Some((_, admission, receipt)) =
+            read::live_freeze(self, route, &subject.query_operation_id, now)?
+        else { return Ok(false) };
+        let freeze = meta_protocol::source::query::FreezeQueryIntent {
+            actor: sql::SessionActor {
+                owner: admission.owner.clone(),
+                issuer_certificate_sha256: subject.issuer_certificate_sha256,
+                enrollment_revision: subject.issuer_enrollment_revision,
+            },
+            query_operation_id: subject.query_operation_id.clone(),
+            origin: meta_protocol::source::query::QueryOrigin::Ordinary,
+            raw_request_fingerprint: admission.raw_request_fingerprint,
+            effective_properties: sql::SqlProperties(Vec::new()),
+        };
+        if admission.require_intent(&freeze).is_err()
+            || publication::require_freeze_outcome(&admission, &receipt).is_err()
+            || !live_query_issuer(self, &freeze, route, now)?
+            || receipt.intent_sha256 != SourceAuthorityCommand::intent_digest(
+                SECURITY_SOURCE_PUBLICATION_SCOPE, &freeze.shared_operation_id().map_err(err)?,
+                receipt.absolute_deadline, &SourceIntent::FreezeQuery(freeze),
+            ).map_err(err)?
+        {
+            return Ok(false);
+        }
         let owner = published::DdlExecutionOwner {
             execution_id: plan.execution.clone(),
             owner_id: plan.owner.clone(),

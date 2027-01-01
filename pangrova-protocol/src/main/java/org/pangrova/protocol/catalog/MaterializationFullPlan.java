@@ -142,8 +142,11 @@ public final class MaterializationFullPlan {
     }
 
     public static Shape inspect(TaskRequest task){
-        if(task.getSplitsCount()==0)throw denied();
-        var source=task.getSplits(0).getSourceId();var plan=ManagedReadPlan.parse(task.getSubstraitPlan());
+        if (task.getSplitsCount() == 0) return MaterializationEmptyTaskContract.plan(task).shape();
+        return inspect(task, task.getSplits(0).getSourceId(), ManagedReadPlan.parse(task.getSubstraitPlan()));
+    }
+
+    static Shape inspect(TaskRequest task, String source, Plan plan) {
         if(plan.getRelationsCount()!=1||!plan.getRelations(0).hasRoot()||plan.hasAdvancedExtensions()
                 ||plan.getExtensionsCount()>64||plan.getExtensionUrnsCount()>3)throw denied();
         var root=plan.getRelations(0).getRoot();

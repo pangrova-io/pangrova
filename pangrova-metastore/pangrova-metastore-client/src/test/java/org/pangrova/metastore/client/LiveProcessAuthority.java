@@ -7,11 +7,15 @@ import org.pangrova.metastore.client.LiveFileAuthority.Grant;
 import org.pangrova.metastore.client.SourceBootstrapCodec.Row;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -37,28 +41,34 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
 
     private final Optional<LiveRetirementProvision> indexProvision;
     private final boolean combined;
+    private final Optional<LiveShuffleAuthority> shuffleService;
     private final int definitionPurposes;
 
-    private LiveProcessAuthority(boolean provisionPaimon, Optional<LiveRetirementProvision> provision) throws IOException {
+    private LiveProcessAuthority(boolean provisionPaimon, Optional<LiveRetirementProvision> provision, boolean withShuffle) throws IOException {
         this.provisionPaimon = provisionPaimon;
         this.indexProvision = provision;
         combined = requests.readBoolean();
         boolean streams = requests.readBoolean();
         boolean materializations = requests.readBoolean();
         boolean generated = requests.readBoolean();
+        shuffleService = withShuffle ? Optional.of(new LiveShuffleAuthority(Path.of(requests.readUTF()),
+                Path.of(requests.readUTF()), Path.of(requests.readUTF()), replies)) : Optional.empty();
         definitionPurposes = (streams ? 128 : 0) | (materializations ? 256 : 0) | (generated ? 512 : 0);
     }
 
+    Optional<LiveShuffleAuthority> shuffleService() { return shuffleService; }
     int definitionPurposes() { return definitionPurposes; }
     Optional<LiveRetirementProvision> indexRetirement(){return indexProvision;}
 
     public static void main(String[] args) throws Exception {
+        boolean withShuffle = args.length > 5 && "shuffle-fleet".equals(args[args.length - 1]);
+        if (withShuffle) args = java.util.Arrays.copyOf(args, args.length - 1);
         boolean paimon=args.length==6&&"paimon-first-read".equals(args[5]);
         boolean index=args.length==10&&"index-retirement-v17".equals(args[5]);
         if (args.length != 5 && !paimon&&!index) {
             throw new IllegalArgumentException("Unexpected authority fixture arguments");
         }
-        var authority = new LiveProcessAuthority(paimon,index?Optional.of(new LiveRetirementProvision(args[6],args[7],args[8],args[9])):Optional.empty());
+        var authority = new LiveProcessAuthority(paimon,index?Optional.of(new LiveRetirementProvision(args[6],args[7],args[8],args[9])):Optional.empty(),withShuffle);
         System.setOut(System.err);
         var scenario = new LiveQueryHostScenario<>(args[1], args[2], args[3], args[4],
                 false, true, authority.combined, Optional.of(authority), new LiveQueryHostScenario.Fleet<Void>(authority));
@@ -146,9 +156,55 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
 
     enum Role { QUERY, COMBINED, MAINTENANCE, WORKER }
 
+    // The service, Coordinator and Workers share a fixture CA, never an application leaf.
+    private Optional<TestTlsAuthority.Identity> application(String name, Role role) throws Exception {
+        if (shuffleService.isEmpty()) return Optional.empty();
+        var fixture = shuffleService.orElseThrow();
+        var issuer = fixture.clientRoot().toRealPath();
+        var chain = Path.of(requests.readUTF()).toRealPath();
+        var key = Path.of(requests.readUTF()).toRealPath();
+        if (!issuer.getParent().equals(chain.getParent()) || !issuer.getParent().equals(key.getParent())) {
+            throw new IOException("Fleet application must use the suite's ephemeral issuer");
+        }
+        var root = certificate(issuer);
+        var leaf = certificate(chain);
+        root.checkValidity();
+        leaf.checkValidity();
+        leaf.verify(root.getPublicKey());
+        String alias = chain.getFileName().toString();
+        if (!alias.endsWith(".pem")) throw new IOException("Missing application identity");
+        alias = alias.substring(0, alias.length() - 4);
+        String owner = role == Role.WORKER ? name : name.replaceFirst("-process-coordinator$", "-coordinator");
+        if (!applicationAlias(alias, owner) || !key.getFileName().toString().equals(alias + "-key.pem")
+                || !leaf.getSubjectX500Principal().equals(new javax.security.auth.x500.X500Principal("CN=" + alias))
+                || leaf.getBasicConstraints() != -1 || leaf.getExtendedKeyUsage() == null
+                || !leaf.getExtendedKeyUsage().contains("1.3.6.1.5.5.7.3.2")
+                || leaf.getPublicKey().equals(certificate(fixture.certificate()).getPublicKey())) {
+            throw new IOException("Fleet identity differs from the original application process");
+        }
+        return Optional.of(new TestTlsAuthority.Identity(chain, key));
+    }
+
+    private static boolean applicationAlias(String alias, String owner) {
+        if (alias.equals(owner)) return true;
+        if (!alias.startsWith(owner + "-")) return false;
+        String rotation = alias.substring(owner.length() + 1);
+        try {
+            return java.util.UUID.fromString(rotation).toString().equals(rotation);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private static X509Certificate certificate(Path path) throws Exception {
+        try (var input = Files.newInputStream(path)) {
+            return (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(input);
+        }
+    }
+
     @FunctionalInterface
     interface Enrollment {
-        void issue(String name, int sequence, Role role) throws Exception;
+        void issue(String name, int sequence, Role role, Optional<TestTlsAuthority.Identity> application) throws Exception;
     }
 
     void serve(Enrollment enrollment) throws Exception {
@@ -157,7 +213,11 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             int command = requests.read();
             switch (command) {
                 case -1 -> { return; }
-                case 1 -> enrollment.issue(requests.readUTF(), ++sequence, Role.valueOf(requests.readUTF()));
+                case 1 -> {
+                    var name = requests.readUTF();
+                    var role = Role.valueOf(requests.readUTF());
+                    enrollment.issue(name, ++sequence, role, application(name, role));
+                }
                 case 3 -> usage();
                 case 4 -> worker();
                 case 69 -> {

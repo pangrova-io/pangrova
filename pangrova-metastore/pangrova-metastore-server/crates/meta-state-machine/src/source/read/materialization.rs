@@ -283,15 +283,9 @@ fn retained(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePri
         {
             return Ok(None);
         }
-        let hold=source.hold().map_err(err)?;
-        let reverse=selected.table_cell::<Cell>(hold.key(g).map_err(err)?)?;
-        if let Some(released)=&source.released {
-            if reverse.is_some() || at <= released.terminal_revision || released.settled_at > now
-                || released.execution_id != req.owner.execution_id || released.settled_at < capture.published_at
-            {
-                return Ok(None);
-            }
-        } else if reverse!=Some((source.held_at.index,Cell::RetainedHold(Box::new(hold))))||at!=source.held_at.index {return Ok(None)}
+        if !crate::source::apply::retained::original_custody(selected, at, &source, capture.published_at, now)? {
+            return Ok(None);
+        }
         sources.push(*source);
     }
     if interval.is_some() && !published_interval_matches(selected, &capture, &sources)? {

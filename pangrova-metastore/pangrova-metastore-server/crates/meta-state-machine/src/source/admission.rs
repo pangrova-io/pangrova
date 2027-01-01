@@ -685,6 +685,14 @@ pub fn qualify_source_transport(
             };
             auth
         }
+        SourceIntent::PaimonDropEmpty(i) => {
+            let Some((auth, _)) =
+                apply::paimon::retirement::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
         SourceIntent::PaimonAddColumn(i) => {
             let Some((auth, _)) =
                 apply::paimon::authorize_add(&mut selected, i, target, now, provider)?

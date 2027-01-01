@@ -94,12 +94,32 @@ impl SourceSnapshotContext<'_, '_> {
         Ok(())
     }
 
+    fn first_snapshot_original(
+        &mut self,
+        seed: &meta_protocol::source::materialization::Seed,
+        cut: u64,
+    ) -> io::Result<Option<Box<RetainedSourceUse>>> {
+        let Some(first) = &seed.first_snapshot else { return Ok(None) };
+        let key = capture_key(self.generation, &first.base_generation).map_err(err)?;
+        let (at, Cell::Capture(base)) = self.publication_row(key)? else {
+            return Err(err("first snapshot lost the prior published generation"));
+        };
+        let (_, prior) = self.retained_role(&base.refresh, RetainedRole::Target)?;
+        if at >= cut || base.applied.index != at
+            || !first.matches_original(&seed.request, seed.definition_sha256, &base, &prior).map_err(err)?
+        {
+            return Err(err("first snapshot lost the original empty declaration"));
+        }
+        Ok(Some(prior))
+    }
+
     /// An unconsumed upload has exactly two private claims and no visible native
     /// rows. This remains true even if the query expires or its owner is revoked.
     fn check_seed(&mut self, revision: u64, slot: &SeedSlot) -> io::Result<()> {
         use meta_protocol::managed::iceberg::{table_root_key, table_uuid_key};
         let g = self.generation;
         let seed = &slot.seed;
+        self.first_snapshot_original(seed, slot.reserved.index)?;
         if seed.mode_change.is_some(){
             let (at,Cell::ModeChange(original))=self.publication_row(meta_protocol::source::materialization::mode_change_key(g,
                 &seed.request.owner.execution_id).map_err(err)?)?else{return Err(err("mode seed lacks original replacement"))};
@@ -148,6 +168,9 @@ impl SourceSnapshotContext<'_, '_> {
         Ok((at,row))
     }
     fn check_retained_target(&mut self,refresh:&Refresh,seal:Option<[u8;32]>,interval_seal:Option<[u8;32]>,published:bool,revision:u64)->io::Result<()> {
+        if refresh.first_snapshot.is_some() && (seal.is_none() || interval_seal.is_some()) {
+            return Err(err("first snapshot needs one native target seal"));
+        }
         let Some(seal)=seal else{return Ok(())};
         let (at,row)=self.retained_role(refresh,RetainedRole::Target)?;
         if row.original_digest().map_err(err)?!=seal
@@ -155,6 +178,17 @@ impl SourceSnapshotContext<'_, '_> {
             || (if published||refresh.interval.is_some(){row.held_at.index>=revision}else{row.held_at.index!=revision})
             || (row.released.is_none()&&at!=row.held_at.index) {
             return Err(err("refresh changed original retained source"));
+        }
+        if refresh.first_snapshot.is_some() {
+            let Some(prior) = self.first_snapshot_original(&refresh.seed(), row.held_at.index)? else {
+                return Err(err("first snapshot lost its parent"));
+            };
+            if prior.source != row.source || prior.catalog_revision != row.catalog_revision
+                || prior.root != row.root || prior.metadata.scope_sha256 != row.metadata.scope_sha256
+                || prior.definition_revision != row.definition_revision
+            {
+                return Err(err("first snapshot changed the retained source"));
+            }
         }
         if let Some(logical)=&row.logical{
             let (cut,Cell::Capture(upstream))=self.publication_row(capture_key(self.generation,&logical.generation).map_err(err)?)? else{return Err(err("retained logical source lost its actual original generation"))};

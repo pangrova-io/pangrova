@@ -23,7 +23,11 @@ public final class MetaShuffleAuthority implements AutoCloseable {
         }
     }
 
-    public record Deployment(int port, String cluster, String group, Route custody, Route execution, long enrollment) { }
+    public record Deployment(int port, String cluster, String group, Route custody, Route execution, long enrollment) {
+        public static Deployment read(DataInputStream in) throws IOException {
+            return new Deployment(in.readInt(), in.readUTF(), in.readUTF(), Route.read(in), Route.read(in), in.readLong());
+        }
+    }
 
     public record Owner(String ownerId, String ownerIncarnation, long fencingToken) { }
 
@@ -32,8 +36,7 @@ public final class MetaShuffleAuthority implements AutoCloseable {
         this.trust = trust;
         this.replies = replies;
         commands = new DataOutputStream(process.getOutputStream());
-        deployment = new Deployment(replies.readInt(), replies.readUTF(), replies.readUTF(), Route.read(replies),
-                Route.read(replies), replies.readLong());
+        deployment = Deployment.read(replies);
     }
 
     public static MetaShuffleAuthority start(Path directory, Path serviceLeaf, Path testRoot)

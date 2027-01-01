@@ -38,8 +38,9 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
 
     @Test
     void sameAuthenticatedRetryStartsOnlyTheUntouchedAdaptiveComputeAndResult() throws Exception {
-        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+        try (var storage = new IndependentStageStorage(); var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
+                processes.startManagedShuffleSource(storage);
                 verifyUnissuedCompute(processes, false, false);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -51,8 +52,9 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
 
     @Test
     void sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2BucketsUnderSuccessorFence() throws Exception {
-        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+        try (var storage = new IndependentStageStorage(); var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
+                processes.startManagedShuffleSource(storage);
                 verifyUnissuedCompute(processes, true, false);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -64,8 +66,9 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
 
     @Test
     void sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2HaloUnderSuccessorFence() throws Exception {
-        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+        try (var storage = new IndependentStageStorage(); var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
+                processes.startManagedShuffleSource(storage);
                 verifyUnissuedCompute(processes, true, true);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -76,8 +79,9 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
     }
 
     private static void run(boolean adaptiveJoin) throws Exception {
-        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+        try (var storage = new IndependentStageStorage(); var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
+                processes.startManagedShuffleSource(storage);
                 verify(processes, adaptiveJoin);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -115,8 +119,6 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
     }
 
     private static void verify(IndependentLocalProcesses processes, boolean adaptiveJoin) throws Exception {
-        processes.startCoordinatorAndFirstWorker();
-        processes.createSourceCatalog();
         var selected = seedQuery(processes, adaptiveJoin);
         processes.startSecondWorker();
         var baseline = processes.query(selected.sql(), ResultProtocol.GRPC_TLS);
@@ -198,8 +200,6 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
 
     private static void verifyUnissuedCompute(IndependentLocalProcesses processes, boolean temporal, boolean halo)
             throws Exception {
-        processes.startCoordinatorAndFirstWorker();
-        processes.createSourceCatalog();
         var selected = temporal ? seedTemporalQuery(processes, halo) : seedQuery(processes, true);
         processes.startSecondWorker();
         var baseline = processes.query(selected.sql(), ResultProtocol.GRPC_TLS);

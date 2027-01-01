@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Exact SQL authority for removing only a never-published name. The original
+//! schema, native UUID and exclusive root remain reserved for retained evidence.
+use super::*;
+
+pub fn retired_key(generation: u64, uuid: [u8; 16]) -> Result<Vec<u8>, CodecError> {
+    let mut key = schema_key(generation, uuid)?;
+    key.push(1);
+    Ok(key)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DropEmpty {
+    pub owner: DdlExecutionOwner,
+    pub acceptance_sha256: Hash,
+    pub actor: SqlOwner,
+    pub authorization_revision: u64,
+    pub table: TableIdentity,
+    pub incarnation: String,
+    pub catalog_revision: u64,
+    pub uuid: [u8; 16],
+    pub declaration_sha256: Hash,
+    pub schema_revision: u64,
+}
+
+impl DropEmpty {
+    pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {
+        let mut bytes = b"PANGROVA-META-ORIGINAL-PAIMON-DROP-EMPTY-OP-V17\0".to_vec();
+        opaque(self.owner.execution_id.as_bytes())?;
+        framed(&mut bytes, self.owner.execution_id.as_bytes())?;
+        Ok(Sha256::digest(bytes).to_vec())
+    }
+
+    pub fn statement_sha256(&self) -> Result<Hash, CodecError> {
+        let mut bytes = b"PANGROVA-META-ORIGINAL-PAIMON-DROP-EMPTY-DDL-V17\0".to_vec();
+        self.append(&mut bytes)?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    pub(crate) fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
+        (
+            RootActorRole::Coordinator,
+            self.owner.coordinator_certificate_sha256,
+            Some(self.owner.coordinator_enrollment_revision),
+        )
+    }
+
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.owner.append(p)?;
+        require_hash(&self.acceptance_sha256)?;
+        p.extend(self.acceptance_sha256);
+        self.actor.append(p)?;
+        revision(self.authorization_revision)?;
+        p.extend(self.authorization_revision.to_be_bytes());
+        if self.table.tenant != self.actor.tenant || self.uuid == [0; 16] {
+            return Err(CodecError::Inconsistent);
+        }
+        self.table.append(&mut Vec::new())?;
+        crate::command::text(&self.incarnation)?;
+        for value in [
+            &self.table.catalog,
+            &self.table.schema,
+            &self.table.table,
+            &self.incarnation,
+        ] {
+            framed(p, value.as_bytes())?;
+        }
+        revision(self.catalog_revision)?;
+        p.extend(self.catalog_revision.to_be_bytes());
+        p.extend(self.uuid);
+        require_hash(&self.declaration_sha256)?;
+        p.extend(self.declaration_sha256);
+        revision(self.schema_revision)?;
+        p.extend(self.schema_revision.to_be_bytes());
+        Ok(())
+    }
+
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let owner = DdlExecutionOwner::read(r)?;
+        let acceptance_sha256 = hash(r)?;
+        let actor = SqlOwner::read(r)?;
+        let authorization_revision = r.u64()?;
+        let mut name = || String::from_utf8(read_frame(r, 1024)?).map_err(|_| CodecError::Utf8);
+        let table = TableIdentity {
+            tenant: actor.tenant.clone(),
+            catalog: name()?,
+            schema: name()?,
+            table: name()?,
+        };
+        Ok(Self {
+            owner,
+            acceptance_sha256,
+            actor,
+            authorization_revision,
+            table,
+            incarnation: name()?,
+            catalog_revision: r.u64()?,
+            uuid: r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
+            declaration_sha256: hash(r)?,
+            schema_revision: r.u64()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::publication::hex;
+
+    #[test]
+    fn retirement_matches_the_java_operation_and_binds_the_original_version() {
+        let mut drop = DropEmpty {
+            owner: DdlExecutionOwner {
+                execution_id: "paimon-drop".into(),
+                owner_id: "coord".into(),
+                owner_incarnation: "inc".into(),
+                fence: 3,
+                coordinator_certificate_sha256: [0x19; 32],
+                coordinator_enrollment_revision: 1,
+            },
+            acceptance_sha256: [0x2a; 32],
+            actor: SqlOwner {
+                tenant: "tenant".into(),
+                principal: "writer".into(),
+            },
+            authorization_revision: 8,
+            table: TableIdentity {
+                tenant: "tenant".into(),
+                catalog: "lake".into(),
+                schema: "raw".into(),
+                table: "events".into(),
+            },
+            incarnation: "deployment".into(),
+            catalog_revision: 11,
+            uuid: [1; 16],
+            declaration_sha256: [0x37; 32],
+            schema_revision: 13,
+        };
+        let id = drop.operation_id().unwrap();
+        let statement = drop.statement_sha256().unwrap();
+        assert_eq!(
+            meta_common::hex::encode_lower(&id),
+            "cd5fdad06266012ae189e28a9ae6d440b06848ba812262dc6732a04067aff5e2"
+        );
+        assert_eq!(
+            hex(&statement),
+            "f3317376bb33288298ef7b7d9b510e3cf0149fca3aab13089f5293fe7544228e"
+        );
+        drop.uuid = [2; 16];
+        assert_eq!(drop.operation_id().unwrap(), id);
+        assert_ne!(drop.statement_sha256().unwrap(), statement);
+        drop.table.tenant = "other".into();
+        assert!(drop.statement_sha256().is_err());
+    }
+}

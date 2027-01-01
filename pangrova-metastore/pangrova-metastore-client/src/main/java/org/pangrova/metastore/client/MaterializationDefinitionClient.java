@@ -205,11 +205,35 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
         }
     }
 
+    /** No BEFORE snapshot exists after an empty original declaration. Bind the first
+     * positive snapshot calculation to the retained source of its published generation. */
+    public record FirstSnapshot(org.pangrova.connector.api.enums.ChangeSetMode mode, UUID baseGeneration,
+            String beforeRetainedUseSha256, long targetSnapshot, String targetHeadSha256) {
+        public FirstSnapshot {
+            if ((mode != org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
+                    && mode != org.pangrova.connector.api.enums.ChangeSetMode.CDC)
+                    || baseGeneration == null || baseGeneration.equals(new UUID(0, 0)) || targetSnapshot <= 0) {
+                throw invalid(INVALID);
+            }
+            digestBytes(beforeRetainedUseSha256);
+            digestBytes(targetHeadSha256);
+        }
+
+        void write(java.io.DataOutputStream out) throws java.io.IOException {
+            out.writeByte(0x74);
+            out.writeByte(intervalModeTag(mode));
+            out.write(uuid(baseGeneration));
+            out.write(digestBytes(beforeRetainedUseSha256));
+            out.writeLong(targetSnapshot);
+            out.write(digestBytes(targetHeadSha256));
+        }
+    }
+
     public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
                          Name name, String catalogIncarnation, long catalogRevision, UUID incarnation,
                          boolean dynamicTable, List<Source> sources, long epoch, Operation operation,
                          OptionalLong initialLagMillis, Optional<String> bootstrapCreateSha256,Optional<Interval> interval,Optional<DependencySeedBinding> dependency,
-                         Optional<ModeChange> modeChange)
+                         Optional<ModeChange> modeChange, Optional<FirstSnapshot> firstSnapshot)
             implements Original {
         public Intent {
             digestBytes(acceptanceSha256);
@@ -219,6 +243,13 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             Objects.requireNonNull(initialLagMillis);
             Objects.requireNonNull(bootstrapCreateSha256);
             Objects.requireNonNull(interval);Objects.requireNonNull(dependency);Objects.requireNonNull(modeChange);
+            if (Objects.requireNonNull(firstSnapshot).isPresent()) {
+                var heads = operation instanceof Seed seed ? seed.sourceHeads()
+                        : operation instanceof Refresh refresh ? refresh.sourceHeads() : List.<Long>of();
+                if (epoch < 2 || sources.size() != 1 || sources.get(0).logical() || !heads.equals(List.of(2L))
+                        || initialLagMillis.isPresent() || bootstrapCreateSha256.isPresent()
+                        || modeChange.isPresent() || interval.isPresent() || dependency.isPresent()) throw invalid(INVALID);
+            }
             if(modeChange.isPresent()){
                 var mode=modeChange.orElseThrow();
                 if(epoch<2||sources.size()!=1||sources.get(0).logical()||mode.definitionReplacement()&&dynamicTable
@@ -255,6 +286,15 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                             .equals(owner.coordinatorCertificate()))) {
                 throw invalid(INVALID);
             }
+        }
+
+        public Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
+                Name name, String catalogIncarnation, long catalogRevision, UUID incarnation, boolean dynamicTable,
+                List<Source> sources, long epoch, Operation operation, OptionalLong initialLagMillis,
+                Optional<String> bootstrapCreateSha256, Optional<Interval> interval, Optional<DependencySeedBinding> dependency,
+                Optional<ModeChange> modeChange) {
+            this(owner, acceptanceSha256, scope, name, catalogIncarnation, catalogRevision, incarnation, dynamicTable,
+                    sources, epoch, operation, initialLagMillis, bootstrapCreateSha256, interval, dependency, modeChange, Optional.empty());
         }
 
         public Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
@@ -340,7 +380,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             return new Intent(owner, acceptanceSha256, scope, name, catalogIncarnation, catalogRevision,
                     incarnation, dynamicTable, sources, epoch, new Refresh(
                             seed.definitionSha256(), seed.sourceHeads(), seed.prepared(), metadata),
-                    OptionalLong.empty(), bootstrapCreateSha256,interval,dependency,modeChange);
+                    OptionalLong.empty(), bootstrapCreateSha256,interval,dependency,modeChange,firstSnapshot);
         }
 
         private void writeBase(java.io.DataOutputStream out, Seed seed) throws java.io.IOException {
@@ -363,6 +403,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 writeBase(out, seed);
                 out.write(ImmutableRootRefCodec.encodeTarget(seed.destination(), MAX_BYTES));
                 writeBootstrap(out);writeInterval(out);writeDependency(out);writeModeChange(out);
+                if (firstSnapshot.isPresent()) firstSnapshot.orElseThrow().write(out);
             });
         }
 
@@ -372,6 +413,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 writeBase(out, refresh.seed());
                 refresh.metadata().encodeTo(out);
                 writeBootstrap(out);writeInterval(out);writeDependency(out);writeModeChange(out);
+                if (firstSnapshot.isPresent()) firstSnapshot.orElseThrow().write(out);
             });
         }
 

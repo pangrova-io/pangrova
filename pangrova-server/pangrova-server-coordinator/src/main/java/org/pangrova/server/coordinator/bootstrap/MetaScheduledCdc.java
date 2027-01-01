@@ -109,7 +109,17 @@ final class MetaScheduledCdc {
         runtime.cdcIssuance().prepare(grant, task, target, input);
     }
 
-    void committed(Grant grant, String commitFingerprint) {
+    // Only called after publication.requireCommitted(). A read outage here must
+    // not run the Worker, the table publisher or the offset commit a second time.
+    void committed(Grant grant, String commitFingerprint, Runnable checkpointProof, Runnable currentTerm) {
+        pending.verifyPublication(grant.anchor(), () -> {
+            checkpointProof.run();
+            requireCommittedWrite(grant, commitFingerprint);
+            currentTerm.run();
+        }, () -> finish(grant, null));
+    }
+
+    private void requireCommittedWrite(Grant grant, String commitFingerprint) {
         var initial = grant.initial();
         var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
         try {
@@ -122,7 +132,6 @@ final class MetaScheduledCdc {
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot confirm CDC original", failure);
         }
-        finish(grant, null);
     }
 
     void rejectedBeforeDispatch(Grant grant, String reason) {
@@ -171,7 +180,7 @@ final class MetaScheduledCdc {
 
     /** Discovery-thread locators only. The original immutable Meta frames are the sole proof of completion. */
     static final class PendingTerminals {
-        private record Locator(ExecutionAnchor owner, Runnable confirm) {}
+        private record Locator(ExecutionAnchor owner, Runnable confirm, Optional<Runnable> firstTerminal) {}
 
         private final ArrayDeque<Locator> unresolved = new ArrayDeque<>();
 
@@ -183,7 +192,19 @@ final class MetaScheduledCdc {
 
         void retain(ExecutionAnchor owner, Runnable confirm) {
             requireSpace();
-            unresolved.addLast(new Locator(owner, confirm));
+            unresolved.addLast(new Locator(owner, confirm, Optional.empty()));
+        }
+
+        void verifyPublication(ExecutionAnchor owner, Runnable readProof, Runnable firstTerminal) {
+            requireSpace();
+            try {
+                readProof.run();
+            } catch (RuntimeException unavailable) {
+                unresolved.addLast(new Locator(owner, readProof, Optional.of(firstTerminal)));
+                throw unavailable;
+            }
+            // Never requeue this action. Once started it owns its own operation and lookup.
+            firstTerminal.run();
         }
 
         void resolveOne(Function<String, Optional<ExecutionAnchor>> current, Predicate<ExecutionAnchor> release) {
@@ -200,6 +221,10 @@ final class MetaScheduledCdc {
             } catch (RuntimeException failure) {
                 unresolved.addLast(original);
                 throw failure;
+            }
+            if (original.firstTerminal().isPresent()) {
+                original.firstTerminal().orElseThrow().run();
+                return;
             }
             // Once submitted, release and any lost response belong solely to MetaExecutionAnchorStore.
             if (!release.test(after)) throw new IllegalStateException("CDC execution retirement remains unconfirmed");

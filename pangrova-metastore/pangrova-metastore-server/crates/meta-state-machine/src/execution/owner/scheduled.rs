@@ -11,6 +11,9 @@ use meta_protocol::{
 };
 const PAGE_ROWS: usize = 16;
 
+#[cfg(test)]
+mod tests;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage(
     view: &ReadView<'_>,

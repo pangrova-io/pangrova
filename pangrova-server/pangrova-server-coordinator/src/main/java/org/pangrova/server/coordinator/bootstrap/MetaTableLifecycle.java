@@ -148,6 +148,28 @@ record MetaTableLifecycle(CoordinatorMetaCatalogAuthority authority, MetaCatalog
         var catalog = access.catalog(name).orElseThrow();
         projection.requireCurrent(access.tenant(), List.of(catalog));
         var descriptor = projection.getCatalogDescriptor(name).orElseThrow();
+        if (destination == null && catalog.matches(descriptor)
+                && MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
+            var client = access.runtime().paimonCatalog();
+            var selected = client.selectDrop(binding.owner(), binding.acceptanceSha256(), access.tenant(),
+                    access.principal(), name, catalog.incarnationId(), catalog.revision(), source.schema(),
+                    source.table(), access.revision(), deadline(binding, access), access.workflow());
+            access.requireLive();
+            if (selected.isEmpty()) {
+                if (ifExists) return;
+                throw new CatalogBackendException("Managed Paimon table does not exist");
+            }
+            var intent = selected.orElseThrow();
+            CoordinatorMetaSqlSessionAdmission.attestPaimon(session.sqlSessionAdmission().orElseThrow(),
+                    access.runtime().sourceIssuerAuthority(), intent, access.workflow());
+            if (!binding.equals(CoordinatorMetaSqlSessionAdmission.requireDdl(context))) {
+                throw new SecurityException("Paimon DROP admission changed");
+            }
+            projection.requireCurrent(access.tenant(), List.of(catalog));
+            access.requireLive();
+            client.dropEmpty(intent, access.workflow());
+            return;
+        }
         if (destination == null && "lance".equals(descriptor.provider()) && catalog.matches(descriptor)
                 && MetaCatalogDeploymentProjection.supportsNameListing(descriptor)) {
             new MetaLanceNamespace(projection).dropEmpty(context, access, source, ifExists);

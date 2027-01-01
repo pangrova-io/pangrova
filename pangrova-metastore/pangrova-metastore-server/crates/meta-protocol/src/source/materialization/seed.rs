@@ -24,9 +24,19 @@ pub struct Seed {
     pub interval:Option<Interval>,
     pub dependency:Option<DependencySeedBinding>,
     pub mode_change:Option<ModeChangeBinding>,
+    pub first_snapshot: Option<FirstSnapshot>,
 }
 
 impl Seed {
+    fn payload(&self) -> u8 {
+        if self.first_snapshot.is_some() { FIRST_SNAPSHOT_SEED_PAYLOAD }
+        else if self.mode_change.is_some() { MODE_CHANGE_SEED_PAYLOAD }
+        else if self.dependency.is_some() { dependency_reader::DEPENDENCY_SEED_PAYLOAD }
+        else if self.interval.is_some() { INTERVAL_SEED_PAYLOAD }
+        else if self.bootstrap_create_sha256.is_some() { BOOTSTRAP_SEED_PAYLOAD }
+        else { SEED }
+    }
+
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         refresh::append_prepared(
             p,
@@ -43,13 +53,18 @@ impl Seed {
         append_bootstrap(p, &self.request, self.bootstrap_create_sha256)?;
         interval::append_interval(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref())?;
         dependency_reader::append_seed(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref())?;
-        mode_change::append_binding(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref(),self.mode_change.as_ref())
+        mode_change::append_binding(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref(),self.mode_change.as_ref())?;
+        if let Some(first) = &self.first_snapshot {
+            first.append(p, &self.request, &self.source_heads, self.bootstrap_create_sha256.is_none()
+                && self.interval.is_none() && self.dependency.is_none() && self.mode_change.is_none())?;
+        }
+        Ok(())
     }
 
     fn read(r: &mut Cursor<'_>, suffix: bool) -> Result<Self, CodecError> {
         let request = Request::read(r)?;
         let definition_sha256 = hash(r)?;
-        let source_heads = (0..request.identity.sources.len())
+        let source_heads: Vec<u64> = (0..request.identity.sources.len())
             .map(|_| r.u64())
             .collect::<Result<_, _>>()?;
         let prepared = Box::new(ManagedIcebergTable::read(r)?);
@@ -62,13 +77,15 @@ impl Seed {
         let interval=if suffix {interval::read_interval(r,&request,bootstrap_create_sha256)?}else{None};
         let dependency=if suffix{dependency_reader::read_seed(r,&request,bootstrap_create_sha256,interval.as_ref())?}else{None};
         let mode_change=if suffix{mode_change::read_binding(r,&request,bootstrap_create_sha256,interval.as_ref(),dependency.as_ref())?}else{None};
+        let first_snapshot = if suffix { FirstSnapshot::read(r, &request, &source_heads, bootstrap_create_sha256.is_none()
+            && interval.is_none() && dependency.is_none() && mode_change.is_none())? } else { None };
         Ok(Self {
             request,
             definition_sha256,
             source_heads,
             prepared,
             target,
-            bootstrap_create_sha256,interval,dependency,mode_change,
+            bootstrap_create_sha256,interval,dependency,mode_change,first_snapshot,
         })
     }
 
@@ -237,9 +254,13 @@ impl SeedSlot {
         }
         self.cuts.require_reservation(self.reserved, latest)
     }
-    pub(super) fn read(r: &mut Cursor<'_>, bootstrap: bool, interval:bool,dependency:bool,mode:bool) -> Result<Self, CodecError> {
-        let seed = Seed::read(r, bootstrap||interval||dependency||mode)?;
-        if (!dependency&&seed.bootstrap_create_sha256.is_some()!=bootstrap)||seed.interval.is_some()!=interval||seed.dependency.is_some()!=dependency||seed.mode_change.is_some()!=mode {
+    pub(super) fn payload(&self) -> u8 {
+        self.seed.payload()
+    }
+
+    pub(super) fn read(r: &mut Cursor<'_>, payload: u8) -> Result<Self, CodecError> {
+        let seed = Seed::read(r, payload != SEED)?;
+        if seed.payload() != payload {
             return Err(CodecError::Inconsistent);
         }
         let reserved = PersistedLogId::read_payload(r)?;

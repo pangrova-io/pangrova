@@ -1,14 +1,19 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
+
 import io.grpc.StatusRuntimeException;
+
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.coordinator.query.statement.CompactionIssuance;
+import org.pangrova.coordinator.query.statement.CompactionStageJournal;
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 import org.pangrova.coordinator.query.statement.LanceQualifiedFinalization;
 import org.pangrova.coordinator.query.statement.LanceRecordedPlanningIssuance;
-import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
-import org.pangrova.coordinator.query.statement.CompactionStageJournal;
+import org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.client.CompactionPageClient;
 import org.pangrova.metastore.client.CompactionWindow;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.TaskWindowRecovery;
@@ -16,13 +21,14 @@ import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAut
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageLocator;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -30,9 +36,9 @@ import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.query.api.journal.TaskStateEvent;
-import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
+import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 
-import com.google.protobuf.InvalidProtocolBufferException;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -40,6 +46,7 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 /** A table group has one original dispatch. Stage output stays separate from the physical release. */
 record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects windows, MetaSourceObjects objects,
@@ -477,9 +484,65 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
         call.finish(original, receipt, request.getAttempt().getExecutionOwner().getFencingToken());
     }
 
+    /** The immutable roster and the original window revision are sufficient only to request an exit. */
+    record Drain(CompactionStageCodec.Work work, long revision, TaskStateEvent issued) {}
+
+    Optional<Drain> pendingDrain(TableMaintenanceRun run, ExecutionAnchor claim,
+            WorkerCompactionStatus.Page observed, int index) {
+        var call = new Call(claim.expiresAt());
+        var admitted = WorkerCompactionRunAdmission.reopen(run);
+        var key = new CompactionPageClient.Key(run.tableId(), run.runId(),
+                Long.parseLong(run.details().get("lease_epoch")), observed.ordinal());
+        var page = runtime.compactionPage().page(key, call.deadline, call.workflow).orElseThrow();
+        if (!WorkerCompactionRecoveryRuntime.successor(claim, run) || !page.key().equals(key)
+                || page.attempts().size() != observed.groups() || index < 0 || index >= page.attempts().size()) {
+            throw new SecurityException("Compaction recovery page changed");
+        }
+        if (page.settlement().isPresent()) return Optional.empty();
+        var group = new CompactionWindow(key.table(), key.run(), key.epoch(), key.ordinal(), key.ordinal() + index);
+        var attempt = page.attempts().get(index);
+        var history = call.client.compaction(group, CompactionWorkerTaskAuthority.taskId(attempt), call.deadline);
+        if (history.isEmpty() || history.orElseThrow().drained()) return Optional.empty();
+        var dispatch = history.orElseThrow().dispatch();
+        var issuance = call.read(group, attempt, dispatch);
+        var task = issuance.request();
+        var work = CompactionStageCodec.decodeTask(task);
+        var plan = work.attempt().plan();
+        var source = org.pangrova.protocol.catalog.CompactionStageRequest.admitted(task);
+        var original = new CompactionPlanningRequest(plan.run(), source.key(), plan.table(), plan.budget(),
+                work.catalog(), task.getSecurity(), task.getDeadlineEpochMs());
+        var owner = dispatch.owner();
+        if (!page.plan().equals(plan.identity().admissionSha256())
+                || !page.inventories().get(index).equals(work.attempt().group().inputInventorySha256())
+                || !plan.run().holder().equals(run.details().get("lease_holder"))
+                || !plan.run().versionBefore().equals(run.versionBefore())
+                || !original.tenant().equals(run.details().get("maintenance_tenant"))
+                || !original.principal().equals(run.actor()) || !plan.budget().equals(admitted.budget())
+                || original.deadlineEpochMs() != admitted.deadline().toEpochMilli()
+                || !original.catalogSha256().equals(admitted.catalogSha256())
+                || !original.securitySha256().equals(admitted.securitySha256())
+                || !original.tableSha256().equals(admitted.tableSha256())
+                || !owner.getOwnerId().equals(admitted.ownerId())
+                || !owner.getOwnerIncarnation().equals(admitted.ownerIncarnation())
+                || owner.getFencingToken() != admitted.executionFence()) {
+            throw new SecurityException("Compaction drain differs from the original run admission");
+        }
+        call.existing();
+        return Optional.of(new Drain(work, dispatch.revision(), issuance.event()));
+    }
+
     @Override
     public boolean recover(CompactionStageCodec.Work work, ExecutionAnchor successor, long revision, byte[] receipt) {
-        var call = new Call(successor.expiresAt());
+        return recover(work, successor, revision, receipt, new Call(successor.expiresAt()));
+    }
+
+    void recover(Drain original, ExecutionAnchor successor, byte[] receipt, BooleanSupplier active) {
+        recover(original.work(), successor, original.revision(), receipt,
+                new Call(successor.expiresAt(), Optional.of(active)));
+    }
+
+    private boolean recover(CompactionStageCodec.Work work, ExecutionAnchor successor, long revision,
+            byte[] receipt, Call call) {
         var process = runtime.currentProcessFence().getIdentity();
         var original = call.lookup(work).orElseThrow();
         if (!successor.ownerId().equals(process.getCoordinatorId())
@@ -498,7 +561,14 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
         private final MetaCallDeadline workflow;
         private final TaskWindowRecovery client;
 
+        private final Optional<BooleanSupplier> recovery;
+
         private Call(Instant expiry) {
+            this(expiry, Optional.empty());
+        }
+
+        private Call(Instant expiry, Optional<BooleanSupplier> recovery) {
+            this.recovery = recovery;
             var cap = MetaCallDeadline.absoluteAfter(CALL);
             deadline = expiry != null && expiry.isBefore(cap)
                     ? expiry.truncatedTo(java.time.temporal.ChronoUnit.MICROS) : cap;
@@ -521,6 +591,9 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
             custody.save(TaskWindowCustody.action(original), original.toByteArray());
             if (original.hasComplete() || original.hasCancel()) existing();
             else ready();
+            if (recovery.isPresent() && !recovery.orElseThrow().getAsBoolean()) {
+                throw new IllegalStateException("Compaction recovery is no longer serving this grant");
+            }
             try {
                 var status = operation.submit();
                 if (!status.hasReceipt()) {

@@ -243,7 +243,7 @@ public final class ReadTaskWindow {
         public static Source emptyFullMaterialization(TaskRequest task,IcebergInputReader.Input input,
                 MaterializationDefinitionClient.Intent intent,String output,String authorization) {
             org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.prefix(task);
-            require(task.getSplitsCount()==0&&input.snapshot().snapshotId()==0&&input.snapshot().headRevision()==1,
+            require(task.getSplitsCount() == 0 && input.snapshot().snapshotId() == -1 && input.snapshot().headRevision() == 1,
                     "Missing original empty declaration");
             String proof=input.snapshot().emptyDeclarationProof().orElseThrow();
             return new Source(fullIdentity(true,input,proof,intent.refreshOperationSha256(),output,authorization));
@@ -255,7 +255,9 @@ public final class ReadTaskWindow {
             var source=sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
                 out.writeBytes("PANGROVA-META-MATERIALIZATION-FULL-SOURCE-WINDOW-V17\0");
                 out.writeByte(mode);out.writeLong(input.uuid().getMostSignificantBits());out.writeLong(input.uuid().getLeastSignificantBits());
-                out.writeLong(input.snapshot().headRevision());out.writeLong(input.snapshot().snapshotId());
+                // The Java Iceberg API uses -1 for no snapshot. The Meta commitment uses unsigned zero.
+                out.writeLong(input.snapshot().headRevision());
+                out.writeLong(empty ? 0 : input.snapshot().snapshotId());
                 out.write(SourceCatalogIntentCodec.digestBytes(input.snapshot().headSha256()));
                 out.write(SourceCatalogIntentCodec.digestBytes(proof));
             })));
