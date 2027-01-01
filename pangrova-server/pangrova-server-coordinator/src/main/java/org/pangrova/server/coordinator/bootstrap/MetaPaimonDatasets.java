@@ -286,6 +286,45 @@ record MetaPaimonDatasets(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentP
                 && claim != null && claim.hold().equals(hold));
     }
 
+    /**
+     * Serving-port hold acquisition for the exact original Dataset owner. The caller's
+     * authenticated tenant and principal must still match the durable owner row.
+     */
+    void pin(String tenant, String principal, PaimonRetainedPublication publication, SnapshotPinOwner identity) {
+        require(identity.isTrainingDataset());
+        var prior = owner(identity);
+        require(prior.row().key().tenant().equals(tenant) && prior.row().principal().equals(principal));
+        pin(publication, identity);
+    }
+
+    /** Serving-port revalidation of the exact retained Dataset publication and owner. */
+    void validate(String tenant, String principal, PaimonRetainedPublication publication, SnapshotPinOwner identity) {
+        require(identity.isTrainingDataset());
+        var ref = publication.reference();
+        var prior = owner(identity);
+        require(prior.row().key().tenant().equals(tenant) && prior.row().principal().equals(principal));
+        var selected = reopen(ref, identity, false);
+        require(publication.equals(selected.original().publication()));
+    }
+
+    /** Serving-port release of the exact Dataset publication after its durable release claim exists. */
+    void revoke(String tenant, String principal, PaimonRetainedPublication publication, SnapshotPinOwner identity) {
+        require(identity.isTrainingDataset());
+        var ref = publication.reference();
+        var prior = owner(identity);
+        require(prior.row().key().tenant().equals(tenant) && prior.row().principal().equals(principal));
+        var source = prior.hold().source();
+        var name = new QualifiedTableName(ref.deployment().catalog(), ref.schema(), ref.table());
+        require(prior.row().key().tenant().equals(ref.tenant())
+                && name.toString().equals(source.id())
+                && source.snapshot().equals(Long.toString(ref.snapshot()))
+                && source.uuid().equals(ref.tableUuid().toString())
+                && source.location().equals(ref.tableRoot())
+                && source.schemaFingerprint().equals(ref.schemaFingerprint())
+                && prior.hold().readIdentity().equals(ref.readIdentity()));
+        revoke(ref.tenant(), prior.hold());
+    }
+
     private static void require(boolean selected) {
         if (!selected) throw new SecurityException("Paimon source differs from original accepted owner");
     }

@@ -1074,7 +1074,8 @@ public final class CoordinatorBootstrap {
     private void startCatalogs(MetaStartup meta) {
         var owners = new MetaNativeDatasetAuthorities(metaRuntime, metaCatalogProjection,
                 () -> maintenanceLeaderElection == null ? java.util.OptionalLong.empty()
-                        : maintenanceLeaderElection.verifiedHeldEpoch());
+                        : maintenanceLeaderElection.verifiedHeldEpoch(),
+                security.metaCatalogAuthority());
         nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(), () -> query,
                 ha::haService, owners, secretResolver);
         releasePolicies.realtimeEvents().install(nativeDatasetControl);

@@ -266,12 +266,14 @@ class PaimonServingAppendPlanningTest {
                         return false;
                     }
                     if (!method.getName().equals("select")) throw new AssertionError(method);
-                    assertThat(arguments[0]).isEqualTo(new SourceTableKey("tenant", TABLE));
+                    var args = arguments.length == 3 && arguments[0] instanceof org.pangrova.connector.api.session.ConnectorSession
+                            ? java.util.Arrays.copyOfRange(arguments, 1, 3) : arguments;
+                    assertThat(args[0]).isEqualTo(new SourceTableKey("tenant", TABLE));
                     if (lookup) {
-                        assertThat(arguments[1]).isIn(OptionalLong.empty(),
+                        assertThat(args[1]).isIn(OptionalLong.empty(),
                                 OptionalLong.of(state.get().publication().snapshot()));
                     } else {
-                        assertThat(arguments[1]).isEqualTo(OptionalLong.empty());
+                        assertThat(args[1]).isEqualTo(OptionalLong.empty());
                     }
                     return Optional.of(state.get());
                 });

@@ -49,6 +49,10 @@ final class MetaPaimonRead {
         this.projection = projection; this.secrets = secrets; this.plugins = plugins;
     }
 
+    MetaCatalogDeploymentProjection projection() { return projection; }
+    SecretResolver secrets() { return secrets; }
+    Optional<Path> plugins() { return plugins; }
+
     synchronized void bindQueryStates(Function<String, QueryStateMachine> states) {
         if (queryStates != null) throw new IllegalStateException("Paimon query owner lookup is already installed");
         queryStates = java.util.Objects.requireNonNull(states);
@@ -300,7 +304,15 @@ final class MetaPaimonRead {
         return new Reselection(bind(catalogs, target, row, issued(access, expected)), row);
     }
 
+    /** Exact selected serving view plus the original Meta parent retained for receipt and membership RPCs. */
+    record Serving(PaimonServingCatalog.Selected selected, Selection selection, MetaPaimonParent parent,
+            java.util.Map<String, String> properties, PaimonSchema schema) {}
+
     private Selection bind(CoordinatorMetaCatalogAuthority catalogs, MetaPaimonTables.Selection target, Schema row, Held held) {
+        return bindServing(catalogs, target, row, held).selection();
+    }
+
+    private Serving bindServing(CoordinatorMetaCatalogAuthority catalogs, MetaPaimonTables.Selection target, Schema row, Held held) {
         var access = target.access();
         var key = target.target();
         var properties = new MetaPaimonTables(catalogs, projection, secrets, plugins).resolved(target);
@@ -312,10 +324,73 @@ final class MetaPaimonRead {
                         : format.metadataSelection(parent.publication(), schema.seed()));
         var observation = new PaimonRetainedPublication.ObservedMetadata(parent.publication(), binding);
         var metadata = schemaReceipt(parent, schema, row);
-        target.requireCurrent();
-        return new Selection(observation.selection(), new SelectedTableRead(access.tenant(), access.principal(), access.revision(),
+        var declaration = new SourceCatalogDeclaration(schema.root().deployment(), target.descriptor().provider(),
+                target.descriptor().properties(), target.descriptor().allowedTenants(),
+                target.descriptor().storageContract());
+        var selected = new PaimonServingCatalog.Selected(parent.publication(), schema.seed(), declaration);
+        var selection = new Selection(observation.selection(), new SelectedTableRead(access.tenant(), access.principal(), access.revision(),
                 schema.root().deployment(), key, binding.schemaIdentity().orElseThrow().tableIdentity(),
                 row.headRevision(), row.parentSnapshot(), row.published().orElseThrow().requestDigest(), metadata, Optional.of(held)));
+        target.requireCurrent();
+        return new Serving(selected, selection, parent, properties, schema);
+    }
+
+    /**
+     * Select one published serving snapshot under the original live ConnectorSession. The original
+     * Meta query pin is still acquired and rechecked here; this never fabricates a publication.
+     */
+    java.util.Optional<Serving> servingSelect(CoordinatorMetaCatalogAuthority catalogs, Access access,
+            QualifiedTableName key, OptionalLong snapshot,
+            ConnectorQueryAuthority owner, org.pangrova.connector.api.session.ConnectorSession session) {
+        try (var operation = owner.enterOperation()) {
+            if (session.getQueryAuthority().orElseThrow(MetaPaimonRead::denied) != owner) throw denied();
+            var target = target(access, key);
+            var cut = target.foreground();
+            var row = cut.schema();
+            if (row.published().isEmpty()) {
+                if (snapshot.isPresent()) throw denied();
+                return java.util.Optional.empty();
+            }
+            long version = snapshot.orElse(row.parentSnapshot());
+            if (version <= 0 || version > row.parentSnapshot()) {
+                throw new SecurityException("No exact accepted Paimon snapshot");
+            }
+            var manual = quality(owner);
+            Held held = manual.isPresent() ? issueQuality(target, owner, row, version, manual.orElseThrow())
+                    : issue(target, owner, row, version, snapshot.isEmpty()
+                            && MetaPaimonMutationPolicy.currentTarget(state(access, owner).getSql(), key, access, session));
+            var pinned = foreground(access, held);
+            var result = bindServing(catalogs, target, pinned, held);
+            target.requireCurrent();
+            return java.util.Optional.of(result);
+        }
+    }
+
+    /** Observe an originally registered empty head under the exact live ConnectorSession. */
+    java.util.Optional<PaimonServingCatalog.Initial> servingInitial(CoordinatorMetaCatalogAuthority catalogs,
+            Access access, QualifiedTableName key, ConnectorQueryAuthority owner,
+            org.pangrova.connector.api.session.ConnectorSession session) {
+        try (var operation = owner.enterOperation()) {
+            if (session.getQueryAuthority().orElseThrow(MetaPaimonRead::denied) != owner) throw denied();
+            var target = target(access, key);
+            var cut = target.foreground();
+            var row = cut.schema();
+            if (row.published().isPresent()) return java.util.Optional.empty();
+            var properties = new MetaPaimonTables(catalogs, projection, secrets, plugins).resolved(target);
+            var descriptor = target.descriptor();
+            var initial = PaimonSchema.installed(plugins, format -> {
+                var schema = PaimonSchema.restore(format, properties, row);
+                var declaration = new SourceCatalogDeclaration(schema.root().deployment(), descriptor.provider(),
+                        descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract());
+                var value = new PaimonServingCatalog.Initial(schema.root(), row.reference(), schema.seed(),
+                        declaration);
+                var binding = format.emptySelection(value);
+                MetaPaimonEmptyRead.capture(owner, cut, target, schema, binding);
+                return value;
+            });
+            target.requireCurrent();
+            return java.util.Optional.of(initial);
+        }
     }
 
     ConnectorReadSelection requireEmpty(Access access, EmptyPaimonReadProof proof, ConnectorQueryAuthority owner) {

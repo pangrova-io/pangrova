@@ -44,8 +44,8 @@ final class PaimonGeneratedSnapshotPinProvider implements SnapshotPinProvider {
         var authority = session.getQueryAuthority().orElseThrow();
         try (var operation = authority.enterOperation()) {
             var selected = select(key, version(snapshot), expected);
-            host.pin(selected.publication(), owner);
-            host.validate(selected.publication(), owner);
+            host.pin(session, selected.publication(), owner);
+            host.validate(session, selected.publication(), owner);
         }
     }
 
@@ -56,24 +56,24 @@ final class PaimonGeneratedSnapshotPinProvider implements SnapshotPinProvider {
         try (var operation = authority.enterOperation()) {
             var selected = select(key, version(snapshot), expected);
             var publication = selected.publication();
-            host.validate(publication, owner);
+            host.validate(session, publication, owner);
             var budget = SplitPlanningBudget.standard();
             Runnable checkpoint = () -> {
                 budget.check(0);
                 if (authority.isClosed()) throw new IllegalStateException("Paimon generated read scope closed");
             };
             var members = publication.sdkMembers(
-                    start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
+                    start -> host.members(session, publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
             int[] confirmed = {0};
             // This is the original protected physical SDK inspection, not the ordinary merge-on-read
             // route or a Dataset qualification. The host confirms each actual SDK candidate.
-            var observed = format.inspect(host.acceptedRequest(publication, owner), members, config,
-                    selected.declaration(), value -> host.validate(value, owner), checkpoint,
+            var observed = format.inspect(host.acceptedRequest(session, publication, owner), members, config,
+                    selected.declaration(), value -> host.validate(session, value, owner), checkpoint,
                     candidates -> {
                         checkpoint.run();
                         confirmed[0] = Math.addExact(confirmed[0], candidates.size());
                         budget.check(confirmed[0]);
-                        if (host.requireFiles(publication, owner, candidates).size() != candidates.size()) {
+                        if (host.requireFiles(session, publication, owner, candidates).size() != candidates.size()) {
                             throw new IllegalStateException("Paimon generated candidate membership changed");
                         }
                     });
@@ -81,7 +81,7 @@ final class PaimonGeneratedSnapshotPinProvider implements SnapshotPinProvider {
                 throw new IllegalStateException("Paimon generated read did not confirm the complete SDK selection");
             }
             requireSelection(publication, observed, expected);
-            host.validate(publication, owner);
+            host.validate(session, publication, owner);
             checkpoint.run();
         } catch (RuntimeException failure) {
             throw failure;
@@ -96,9 +96,9 @@ final class PaimonGeneratedSnapshotPinProvider implements SnapshotPinProvider {
         var authority = session.getQueryAuthority().orElseThrow();
         try (var operation = authority.enterOperation()) {
             // A same-name replacement or a newer head can never act as the previous publication.
-            var exact = host.retainedGeneratedValuePublication(key, version(snapshot), owner, expected)
+            var exact = host.retainedGeneratedValuePublication(session, key, version(snapshot), owner, expected)
                     .orElseThrow(() -> new IllegalStateException("Original Paimon generated owner is absent"));
-            host.revoke(exact, owner);
+            host.revoke(session, exact, owner);
         }
     }
 
@@ -107,9 +107,9 @@ final class PaimonGeneratedSnapshotPinProvider implements SnapshotPinProvider {
         var key = key(catalogName, schema, table, owner, expected);
         var authority = session.getQueryAuthority().orElseThrow();
         try (var operation = authority.enterOperation()) {
-            var exact = host.retainedGeneratedValuePublication(key, version(snapshot), owner, expected);
+            var exact = host.retainedGeneratedValuePublication(session, key, version(snapshot), owner, expected);
             if (exact.isEmpty()) return false;
-            host.revoke(exact.orElseThrow(), owner);
+            host.revoke(session, exact.orElseThrow(), owner);
             return true;
         }
     }
@@ -128,7 +128,7 @@ final class PaimonGeneratedSnapshotPinProvider implements SnapshotPinProvider {
     }
 
     private PaimonServingCatalog.Selected select(SourceTableKey key, long snapshot, TableIdentity expected) {
-        var selected = host.select(key, OptionalLong.of(snapshot)).orElseThrow(
+        var selected = host.select(session, key, OptionalLong.of(snapshot)).orElseThrow(
                 () -> new IllegalStateException("Original Paimon generated snapshot is unavailable"));
         var publication = selected.publication();
         var root = publication.root();

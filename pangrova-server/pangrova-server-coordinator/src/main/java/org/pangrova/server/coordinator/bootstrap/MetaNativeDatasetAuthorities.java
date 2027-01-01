@@ -35,14 +35,21 @@ final class MetaNativeDatasetAuthorities {
     private final MetaLanceOrdinarySlots files;
     private final MetaRealtimeEventStages events;
     private final Supplier<OptionalLong> maintenance;
+    private final Optional<CoordinatorMetaCatalogAuthority> authority;
 
     MetaNativeDatasetAuthorities(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentProjection catalogs,
             Supplier<OptionalLong> maintenance) {
+        this(runtime, catalogs, maintenance, null);
+    }
+
+    MetaNativeDatasetAuthorities(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentProjection catalogs,
+            Supplier<OptionalLong> maintenance, CoordinatorMetaCatalogAuthority authority) {
         this.runtime = Objects.requireNonNull(runtime);
         this.projection = Objects.requireNonNull(catalogs);
         files = new MetaLanceOrdinarySlots(runtime, catalogs);
         this.maintenance = Objects.requireNonNull(maintenance);
         events = new MetaRealtimeEventStages(runtime, maintenance);
+        this.authority = Optional.ofNullable(authority);
     }
 
     /** Native read placement installed by the independently trusted release owners. */
@@ -76,12 +83,14 @@ final class MetaNativeDatasetAuthorities {
                 || descriptor.properties().containsKey("external_read_root")) {
             return Optional.empty();
         }
-        return Optional.of(new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority()));
+        return Optional.of(new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority(),
+                runtime, projection, authority.orElse(null)));
     }
 
     ManagedSourceCatalog catalog(SourceCatalogDeployment deployment, EligibleReads eligible) {
         var descriptor = requireDeployment(deployment);
-        return new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority());
+        return new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority(),
+                runtime, projection, authority.orElse(null));
     }
 
     StageFileSnapshotAuthority stageFiles(SourceCatalogDeployment deployment) {

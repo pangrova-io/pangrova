@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
@@ -17,6 +18,7 @@ import org.pangrova.protocol.source.CanonicalConnectorSplit;
 
 /** Enumerates accepted history under the caller's existing, draining query owner. */
 final class PaimonSnapshotHistorySplitSource implements ConnectorSplitSource {
+    private final ConnectorSession session;
     private final PaimonServingCatalog host;
     private final SourceTableKey table;
     private final PaimonServingCatalog.Selected upper;
@@ -27,9 +29,10 @@ final class PaimonSnapshotHistorySplitSource implements ConnectorSplitSource {
     private int payloadBytes;
     private boolean closed;
 
-    PaimonSnapshotHistorySplitSource(PaimonServingCatalog host, SourceTableKey table,
-            PaimonServingCatalog.Selected upper, ConnectorQueryAuthority authority,
+    PaimonSnapshotHistorySplitSource(ConnectorSession session, PaimonServingCatalog host,
+            SourceTableKey table, PaimonServingCatalog.Selected upper, ConnectorQueryAuthority authority,
             Function<PaimonRetainedPublication, SnapshotPinOwner> pin, SplitPlanningBudget budget) {
+        this.session = Objects.requireNonNull(session);
         this.host = Objects.requireNonNull(host);
         this.table = Objects.requireNonNull(table);
         this.upper = Objects.requireNonNull(upper);
@@ -49,7 +52,7 @@ final class PaimonSnapshotHistorySplitSource implements ConnectorSplitSource {
         int nextPayloadBytes = payloadBytes;
         try (var operation = authority.enterOperation()) {
             checkpoint();
-            var publications = host.historyPage(table, boundary, after, width);
+            var publications = host.historyPage(session, table, boundary, after, width);
             checkpoint();
             if (publications.size() != width) throw new IllegalStateException("Incomplete Paimon history split page");
             var splits = new ArrayList<ConnectorSplit>(width);
@@ -62,7 +65,7 @@ final class PaimonSnapshotHistorySplitSource implements ConnectorSplitSource {
                     throw new IllegalStateException("Paimon history differs from its frozen split boundary");
                 }
                 var owner = pin.apply(publication);
-                var accepted = host.acceptedRequest(publication, owner);
+                var accepted = host.acceptedRequest(session, publication, owner);
                 if (!publication.equals(accepted.accepted())) {
                     throw new IllegalStateException("Paimon history task receipt changed after admission");
                 }
@@ -75,7 +78,7 @@ final class PaimonSnapshotHistorySplitSource implements ConnectorSplitSource {
                 int granted = budget.encodedMetadata().reserve(size);
                 reserved = Math.addExact(reserved, granted);
                 if (granted != size) throw new IllegalStateException("Paimon history exceeds its stage byte grant");
-                host.validate(publication, owner);
+                host.validate(session, publication, owner);
                 checkpoint();
                 splits.add((CanonicalConnectorSplit) () -> split);
             }

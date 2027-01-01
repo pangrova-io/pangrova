@@ -195,10 +195,13 @@ class PaimonInitialWriteAdmissionTest {
                 new Class<?>[] {ManagedSourceCatalog.class, PaimonServingCatalog.Provider.class,
                         PaimonServingCatalog.class}, (proxy, method, args) -> {
                     if (method.getName().equals("paimonServingCatalog")) return proxy;
-                    assertThat(args[0]).isEqualTo(new SourceTableKey("tenant", TABLE));
+                    var arguments = args.length > 0
+                            && args[0] instanceof org.pangrova.connector.api.session.ConnectorSession
+                            ? java.util.Arrays.copyOfRange(args, 1, args.length) : args;
+                    assertThat(arguments[0]).isEqualTo(new SourceTableKey("tenant", TABLE));
                     if (method.getName().equals("initial")) return Optional.of(state.get());
                     if (!method.getName().equals("select")) throw new AssertionError(method);
-                    assertThat(args[1]).isEqualTo(OptionalLong.empty());
+                    assertThat(arguments[1]).isEqualTo(OptionalLong.empty());
                     return Optional.empty();
                 });
         return new ConnectorContext() {

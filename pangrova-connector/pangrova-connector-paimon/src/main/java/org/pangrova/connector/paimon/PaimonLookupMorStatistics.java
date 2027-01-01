@@ -3,6 +3,7 @@ package org.pangrova.connector.paimon;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -19,13 +20,14 @@ import java.util.function.Function;
 final class PaimonLookupMorStatistics {
     private PaimonLookupMorStatistics() {}
 
-    static TableStatistics inspect(PaimonServingCatalog host, PaimonServingCatalog.Selected selected,
-            ConnectorReadSelection binding, SnapshotPinOwner owner, Map<String, String> config,
-            Function<StorageProfile, ObjectStoreAccessorProvider> providers, Runnable checkpoint) {
+    static TableStatistics inspect(ConnectorSession session, PaimonServingCatalog host,
+            PaimonServingCatalog.Selected selected, ConnectorReadSelection binding, SnapshotPinOwner owner,
+            Map<String, String> config, Function<StorageProfile, ObjectStoreAccessorProvider> providers,
+            Runnable checkpoint) {
         checkpoint.run();
         var publication = selected.publication();
         var root = publication.root();
-        var accepted = host.acceptedRequest(publication, owner);
+        var accepted = host.acceptedRequest(session, publication, owner);
         if (!publication.equals(accepted.accepted())) {
             throw new IllegalStateException("LOOKUP metadata differs from the selected publication");
         }
@@ -37,8 +39,8 @@ final class PaimonLookupMorStatistics {
             throw new IllegalArgumentException("LOOKUP metadata requires a qualified original storage reader");
         }
         var members = publication.sdkMembers(
-                start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
-        host.validate(publication, owner);
+                start -> host.members(session, publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
+        host.validate(session, publication, owner);
         try (var input = PaimonCatalogAppendSession.openOrderedAccepted(
                 accepted, members, location, () -> providers.apply(location.profile()), checkpoint)) {
             var snapshot = input.loader().load().orElseThrow();
@@ -52,7 +54,7 @@ final class PaimonLookupMorStatistics {
                     || !binding.schemaIdentity().equals(checked.schemaIdentity()) || members.hasNext()) {
                 throw new IllegalStateException("LOOKUP metadata differs from the selected schema and membership");
             }
-            host.validate(publication, owner);
+            host.validate(session, publication, owner);
             checkpoint.run();
             return stats;
         } catch (IOException failure) {

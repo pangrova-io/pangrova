@@ -17,8 +17,11 @@ import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.enums.MetadataTableKind;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonOssLogicalReadSource;
 import org.pangrova.protocol.catalog.OriginalRetainedFile;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
@@ -44,12 +47,29 @@ final class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileSn
     private final CatalogDescriptor descriptor;
     private final MetaNativeDatasetAuthorities.EligibleReads eligible;
     private final MetaStageFileAuthority stageFiles;
+    private final Optional<MetaPaimonServingHost> paimon;
 
     MetaNativeSourceCatalog(CatalogDescriptor descriptor,
             MetaNativeDatasetAuthorities.EligibleReads eligible, MetaStageFileAuthority stageFiles) {
+        this(descriptor, eligible, stageFiles, (MetaPaimonServingHost) null);
+    }
+
+    MetaNativeSourceCatalog(CatalogDescriptor descriptor,
+            MetaNativeDatasetAuthorities.EligibleReads eligible, MetaStageFileAuthority stageFiles,
+            MetaPaimonServingHost paimon) {
         this.descriptor = Objects.requireNonNull(descriptor);
         this.eligible = Objects.requireNonNull(eligible);
         this.stageFiles = Objects.requireNonNull(stageFiles);
+        this.paimon = Optional.ofNullable(paimon);
+    }
+
+    MetaNativeSourceCatalog(CatalogDescriptor descriptor,
+            MetaNativeDatasetAuthorities.EligibleReads eligible, MetaStageFileAuthority stageFiles,
+            CoordinatorMetaRuntime runtime, org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection projection,
+            CoordinatorMetaCatalogAuthority authority) {
+        this(descriptor, eligible, stageFiles,
+                runtime == null || projection == null || authority == null ? null
+                        : new MetaPaimonServingHost(descriptor, eligible, runtime, projection, authority));
     }
 
     @Override public SourceCatalogDeployment deployment() {
@@ -126,8 +146,14 @@ final class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileSn
                 "Meta source catalog " + operation + " requires the original authenticated Meta owner");
     }
 
-    /** Managed Paimon SQL reads are served by MetaPaimonRead through MetaPlanningCatalog, not this SPI. */
+    /**
+     * Session-less SPI calls stay failed closed: they carry no live tenant/principal/query owner.
+     * Session-bearing overloads delegate to the original Meta Paimon read and Dataset owners.
+     */
     private final class MetaPaimonServingCatalog implements PaimonServingCatalog {
+        private MetaPaimonServingHost host(String operation) {
+            return paimon.orElseThrow(() -> unsupported("Paimon " + operation));
+        }
         @Override public Optional<PaimonServingCatalog.Selected> select(SourceTableKey key, OptionalLong snapshot) {
             throw unsupported("Paimon select");
         }
@@ -148,6 +174,56 @@ final class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileSn
         @Override public List<PaimonRetainedFileRead> requireFiles(PaimonRetainedPublication publication,
                 SnapshotPinOwner owner, List<PaimonRetainedFileRead.Candidate> candidates) {
             throw unsupported("Paimon requireFiles");
+        }
+
+        @Override public Optional<PaimonServingCatalog.Selected> select(ConnectorSession session,
+                SourceTableKey key, OptionalLong snapshot) {
+            return host("select").select(session, key, snapshot);
+        }
+        @Override public Optional<PaimonServingCatalog.Initial> initial(ConnectorSession session,
+                SourceTableKey key) {
+            return host("initial").initial(session, key);
+        }
+        @Override public List<SchemaTableName> tables(ConnectorSession session, String tenant) {
+            return host("tables").tables(session, tenant);
+        }
+        @Override public void pin(ConnectorSession session, PaimonRetainedPublication publication,
+                SnapshotPinOwner owner) {
+            host("pin").pin(session, publication, owner);
+        }
+        @Override public void validate(ConnectorSession session, PaimonRetainedPublication publication,
+                SnapshotPinOwner owner) {
+            host("validate").validate(session, publication, owner);
+        }
+        @Override public void revoke(ConnectorSession session, PaimonRetainedPublication publication,
+                SnapshotPinOwner owner) {
+            host("revoke").revoke(session, publication, owner);
+        }
+        @Override public PaimonAcceptedRequest acceptedRequest(ConnectorSession session,
+                PaimonRetainedPublication publication, SnapshotPinOwner owner) {
+            return host("acceptedRequest").acceptedRequest(session, publication, owner);
+        }
+        @Override public List<CatalogObjectMembership.Receipt> members(ConnectorSession session,
+                PaimonRetainedPublication publication, SnapshotPinOwner owner, long start, int limit) {
+            return host("members").members(session, publication, owner, start, limit);
+        }
+        @Override public List<PaimonRetainedFileRead> requireFiles(ConnectorSession session,
+                PaimonRetainedPublication publication, SnapshotPinOwner owner,
+                List<PaimonRetainedFileRead.Candidate> candidates) {
+            return host("requireFiles").requireFiles(session, publication, owner, candidates);
+        }
+        @Override public boolean supportsSnapshotHistory(PaimonServingCatalog.Selected boundary) {
+            return paimon.map(value -> value.supportsSnapshotHistory(boundary)).orElse(false);
+        }
+        @Override public boolean supportsLookupMorRead(PaimonServingCatalog.Selected boundary) {
+            return paimon.map(value -> value.supportsLookupMorRead(boundary)).orElse(false);
+        }
+        @Override public boolean supportsManifestMetadata(PaimonServingCatalog.Selected boundary,
+                MetadataTableKind kind) {
+            return paimon.map(value -> value.supportsManifestMetadata(boundary, kind)).orElse(false);
+        }
+        @Override public boolean supportsOssLogicalRead(PaimonOssLogicalReadSource source) {
+            return paimon.map(value -> value.supportsOssLogicalRead(source)).orElse(false);
         }
     }
 }

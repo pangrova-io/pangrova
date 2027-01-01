@@ -20,6 +20,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.paimon.handle.PaimonFilesTableHandle;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
@@ -59,8 +60,8 @@ final class PaimonAcceptedManifestReads {
         }
     }
 
-    static Relation discover(PaimonServingCatalog host, String catalog, SourceTableKey table,
-            Selected selected, MetadataTableKind kind) {
+    static Relation discover(PaimonServingCatalog host, ConnectorSession session, String catalog,
+            SourceTableKey table, Selected selected, MetadataTableKind kind) {
         var input = qualify(host, catalog, table, selected, kind);
         return kind == MetadataTableKind.PARTITIONS ? new Partitions(input, Optional.empty()) : input;
     }
@@ -82,11 +83,12 @@ final class PaimonAcceptedManifestReads {
         return new Input(table, selected, kind, publication.snapshot());
     }
 
-    static ConnectorReadSelection bind(PaimonServingCatalog host, String catalog, String tenant, Relation handle) {
+    static ConnectorReadSelection bind(PaimonServingCatalog host, ConnectorSession session, String catalog,
+            String tenant, Relation handle) {
         var requested = handle.source();
         var table = requested.table();
         if (!table.tenant().equals(tenant)) throw new SecurityException("Paimon metadata tenant changed");
-        var selected = host.select(table, OptionalLong.of(requested.version())).orElseThrow();
+        var selected = host.select(session, table, OptionalLong.of(requested.version())).orElseThrow();
         var observed = requested.boundary();
         if ((!selected.publication().root().equals(observed.publication().root())
                 && !observed.publication().root().followsOriginal(selected.publication().root()))

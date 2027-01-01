@@ -65,7 +65,7 @@ final class PaimonRetainedScalarIndex implements ConnectorIndexCapabilities {
     @Override public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
         if (!session.getSchema().equals(Optional.of(schema))) return Optional.empty();
         var key = new SourceTableKey(tenant, new SchemaTableName(schema, table));
-        return host.select(key, OptionalLong.empty()).filter(this::eligible)
+        return host.select(session, key, OptionalLong.empty()).filter(this::eligible)
                 .map(selected -> new Snapshots(key, selected.publication().root()));
     }
 
@@ -92,7 +92,7 @@ final class PaimonRetainedScalarIndex implements ConnectorIndexCapabilities {
             }
             var root = selected.publication().root().scope().tableRoot();
             var location = PaimonObjectStoreCatalog.retainedRoute(config, root);
-            return new PaimonRetainedColumnReader(host, selected, location,
+            return new PaimonRetainedColumnReader(session, host, selected, location,
                     () -> providers.apply(location.profile()), Map.copyOf(allowed));
         });
     }
@@ -140,21 +140,21 @@ final class PaimonRetainedScalarIndex implements ConnectorIndexCapabilities {
         };
         var location = PaimonObjectStoreCatalog.retainedRoute(config, publication.root().scope().tableRoot());
         checkpoint.run();
-        host.pin(publication, owner);
+        host.pin(session, publication, owner);
         try {
-            var accepted = host.acceptedRequest(publication, owner);
+            var accepted = host.acceptedRequest(session, publication, owner);
             if (!publication.equals(accepted.accepted())) {
                 throw new IllegalStateException("Paimon index inventory publication changed");
             }
             var members = publication.sdkMembers(
-                    start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
+                    start -> host.members(session, publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
             try (var scan = PaimonRetainedFileScan.openOrdered(accepted, members, location,
-                    () -> providers.apply(location.profile()), value -> host.validate(value, owner), checkpoint)) {
+                    () -> providers.apply(location.profile()), value -> host.validate(session, value, owner), checkpoint)) {
                 budget.check(scan.splits().size());
                 var selectedFiles = scan.scalarFiles(checkpoint);
                 var expected = selectedFiles.iterator();
                 scan.visitNativeCandidates(selected.declaration(), checkpoint, candidates -> {
-                    var admitted = host.requireFiles(publication, owner, candidates);
+                    var admitted = host.requireFiles(session, publication, owner, candidates);
                     if (admitted.size() != candidates.size()) {
                         throw new IllegalStateException("Incomplete Paimon scalar receipt cohort");
                     }
@@ -176,7 +176,7 @@ final class PaimonRetainedScalarIndex implements ConnectorIndexCapabilities {
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot verify Paimon scalar inventory", failure);
         } finally {
-            host.revoke(publication, owner);
+            host.revoke(session, publication, owner);
         }
     }
 
@@ -197,7 +197,7 @@ final class PaimonRetainedScalarIndex implements ConnectorIndexCapabilities {
                 if (id <= 0 || !Long.toString(id).equals(token)) throw new IllegalArgumentException("Invalid snapshot");
                 version = OptionalLong.of(id);
             }
-            var selected = host.select(key, version).orElseThrow(() ->
+            var selected = host.select(session, key, version).orElseThrow(() ->
                     new SnapshotExpiredException(token, "Paimon scalar snapshot is unavailable"));
             if (!root.equals(selected.publication().root()) || !eligible(selected)
                     || (version.isPresent() && version.getAsLong() != selected.publication().snapshot())) {

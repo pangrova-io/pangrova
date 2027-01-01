@@ -55,6 +55,76 @@ class MetaNativeCapabilityRefusalTest {
     }
 
     @Test
+    void paimonServingCatalogFailsClosedWithoutAnAuthorizedSessionOwner() {
+        var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("warehouse", "s3://bucket/warehouse", "type", "meta"), "", Set.of("tenant"),
+                "paimon-incarnation", 1);
+        var eligible = new MetaNativeDatasetAuthorities.EligibleReads(ignored -> false, ignored -> false,
+                ignored -> false, ignored -> false);
+        var serving = new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority())
+                .paimonServingCatalog();
+        var session = session();
+        var publication = new org.pangrova.protocol.catalog.PaimonRetainedPublication(
+                new org.pangrova.protocol.catalog.PaimonRetainedPublication.Root(
+                        new SourceCatalogDeployment("lake", "paimon-incarnation", 1), "tenant",
+                        UUID.fromString("11111111-1111-1111-1111-111111111111"), "main", "db", "events",
+                        new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(
+                                "a".repeat(64), "s3://bucket/warehouse/events"),
+                        0, "b".repeat(64)),
+                UUID.fromString("22222222-2222-2222-2222-222222222222"), 1, "c".repeat(64), "d".repeat(64),
+                "e".repeat(64), 1);
+        var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forTrainingDataset("f".repeat(64));
+        assertThatThrownBy(() -> serving.select(KEY, OptionalLong.empty()))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.tables("tenant"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.pin(publication, owner))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.validate(publication, owner))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.revoke(publication, owner))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.acceptedRequest(publication, owner))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.members(publication, owner, 0, 1))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.requireFiles(publication, owner, List.of()))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.select(session, KEY, OptionalLong.empty()))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.tables(session, "tenant"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.pin(session, publication, owner))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.validate(session, publication, owner))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.revoke(session, publication, owner))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.acceptedRequest(session, publication, owner))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.members(session, publication, owner, 0, 1))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+        assertThatThrownBy(() -> serving.requireFiles(session, publication, owner, List.of()))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("requires the original authenticated Meta owner");
+    }
+
+    @Test
     void sourceCatalogCleanupAndStageFilePinFailClosedUntilTheMetaOwnerExists() {
         var eligible = new MetaNativeDatasetAuthorities.EligibleReads(ignored -> false, ignored -> false,
                 ignored -> false, ignored -> false);
