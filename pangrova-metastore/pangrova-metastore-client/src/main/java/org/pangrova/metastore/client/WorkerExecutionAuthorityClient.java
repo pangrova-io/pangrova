@@ -185,6 +185,7 @@ public final class WorkerExecutionAuthorityClient {
         boolean scalar = approval.startsWith(SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX);
         boolean datasetFlight=approval.startsWith(SubmitTaskRequest.DATASET_BLOB_FLIGHT_PREFIX);
         boolean lanceQuality=approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER);
+        boolean generationTask = approval.startsWith(SubmitTaskRequest.GENERATION_PREFIX);
         boolean datasetSnapshot = approval.startsWith(SubmitTaskRequest.DATASET_SNAPSHOT_SCAN_PREFIX);
         boolean protectedLance = approval.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX);
         boolean external = approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX);
@@ -205,7 +206,7 @@ public final class WorkerExecutionAuthorityClient {
         boolean embedding = approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX);
         boolean quality = approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX);
         boolean reader = approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX);
-        boolean literal = !(paimonRead || iceberg || quality || write || paimon || external || embedding
+        boolean literal = !(generationTask || paimonRead || iceberg || quality || write || paimon || external || embedding
                 || refresh || reader || scalar || datasetFlight || datasetSnapshot || lanceQuality || protectedLance || event || ordinary || remote || cdc);
         var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
                 : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
@@ -261,6 +262,7 @@ public final class WorkerExecutionAuthorityClient {
                         .setTableFreeApproval(literal ? approval : ByteString.EMPTY)
                         .setExternalLanceReadApproval(external ? approval : ByteString.EMPTY)
                         .setOrdinaryLanceScalarApproval(scalar ? approval : ByteString.EMPTY)
+                        .setGenerationApproval(generationTask ? approval : ByteString.EMPTY)
                         .setDatasetSnapshotScanApproval(datasetSnapshot ? approval : ByteString.EMPTY)
                         .setDatasetBlobFlightApproval(datasetFlight?approval:ByteString.EMPTY)
                         .setLanceQualityApproval(lanceQuality?approval:ByteString.EMPTY)
@@ -334,6 +336,7 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getTableFreeApprovalSha256().equals(
                         literal ? approvalDigest : ByteString.EMPTY)
                 || !v.getOrdinaryLanceScalarApprovalSha256().equals(scalar ? approvalDigest : ByteString.EMPTY)
+                || !v.getGenerationApprovalSha256().equals(generationTask ? approvalDigest : ByteString.EMPTY)
                 || !v.getDatasetSnapshotScanApprovalSha256().equals(datasetSnapshot ? approvalDigest : ByteString.EMPTY)
                 || !v.getDatasetBlobFlightApprovalSha256().equals(datasetFlight?approvalDigest:ByteString.EMPTY)
                 || !v.getLanceQualityApprovalSha256().equals(lanceQuality?approvalDigest:ByteString.EMPTY)

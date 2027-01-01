@@ -14,8 +14,8 @@ import java.util.function.Supplier;
  * Production Coordinator Meta task-selection boundary. It derives the exact
  * canonical admission seal from the original fully bound network request,
  * requires the Meta execution-route authority epoch and exact Worker
- * incarnation, then selects either the original source write registration
- * or a sealed single-window approval. Missing prerequisites fail closed before any HTTP
+ * incarnation, then selects the original source write registration,
+ * sealed window or generation page approval. Missing prerequisites fail closed before any HTTP
  * task submission; no legacy epoch or synthetic proof is substituted.
  */
 final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmitter {
@@ -89,7 +89,9 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
         var canonicalSeal = selection.seal();
         var identity = selected.currentProcessFence().getIdentity();
         com.google.protobuf.ByteString approval;
-        if (usesWindow(exactRequest)) {
+        if (org.pangrova.protocol.catalog.GenerationTaskContract.candidate(exactRequest.taskRequest())) {
+            approval = CoordinatorReadTaskApproval.generation(selected, exactRequest.taskRequest(), canonicalSeal, worker);
+        } else if (usesWindow(exactRequest)) {
             if (approvalIssuer == null) throw new IllegalStateException("Missing table-free read authority");
             approval = approvalIssuer.windows().dispatch(selected, canonicalSeal, worker);
         } else {

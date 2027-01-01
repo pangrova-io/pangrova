@@ -78,6 +78,17 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         ordinaryContinuation = java.util.Objects.requireNonNull(recovery);
     }
 
+    /** Publish a newly adopted claim together with its authenticated retry, before the first page can start. */
+    synchronized boolean offerOrdinaryRetry(ExecutionAnchor claim, OrdinaryQueryRetry request) {
+        if (closed || ordinaryContinuation == null || !claim.executionId().equals(request.original().receipt().queryId())
+                || !claim.expiresAt().isAfter(java.time.Instant.now())) return false;
+        track(List.of(claim));
+        var selected = candidates.get(claim.executionId());
+        if (selected == null) selected = inFlight.get(claim.executionId());
+        if (selected == null || !new ScopedRetry(claim, request).matches(selected.claim())) return false;
+        return offerOrdinaryRetry(request);
+    }
+
     /** Binds a fresh authenticated request to the exact local claim already being reconciled. */
     synchronized boolean offerOrdinaryRetry(OrdinaryQueryRetry request) {
         if (closed || ordinaryContinuation == null) return false;

@@ -44,6 +44,7 @@ public final class SubmitTaskRequest {
     }
 
     public static final ByteString ORDINARY_LANCE_SCALAR_PREFIX=org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.MARKER;
+    public static final ByteString GENERATION_PREFIX = org.pangrova.protocol.catalog.GenerationTaskContract.MARKER;
     public static final ByteString DATASET_SNAPSHOT_SCAN_PREFIX=org.pangrova.protocol.catalog.DatasetSnapshotScanTask.MARKER;
     public static final ByteString DATASET_BLOB_FLIGHT_PREFIX=org.pangrova.protocol.catalog.DatasetBlobFlightTask.MARKER;
     public static final ByteString PROTECTED_LANCE_READ_PREFIX=org.pangrova.protocol.catalog.ProtectedLanceTaskContract.MARKER;
@@ -120,7 +121,7 @@ public final class SubmitTaskRequest {
             throw new IllegalArgumentException("Unexpected fields in task submission");
         }
         var approval = envelope.getTableFreeApproval();
-        if (approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX) || approval.startsWith(DATASET_SNAPSHOT_SCAN_PREFIX) || approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)
+        if (approval.startsWith(GENERATION_PREFIX) || approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX) || approval.startsWith(DATASET_SNAPSHOT_SCAN_PREFIX) || approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)
                 || approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER) || approval.startsWith(PROTECTED_LANCE_READ_PREFIX) || approval.startsWith(LANCE_ORDINARY_PREFIX) || approval.startsWith(REMOTE_SHUFFLE_PREFIX)
                 || approval.startsWith(ICEBERG_CDC_PREFIX)
                 || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval) || approval.startsWith(MATERIALIZATION_READER_PREFIX)
@@ -166,6 +167,7 @@ public final class SubmitTaskRequest {
         if(envelope.hasTask() && org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(envelope.getTask())
                 && !approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX))throw new IllegalArgumentException("Original scalar SQL approval is required");
         approval = exclusive(approval, envelope.getDatasetBlobFlightApproval(), DATASET_BLOB_FLIGHT_PREFIX);
+        approval = exclusive(approval, envelope.getGenerationApproval(), GENERATION_PREFIX);
         approval = exclusive(approval, envelope.getDatasetSnapshotScanApproval(), DATASET_SNAPSHOT_SCAN_PREFIX);
         if(envelope.hasTask() && org.pangrova.protocol.catalog.DatasetBlobFlightTask.candidate(envelope.getTask())
                 && !approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX))throw new IllegalArgumentException("Missing exact original Dataset Flight task approval");
@@ -253,6 +255,13 @@ public final class SubmitTaskRequest {
     }
 
     private static void requireApprovalPurpose(TaskRequest task, ByteString approval) {
+        if (approval.startsWith(GENERATION_PREFIX) != org.pangrova.protocol.catalog.GenerationTaskContract.candidate(task)) {
+            throw new IllegalArgumentException("Generation approval purpose mismatch");
+        }
+        if (approval.startsWith(GENERATION_PREFIX)) {
+            org.pangrova.protocol.catalog.GenerationTaskContract.output(task);
+            return;
+        }
         if(approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER)
                 !=org.pangrova.protocol.catalog.LanceQualityTaskContract.candidate(task))throw new IllegalArgumentException("Lance quality purpose mismatch");
         if(approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER)){
@@ -345,6 +354,8 @@ public final class SubmitTaskRequest {
                 envelope.setLanceQualityApproval(approval);
             } else if (approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX)) {
                 envelope.setOrdinaryLanceScalarApproval(approval);
+            } else if (approval.startsWith(GENERATION_PREFIX)) {
+                envelope.setGenerationApproval(approval);
             } else if (approval.startsWith(DATASET_SNAPSHOT_SCAN_PREFIX)) {
                 envelope.setDatasetSnapshotScanApproval(approval);
             } else if (approval.startsWith(DATASET_BLOB_FLIGHT_PREFIX)) {

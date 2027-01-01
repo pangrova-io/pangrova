@@ -183,6 +183,21 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         }
     }
 
+    static ByteString generation(CoordinatorMetaRuntime runtime, TaskRequest task,
+            TaskAdmissionSealRequest seal, WorkerInfo worker) {
+        var expires = Instant.ofEpochMilli(seal.getDeadlineEpochMs());
+        var workflow = MetaCallDeadline.start(expires, Duration.ofSeconds(5));
+        runtime.requireConfirmedReady(workflow);
+        var selected = runtime.generationJobs().selection(task, expires, workflow);
+        try {
+            var signature = signed(runtime, task, seal, worker, selected.prefix(), selected.submissionSha256(), expires);
+            runtime.requireConfirmedReady(workflow);
+            return signature;
+        } catch (IOException | GeneralSecurityException failure) {
+            throw new IllegalStateException("Generation task signing failed", failure);
+        }
+    }
+
     private void reserveCdc(CoordinatorMetaRuntime runtime, TaskRequest task, TaskAdmissionSealRequest seal,
             WorkerInfo worker, TaskStateEvent event, Instant limit, MetaCallDeadline workflow) {
         long term = maintenance.get().orElseThrow();

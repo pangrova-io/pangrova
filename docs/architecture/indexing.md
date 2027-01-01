@@ -73,7 +73,13 @@ restricts coverage details.
   `v2/tenants/{tenantHash}/artifacts/{indexId}/attempt-{attemptId}/generation-{generation}`.
   Legacy submission paths omit the attempt component and remain unchanged.
   Objects are named `{role}-{sha256}.bin`; only their immutable metadata returns
-  to the Coordinator.
+  to the Coordinator. Before dispatch, MetaServer records the generation
+  page lease, Worker incarnation, attempt, canonical request digest, admission
+  seal digest and deadline together. Only the initial entry grant permits a
+  send. Looking up a lost receipt cannot issue a second grant. At admission
+  the Worker verifies the signed generation approval against that same page
+  and its live lease. Native reports identify the tenant-scoped execution
+  using its stable execution ID.
 - `worker.native.cache.artifact-path` is a per-Worker, content-addressed local
   cache at `{sha256-prefix}/{sha256}.bin`. It is quota-bounded and disposable;
   warm entries are revalidated against the published binding before use.

@@ -66,27 +66,9 @@ final class MetaNativeDatasetAuthorities {
                          Predicate<RetainedIcebergSnapshot> equality,
                          Predicate<RetainedIcebergSnapshot> mixed) {}
 
-    private Optional<CatalogDescriptor> descriptorDuringInstall(String name) {
-        var published = projection.getCatalogDescriptor(name);
-        return published.isPresent() ? published : projection.getPreparedCatalogDescriptor(name);
-    }
-
-    /** One exact currently published Meta deployment; no archived catalog declaration is accepted. */
-    private CatalogDescriptor requireDeployment(SourceCatalogDeployment deployment) {
-        var descriptor = descriptorDuringInstall(deployment.catalog())
-                .filter(value -> deployment.incarnation().equals(value.incarnationId())
-                        && deployment.revision() == value.revision())
-                .orElseThrow(() -> new CatalogBackendException("Meta source deployment is unavailable"));
-        if (descriptor.deploymentUse() != org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING
-                || !MetaCatalogDeploymentProjection.supportsNameListing(descriptor)) {
-            throw new CatalogBackendException("Meta source deployment is not a managed serving catalog");
-        }
-        return descriptor;
-    }
-
     /** Connector-boundary source authority exists only for the currently installed managed deployment. */
     Optional<ManagedSourceCatalog> sourceCatalog(CatalogDescriptor descriptor, EligibleReads eligible) {
-        if (!descriptorDuringInstall(descriptor.name()).filter(descriptor::equals).isPresent()
+        if (!projection.permitsLocalHandle(descriptor)
                 || !MetaCatalogDeploymentProjection.supportsNameListing(descriptor)
                 || descriptor.properties().containsKey("external_read_root")) {
             return Optional.empty();
@@ -95,7 +77,7 @@ final class MetaNativeDatasetAuthorities {
     }
 
     ManagedSourceCatalog catalog(SourceCatalogDeployment deployment, EligibleReads eligible) {
-        return servingCatalog(requireDeployment(deployment), eligible);
+        return servingCatalog(projection.requireManagedDeployment(deployment), eligible);
     }
 
     private ManagedSourceCatalog servingCatalog(CatalogDescriptor descriptor, EligibleReads eligible) {
@@ -104,20 +86,31 @@ final class MetaNativeDatasetAuthorities {
                     authority.orElseThrow(() -> new CatalogBackendException("Missing Iceberg catalog authority")),
                     iceberg);
         }
-        return new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority(runtime, descriptor),
-                runtime, projection, authority.orElse(null));
+        if (MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
+            var host = new MetaPaimonServingHost(descriptor, eligible, runtime, projection,
+                    authority.orElseThrow(() -> new CatalogBackendException("Missing Paimon catalog authority")));
+            return new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority(), host);
+        }
+        return new MetaNativeSourceCatalog(descriptor, eligible, lanceFiles(descriptor));
     }
 
     StageFileSnapshotAuthority stageFiles(SourceCatalogDeployment deployment) {
-        return new MetaStageFileAuthority(runtime, requireDeployment(deployment));
+        return lanceFiles(projection.requireManagedDeployment(deployment));
     }
 
+    private MetaStageFileAuthority lanceFiles(CatalogDescriptor descriptor) {
+        if (!"lance".equals(descriptor.provider())) {
+            throw new CatalogBackendException("Stage FILE requires a managed Lance catalog");
+        }
+        return new MetaStageFileAuthority(runtime, descriptor);
+    }
 
     NativeDatasetControlPlane controlPlane(CatalogDescriptor descriptor,
             WorkerNativeDatasetControl.Dependencies dependencies, NativeDatasetControlClient client,
             Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
-        descriptorDuringInstall(descriptor.name()).filter(descriptor::equals)
-                .orElseThrow(() -> new CatalogBackendException("Meta Native control catalog is unavailable"));
+        if (!projection.permitsLocalHandle(descriptor)) {
+            throw new CatalogBackendException("Meta Native control catalog is unavailable");
+        }
         return new MetaNativeDatasetControl(descriptor, dependencies, client, realtimeEvents);
     }
 

@@ -39,6 +39,10 @@ public interface TaskAdmissionAuthority {
         OrdinaryLanceOriginal originalOrdinaryLance(org.pangrova.protocol.rest.task.SubmitTaskRequest request);
     }
 
+    interface Generation extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyGeneration(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
     interface DatasetSnapshotScan extends TaskAdmissionAuthority {
         TaskAdmissionProof verifyDatasetSnapshotScan(TaskAdmissionSealRequest seal,ByteString approval);
     }

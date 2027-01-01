@@ -39,6 +39,12 @@ impl SignedReadTaskApproval {
         self.raw.starts_with(Self::MATERIALIZATION_READER)
     }
 
+    const GENERATION: &[u8] = b"\xffGEN";
+
+    pub fn is_generation(&self) -> bool {
+        self.raw.starts_with(Self::GENERATION)
+    }
+
     const REMOTE_SHUFFLE: &[u8] = b"\xffSHF";
 
     pub fn is_remote_shuffle(&self) -> bool {
@@ -164,7 +170,15 @@ impl SignedReadTaskApproval {
         let mut realtime_event = None;
         let mut lance_ordinary = None;
         let mut remote_shuffle = None;
-        let (iceberg, quality) = if self.is_remote_shuffle() {
+        let mut generation = None;
+        let (iceberg, quality) = if self.is_generation() {
+            input = input.strip_prefix(Self::GENERATION)?;
+            let job = generation_text(&mut input)?;
+            let rank = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?);
+            if rank >= 4096 { return None; }
+            generation = Some((job, rank, generation_text(&mut input)?));
+            (None, None)
+        } else if self.is_remote_shuffle() {
             input = input.strip_prefix(Self::REMOTE_SHUFFLE)?;
             let partition = input.split_off(..8)?.try_into().ok()?;
             // The receiving Worker compares this signed digest with the actual client mTLS leaf.
@@ -504,7 +518,9 @@ impl SignedReadTaskApproval {
             return None;
         }
         let prefix = self.raw.get(..self.raw.len().checked_sub(input.len())?)?;
-        let mut message = if embedding.is_some() {
+        let mut message = if generation.is_some() {
+            b"pangrova.generation-task.v1\0".to_vec()
+        } else if embedding.is_some() {
             b"pangrova.embedding-task.v1\0".to_vec()
         } else if remote_shuffle.is_some() {
             b"pangrova.remote-shuffle-task.v1\0".to_vec()
@@ -592,6 +608,7 @@ impl SignedReadTaskApproval {
         )
         .ok()?;
         Some(ReadTaskApproval {
+            generation,
             native_ann,
             projected,
             indexed,
@@ -798,6 +815,13 @@ fn frame<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
         return None;
     }
     input.split_off(..size)
+}
+
+fn generation_text(input: &mut &[u8]) -> Option<String> {
+    let size = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?) as usize;
+    if !(1..=1024).contains(&size) { return None; }
+    let value = std::str::from_utf8(input.split_off(..size)?).ok()?;
+    (!value.trim().is_empty() && !value.chars().any(char::is_control)).then(|| value.to_owned())
 }
 
 fn text(input: &mut &[u8]) -> Option<String> {

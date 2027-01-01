@@ -52,7 +52,7 @@ sealed class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileS
 
     MetaNativeSourceCatalog(CatalogDescriptor descriptor,
             MetaNativeDatasetAuthorities.EligibleReads eligible, MetaStageFileAuthority stageFiles) {
-        this(descriptor, eligible, stageFiles, (MetaPaimonServingHost) null);
+        this(descriptor, eligible, stageFiles, null);
     }
 
     MetaNativeSourceCatalog(CatalogDescriptor descriptor,
@@ -62,15 +62,6 @@ sealed class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileS
         this.eligible = Objects.requireNonNull(eligible);
         this.stageFiles = Objects.requireNonNull(stageFiles);
         this.paimon = Optional.ofNullable(paimon);
-    }
-
-    MetaNativeSourceCatalog(CatalogDescriptor descriptor,
-            MetaNativeDatasetAuthorities.EligibleReads eligible, MetaStageFileAuthority stageFiles,
-            CoordinatorMetaRuntime runtime, org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection projection,
-            CoordinatorMetaCatalogAuthority authority) {
-        this(descriptor, eligible, stageFiles,
-                runtime == null || projection == null || authority == null ? null
-                        : new MetaPaimonServingHost(descriptor, eligible, runtime, projection, authority));
     }
 
     @Override public SourceCatalogDeployment deployment() {

@@ -127,6 +127,12 @@ public final class ExecutionOwnerClient {
                     require(!observation.getRetirementReady()
                             || observation.hasOwner() && !observation.getOwner().getRetired(),
                             "Retirement readiness without an unretired owner");
+                    require(!observation.getResumableShuffle() || observation.hasOwner()
+                            && !observation.getOwner().getRetired() && observation.getOwner().hasQueryTenant()
+                            && !observation.getOwner().getQueryTenant().isBlank()
+                            && (!observation.getOwner().hasCoordinatorWork()
+                            || observation.getOwner().getCoordinatorWork().getExited()),
+                            "Shuffle recovery requires an unretired, drained SQL owner");
                     requireApplied(observation.getApplied());
                     Instant observed = requireObserved(observation.getObservedAt(), request.getAbsoluteDeadline());
                     switch (observation.getValueCase()) {
@@ -138,6 +144,8 @@ public final class ExecutionOwnerClient {
                                     "Ownership acquired after exact observed cut");
                             boolean live = MetaWireCodec.decodeInstant(anchor.getExpiresAt()).isAfter(observed);
                             require(!persisted.getRetired() || !live, "Retired ownership still live at observed cut");
+                            require(!observation.getResumableShuffle() || !live,
+                                    "Live owner marked eligible for Shuffle recovery");
                             require(!observation.getRetirementReady() || live,
                                     "Expired owner marked ready at observed cut");
                             require(!observation.getRetirementReady() || !persisted.hasCoordinatorWork()

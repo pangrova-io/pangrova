@@ -3,7 +3,10 @@ package org.pangrova.server.coordinator.bootstrap;
 import com.google.protobuf.ByteString;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.client.ShuffleProofClient;
+import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedRecord;
+import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore.OriginalRead;
 import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
+import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.catalog.OriginalResultReadIntent;
@@ -26,7 +29,44 @@ import java.util.Optional;
 import java.util.UUID;
 
 /** Query checkpoints, initial SCHEDULED facts and recovered cohorts share one conditional authority. */
-abstract class MetaReadCheckpoints implements LiveReadCheckpointJournal {
+abstract class MetaReadCheckpoints implements LiveReadCheckpointJournal, RecoveredTaskDrainJournal {
+    @FunctionalInterface
+    interface OriginalRecovery {
+        Optional<ExecutionAnchor> selectOrClaim(OriginalRead original);
+    }
+
+    private volatile OriginalRecovery recovery;
+
+    private java.util.function.Consumer<ExecutionAnchor> seal;
+
+    final synchronized void bindOriginalRecovery(OriginalRecovery authority,
+            java.util.function.Consumer<ExecutionAnchor> seal) {
+        if (recovery != null) throw new IllegalStateException("Original read recovery is already installed");
+        this.seal = java.util.Objects.requireNonNull(seal);
+        recovery = java.util.Objects.requireNonNull(authority);
+    }
+
+    /** Called only by the authenticated ordinary replay after checking the retained tenant, key and fingerprint. */
+    final boolean adoptOriginal(AcceptedRecord record, QueryAcceptanceRequest request) {
+        var authority = recovery;
+        if (authority == null || !record.explicitKey() || record.terminal().isPresent()
+                || record.assignmentStatementSha256().isPresent()) return false;
+        var owner = record.owner();
+        var expected = new OriginalRead(owner.queryId(), record.subject().tenant(), owner.coordinatorId(),
+                owner.coordinatorIncarnation(), owner.originalFence());
+        var selection = authority.selectOrClaim(expected);
+        if (selection.isEmpty()) return false;
+        var claim = selection.orElseThrow();
+        var proof = select(claim);
+        if (!expected.queryId().equals(claim.executionId()) || claim.fencingToken() <= expected.token()
+                || !proof.event().equals(record.accepted().eventId())
+                || !authenticated(proof, expected.tenant(), request)) {
+            throw new IllegalStateException("Original read recovery is not bound to the retained acceptance");
+        }
+        return true;
+    }
+
+
     // Concurrent Worker exits share one conditional publication per execution.
     private final Object[] exitLocks = java.util.stream.IntStream.range(0, 64)
             .mapToObj(ignored -> new Object()).toArray();
@@ -503,16 +543,133 @@ abstract class MetaReadCheckpoints implements LiveReadCheckpointJournal {
     }
 
     @Override
-    public RecoveredTaskDrainOutcome confirmJoinedResultDrains(ExecutionAnchor claim) {
+    public java.util.Set<String> observedRecoveryExecutions(java.util.Set<String> claims) {
+        var present = new HashSet<String>();
+        for (String id : claims) {
+            var owner = current(id);
+            if (owner.isEmpty()) continue;
+            var proof = select(owner.orElseThrow());
+            if (proof.recovering() && !proof.empty()) present.add(id);
+        }
+        return java.util.Set.copyOf(present);
+    }
+
+    @Override
+    public List<IssuedAttempt> pendingTaskDrains(ExecutionAnchor claim, long afterRowId) {
+        if (afterRowId < 0 || afterRowId > MAX_ORIGINAL_ISSUANCES) {
+            throw new IllegalArgumentException("Invalid original read drain cursor");
+        }
         var client = select(claim);
+        if (!client.recovering() || client.terminal() || client.empty()) return List.of();
+        return pending(client.evidence(), claim, (int) afterRowId);
+    }
+
+    // Proof publication is append-only. Its one-based task positions are stable across exit updates.
+    // MetaServer admits this proof only after observing released predecessor TaskWindows.
+    // Never ask a Worker to cancel a predecessor again or rewrite its exit under the successor token.
+    static List<IssuedAttempt> pending(ShuffleRecoveryEvidence evidence, ExecutionAnchor claim, int after) {
+        var page = new java.util.ArrayList<IssuedAttempt>();
+        for (int i = after; i < evidence.getTasksCount() && page.size() < PAGE_SIZE; i++) {
+            var row = evidence.getTasks(i);
+            var event = MetaShuffleIssuances.decode(row);
+            if (!event.queryId().equals(claim.executionId()) || event.issuance().fencingToken() > claim.fencingToken()) {
+                throw new SecurityException("Original read drain identity changed");
+            }
+            if (event.issuance().fencingToken() < claim.fencingToken()) continue;
+            if (!event.context().coordinatorId().equals(claim.ownerId())
+                    || !event.issuance().ownerIncarnation().equals(claim.ownerIncarnation())
+                    || !MetaShuffleIssuances.matchesPhase(evidence, row)) {
+                throw new SecurityException("Recovered task is outside the selected read grant");
+            }
+            if (row.getExitReceipt().isEmpty()) page.add(new IssuedAttempt(i + 1L, event));
+            else if (!MetaShuffleIssuances.validExit(row, row.getExitReceipt(), false)) {
+                throw new SecurityException("Recovered task exit differs from its admission");
+            }
+        }
+        return List.copyOf(page);
+    }
+
+    @Override
+    public boolean retainTaskDrains(ExecutionAnchor claim, List<DrainReceipt> receipts) {
+        if (receipts.isEmpty() || receipts.size() > PAGE_SIZE) throw new IllegalArgumentException("Invalid drain page");
+        synchronized (exitLocks[Math.floorMod(claim.executionId().hashCode(), exitLocks.length)]) {
+            var client = select(claim);
+            if (!client.recovering() || client.empty() || client.terminal()) return false;
+            var original = client.evidence();
+            var update = original.toBuilder();
+            var seen = new HashSet<Long>();
+            for (var exit : receipts) {
+                if (!seen.add(exit.rowId()) || exit.rowId() > original.getTasksCount()) return false;
+                int index = Math.toIntExact(exit.rowId() - 1);
+                var row = original.getTasks(index);
+                var event = MetaShuffleIssuances.decode(row);
+                var receipt = ByteString.copyFrom(exit.encoded());
+                if (!event.queryId().equals(claim.executionId())
+                        || !event.context().coordinatorId().equals(claim.ownerId())
+                        || !event.issuance().ownerIncarnation().equals(claim.ownerIncarnation())
+                        || event.issuance().fencingToken() != claim.fencingToken()
+                        || !MetaShuffleIssuances.matchesPhase(original, row)
+                        || !MetaShuffleIssuances.validExit(row, receipt, false)
+                        || !row.getExitReceipt().isEmpty() && !row.getExitReceipt().equals(receipt)) return false;
+                update.setTasks(index, row.toBuilder().setExitReceipt(receipt));
+            }
+            var next = update.build();
+            if (!next.equals(original)) client.publish(next);
+            return true;
+        }
+    }
+
+    @Override
+    public RecoveredTaskDrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) {
+        // A retry must never infer terminal SQL from local inactivity. A joined result owns
+        // terminal publication, and only its validated immutable proof permits cleanup.
+        return confirmJoinedResultDrains(claim);
+    }
+
+    final UUID sealJoinedResult(ExecutionAnchor claim, String tenant, QueryAcceptanceRequest request,
+            boolean successful) {
+        var client = select(claim);
+        if (recovery == null || !client.admission().equals(admission(tenant, request))
+                || joinedExit(claim, client, false, successful) != RecoveredTaskDrainOutcome.CONFIRMED) {
+            throw new IllegalStateException("Original read still requires its exact joined exits");
+        }
+        seal.accept(claim);
+        return client.event();
+    }
+
+    @Override
+    public RecoveredTaskDrainOutcome confirmJoinedResultDrains(ExecutionAnchor claim) {
+        return joinedExit(claim, select(claim), true, false);
+    }
+
+    private static RecoveredTaskDrainOutcome joinedExit(ExecutionAnchor claim, ShuffleProofClient client,
+            boolean requireTerminal, boolean successful) {
         if (!client.recovering()) return RecoveredTaskDrainOutcome.LOST_CLAIM;
         if (client.empty()) return RecoveredTaskDrainOutcome.NO_SQL_EVIDENCE;
-        if (!client.terminal()) return RecoveredTaskDrainOutcome.PENDING_RECEIPTS;
+        if (requireTerminal && !client.terminal()) return RecoveredTaskDrainOutcome.PENDING_RECEIPTS;
         var original = client.evidence();
-        if (original.getResultIntent().isEmpty()) return RecoveredTaskDrainOutcome.MISSING_ISSUANCE;
         try {
-            var intent = OriginalResultReadIntent.decode(original.getResultIntent().toByteArray());
             var observed = checkpoint(client, original);
+            // A failed adaptive compute can terminate before the result cohort exists.
+            // Only the exact issued compute and a complete set of physical exits can close it.
+            if (original.getResultIntent().isEmpty()) {
+                if (successful || original.getAdaptiveIntent().isEmpty()) {
+                    return RecoveredTaskDrainOutcome.MISSING_ISSUANCE;
+                }
+                var adaptive = OriginalAdaptiveShuffleIntent.decode(original.getAdaptiveIntent().toByteArray());
+                if (!adaptive.queryId().equals(claim.executionId()) || adaptive.fence() != claim.fencingToken()
+                        || !adaptive.ownerId().equals(claim.ownerId())
+                        || !adaptive.incarnation().equals(claim.ownerIncarnation())
+                        || stage(observed, adaptive.stageId()).size() != adaptive.partitions().size()
+                        || !MetaShuffleIssuances.allExited(original, adaptive.stageId(), false)
+                        || original.getTasksList().stream().anyMatch(row -> MetaShuffleIssuances.decode(row)
+                                .issuance().fencingToken() == claim.fencingToken()
+                                && !MetaShuffleIssuances.matchesPhase(original, row))) {
+                    return RecoveredTaskDrainOutcome.PENDING_RECEIPTS;
+                }
+                return RecoveredTaskDrainOutcome.CONFIRMED;
+            }
+            var intent = OriginalResultReadIntent.decode(original.getResultIntent().toByteArray());
             if (!intent.queryId().equals(claim.executionId()) || intent.fence() != claim.fencingToken()
                     || !intent.coordinatorId().equals(claim.ownerId())
                     || !intent.incarnation().equals(claim.ownerIncarnation())

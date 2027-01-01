@@ -1785,6 +1785,7 @@ file {
     field { name: "ordinary_lance_scalar_approval" number: 29 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "ordinaryLanceScalarApproval" }
     field { name: "dataset_blob_flight_approval" number: 30 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetBlobFlightApproval" }
     field { name: "lance_quality_approval" number: 31 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "lanceQualityApproval" }
+    field { name: "generation_approval" number: 33 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "generationApproval" }
     field { name: "dataset_snapshot_scan_approval" number: 32 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetSnapshotScanApproval" }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
@@ -1840,6 +1841,7 @@ file {
     field { name: "lance_quality_approval_sha256" number: 41 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "lanceQualityApprovalSha256" }
     field { name: "lance_quality_input" number: 42 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "lanceQualityInput" }
     field { name: "dataset_snapshot_scan_approval_sha256" number: 43 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetSnapshotScanApprovalSha256" }
+    field { name: "generation_approval_sha256" number: 44 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "generationApprovalSha256" }
     field { name: "protected_lance_input" number: 37 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "protectedLanceInput" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
@@ -2148,8 +2150,10 @@ file {
     field { name: "owner" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.PersistedExecutionOwnership" oneof_index: 0 json_name: "owner" }
     field { name: "missing" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorAbsent" oneof_index: 0 json_name: "missing" }
     field { name: "retirement_ready" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 1 json_name: "retirementReady" proto3_optional: true }
+    field { name: "resumable_shuffle" number: 8 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "resumableShuffle" proto3_optional: true }
     oneof_decl { name: "value" }
     oneof_decl { name: "_retirement_ready" }
+    oneof_decl { name: "_resumable_shuffle" }
   }
   message_type {
     name: "ReadExecutionOwnershipResponse"

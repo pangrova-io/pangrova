@@ -1256,6 +1256,9 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             state.setTenantId(session.tenantId());
             state.bindJournalGrant(claim);
             state.bindJoinedResultCleanup(() -> cleanup.test(claim));
+            if (journalLifecycle instanceof QueryJournalLifecyclePort.JoinedReadJournal joined) {
+                joined.bindJoinedTerminal(state, retry.request(), session.tenantId());
+            }
             queryDispatcher.bindConnectorAuthority(state, queryId);
             state.resolveOwnership(true);
             state.tryTransition(QueryState.PLANNING);
@@ -1385,7 +1388,10 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         }
         state.releaseAdmission();
         admission.releaseThrottle(context.queryId());
-        boolean retired = releaseQueryOwnership(context.queryId(), grant, retireJournal);
+        // The joined cleanup callback owns successor retirement. A second fresh-owner
+        // release could otherwise attempt to exit the predecessor's Coordinator marker.
+        boolean retired = state.hasJoinedTerminal() ? queryDispatcher.isQueryRetired(context.queryId())
+                : releaseQueryOwnership(context.queryId(), grant, retireJournal);
         queryDispatcher.retireQueryIssuance(context.queryId());
         queries.complete(context.queryId(), context.state(), retired);
     }

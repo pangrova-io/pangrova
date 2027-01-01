@@ -33,7 +33,12 @@ public final class QueryJournalAcceptedRecordCodec {
     public record AcceptedEvent(UUID eventId, long timestampMillis, TransferObject reference,
             String acceptanceSha256) {}
 
-    public record TerminalEvent(int state, UUID eventId, long timestampMillis, TransferObject reference) {}
+    public record TerminalEvent(int state, UUID eventId, long timestampMillis, TransferObject reference,
+            Optional<HistoricalOwner> successor) {
+        public TerminalEvent(int state, UUID eventId, long timestampMillis, TransferObject reference) {
+            this(state, eventId, timestampMillis, reference, Optional.empty());
+        }
+    }
 
     public record AcceptedRecord(HistoricalOwner owner, Owner subject, String originalKeySha256,
             String originalScopedRequestSha256, String sqlAdmissionSha256, Optional<String> assignmentStatementSha256,
@@ -63,10 +68,22 @@ public final class QueryJournalAcceptedRecordCodec {
             long retention = positive(in);
             var accepted = new AcceptedEvent(eventId(in), nonnegative(in), reference(in, maximumEventBytes), hash(in));
             Optional<TerminalEvent> terminal = Optional.empty();
-            if (flag(in)) {
+            int terminalKind = in.readUnsignedByte();
+            if (terminalKind > 2) throw invalid();
+            if (terminalKind != 0) {
+                Optional<HistoricalOwner> successor = Optional.empty();
+                if (terminalKind == 2) {
+                    var next = new HistoricalOwner(text(in, AnchorIdentity.MAX_ID_UTF8_BYTES, false),
+                            text(in, MAX_OWNER_BYTES, false), text(in, MAX_OWNER_BYTES, false), positive(in),
+                            hash(in), positive(in));
+                    if (!explicit || statement.isPresent() || !query.equals(next.queryId())
+                            || owner.originalFence() >= next.originalFence()) throw invalid();
+                    successor = Optional.of(next);
+                }
                 int state = in.readUnsignedByte();
                 if (state < 1 || state > 3) throw invalid();
-                var event = new TerminalEvent(state, eventId(in), nonnegative(in), reference(in, maximumEventBytes));
+                var event = new TerminalEvent(state, eventId(in), nonnegative(in),
+                        reference(in, maximumEventBytes), successor);
                 if (event.eventId().equals(accepted.eventId())
                         || event.timestampMillis() < accepted.timestampMillis()
                         || event.timestampMillis() > Long.MAX_VALUE - retention) {

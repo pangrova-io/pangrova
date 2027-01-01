@@ -38,7 +38,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** Authenticated HTTP and session queries publish their initial and terminal facts to the same authority. */
-final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
+final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort, QueryJournalLifecyclePort.JoinedReadJournal {
     record Authority(MetaQueryJournalPublisher publisher,
             Function<String, Optional<ExecutionAnchor>> currentGrant, AuthenticationManager authentication,
             BiPredicate<ExecutionAnchor, Instant> reserveCoordinatorStatement,
@@ -210,7 +210,11 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
 
         private Optional<QueryAcceptance> retained(Runnable current) {
             current.run();
-            var retained = accepted.retainedOrdinary(subject, scoped);
+            var retained = accepted.retainedOrdinary(subject, scoped, record -> {
+                if (!recoverable || checkpoints == null) return false;
+                current.run();
+                return checkpoints.adoptOriginal(record, scoped);
+            });
             current.run();
             return retained;
         }
@@ -462,6 +466,27 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
 
     @Override public void purgeExpiredAcceptances() {
         local.purgeExpiredAcceptances();
+    }
+
+    @Override
+    public void bindJoinedTerminal(QueryStateMachine owner, QueryAcceptanceRequest request, String tenant) {
+        if (checkpoints == null || !request.explicitKey() || !tenant.equals(owner.getTenantId())) {
+            throw new IllegalStateException("Missing original read authority");
+        }
+        var subject = new SourceIssuerIntentCodec.Owner(tenant, request.principal());
+        var attempt = new ReservationAttempt();
+        var claim = Objects.requireNonNull(owner.journalGrant());
+        owner.bindJoinedTerminal(event -> {
+            var grant = currentGrant.apply(event.queryId()).orElseThrow();
+            if (!MetaExecutionGrants.sameOrRenewed(claim, grant)) {
+                throw new IllegalStateException("Original result successor changed before terminal publication");
+            }
+            var audit = MetaQueryAudit.capture(owner.freezeTerminalAudit(event.queryId(), stats),
+                    subject, owner.lineageStart(), event);
+            var admission = checkpoints.sealJoinedResult(grant, tenant, request,
+                    QueryState.FINISHED.name().equals(event.state()));
+            accepted.joinedTerminal(grant, request, subject, admission, event, audit, attempt);
+        });
     }
 
     @Override public void terminal(QueryTerminalCleanup.Context context) {

@@ -175,6 +175,21 @@ impl SelectedSlots<'_, '_> {
                 } else {
                     None
                 };
+                // Only an exact single predecessor CAS may adopt a nonterminal
+                // remote read. Bulk claims and every retirement retain their terminal gate.
+                if let Some(owner) = original {
+                    if !crate::source::journal::permits_retirement(
+                        self.view, g, self.previous, id, self.budget.max_journal_event_bytes, None,
+                    )? {
+                        return Ok(if crate::resumable_shuffle(
+                            self.view, g, self.previous, owner, after.anchor.acquired_at, batch,
+                        )? {
+                            Ok(SlotChange::Unchanged)
+                        } else {
+                            Err(Reject::Protected)
+                        });
+                    }
+                }
                 if !self.execution_eligible(id, original, Some(batch))? {
                     return Ok(Err(Reject::Protected));
                 }
@@ -275,6 +290,43 @@ impl SelectedSlots<'_, '_> {
         Ok((key, value))
     }
 
+    pub(super) fn shuffle_drained(
+        &self,
+        anchor: &AnchorState,
+        batch: &mut AtomicBatch,
+    ) -> io::Result<bool> {
+        let Some(slot) = QuerySlot::for_anchor(anchor) else {
+            return Ok(false);
+        };
+        let (key, value) = self.selected_slot(&slot)?;
+        batch.compare_shared(Family::Auxiliary, &key, Some(&value)).map_err(err)?;
+        let id = &anchor.anchor.execution_id;
+        if !self.no_quality_child(id, Some(batch))? {
+            return Ok(false);
+        }
+        // Never use the compaction exception to inherit a running Shuffle task.
+        crate::task::window::execution_windows(
+            self.view, self.generation, id, self.previous.index, self.capacity, self.budget.bytes, None,
+        )
+    }
+
+    fn no_quality_child(&self, id: &str, batch: Option<&mut AtomicBatch>) -> io::Result<bool> {
+        // Expiry or recorded parent exit is not proof that a child stopped.
+        let key = quality_child_key(self.generation, id).map_err(err)?;
+        if self
+            .view
+            .read(Family::Auxiliary, &key)
+            .map_err(err)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        if let Some(b) = batch {
+            b.compare(Family::Auxiliary, &key, None).map_err(err)?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn execution_drained(
         &self,
         id: &str,
@@ -289,18 +341,8 @@ impl SelectedSlots<'_, '_> {
         original: Option<&AnchorState>,
         mut batch: Option<&mut AtomicBatch>,
     ) -> io::Result<bool> {
-        // Expiry or recorded parent exit is not proof that a child stopped.
-        let key = quality_child_key(self.generation, id).map_err(err)?;
-        if self
-            .view
-            .read(Family::Auxiliary, &key)
-            .map_err(err)?
-            .is_some()
-        {
+        if !self.no_quality_child(id, batch.as_deref_mut())? {
             return Ok(false);
-        }
-        if let Some(b) = batch.as_deref_mut() {
-            b.compare(Family::Auxiliary, &key, None).map_err(err)?;
         }
         if original.is_none()
             && !crate::source::maintenance::permits_retirement(

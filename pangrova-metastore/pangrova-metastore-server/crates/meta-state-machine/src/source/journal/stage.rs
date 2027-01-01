@@ -189,6 +189,7 @@ fn exact_retired_prewrite_conflict_needs_a_terminal_and_a_later_retirement() {
         assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
     };
     accepted.terminal = Some(TerminalQueryEvent {
+        successor: None,
         state: TerminalQueryState::Failed,
         event_id: [10; 16],
         timestamp_ms: 12_000,

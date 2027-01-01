@@ -106,7 +106,7 @@ final class MetaNativeAnnApproval {
                         actual.overlay().orElseThrow().getArtifacts(0), source, end, wf);
             }
             generated.ifPresent(heldInput -> GeneratedAnnReportEvidence.require(work, heldInput.publication(), source));
-            if (!work.getJobId().equals(held.original().job())
+            if (!work.getJobId().equals(held.original().executionId())
                     || !work.getPageId().equals(page.pageId())
                     || !work.getSourceId().equals(split.getSourceId())
                     || !work.getSourceSnapshot().equals(split.getSourceSnapshot())
@@ -169,7 +169,7 @@ final class MetaNativeAnnApproval {
         if (!input.equals(artifact.toBuilder().clearBindingChecksum().clearSplitObjects().build())) throw denied();
         var page = originalPage(producer, held.original(), source);
         var report = TaskReport.parseFrom(jobs.overlayReceipt(held, page.rank(), end, workflow).report()).getArtifactWork();
-        if (!report.getJobId().equals(held.original().job()) || !report.getPageId().equals(page.pageId())
+        if (!report.getJobId().equals(held.original().executionId()) || !report.getPageId().equals(page.pageId())
                 || !report.getSourceId().equals(artifact.getSourceId())
                 || !report.getSourceSnapshot().equals(artifact.getSourceSnapshot())
                 || !report.getStagingGeneration().equals(expected.generation())

@@ -44,7 +44,7 @@ final class MetaNativeTextApproval {
     }
     private static ArtifactWorkReport report(GenerationClient.Completion c,NativeIndexReader.Held held,String page,DataSplit split)throws IOException{
         var t=TaskReport.parseFrom(c.report());var w=t.getArtifactWork();
-        if(!w.getJobId().equals(held.original().job())||!w.getStagingGeneration().equals(held.original().generation())||!w.getPageId().equals(page)
+        if(!w.getJobId().equals(held.original().executionId())||!w.getStagingGeneration().equals(held.original().generation())||!w.getPageId().equals(page)
             ||!w.getSourceId().equals(split.getSourceId())||!w.getSourceSnapshot().equals(split.getSourceSnapshot()))throw invalid();return w;
     }
     private static SecurityException invalid(){return new SecurityException("Native text read changed the original query, map, corpus, or held physical source");}

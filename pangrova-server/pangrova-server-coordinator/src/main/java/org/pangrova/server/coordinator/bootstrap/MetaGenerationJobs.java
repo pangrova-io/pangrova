@@ -225,7 +225,20 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
     }
 
     @Override
-    public void recordDispatch(GenerationLease lease, String workerId, String host, int port, byte[] attempt) {
+    public void recordDispatch(GenerationLease lease, String workerId, String host, int port, byte[] canonicalSeal) {
+        final org.pangrova.protocol.v2.TaskAdmissionSealRequest seal;
+        try {
+            seal = org.pangrova.protocol.v2.TaskAdmissionSealRequest.parseFrom(canonicalSeal);
+        } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
+            throw new IllegalArgumentException("Missing generation task admission seal", invalid);
+        }
+        if (!java.util.Arrays.equals(seal.toByteArray(), canonicalSeal)
+                || seal.getDeadlineEpochMs() > lease.expiresAt().toEpochMilli()
+                || seal.getAttempt().getStageId() != lease.stageId()
+                || seal.getAttempt().getPartitionId() != lease.partitionId()
+                || seal.getAttempt().getAttemptId() != lease.attemptId()) {
+            throw new IllegalArgumentException("Generation seal differs from the leased partition");
+        }
         var active = runtime.get();
         var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
         var workflow = MetaCallDeadline.start(deadline, BUDGET);
@@ -235,7 +248,7 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         int index = position(work, lease.pageId());
         var anchor = lease.executionAnchor();
         var owner = MetaQueryOwner.from(active).requireOwner(anchor, anchor.executionId(), deadline);
-        client.issue(work, owner, lease.ownerEpoch(), index, lease.fencingToken(), workerId, host, port, attempt,
+        client.issue(work, owner, lease.ownerEpoch(), index, lease.fencingToken(), workerId, host, port, seal,
                 deadline, workflow);
         active.requireConfirmedReady(workflow);
     }

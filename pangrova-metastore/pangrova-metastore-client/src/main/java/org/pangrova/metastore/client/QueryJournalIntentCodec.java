@@ -413,7 +413,7 @@ public final class QueryJournalIntentCodec {
     public static byte[] terminalBytes(AcceptedRecord record) {
         var event = record.terminal().orElseThrow(QueryJournalIntentCodec::invalid);
         return encode(out -> {
-            writeHistoricalOwner(out, record.owner());
+            writeHistoricalOwner(out, event.successor().orElse(record.owner()));
             writeTerminalPayload(out, event.state(), event.eventId(), event.timestampMillis());
         });
     }

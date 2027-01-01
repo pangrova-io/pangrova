@@ -474,6 +474,7 @@ pub struct ExecutionOwnership {
     pub observed: InstantValue,
     pub anchor: Option<AnchorState>,
     pub retirement_ready: bool,
+    pub resumable_shuffle: bool,
 }
 pub(crate) async fn read_ownership(
     root: &ActualRaft,
@@ -540,8 +541,18 @@ pub(crate) async fn read_ownership(
                 )?,
                 None => false,
             };
+            let resumable_shuffle = match &anchor {
+                Some(anchor) if anchor.anchor.expires_at <= observed => {
+                    meta_state_machine::resumable_shuffle(
+                        view, selected.generation, applied, anchor, observed,
+                        &mut meta_storage::AtomicBatch::new(inner.limits),
+                    )?
+                }
+                _ => false,
+            };
             Ok(Ok(ExecutionOwnership {
                 retirement_ready,
+                resumable_shuffle,
                 applied,
                 observed,
                 anchor,

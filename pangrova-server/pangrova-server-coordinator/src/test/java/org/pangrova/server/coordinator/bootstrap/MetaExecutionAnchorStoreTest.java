@@ -1018,6 +1018,39 @@ final class MetaExecutionAnchorStoreTest {
     }
 
     @Test
+    void onlyTheExactExpiredReadWithPositiveShuffleProofCanBeAdopted() {
+        var target = new org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore.OriginalRead(
+                "query", "tenant", "previous", "prior", 7);
+        assertTrue(store.claimOriginalRead(target, "coord", "one", LEASE).isEmpty());
+        var previous = OwnerService.anchor(Instant.now().minus(LEASE).minusSeconds(1), 7).toBuilder()
+                .setOwnerId("previous").setOwnerIncarnation("prior").build();
+        var row = PersistedExecutionOwnership.newBuilder().setAnchor(previous).setVersion(6)
+                .setRecoveryDrainState(0).setRetired(false).setQueryTenant("tenant").build();
+        service.persisted = row;
+        assertTrue(store.claimOriginalRead(target, "coord", "one", LEASE).isEmpty());
+        service.resumableShuffle = false;
+        assertTrue(store.claimOriginalRead(target, "coord", "one", LEASE).isEmpty());
+        service.resumableShuffle = true;
+        service.persisted = row.toBuilder().setQueryTenant("other").build();
+        assertTrue(store.claimOriginalRead(target, "coord", "one", LEASE).isEmpty());
+        service.persisted = row.toBuilder().setAnchor(previous.toBuilder().setOwnerIncarnation("new")).build();
+        assertTrue(store.claimOriginalRead(target, "coord", "one", LEASE).isEmpty());
+        service.persisted = row.toBuilder().setAnchor(previous.toBuilder().setFencingToken(8)).build();
+        assertTrue(store.claimOriginalRead(target, "coord", "one", LEASE).isEmpty());
+        assertEquals(0, service.mutations.get());
+
+        service.persisted = row;
+        service.reply = Reply.LOST;
+        var grant = store.claimOriginalRead(target, "coord", "one", LEASE).orElseThrow();
+        assertEquals(8, grant.fencingToken());
+        assertEquals(6, service.original.getReplaceExpired().getExpected().getVersion());
+        assertEquals(service.original, service.resolved);
+        assertTrue(store.claimOriginalRead(target, "coord", "one", LEASE).isEmpty());
+        assertEquals(1, service.mutations.get());
+        assertEquals(1, service.lookups.get());
+    }
+
+    @Test
     void sameTickYieldAndRetirementHaveNoLiveInterval() {
         var fresh = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
         service.sameTickClose = true;
@@ -1756,6 +1789,7 @@ final class MetaExecutionAnchorStoreTest {
         private volatile Duration shift = Duration.ZERO;
         private volatile AnchorInstant readDeadline;
         private volatile ExecutionOwnerMutationRequest original;
+        private volatile Boolean resumableShuffle;
         private volatile ExecutionOwnerMutationRequest resolved;
         private volatile ExecutionOwnerMutationReceipt receipt;
 
@@ -1773,6 +1807,7 @@ final class MetaExecutionAnchorStoreTest {
                 batch.reads.add(request);
                 observation.setOwner(batch.rows.get(request.getExecutionId()));
             } else if (persisted != null && request.getExecutionId().equals(persisted.getAnchor().getExecutionId())) {
+                if (resumableShuffle != null) observation.setResumableShuffle(resumableShuffle);
                 var expiry = persisted.getAnchor().getExpiresAt();
                 boolean live = Instant.ofEpochSecond(expiry.getEpochSecond(), expiry.getNano()).isAfter(now);
                 boolean joined = !persisted.hasCoordinatorWork() || persisted.getCoordinatorWork().getExited();

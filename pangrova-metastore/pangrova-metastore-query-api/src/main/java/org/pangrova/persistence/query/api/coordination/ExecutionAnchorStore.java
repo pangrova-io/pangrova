@@ -33,6 +33,21 @@ public interface ExecutionAnchorStore {
             String ownerIncarnation,
             Duration leaseDuration);
 
+    /** Exact predecessor obtained from the original authenticated ordinary SELECT acceptance. */
+    record OriginalRead(String queryId, String tenant, String ownerId, String incarnation, long token) {
+        public OriginalRead {
+            if (queryId.isBlank() || tenant.isBlank() || ownerId.isBlank() || incarnation.isBlank() || token <= 0) {
+                throw new IllegalArgumentException("Incomplete original read identity");
+            }
+        }
+    }
+
+    /** Only a durable query authority can replace an expired original. Missing rows can never be created here. */
+    interface OriginalReadRecovery {
+        Optional<ExecutionAnchor> claimOriginalRead(OriginalRead original, String ownerId,
+                String ownerIncarnation, Duration leaseDuration);
+    }
+
     /** One committed SQL execution grant and its observed tenant publication revision. */
     record QueryAcquisition(ExecutionAnchor anchor, OptionalLong publicationRevision) {
         public QueryAcquisition {

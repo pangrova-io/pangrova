@@ -33,7 +33,7 @@ import java.util.concurrent.ScheduledExecutorService;
 final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAuthority.TableFree,
         TaskAdmissionAuthority.Embedding, TaskAdmissionAuthority.IcebergCdc,
         TaskAdmissionAuthority.PaimonRead,
-        TaskAdmissionAuthority.DatasetSnapshotScan,TaskAdmissionAuthority.DatasetBlobFlight,TaskAdmissionAuthority.OrdinaryLance,TaskAdmissionAuthority.LanceQuality, TaskAdmissionAuthority.ProtectedLance, TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
+        TaskAdmissionAuthority.Generation, TaskAdmissionAuthority.DatasetSnapshotScan,TaskAdmissionAuthority.DatasetBlobFlight,TaskAdmissionAuthority.OrdinaryLance,TaskAdmissionAuthority.LanceQuality, TaskAdmissionAuthority.ProtectedLance, TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
         TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite,
         TaskAdmissionAuthority.Materialization, TaskAdmissionAuthority.MaterializationReader,
         TaskAdmissionAuthority.RealtimeEvent,
@@ -309,6 +309,14 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
                 members.stream().map(f -> lanceReceipt(prefix, f.revision(), f.contentSha256())).toList());
         live.run();
         return new org.pangrova.worker.task.admission.ProtectedLanceOriginal(binding, fields, live);
+    }
+
+    @Override
+    public TaskAdmissionProof verifyGeneration(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || !approval.startsWith(SubmitTaskRequest.GENERATION_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Missing generation approval");
+        }
+        return readSelection(seal, approval);
     }
 
     @Override public TaskAdmissionProof verifyDatasetSnapshotScan(TaskAdmissionSealRequest seal,ByteString approval) {

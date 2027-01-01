@@ -1973,6 +1973,31 @@ pub fn retirement_ready(
     {
         return Ok(false);
     }
+    let Some(slots) = drained_read_windows(view, generation, applied, anchor)? else {
+        return Ok(false);
+    };
+    slots.execution_drained(&anchor.anchor.execution_id, None)
+}
+
+pub(crate) fn shuffle_drained(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: PersistedLogId,
+    anchor: &AnchorState,
+    batch: &mut AtomicBatch,
+) -> io::Result<bool> {
+    let Some(slots) = drained_read_windows(view, generation, applied, anchor)? else {
+        return Ok(false);
+    };
+    slots.shuffle_drained(anchor, batch)
+}
+
+fn drained_read_windows<'a, 'db>(
+    view: &'a ReadView<'db>,
+    generation: u64,
+    applied: PersistedLogId,
+    anchor: &AnchorState,
+) -> io::Result<Option<super::tenant::SelectedSlots<'a, 'db>>> {
     let id = &anchor.anchor.execution_id;
     let raw = need(
         view,
@@ -2004,16 +2029,15 @@ pub fn retirement_ready(
     )?
     .positively_drained()
     {
-        return Ok(false);
+        return Ok(None);
     }
-    super::tenant::SelectedSlots {
+    Ok(Some(super::tenant::SelectedSlots {
         view,
         generation,
         previous: applied,
         capacity,
         budget,
-    }
-    .execution_drained(id, None)
+    }))
 }
 
 mod maintenance;

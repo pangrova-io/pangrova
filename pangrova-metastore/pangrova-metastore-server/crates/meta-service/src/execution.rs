@@ -357,6 +357,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                 applied: Some(wire_log(v.applied)),
                 observed_at: Some(wire_time(v.observed)),
                 retirement_ready: Some(v.retirement_ready),
+                resumable_shuffle: Some(v.resumable_shuffle),
                 value: Some(value),
             };
             publication.check(self.clock.as_ref())?;

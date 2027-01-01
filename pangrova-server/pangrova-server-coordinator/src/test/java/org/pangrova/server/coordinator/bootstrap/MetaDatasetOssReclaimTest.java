@@ -9,11 +9,9 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
-import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.publication.GenerationManifest;
-import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -88,9 +86,7 @@ class MetaDatasetOssReclaimTest extends MetaDatasetExportFixture {
                         lease.pageId(), 0, GenerationOutputScope.WORK_UNIT, stat.size(), 3,
                         org.pangrova.common.crypto.Sha256Digests.sha256Hex(originalBytes), "", "",
                         Optional.of(original));
-                byte[] report = report(job, lease, GenerationExecutionOwner.from(anchor), java.util.List.of(output));
-                jobs.recordDispatch(lease, WORKER, WORKER + ".worker.example", 8090,
-                        TaskReport.parseFrom(report).getAttempt().toByteArray());
+                byte[] report = report(job, lease, dispatch(jobs, lease), java.util.List.of(output));
                 assertThat(jobs.completePage(completion(lease, report, java.util.List.of(output)))).isTrue();
                 var published = jobs.published(id.tenantId(), job.jobId()).orElseThrow();
                 manifest = published.manifest();

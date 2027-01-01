@@ -890,6 +890,31 @@ public class QueryStateMachine {
     }
 
     private volatile java.util.function.BooleanSupplier joinedResultCleanup;
+    private volatile java.util.function.Consumer<QueryStateEvent> joinedTerminal;
+
+    /** The successor may finish this accepted read but cannot reserve fresh statement work. */
+    public synchronized void bindJoinedTerminal(java.util.function.Consumer<QueryStateEvent> terminal) {
+        if (joinedResultCleanup == null || joinedTerminal != null || journalPublisher != null
+                || status.state() != QueryState.QUEUED || hasJournalOwnership()) {
+            throw new IllegalStateException("Expected an unissued joined result");
+        }
+        joinedTerminal = java.util.Objects.requireNonNull(terminal);
+    }
+
+    public boolean hasJoinedTerminal() {
+        return joinedTerminal != null;
+    }
+
+    public void publishJoinedTerminal(QueryStateEvent event) {
+        var sink = joinedTerminal;
+        if (sink == null || journalGrant == null || !hasJournalOwnership() || journalPublisher != null
+                || !isTerminal() || !getState().name().equals(event.state()) || terminalJournalFact != event
+                || !journalGrant.executionId().equals(event.queryId())) {
+            throw new IllegalStateException("Terminal event does not belong to the recovered result");
+        }
+        sink.accept(event);
+    }
+
 
     /** A recovered read's original journal owns remote cleanup; the fresh-owner seal cannot be reused. */
     public synchronized void bindJoinedResultCleanup(java.util.function.BooleanSupplier cleanup) {

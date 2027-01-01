@@ -78,7 +78,12 @@ pub(super) fn current(
         let query=model::Selection{request:r.clone(),rank:Some(c.rank),probe:false};
         let Some(last)=crate::source::apply::generation::native_reader::select(s,&query,approval.coordinator_certificate_sha256,route,now,provider)?
             .and_then(|v|v.completion).and_then(|(_,v)|v.completed).map(|(_,v)|v) else{return Ok(None)};
-        if !gen::text_task::matches(a,&raw,&last,&job.job,&table,r.snapshot.snapshot_id,&graph.pages[m].id,&graph.pages[f].id){return Ok(None)}
+        use std::fmt::Write;
+        let mut execution = String::from(gen::EXECUTION_PREFIX);
+        for byte in gen::execution_digest(&job.tenant, &job.job) {
+            write!(&mut execution, "{byte:02x}").map_err(err)?;
+        }
+        if !gen::text_task::matches(a,&raw,&last,&execution,&table,r.snapshot.snapshot_id,&graph.pages[m].id,&graph.pages[f].id){return Ok(None)}
     } else if !a.matches_original(&raw, &table, r.snapshot.snapshot_id) {return Ok(None);}
     let key = Issued::key_for(
         g,

@@ -442,7 +442,23 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Events require their exclusive Meta approval");
         }
-        if (approval.isEmpty()) {
+        if (org.pangrova.protocol.catalog.GenerationTaskContract.candidate(task)
+                != approval.startsWith(SubmitTaskRequest.GENERATION_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Generation approval required");
+        }
+        if (approval.startsWith(SubmitTaskRequest.GENERATION_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.Generation scoped) || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "No generation authority");
+            }
+            org.pangrova.protocol.catalog.GenerationTaskContract.output(task);
+            var seal = CanonicalTaskAdmissionSeals.create(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = scoped.verifyGeneration(seal, approval);
+            if (proof == null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Unselected generation page");
+            }
+        } else if (approval.isEmpty()) {
             requireUnsignedAllowed(task);
             var seal = CanonicalTaskAdmissionSeals.create(task);
             CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
@@ -668,6 +684,9 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     }
 
     private static void requireUnsignedAllowed(TaskRequest task) {
+        if (org.pangrova.protocol.catalog.GenerationTaskContract.candidate(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "No unsigned generation page");
+        }
         if(org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(task) || org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(task))
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No unsigned protected Lance task");
         if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {

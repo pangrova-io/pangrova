@@ -16,9 +16,7 @@ import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.enums.GenerationPageKind;
-import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
-import org.pangrova.generation.api.graph.template.GenerationStageTemplate;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
@@ -29,9 +27,6 @@ import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy;
 import org.pangrova.protocol.v2.ArtifactExecutionKind;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
-import org.pangrova.protocol.v2.OperatorBinding;
-import org.pangrova.protocol.v2.OperatorBindingSet;
-import org.pangrova.protocol.v2.TaskReport;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -141,20 +136,7 @@ final class MetaFeatureExportContract extends MetaDatasetExportFixture {
                         .setEmptyPartitionPolicy(
                                 ArtifactEmptyPartitionPolicy
                                         .ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS);
-        var bindings =
-                OperatorBindingSet.newBuilder()
-                        .addBindings(OperatorBinding.newBuilder().setOutputArtifact(target))
-                        .build();
-        var stage =
-                GenerationStageGraph.StagePlan.of(
-                        0,
-                        1,
-                        GenerationPageKind.RELATIONAL_PARTITION,
-                        plan,
-                        GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of()),
-                        List.of(table),
-                        List.of(),
-                        true);
+        var stage = exportStage(job, plan, withDependencies(job, target), 4096);
         var dispatch =
                 GenerationDispatchSpecFactory.create(
                         job.jobId(),
@@ -213,7 +195,7 @@ final class MetaFeatureExportContract extends MetaDatasetExportFixture {
                                     Duration.ofSeconds(30),
                                     Instant.now())
                             .orElseThrow();
-            var owner = GenerationExecutionOwner.from(anchor);
+            var issued = dispatch(jobs, lease);
             var first =
                     new GenerationOutput(
                             "one",
@@ -238,20 +220,14 @@ final class MetaFeatureExportContract extends MetaDatasetExportFixture {
                             4,
                             SHA,
                             "");
-            var raw = report(job, lease, owner, List.of(first));
-            jobs.recordDispatch(
-                    lease,
-                    WORKER,
-                    WORKER + ".worker.example",
-                    8090,
-                    TaskReport.parseFrom(raw).getAttempt().toByteArray());
+            var raw = report(job, lease, issued, List.of(first));
             var multi = List.of(first, second);
             assertThatThrownBy(
                             () ->
                                     jobs.completePage(
                                             completion(
                                                     lease,
-                                                    report(job, lease, owner, multi),
+                                                    report(job, lease, issued, multi),
                                                     multi)))
                     .hasMessageContaining("role contract");
             var foreign =
@@ -271,7 +247,7 @@ final class MetaFeatureExportContract extends MetaDatasetExportFixture {
                                     jobs.completePage(
                                             completion(
                                                     lease,
-                                                    report(job, lease, owner, List.of(foreign)),
+                                                    report(job, lease, issued, List.of(foreign)),
                                                     List.of(foreign))))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThat(jobs.published(job.tenantId(), job.jobId())).isEmpty();

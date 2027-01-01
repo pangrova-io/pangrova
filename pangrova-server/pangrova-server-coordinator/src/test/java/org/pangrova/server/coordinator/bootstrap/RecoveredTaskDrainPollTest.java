@@ -336,9 +336,10 @@ class RecoveredTaskDrainPollTest {
                 return ReadContinuationOutcome.STARTED;
             });
             assertThat(poll.offerOrdinaryRetry(retry)).isFalse();
-            poll.track(List.of(claim));
-            assertThat(poll.offerOrdinaryRetry(retry)).isTrue();
+            var unrelated = new ExecutionAnchor("other", "successor", "incarnation", 2, now, now.plusSeconds(60));
+            assertThat(poll.offerOrdinaryRetry(unrelated, retry)).isFalse();
             poll.start(scheduler);
+            assertThat(poll.offerOrdinaryRetry(claim, retry)).isTrue();
             await().atMost(Duration.ofSeconds(5)).until(continued::isDone);
             assertThat(continued.join()).isEqualTo(claim);
         } finally {

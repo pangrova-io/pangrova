@@ -144,6 +144,8 @@ impl TerminalQueryState {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminalQueryEvent {
+    /// Distinct only on an adopted Shuffle read. The accepted event remains byte-identical.
+    pub successor: Option<DdlExecutionOwner>,
     pub state: TerminalQueryState,
     pub event_id: [u8; 16],
     pub timestamp_ms: u64,
@@ -163,6 +165,7 @@ impl TerminalQueryEvent {
     }
     fn read(r: &mut Cursor<'_>, max_event_bytes: u64) -> Result<Self, CodecError> {
         let v = Self {
+            successor: None,
             state: TerminalQueryState::read(r)?,
             event_id: event_id(r)?,
             timestamp_ms: r.u64()?,
@@ -213,10 +216,16 @@ impl QueryJournalAcceptance {
             target: Self::target(&self.accepted.frame),
         }
     }
+    fn successor_shape(&self, owner: &DdlExecutionOwner) -> bool {
+        self.explicit_key
+            && self.assignment_statement_sha256.is_none()
+            && owner.execution_id == self.original_owner.execution_id
+            && owner.fence > self.original_owner.fence
+    }
     fn terminal_draft(&self) -> Result<QueryJournalTerminalDraft, CodecError> {
         let t = self.terminal.as_ref().ok_or(CodecError::Inconsistent)?;
         Ok(QueryJournalTerminalDraft {
-            owner: self.original_owner.clone(),
+            owner: t.successor.as_ref().unwrap_or(&self.original_owner).clone(),
             state: t.state,
             event_id: t.event_id,
             timestamp_ms: t.timestamp_ms,
@@ -262,7 +271,16 @@ impl QueryJournalAcceptance {
                     .checked_add(self.retention_ms)
                     .filter(|v| *v <= i64::MAX as u64)
                     .ok_or(CodecError::Bounds)?;
-                p.push(1);
+                match &t.successor {
+                    None => p.push(1),
+                    Some(owner) => {
+                        if !self.successor_shape(owner) {
+                            return Err(CodecError::Inconsistent);
+                        }
+                        p.push(2);
+                        owner.append(p)?;
+                    }
+                }
                 t.append(p, max_event_bytes)?;
             }
         }
@@ -286,6 +304,12 @@ impl QueryJournalAcceptance {
             terminal: match r.u8()? {
                 0 => None,
                 1 => Some(TerminalQueryEvent::read(r, max_event_bytes)?),
+                2 => {
+                    let owner = DdlExecutionOwner::read(r)?;
+                    let mut event = TerminalQueryEvent::read(r, max_event_bytes)?;
+                    event.successor = Some(owner);
+                    Some(event)
+                }
                 _ => return Err(CodecError::NonCanonical),
             },
         };
@@ -557,8 +581,18 @@ impl QueryJournalTerminalDraft {
         clock: InstantValue,
     ) -> Result<(), CodecError> {
         self.append(&mut Vec::new(), policy.maximum_event_bytes)?;
+        let resumed = self.owner != accepted.original_owner;
+        let anchor = current.anchor;
         if accepted.terminal.is_some()
-            || self.owner != accepted.original_owner
+            || anchor.retired
+            || (resumed
+                && (!accepted.successor_shape(&self.owner)
+                    || anchor.recovery_drain_state != 1
+                    || !anchor.shuffle_sealed
+                    || anchor.quality_parent.is_some()
+                    || anchor.coordinator_work_pending()
+                    || anchor.query_tenant.as_ref() != Some(&accepted.subject.tenant)
+                    || self.timestamp_ms < event_millis(anchor.anchor.acquired_at)?))
             || self.event_id == accepted.accepted.event_id
             || self.timestamp_ms < accepted.accepted.timestamp_ms
             || self.timestamp_ms > event_millis(clock)?
@@ -970,6 +1004,22 @@ pub enum QueryJournalRecord {
     },
 }
 impl QueryJournalRecord {
+    /// Applies only to the terminal leg. Never substitute this identity in initial acceptance.
+    pub fn shuffle_successor(&self) -> Option<&DdlExecutionOwner> {
+        let Self::Accepted {
+            value,
+            terminal_transfer,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if let Some(t) = terminal_transfer {
+            return (t.draft.owner != value.original_owner).then_some(&t.draft.owner);
+        }
+        value.terminal.as_ref()?.successor.as_ref()
+    }
+
     /// Recheck the initial event against the immutable admission selected at recovery.
     /// Terminal publication is independently authorized and can outlive that admission.
     pub fn require_original_admission(
@@ -1247,7 +1297,9 @@ impl QueryJournalRecord {
                     max,
                 )?;
                 let has_write = !custody.frames().is_empty();
-                if !has_write && write_commit.is_some() {
+                if (!has_write && write_commit.is_some())
+                    || (has_write && self.shuffle_successor().is_some())
+                {
                     return Err(CodecError::Inconsistent);
                 }
                 p.push(if has_write { 4 } else { 2 });
@@ -1283,7 +1335,12 @@ impl QueryJournalRecord {
                 match terminal_transfer {
                     None => p.push(0),
                     Some(t) => {
-                        if value.terminal.is_some() || t.draft.owner != value.original_owner {
+                        if value.terminal.is_some()
+                            || (t.draft.owner != value.original_owner
+                                && !value.successor_shape(&t.draft.owner))
+                            || t.draft.timestamp_ms < value.accepted.timestamp_ms
+                            || t.draft.event_id == value.accepted.event_id
+                        {
                             return Err(CodecError::Inconsistent);
                         }
                         t.transfer.require_original(
@@ -1457,7 +1514,8 @@ impl QueryJournalRecord {
             return Err(CodecError::Inconsistent);
         };
         if !custody.frames().is_empty()
-            && (write_commit.is_none()
+            && (draft.owner != value.original_owner
+                || write_commit.is_none()
                 || draft.state != TerminalQueryState::Finished
                 || custody
                     .frames()
@@ -1722,6 +1780,7 @@ impl QueryJournalRecord {
         )?;
         let mut next = value.clone();
         next.terminal = Some(TerminalQueryEvent {
+            successor: (t.draft.owner != value.original_owner).then(|| t.draft.owner.clone()),
             state: t.draft.state,
             event_id: t.draft.event_id,
             timestamp_ms: t.draft.timestamp_ms,
@@ -2726,6 +2785,7 @@ mod tests {
         };
         assert!(small.validate().is_err());
         a.terminal = Some(TerminalQueryEvent {
+            successor: None,
             state: TerminalQueryState::Finished,
             event_id: [10; 16],
             timestamp_ms: 20_000,
@@ -2815,6 +2875,7 @@ mod tests {
     fn terminal_start_cannot_precede_initial_acceptance_commit_even_with_later_terminal_commit() {
         let (mut a, _, _, _) = fixture();
         a.terminal = Some(TerminalQueryEvent {
+            successor: None,
             state: TerminalQueryState::Finished,
             event_id: [10; 16],
             timestamp_ms: 20_000,
@@ -2850,7 +2911,17 @@ mod tests {
     }
     #[test]
     fn one_original_journal_reservation_custody_verify_accept_and_terminal_chain() {
+        terminal_chain(false);
+    }
+
+    #[test]
+    fn sealed_shuffle_keeps_the_initial_acceptance_and_fences_every_terminal_phase() {
+        terminal_chain(true);
+    }
+
+    fn terminal_chain(resumed: bool) {
         let (a, q, route, anchor) = fixture();
+        let (a, q) = if resumed { ordinary() } else { (a, q) };
         let policy = QueryJournalProviderPolicy {
             provider: ObjectProvider::S3,
             scope_sha256: [5; 32],
@@ -3177,13 +3248,53 @@ mod tests {
             content_sha256: [37; 32],
             ..target
         };
+        let mut signer = owner.clone();
+        let mut latest = anchor.clone();
+        if resumed {
+            signer.fence += 1;
+            signer.owner_id = "replacement".into();
+            signer.owner_incarnation = "new-process".into();
+            signer.coordinator_certificate_sha256 = [61; 32];
+            signer.coordinator_enrollment_revision = 3;
+            latest.anchor.owner_id = signer.owner_id.clone();
+            latest.anchor.owner_incarnation = signer.owner_incarnation.clone();
+            latest.anchor.fencing_token = signer.fence;
+            latest.anchor.acquired_at = at(16);
+            latest.query_tenant = Some(a.subject.tenant.clone());
+            latest.recovery_drain_state = 1;
+            latest.shuffle_sealed = true;
+            latest.version += 2;
+        }
         let terminal_draft = QueryJournalTerminalDraft {
-            owner: owner.clone(),
+            owner: signer.clone(),
             state: TerminalQueryState::Finished,
             event_id: [36; 16],
             timestamp_ms: 20_000,
             target: terminal_target.clone(),
         };
+        let prior = current;
+        let current = CurrentDdlOwner {
+            identity: &signer,
+            anchor: &latest,
+            execution_route: &route,
+        };
+        if resumed {
+            let mut wrong = latest.clone();
+            wrong.shuffle_sealed = false;
+            let unsealed = CurrentDdlOwner {
+                identity: &signer,
+                anchor: &wrong,
+                execution_route: &route,
+            };
+            for bad in [&prior, &unsealed] {
+                assert!(accepted.reserve_terminal(
+                    terminal_draft.clone(), &policy, bad, &route, at(20), log(6)
+                ).is_err());
+            }
+            let mut stale = terminal_draft.clone();
+            stale.owner = owner.clone();
+            assert!(accepted.reserve_terminal(stale, &policy, &current, &route, at(20), log(6)).is_err());
+        }
         let pending = accepted
             .reserve_terminal(
                 terminal_draft.clone(),
@@ -3195,6 +3306,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pending.future_receipt_count(), 4);
+        assert_eq!(pending.shuffle_successor(), resumed.then_some(&signer));
+        let (_, pending) = QueryJournalRecord::decode(&pending.encode(6, 4096).unwrap(), 4096).unwrap();
         let selector = crate::journal::command::JournalEventSelector {
             query_id: terminal_draft.owner.execution_id.clone(),
             event_id: terminal_draft.event_id,
@@ -3261,10 +3374,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(p.future_receipt_count(), 1);
+        if resumed {
+            assert!(p.commit_terminal(&policy, &prior, &route, at(20), log(10)).is_err());
+            assert!(p.commit_terminal(&policy, &current, &route, latest.anchor.expires_at, log(10)).is_err());
+        }
         let terminal = p
             .commit_terminal(&policy, &current, &route, at(20), log(10))
             .unwrap();
         assert!(terminal.terminal());
+        let (_, restored) = QueryJournalRecord::decode(&terminal.encode(10, 4096).unwrap(), 4096).unwrap();
+        assert_eq!(restored, terminal);
+        assert_eq!(restored.shuffle_successor(), resumed.then_some(&signer));
+        assert_eq!(&restored.accepted().unwrap().original_owner, owner);
+        assert!(restored.reserve_terminal(terminal_draft, &policy, &current, &route, at(21), log(11)).is_err());
         assert_eq!(terminal.future_receipt_count(), 0);
         let ti = QueryJournalIdempotency::for_record(&terminal, 4096).unwrap();
         assert_eq!(ai, ti);
@@ -3280,6 +3402,7 @@ mod tests {
         let (mut a, q, route, anchor) = fixture();
         let index = QueryJournalIdempotency::for_acceptance(&a, 1024).unwrap();
         a.terminal = Some(TerminalQueryEvent {
+            successor: None,
             state: TerminalQueryState::Finished,
             event_id: [10; 16],
             timestamp_ms: 20_000,

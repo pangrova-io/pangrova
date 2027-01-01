@@ -26,6 +26,47 @@ class GenerationClientTest {
     }
 
     @Test
+    void approvalUsesTheOriginalTenantJobHashPageAndFrozenTask() throws Exception {
+        var job = input(List.of(PAGE));
+        assertThat(job.executionId()).isEqualTo("artifact:c1162e643ce574de27cd252009365d6aafbd11d1aa4c96822075ed3d00e9d48c");
+        var task = org.pangrova.protocol.v2.TaskRequest.newBuilder()
+                .setTaskKind(org.pangrova.protocol.v2.TaskKind.TASK_KIND_BACKGROUND_EXPORT);
+        task.getSecurityBuilder().setTenantId("tenant").setPrincipal("alice");
+        task.getAttemptBuilder().setQueryOrJobId(job.executionId()).setStageId(1).setPartitionId(2).setFencingToken(99);
+        var output = task.addOperatorBindingsBuilder().getOutputArtifactBuilder().setArtifactId("artifact")
+                .setArtifactType("TABULAR_EXPORT").setGeneration("v1").setWorkUnitId("page").setPublicationFencingToken(99);
+        var exact = task.build();
+        var selected = GenerationClient.select(exact, job);
+        assertThat(java.util.HexFormat.of().formatHex(selected.prefix().toByteArray()))
+                .isEqualTo("ff47454e00036a6f620000000470616765");
+        assertThat(selected.submissionSha256()).isEqualTo(java.util.HexFormat.of().formatHex(
+                Sha256Digests.sha256().digest(job.canonical())));
+        var wire = org.pangrova.protocol.rest.task.SubmitTaskRequest.from(exact).encode(selected.prefix());
+        assertThat(org.pangrova.protocol.rest.task.SubmitTaskRequest.decode(wire).taskApproval()).isEqualTo(selected.prefix());
+        var other = org.pangrova.protocol.http.TaskSubmission.parseFrom(wire).toBuilder();
+        assertThatThrownBy(() -> org.pangrova.protocol.rest.task.SubmitTaskRequest.decode(other
+                .setTableFreeApproval(ByteString.copyFromUtf8("different")).build().toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.rest.task.SubmitTaskRequest.decode(other
+                .clearGenerationApproval().setTableFreeApproval(selected.prefix()).build().toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
+        output.setWorkUnitId("alternate");
+        assertThatThrownBy(() -> GenerationClient.select(task.build(), job)).isInstanceOf(IllegalArgumentException.class);
+        output.setWorkUnitId("page").setPublicationFencingToken(98);
+        assertThatThrownBy(() -> GenerationClient.select(task.build(), job)).isInstanceOf(IllegalArgumentException.class);
+        output.setPublicationFencingToken(99).setGeneration("v2");
+        assertThatThrownBy(() -> GenerationClient.select(task.build(), job)).isInstanceOf(IllegalArgumentException.class);
+        output.setGeneration("v1");
+        task.getSecurityBuilder().setPrincipal("mallory");
+        assertThatThrownBy(() -> GenerationClient.select(task.build(), job)).isInstanceOf(IllegalArgumentException.class);
+        task.getSecurityBuilder().setPrincipal("alice").setTenantId("other");
+        assertThatThrownBy(() -> GenerationClient.select(task.build(), job)).isInstanceOf(IllegalArgumentException.class);
+        task.getSecurityBuilder().setTenantId("tenant");
+        task.getAttemptBuilder().setQueryOrJobId("artifact:" + "34".repeat(32));
+        assertThatThrownBy(() -> GenerationClient.select(task.build(), job)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void reportedCohortRequiresTheExactGrantedUnpublishedExport() {
         var job = input(List.of(PAGE));
         var at = java.time.Instant.ofEpochSecond(10);

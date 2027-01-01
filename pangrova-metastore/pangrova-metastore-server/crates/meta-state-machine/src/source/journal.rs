@@ -85,6 +85,25 @@ struct SelectedJournalCommand {
     admission: Option<OriginalQueryAdmission>,
     initial_expiry: Option<meta_protocol::command::InstantValue>,
 }
+/// A successor may publish only the terminal frame of this exact accepted read.
+/// The original SQL owner still controls all initial, write and task admission.
+fn shuffle_terminal(
+    selected: &mut Selected<'_, '_>,
+    route: &MetaScopeRoute,
+    current: &OwnedDdl,
+    record: &QueryJournalRecord,
+) -> io::Result<bool> {
+    let Some((shuffle, _)) = selected.active_route(
+        meta_protocol::root::directory::SHUFFLE_CUSTODY_SCOPE,
+    )? else { return Ok(false) };
+    if shuffle.group_id != route.group_id || shuffle.cluster_incarnation != route.cluster_incarnation {
+        return Ok(false);
+    }
+    let view = selected.view;
+    crate::require_shuffle_journal(view, selected.generation, selected.applied,
+        &current.anchor, record, Some(&current.owner), |key| selected.get(key))
+}
+
 fn select_journal_command(
     selected: &mut Selected<'_, '_>,
     cmd: &QueryJournalCommand,
@@ -201,6 +220,18 @@ fn select_journal_command(
             return Err(err("query journal selected pair mismatch"));
         }
     }
+    let original = expected;
+    let expected = match &cmd.intent {
+        QueryJournalIntent::ReserveTerminal(draft) => &draft.owner,
+        QueryJournalIntent::Start { terminal:true, .. }
+        | QueryJournalIntent::Verify { terminal:true, .. }
+        | QueryJournalIntent::Commit { terminal:true, .. } => old.as_ref()
+            .and_then(|(_, v)| v.shuffle_successor()).unwrap_or(original),
+        _ => original,
+    };
+    if expected.execution_id != original.execution_id {
+        return Ok(None);
+    }
     // ACK only preserves known immutable physical custody from the same
     // original starter. It does not require a renewed/active foreground owner.
     // New physical work, verification, and all published accepted events do.
@@ -224,6 +255,12 @@ fn select_journal_command(
                 && current.anchor.recovery_drain_state != 0)
         {
             return Ok(None);
+        }
+        if expected != original {
+            let Some((_, record)) = &old else { return Ok(None) };
+            if !shuffle_terminal(selected, &route, &current, record)? {
+                return Ok(None);
+            }
         }
         let initial = matches!(
             cmd.intent,
@@ -1544,7 +1581,23 @@ pub fn read_query_journal_acceptance<'view, 'db>(
     }
     let execution_retired = match intent.selector {
         QueryJournalAcceptanceSelector::QueryId(_) => {
-            selected_retirement(&mut selected, acceptance, pr, now)?
+            // The query ID observation remains a history read. A replacement
+            // anchor never makes a still-open original journal look retired.
+            let original = &acceptance.original_owner;
+            let adopted = if record.terminal() {
+                None
+            } else {
+                selected.execution_anchor(&original.execution_id, |a| a.fencing_token > original.fence)?
+            };
+            if let Some((_, anchor)) = adopted {
+                if !crate::require_shuffle_journal(view, g, applied, &anchor, &record, None,
+                    |key| selected.get(key))? || selected.exhausted {
+                    return Ok(Unavailable);
+                }
+                Some(false)
+            } else {
+                selected_retirement(&mut selected, acceptance, pr, now)?
+            }
         }
         QueryJournalAcceptanceSelector::Original { .. }
         | QueryJournalAcceptanceSelector::TerminalAudit(_)
@@ -1738,10 +1791,14 @@ fn selected_transfer(
             let Some(floor) = selected_floor_deadline(&mut selected, route, now, applied)? else {
                 return Ok(None);
             };
-            let (owner, subject) = owner_and_subject(&record);
+            let (original, subject) = owner_and_subject(&record);
+            let owner = if intent.terminal { record.shuffle_successor().unwrap_or(original) } else { original };
             let Some(live) = selected.ddl_owner(owner, route, now)? else {
                 return Ok(None);
             };
+            if owner != original && !shuffle_terminal(&mut selected, route, &live, &record)? {
+                return Ok(None);
+            }
             let mut expires = live
                 .anchor
                 .anchor

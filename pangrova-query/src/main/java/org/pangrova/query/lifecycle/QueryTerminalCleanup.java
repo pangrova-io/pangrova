@@ -98,6 +98,18 @@ public final class QueryTerminalCleanup {
         boolean awaitingDrain = false;
         boolean succeeded = false;
         try {
+            // The successor cannot seal an accepted read while a final Worker exit still
+            // needs to be recorded. Keep this order separate from fresh-query admission.
+            if (context.state().hasJoinedTerminal() && !owner.joinedLocalExit) {
+                if (context.state().getState() != QueryState.FINISHED) {
+                    executionCleanup.cancelDispatchedTasks(context.queryId());
+                }
+                if (!executionCleanup.tryCleanupUnadmittedQuery(context.queryId())) {
+                    awaitingDrain = true;
+                    return;
+                }
+                owner.joinedLocalExit = true;
+            }
             publishLogicalTerminal(context);
             // A rejected retirement leaves the joined execution sealed. Repeating its
             // cancellation or connector cleanup cannot advance the ownership revision.
@@ -172,6 +184,7 @@ public final class QueryTerminalCleanup {
             throw new IllegalStateException("Journal cleanup requires the original admitted query");
         }
         if (!admitted) return executionCleanup.tryCleanupUnadmittedQuery(context.queryId());
+        if (state.hasJoinedTerminal()) return joined.orElseThrow().getAsBoolean();
         if (state.getState() != QueryState.FINISHED) {
             executionCleanup.cancelDispatchedTasks(context.queryId());
         }
@@ -286,6 +299,7 @@ public final class QueryTerminalCleanup {
         private final Context context;
         private final long startedAt;
         // Accessed only by the single in-progress cleanup attempt, including across retries.
+        private boolean joinedLocalExit;
         private boolean drained;
         private boolean exitRecorded;
         @GuardedBy("this")

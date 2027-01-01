@@ -672,6 +672,29 @@ final class ExecutionOwnerClientTlsTest {
     }
 
     @Test
+    void resumableShuffleRequiresExpiredDrainedSqlOwnership() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.executionOwner(ROUTE, OWNER, 8);
+            var service = fixture.service;
+            service.resumable = true;
+            var past = now().minusSeconds(60);
+            var drained = workRow(past, now().minusSeconds(5), true);
+            service.workObservation = drained;
+            assertTrue(client.read("execution", deadline()).getObservation().getResumableShuffle());
+            for (var invalid : List.of(workRow(past, now().plusSeconds(60), true),
+                    workRow(past, now().minusSeconds(5), false),
+                    drained.toBuilder().setRetired(true).build())) {
+                service.workObservation = invalid;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> client.read("execution", deadline())).getStatus().getCode());
+            }
+            service.workObservation = null;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.read("execution", deadline())).getStatus().getCode());
+        }
+    }
+
+    @Test
     void actualTlsReadsRejectInconsistentWorkAndKeepExitedWorkAfterTransfer() throws Exception {
         try (var fixture = new Fixture()) {
             var client = fixture.client.executionOwner(ROUTE, OWNER, 8);
@@ -1195,6 +1218,7 @@ final class ExecutionOwnerClientTlsTest {
         private volatile ExecutionOwnerMutationReceipt renewalReceipt;
         private volatile CurrentExecutionAnchor renewedGrant;
         volatile PersistedExecutionOwnership workReceipt;
+        volatile boolean resumable;
         volatile PersistedExecutionOwnership workObservation;
         volatile boolean ready;
 
@@ -1217,6 +1241,7 @@ final class ExecutionOwnerClientTlsTest {
             var observation = ExecutionOwnershipObservation.newBuilder().setRoute(request.getRoute())
                     .setExecutionId(request.getExecutionId()).setApplied(log(10)).setObservedAt(at(now()))
                     .setRetirementReady(false);
+            if (resumable) observation.setResumableShuffle(true);
             if (workObservation != null) {
                 out.onNext(response.setObservation(observation.setOwner(workObservation)
                         .setRetirementReady(ready)).build());

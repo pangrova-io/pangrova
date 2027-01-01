@@ -669,6 +669,7 @@ public final class ReadTaskApproval {
                 if ((!SubmitTaskRequest.isIcebergRead(selection)
                         && !selection.startsWith(SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.GENERATION_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.DATASET_SNAPSHOT_SCAN_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.DATASET_BLOB_FLIGHT_PREFIX)
                         && !selection.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER)
@@ -749,6 +750,7 @@ public final class ReadTaskApproval {
     }
 
     private static String domain(ByteString selection) {
+        if (selection.startsWith(SubmitTaskRequest.GENERATION_PREFIX)) return "pangrova.generation-task.v1";
         if(selection.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER))return "pangrova.lance-quality-task.v1";
         if(selection.startsWith(SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX))return "pangrova.lance-ordinary-scalar-task.v1";
         if(selection.startsWith(SubmitTaskRequest.DATASET_SNAPSHOT_SCAN_PREFIX))return "pangrova.dataset-ordinary-snapshot-task.v1";

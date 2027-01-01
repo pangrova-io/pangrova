@@ -207,19 +207,19 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
         }))
     }
     fn need(&mut self, family: Family, key: &[u8]) -> io::Result<Vec<u8>> {
+        self.reference(family, key)?
+            .ok_or_else(|| err("journal original reference absent"))
+    }
+    fn reference(&mut self, family: Family, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.remaining_records = self
             .remaining_records
             .checked_sub(1)
             .ok_or_else(|| err("journal reference count exhausted"))?;
-        let raw = self
-            .view
-            .read(family, key)
-            .map_err(err)?
-            .ok_or_else(|| err("journal original reference absent"))?;
+        let raw = self.view.read(family, key).map_err(err)?;
         self.remaining_bytes = self
             .remaining_bytes
             .checked_sub(key.len())
-            .and_then(|v| v.checked_sub(raw.len()))
+            .and_then(|v| v.checked_sub(raw.as_ref().map_or(0, Vec::len)))
             .ok_or_else(|| err("journal reference bytes exhausted"))?;
         Ok(raw)
     }
@@ -460,11 +460,30 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
         let (anchor_revision, anchor) =
             state::AnchorState::decode(&self.need(Family::State, &key)?).map_err(err)?;
         prior(anchor_revision, self.applied)?;
+        let resumed = record.shuffle_successor().is_some()
+            || (!record.permits_retirement() && anchor.anchor.fencing_token > owner.fence);
+        if resumed {
+            let view = self.view;
+            if !meta_state_machine::require_shuffle_journal(
+                view,
+                self.g,
+                self.applied,
+                &anchor,
+                record,
+                None,
+                |key| self.reference(Family::State, &key),
+            )? {
+                return Err(err("journal replacement lacks original Shuffle evidence"));
+            }
+            if let Some(successor) = record.shuffle_successor() {
+                self.token.require_issued(successor.fence).map_err(err)?;
+            }
+        }
         require_journal_owner(
             owner,
             &anchor.anchor,
             anchor.coordinator_work.as_ref(),
-            record.permits_retirement(),
+            record.permits_retirement() || resumed,
         )?;
         if anchor.query_tenant.as_deref() != Some(subject.tenant.as_str())
             || (anchor.retired && !record.permits_retirement())
@@ -517,7 +536,10 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                 return Err(err("closed quality must have no execution work"));
             }
         }
-        let owner_at = |s: &mut Self, cut: Option<PersistedLogId>, revision: u64| {
+        let owner_at = |s: &mut Self,
+                        owner: &meta_protocol::source::publication::DdlExecutionOwner,
+                        cut: Option<PersistedLogId>,
+                        revision: u64| {
             s.original_actor(
                 owner.coordinator_certificate_sha256,
                 owner.coordinator_enrollment_revision,
@@ -532,31 +554,38 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
         let live_cut = |t: &JournalTransfer| t.cuts.verified_cut().or(t.cuts.start_cut());
         // The original foreground owner was enrolled before START, not only
         // before the later VERIFY or COMMIT. ACK alone never grants live ownership.
-        let owner_transfer = |s: &mut Self, t: &JournalTransfer, revision: u64| -> io::Result<()> {
+        let owner_transfer = |s: &mut Self,
+                              owner: &meta_protocol::source::publication::DdlExecutionOwner,
+                              t: &JournalTransfer,
+                              revision: u64|
+         -> io::Result<()> {
             if t.cuts
                 .start_cut()
                 .is_some_and(|start| owner.coordinator_enrollment_revision > start.index)
             {
                 return Err(err("journal original owner enrolled after START"));
             }
-            owner_at(s, live_cut(t), revision)
+            owner_at(s, owner, live_cut(t), revision)
         };
-        let owner_committed =
-            |s: &mut Self, p: &CommittedJournalTransfer, revision: u64| -> io::Result<()> {
-                let start = p
-                    .cuts
-                    .start_cut()
-                    .ok_or_else(|| err("journal original owner START absent"))?;
-                if owner.coordinator_enrollment_revision > start.index {
-                    return Err(err("journal original owner enrolled after START"));
-                }
-                // Exact cuts are strictly ordered. Same permanent original actor and
-                // later revocation bound at COMMIT prove it remained valid at VERIFY.
-                owner_at(s, Some(p.committed_at), revision)
-            };
+        let owner_committed = |s: &mut Self,
+                               owner: &meta_protocol::source::publication::DdlExecutionOwner,
+                               p: &CommittedJournalTransfer,
+                               revision: u64|
+         -> io::Result<()> {
+            let start = p
+                .cuts
+                .start_cut()
+                .ok_or_else(|| err("journal original owner START absent"))?;
+            if owner.coordinator_enrollment_revision > start.index {
+                return Err(err("journal original owner enrolled after START"));
+            }
+            // Exact cuts are strictly ordered. Same permanent original actor and
+            // later revocation bound at COMMIT prove it remained valid at VERIFY.
+            owner_at(s, owner, Some(p.committed_at), revision)
+        };
         match record {
             QueryJournalRecord::Pending(v) | QueryJournalRecord::Closed { original: v, .. } => {
-                owner_transfer(self, &v.transfer, revision)?;
+                owner_transfer(self, owner, &v.transfer, revision)?;
                 self.require_transfer(record, false, &v.transfer, &v.draft.target, revision)?;
             }
             QueryJournalRecord::Accepted {
@@ -569,7 +598,7 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
             } => {
                 for frame in custody.frames() {
                     if let Some((reference, proof)) = frame.committed().map_err(err)? {
-                        owner_committed(self, &proof, revision)?;
+                        owner_committed(self, owner, &proof, revision)?;
                         self.require_committed(&proof)?;
                         Self::require_reference(
                             &self.authority.policy,
@@ -578,7 +607,7 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                             &reference,
                         )?;
                     } else {
-                        owner_transfer(self, &frame.transfer, revision)?;
+                        owner_transfer(self, owner, &frame.transfer, revision)?;
                         self.require_transfer(
                             record,
                             false,
@@ -629,7 +658,7 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                         }
                     }
                 }
-                owner_committed(self, accepted_transfer, revision)?;
+                owner_committed(self, owner, accepted_transfer, revision)?;
                 self.require_committed(accepted_transfer)?;
                 Self::require_reference(
                     &self.authority.policy,
@@ -641,7 +670,11 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                     let proof = terminal_proof
                         .as_ref()
                         .ok_or_else(|| err("journal terminal original transfer proof absent"))?;
-                    owner_committed(self, proof, revision)?;
+                    let signer = t.successor.as_ref().unwrap_or(owner);
+                    if signer.coordinator_enrollment_revision >= proof.reserved_at.index {
+                        return Err(err("terminal owner enrolled after reserve"));
+                    }
+                    owner_committed(self, signer, proof, revision)?;
                     self.require_committed(proof)?;
                     Self::require_reference(
                         &self.authority.policy,
@@ -651,7 +684,11 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                     )?;
                 }
                 if let Some(t) = terminal_transfer {
-                    owner_transfer(self, &t.transfer, revision)?;
+                    if t.draft.owner.coordinator_enrollment_revision >= t.transfer.reserved_at.index
+                    {
+                        return Err(err("terminal owner enrolled after reserve"));
+                    }
+                    owner_transfer(self, &t.draft.owner, &t.transfer, revision)?;
                     self.require_transfer(record, true, &t.transfer, &t.draft.target, revision)?
                 }
             }

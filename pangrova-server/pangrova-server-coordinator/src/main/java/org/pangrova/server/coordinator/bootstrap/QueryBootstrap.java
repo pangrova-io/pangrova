@@ -487,7 +487,7 @@ final class QueryBootstrap {
         requireWorkerCompactionAvailable();
         return new LanceRecordedCompactionDeployment.Runtime(
                 java.util.Objects.requireNonNull(inventory), stateJournal, compactionStages(), queryDispatcher.taskDispatcher(),
-                queryDispatcher.workerSelector(), workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
+                queryDispatcher.workerSelector(), workerManager::getActiveWorkers, metaRuntime::executionAuthorityEpoch,
                 this::originalLanceCompactionOwner, java.util.Objects.requireNonNull(grants));
     }
 
@@ -504,7 +504,7 @@ final class QueryBootstrap {
     LanceCompactionPlanningArtifact.GrantSource originalLanceFinalizationGrants(
             LanceCompactionFinalizationBudget budget) {
         return request -> budget.bind(request, originalLanceCompactionOwner(request),
-                coordinationService.getCurrentEpoch());
+                metaRuntime.executionAuthorityEpoch());
     }
 
     /** A Meta run and its Worker pages share the same execution grant. */
@@ -607,7 +607,7 @@ final class QueryBootstrap {
         var coordinator = new org.pangrova.coordinator.query.statement.WorkerCompactionCoordinator(
                 queryDispatcher.taskDispatcher(), stages, stages.pages(),
                 taskTracker, taskStatusReceiver, queryDispatcher.workerSelector(), grants,
-                coordinationService::getCurrentEpoch, java.time.Clock.systemUTC());
+                metaRuntime::executionAuthorityEpoch, java.time.Clock.systemUTC());
         var authorities = new org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Authorities(
                 coordinationService, moduleBootstrap.tableMaintenanceLease(),
                 compactionHistory(), config.coordinatorId(), compactionRecovery::publication);
@@ -1514,7 +1514,32 @@ final class QueryBootstrap {
             throw new IllegalStateException("Ordinary query continuation requires governed remote Shuffle recovery");
         }
         recoveredTaskDrains.installOrdinaryContinuation(runtime);
-        queryManager.bindOrdinaryRetryObserver(recoveredTaskDrains::offerOrdinaryRetry);
+        if (!(stateJournal instanceof MetaReadCheckpoints checkpoints)) {
+            throw new IllegalStateException("Original read recovery requires Meta checkpoints");
+        }
+        checkpoints.bindOriginalRecovery(original -> {
+            var active = checkpoints.current(original.queryId());
+            if (active.isEmpty()) return coordinationService.claimOriginalRead(original);
+            // The live original remains the replay endpoint. Only a previously adopted
+            // local successor may service another retry without replacing the owner.
+            var held = active.orElseThrow();
+            if (held.fencingToken() <= original.token()
+                    || !held.ownerId().equals(coordinationService.getLocalNodeId())) return Optional.empty();
+            var local = coordinationService.requireExecutionAnchor(original.queryId());
+            return MetaExecutionGrants.sameOrRenewed(local, held) ? Optional.of(held) : Optional.empty();
+        }, durableRecovery::sealJoinedResult);
+        queryManager.bindOrdinaryRetryObserver(request -> {
+            var id = request.original().receipt().queryId();
+            if (queryManager.getStateMachine(id) != null) return;
+            var local = coordinationService.requireExecutionAnchor(id);
+            var current = checkpoints.current(id).orElseThrow();
+            if (!MetaExecutionGrants.sameOrRenewed(local, current)) return;
+            var proof = checkpoints.select(current);
+            if (proof.recovering() && !proof.empty() && !proof.terminal()
+                    && queryManager.getStateMachine(id) == null && runtime.mayAwaitRetry(current)) {
+                recoveredTaskDrains.offerOrdinaryRetry(current, request);
+            }
+        });
     }
 
     /** Explicit assembly for a deployment that qualified the governed remote result continuation. */
@@ -1974,7 +1999,7 @@ final class QueryBootstrap {
         }
         var authority = java.util.Objects.requireNonNull(coordinationService, "Query coordination authority");
         return new ExternalIcebergIssuedReadVerifier(journal, authority::currentDurableExecutionAnchor,
-                taskTracker, workerManager::getActiveWorkers, authority::getCurrentEpoch,
+                taskTracker, workerManager::getActiveWorkers, metaRuntime::executionAuthorityEpoch,
                 role, metaCatalogProjection, external, paimon);
     }
     CircuitBreakerPolicy circuitBreaker() { return circuitBreaker; }

@@ -8,6 +8,7 @@ mod control;
 mod evidence;
 pub(in crate::source) mod grant;
 mod lease;
+pub(in crate::source) use lease::issued_task;
 pub(in crate::source) mod multipart;
 use super::*;
 use meta_protocol::{
@@ -270,7 +271,7 @@ impl Transition<'_> {
         };
         Ok(Mutation {
             changes,
-            entered_now: false,
+            entered_now: matches!(intent, Intent::Issue(..)),
             receipt: SourceAuthorityReceipt {
                 operation_id: cmd.operation_id.clone(),
                 intent_sha256: cmd.intent_sha256,

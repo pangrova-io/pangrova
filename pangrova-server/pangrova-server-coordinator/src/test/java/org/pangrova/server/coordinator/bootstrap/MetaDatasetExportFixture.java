@@ -60,7 +60,11 @@ import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.ExecutionDrainState;
-import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurablePartitionRequest;
+import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.planner.generation.TabularExportPlanBuilder;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.OperatorBindingSet;
 import org.pangrova.protocol.v2.OperatorResourceRequirement;
@@ -142,13 +146,15 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
         if (typed) {
             document.put("private_typed_materialized_inventory_sha256", SHA);
             document.withObject("/schema").put("label", "VECTOR(3)");
+            document.put("source_query", "SELECT ARRAY[CAST(1 AS REAL), CAST(2 AS REAL), CAST(3 AS REAL)] AS label FROM lake.raw.source");
         }
-        var logical = mediaLogical(new TrainingDatasetVersion(initial.id(), initial.version(), initial.ownerPrincipal(),
+        var json = org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(document);
+        var sourcePlan = datasetPlan(source.id(), typed);
+        var logical = new TrainingDatasetVersion(initial.id(), initial.version(), initial.ownerPrincipal(),
                 Map.of(source.id(), source.snapshot()), initial.featureVersions(), initial.labelColumn(),
-                initial.normalizedPlan(), initial.normalizedPlanSha256(), initial.splitKind(), initial.splitSeed(),
+                sourcePlan, Sha256Digests.sha256Hex(sourcePlan), initial.splitKind(), initial.splitSeed(),
                 initial.splitSpecJson(), typed ? "{\"label\":\"VECTOR(3)\"}" : initial.schemaJson(),
-                initial.lineageJson(), initial.definitionJson(),
-                initial.definitionSha256(), initial.createdAt()), document);
+                initial.lineageJson(), json, Sha256Digests.sha256Hex(json), now);
         var intent = new Intent("owner", protectedScope("label", name));
         var lifecycle = store();
         lifecycle.createWithSources(logical, definition, List.of(hold), false, now);
@@ -162,13 +168,7 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
 
     final void bind(Selection selected, GenerationJob job, ArtifactWriteBinding binding, long budget) {
         var id = selected.key().id();
-        var operator = OperatorBinding.newBuilder().setOutputArtifact(binding)
-                .setResources(OperatorResourceRequirement.newBuilder().setObjectStoreReadBytes(budget)
-                        .setObjectStoreWriteBytes(budget));
-        var bindings = OperatorBindingSet.newBuilder().addBindings(operator).build();
-        var stage = GenerationStageGraph.StagePlan.of(0, job.expectedPages(), GenerationPageKind.RELATIONAL_PARTITION,
-                selected.logical().normalizedPlan(), GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of()),
-                List.of(), List.of(), true);
+        var stage = exportStage(job, selected.logical().normalizedPlan(), binding, budget);
         var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
                 GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(stage), List.of(), List.of());
         var dispatch = GenerationDispatchSpecFactory.create(job.jobId(), graph, id.tenantId(), "owner",
@@ -203,7 +203,7 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
         try {
             var lease = jobs.claimNextPage(id.tenantId(), job.jobId(), anchor, meta.epoch(),
                     Duration.ofSeconds(30), Instant.now()).orElseThrow();
-            var owner = GenerationExecutionOwner.from(anchor);
+            var attempt = dispatch(jobs, lease);
             var outputs = java.util.stream.IntStream.range(0, count).mapToObj(i -> {
                 var output = new GenerationOutput("ordered-%04d".formatted(i), job.stagingUri() + "/ordered-" + i,
                         "TABULAR_DATA", lease.pageId(), i, GenerationOutputScope.WORK_UNIT,
@@ -212,9 +212,8 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                         java.net.URI.create(output.opaqueUri()).getRawPath().substring(1),
                         output.s3VersionId(), output.sizeBytes())) : output;
             }).toList();
-            byte[] original = report(job, lease, owner, outputs);
+            byte[] original = report(job, lease, attempt, outputs);
             var wire = TaskReport.parseFrom(original);
-            jobs.recordDispatch(lease, WORKER, WORKER + ".worker.example", 8090, wire.getAttempt().toByteArray());
             var wrong = wire.getArtifactWork().toBuilder().clearReportChecksum()
                     .setTabularOutputSchemaSha256(ByteString.copyFrom(new byte[32]));
             wrong.setReportChecksum(checksum(Sha256Digests.sha256().digest(wrong.build().toByteArray())));
@@ -285,8 +284,7 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                 outputs.add(output.withExactRevision(new ExactObjectRevision(StorageType.S3,SHA,
                         "training-generation/"+object,output.s3VersionId(),output.sizeBytes())));
             }
-            var report = report(job,lease,GenerationExecutionOwner.from(anchor),outputs);
-            jobs.recordDispatch(lease, WORKER, WORKER+".worker.example",8090,TaskReport.parseFrom(report).getAttempt().toByteArray());
+            var report = report(job, lease, dispatch(jobs, lease), outputs);
             var budget = Duration.ofSeconds(10);
             var deadline = org.pangrova.metastore.client.MetaCallDeadline.absoluteAfter(budget);
             var wf = org.pangrova.metastore.client.MetaCallDeadline.start(deadline,budget);
@@ -446,9 +444,9 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
             var exact = new ExactObjectRevision(StorageType.OSS, SHA, "training-generation/terminal-0", "oss-v1", 7);
             var output = new GenerationOutput("oss-object", job.stagingUri() + "/terminal-0", "TABULAR_DATA",
                     lease.pageId(), 0, GenerationOutputScope.WORK_UNIT, 7, 3, SHA, "", "", Optional.of(exact));
-            byte[] report = report(job, lease, GenerationExecutionOwner.from(anchor), List.of(output));
-            byte[] attempt = TaskReport.parseFrom(report).getAttempt().toByteArray();
-            jobs.recordDispatch(lease, WORKER, WORKER + ".worker.example", 8090, attempt);
+            var issued = dispatch(jobs, lease);
+            byte[] report = report(job, lease, issued, List.of(output));
+            byte[] attempt = issued.toByteArray();
             var budget = Duration.ofSeconds(10);
             var deadline = org.pangrova.metastore.client.MetaCallDeadline.absoluteAfter(budget);
             var wf = org.pangrova.metastore.client.MetaCallDeadline.start(deadline, budget);
@@ -514,8 +512,7 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                 .setEmptyPartitionPolicy(ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS)
                 .setFormat(ArtifactFormatRef.newBuilder().setFormatId(job.formatId()).setMajorVersion(job.formatMajor())
                         .setMinorVersion(job.formatMinor()).setSchemaSha256(ByteString.copyFrom(
-                                java.util.HexFormat.of().parseHex(job.schemaSha256()))).setWriterBuildId(job.writerBuildId()))
-                .setDependencySetChecksum(checksum(java.util.HexFormat.of().parseHex(job.dependencySet().sha256())));
+                                java.util.HexFormat.of().parseHex(job.schemaSha256()))).setWriterBuildId(job.writerBuildId()));
         if (job.dependencySet().tabularInputs().orElseThrow().logicalTypesSha256().isPresent()) {
             output.setTabularOutputSchema(typedTrainingSchema()).addAllTabularOutputLogicalTypes(typedColumns());
         }
@@ -523,6 +520,11 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
             output.getStorageAuthorityBuilder().setExactRevisionScopeSha256(
                     ByteString.copyFrom(java.util.HexFormat.of().parseHex(SHA)));
         }
+        return withDependencies(job, output);
+    }
+
+    static ArtifactWriteBinding withDependencies(GenerationJob job, ArtifactWriteBinding.Builder output) {
+        output.setDependencySetChecksum(checksum(java.util.HexFormat.of().parseHex(job.dependencySet().sha256())));
         job.dependencySet().dependencies().forEach(dependency -> output.addDependencies(
                 org.pangrova.protocol.v2.ArtifactDependency.newBuilder().setKind(dependency.kind())
                         .setId(dependency.id()).setVersion(dependency.version())));
@@ -534,17 +536,67 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                 .setDigest(ByteString.copyFrom(digest)).build();
     }
 
-    private static TaskAttemptId attempt(String execution, GenerationLease lease, GenerationExecutionOwner owner) {
-        return TaskAttemptId.newBuilder().setTaskId(lease.pageId())
-                        .setPlanEpoch(owner.fencingToken()).setWorkerExecutionIdentity(IDENTITY)
-                        .setQueryOrJobId(execution).setFencingToken(lease.fencingToken())
-                        .setStageId(lease.stageId()).setPartitionId(lease.partitionId()).setAttemptId(lease.attemptId())
-                        .setControlEpoch(lease.ownerEpoch()).setExecutionOwner(ExecutionOwnerIdentity.newBuilder()
-                                .setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
-                                .setFencingToken(owner.fencingToken())).build();
+    /** The source file has a BIGINT label. The private vector case produces its
+     * three-component output in a projection, without relabelling the source. */
+    static byte[] datasetPlan(String source, boolean typed) {
+        var input = io.substrait.proto.Rel.newBuilder().setRead(io.substrait.proto.ReadRel.newBuilder()
+                .setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder().addAllNames(List.of(source.split("\\."))))
+                .setBaseSchema(trainingSchema())).build();
+        if (typed) {
+            var vector = io.substrait.proto.Expression.Literal.newBuilder().setNullable(true);
+            for (int i = 1; i <= 3; i++) {
+                vector.getListBuilder().addValues(io.substrait.proto.Expression.Literal.newBuilder().setFp32(i));
+            }
+            var projection = io.substrait.proto.ProjectRel.newBuilder().setInput(input)
+                    .addExpressions(io.substrait.proto.Expression.newBuilder().setLiteral(vector));
+            projection.getCommonBuilder().getEmitBuilder().addOutputMapping(1);
+            input = io.substrait.proto.Rel.newBuilder().setProject(projection).build();
+        }
+        return io.substrait.proto.Plan.newBuilder().addRelations(io.substrait.proto.PlanRel.newBuilder()
+                .setRoot(io.substrait.proto.RelRoot.newBuilder().setInput(input).addNames("label"))).build().toByteArray();
     }
 
-    static byte[] report(GenerationJob job, GenerationLease lease, GenerationExecutionOwner owner,
+    static GenerationStageGraph.StagePlan exportStage(GenerationJob job, byte[] source,
+            ArtifactWriteBinding binding, long budget) {
+        var types = binding.getTabularOutputLogicalTypesList();
+        var terminal = TabularExportPlanBuilder.build(source, types);
+        var operator = OperatorBinding.newBuilder().setOutputArtifact(binding)
+                .setPlanNodeId(terminal.planNodeId()).setCapability(terminal.capability())
+                .setResources(OperatorResourceRequirement.newBuilder().setObjectStoreReadBytes(budget)
+                        .setObjectStoreWriteBytes(budget));
+        var bindings = OperatorBindingSet.newBuilder().addBindings(operator).build();
+        var template = GenerationStageTemplate.of(bindings.toByteArray(),
+                types.stream().map(com.google.protobuf.MessageLite::toByteArray).toList(), List.of());
+        return GenerationStageGraph.StagePlan.of(0, job.expectedPages(), GenerationPageKind.RELATIONAL_PARTITION,
+                terminal.planBytes(), template, List.of(job.sourceId()), List.of("label"), true);
+    }
+
+    static TaskAttemptId dispatch(MetaGenerationJobs jobs, GenerationLease lease) {
+        var prepared = jobs.prepareLeasedPartition(lease, Instant.now(), partition -> partition);
+        return dispatch(jobs, prepared);
+    }
+
+    private static TaskAttemptId dispatch(MetaGenerationJobs jobs, GenerationStageExecutionStore.PreparedPartition partition) {
+        var lease = partition.lease();
+        var seal = CanonicalTaskAdmissionSeals.create(boundTask(partition));
+        assertThat(seal.getDeadlineEpochMs()).isLessThanOrEqualTo(lease.expiresAt().toEpochMilli());
+        jobs.recordDispatch(lease, WORKER, WORKER + ".worker.example", 8090, seal.toByteArray());
+        return seal.getAttempt();
+    }
+
+    private static TaskRequest boundTask(GenerationStageExecutionStore.PreparedPartition partition) {
+        var lease = partition.lease();
+        var exchange = new DurablePartitionRequest.ExchangeAccess(lease.executionAnchor().fencingToken(),
+                List.of(), null, null, null);
+        var submission = DurablePartitionRequest.prepare(partition, exchange, Instant.now(),
+                new OtelExecutionTraceContextFactory().capture());
+        var request = submission.taskRequest();
+        assertThat(request.getOperatorBindings(0).getOutputArtifact().getWorkUnitId()).isEqualTo(lease.pageId());
+        var identity = request.getAttempt().toBuilder().setWorkerExecutionIdentity(IDENTITY);
+        return submission.withBoundTask(request.toBuilder().setAttempt(identity).build()).taskRequest();
+    }
+
+    static byte[] report(GenerationJob job, GenerationLease lease, TaskAttemptId attempt,
             List<GenerationOutput> outputs) {
         String execution = new GenerationJobKey(job.tenantId(), job.jobId()).executionId();
         boolean logical = job.dependencySet().tabularInputs().flatMap(GenerationDependencySet.TabularInputs::logicalTypesSha256).isPresent();
@@ -587,7 +639,7 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
         return TaskReport.newBuilder().setState(TaskState.TASK_STATE_FINISHED)
                 .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE)
                 .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
-                .setAttempt(attempt(execution, lease, owner))
+                .setAttempt(attempt)
                 .setArtifactWork(work).build().toByteArray();
     }
 
@@ -728,8 +780,7 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
             var lease = jobs.claimNextPage(target.tenantId(), target.jobId(), anchor, meta.epoch(),
                     Duration.ofSeconds(45), Instant.now()).orElseThrow();
             prepared = jobs.prepareLeasedPartition(lease, Instant.now(), value -> value);
-            attempt = MetaDatasetExportFixture.attempt(key.executionId(), lease, GenerationExecutionOwner.from(anchor));
-            jobs.recordDispatch(lease, WORKER, WORKER + ".worker.example", 8090, attempt.toByteArray());
+            attempt = MetaDatasetExportFixture.dispatch(jobs, prepared);
         }
 
         public GenerationJobKey key() {

@@ -502,6 +502,12 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
                         "No live local execution anchor: " + executionId));
     }
 
+    /** An authenticated retry can claim only its original SQL execution. */
+    public Optional<ExecutionAnchor> claimOriginalRead(ExecutionAnchorStore.OriginalRead original) {
+        return ownership.claimOriginalRead(original,
+                Objects.requireNonNull(localNodeId.get(), "coordinator is not started"), requireLocalIncarnation());
+    }
+
     /** Atomically claims a bounded batch of expired executions for recovery. */
     public List<ExecutionAnchor> claimExpiredExecutions(int maxBatchSize) {
         return ownership.claimExpired(

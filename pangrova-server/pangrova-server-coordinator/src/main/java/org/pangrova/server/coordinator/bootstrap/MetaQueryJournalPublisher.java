@@ -16,6 +16,7 @@ import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedRecord;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.HistoricalOwner;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
@@ -286,11 +287,16 @@ final class MetaQueryJournalPublisher {
     }
 
     Optional<QueryAcceptance> retainedOrdinary(SourceIssuerIntentCodec.Owner subject, QueryAcceptanceRequest request) {
+        return retainedOrdinary(subject, request, ignored -> false);
+    }
+
+    Optional<QueryAcceptance> retainedOrdinary(SourceIssuerIntentCodec.Owner subject, QueryAcceptanceRequest request,
+            java.util.function.Predicate<AcceptedRecord> adopt) {
         if (!request.explicitKey()) return Optional.empty();
         var deadline = MetaCallDeadline.absoluteAfter(callTimeout);
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         requireProcess(() -> authorities.requireReady().accept(workflow));
-        return replayAccepted(Optional.empty(), subject, request, deadline, workflow)
+        return replayAccepted(Optional.empty(), subject, request, deadline, workflow, adopt)
                 .map(QueryAcceptanceAdmission::acceptance);
     }
 
@@ -977,6 +983,12 @@ final class MetaQueryJournalPublisher {
     private Optional<QueryAcceptanceAdmission> replayAccepted(Optional<String> sessionSql,
             SourceIssuerIntentCodec.Owner subject, QueryAcceptanceRequest request, Instant deadline,
             MetaCallDeadline workflow) {
+        return replayAccepted(sessionSql, subject, request, deadline, workflow, ignored -> false);
+    }
+
+    private Optional<QueryAcceptanceAdmission> replayAccepted(Optional<String> sessionSql,
+            SourceIssuerIntentCodec.Owner subject, QueryAcceptanceRequest request, Instant deadline,
+            MetaCallDeadline workflow, java.util.function.Predicate<AcceptedRecord> adopt) {
         try {
             var result = readAcceptance(subject, request, deadline, workflow);
             if (result instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted) {
@@ -988,8 +1000,15 @@ final class MetaQueryJournalPublisher {
                         || !record.assignmentStatementSha256().equals(assignment)) {
                     throw new IdempotencyConflictException();
                 }
-                var endpoint = replayOwner(record.owner(), deadline, workflow)
-                        .orElseThrow(() -> sessionSql.isEmpty()
+                // Replacing a departed address is legal only after this process acquired the
+                // exact accepted read under its successor fence. Never reroute an ordinary replay.
+                boolean adopted = sessionSql.isEmpty() && record.terminal().isEmpty() && record.explicitKey()
+                        && adopt.test(record);
+                Optional<QueryOwnerEndpoint> route = adopted
+                        ? Optional.of(recoveryOwner(workflow)) : replayOwner(record.terminal()
+                                .flatMap(QueryJournalAcceptedRecordCodec.TerminalEvent::successor)
+                                .orElse(record.owner()), deadline, workflow);
+                var endpoint = route.orElseThrow(() -> sessionSql.isEmpty()
                                 ? new QueryRejectedException("Original Meta query owner is unavailable")
                                 : new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
                 accepted.requireLive(workflow);
@@ -1107,6 +1126,21 @@ final class MetaQueryJournalPublisher {
         }
     }
 
+    private QueryOwnerEndpoint recoveryOwner(MetaCallDeadline workflow) {
+        var process = authorities.process();
+        var fence = process.currentProcessFence();
+        authorities.requireReady().accept(workflow);
+        var route = authorities.readyOwner().apply(workflow);
+        if (route == null || route.routeTicket() != null
+                || !route.coordinatorId().equals(fence.getIdentity().getCoordinatorId())
+                || !route.incarnation().equals(fence.getIdentity().getIncarnation())
+                || !fence.equals(process.currentProcessFence())) {
+            throw new IllegalStateException("Original query successor changed during routing");
+        }
+        workflow.requireLive();
+        return route;
+    }
+
     private QueryJournalAuthorityClient.AcceptanceRead readAcceptance(SourceIssuerIntentCodec.Owner subject,
             QueryAcceptanceRequest request, Instant deadline, MetaCallDeadline workflow) throws IOException {
         var issuer = authorities.issuer().currentIssuerActor(deadline, workflow);
@@ -1157,6 +1191,57 @@ final class MetaQueryJournalPublisher {
             throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         return deadline;
+    }
+
+    /** The acceptance continues to identify its initial owner. Only the terminal frame belongs to the
+     * adopted successor, under the same authenticated request and original acceptance commitment. */
+    void joinedTerminal(ExecutionAnchor grant, QueryAcceptanceRequest request,
+            SourceIssuerIntentCodec.Owner subject, UUID admission,
+            org.pangrova.query.api.journal.QueryStateEvent event, MetaQueryAudit audit, ReservationAttempt attempt) {
+        var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), grant.expiresAt());
+        var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
+        requireProcess(() -> authorities.requireExistingExecution().accept(workflow));
+        var process = authorities.process();
+        var fence = process.currentProcessFence();
+        var owner = process.requireOwner(grant, event.queryId(), deadline);
+        try {
+            var read = readAcceptance(subject, request, deadline, workflow);
+            if (!(read instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted)) {
+                throw new IllegalStateException("Original read acceptance is unavailable");
+            }
+            accepted.requireLive(workflow);
+            var record = accepted.record();
+            if (!request.explicitKey() || !matchesRequest(record, subject, request)
+                    || !record.owner().queryId().equals(event.queryId())
+                    || record.assignmentStatementSha256().isPresent()
+                    || !record.accepted().eventId().equals(admission)
+                    || record.owner().originalFence() >= grant.fencingToken()
+                    || !record.accepted().acceptanceSha256().equals(QueryJournalIntentCodec.eventAcceptanceSha256(
+                            record.sqlAdmissionSha256(), admission))
+                    || !fence.equals(process.currentProcessFence())) {
+                throw new IllegalStateException("Original read acceptance differs from the successor");
+            }
+            var state = TerminalState.valueOf(event.state());
+            var fields = new TerminalFields(owner, state, event.context().eventId(),
+                    event.context().timestampMs(), record.accepted().acceptanceSha256());
+            var content = MetaQueryReceiptFrame.forPublication(fields, event.terminalOutcome(), audit,
+                    accepted.maximumEventBytes(workflow));
+            if (attempt.dispatched() || record.terminal().isPresent()) {
+                var confirmed = record.terminal().orElseThrow(
+                        () -> new IllegalStateException("Successor terminal remains unconfirmed"));
+                if (!confirmed.successor().filter(historicalOwner(owner)::equals).isPresent()
+                        || confirmed.state() != state.tag() || !confirmed.eventId().equals(fields.eventId())
+                        || confirmed.timestampMillis() != fields.timestampMillis()) {
+                    throw new IllegalStateException("Original result terminal differs from its successor");
+                }
+                transfer.requireReference(fields, content, confirmed.reference());
+                accepted.requireLive(workflow);
+                return;
+            }
+            transfer.publishTerminal(fields, content, deadline, workflow, attempt);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Original read terminal transfer failed", failure);
+        }
     }
 
     /** A renewed lease can bound new work. It cannot replace the accepted execution or its original process. */
@@ -1213,7 +1298,7 @@ final class MetaQueryJournalPublisher {
             }
             var terminal = record.terminal().orElseThrow(
                     () -> new IllegalStateException("Meta query journal terminal event remains unconfirmed"));
-            if (terminal.state() != state.tag() || !terminal.eventId().equals(eventId)
+            if (terminal.successor().isPresent() || terminal.state() != state.tag() || !terminal.eventId().equals(eventId)
                     || terminal.timestampMillis() != timestampMillis) {
                 throw new IllegalStateException("Meta query journal terminal event differs");
             }

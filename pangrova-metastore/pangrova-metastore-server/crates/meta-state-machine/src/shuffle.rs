@@ -4,8 +4,9 @@
 mod authority;
 mod proof;
 pub(crate) use proof::dispatched;
-pub use proof::Evidence;
+pub use proof::{resumable_shuffle, Evidence};
 mod ledger;
+pub(crate) mod terminal;
 use crate::{
     preimage::{err, need, prior},
     CommittedCapacity,

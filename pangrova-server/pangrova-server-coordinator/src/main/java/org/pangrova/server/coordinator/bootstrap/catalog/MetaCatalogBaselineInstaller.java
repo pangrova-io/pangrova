@@ -78,17 +78,12 @@ public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSyn
             CatalogConfigProviderPolicy policy, int maximumCatalogs) {
         var descriptors = load(baseline.records(), baseline.workflowDeadline(), policy);
         baseline.requireLive();
-        var publication = projection.prepare(descriptors, maximumCatalogs);
-        try {
+        return projection.prepare(descriptors, maximumCatalogs, verified -> {
             baseline.requireLive();
             handles.ifPresent(target -> target.registry().reconcileVerifiedRoster(
-                    descriptors.stream().map(MetaCatalogDeploymentProjection.Entry::descriptor).toList(),
-                    maximumCatalogs, target.cache()));
+                    verified, maximumCatalogs, target.cache()));
             baseline.requireLive();
-            return publication;
-        } finally {
-            projection.discardPrepared();
-        }
+        });
     }
 
     @Override
@@ -96,17 +91,12 @@ public final class MetaCatalogBaselineInstaller implements CoordinatorCatalogSyn
             CatalogConfigProviderPolicy policy, int maximumCatalogs) {
         var changes = load(interval.affectedCatalogs(), interval.workflowDeadline(), policy);
         interval.requireLive();
-        var publication = projection.prepareChanges(changes, maximumCatalogs);
-        try {
+        return projection.prepareChanges(changes, maximumCatalogs, verified -> {
             interval.requireLive();
             handles.ifPresent(target -> target.registry().reconcileVerifiedChanges(
-                    changes.stream().map(MetaCatalogDeploymentProjection.Entry::descriptor).toList(),
-                    maximumCatalogs, target.cache()));
+                    verified, maximumCatalogs, target.cache()));
             interval.requireLive();
-            return publication;
-        } finally {
-            projection.discardPrepared();
-        }
+        });
     }
 
     CatalogConfigPublication writer(org.pangrova.protocol.meta.v1.CoordinatorCatalogConfigPolicy policy) {

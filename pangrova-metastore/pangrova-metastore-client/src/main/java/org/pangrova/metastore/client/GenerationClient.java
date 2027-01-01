@@ -340,8 +340,16 @@ public final class GenerationClient {
 
     /** The Worker and lease are compared together, before transport is allowed to send. */
     public void issue(Work work, DdlOwner owner, long epoch, int rank, long fence, String worker, String host, int port,
-            byte[] attempt, Instant deadline, MetaCallDeadline workflow) {
-        if (port <= 0 || port > 65535 || attempt.length == 0 || attempt.length > 4096) {
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal, Instant deadline, MetaCallDeadline workflow) {
+        var identity = seal.getAttempt();
+        org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.validate(seal, identity.getTaskId());
+        byte[] attempt = identity.toByteArray();
+        if (!identity.hasWorkerExecutionIdentity() || identity.getControlEpoch() != epoch
+                || identity.getFencingToken() != fence || !identity.getQueryOrJobId().equals(owner.anchor().executionId())
+                || seal.getDeadlineEpochMs() <= Instant.now().toEpochMilli()) {
+            throw invalid("Different generation issue authority");
+        }
+        if (port <= 0 || port > 65535 || attempt.length == 0 || attempt.length > 2048) {
             throw invalid("Invalid Worker assignment");
         }
         applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), 3, out -> {
@@ -350,6 +358,9 @@ public final class GenerationClient {
             out.writeShort(port);
             out.writeShort(attempt.length);
             out.write(attempt);
+            seal.getCanonicalRequestChecksum().getDigest().writeTo(out);
+            out.write(hash(new byte[0], seal.toByteArray()));
+            out.writeLong(seal.getDeadlineEpochMs());
         }, deadline, workflow);
     }
 
@@ -562,17 +573,36 @@ public final class GenerationClient {
             out.writeInt(expires.getNano());
             bodyWriter.write(out);
         });
-        long revision = mutate(body, deadline, workflow);
+        long revision = action == 3 ? enterIssue(body, fence, deadline, workflow) : mutate(body, deadline, workflow);
         if (!expires.isAfter(Instant.now())) throw new IllegalStateException("Generation lease already expired");
         return fence == 0 ? revision : fence;
     }
 
-    private long mutate(byte[] body, Instant deadline, MetaCallDeadline workflow) {
-        var operation = ByteString.copyFrom(hash(DOMAIN, body));
+    private org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest request(
+            byte[] body, ByteString operation, Instant deadline) {
         var command = SourcePublicationIntentCodec.command(
                 SourceIntentKind.SOURCE_INTENT_KIND_GENERATION_VALUE, operation, body, deadline);
-        var request = SourceAuthorityChecks.original(route, operation, command.intentSha256(), deadline)
+        return SourceAuthorityChecks.original(route, operation, command.intentSha256(), deadline)
                 .setGeneration(command.envelope()).build();
+    }
+
+    private long enterIssue(byte[] body, long fence, Instant deadline, MetaCallDeadline workflow) {
+        var operation = ByteString.copyFrom(hash(DOMAIN, body));
+        var request = request(body, operation, deadline);
+        // A receipt proves registration only. Only this call's original ENTERED permits external I/O.
+        var entry = new SourceMutationCall<Boolean>(channel, request, receipt -> {
+            SourceAuthorityChecks.requireReceipt(request, receipt);
+            if (!receipt.getGenerationSha256().equals(operation)) throw invalid("Foreign generation issue");
+            return true;
+        }, reason -> false, false);
+        SourceEffectPermit.enter(entry,
+                org.pangrova.protocol.meta.v1.SourceAuthorityEntered.Kind.NATIVE_PROVIDER, deadline, workflow);
+        return fence;
+    }
+
+    private long mutate(byte[] body, Instant deadline, MetaCallDeadline workflow) {
+        var operation = ByteString.copyFrom(hash(DOMAIN, body));
+        var request = request(body, operation, deadline);
         var receipt = SourceMutation.submit(channel, request, deadline, workflow, MAX_FRAME);
         SourceAuthorityChecks.requireReceipt(request, receipt);
         if (!receipt.getGenerationSha256().equals(operation)) {
@@ -665,6 +695,46 @@ public final class GenerationClient {
         return GenerationIdentity.newBuilder().setTenant(tenant).setJob(job).build();
     }
 
+    /** Resolve the original immutable submission and scope a signed dispatch to this exact page. */
+    public record Selection(ByteString prefix, String submissionSha256) {}
+
+    public Selection selection(org.pangrova.protocol.v2.TaskRequest task, Instant deadline, MetaCallDeadline workflow) {
+        var identity = task.getAttempt();
+        if (!identity.getQueryOrJobId().startsWith("artifact:")) {
+            throw new IllegalArgumentException("Expected an original generation execution");
+        }
+        var original = execution(identity.getQueryOrJobId().substring("artifact:".length()), deadline, workflow)
+                .orElseThrow(() -> invalid("Missing original generation job"));
+        return select(task, original);
+    }
+
+    static Selection select(org.pangrova.protocol.v2.TaskRequest task, Submission original) {
+        var output = org.pangrova.protocol.catalog.GenerationTaskContract.output(task);
+        var identity = task.getAttempt();
+        if (!identity.getQueryOrJobId().equals(original.executionId())
+                || !original.tenant().equals(task.getSecurity().getTenantId())
+                || !original.principal().equals(task.getSecurity().getPrincipal())
+                || !original.generation().equals(output.getGeneration())
+                || !original.artifact().equals(output.getArtifactId())
+                || !original.artifactType().equals(output.getArtifactType())) {
+            throw new IllegalArgumentException("Foreign generation artifact or subject");
+        }
+        var pages = Work.firstStage(original);
+        for (int i = 0; i < pages.size(); i++) {
+            var page = pages.get(i);
+            if (!page.id().equals(output.getWorkUnitId()) || identity.getStageId() != page.stage()
+                    || identity.getPartitionId() != page.partition()) continue;
+            int rank = i;
+            return new Selection(ByteString.copyFrom(encode(out -> {
+                org.pangrova.protocol.catalog.GenerationTaskContract.MARKER.writeTo(out);
+                field(out, original.job());
+                out.writeShort(rank);
+                field(out, page.id());
+            })), HexFormat.of().formatHex(hash(new byte[0], original.canonical())));
+        }
+        throw new IllegalArgumentException("Unknown generation page");
+    }
+
     public Optional<Submission> execution(String digest, Instant deadline, MetaCallDeadline workflow) {
         var page = read(ReadGenerationRequest.newBuilder().setExecutionSha256(ByteString.copyFrom(digestBytes(digest))),
                 deadline, workflow);
@@ -675,14 +745,7 @@ public final class GenerationClient {
             return Optional.empty();
         }
         var submission = Submission.decode(page.getOriginal().toByteArray());
-        byte[] identity = encode(out -> {
-            for (var value : List.of(submission.tenant(), submission.job())) {
-                var bytes = value.getBytes(UTF_8);
-                out.writeInt(bytes.length);
-                out.write(bytes);
-            }
-        });
-        if (!Arrays.equals(hash(new byte[0], identity), digestBytes(digest))) {
+        if (!submission.executionId().equals("artifact:" + digest)) {
             throw invalid("Foreign generation execution");
         }
         return Optional.of(submission);
@@ -819,6 +882,18 @@ public final class GenerationClient {
                     throw invalid("Invalid generation page");
                 }
             }
+        }
+
+        /** Task reports identify the tenant-scoped execution, not the original caller's job name. */
+        public String executionId() {
+            byte[] identity = encode(out -> {
+                for (var value : List.of(tenant, job)) {
+                    var bytes = value.getBytes(UTF_8);
+                    out.writeInt(bytes.length);
+                    out.write(bytes);
+                }
+            });
+            return "artifact:" + HexFormat.of().formatHex(hash(new byte[0], identity));
         }
 
         public byte[] canonical() {

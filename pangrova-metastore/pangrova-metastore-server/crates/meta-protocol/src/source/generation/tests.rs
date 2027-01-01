@@ -156,6 +156,7 @@ fn page_receipts_bind_identity_operation_and_unmodified_original() {
     };
     assert!(cell.append(&mut vec![]).is_err());
     issued.fence = 4;
+    worker_issue(&issued, &original.pages[0]);
     cell.record = Record::Leased(Box::new(issued));
     let mut value = vec![];
     cell.append(&mut value).unwrap();
@@ -329,6 +330,9 @@ fn only_complete_original_generated_page_reports_seal_a_build() {
                 http_port: 8080,
             },
             attempt: vec![1],
+            request_sha256: [1; 32],
+            seal_sha256: [2; 32],
+            deadline_ms: 1000,
         },
         completed: Some((first, bytes)),
     };
@@ -809,4 +813,65 @@ fn generated_input_lookup_binds_the_original_index_execution_and_page() {
     request.job = "index".into();
     request.tenant = "other".into();
     assert!(request.canonical().is_err());
+}
+
+fn worker_issue(lease: &lease::Lease, page: &Page) {
+    use meta_capability::original_v2::pangrova::protocol::v2::{
+        ExecutionOwnerIdentity, TaskAttemptId, WorkerExecutionIdentity,
+    };
+    use prost::Message;
+    let attempt = TaskAttemptId {
+        query_or_job_id: lease.owner.execution_id.clone(),
+        task_id: "build".into(),
+        stage_id: page.stage as i32,
+        partition_id: page.partition as i32,
+        plan_epoch: lease.owner.fence as u64,
+        fencing_token: lease.fence,
+        control_epoch: lease.epoch,
+        execution_owner: Some(ExecutionOwnerIdentity {
+            owner_id: lease.owner.owner_id.clone(),
+            owner_incarnation: lease.owner.owner_incarnation.clone(),
+            fencing_token: lease.owner.fence as u64,
+        }),
+        worker_execution_identity: Some(WorkerExecutionIdentity {
+            admission_domain_id: "scope".into(),
+            incarnation_id: "worker-process".into(),
+        }),
+        ..Default::default()
+    };
+    let issue = evidence::Issue {
+        worker: crate::worker::WorkerEndpoint {
+            worker_id: "worker".into(),
+            host: "worker.test".into(),
+            http_port: 8080,
+        },
+        attempt: attempt.encode_to_vec(),
+        request_sha256: [1; 32],
+        seal_sha256: [2; 32],
+        deadline_ms: 1_000_000,
+    };
+    issue.verify(lease, page).unwrap();
+    let mut p = vec![];
+    issue.append(&mut p).unwrap();
+    assert_eq!(evidence::Issue::read(&mut Cursor::new(&p)).unwrap(), issue);
+    assert!(evidence::Issue::read(&mut Cursor::new(&p[..p.len() - 72])).is_err());
+    for invalid in [
+        evidence::Issue {
+            deadline_ms: 1_000_001,
+            ..issue.clone()
+        },
+        evidence::Issue {
+            request_sha256: [0; 32],
+            ..issue.clone()
+        },
+        evidence::Issue {
+            seal_sha256: [0; 32],
+            ..issue.clone()
+        },
+    ] {
+        assert!(invalid.verify(lease, page).is_err());
+    }
+    let mut successor = lease.clone();
+    successor.fence += 1;
+    assert!(issue.verify(&successor, page).is_err());
 }

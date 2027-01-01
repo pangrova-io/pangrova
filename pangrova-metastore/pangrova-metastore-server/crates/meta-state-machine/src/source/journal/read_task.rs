@@ -26,6 +26,8 @@ pub(in crate::source) use quality::{original_child_expiry, write_source_expiry, 
 /// WorkerExecutionProofIntent and the selected purpose, including all three digests.
 #[derive(Clone, Debug)]
 pub struct ReadTaskApproval {
+    /// Original submission job, issued ordinal and page ID. Its durable issue is the dispatch.
+    pub generation: Option<(String, u16, String)>,
     /// Signed original stage and physical partition, both in network byte order.
     pub remote_shuffle: Option<([u8; 8], u16)>,
     pub realtime_event: Option<i64>,
@@ -478,6 +480,37 @@ pub fn read_accepted_task_authority(
     else {
         return Ok(None);
     };
+    if approval.generation.is_some() {
+        if approval.remote_shuffle.is_some() || approval.realtime_event.is_some()
+            || approval.iceberg_cdc || approval.native_ann.is_some() || approval.indexed.is_some()
+            || approval.projected.is_some() || approval.lance_ordinary.is_some() || approval.embedding.is_some()
+            || approval.ordinary_scalar.is_some() || approval.lance_quality.is_some()
+            || approval.dataset_flight.is_some() || approval.dataset_snapshot.is_some()
+            || approval.protected_lance.is_some() || approval.external_lance.is_some()
+            || approval.iceberg.is_some() || approval.paimon_read.is_some() || approval.paimon.is_some()
+            || approval.materialization.is_some() || approval.materialization_empty.is_some()
+            || approval.materialization_native || approval.materialization_full.is_some()
+            || approval.materialization_reader.is_some() || approval.insert.is_some() || approval.quality.is_some()
+            || selected_source_policy(&mut selected, &source, now, provider)?.is_none() {
+            return Ok(None);
+        }
+        let Some((task_revision,until))=crate::source::apply::generation::issued_task(
+            &mut selected,&source,approval,intent,
+            &meta_protocol::worker::WorkerEndpoint::from(&worker.registration),now,
+        )? else { return Ok(None); };
+        let expires_at=until.min(worker.expires_at).min(floor).min(approval.expires_at);
+        if selected.exhausted || expires_at<=now || task_revision<worker.registration_revision {
+            return Ok(None);
+        }
+        return Ok(Some(SelectedWorkerExecutionProof{
+            original_frame_policy:None,write_head:None,ordinary_scalar_input:None,
+            lance_quality_input:None,protected_lance_input:None,materialization_reader:None,
+            materialization_empty_declaration:None,materialization_native_input:None,
+            expires_at,task_revision,worker_enrollment_revision:transport.enrollment_revision,
+            worker_registration_revision:worker.registration_revision,execution_route:execution,
+            worker_fence:worker.fence,
+        }));
+    }
     if let Some((coordinates, port)) = approval.remote_shuffle {
         use meta_protocol::root::directory::SHUFFLE_CUSTODY_SCOPE;
         let Ok(attempt) =

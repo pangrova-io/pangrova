@@ -28,6 +28,8 @@ pub use capacity::{
 };
 pub use error::ApplyError;
 pub use execution::retirement_ready;
+pub use shuffle::resumable_shuffle;
+pub use shuffle::terminal::require_shuffle_journal;
 pub use plan::{
     plan, selected_hard_state, ApplyInput, NewGroupMarker, PlanContext, PlanOutput, Planned,
     SelectedHardState, SnapshotGrantInput, SnapshotPlanContext, SnapshotPlanOutcome,

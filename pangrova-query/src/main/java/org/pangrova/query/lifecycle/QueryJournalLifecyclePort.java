@@ -16,6 +16,11 @@ import java.util.function.Predicate;
 /** Query lifecycle facts recorded into the sole configured state journal. */
 public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
+    /** A recovered result owns only its terminal event. It cannot publish a fresh admission. */
+    interface JoinedReadJournal {
+        void bindJoinedTerminal(QueryStateMachine state, QueryAcceptanceRequest request, String tenant);
+    }
+
     /** Recover a signed receipt under the authenticated caller's current tenant claim. */
     default Optional<ReceiptRecovery> recoverReceipt(String queryId, String principal, String ticket,
             String tenantClaim) {

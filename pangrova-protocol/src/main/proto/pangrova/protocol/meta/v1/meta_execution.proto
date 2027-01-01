@@ -87,6 +87,8 @@ message ReadWorkerExecutionAuthorityRequest {
   bytes ordinary_lance_scalar_approval = 29; // Exclusive admitted foreground ordinary SQL; never a borrowed quality child.
   bytes dataset_blob_flight_approval = 30;
   bytes lance_quality_approval = 31;
+  // The page issuance binds the original attempt, request, seal and selected Worker.
+  bytes generation_approval = 33;
   bytes dataset_snapshot_scan_approval = 32; // Same original DSR1 and independently retained ordinary SDK source.
 }
 
@@ -145,6 +147,7 @@ message WorkerExecutionAuthorityObservation {
   bytes lance_quality_approval_sha256 = 41;
   bytes lance_quality_input = 42; // Admitted borrowed child exact DATA roster only.
   bytes dataset_snapshot_scan_approval_sha256 = 43;
+  bytes generation_approval_sha256 = 44;
   bytes protected_lance_input = 37; // Exact original protected SQL policy and admitted native input.
 }
 
@@ -439,6 +442,8 @@ message ExecutionOwnershipObservation {
   }
   // Advisory at the pinned revision. Retire rechecks all proofs atomically.
   optional bool retirement_ready = 7;
+  // Advisory for an explicit replay. Replacement must recheck the original owner and drained proof.
+  optional bool resumable_shuffle = 8;
 }
 
 message ReadExecutionOwnershipResponse {

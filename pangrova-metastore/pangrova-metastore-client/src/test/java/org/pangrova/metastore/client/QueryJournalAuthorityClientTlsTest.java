@@ -157,6 +157,27 @@ final class QueryJournalAuthorityClientTlsTest {
     }
 
     @Test
+    void joinedTerminalRetainsInitialOwnerAndBindsOnlyTheNewEventToTheSuccessor() throws IOException {
+        var service = new FixtureService();
+        var old = service.draft.owner();
+        var timestamp = service.draft.timestampMillis() + 1;
+        var successor = new SourceCatalogIntentCodec.DdlOwner(new ExecutionAnchor("query", "successor", "next", 9,
+                Instant.ofEpochSecond(1), Instant.ofEpochSecond(20)), "06".repeat(32), 12);
+        var initial = QueryJournalAcceptedRecordCodec.decode(service.acceptedBody(null), 65_536);
+        var record = QueryJournalAcceptedRecordCodec.decode(
+                service.acceptedBody(timestamp, old, Optional.empty(), successor), 65_536);
+        assertEquals(initial.owner(), record.owner());
+        assertArrayEquals(QueryJournalIntentCodec.acceptedBytes(initial), QueryJournalIntentCodec.acceptedBytes(record));
+        var expected = new QueryJournalIntentCodec.TerminalFields(successor,
+                QueryJournalIntentCodec.TerminalState.FINISHED, new UUID(1, 1), timestamp, EVENT_ACCEPTANCE);
+        assertArrayEquals(expected.canonicalBytes(), QueryJournalIntentCodec.terminalBytes(record));
+        assertThrows(IOException.class, () -> QueryJournalAcceptedRecordCodec.decode(
+                service.acceptedBody(timestamp, old, Optional.empty(), old), 65_536));
+        assertThrows(IOException.class, () -> QueryJournalAcceptedRecordCodec.decode(
+                service.acceptedBody(timestamp, old, Optional.of("ab".repeat(32)), successor), 65_536));
+    }
+
+    @Test
     void guardedCommitPrecedesTheOnlyLegalTerminalAndCannotBeUsedForAnAssignment() throws IOException {
         var service = new FixtureService();
         long timestamp = service.draft.timestampMillis() + 1;
@@ -680,6 +701,11 @@ final class QueryJournalAuthorityClientTlsTest {
 
         private ByteString acceptedBody(Long terminalTimestamp, SourceCatalogIntentCodec.DdlOwner historical,
                 Optional<String> statement) {
+            return acceptedBody(terminalTimestamp, historical, statement, null);
+        }
+
+        private ByteString acceptedBody(Long terminalTimestamp, SourceCatalogIntentCodec.DdlOwner historical,
+                Optional<String> statement, SourceCatalogIntentCodec.DdlOwner successor) {
             try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
                 SourceCatalogIntentCodec.writeOwner(out, historical);
                 SourceIssuerIntentCodec.writeOwner(out, draft.subject());
@@ -695,8 +721,9 @@ final class QueryJournalAuthorityClientTlsTest {
                 ImmutableRootRefCodec.writeObject(out, new ObjectRef(
                         draft.target().target().acknowledged("original-accepted"), CONTENT));
                 out.write(HexFormat.of().parseHex(EVENT_ACCEPTANCE));
-                out.writeBoolean(terminalTimestamp != null);
+                out.writeByte(terminalTimestamp == null ? 0 : successor == null ? 1 : 2);
                 if (terminalTimestamp != null) {
+                    if (successor != null) SourceCatalogIntentCodec.writeOwner(out, successor);
                     out.writeByte(1);
                     SourceIssuerIntentCodec.writeUuid(out, new UUID(1, 1));
                     out.writeLong(terminalTimestamp);

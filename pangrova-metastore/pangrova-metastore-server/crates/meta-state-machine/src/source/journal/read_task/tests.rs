@@ -103,6 +103,7 @@ fn exact_attempt_binds_both_processes_owner_and_epoch() {
 fn accepted_event_never_authorizes_another_principal_owner_assignment_or_terminal_query() {
     let intent = intent();
     let approval = ReadTaskApproval {
+        generation: None,
         projected: None, native_ann: None,
         materialization_reader: None,
         materialization_empty:None,
@@ -196,6 +197,7 @@ fn accepted_event_never_authorizes_another_principal_owner_assignment_or_termina
     assert!(!approval.matches(&intent, &accepted));
     accepted.assignment_statement_sha256 = None;
     accepted.terminal = Some(TerminalQueryEvent {
+        successor: None,
         state: TerminalQueryState::Finished,
         event_id: [10; 16],
         timestamp_ms: 12_000,

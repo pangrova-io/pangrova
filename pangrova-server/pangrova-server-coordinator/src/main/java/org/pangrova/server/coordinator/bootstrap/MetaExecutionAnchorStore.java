@@ -65,7 +65,8 @@ import static org.pangrova.server.coordinator.bootstrap.MetaExecutionGrants.same
  * There is no PostgreSQL execution-anchor fallback.
  */
 @ThreadSafe
-final class MetaExecutionAnchorStore implements ExecutionAnchorStore, ShuffleCleanupIntentStore {
+final class MetaExecutionAnchorStore implements ExecutionAnchorStore, ExecutionAnchorStore.OriginalReadRecovery,
+        ShuffleCleanupIntentStore {
     private static final Logger LOG = LoggerFactory.getLogger(MetaExecutionAnchorStore.class);
     private final ExecutionRosterGate roster = new ExecutionRosterGate();
     private static final int MAX_RELEASE_CHECKS = 32;
@@ -151,13 +152,42 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore, ShuffleCle
     @Override
     public Optional<ExecutionAnchor> tryAcquire(String executionId, String ownerId,
             String ownerIncarnation, Duration leaseDuration) {
+        return acquireOrReplace(executionId, ownerId, ownerIncarnation, leaseDuration, Optional.empty());
+    }
+
+    @Override
+    public Optional<ExecutionAnchor> claimOriginalRead(OriginalRead original, String ownerId,
+            String ownerIncarnation, Duration leaseDuration) {
+        return acquireOrReplace(original.queryId(), ownerId, ownerIncarnation, leaseDuration, Optional.of(original));
+    }
+
+    private Optional<ExecutionAnchor> acquireOrReplace(String executionId, String ownerId, String ownerIncarnation,
+            Duration leaseDuration, Optional<OriginalRead> original) {
         return roster.changeLease((absolute, budget) -> {
             MetaExecutionGrants.requireIdentity(executionId, ownerId, ownerIncarnation, leaseDuration);
             Authority current = authority(budget);
             requireReady(current, budget);
             MetaExecutionGrants.requireOwnProcess(current.fence(), ownerId, ownerIncarnation);
             requireSettled(executionId);
-            var observed = readPersisted(current, executionId, absolute);
+            var cut = readOwnership(current, executionId, absolute, 0);
+            var observed = cut.hasOwner() ? Optional.of(cut.getOwner()) : Optional.<PersistedExecutionOwnership>empty();
+            if (original.isPresent()) {
+                if (observed.isEmpty()) return Optional.empty();
+                var previous = original.orElseThrow();
+                var row = observed.orElseThrow();
+                var held = row.getAnchor();
+                if (!cut.getResumableShuffle() || !row.hasQueryTenant() || !row.getQueryTenant().equals(previous.tenant())
+                        || row.hasQualityParent() || row.getRetired() || row.getRecoveryDrainState() != 0
+                        || row.hasCoordinatorWork() && !row.getCoordinatorWork().getExited()
+                        || !held.getExecutionId().equals(previous.queryId())
+                        || !held.getOwnerId().equals(previous.ownerId())
+                        || !held.getOwnerIncarnation().equals(previous.incarnation())
+                        || held.getFencingToken() != previous.token()
+                        || MetaWireCodec.decodeInstant(held.getExpiresAt())
+                                .isAfter(MetaWireCodec.decodeInstant(cut.getObservedAt()))) {
+                    return Optional.empty();
+                }
+            }
             requireReady(current, budget);
             requireSettled(executionId);
             var action = ExecutionOwnerMutationRequest.newBuilder()

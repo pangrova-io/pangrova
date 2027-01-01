@@ -650,17 +650,22 @@ impl RetainedRetirement {
     }
 }
 
-/// Same original drained query retirement as the owner/Reader/Schedule. An
-/// expired or unsuccessful lease alone never deletes the immutable source hold.
-pub(crate) fn plan_retained_retirement(
+pub(super) struct PendingHold {
+    key: Vec<u8>,
+    raw: Vec<u8>,
+    row: Box<RetainedSourceUse>,
+    hold_key: Vec<u8>,
+    hold_raw: Vec<u8>,
+}
+
+/// Only live holds block a nonterminal handoff. The release receipt stays
+/// readable after its reverse hold has been removed.
+pub(super) fn active_holds(
     view: &ReadView<'_>,
     g: u64,
     applied: PersistedLogId,
     original: &AnchorReceipt,
-    now: InstantValue,
-    revision: u64,
-    max_event_bytes: u64,
-) -> io::Result<Option<RetainedRetirement>> {
+) -> io::Result<Vec<PendingHold>> {
     let mut pending = Vec::new();
     for role in [
         RetainedRole::Target,
@@ -696,8 +701,23 @@ pub(crate) fn plan_retained_retirement(
         if Cell::decode(&hold_raw).map_err(err)? != (at, Cell::RetainedHold(Box::new(hold))) {
             return Err(err("retained source hold changed"));
         }
-        pending.push((key, raw, row, hold_key, hold_raw));
+        pending.push(PendingHold { key, raw, row, hold_key, hold_raw });
     }
+    Ok(pending)
+}
+
+/// Same original drained query retirement as the owner/Reader/Schedule. An
+/// expired or unsuccessful lease alone never deletes the immutable source hold.
+pub(crate) fn plan_retained_retirement(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: PersistedLogId,
+    original: &AnchorReceipt,
+    now: InstantValue,
+    revision: u64,
+    max_event_bytes: u64,
+) -> io::Result<Option<RetainedRetirement>> {
+    let pending = active_holds(view, g, applied, original)?;
     if pending.is_empty() {
         return Ok(None);
     }
@@ -739,7 +759,7 @@ pub(crate) fn plan_retained_retirement(
         compare: vec![(admission_key, admission_raw), (journal_key, journal_raw)],
         released: Vec::new(),
     };
-    for (key, raw, mut row, hold_key, hold_raw) in pending {
+    for PendingHold { key, raw, mut row, hold_key, hold_raw } in pending {
         if row.owner != value.original_owner
             || row.subject != value.subject
             || row.subject != admission.owner

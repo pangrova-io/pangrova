@@ -4,7 +4,7 @@ use crate::CommittedCapacity;
 pub(crate) mod activation;
 pub(crate) mod admission;
 mod apply;
-pub(crate) use apply::materialization_reader::{plan_reader_retirement, ReaderRetirement};
+pub(crate) use apply::materialization_reader::{plan_reader_retirement, shuffle_readers_clear, ReaderRetirement};
 pub(crate) use apply::materialization_schedule_retirement::{plan_schedule_retirement, ScheduleRetirement};
 pub(crate) use apply::retained::{plan_retained_retirement, RetainedRetirement};
 mod generation;
@@ -818,7 +818,8 @@ pub(crate) fn stage_source_authority(
     if mutation.entered_now {
         if matches!(cmd.intent, SourceIntent::IcebergCreateSeed(_)) {
             Ok(TypedResponse::IcebergCreateSeedEntered {receipt: mutation.receipt})
-        } else if matches!(&cmd.intent,SourceIntent::LanceOfficialBtree(i) if i.dispatches())
+        } else if matches!(&cmd.intent,SourceIntent::Generation(i) if matches!(i.as_ref(),meta_protocol::source::generation::Intent::Issue(..)))
+            || matches!(&cmd.intent,SourceIntent::LanceOfficialBtree(i) if i.dispatches())
             || matches!(&cmd.intent, SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::BoundEffect{effect,..} if effect.tag()==6)){
             Ok(TypedResponse::NativeProviderEntered {receipt:mutation.receipt})
         } else if matches!(cmd.intent, SourceIntent::OrdinaryIcebergAppend(_)) {

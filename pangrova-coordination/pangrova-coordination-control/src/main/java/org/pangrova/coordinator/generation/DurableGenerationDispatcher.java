@@ -454,7 +454,12 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             attempt.multipart = new GenerationMultipartTaskControl(multipartJournal, task.evidence(),
                     () -> active.get(taskId) == attempt ? attempt.confirmedLease() : null, clock);
         }
-        store.recordDispatch(task.lease(), worker.workerId(), worker.host(), worker.httpPort(), identity.toByteArray());
+        var output = org.pangrova.protocol.catalog.GenerationTaskContract.output(bound.taskRequest());
+        if (!output.getWorkUnitId().equals(task.lease().pageId())) {
+            throw new IllegalStateException("Durable dispatch changed the claimed generation page");
+        }
+        store.recordDispatch(task.lease(), worker.workerId(), worker.host(), worker.httpPort(),
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(bound.taskRequest()).toByteArray());
         if (active.putIfAbsent(taskId, attempt) != null) {
             throw new IllegalStateException("Duplicate exact durable task identity");
         }

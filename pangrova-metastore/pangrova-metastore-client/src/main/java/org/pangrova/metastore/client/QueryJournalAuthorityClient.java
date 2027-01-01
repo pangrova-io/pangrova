@@ -466,6 +466,11 @@ public final class QueryJournalAuthorityClient {
             return observation.getApplied().getIndex();
         }
 
+        public int maximumEventBytes(MetaCallDeadline sameWorkflow) {
+            requireLive(sameWorkflow);
+            return Math.toIntExact(observation.getMaximumEventBytes());
+        }
+
         /** Only an ID lookup can prove retirement. Missing evidence does not establish a drain. */
         public Optional<Boolean> executionRetired(MetaCallDeadline sameWorkflow) {
             requireLive(sameWorkflow);

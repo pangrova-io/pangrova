@@ -51,9 +51,13 @@ final class QueryDurableRecovery {
         if (shuffleCleanupIntents == null) {
             throw new IllegalStateException("Joined result cleanup requires governed remote Shuffle");
         }
+        // A prior retirement may have committed even when the response was lost.
+        if (coordination.isQueryRetired(claim.executionId())) return true;
         return switch (journal.confirmJoinedResultDrains(claim)) {
             case CONFIRMED -> {
-                cleanupProvenRemote(claim);
+                if (!releaseRecoveredQuery(claim)) {
+                    throw new IllegalStateException("Recovered query still holds durable dependencies");
+                }
                 yield true;
             }
             // The successor now holds the same frozen scope; no local cleanup may use a stale grant.
@@ -66,6 +70,12 @@ final class QueryDurableRecovery {
         boolean remote = shuffleCleanupIntents != null;
         if (remote) cleanupProvenRemote(claim);
         return coordination.releaseDrainedRecoveryClaim(claim, remote);
+    }
+
+    void sealJoinedResult(ExecutionAnchor claim) {
+        if (shuffleCleanupIntents == null || !shuffleCleanupIntents.prepareProvenRecovery(claim)) {
+            throw new IllegalStateException("A joined read requires its original Shuffle scope");
+        }
     }
 
     private void cleanupProvenRemote(ExecutionAnchor claim) {

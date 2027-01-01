@@ -107,7 +107,11 @@ pub(super) fn plan(
             let pages = input.initial_pages();
             let page = pages.get(usize::from(position)).ok_or_else(conflict)?;
             let participant = issue.verify(lease, page).map_err(|_| conflict())?;
-            if !selected.ready_target(route, now, &issue.worker, participant)? {
+            let Some((execution,_)) = selected.active_route(meta_protocol::root::directory::EXECUTION_OWNER_SCOPE)? else {
+                return Err(PlanError::Denied);
+            };
+            if execution.group_id != route.group_id || execution.authority_epoch != lease.epoch
+                || !selected.ready_target(route, now, &issue.worker, participant)? {
                 return Err(if selected.exhausted {
                     unavailable()
                 } else {

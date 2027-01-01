@@ -444,6 +444,34 @@ pub(crate) fn plan_reader_retirement(
     max_event_bytes: u64,
     compare_terminal: bool,
 ) -> io::Result<ReaderRetirement> {
+    select_readers(view, generation, applied, original, Some((max_event_bytes, compare_terminal)))?
+        .ok_or_else(|| err("missing execution retirement decision"))
+}
+
+/// Reader ownership is immutable. A live pin cannot move to the new owner,
+/// and a nonterminal admission cannot release it. Use the retirement roster
+/// itself so adding a reader type cannot accidentally enable handoff.
+pub(crate) fn shuffle_readers_clear(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: meta_protocol::storage::PersistedLogId,
+    original: &meta_protocol::command::AnchorReceipt,
+) -> io::Result<bool> {
+    if !super::lance_read_control::original_read_control_drained(
+        view, generation, applied.index, &original.execution_id,
+    )? || !super::retained::active_holds(view, generation, applied, original)?.is_empty() {
+        return Ok(false);
+    }
+    Ok(select_readers(view, generation, applied, original, None)?.is_some())
+}
+
+fn select_readers(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: meta_protocol::storage::PersistedLogId,
+    original: &meta_protocol::command::AnchorReceipt,
+    retirement: Option<(u64, bool)>,
+) -> io::Result<Option<ReaderRetirement>> {
     use meta_storage::{ScanStart, StateFamily};
     let prefix = reader_prefix(generation, &original.execution_id).map_err(err)?;
     let end = meta_protocol::state::prefix_upper_bound(&prefix).map_err(err)?;
@@ -527,6 +555,9 @@ pub(crate) fn plan_reader_retirement(
     rows.extend(generated_rows);
     let (index_rows,index_intents)=super::generation::native_reader::retire(view,generation,applied,original)?;
     rows.extend(index_rows);
+    let Some((max_event_bytes, compare_terminal)) = retirement else {
+        return Ok(rows.is_empty().then_some(ReaderRetirement { rows, terminal_preimage: None }));
+    };
     let terminal_preimage = if stage_pin.is_none() && !had_controls && intents.is_empty() && blob_intents.is_empty() && paimon_intents.is_empty() && paimon_quality_intents.is_empty() && lance_quality_intents.is_empty() && generated_intents.is_empty() && index_intents.is_empty() {
         None
     } else {
@@ -589,10 +620,7 @@ pub(crate) fn plan_reader_retirement(
             None
         }
     };
-    Ok(ReaderRetirement {
-        rows,
-        terminal_preimage,
-    })
+    Ok(Some(ReaderRetirement { rows, terminal_preimage }))
 }
 
 /// A retention decision must check this reverse index before collecting a

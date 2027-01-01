@@ -417,3 +417,28 @@ fn materialization_interval_approval_preserves_exact_kind_tags_and_rejects_unkno
         assert_eq!(super::interval_kind(invalid), None);
     }
 }
+
+#[test]
+fn a_read_only_approval_cannot_issue_a_generation_page() {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let intent = task();
+    for mut approval in signed() {
+        assert!(approval.verify(&intent, &provider).unwrap().generation.is_none());
+        let mut selection = SignedReadTaskApproval::GENERATION.to_vec();
+        selection.extend_from_slice(b"\0\x03job\0\x01\0\x04page");
+        selection.append(&mut approval.raw);
+        approval.raw = selection;
+        assert!(approval.is_generation());
+        assert!(approval.verify(&intent, &provider).is_none());
+    }
+    for raw in [
+        &b"\0\0"[..],
+        &b"\0\x02x"[..],
+        &b"\0\x02x\0"[..],
+        &b"\0\x01 "[..],
+        &b"\0\x01\xff"[..],
+    ] {
+        let mut input = raw;
+        assert!(generation_text(&mut input).is_none());
+    }
+}

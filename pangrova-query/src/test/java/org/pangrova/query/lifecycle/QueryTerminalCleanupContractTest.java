@@ -23,6 +23,37 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Exercises the actual lifecycle owner through its execution cleanup port. */
 class QueryTerminalCleanupContractTest {
     @Test
+    void successorWaitsForLocalExitBeforeSealAndRetainsTheSameTerminalAcrossReceiptLoss() {
+        var fixture = new Fixture();
+        var state = new QueryStateMachine();
+        state.bindJournalGrant(new ExecutionAnchor("joined", "next", "inc", 2,
+                Instant.now(), Instant.now().plusSeconds(60)));
+        state.bindJoinedResultCleanup(() -> fixture.events.add("remote"));
+        var published = new ArrayList<QueryStateEvent>();
+        state.bindJoinedTerminal(event -> {
+            published.add(event);
+            if (published.size() == 1) throw new IllegalStateException("Unknown successor terminal");
+        });
+        state.retainJournalOwnership();
+        assertThat(state.tryTransition(QueryState.FAILED)).isTrue();
+        fixture.execution.awaitingExit = true;
+        fixture.cleanup.complete("joined", state, "test");
+        assertThat(fixture.events).containsExactly("cancel", "local");
+        assertThat(published).isEmpty();
+
+        fixture.execution.awaitingExit = false;
+        fixture.cleanup.onDrainProgress("joined");
+        fixture.cleanup.retryPending();
+        assertThat(fixture.events).containsExactly("cancel", "local", "cancel", "local", "journal");
+        fixture.clock.set(TimeUnit.SECONDS.toNanos(2));
+        fixture.cleanup.retryPending();
+        assertThat(published).hasSize(2);
+        assertThat(published.get(1)).isSameAs(published.get(0));
+        assertThat(fixture.events).endsWith("journal", "journal", "observability", "remote", "release");
+        assertThat(state.physicalCleanupApplied()).isTrue();
+    }
+
+    @Test
     void failedQueryPublishesBeforeCancellationAndReleasesOnlyAfterCleanup() {
         var fixture = new Fixture();
         var state = terminal(QueryState.FAILED);
@@ -265,7 +296,11 @@ class QueryTerminalCleanupContractTest {
         private void journal(QueryTerminalCleanup.Context context) {
             events.add("journal");
             var state = context.state();
-            if (state.hasJournalPublisher()) {
+            if (state.hasJoinedTerminal()) {
+                state.publishJoinedTerminal(state.journalEvent(state.getState(), () -> new QueryStateEvent(
+                        JournalEventContext.create(System.currentTimeMillis(), state.journalGrant().ownerId()),
+                        context.queryId(), null, null, state.getState().name())));
+            } else if (state.hasJournalPublisher()) {
                 state.publishJournalTerminal(state.journalEvent(state.getState(), () -> new QueryStateEvent(
                         JournalEventContext.create(System.currentTimeMillis(), state.journalGrant().ownerId()),
                         context.queryId(), "INSERT INTO orders VALUES (3)", null, state.getState().name())));

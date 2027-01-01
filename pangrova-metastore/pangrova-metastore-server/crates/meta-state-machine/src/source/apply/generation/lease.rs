@@ -263,3 +263,56 @@ pub(super) fn plan(
     }
     changes.ok_or_else(conflict)
 }
+
+/// A generation page is dispatched by its durable Issue, never by a SQL query
+/// window. Re-evaluate the original owner, grant and inputs at Worker admission.
+pub(in crate::source) fn issued_task(
+    selected: &mut Selected<'_, '_>,
+    route: &MetaScopeRoute,
+    approval: &ReadTaskApproval,
+    intent: &WorkerExecutionProofIntent,
+    worker: &meta_protocol::worker::WorkerEndpoint,
+    now: InstantValue,
+) -> io::Result<Option<(u64, InstantValue)>> {
+    use meta_protocol::source::generation::{evidence::{evidence_key,publication_key}, execution_digest, execution_selector};
+    let Some((job, position, page)) = &approval.generation else { return Ok(None); };
+    let tenant = &approval.tenant;
+    let g = selected.generation;
+    if execution_selector(&intent.execution) != Some(execution_digest(tenant, job)) ||
+        selected.source(publication_key(g,tenant,job).map_err(err)?)?.is_some() {
+        return Ok(None);
+    }
+    let Some(SourceCell::Generation(primary)) =
+        selected.source(lease_key(g, tenant, job, *position).map_err(err)?)? else {
+            return Ok(None);
+        };
+    let Record::Leased(lease) = &primary.record else { return Ok(None); };
+    let owner = &lease.owner;
+    if lease.position != *position || lease.id != *page || lease.epoch != intent.original_control_epoch
+        || owner.execution_id != intent.execution || owner.owner_id != intent.owner_id
+        || owner.owner_incarnation != intent.owner_incarnation || owner.fence != intent.fencing_token
+        || owner.coordinator_certificate_sha256 != approval.coordinator_certificate_sha256
+        || owner.coordinator_enrollment_revision != approval.coordinator_enrollment_revision
+        || primary.binding.digest != approval.acceptance_sha256 {
+        return Ok(None);
+    }
+    let Some((revision, SourceCell::Generation(issued))) = selected.table_cell::<SourceCell>(
+        evidence_key(g, tenant, job, *position).map_err(err)?)? else {return Ok(None);};
+    let Record::Evidence(proof) = &issued.record else { return Ok(None); };
+    let issue = &proof.issue;
+    if issued.binding != primary.binding || proof.completed.is_some() || proof.issued > now
+        || revision <= lease.fence || issue.worker != *worker || issue.attempt != intent.canonical_attempt_body
+        || issue.request_sha256 != intent.request_sha256 || issue.seal_sha256 != intent.seal_sha256
+        || issue.deadline().map_err(err)? != approval.expires_at {
+        return Ok(None);
+    }
+    let Some((auth, submission, binding, acquired, _)) = check(
+        selected, tenant, job, approval.acceptance_sha256, lease, route, now,
+    )? else {return Ok(None);};
+    if binding != primary.binding || acquired != proof.acquired
+        || submission.principal != approval.principal || submission.tenant != *tenant
+        || proof.verify(lease,&submission).is_err() || selected.exhausted {
+        return Ok(None);
+    }
+    Ok(auth.expires_at.map(|until|(revision,until.min(lease.until))))
+}

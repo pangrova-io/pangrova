@@ -20,8 +20,8 @@ public interface GenerationPageLeases extends GenerationScheduling {
     /** Returns the current persisted expiry only after an exact, successful owner check. */
     Optional<Instant> renewPage(GenerationLease lease, Duration duration, Instant now);
 
-    /** Persist and fence the exact Worker and issued attempt before sending anything over transport. */
-    void recordDispatch(GenerationLease lease, String workerId, String host, int port, byte[] attempt);
+    /** Persist the exact network admission seal and selected Worker before permitting a single send. */
+    void recordDispatch(GenerationLease lease, String workerId, String host, int port, byte[] canonicalSeal);
 
     /** Accept a terminal Native report only against its exact pre-send identity and live lease. */
     boolean completePage(GenerationPageCompletion completion);

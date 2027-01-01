@@ -23,6 +23,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * Read-only local projection of the verified Coordinator catalog baseline and
@@ -70,20 +71,32 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
 
     private final AtomicReference<Roster> current = new AtomicReference<>(new Roster(false, Map.of()));
     private final Map<CatalogDeploymentIdentity, Entry> history = new ConcurrentHashMap<>();
-    private final AtomicReference<Map<String, Entry>> prepared = new AtomicReference<>(Map.of());
+    private record Installation(Roster expected, Map<String, Entry> candidates) {}
+    private final ThreadLocal<Installation> installation = new ThreadLocal<>();
 
     /** A complete roster replaces every current cell when the original MarkReady is confirmed. */
     CatalogPublication prepare(List<Entry> verifiedDescriptors, int maximumCatalogs) {
-        return prepare(verifiedDescriptors, maximumCatalogs, true);
+        return prepare(verifiedDescriptors, maximumCatalogs, ignored -> {});
+    }
+
+    CatalogPublication prepare(List<Entry> verifiedDescriptors, int maximumCatalogs,
+            Consumer<List<CatalogDescriptor>> installHandles) {
+        return prepare(verifiedDescriptors, maximumCatalogs, true, installHandles);
     }
 
     /** A contiguous interval only replaces its affected cells. */
     CatalogPublication prepareChanges(List<Entry> affected, int maximumCatalogs) {
-        return prepare(affected, maximumCatalogs, false);
+        return prepareChanges(affected, maximumCatalogs, ignored -> {});
+    }
+
+    CatalogPublication prepareChanges(List<Entry> affected, int maximumCatalogs,
+            Consumer<List<CatalogDescriptor>> installHandles) {
+        return prepare(affected, maximumCatalogs, false, installHandles);
     }
 
     private CatalogPublication prepare(List<Entry> verifiedDescriptors, int maximumCatalogs,
-            boolean complete) {
+            boolean complete, Consumer<List<CatalogDescriptor>> installHandles) {
+        if (installation.get() != null) throw new IllegalStateException("Nested Meta catalog installation");
         var expected = current.get();
         if (!complete && !expected.installed()) {
             throw new IllegalStateException("A catalog interval requires an acknowledged baseline");
@@ -122,22 +135,44 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
             if (!entry.equals(selected.get(name))) history.putIfAbsent(entry.descriptor().identity(), entry);
         });
         var roster = Collections.unmodifiableMap(selected);
-        // Verified descriptors are visible only to the in-flight local handle installation; runtime
-        // authority checks still require the committed projection.
-        prepared.set(roster);
+        // The connector factory runs synchronously before MarkReady. Only this installation
+        // may resolve its replacement, even when the previous incarnation still owns the name.
+        installation.set(new Installation(expected, roster));
+        try {
+            installHandles.accept(descriptors.stream().map(Entry::descriptor).toList());
+            if (current.get() != expected) throw new CatalogBackendException("Catalog installation superseded");
+        } finally {
+            installation.remove();
+        }
         return CatalogPublication.replace(current, expected, new Roster(true, roster));
     }
 
-    /** Descriptors verified by the current local installation before its projection CAS is published. */
-    public Optional<CatalogDescriptor> getPreparedCatalogDescriptor(String name) {
-        Objects.requireNonNull(name, "name");
-        return current.get().entries().containsKey(name)
-                ? Optional.empty()
-                : Optional.ofNullable(prepared.get().get(name)).map(Entry::descriptor);
+    /** Connector construction only. Runtime requests must use the acknowledged projection. */
+    public boolean permitsLocalHandle(CatalogDescriptor descriptor) {
+        Objects.requireNonNull(descriptor, "descriptor");
+        var pending = installation.get();
+        var published = current.get();
+        if (pending != null && pending.expected() != published) return false;
+        var candidates = pending == null ? published.entries() : pending.candidates();
+        var selected = candidates.get(descriptor.name());
+        return selected != null && descriptor.equals(selected.descriptor());
     }
 
-    void discardPrepared() {
-        prepared.set(Map.of());
+    /** Runtime access must match the exact published managed deployment, including incarnation. */
+    public CatalogDescriptor requireManagedDeployment(SourceCatalogDeployment deployment) {
+        var published = current.get();
+        var entry = published.entries().get(deployment.catalog());
+        if (!published.installed() || entry == null) {
+            throw new CatalogBackendException("Meta source deployment is unavailable");
+        }
+        var descriptor = entry.descriptor();
+        if (!deployment.incarnation().equals(descriptor.incarnationId())
+                || deployment.revision() != descriptor.revision()
+                || !supportsNameListing(descriptor) || descriptor.properties().containsKey("external_read_root")
+                || current.get() != published) {
+            throw new CatalogBackendException("Meta source deployment is not a current managed serving catalog");
+        }
+        return descriptor;
     }
 
     private Entry revision(Map<String, Entry> roster, CatalogDeploymentIdentity identity) {

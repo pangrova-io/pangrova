@@ -9,15 +9,33 @@ use prost::Message;
 pub struct Issue {
     pub worker: WorkerEndpoint,
     pub attempt: Vec<u8>,
+    pub request_sha256: Hash,
+    pub seal_sha256: Hash,
+    pub deadline_ms: u64,
 }
 
 impl Issue {
+    pub fn deadline(&self) -> Result<InstantValue> {
+        if self.deadline_ms == 0 || self.deadline_ms > i64::MAX as u64 {
+            return Err(CodecError::Bounds);
+        }
+        let t = InstantValue {
+            epoch_second: (self.deadline_ms / 1000) as i64,
+            nano: (self.deadline_ms % 1000) as u32 * 1_000_000,
+        };
+        t.validate()?;
+        Ok(t)
+    }
+
     pub fn verify(&self, lease: &Lease, page: &Page) -> Result<Hash> {
         let bad = || CodecError::Inconsistent;
         let a = TaskAttemptId::decode(self.attempt.as_slice()).map_err(|_| bad())?;
         let owner = a.execution_owner.as_ref().ok_or_else(bad)?;
         let worker = a.worker_execution_identity.as_ref().ok_or_else(bad)?;
-        if a.encode_to_vec() != self.attempt
+        if self.deadline()? > lease.until
+            || self.request_sha256 == [0; 32]
+            || self.seal_sha256 == [0; 32]
+            || a.encode_to_vec() != self.attempt
             || a.query_or_job_id != lease.owner.execution_id
             || a.stage_id != page.stage as i32
             || a.partition_id != page.partition as i32
@@ -39,15 +57,27 @@ impl Issue {
     }
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
         self.worker.append(p)?;
-        if self.attempt.is_empty() || self.attempt.len() > 4096 {
+        self.deadline()?;
+        if self.attempt.is_empty()
+            || self.attempt.len() > 2048
+            || self.request_sha256 == [0; 32]
+            || self.seal_sha256 == [0; 32]
+        {
             return Err(CodecError::Bounds);
         }
-        framed(p, &self.attempt)
+        framed(p, &self.attempt)?;
+        p.extend(self.request_sha256);
+        p.extend(self.seal_sha256);
+        p.extend(self.deadline_ms.to_be_bytes());
+        Ok(())
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self> {
         Ok(Self {
             worker: WorkerEndpoint::read(r)?,
-            attempt: read_frame(r, 4096)?,
+            attempt: read_frame(r, 2048)?,
+            request_sha256: digest(r)?,
+            seal_sha256: digest(r)?,
+            deadline_ms: r.u64()?,
         })
     }
 }
@@ -68,6 +98,7 @@ impl Evidence {
         let page = pages.get(usize::from(self.position)).ok_or_else(bad)?;
         if self.position != lease.position
             || self.acquired > self.issued
+            || self.issued >= self.issue.deadline()?
             || self.issued >= lease.until
         {
             return Err(bad());
