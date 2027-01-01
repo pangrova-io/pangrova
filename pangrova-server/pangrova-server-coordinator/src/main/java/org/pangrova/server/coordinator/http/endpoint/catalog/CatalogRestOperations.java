@@ -6,6 +6,7 @@ import jakarta.ws.rs.WebApplicationException;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.exception.SchemaNotFoundException;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.exception.CatalogNotFoundException;
@@ -21,6 +22,8 @@ import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogMetadataReadAuthority.Declaration;
+import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogMetadataReadAuthority.Declarations;
 import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.CreateNamespaceResponse;
 import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.FieldPayload;
 import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.GetNamespaceResponse;
@@ -306,6 +309,11 @@ public final class CatalogRestOperations {
         NamespaceRef ref = namespace(namespace);
         var descriptor = requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanShowTables(actor.user(), ref.catalog(), ref.schema());
+        var declarations = declarations(actor, descriptor, ref.schema());
+        if (declarations.isPresent()) {
+            return declarations.get().visibleTables().stream()
+                    .map(name -> new TableIdentifier(ref.levels(), name)).toList();
+        }
         requireSchemaMetadataRead(actor, descriptor, ref.schema());
         if (!catalogExists(ref.catalog())) {
             return null;
@@ -357,6 +365,8 @@ public final class CatalogRestOperations {
         NamespaceRef ref = namespace(namespace);
         var descriptor = requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanShowColumns(actor.user(), ref.catalog(), ref.schema(), table);
+        var declaration = declaration(actor, descriptor, ref.schema(), table);
+        if (declaration.isPresent()) return projection(declaration.get());
         requireTableVisibility(actor, descriptor, ref.catalog(), ref.schema(), table);
         ResolvedTable resolved = resolve(actor, ref, table);
         if (resolved == null) {
@@ -371,6 +381,7 @@ public final class CatalogRestOperations {
         NamespaceRef ref = namespace(namespace);
         var descriptor = requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanShowColumns(actor.user(), ref.catalog(), ref.schema(), table);
+        if (declaration(actor, descriptor, ref.schema(), table).isPresent()) return true;
         requireTableVisibility(actor, descriptor, ref.catalog(), ref.schema(), table);
         ResolvedTable resolved = resolve(actor, ref, table);
         if (resolved == null) {
@@ -477,6 +488,23 @@ public final class CatalogRestOperations {
             throw new IllegalArgumentException("Catalog tenant policy is fixed at creation and cannot be changed "
                     + "through namespace properties: " + catalog);
         }
+    }
+
+    private Optional<Declarations> declarations(Actor actor, CatalogDescriptor descriptor, String schema) {
+        if (metadataReads == null) return Optional.empty();
+        return metadataReads.declarations(actor.user(), actor.tenantId(), descriptor, schema);
+    }
+
+    private Optional<Declaration> declaration(Actor actor, CatalogDescriptor descriptor,
+            String schema, String table) {
+        var reader = declarations(actor, descriptor, schema);
+        if (reader.isEmpty()) return Optional.empty();
+        var value = reader.get().describe(table);
+        var name = value.metadata().table();
+        if (!schema.equals(name.schema()) || !table.equals(name.table())) {
+            throw new AccessDeniedException("Catalog declaration differs from the requested table");
+        }
+        return Optional.of(value);
     }
 
     private ResolvedTable resolve(Actor actor, NamespaceRef ref, String table) {
@@ -611,6 +639,24 @@ public final class CatalogRestOperations {
                 .toList();
     }
 
+    private static List<FieldPayload> fields(ConnectorTableMetadata declared) {
+        return declared.typedColumns().stream()
+                .map(column -> new FieldPayload(
+                        column.fieldId().isPresent() ? column.fieldId().getAsInt() : null,
+                        column.name(),
+                        column.type().name(),
+                        null))
+                .toList();
+    }
+
+    private static LoadTableResponse projection(Declaration declaration) {
+        var identity = declaration.identity();
+        var schema = new SchemaPayload(declaration.schemaId(), fields(declaration.metadata()));
+        var metadata = new TableMetadataPayload(null, identity.formatTableUuid(), identity.location(),
+                List.of(schema), declaration.schemaId(), List.of(), null, declaration.metadata().properties());
+        return new LoadTableResponse(null, null, metadata);
+    }
+
     /**
      * Projects the connector's own declaration. Field identifiers, format version, table identity
      * and location are emitted only when the connector publishes them; a missing value stays null
@@ -618,13 +664,7 @@ public final class CatalogRestOperations {
      */
     private static LoadTableResponse projection(ResolvedTable resolved) {
         var declared = resolved.tableMetadata();
-        List<FieldPayload> fields = declared.typedColumns().stream()
-                .map(column -> new FieldPayload(
-                        column.fieldId().isPresent() ? column.fieldId().getAsInt() : null,
-                        column.name(),
-                        column.type().name(),
-                        null))
-                .toList();
+        List<FieldPayload> fields = fields(declared);
         Map<String, String> properties = declared.properties();
         var identity = declared.identity();
         var handle = resolved.tableHandle();

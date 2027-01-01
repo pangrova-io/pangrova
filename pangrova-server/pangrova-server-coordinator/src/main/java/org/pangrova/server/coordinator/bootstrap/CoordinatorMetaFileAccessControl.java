@@ -1,9 +1,13 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metastore.client.SourceCatalogAclView;
 import org.pangrova.security.api.authorization.AccessControl;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.mask.TableColumnMasks;
+import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogMetadataReadAuthority;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -15,13 +19,30 @@ import java.util.Set;
  * every other domain keeps its existing injected authorization provider without
  * adding a second FILE grant cache.
  */
-final class CoordinatorMetaFileAccessControl implements AccessControl {
+final class CoordinatorMetaFileAccessControl implements AccessControl, CatalogMetadataReadAuthority {
     private final CoordinatorMetaFileAuthority fileAuthority;
     private final AccessControl delegate;
 
     CoordinatorMetaFileAccessControl(CoordinatorMetaFileAuthority fileAuthority, AccessControl delegate) {
         this.fileAuthority = Objects.requireNonNull(fileAuthority, "fileAuthority");
         this.delegate = Objects.requireNonNull(delegate, "delegate");
+    }
+
+    private CatalogMetadataReadAuthority metadata() {
+        if (delegate instanceof CatalogMetadataReadAuthority authority) return authority;
+        throw new AuthorizationDeniedException("Missing catalog metadata authority");
+    }
+
+    @Override
+    public void requireMetadataRead(UserIdentity user, String tenant, CatalogDescriptor catalog,
+            String schema, String table, TableIdentity identity) {
+        metadata().requireMetadataRead(user, tenant, catalog, schema, table, identity);
+    }
+
+    @Override
+    public Optional<Declarations> declarations(UserIdentity user, String tenant, CatalogDescriptor catalog,
+            String schema) {
+        return metadata().declarations(user, tenant, catalog, schema);
     }
 
     @Override

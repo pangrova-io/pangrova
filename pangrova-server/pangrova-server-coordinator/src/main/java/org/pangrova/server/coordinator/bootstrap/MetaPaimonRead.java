@@ -1,13 +1,18 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.EmptyPaimonReadProof;
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
+import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.metastore.client.PaimonCatalogClient.Schema;
 import org.pangrova.metastore.client.PaimonQueryReaderClient;
 import org.pangrova.query.api.enums.QueryState;
@@ -20,6 +25,8 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorMetaCatalogAuthority.Access;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
+import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogMetadataReadAuthority.Declaration;
+import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogMetadataReadAuthority.Declarations;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -206,6 +213,105 @@ final class MetaPaimonRead {
                 .filter(MetaCatalogDeploymentProjection::managedPaimon).orElseThrow(MetaPaimonRead::denied);
         return new MetaPaimonTables.Selection(access, access.principal(), key, descriptor, projection,
                 projection.requirePaimonNamespace(descriptor));
+    }
+
+    /** REST reads a Meta schema without issuing a SQL query pin or opening a data object. */
+    Declarations declarations(CoordinatorMetaCatalogAuthority catalogs, Access access, String catalog, String schema) {
+        if (InternalNamespace.isReservedSchema(schema)) throw metadataDenied();
+        var snapshot = access.catalog(catalog).orElseThrow(MetaPaimonRead::metadataDenied);
+        var tables = new MetaPaimonTables(catalogs, projection, secrets, plugins);
+        return new Declarations() {
+            @Override
+            public List<String> visibleTables() {
+                if (!access.canShowTables(catalog, schema)) throw metadataDenied();
+                var visible = new java.util.ArrayList<String>();
+                for (var table : access.visibleNames(snapshot, Optional.of(schema))) {
+                    try {
+                        metadataIdentity(access, new QualifiedTableName(catalog, schema, table));
+                        visible.add(table);
+                    } catch (AccessDeniedException hidden) {
+                        // The caller may see the name only under a current whole-table grant.
+                    }
+                }
+                projection.requireCurrent(access.tenant(), List.of(snapshot));
+                access.requireLive();
+                return List.copyOf(visible);
+            }
+
+            @Override
+            public Declaration describe(String table) {
+                if (!access.canShowColumns(catalog, schema, table)) throw metadataDenied();
+                var key = new QualifiedTableName(catalog, schema, table);
+                var selected = target(access, key);
+                var row = metadataSchema(selected);
+                var metadata = describeSchema(tables, selected, row);
+                // SDK restoration can overlap revocation or a same-name replacement.
+                var identity = requireSameDeclaration(row, metadataSchema(selected));
+                selected.requireCurrent();
+                return new Declaration(metadata, identity, Math.toIntExact(row.schemaId()));
+            }
+        };
+    }
+
+    TableIdentity metadataIdentity(Access access, QualifiedTableName key) {
+        return wholeTableIdentity(metadataSchema(target(access, key)));
+    }
+
+    private static Schema metadataSchema(MetaPaimonTables.Selection selected) {
+        var key = selected.target();
+        if (InternalNamespace.isReservedSchema(key.schema()) || InternalNamespace.isReservedTable(key.table())) {
+            throw metadataDenied();
+        }
+        try {
+            var row = selected.foreground().schema();
+            if (row.readPolicy().isPresent()) throw metadataDenied();
+            return row;
+        } catch (SecurityException denied) {
+            throw metadataDenied();
+        }
+    }
+
+    static TableIdentity requireSameDeclaration(Schema original, Schema current) {
+        var identity = wholeTableIdentity(original);
+        if (!identity.equals(wholeTableIdentity(current))
+                || !original.reference().equals(current.reference())
+                || !original.schemaSha256().equals(current.schemaSha256())
+                || !original.declarationSha256().equals(current.declarationSha256())
+                || original.schemaRevision() != current.schemaRevision()
+                || !original.published().equals(current.published())) {
+            throw metadataDenied();
+        }
+        return identity;
+    }
+
+    private static TableIdentity wholeTableIdentity(Schema row) {
+        if (row.readPolicy().isPresent()) throw metadataDenied();
+        return new TableIdentity(ConnectorFormat.PAIMON.formatName(), row.uuid().toString(),
+                row.root(), row.fingerprint());
+    }
+
+    private static AccessDeniedException metadataDenied() {
+        return new AccessDeniedException("Paimon metadata requires a current whole-table grant");
+    }
+
+    static ConnectorTableMetadata describeSchema(MetaPaimonTables tables, MetaPaimonTables.Selection selected,
+            Schema row) {
+        var resolved = tables.resolved(selected);
+        var metadata = PaimonSchema.installed(tables.pluginDirectory(), format -> {
+            var original = PaimonSchema.restore(format, resolved, row);
+            if (row.published().isEmpty()) {
+                return format.describeUnpublished(original.root(), original.seed());
+            }
+            var publication = row.published().orElseThrow().bind(original.root());
+            var selection = format.metadataSelection(publication, original.seed());
+            return new PaimonRetainedPublication.ObservedMetadata(publication, selection)
+                    .selection().declaration().metadata();
+        });
+        var key = selected.target();
+        if (!metadata.table().equals(new SchemaTableName(key.schema(), key.table()))) {
+            throw new SecurityException("Paimon descriptor resolved another relation");
+        }
+        return metadata;
     }
 
     private Schema current(MetaPaimonTables.Selection target, SelectedTableRead expected) {

@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.coordinator.query.statement.ShowDescribeExecutor;
 import org.pangrova.metastore.client.PaimonCatalogClient.SchemaPurpose;
@@ -21,20 +20,7 @@ record MetaPaimonDescribeTask(MetaPaimonTables tables) implements MetadataTask<D
         var target = relation.base();
         return tables.execute(statement, context, target, selected -> {
             var previous = selected.read(SchemaPurpose.DESCRIBE, selected.access().deadline());
-            var resolved = tables.resolved(selected);
-            var metadata = PaimonSchema.installed(tables.pluginDirectory(), format -> {
-                var original = PaimonSchema.restore(format, resolved, previous);
-                if (previous.published().isEmpty()) {
-                    return format.describeUnpublished(original.root(), original.seed());
-                }
-                var publication = previous.published().orElseThrow().bind(original.root());
-                var selection = format.metadataSelection(publication, original.seed());
-                return new org.pangrova.protocol.catalog.PaimonRetainedPublication.ObservedMetadata(
-                        publication, selection).selection().declaration().metadata();
-            });
-            if (!metadata.table().equals(new SchemaTableName(target.schema(), target.table()))) {
-                throw new SecurityException("Paimon descriptor resolved another relation");
-            }
+            var metadata = MetaPaimonRead.describeSchema(tables, selected, previous);
             var rows = ShowDescribeExecutor.describeRows(metadata);
             selected.requireCurrent();
             return StatementResult.fromRows(rows, null, StatementCategory.SHOW);

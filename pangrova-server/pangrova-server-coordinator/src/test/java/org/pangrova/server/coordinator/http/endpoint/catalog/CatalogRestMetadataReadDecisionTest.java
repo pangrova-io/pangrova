@@ -43,6 +43,42 @@ class CatalogRestMetadataReadDecisionTest {
     private final List<String> decisions = new ArrayList<>();
     private final List<String> resolutions = new ArrayList<>();
     private final List<TableIdentity> identities = new ArrayList<>();
+    private Optional<CatalogMetadataReadAuthority.Declarations> declarations = Optional.empty();
+
+    @Test
+    void metadataOnlyOwnerServesListLoadAndExistenceWithoutOpeningAQuery() {
+        var id = new TableIdentity("PAIMON", UUID.randomUUID().toString(), "s3://bucket/orders", "digest");
+        declarations = Optional.of(new CatalogMetadataReadAuthority.Declarations() {
+            @Override public List<String> visibleTables() {
+                return List.of("orders");
+            }
+
+            @Override public CatalogMetadataReadAuthority.Declaration describe(String table) {
+                if ("masked".equals(table)) throw new AuthorizationDeniedException("denied");
+                var schema = new ConnectorTableMetadata(new SchemaTableName("raw", "orders"), List.of("id"),
+                        List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)), Map.of());
+                return new CatalogMetadataReadAuthority.Declaration(schema, id, 1);
+            }
+        });
+        var operation = operations("masked", "orders", "masked");
+        String namespace = "lake\u001fraw";
+        assertThat(operation.listTables(actor(), namespace)).extracting(table -> table.name()).containsExactly("orders");
+        var response = operation.loadTable(actor(), namespace, "orders");
+        assertThat(response.metadata()).isNull();
+        assertThat(response.metadataLocation()).isNull();
+        assertThat(response.pangrovaMetadata().tableUuid()).isEqualTo(id.formatTableUuid());
+        assertThat(response.pangrovaMetadata().location()).isEqualTo(id.location());
+        assertThat(response.pangrovaMetadata().currentSchemaId()).isEqualTo(1);
+        assertThat(response.pangrovaMetadata().schemas().get(0).fields().get(0).name()).isEqualTo("id");
+        assertThat(operation.tableExists(actor(), namespace, "orders")).isTrue();
+        assertThatThrownBy(() -> operation.tableExists(actor(), namespace, "masked"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> operation.loadTable(actor(), namespace, "other"))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> operation.loadTable(new CatalogRestOperations.Actor(USER, "other", sql -> {}),
+                namespace, "orders")).isInstanceOf(AccessDeniedException.class);
+        assertThat(resolutions).isEmpty();
+    }
 
     @Test
     void allowedTableLoadBindsTheResolvedIdentityAfterTheVisibilityDecision() {
@@ -133,6 +169,12 @@ class CatalogRestMetadataReadDecisionTest {
                 new Class<?>[]{AccessControl.class, CatalogMetadataReadAuthority.class},
                 (proxy, method, args) -> {
                     switch (method.getName()) {
+                        case "declarations" -> {
+                            assertThat(args[0]).isSameAs(USER);
+                            assertThat(args[1]).isEqualTo("tenant-a");
+                            if (declarations.isPresent()) assertThat(args[3]).isEqualTo("raw");
+                            return declarations;
+                        }
                         case "requireMetadataRead" -> {
                             String table = (String) args[4];
                             TableIdentity identity = (TableIdentity) args[5];

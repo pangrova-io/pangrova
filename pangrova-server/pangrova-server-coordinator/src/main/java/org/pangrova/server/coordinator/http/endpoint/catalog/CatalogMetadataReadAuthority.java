@@ -1,8 +1,13 @@
 package org.pangrova.server.coordinator.http.endpoint.catalog;
 
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
+
+import java.util.List;
+import java.util.Optional;
 
 /**
  * One authoritative metadata-read decision for the REST catalog boundary.
@@ -20,4 +25,23 @@ public interface CatalogMetadataReadAuthority {
 
     void requireMetadataRead(UserIdentity user, String tenant, CatalogDescriptor catalog,
             String schema, String table, TableIdentity identity);
+
+    /** A schema-scoped reader for formats whose data connector requires a live SQL owner. */
+    Optional<Declarations> declarations(UserIdentity user, String tenant, CatalogDescriptor catalog, String schema);
+
+    /** Both operations enforce current, unfiltered metadata visibility without issuing a data read. */
+    interface Declarations {
+        List<String> visibleTables();
+        Declaration describe(String table);
+    }
+
+    record Declaration(ConnectorTableMetadata metadata, TableIdentity identity, int schemaId) {
+        public Declaration {
+            if (schemaId < 0 || !identity.hasFormatUuid() || identity.location().isBlank()
+                    || identity.schemaFingerprint().isBlank()
+                    || metadata.identity().isPresent() && !identity.equals(metadata.identity().get())) {
+                throw new AccessDeniedException("Unconfirmed catalog declaration identity");
+            }
+        }
+    }
 }

@@ -164,6 +164,57 @@ final class CoordinatorMetaAccessControl implements AccessControl, CatalogMetada
     @Override
     public void requireMetadataRead(UserIdentity user, String tenant, CatalogDescriptor catalog,
             String schema, String table, TableIdentity identity) {
+        var access = metadataAccess(user, tenant, catalog, schema, table, identity);
+        if (identity == null) return;
+        if (!identity.hasFormatUuid() || identity.location().isBlank()) {
+            throw new AuthorizationDeniedException("REST table metadata requires a stable table identity");
+        }
+        if (MetaCatalogDeploymentProjection.managedPaimon(catalog)) {
+            var key = new QualifiedTableName(catalog.name(), schema, table);
+            var current = paimon().metadataIdentity(access, key);
+            if (!current.equals(identity)) {
+                throw new AuthorizationDeniedException("Managed Paimon metadata identity changed");
+            }
+            return;
+        }
+        if (MetaCatalogDeploymentProjection.managedIceberg(catalog)) {
+            if (!ConnectorFormat.ICEBERG.formatName().equals(identity.format()) || declarations.isEmpty()) {
+                throw new AuthorizationDeniedException("Managed Iceberg metadata policy authority is unavailable");
+            }
+            var scope = new MetadataScope(new SourceCatalogDeployment(catalog.name(),
+                    catalog.incarnationId(), catalog.revision()), tenant, identity);
+            var target = new Target(catalog.name(), schema, table, Optional.of(scope));
+            var scopes = MetaReadPolicyScopes.bind(Set.of(target), declarations.orElseThrow());
+            var authorization = new MetaTableReadAuthorization(user, catalogs, access, scopes);
+            authorization.requireUnfilteredMetadata(catalog.name(), schema, table);
+            access.requireLive();
+            return;
+        }
+        if ("iceberg".equals(catalog.provider())
+                && ConnectorFormat.ICEBERG.formatName().equals(identity.format())) {
+            // External Iceberg catalogs retain their own catalog authority and have no managed table policy scope.
+            access.requireLive();
+            return;
+        }
+        throw new AuthorizationDeniedException("Meta catalog ACL does not cover unfiltered metadata for provider "
+                + catalog.provider());
+    }
+
+    private MetaPaimonRead paimon() {
+        return catalogs.paimon().orElseThrow(() -> unsupported("Paimon metadata"));
+    }
+
+    @Override
+    public Optional<Declarations> declarations(UserIdentity user, String tenant, CatalogDescriptor catalog,
+            String schema) {
+        if (!MetaCatalogDeploymentProjection.managedPaimon(catalog)) return Optional.empty();
+        requireTarget(schema);
+        var access = metadataAccess(user, tenant, catalog, schema, null, null);
+        return Optional.of(paimon().declarations(catalogs, access, catalog.name(), schema));
+    }
+
+    private CoordinatorMetaCatalogAuthority.Access metadataAccess(UserIdentity user, String tenant,
+            CatalogDescriptor catalog, String schema, String table, TableIdentity identity) {
         if (user == null || user.principal() == null || user.principal().isBlank()
                 || tenant == null || tenant.isBlank() || catalog == null) {
             throw new AccessDeniedException(
@@ -196,52 +247,14 @@ final class CoordinatorMetaAccessControl implements AccessControl, CatalogMetada
         if (!access.canAccessCatalog(catalog.name())) {
             throw new AuthorizationDeniedException("Meta catalog ACL does not grant catalog access");
         }
-        access.requireLive();
-        if (schema == null) {
-            return;
-        }
-        if (!access.canAccessSchema(catalog.name(), schema)) {
+        if (schema != null && !access.canAccessSchema(catalog.name(), schema)) {
             throw new AuthorizationDeniedException("Meta catalog ACL does not grant schema access");
         }
-        if (table == null) {
-            access.requireLive();
-            return;
-        }
-        if (!access.canSelectTable(catalog.name(), schema, table)) {
+        if (table != null && !access.canSelectTable(catalog.name(), schema, table)) {
             throw new AuthorizationDeniedException("Meta catalog ACL does not grant base-table SELECT");
         }
-        if (identity == null) {
-            // Pre-resolve visibility: denial stays a denial and never becomes an absent-table answer.
-            access.requireLive();
-            return;
-        }
-        if (identity.format() == null || identity.format().isBlank() || !identity.hasFormatUuid()
-                || identity.location() == null || identity.location().isBlank()) {
-            throw new AuthorizationDeniedException("REST table metadata requires a stable table identity");
-        }
-        if (MetaCatalogDeploymentProjection.managedIceberg(catalog)) {
-            if (!ConnectorFormat.ICEBERG.formatName().equals(identity.format()) || declarations.isEmpty()) {
-                throw new AuthorizationDeniedException("Managed Iceberg metadata policy authority is unavailable");
-            }
-            var scope = new MetadataScope(new SourceCatalogDeployment(catalog.name(),
-                    catalog.incarnationId(), catalog.revision()), tenant, identity);
-            var target = new Target(catalog.name(), schema, table, Optional.of(scope));
-            var key = new QualifiedTableName(catalog.name(), schema, table);
-            var scopes = MetaReadPolicyScopes.bind(Set.of(target), declarations.orElseThrow());
-            var authorization = new MetaTableReadAuthorization(user, catalogs, access, scopes);
-            authorization.requireSelect(catalog.name(), schema, table);
-            authorization.requireUnfilteredMetadata(catalog.name(), schema, table);
-            access.requireLive();
-            return;
-        }
-        if ("iceberg".equals(catalog.provider())
-                && ConnectorFormat.ICEBERG.formatName().equals(identity.format())) {
-            // External Iceberg catalogs retain their own catalog authority and have no managed table policy scope.
-            access.requireLive();
-            return;
-        }
-        throw new AuthorizationDeniedException("Meta catalog ACL does not cover unfiltered metadata for provider "
-                + catalog.provider());
+        access.requireLive();
+        return access;
     }
 
     @Override
@@ -276,6 +289,7 @@ final class CoordinatorMetaAccessControl implements AccessControl, CatalogMetada
 
     @Override
     public void checkCanAlterCatalog(UserIdentity user, String catalog) {
+        requireTarget(catalog);
         if (!catalogs.requireAlter(user, catalog).runtime().hasCatalogConfigProvider()) {
             throw unsupported("ALTER CATALOG");
         }

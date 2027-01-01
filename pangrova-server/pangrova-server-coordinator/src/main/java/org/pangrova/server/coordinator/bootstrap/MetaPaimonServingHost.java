@@ -224,7 +224,7 @@ final class MetaPaimonServingHost {
 
     Optional<PaimonServingCatalog.Selected> select(ConnectorSession session, SourceTableKey key,
             OptionalLong snapshot) {
-        var authenticated = session(session, null, true);
+        var authenticated = session(session, key == null ? null : key.tenant(), true);
         var observation = observe(authenticated);
         var target = new QualifiedTableName(descriptor.name(), key.table().schema(), key.table().table());
         try (var operation = authenticated.owner().enterOperation()) {
@@ -234,7 +234,7 @@ final class MetaPaimonServingHost {
     }
 
     Optional<PaimonServingCatalog.Initial> initial(ConnectorSession session, SourceTableKey key) {
-        var authenticated = session(session, null, true);
+        var authenticated = session(session, key == null ? null : key.tenant(), true);
         var observation = observe(authenticated);
         var target = new QualifiedTableName(descriptor.name(), key.table().schema(), key.table().table());
         try (var operation = authenticated.owner().enterOperation()) {
@@ -473,7 +473,7 @@ final class MetaPaimonServingHost {
         var user = session.getUser();
         if (tenant == null || tenant.isBlank() || user == null || user.isBlank()
                 || !session.getCatalog().equals(Optional.of(descriptor.name()))
-                || expectedTenant != null && !expectedTenant.equals(tenant)) {
+                || !tenant.equals(expectedTenant)) {
             throw denied("Paimon serving requires the authorized tenant, principal and catalog");
         }
         if (!"paimon".equals(descriptor.provider())

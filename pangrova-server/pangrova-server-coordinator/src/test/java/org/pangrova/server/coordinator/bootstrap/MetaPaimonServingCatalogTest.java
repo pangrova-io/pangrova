@@ -105,6 +105,20 @@ class MetaPaimonServingCatalogTest {
     }
 
     @Test
+    void tenantOfTheRequestedKeyMustMatchBeforeAnyObservationOrPin() {
+        var authority = new FakeAuthority();
+        var host = new MetaPaimonServingHost(DESCRIPTOR, eligible(), authority);
+        var serving = new MetaNativeSourceCatalog(DESCRIPTOR, eligible(), new MetaStageFileAuthority(), host)
+                .paimonServingCatalog();
+        var foreign = new SourceTableKey("other", new SchemaTableName("db", "events"));
+        assertThatThrownBy(() -> serving.select(session(), foreign, OptionalLong.of(1)))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> serving.initial(session(), foreign)).isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> serving.tables(session(), null)).isInstanceOf(AccessDeniedException.class);
+        assertThat(authority.observations).isZero();
+    }
+
+    @Test
     void authorizationRejectsForeignTenantPrincipalCatalogDeploymentAndRevision() {
         var fixture = new Fixture();
         var observation = new FakeObservation();
@@ -376,6 +390,7 @@ class MetaPaimonServingCatalogTest {
 
     private static final class FakeAuthority implements MetaPaimonServingHost.Authority {
         final FakeObservation observation;
+        int observations;
         MetaPaimonServingHost.ServingReads reads;
         FakePins pins;
 
@@ -388,6 +403,7 @@ class MetaPaimonServingCatalogTest {
         }
 
         @Override public MetaPaimonServingHost.Observation observe(String tenant, String principal) {
+            observations++;
             return observation;
         }
         @Override public Optional<MetaPaimonServingHost.ServingReads> reads() {
