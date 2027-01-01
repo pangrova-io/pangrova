@@ -12,7 +12,8 @@ import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 public final class WorkerProtectedLanceRead {
     private WorkerProtectedLanceRead(){}
     public static TaskRequest prepare(SubmitTaskRequest submission, WorkerCatalogRuntime catalogs,
-            WorkerAdmissionFences.CurrentOwner owner, ProtectedLanceOriginal selected){
+            WorkerAdmissionFences.CurrentOwner owner, ProtectedLanceOriginal originalRead){
+        var selected=originalRead.binding();
         var task=submission.taskRequest();
         var roster=ProtectedLanceTaskContract.requireRoster(task);
         ProtectedLanceTaskContract.require(task,submission.taskApproval());
@@ -20,9 +21,10 @@ public final class WorkerProtectedLanceRead {
         var original=roster.get(0);var fragment=original.getFileDetail().getScanPartition();
         var pin=ProtectedLanceTaskContract.Pin.decode(fragment.getProtectedLanceSqlPin());
         var uri=original.getOpaqueLocation();
+        var issued = selected.requireIssued(CanonicalTaskAdmissionSeals.create(task), submission.taskApproval(), uri);
         // Existing official protected scalar reader owns S3. Do not borrow an OSS Blob role.
         if(!uri.startsWith("s3://") || !selected.manifest().getContentSha256().equals(fragment.getManifestSha256()))throw denied();
-        WorkerNativeStorageTasks.requireCurrent(task,owner);selected.requireCurrent().run();
+        WorkerNativeStorageTasks.requireCurrent(task,owner);originalRead.requireCurrent().run();
         try(var lease=catalogs.leaseControl(original.getCatalog(),task.getSecurity(),Optional.empty())){
             var storage=lease.storageBinding();
             if(storage==null || !storage.hasS3() || storage.hasOss() || !storage.getCatalog().equals(original.getCatalog())
@@ -39,9 +41,9 @@ public final class WorkerProtectedLanceRead {
             var proof=ProtectedLanceScalarRead.newBuilder().setDatasetUri(uri).setPhysicalId(original.getDataObjectId())
                     .setGeneration(selected.generation()).setVersion(pin.version()).setExactRevisionScopeSha256(selected.sourceScope())
                     .setOriginalManifest(selected.manifest()).addAllOriginalData(selected.data()).addAllPhysicalProjection(selected.projection())
-                    .setIssuedTaskSha256(CanonicalTaskAdmissionSeals.create(task).getCanonicalRequestChecksum().getDigest())
+                    .setIssuedTaskSha256(issued)
                     .setWorkerEvidenceSha256(selected.evidenceSha256());
-            selected.fieldIds().entrySet().stream().sorted(java.util.Map.Entry.comparingByValue()).forEach(f->
+            originalRead.fieldIds().entrySet().stream().sorted(java.util.Map.Entry.comparingByValue()).forEach(f->
                     proof.addSourceFields(ProtectedLanceScalarRead.Field.newBuilder().setName(f.getKey()).setId(f.getValue())));
             var local=task.toBuilder().addWorkerLocalStorageBindings(storage);var exact=proof.build();
             if(exact.getSerializedSize()>128*1024 || (long)exact.getSerializedSize()*roster.size()>8L*1024*1024)throw denied();
@@ -50,7 +52,7 @@ public final class WorkerProtectedLanceRead {
                 local.setSplits(i,s.toBuilder().setFileDetail(detail.toBuilder().setScanPartition(detail.getScanPartition()
                         .toBuilder().setAcceptedSnapshot(accepted).setProtectedLanceScalarRead(exact))));
             }
-            selected.requireCurrent().run(); WorkerNativeStorageTasks.requireCurrent(task,owner);
+            originalRead.requireCurrent().run(); WorkerNativeStorageTasks.requireCurrent(task,owner);
             return local.build();
         }
     }

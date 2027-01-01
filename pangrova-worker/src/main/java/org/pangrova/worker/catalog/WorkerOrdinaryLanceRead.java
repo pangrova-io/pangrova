@@ -12,7 +12,8 @@ import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 public final class WorkerOrdinaryLanceRead {
     private WorkerOrdinaryLanceRead(){}
     public static TaskRequest prepare(SubmitTaskRequest submission, WorkerCatalogRuntime catalogs,
-            WorkerAdmissionFences.CurrentOwner owner, OrdinaryLanceOriginal selected){
+            WorkerAdmissionFences.CurrentOwner owner, OrdinaryLanceOriginal originalRead){
+        var selected=originalRead.binding();
         var task=submission.taskRequest();
         var roster=OrdinaryLanceScalarTaskContract.requireRoster(task);
         OrdinaryLanceScalarTaskContract.require(task,submission.taskApproval());
@@ -20,9 +21,12 @@ public final class WorkerOrdinaryLanceRead {
         var original=roster.get(0);var fragment=original.getFileDetail().getScanPartition();
         var pin=org.pangrova.protocol.catalog.OrdinaryLanceScalarPin.decode(fragment.getOrdinaryLanceScalarPin());
         var uri=original.getOpaqueLocation();
-        // Existing official protected scalar reader owns S3. Do not borrow an OSS Blob role.
+        var issued = selected.requireIssued(CanonicalTaskAdmissionSeals.create(task), submission.taskApproval(), uri);
+        if (!selected.manifest().getRelativePath().equals("_pangrova/prepared/" + pin.fingerprint() + ".manifest")
+                || !selected.projection().equals(OrdinaryLanceScalarTaskContract.requirePlan(
+                        task.getSubstraitPlan(), original.getSourceId()))) throw denied();
         if(!uri.startsWith("s3://") || !selected.manifest().getContentSha256().equals(fragment.getManifestSha256()))throw denied();
-        WorkerNativeStorageTasks.requireCurrent(task,owner);selected.requireCurrent().run();
+        WorkerNativeStorageTasks.requireCurrent(task,owner);originalRead.requireCurrent().run();
         try(var lease=catalogs.leaseControl(original.getCatalog(),task.getSecurity(),Optional.empty())){
             var storage=lease.storageBinding();
             if(storage==null || !storage.hasS3() || storage.hasOss() || !storage.getCatalog().equals(original.getCatalog())
@@ -39,7 +43,7 @@ public final class WorkerOrdinaryLanceRead {
             var proof=OrdinaryLanceScalarRead.newBuilder().setDatasetUri(uri).setPhysicalId(original.getDataObjectId())
                     .setGeneration(selected.generation()).setVersion(pin.version()).setExactRevisionScopeSha256(selected.sourceScope())
                     .setOriginalManifest(selected.manifest()).addAllOriginalData(selected.data()).addAllPhysicalProjection(selected.projection())
-                    .setIssuedTaskSha256(CanonicalTaskAdmissionSeals.create(task).getCanonicalRequestChecksum().getDigest())
+                    .setIssuedTaskSha256(issued)
                     .setWorkerEvidenceSha256(selected.evidenceSha256());
             // Never invent native field IDs from ordinal positions: the official SDK reopens
             // the original schema from this exact manifest and resolves the sealed SQL projection by name.
@@ -50,7 +54,7 @@ public final class WorkerOrdinaryLanceRead {
                 local.setSplits(i,s.toBuilder().setFileDetail(detail.toBuilder().setScanPartition(detail.getScanPartition()
                         .toBuilder().setAcceptedSnapshot(accepted).setOrdinaryLanceScalarRead(exact))));
             }
-            selected.requireCurrent().run(); WorkerNativeStorageTasks.requireCurrent(task,owner);
+            originalRead.requireCurrent().run(); WorkerNativeStorageTasks.requireCurrent(task,owner);
             return local.build();
         }
     }

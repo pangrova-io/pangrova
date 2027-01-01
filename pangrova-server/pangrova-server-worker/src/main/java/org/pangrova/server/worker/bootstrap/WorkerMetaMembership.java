@@ -1,7 +1,12 @@
 package org.pangrova.server.worker.bootstrap;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.config.MetaDeploymentSettings;
@@ -15,6 +20,7 @@ import org.pangrova.server.bootstrap.WorkerMetaSession;
 import org.pangrova.worker.bootstrap.membership.WorkerMembership;
 import org.pangrova.worker.enums.TaskAdmissionAuthorityReason;
 import org.pangrova.worker.exception.TaskAdmissionAuthorityException;
+import org.pangrova.worker.task.admission.LanceReadBinding;
 import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
 import org.pangrova.worker.task.admission.TaskAdmissionProof;
 
@@ -213,6 +219,16 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
         return readSelection(seal,approval);
     }
 
+    private static LanceReadObjectReceipt lanceReceipt(String prefix, ExactObjectRevision revision, String digest) {
+        String key = revision.objectKey();
+        if (!key.startsWith(prefix)) throw new SecurityException("Different original physical namespace");
+        return LanceReadObjectReceipt.newBuilder().setRelativePath(key.substring(prefix.length()))
+                .setRevision(ObjectRevisionCodec.encode(revision))
+                .setContentSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(java.util.HexFormat.of().parseHex(digest))))
+                .build();
+    }
+
     @Override
     public org.pangrova.worker.task.admission.OrdinaryLanceOriginal originalOrdinaryLance(SubmitTaskRequest request){
         var task=request.taskRequest();var approval=request.taskApproval();
@@ -230,21 +246,14 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
                 throw new SecurityException("Original protected task, policy or source was replaced");
         };
         live.run();
-        String prefix=java.net.URI.create(task.getSplits(0).getOpaqueLocation()).getRawPath().substring(1)+"/";
-        java.util.function.Function<org.pangrova.metastore.api.ImmutableRootRef.ObjectRef,org.pangrova.protocol.v2.LanceReadObjectReceipt> toReceipt=ref->{
-            String key=ref.revision().objectKey();
-            if(!key.startsWith(prefix))throw new SecurityException("Different original physical namespace");
-            return org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder().setRelativePath(key.substring(prefix.length()))
-                    .setRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(ref.revision()))
-                    .setContentSha256(org.pangrova.protocol.v2.Checksum.newBuilder().setAlgorithm(
-                            org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256).setDigest(ByteString.copyFrom(
-                                java.util.HexFormat.of().parseHex(ref.contentSha256())))).build();
-        };
+        String prefix = java.net.URI.create(task.getSplits(0).getOpaqueLocation()).getRawPath().substring(1) + "/";
+        var binding = new LanceReadBinding(seal, approval, original.generation(),
+                ByteString.copyFrom(java.util.HexFormat.of().parseHex(original.scope())), original.projected(),
+                ProtocolChecksums.sha256(raw).getDigest(),
+                lanceReceipt(prefix, original.manifest().revision(), original.manifest().contentSha256()),
+                original.data().stream().map(f -> lanceReceipt(prefix, f.revision(), f.contentSha256())).toList());
         live.run();
-        return new org.pangrova.worker.task.admission.OrdinaryLanceOriginal(original.generation(),ByteString.copyFrom(
-                java.util.HexFormat.of().parseHex(original.scope())),original.projected(),
-                org.pangrova.protocol.checksum.ProtocolChecksums.sha256(raw).getDigest(),toReceipt.apply(original.manifest()),
-                original.data().stream().map(toReceipt).toList(),live);
+        return new org.pangrova.worker.task.admission.OrdinaryLanceOriginal(binding, live);
     }
 
     @Override
@@ -285,25 +294,21 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
                 }
             }
         }catch(java.io.IOException failed){throw new java.io.UncheckedIOException("Cannot authenticate original protected source frames",failed);}
-        String prefix=java.net.URI.create(source.datasetUri()).getRawPath().substring(1)+"/";
-        java.util.function.Function<org.pangrova.metastore.api.ImmutableRootRef.ObjectRef,org.pangrova.protocol.v2.LanceReadObjectReceipt> toReceipt=ref->{
-            String key=ref.revision().objectKey();
-            if(!key.startsWith(prefix))throw new SecurityException("Different original physical namespace");
-            return org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder().setRelativePath(key.substring(prefix.length()))
-                    .setRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(ref.revision()))
-                    .setContentSha256(org.pangrova.protocol.v2.Checksum.newBuilder().setAlgorithm(
-                            org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256).setDigest(ByteString.copyFrom(
-                                java.util.HexFormat.of().parseHex(ref.contentSha256())))).build();
-        };
-        var fields=original.policy().policy().fields().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
-                org.pangrova.metastore.client.LanceProtectedRead.Field::name,org.pangrova.metastore.client.LanceProtectedRead.Field::id));
+        String prefix = java.net.URI.create(source.datasetUri()).getRawPath().substring(1) + "/";
+        var policy = original.policy().policy();
+        var fields = policy.fields().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                org.pangrova.metastore.client.LanceProtectedRead.Field::name,
+                org.pangrova.metastore.client.LanceProtectedRead.Field::id));
+        var projection = org.pangrova.protocol.catalog.ProtectedLancePlan.physicalProjection(
+                task.getSubstraitPlan(), task.getSplits(0).getSourceId(), policy.originalIsBlob() ? 2 : 1,
+                fields, policy.equals().name());
+        var binding = new LanceReadBinding(seal, approval, source.generation(),
+                ByteString.copyFrom(java.util.HexFormat.of().parseHex(source.exactStorageScopeSha256())), projection,
+                ProtocolChecksums.sha256(raw).getDigest(),
+                lanceReceipt(prefix, original.manifest().revision(), original.manifest().contentSha256()),
+                members.stream().map(f -> lanceReceipt(prefix, f.revision(), f.contentSha256())).toList());
         live.run();
-        return new org.pangrova.worker.task.admission.ProtectedLanceOriginal(source.generation(),ByteString.copyFrom(
-                java.util.HexFormat.of().parseHex(source.exactStorageScopeSha256())),fields,
-                org.pangrova.protocol.catalog.ProtectedLancePlan.physicalProjection(task.getSubstraitPlan(),task.getSplits(0).getSourceId(),
-                        original.policy().policy().originalIsBlob()?2:1,fields,original.policy().policy().equals().name()),
-                org.pangrova.protocol.checksum.ProtocolChecksums.sha256(raw).getDigest(),toReceipt.apply(original.manifest()),
-                members.stream().map(toReceipt).toList(),live);
+        return new org.pangrova.worker.task.admission.ProtectedLanceOriginal(binding, fields, live);
     }
 
     @Override public TaskAdmissionProof verifyDatasetSnapshotScan(TaskAdmissionSealRequest seal,ByteString approval) {
