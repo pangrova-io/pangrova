@@ -58,6 +58,57 @@ class LanceCatalogPaginationTest {
     }
 
     @Test
+    void oneRowSchemaPagesReadTheTerminalEmptyPageWithoutGaps() {
+        var expected = List.of("alpha", "beta", "delta");
+        var cursors = new ArrayList<String>();
+        var authority = authority((method, args) -> {
+            if (!"listSchemas".equals(method)) throw new UnsupportedOperationException(method);
+            assertThat(args[0]).isEqualTo("tenant-a");
+            int limit = (int) args[2];
+            assertThat(limit).isOne();
+            String after = (String) args[1];
+            cursors.add(after);
+            return expected.stream().filter(value -> value.compareTo(after) > 0).limit(limit).toList();
+        });
+
+        assertThat(new LanceCatalogStore(authority, 1).listSchemas("lance_catalog", "tenant-a"))
+                .containsExactlyElementsOf(expected);
+        assertThat(cursors).containsExactly("", "alpha", "beta", "delta");
+    }
+
+    @Test
+    void oneRowTablePagesUseTheOriginalScopeAndReadEveryTerminalPage() {
+        var tables = List.of(new SchemaTableName("db", "alpha"), new SchemaTableName("db", "beta"),
+                new SchemaTableName("paged", "t1"), new SchemaTableName("paged", "t2"),
+                new SchemaTableName("paged", "t3"));
+        var initial = new SchemaTableName("", "");
+        for (var schema : List.of(Optional.of("paged"), Optional.<String>empty(), Optional.of("absent"))) {
+            var expected = tables.stream().filter(table -> schema.isEmpty() || schema.get().equals(table.schema()))
+                    .toList();
+            var cursors = new ArrayList<SchemaTableName>();
+            var authority = authority((method, args) -> {
+                if (!"listTables".equals(method)) throw new UnsupportedOperationException(method);
+                assertThat(args[0]).isEqualTo("tenant-a");
+                assertThat(args[1]).isEqualTo(schema);
+                int limit = (int) args[3];
+                assertThat(limit).isOne();
+                var after = (SchemaTableName) args[2];
+                assertThat(after.equals(initial) || expected.contains(after)).isTrue();
+                cursors.add(after);
+                int start = expected.indexOf(after) + 1;
+                return expected.subList(start, Math.min(start + limit, expected.size()));
+            });
+
+            assertThat(new LanceCatalogStore(authority, 1).list("lance_catalog", "tenant-a", schema))
+                    .containsExactlyElementsOf(expected);
+            var expectedCursors = new ArrayList<SchemaTableName>();
+            expectedCursors.add(initial);
+            expectedCursors.addAll(expected);
+            assertThat(cursors).containsExactlyElementsOf(expectedCursors);
+        }
+    }
+
+    @Test
     void rejectsNonPositiveOrUnboundedPageRequests() {
         var authority = authority((method, args) -> {
             throw new UnsupportedOperationException(method);
