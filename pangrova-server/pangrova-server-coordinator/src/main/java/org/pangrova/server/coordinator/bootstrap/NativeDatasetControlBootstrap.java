@@ -70,7 +70,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
-        return Optional.of(meta.controlPlane(catalog, dependencies, client, Optional.ofNullable(realtimeEvents)));
+        return Optional.of(meta.controlPlane(catalog, dependencies, client, Optional.ofNullable(realtimeEvents),
+                () -> ordinaryReader(catalog)));
     }
 
     /** A receipt planner belongs to a single leased export, never the general catalog resolver. */
@@ -84,14 +85,14 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             }
             var input = originals.apply(candidate.split());
             limits.requireCurrent();
-            var planner = exportWorker(descriptor);
+            var planner = ordinaryReader(descriptor);
             return planner.planHeldExport(session, candidate.split(), candidate.projection(), limits, input);
         };
     }
 
-    private synchronized WorkerNativeDatasetControl exportWorker(CatalogDescriptor descriptor) {
+    private synchronized WorkerNativeDatasetControl ordinaryReader(CatalogDescriptor descriptor) {
         var selected = sourceForCatalog(descriptor).orElseThrow(
-                () -> new SecurityException("No current managed Lance deployment for export"));
+                () -> new SecurityException("No current managed Lance deployment for planning"));
         return new WorkerNativeDatasetControl(descriptor, dependencies, client, selected, secrets,
                 Optional.ofNullable(realtimeEvents));
     }

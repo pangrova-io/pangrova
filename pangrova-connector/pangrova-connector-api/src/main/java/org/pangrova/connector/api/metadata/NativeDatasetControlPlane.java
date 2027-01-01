@@ -142,6 +142,12 @@ public interface NativeDatasetControlPlane {
     NativeDatasetScanPage scanPartitions(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget);
 
+    /** Scan only a named, authorized source and its exact immutable manifest. */
+    default NativeDatasetScanPage scanOrdinaryPartitions(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {
+        throw new UnsupportedOperationException("No authorized ordinary source partition reader");
+    }
+
     /** Exact typed ordinary Query partition metadata; never fall back to the older flattened closure. */
     default NativeDatasetScanPage scanOriginalExtentPartitions(ConnectorSession session, SourceTableKey key,
             AcceptedSourceSnapshot snapshot, OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {

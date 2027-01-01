@@ -23,6 +23,7 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
     private final Optional<NativeDatasetControlPlane.RetainedPartitionCursor> retainedCursor;
     private final long expectedWorkUnits;
     private final boolean extent;
+    private final boolean servingOrdinary;
     private final AtomicBoolean fetching = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile boolean finished;
@@ -45,32 +46,33 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
     LancePartitionSplitSource(LanceSnapshotResolver.Selection selection, ConnectorSession session,
             Optional<NativeDatasetControlPlane> control, SplitPlanningBudget budget) {
         this(selection.table(), session, control, selection.publication().orElse(null), budget,
-                selection.workUnits(), selection.firstPage().orElse(null), Optional.empty(), selection.extent());
+                selection.workUnits(), selection.firstPage().orElse(null), Optional.empty(), selection.extent(), selection.servingOrdinary());
     }
 
     LancePartitionSplitSource(LanceSnapshotResolver.Selection selection, ConnectorSession session,
             NativeDatasetControlPlane.RetainedPartitionCursor cursor, SplitPlanningBudget budget) {
         this(selection.table(), session, Optional.empty(), selection.publication().orElseThrow(), budget,
-                selection.workUnits(), selection.firstPage().orElseThrow(), Optional.of(cursor), selection.extent());
+                selection.workUnits(), selection.firstPage().orElseThrow(), Optional.of(cursor), selection.extent(), false);
     }
 
     LancePartitionSplitSource(LanceTableHandle table, ConnectorSession session,
             Optional<NativeDatasetControlPlane> control,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget,
             long expectedWorkUnits) {
-        this(table, session, control, snapshot, budget, expectedWorkUnits, null, Optional.empty(), false);
+        this(table, session, control, snapshot, budget, expectedWorkUnits, null, Optional.empty(), false, false);
     }
 
     private LancePartitionSplitSource(LanceTableHandle table, ConnectorSession session,
             Optional<NativeDatasetControlPlane> control,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget,
             long expectedWorkUnits, NativeDatasetScanPage firstPage,
-            Optional<NativeDatasetControlPlane.RetainedPartitionCursor> retainedCursor, boolean extent) {
+            Optional<NativeDatasetControlPlane.RetainedPartitionCursor> retainedCursor, boolean extent, boolean servingOrdinary) {
         this.table = table;
         this.snapshot = snapshot;
         this.budget = budget == null ? SplitPlanningBudget.standard() : budget;
         this.expectedWorkUnits = expectedWorkUnits;
         this.extent = extent;
+        this.servingOrdinary = servingOrdinary;
         this.firstPage = firstPage;
         if ((table.version() == 0) != (snapshot == null) || (table.version() == 0 && table.rowCount() != 0)) {
             throw new IllegalArgumentException("Scan membership is required");
@@ -105,6 +107,10 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
                     page = retainedCursor.orElseThrow().page(after, limit, budget);
                 } else if (extent) {
                     page = control.orElseThrow().scanOriginalExtentPartitions(session,
+                            new org.pangrova.connector.api.metadata.SourceTableKey(table.tenantId(), table.table()),
+                            snapshot, after, limit, budget);
+                } else if (servingOrdinary) {
+                    page = control.orElseThrow().scanOrdinaryPartitions(session,
                             new org.pangrova.connector.api.metadata.SourceTableKey(table.tenantId(), table.table()),
                             snapshot, after, limit, budget);
                 } else {

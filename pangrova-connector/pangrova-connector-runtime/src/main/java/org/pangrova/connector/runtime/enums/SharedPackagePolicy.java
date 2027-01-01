@@ -131,6 +131,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.catalog.LanceRecordedCompactionPlanningFormat",
             "org.pangrova.protocol.catalog.LanceRecordedPlanObservation",
             "org.pangrova.protocol.catalog.LanceRecordedPlanningCommand",
+            "org.pangrova.protocol.catalog.LanceServingSnapshots",
             "org.pangrova.protocol.catalog.LanceSourceDefinitions",
             "org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority",
             "org.pangrova.protocol.catalog.NativeLanceRewriteLease",

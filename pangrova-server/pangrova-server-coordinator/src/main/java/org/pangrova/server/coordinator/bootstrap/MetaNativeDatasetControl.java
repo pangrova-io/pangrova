@@ -33,12 +33,15 @@ final class MetaNativeDatasetControl implements NativeDatasetControlPlane, Realt
     private static final long REQUEST_TIMEOUT_MS = 60_000;
 
     private final CatalogDescriptor catalog;
+    private final java.util.function.Supplier<WorkerNativeDatasetControl> ordinaryReader;
     private final WorkerNativeDatasetControl.Dependencies dependencies;
     private final NativeDatasetControlClient client;
     private final Optional<WorkerRealtimeEventPublisher> realtimeEvents;
 
     MetaNativeDatasetControl(CatalogDescriptor catalog, WorkerNativeDatasetControl.Dependencies dependencies,
-            NativeDatasetControlClient client, Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
+            NativeDatasetControlClient client, Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            java.util.function.Supplier<WorkerNativeDatasetControl> ordinaryReader) {
+        this.ordinaryReader = Objects.requireNonNull(ordinaryReader);
         this.catalog = Objects.requireNonNull(catalog);
         this.dependencies = Objects.requireNonNull(dependencies);
         this.client = Objects.requireNonNull(client);
@@ -91,6 +94,19 @@ final class MetaNativeDatasetControl implements NativeDatasetControlPlane, Realt
         }
         return WorkerNativeDatasetControl.observeManagedBlobSchema(catalog, session, columns, names,
                 dependencies.workers().get(), client, deadline());
+    }
+
+    @Override
+    public NativeDatasetScanPage scanOrdinaryPartitions(ConnectorSession session,
+            org.pangrova.connector.api.metadata.SourceTableKey key,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot,
+            OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {
+        if (!"lance".equals(catalog.provider()) || session.getQueryAuthority().isEmpty()
+                || !snapshot.deployment().equals(catalog.sourceDeclaration().deployment())) {
+            throw new SecurityException("Missing query-bound ordinary Lance deployment");
+        }
+        budget.check(0);
+        return ordinaryReader.get().scanOrdinaryPartitions(session, key, snapshot, afterPartitionId, pageSize, budget);
     }
 
     @Override

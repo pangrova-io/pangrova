@@ -39,8 +39,11 @@ class MetaNativeCapabilityRefusalTest {
                 () -> { throw new AssertionError("No fencer is read by a refusing control"); },
                 () -> { throw new AssertionError("No epoch is read by a refusing control"); });
         try (var client = new NativeDatasetControlClient("test-credential")) {
-            var control = new MetaNativeDatasetControl(DESCRIPTOR, dependencies, client, Optional.empty());
+            var control = new MetaNativeDatasetControl(DESCRIPTOR, dependencies, client, Optional.empty(),
+                    () -> { throw new AssertionError("No Worker selected without a query authority"); });
             var session = session();
+            assertThatThrownBy(() -> control.scanOrdinaryPartitions(session, KEY, snapshot(), OptionalLong.empty(), 8,
+                    SplitPlanningBudget.standard())).isInstanceOf(SecurityException.class);
             assertThatThrownBy(() -> control.scanPartitions(session, snapshot(), OptionalLong.empty(), 8,
                     SplitPlanningBudget.standard()))
                     .isInstanceOf(UnsupportedOperationException.class)

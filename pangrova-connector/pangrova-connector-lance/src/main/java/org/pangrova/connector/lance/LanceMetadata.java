@@ -200,7 +200,10 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                     .or(() -> snapshots.currentOssMutationTarget(session, tableName));
             if (admitted.isPresent()) return admitted.orElseThrow().table();
         }
-        return store.get().load(catalog, tenant, tableName);
+        return snapshots.servingOrdinary(session, new org.pangrova.connector.api.metadata.SourceTableKey(
+                        tenant, tableName), 0)
+                .map(LanceSnapshotResolver.Selection::table)
+                .orElseGet(() -> store.get().load(catalog, tenant, tableName));
     }
 
     @Override

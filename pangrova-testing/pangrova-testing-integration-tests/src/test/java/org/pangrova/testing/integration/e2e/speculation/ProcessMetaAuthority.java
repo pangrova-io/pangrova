@@ -59,6 +59,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
     private static final String NATIVE_WRITER = "local-process-coordinator";
     private final IndependentNativeQualification nativeRelease;
     private Process nativeWriter;
+    private Process nativeObserver;
     private int nativeStep;
     private final boolean applicationIdentity;
     boolean requiresApplicationIdentity() { return applicationIdentity; }
@@ -206,7 +207,8 @@ final class ProcessMetaAuthority implements AutoCloseable {
             IndependentNativeQualification.Request body) throws IOException {
         if (nativeRelease == null || !NATIVE_OBSERVER.equals(observer) || !NATIVE_WRITER.equals(writer)
                 || body.step() != nativeStep + 1 || body.step() > 6
-                || nativeWriter == null || !nativeWriter.isAlive()) {
+                || nativeWriter == null || !nativeWriter.isAlive()
+                || nativeObserver == null || !nativeObserver.isAlive() || nativeWriter.pid() == nativeObserver.pid()) {
             throw new IOException("Different original Native participants");
         }
         commands.write(95);
@@ -216,14 +218,16 @@ final class ProcessMetaAuthority implements AutoCloseable {
         commands.flush();
         response();
         var result = IndependentNativeQualification.Result.read(replies);
-        if (result.step() != body.step()) throw new IOException("Unexpected Native qualification step");
+        if (result.step() != body.step() || !nativeWriter.isAlive() || !nativeObserver.isAlive()) {
+            throw new IOException("Unexpected Native qualification step or process exit");
+        }
         nativeStep = result.step();
         return result;
     }
 
     synchronized void retireNativeWriter(String writer, Path previousCertificateChain) throws Exception {
         if (nativeRelease == null || nativeStep != 4 || !NATIVE_WRITER.equals(writer)
-                || nativeWriter == null || nativeWriter.isAlive()) {
+                || nativeWriter == null || nativeWriter.isAlive() || nativeObserver == null || !nativeObserver.isAlive()) {
             throw new IOException("Expected the original stopped Native writer");
         }
         byte[] leaf;
@@ -1305,6 +1309,9 @@ final class ProcessMetaAuthority implements AutoCloseable {
     synchronized Process start(Role role, String name, Path ledger, TestTlsAuthority.Identity application,
             Launch launch) throws IOException {
         boolean worker = role == Role.WORKER;
+        if (NATIVE_OBSERVER.equals(name) && (nativeRelease == null || role != Role.QUERY || nativeObserver != null)) {
+            throw new IOException("Native observer must be independently enrolled exactly once");
+        }
         var previous = latest(ledger);
         // A crashed Shuffle host may reopen its retained query but must never replace the
         // native writer or acquire an operator grant through ordinary process enrollment.
@@ -1385,6 +1392,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
             Files.createFile(ready.resolve(identity.ownershipDomainId() + "." + identity.incarnationId() + "."
                     + leaf + ".ready"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
             if (nativeRelease != null && NATIVE_WRITER.equals(name) && !retainedReader) nativeWriter = child;
+            if (NATIVE_OBSERVER.equals(name)) nativeObserver = child;
             return child;
         } catch (RuntimeException | IOException | Error failed) {
             child.destroyForcibly();

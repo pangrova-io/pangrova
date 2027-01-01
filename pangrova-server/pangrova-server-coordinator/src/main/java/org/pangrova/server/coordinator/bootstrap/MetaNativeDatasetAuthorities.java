@@ -112,11 +112,11 @@ final class MetaNativeDatasetAuthorities {
 
     NativeDatasetControlPlane controlPlane(CatalogDescriptor descriptor,
             WorkerNativeDatasetControl.Dependencies dependencies, NativeDatasetControlClient client,
-            Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents, Supplier<WorkerNativeDatasetControl> ordinaryReader) {
         if (!projection.permitsLocalHandle(descriptor)) {
             throw new CatalogBackendException("Meta Native control catalog is unavailable");
         }
-        return new MetaNativeDatasetControl(descriptor, dependencies, client, realtimeEvents);
+        return new MetaNativeDatasetControl(descriptor, dependencies, client, realtimeEvents, ordinaryReader);
     }
 
     /** A deployment handle alone never authorizes an original Lance read or INSERT. */

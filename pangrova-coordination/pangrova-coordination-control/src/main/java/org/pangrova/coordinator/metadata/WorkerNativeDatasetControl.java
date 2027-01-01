@@ -1177,10 +1177,48 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 true, schemaScope);
     }
 
+    @Override
+    public org.pangrova.connector.api.metadata.NativeDatasetScanPage scanOrdinaryPartitions(
+            ConnectorSession session, SourceTableKey key, AcceptedSourceSnapshot snapshot,
+            OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {
+        if (!(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceServingSnapshots serving)
+                || !key.tenant().equals(security(session).getTenantId())
+                || !snapshot.tenant().equals(key.tenant()) || !snapshot.datasetUri().startsWith("s3://")
+                || snapshot.exactRevisionScopeSha256().isEmpty()
+                || !sourceCatalog.deployment().equals(snapshot.deployment())) {
+            throw new SecurityException("Ordinary scan requires its original managed Lance source");
+        }
+        var query = session.getQueryAuthority().orElseThrow(
+                () -> new SecurityException("Ordinary scan requires the original query"));
+        try (var operation = query.enterOperation()) {
+            budget.check(0);
+            var closure = serving.ordinaryClosure(session, key, snapshot);
+            if (!closure.publication().equals(SourceRetentionIdentity.from(snapshot))) {
+                throw new SecurityException("Scan identity changed before Worker planning");
+            }
+            var observed = scan(session, snapshot, afterPartitionId, pageSize, budget,
+                    Optional.empty(), Optional.empty(), false, ByteString.EMPTY, Optional.of(closure));
+            budget.check(0);
+            if (query.isClosed() || !closure.equals(serving.ordinaryClosure(session, key, snapshot))) {
+                throw new SecurityException("Ordinary source changed during Worker planning");
+            }
+            budget.check(0);
+            return observed.page();
+        }
+    }
+
     private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
             Optional<WorkerInfo> observer, Optional<LanceDeleteSelection> selection, boolean includeOriginalFields,
             ByteString schemaScope) {
+        return scan(session, snapshot, afterPartitionId, pageSize, budget, observer, selection,
+                includeOriginalFields, schemaScope, Optional.empty());
+    }
+
+    private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
+            Optional<WorkerInfo> observer, Optional<LanceDeleteSelection> selection, boolean includeOriginalFields,
+            ByteString schemaScope, Optional<AcceptedSourceClosure> held) {
         long version = snapshot.version();
         byte[] schemaFingerprint = snapshot.schemaSha256();
         if (!security(session).getTenantId().equals(snapshot.tenant())) {
@@ -1211,21 +1249,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
         selection.ifPresent(request::setDeleteSelection);
         afterPartitionId.ifPresent(request::setAfterPartitionId);
-        return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request, observer);
+        return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request, observer, held);
     }
 
     private ScanObservation executeScan(
             AcceptedSourceSnapshot snapshot, java.util.OptionalLong afterPartitionId,
             int pageSize, SplitPlanningBudget budget, CatalogExecutionBinding binding,
-            DatasetScanPartitionsRequest.Builder request, Optional<WorkerInfo> observer) {
+            DatasetScanPartitionsRequest.Builder request, Optional<WorkerInfo> observer,
+            Optional<AcceptedSourceClosure> held) {
         int grant = 0;
         boolean entered = false;
         try {
             if (!snapshot.exactRevisionScopeSha256().isEmpty()) {
-                var closure = readReceiptAuthority.orElseThrow(() ->
+                var closure = held.orElseGet(() -> readReceiptAuthority.orElseThrow(() ->
                         new IllegalStateException("Retained manifest requires the original catalog authority"))
                         .acceptedExactClosure(snapshot).orElseThrow(() ->
-                                new IllegalStateException("Original immutable manifest receipt is unavailable"));
+                                new IllegalStateException("Original immutable manifest receipt is unavailable")));
                 grant = budget.encodedMetadata()
                         .reserve(Math.toIntExact(NativeRetainedManifestScan.MAX_METADATA_BYTES));
                 if (grant < snapshot.manifestSize()) {

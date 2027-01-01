@@ -130,7 +130,7 @@ final class NativeProofRoles implements AutoCloseable {
     void configureDataReader(Map<String, String> environment) { environment(environment, DATA_READER); }
 
     private void environment(Map<String, String> env, String user) {
-        env.keySet().removeIf(name -> name.startsWith("AWS_"));
+        env.keySet().removeIf(name -> name.startsWith("AWS_") || name.startsWith("MINIO_"));
         env.put("AWS_ACCESS_KEY_ID", user);
         env.put("AWS_SECRET_ACCESS_KEY", users.get(user));
         env.put("AWS_REGION", REGION);
@@ -230,10 +230,18 @@ final class NativeProofRoles implements AutoCloseable {
         try (var body = client(ADMIN_READER).getObject(r -> r.bucket(proofBucket)
                 .key(ref.objectKey()).versionId(ref.versionId()))) {
             if (!ref.versionId().equals(body.response().versionId())
-                    || !Long.valueOf(ref.sizeBytes()).equals(body.response().contentLength())
-                    || !java.util.Arrays.equals(expected, body.readNBytes(expected.length + 1))) {
+                    || !Long.valueOf(ref.sizeBytes()).equals(body.response().contentLength())) {
                 throw new IOException("Versioned proof object differs from its signed original");
             }
+            var chunk = new byte[Math.min(expected.length, 64 * 1024)];
+            for (int start = 0; start < expected.length;) {
+                int count = body.read(chunk, 0, Math.min(chunk.length, expected.length - start));
+                if (count <= 0 || !java.util.Arrays.equals(expected, start, start + count, chunk, 0, count)) {
+                    throw new IOException("Versioned proof object differs from its signed original");
+                }
+                start += count;
+            }
+            if (body.read() != -1) throw new IOException("Unexpected bytes after the signed original");
         }
     }
 

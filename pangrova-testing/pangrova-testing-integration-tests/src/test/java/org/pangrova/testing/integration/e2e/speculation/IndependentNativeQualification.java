@@ -75,6 +75,7 @@ final class IndependentNativeQualification {
         var plan = meta.nativeQualification(writer, observer, new Request(1, input, List.of(), List.of()));
         if (plan.step != 1 || Arrays.equals(issuer, witness) || Arrays.equals(plan.admin, issuer)
                 || Arrays.equals(plan.admin, witness)) throw refused();
+        var binding = requirePlan(input, issuer, witness, plan.values);
         List<Original> copies = new ArrayList<>();
         var kinds = List.of("owner-roster", "provider-authority", "complete-names");
         for (int i = 0; i < kinds.size(); i++) {
@@ -89,6 +90,7 @@ final class IndependentNativeQualification {
         if (operator.length != 32 || exclusive.length != 32 || Arrays.equals(operator, input.releaseKey)
                 || originOperator.length != 64 || policyOperator.length != 64) throw refused();
         requireScope(policy, input, issuer, witness, exclusive);
+        requireOrigin(binding, copies, origin, policy, exclusive);
         byte[] originRelease = sign(body("ORIGINAL-NATIVE-COMPLETE-NAMESPACE", origin));
         byte[] ownership = body("NATIVE-PROOF-OWNERSHIP", policy);
         byte[] policyRelease = sign(ownership);
@@ -170,6 +172,104 @@ final class IndependentNativeQualification {
         return new Original(ref, raw);
     }
 
+    /** Validate the operator's exact deployment and IAM assignments before spending a PUT. */
+    private static byte[] requirePlan(Input input, byte[] writer, byte[] observer, List<byte[]> values) throws IOException {
+        var roster = values.get(0);
+        byte[] binding;
+        try (var in = document(roster, "SOURCE-OWNERS")) {
+            int start = roster.length - in.available();
+            for (int i = 0; i < 2; i++) {
+                for (int id = 0; id < 3; id++) bytes(in, in.readUnsignedShort());
+                for (int rev = 0; rev < 3; rev++) if (in.readLong() == 0) throw refused();
+            }
+            if (Arrays.equals(bytes(in, 32), new byte[32])) throw refused();
+            binding = Arrays.copyOfRange(roster, start, roster.length - in.available());
+            if (in.readUnsignedByte() != 1) throw refused();
+            for (var value : List.of(ProcessSecurityAuthority.TENANT, input.catalog, input.incarnation)) {
+                requireText(in, value);
+            }
+            if (in.readLong() != input.revision) throw refused();
+            // LiveIcebergFirstOccupant registers the exact incarnation as its namespace.
+            requireText(in, input.incarnation);
+            if (Arrays.equals(bytes(in, 32), new byte[32])) throw refused();
+            requireText(in, input.roles.dataRoot());
+            requireBytes(in, HEX.parseHex(input.roles.dataScope()));
+            if (in.read() != -1) throw refused();
+        }
+        try (var in = document(values.get(1), "MINIO-PROVIDER-CONTROL")) {
+            for (var value : List.of(digest(roster), writer, observer, input.iceberg, input.paimon)) {
+                requireBytes(in, value);
+            }
+            var roles = input.roles;
+            for (boolean proof : new boolean[]{true, false}) {
+                requireText(in, proof ? roles.proofRoot() : roles.dataRoot());
+                requireBytes(in, HEX.parseHex(proof ? roles.proofScope() : roles.dataScope()));
+                requireText(in, roles.account());
+                requireText(in, proof ? roles.proofWriterId() : roles.dataWriterId());
+                requireText(in, roles.observerId());
+                requireBytes(in, HEX.parseHex(proof ? roles.proofGuardSha256() : roles.dataGuardSha256()));
+            }
+            if (in.read() != -1) throw refused();
+        }
+        try (var in = document(values.get(2), "COMPLETE-NAME-ORIGIN")) {
+            if (Arrays.equals(bytes(in, 32), new byte[32]) || in.readUnsignedByte() != 1
+                    || in.readLong() != 0 || in.read() != -1) throw refused();
+        }
+        return binding;
+    }
+
+    private static void requireOrigin(byte[] binding, List<Original> copies, byte[] origin, byte[] policy,
+            byte[] exclusive) throws IOException {
+        if (policy.length < binding.length || !Arrays.equals(policy, 0, binding.length, binding, 0, binding.length)) {
+            throw refused();
+        }
+        try (var in = new DataInputStream(new ByteArrayInputStream(origin));
+                var route = new DataInputStream(new ByteArrayInputStream(binding));
+                var names = document(copies.get(2).body, "COMPLETE-NAME-ORIGIN")) {
+            int cluster = route.readUnsignedShort();
+            if (in.readUnsignedShort() != cluster) throw refused();
+            requireBytes(in, bytes(route, cluster));
+            var authority = digest(domain("NATIVE-EXCLUSIVE-FRESH-PROVIDER-AUTHORITY",
+                    digest(copies.get(0).body), digest(copies.get(1).body)));
+            requireBytes(in, authority);
+            if (in.readLong() != 1) throw refused();
+            requireObject(in, copies.get(0));
+            requireObject(in, copies.get(1));
+            var allocation = Arrays.copyOf(origin, origin.length - in.available());
+            if (!Arrays.equals(exclusive, digest(body("ORIGINAL-EXCLUSIVE-NATIVE-ALLOCATION", allocation)))) throw refused();
+            var cut = digest(domain("NATIVE-EXCLUSIVE-FRESH-ORIGIN-CUT", authority, binding));
+            requireBytes(names, cut);
+            requireBytes(in, cut);
+            if (in.readLong() != 0) throw refused();
+            requireObject(in, copies.get(2));
+            if (in.readUnsignedByte() != 1 || in.read() != -1) throw refused();
+        }
+    }
+
+    private static void requireObject(DataInputStream in, Original original) throws IOException {
+        var ref = original.revision;
+        if (in.readUnsignedByte() != 1) throw refused(); // S3
+        requireBytes(in, HEX.parseHex(ref.scopeSha256()));
+        requireText(in, ref.objectKey());
+        requireText(in, ref.versionId());
+        if (in.readLong() != ref.sizeBytes()) throw refused();
+        requireBytes(in, digest(original.body));
+    }
+
+    private static DataInputStream document(byte[] bytes, String name) throws IOException {
+        var in = new DataInputStream(new ByteArrayInputStream(bytes));
+        requireBytes(in, domain("NATIVE-FRESH-" + name));
+        return in;
+    }
+
+    private static byte[] digest(byte[] bytes) { return Sha256Digests.sha256().digest(bytes); }
+    private static void requireBytes(DataInputStream in, byte[] expected) throws IOException {
+        if (!Arrays.equals(bytes(in, expected.length), expected)) throw refused();
+    }
+    private static void requireText(DataInputStream in, String expected) throws IOException {
+        if (!Arrays.equals(bytes(in, in.readUnsignedShort()), expected.getBytes(StandardCharsets.UTF_8))) throw refused();
+    }
+
     /** Parse the scoped policy tail before the release key ever signs a message. */
     private static void requireScope(byte[] body, Input expected, byte[] writer, byte[] witness,
             byte[] exclusive) throws IOException {
@@ -209,8 +309,12 @@ final class IndependentNativeQualification {
     }
 
     private static byte[] body(String domain, byte[]... values) {
+        return domain("META-" + domain, values);
+    }
+
+    private static byte[] domain(String domain, byte[]... values) {
         var out = new ByteArrayOutputStream();
-        out.writeBytes(("PANGROVA-META-" + domain + "-V17\0").getBytes(StandardCharsets.US_ASCII));
+        out.writeBytes(("PANGROVA-" + domain + "-V17\0").getBytes(StandardCharsets.US_ASCII));
         for (byte[] value : values) out.writeBytes(value);
         return out.toByteArray();
     }

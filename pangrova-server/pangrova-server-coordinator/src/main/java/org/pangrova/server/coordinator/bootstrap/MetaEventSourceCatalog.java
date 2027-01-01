@@ -11,6 +11,12 @@ import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
 import org.pangrova.metastore.client.LanceDeclarationClient;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.metastore.client.LanceScalarRead;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.LanceServingSnapshots;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -45,7 +51,7 @@ import java.util.OptionalLong;
 
 /** Only the serving Lance deployment can address the event history of a held Dataset. */
 final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
-        implements ManagedSourceCatalog.SelectedNames, LanceCompactionAuthority.Candidates,
+        implements ManagedSourceCatalog.SelectedNames, LanceServingSnapshots, LanceCompactionAuthority.Candidates,
         RealtimeEventHistoryAuthority, RealtimeMergeAuthority.Provider {
     private static final Duration RPC_BUDGET = Duration.ofSeconds(5);
     private final CoordinatorMetaRuntime runtime;
@@ -63,6 +69,89 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
         this.plugins = plugins;
         this.names = java.util.Objects.requireNonNull(names);
         this.dispatches = dispatches;
+    }
+
+    private record OrdinarySelection(LanceDeclarationClient.Name name, LanceScalarRead.Ordinary original,
+                                     SourceSnapshot snapshot) {}
+
+    @Override
+    public SourceSnapshot ordinarySnapshot(ConnectorSession session, SourceTableKey key, long version) {
+        return names.authorized(session, cut -> ordinary(cut, session, key, version).snapshot());
+    }
+
+    private OrdinarySelection ordinary(MetaLanceServingNames.Cut cut, ConnectorSession session,
+            SourceTableKey key, long version) {
+        var table = key.table();
+        var access = cut.access();
+        if (version < 0 || !cut.tenant().equals(key.tenant())
+                || !access.canAccessSchema(descriptor.name(), table.schema())
+                || !access.canSelectTable(descriptor.name(), table.schema(), table.table())) throw denied();
+        var query = session.getQueryAuthority().orElseThrow().queryId();
+        var deadline = access.deadline();
+        var call = new Call(runtime.sourceActor(deadline), deadline, access.workflow());
+        var admission = admitted(query, cut.principal(), key, call);
+        if (admission.revision() != access.revision()) throw denied();
+        var name = new LanceDeclarationClient.Name(cut.tenant(), cut.principal(), access.revision(),
+                descriptor.name(), descriptor.incarnationId(), descriptor.revision(), table.schema(), table.table());
+        var choice = runtime.sourcePublicationAuthority().lanceDeclarations().scalarPlanning(
+                runtime.sourceActor(deadline), name, query, admission.acceptance(), version, deadline, access.workflow());
+        if (!(choice instanceof LanceScalarRead.Ordinary original) || original.nameBinding().isPresent()
+                || original.btree().isPresent() || original.version() <= 0
+                || version != 0 && version != original.version()) throw denied();
+        var source = original.source();
+        if (!source.tenant().equals(key.tenant()) || !source.schema().equals(table.schema())
+                || !source.table().equals(table.table())) throw denied();
+        var reference = ordinaryReference(descriptor, original);
+        var initial = new SourceTableState(key, source.tableId(), source.datasetUri(), source.generation(), 1, 0, 0,
+                reference.schemaSha256(), original.document().toByteArray());
+        var selected = MetaLanceCreation.installed(plugins,
+                format -> format.project(descriptor.name(), initial, original.version(), original.rows()));
+        if (selected.revision() != original.headRevision()) throw denied();
+        return new OrdinarySelection(name, original, new SourceSnapshot(selected, reference));
+    }
+
+    static AcceptedSourceSnapshot ordinaryReference(CatalogDescriptor descriptor, LanceScalarRead.Ordinary original) {
+        var source = original.source();
+        if (original.nameBinding().isPresent() || original.btree().isPresent()
+                || !source.datasetUri().startsWith("s3://") || !descriptor.name().equals(source.catalog())
+                || !descriptor.incarnationId().equals(source.deploymentIncarnation())
+                || descriptor.revision() != source.deploymentRevision()
+                || !OrdinaryPublicationStorage.declarationScope(descriptor, source.datasetUri())
+                        .equals(source.exactStorageScopeSha256())) throw denied();
+        return new AcceptedSourceSnapshot(descriptor.sourceDeclaration().deployment(), source.tenant(),
+                source.tableId(), source.generation(), source.datasetUri(), original.version(),
+                "_pangrova/prepared/" + original.fingerprint() + ".manifest",
+                HexFormat.of().parseHex(original.manifest().sha256()), HexFormat.of().parseHex(original.schemaSha256()),
+                original.manifest().revision().sizeBytes(), "V2", original.fingerprint(), descriptor.revision(),
+                source.exactStorageScopeSha256());
+    }
+
+    @Override
+    public AcceptedSourceClosure ordinaryClosure(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot) {
+        return names.authorized(session, cut -> {
+            var selected = ordinary(cut, session, key, snapshot.version());
+            var catalog = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
+            if (!SourceSnapshotCodec.encode(snapshot, catalog).equals(
+                    SourceSnapshotCodec.encode(selected.snapshot().reference(), catalog))) throw denied();
+            var original = selected.original();
+            var source = original.source();
+            var expected = new LanceDeclarationClient.Observed(source.generation(), original.headRevision(),
+                    original.version(), original.rows(), ByteString.copyFrom(snapshot.schemaSha256()),
+                    original.document(), original.uuid(), source.tableId(), source.datasetUri(),
+                    source.exactStorageScopeSha256(), Sha256Digests.sha256Hex(selected.snapshot().table().payload()),
+                    Optional.of(new LanceDeclarationClient.Parent(original.fingerprint(), original.manifest())));
+            var access = cut.access();
+            var members = runtime.sourcePublicationAuthority().lanceDeclarations().originalMembers(
+                    runtime.sourceActor(access.deadline()), selected.name(), expected, access.deadline(), access.workflow());
+            if (!members.indexes().isEmpty()) throw denied();
+            var scope = new CatalogObjectMembership.Scope(expected.storageScope(), expected.uri());
+            var required = members.data().stream().map(member ->
+                    new CatalogObjectMembership.Required(member.uri(), member.revision().sizeBytes()));
+            var checked = CatalogObjectMembership.verifyExact(scope, required.iterator(), members.data().iterator());
+            return new AcceptedSourceClosure(SourceRetentionIdentity.from(snapshot), original.manifest(),
+                    checked.objectCount(scope), checked.digest(scope));
+        });
     }
 
     @Override public List<String> selectedSchemaNames(ConnectorSession session) {
