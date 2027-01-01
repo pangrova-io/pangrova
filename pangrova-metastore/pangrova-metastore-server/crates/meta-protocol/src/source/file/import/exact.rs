@@ -216,6 +216,16 @@ pub struct Slot {
     pub late: Option<Late>,
 }
 impl Slot {
+    /// Both apply and snapshot recovery require a positively closed original
+    /// task. A successful joined source already owns its terminal evidence.
+    pub fn closed_predecessor(&self, id: &str, task: &Preparation) -> bool {
+        task.import_id == self.job
+            && task.ordinal == usize::from(self.ordinal)
+            && task.task == id
+            && !task.cleanup
+            && task.completed.as_ref().is_some_and(|v| matches!(v.require(task), Ok(false)))
+    }
+
     pub fn first(task: &Preparation, target: &Target, nonce: Hash) -> Result<Self, CodecError> {
         Ok(Self {
             job: task.import_id,
@@ -248,7 +258,7 @@ impl Slot {
         p.extend(self.nonce);
         check(
             self.predecessors.len() <= 32
-                && (self.predecessors.is_empty() || self.upload.is_some()),
+                && (self.predecessors.is_empty() || self.upload.is_some() || self.version.is_some()),
         )?;
         p.push(self.predecessors.len() as u8);
         for (i, task) in self.predecessors.iter().enumerate() {
@@ -330,18 +340,19 @@ impl Slot {
             self.target == cmd.target
                 && task.import_id == self.job
                 && task.ordinal == usize::from(self.ordinal)
-                && !self.selected
+                && (!self.selected || cmd.action == Step::Resume)
                 && self.late.is_none()
                 && (task.task == self.task || matches!(cmd.action, Step::Resume)),
         )?;
         match &cmd.action {
             Step::Retain(v) => self.late = Some(v.clone()),
+            // A durable version may only be read back, even after selection.
+            // An unacknowledged single PUT or frozen completion never resumes.
             Step::Resume
-                if total > 0
-                    && self.task != task.task
-                    && self.upload.is_some()
+                if self.task != task.task
                     && !self.pending
-                    && (!self.frozen || self.version.is_some()) =>
+                    && (self.version.is_some()
+                        || total > 0 && self.upload.is_some() && !self.frozen) =>
             {
                 check(!self.predecessors.contains(&task.task) && self.predecessors.len() < 32)?;
                 self.predecessors

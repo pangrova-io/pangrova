@@ -190,7 +190,11 @@ impl SourceSnapshotContext<'_, '_> {
                 let SourceCell::StagePreparation(task) = self.source(k)? else {
                     return Err(err("missing exact Stage task"));
                 };
-                if task.ordinal != n || task.cleanup || job.progress.joined(n) && !s.selected {
+                if task.ordinal != n || task.import_id != s.job || task.task != s.task || task.cleanup
+                    || job.progress.joined(n) && !s.selected
+                    || job.progress.open.as_ref().is_some_and(|open| open.task == s.task
+                        && (!open.redeemed || open.nonce != s.nonce))
+                {
                     return Err(err("unconfirmed exact Stage join"));
                 }
                 for prior in &s.predecessors {
@@ -198,7 +202,7 @@ impl SourceSnapshotContext<'_, '_> {
                     let SourceCell::StagePreparation(old) = self.source(key)? else {
                         return Err(err("lost exact predecessor"));
                     };
-                    if old.ordinal != n || old.completed.is_none() || old.cleanup {
+                    if !s.closed_predecessor(prior, &old) {
                         return Err(err("invalid exact custody transfer"));
                     }
                 }

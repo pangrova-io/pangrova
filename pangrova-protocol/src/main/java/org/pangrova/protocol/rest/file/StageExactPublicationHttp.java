@@ -53,6 +53,18 @@ public final class StageExactPublicationHttp {
         @Override public String toString() { return "StageExactSingleReserve[redacted]"; }
     }
 
+    /** A historical version is read-only. A new reservation must echo the exact requested candidate. */
+    public record SingleState(Candidate candidate, ExactObjectRevision completed) {
+        public SingleState {
+            Objects.requireNonNull(candidate);
+            if (completed != null && !candidate.target().acknowledged(completed.versionId()).equals(completed)) {
+                throw new IllegalArgumentException("Stage single response differs from its ACK");
+            }
+        }
+
+        @Override public String toString() { return "StageExactSingleState[redacted]"; }
+    }
+
     public record Acknowledgement(Candidate candidate, ExactObjectRevision revision) {
         public Acknowledgement {
             Objects.requireNonNull(candidate);

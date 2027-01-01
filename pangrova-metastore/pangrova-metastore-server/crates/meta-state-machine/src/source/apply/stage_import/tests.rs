@@ -445,6 +445,50 @@ fn exact_empty_destination_is_distinct_from_revocation_or_same_name_replacement(
 
 // Exact Java StageImportPreparationDispatcher vector. The seal binds both
 // the Worker request and the Stage manifest including its sub-millisecond time.
+// Exercise the slot codec with the same admitted task identity. The Meta
+// integration test supplies the real redeemed successor and predecessor drain.
+fn require_exact_resume(mut job: Job, task: &import::Preparation) {
+    use import::exact::{Cell, Command, Late, Slot, Step, Target};
+    job.original.exact = true;
+    let target = Target {
+        id: [0x33; 16],
+        content: [9; 32],
+        provider: 1,
+        key: concat!(
+            "publications/e9da86d351cf9a7642d8c50195c3f466220911a15c177809bd1161a51e8c5f24/",
+            "33333333-3333-3333-3333-333333333333"
+        ).into(),
+    };
+    let mut next = task.clone();
+    next.task = "stage-source-55555555-5555-5555-5555-555555555555".into();
+    let mut slot = Slot::first(task, &target, [7; 32]).unwrap();
+    let command = |action| Command { target: target.clone(), action };
+    let resume = command(Step::Resume);
+    assert!(slot.advance(&job, &next, &resume).is_err());
+    let mut late = slot.clone();
+    late.advance(&job, task, &command(Step::Retain(Late::Version("late".into())))).unwrap();
+    assert!(late.advance(&job, &next, &resume).is_err());
+    slot.advance(&job, task, &command(Step::Ack("original".into()))).unwrap();
+    for selected in [false, true] {
+        let mut retained = slot.clone();
+        if selected {
+            retained.advance(&job, task, &command(Step::Select("original".into(), target.content))).unwrap();
+        }
+        assert!(retained.advance(&job, task, &resume).is_err());
+        let mut wrong = resume.clone();
+        wrong.target.content = [8; 32];
+        assert!(retained.advance(&job, &next, &wrong).is_err());
+        retained.advance(&job, &next, &resume).unwrap();
+        assert_eq!(retained.predecessors, vec![task.task.clone()]);
+        assert_eq!(retained.version.as_deref(), Some("original"));
+        assert_eq!(retained.selected, selected);
+        assert!(retained.advance(&job, task, &resume).is_err());
+        assert!(retained.advance(&job, &next, &command(Step::Ack("other".into()))).is_err());
+        let row = SourceCell::StageExact(Box::new(Cell::Slot(retained)));
+        assert_eq!(SourceCell::decode(&row.encode(22).unwrap()).unwrap(), (22, row));
+    }
+}
+
 #[test]
 fn preparation_binds_the_original_worker_source_and_committed_endpoint() {
     fn hex(s: &str) -> Vec<u8> {
@@ -497,6 +541,7 @@ fn preparation_binds_the_original_worker_source_and_committed_endpoint() {
     };
     let task = preparation(&intent).unwrap();
     assert_eq!(task.require_manifest(&job), Ok(9));
+    require_exact_resume((*job).clone(), task);
     assert_eq!(task.bytes(), data);
     let cell = SourceCell::StagePreparation(Box::new(task.clone()));
     assert_eq!(

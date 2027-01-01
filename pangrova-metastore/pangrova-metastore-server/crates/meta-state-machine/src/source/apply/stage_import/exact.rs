@@ -216,8 +216,15 @@ pub(super) fn mutate(
             let Some(SourceCell::StagePreparation(prior)) = s.source(k)? else {
                 return Err(conflict());
             };
-            if prior.ordinal != task.ordinal || prior.completed.is_none() {
+            if !slot.closed_predecessor(&slot.task, &prior)
+                || job.progress.joined(task.ordinal)
+                || nonce == slot.nonce
+            {
                 return Err(conflict());
+            }
+            if slot.selected {
+                // Rebinding custody cannot replace the canonical winner.
+                selected(s, job, &slot)?.ok_or_else(conflict)?;
             }
         }
         slot.advance(job, task, cmd).map_err(|_| conflict())?;

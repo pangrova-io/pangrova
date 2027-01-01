@@ -27,6 +27,10 @@ import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.metadata.file.StageExactOssFixture.ResponseKind;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
+import org.pangrova.protocol.v2.PreparedFileSource;
+import org.pangrova.protocol.v2.ResourceUsage;
+import org.pangrova.protocol.v2.SourcePreparationResult;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -96,7 +100,7 @@ class StageOriginalLateReceiptIntegrationTest {
             var actual = new AtomicReference<StageExactPublication.OriginalAcknowledgement>();
             var delegate = db.producer(old);
             StageExactPublication.Authority receiver = new StageExactPublication.Authority() {
-                public StageExactPublication.Reservation reserve(StageExactPublication.ReservationCandidate candidate) {
+                public StageExactPublication.SingleState reserve(StageExactPublication.ReservationCandidate candidate) {
                     return delegate.reserve(candidate);
                 }
                 public void acknowledge(StageExactPublication.OriginalAcknowledgement original) {
@@ -414,6 +418,62 @@ class StageOriginalLateReceiptIntegrationTest {
             assertThat(retained.completed()).isTrue();
             assertThat(retained.selected()).isTrue();
             assertThat(retained.lateKind()).isZero();
+        }
+    }
+
+    @Test
+    void drainedSingleAckAndLostSelectionResumeTheOriginalVersionWithoutWritingAgain() throws Exception {
+        try (var http = new StageExactOssFixture(directory); var source = http.provider();
+                var provider = http.provider(); var db = new MetaExactIssuer(directory, http.location("managed"))) {
+            var incoming = http.location("incoming");
+            var destination = http.location("managed");
+            var managed = provider.accessor(destination.profile());
+            var draft = sourceDraft(source.accessor(incoming.profile()), incoming, new byte[]{7, 8, 9});
+            var issued = db.start("profile", draft.source(), draft.object(), 120_000, true);
+            var old = issued.attempt();
+            assertThatThrownBy(() -> StageExactPublication.publish(db.producer(old), managed, destination,
+                    old.receipt(), draft.path(), new Budget(Long.MAX_VALUE, true)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("readback stopped");
+            var ack = db.status(old);
+            assertThat(ack.completed()).isTrue();
+            assertThat(ack.selected()).isFalse();
+            var writes = http.writes();
+            var owner = db.replace(old);
+            db.role.journal().drained(old.manifest(), old.request().attempt(),
+                    CanonicalTaskAdmissionSeals.closedWithoutOwner(issued.seal()).toByteArray(), USER, owner);
+            var first = db.issue(old.manifest(), owner, draft.source(), draft.object(), 120_000, true);
+            var recovered = first.attempt();
+            var winner = StageExactPublication.publish(db.producer(recovered), managed, destination,
+                    recovered.receipt(), draft.path(), new Budget(0, false));
+            assertThat(winner.publicationId()).isEqualTo(ack.original().publicationId());
+            assertThat(db.status(recovered).nonce()).isNotEqualTo(ack.nonce());
+            // Losing the selected response must not issue another PUT or replace the winner.
+            db.role.journal().drained(old.manifest(), recovered.request().attempt(),
+                    CanonicalTaskAdmissionSeals.closedWithoutOwner(first.seal()).toByteArray(), USER, owner);
+            var last = db.issue(old.manifest(), owner, draft.source(), draft.object(), 120_000, true);
+            var current = last.attempt();
+            var budget = new Budget(0, false);
+            var confirmed = StageExactPublication.publish(db.producer(current), managed, destination,
+                    current.receipt(), draft.path(), budget);
+            assertThat(confirmed).isEqualTo(winner);
+            assertThat(budget.read).isEqualTo(draft.object().size());
+            assertThat(http.writes()).isEqualTo(writes);
+            assertThat(db.status(current).predecessors()).containsExactly(ack.task(), recovered.request().attempt().taskId());
+            // This fixture supplies the task terminal bytes. The real journal verifies
+            // the task seal, original selection, nonce and immutable version at JOIN.
+            var file = PreparedFileSource.newBuilder().setSourceVersionId(draft.source().immutableVersion())
+                    .setTenantScope(draft.object().tenantScope()).setContentSha256(draft.object().checksum())
+                    .setContentSize(draft.object().size()).setMimeType(current.receipt().mimeType())
+                    .setExactManagedPublication(ExactManagedPublicationCodec.encode(
+                            confirmed.publicationId(), confirmed.revision()));
+            var result = SourcePreparationResult.newBuilder().setAttempt(last.seal().getAttempt())
+                    .setRequestSha256(last.seal().getCanonicalRequestChecksum()).setIoJoined(true)
+                    .setUsage(ResourceUsage.getDefaultInstance()).setSource(file).build();
+            db.role.journal().joined(current.request(), result.toByteArray(), true, USER, owner);
+            assertThat(current.store().requireJoinedExactFile(current.request(), USER, owner).revision())
+                    .isEqualTo(winner.revision());
+            assertThatThrownBy(() -> current.store().requireJoinedExactFile(recovered.request(), USER, owner))
+                    .isInstanceOf(AccessDeniedException.class);
         }
     }
 

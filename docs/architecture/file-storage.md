@@ -706,8 +706,8 @@ equivalent original-write receipt. V171/V172 positive snapshot roots are still
 logical content roots; they do not identify an exact provider generation by
 themselves.
 
-A future versioned managed backend must join these facts rather than reinterpret
-a current-object HEAD or the existing content capability as an original ACK:
+A versioned managed backend must join the following facts. A current-object
+HEAD or a content capability cannot establish the original acknowledgement.
 
 1. Bind a reserved physical target to the exact prepared Stage content and owner
    before initiating any payload write. Distinct attempts use distinct physical
@@ -741,16 +741,19 @@ does not honor overwrite prohibition when versioning is enabled or suspended.
 The existing never-versioned governed Blob backend therefore cannot substitute
 for this versioned receipt contract.
 
-V200 implements the first **private**, single-object (< 8 MiB) exact
-publication cohort in the existing prepared Stage/nonce authority. A new
-prepared root and its target reservation are atomic; the original ACK, verified
-readback and selected revision are append-only positive facts. The original
-nonce cannot reissue a physical write. A later drained-owner retry must reserve
-a different target; its predecessor remains held. The original content-only
-cohort cannot be adopted after upgrade. A private selection does not produce
-the old governed URI, a child table write, or an unbound-copy retirement marker.
-The actual SDK/TLS and PostgreSQL Stage integration also verifies concurrent
-same-content selection and bounded readback.
+For single-object exact publication (< 8 MiB), MetaServer reserves the target
+with the prepared Stage content. Only a fresh reservation matching the
+Worker's proposal permits a PUT. If the Worker exits between the durable
+acknowledgement and the task join, MetaServer verifies the previous task's
+drain or joined failure and the newly redeemed task in the same conditional
+update. The new task receives the original target and exact version for
+readback only. A missing or late-only acknowledgement leaves the target held.
+
+The Worker checks the original version's size and SHA-256 before selecting
+the winner or confirming an existing selection. The same rule applies to an
+acknowledged multipart completion. A successor cannot replace a winner,
+repeat completion, or join using a predecessor's ticket. The original
+publication ID and ordered predecessor history survive the transfer.
 
 V201 extends the same private authority to multipart publication. It retains
 the deterministic part plan, original upload ID, each issued byte window and
@@ -803,14 +806,11 @@ write. A joined unsuccessful attempt cannot invent a successful selection;
 an independent Worker replay of the closed successful task uses the retained
 proof without reading or writing media.
 
-Independent local Worker processes, the authenticated Coordinator HTTP
-resource, PostgreSQL and the official OSS SDK over verified fixture TLS
-qualify the private ordinary single, multipart and drained multipart-resume
-contracts. They also verify that maximum-size receipt metadata remains
-bounded without allocating the media payload. The typed task-close qualification
-uses actual original task issuance, the existing Stage PostgreSQL authority and
-the private exact resource; its isolated OSS source projection is not a change
-to public Stage provider eligibility. This does not qualify real cloud
+The private transport tests use independent local Worker processes, the
+authenticated Coordinator HTTP resource, MetaServer and the official OSS SDK
+over fixture TLS. They cover single PUT, multipart transfer, recovery of a
+drained upload and the receipt metadata bound. The isolated OSS fixture
+does not change public Stage provider eligibility. This does not qualify real cloud
 deployments, Native execution, real large-file workloads, production scheduler
 registration, child acceptance or all managed-reference readers. Only the
 independently enrolled exact host registers the internal publication resource.
@@ -833,10 +833,9 @@ task-journal issuance or Stage nonce. Private exact preparation preserves the
 original joined Worker receipt and does not admit the public child write.
 A dedicated pure exact root projection and private host assembly reuse the
 configured filesystem factory, current typed ObjectLocation and per-task
-provider ownership. The isolated official OSS TLS/actual Java endpoint and
-PostgreSQL membership lifecycle are verified; current same-SHA Native
-catalogue registration and complete scheduler integration remain separate
-hosted gates. No exact public deployment mode, public Stage selection or
+provider ownership. The isolated OSS and Java endpoint fixtures use MetaServer
+membership. Same-revision Native catalogue registration and complete scheduler
+integration remain separate hosted gates. No exact public deployment mode, public Stage selection or
 physical GC is enabled; the existing governed product path remains distinct.
 
 V222 makes the Stage publication mode an explicit immutable submission and

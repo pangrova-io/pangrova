@@ -126,7 +126,8 @@ record MetaStageReservation(String task, String nonce, List<String> predecessors
     }
 
     State resume() {
-        if (lateKind != 0 || pending || frozen && completed.isEmpty() || upload.isEmpty() || selected.isPresent()) throw changed();
+        if (lateKind != 0 || pending || upload.isEmpty()
+                || (frozen || selected.isPresent()) && completed.isEmpty()) throw changed();
         return new State(original, Plan.of(original.content().object().size()), upload, count, completed);
     }
 }

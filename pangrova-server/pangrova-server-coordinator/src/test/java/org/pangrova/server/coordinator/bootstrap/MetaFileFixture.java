@@ -398,7 +398,9 @@ public final class MetaFileFixture implements AutoCloseable {
             this.retained = retained;
         }
 
-        @Override public Reservation reserve(ReservationCandidate candidate) { return live.reserveActive(candidate); }
+        @Override public StageExactPublication.SingleState reserve(ReservationCandidate candidate) {
+            return live.reserveActive(candidate);
+        }
 
         private static ReservationCandidate candidate(Reservation r) {
             return new ReservationCandidate(r.publicationId(), r.content(), r.target());

@@ -44,11 +44,12 @@ public final class StageExactPublicationResource {
     /** Retains the validated proposed target under the exact current issued task. */
     @POST
     @Path("/single/reserve")
-    public StageExactPublicationHttp.Candidate reserve(StageExactPublicationHttp.Reserve command,
+    public StageExactPublicationHttp.SingleState reserve(StageExactPublicationHttp.Reserve command,
             @Context ContainerRequestContext context) {
         var receiver = single(command.task(), context);
-        return StageExactPublicationWire.write(receiver.reserveActive(
-                StageExactPublicationWire.readSingle(command.candidate())));
+        var state = receiver.reserveActive(StageExactPublicationWire.readSingle(command.candidate()));
+        return new StageExactPublicationHttp.SingleState(StageExactPublicationWire.write(state.reservation()),
+                state.completed().orElse(null));
     }
 
     /** Retains the original joined single PUT acknowledgement while the same task is active. */

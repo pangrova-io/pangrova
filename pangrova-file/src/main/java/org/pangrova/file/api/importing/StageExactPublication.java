@@ -7,6 +7,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 import org.pangrova.common.api.annotation.Internal;
@@ -93,6 +94,18 @@ public final class StageExactPublication {
         }
     }
 
+    /** Only a fresh reservation grants a PUT. A prior ACK grants readback of that version alone. */
+    public record SingleState(Reservation reservation, Optional<ExactObjectRevision> completed) {
+        public SingleState {
+            Objects.requireNonNull(reservation);
+            Objects.requireNonNull(completed);
+            if (reservation.transferKind() != StageTransferKind.SINGLE
+                    || completed.filter(v -> !reservation.target().acknowledged(v.versionId()).equals(v)).isPresent()) {
+                throw new IllegalArgumentException("Stage single ACK differs from its original target");
+            }
+        }
+    }
+
     /** An immutable selected physical object, still private until every managed-reference reader is qualified. */
     public record Selection(UUID publicationId, BlobObjectId object, String backendSha256,
                             ExactObjectRevision revision) {
@@ -141,7 +154,7 @@ public final class StageExactPublication {
     /** Bound to the original live Stage nonce and current durable execution owner by the persistence authority. */
     public interface Authority {
         /** The actual producer has validated the proposed target before durable reservation. */
-        Reservation reserve(ReservationCandidate candidate);
+        SingleState reserve(ReservationCandidate candidate);
         void acknowledge(OriginalAcknowledgement acknowledgement);
 
         /** Retains a joined original response, without advancing any active publication state. */
@@ -156,7 +169,7 @@ public final class StageExactPublication {
      * There is deliberately no late receipt or task completion operation here.
      */
     public interface ActiveReceiver {
-        Reservation reserveActive(ReservationCandidate candidate);
+        SingleState reserveActive(ReservationCandidate candidate);
         void acknowledgeActive(ReservationCandidate candidate, ExactObjectRevision revision);
         Selection selectActive(ReservationCandidate candidate, ExactObjectRevision revision, String verifiedSha256);
     }
@@ -185,11 +198,16 @@ public final class StageExactPublication {
         }
         admission.checkpoint();
         var candidate = ReservationCandidate.prepare(accessor, destination, content);
-        var reservation = authority.reserve(candidate);
-        if (!candidate.requireRoute(destination).equals(reservation)) {
+        var state = authority.reserve(candidate);
+        var reservation = state.reservation();
+        var expected = new ReservationCandidate(reservation.publicationId(), content, reservation.target());
+        if (!expected.requireRoute(destination).equals(reservation)
+                || state.completed().isEmpty() && !expected.equals(candidate)) {
             throw new IllegalArgumentException("Stage reservation differs from the validated provider target");
         }
-        var acknowledged = put(authority, accessor, destination, reservation, draft, admission);
+        var acknowledged = state.completed().isPresent()
+                ? original(reservation, state.completed().orElseThrow())
+                : put(authority, accessor, destination, reservation, draft, admission);
         var observed = verify(accessor, destination, acknowledged, admission, RANGE_BYTES);
         admission.checkpoint();
         return requireSelected(accessor, destination, observed, authority.select(observed), admission);

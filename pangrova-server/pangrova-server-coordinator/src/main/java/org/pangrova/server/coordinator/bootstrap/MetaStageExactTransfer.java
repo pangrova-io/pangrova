@@ -55,7 +55,9 @@ record MetaStageExactTransfer(MetaStageImportIntents requests, MetaStagePreparat
 
     private MetaStageReservation active(Read read, Reservation reservation) {
         var slot = read.slot().orElseThrow(MetaStageReservation::changed);
-        if (!slot.task().equals(request.attempt().taskId()) || !slot.original().equals(reservation)) throw changed();
+        if (!slot.task().equals(request.attempt().taskId()) || !slot.original().equals(reservation)
+                || !slot.nonce().equals(HexFormat.of().formatHex(
+                        MetaStagePreparations.digest(request.ticket()).toByteArray()))) throw changed();
         return slot;
     }
 
@@ -119,12 +121,21 @@ record MetaStageExactTransfer(MetaStageImportIntents requests, MetaStagePreparat
     }
 
     @Override
-    public Reservation reserveActive(ReservationCandidate candidate) {
+    public StageExactPublication.SingleState reserveActive(ReservationCandidate candidate) {
         var r = candidate.requireRoute(destination);
         var current = inspect(null);
-        if (current.slot().isPresent()) throw changed();
-        change(current, r, 1, out -> {});
-        return r;
+        if (current.slot().isEmpty()) {
+            change(current, r, 1, out -> {});
+            return new StageExactPublication.SingleState(r, Optional.empty());
+        }
+        var prior = current.slot().orElseThrow();
+        if (prior.task().equals(request.attempt().taskId()) || !prior.original().content().equals(r.content())
+                || prior.completed().isEmpty() || prior.pending() || prior.lateKind() != 0) {
+            throw changed();
+        }
+        var resumed = new StageExactPublication.SingleState(prior.original(), prior.completed());
+        change(current, prior.original(), 2, out -> {});
+        return resumed;
     }
 
     @Override
