@@ -1,6 +1,8 @@
 #include "CanonicalTestPlan.h"
 #include "CanonicalTestAttempt.h"
 #include "LancePhysicalWriteFixture.h"
+#include "lance/LanceStorageContext.h"
+#include "lance_c_ffi.h"
 
 #include <chrono>
 #include <memory>

@@ -865,8 +865,8 @@ cargo \
 ```
 
 The managed SQL/JNI path remains covered by
-`LanceSqlPublicationE2ETest`, `LanceBatchReaderTest`, and
-`PaimonLanceNativeReadE2ETest`. A compatibility fixture pass does not replace those tests.
+`LanceSqlPublicationE2ETest`, `PaimonLanceNativeReadE2ETest`, and
+`NativeDatasetControlBootstrapTest`. A compatibility fixture pass does not replace those tests.
 
 ## External registration evidence
 

@@ -603,8 +603,8 @@ checks the Velox Arrow ExternalProject, the AWS dependency prefix and the Velox
 SDK. Excluding other Thrift archives and FBThrift's `libtransport.a` from archive
 globs keeps one C++ transport implementation for Parquet. Linux Release and
 sanitizer bootstraps omit DuckDB because the corresponding Velox test utilities
-are disabled. On macOS the Native test runner prepares the PostgreSQL fixture
-image with its own timeout before timing fresh Lance broker startup.
+are disabled. The Native test runner supplies each CTest invocation with a
+fresh, process-owned loopback versioned artifact S3 HTTPS fixture.
 
 Linux production images reuse repository-owned dependency layers whose build
 inputs BuildKit validates. macOS SDK reuse requires the same inputs, runner

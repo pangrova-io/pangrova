@@ -1,5 +1,5 @@
 name: Prepare Native Java fixture
-description: Restore fixture Maven dependencies and compile the Lance broker before the Native build
+description: Restore fixture Maven dependencies and prepare the Lance connector test classpath before the Native build
 
 runs:
   using: composite

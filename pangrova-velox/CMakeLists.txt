@@ -650,7 +650,7 @@ if(PANGROVA_BUILD_TESTS)
   enable_testing()
   include(GoogleTest)
 
-  # Real SDK prerequisite for Java PG publication tests. It loads no Worker/JNI
+  # Real SDK prerequisite for Java Meta-native dataset tests. It loads no Worker/JNI
   # classes and does not link the engine, so test-compile -> SDK tool -> CTest
   # has no Java integration-test/native-test dependency cycle.
   if(NOT TARGET pangrova_proto)

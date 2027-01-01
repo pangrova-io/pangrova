@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
-"""Run CTest with a fresh, process-owned real PostgreSQL/Lance authority."""
+"""Run Native CTest with a fresh, process-owned versioned artifact S3 fixture."""
 
 import argparse
 from contextlib import contextmanager
 import importlib.util
-import json
 import os
 import re
 from pathlib import Path
-import secrets
 import shutil
 import signal
-import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -21,7 +17,6 @@ import time
 
 
 MODULE = "pangrova-connector/pangrova-connector-lance"
-BROKER = "org.pangrova.connector.lance.LanceManagedSourceFixtureBroker"
 
 
 def load_fixture_module(path, name):
@@ -69,113 +64,8 @@ def stop_process_group(process, timeout):
         return False
 
 
-def readiness_io_timeout(deadline):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("Lance fixture authority readiness handshake timed out")
-    return min(1, remaining)
-
-
-def receive_exact(connection, size, deadline):
-    chunks = bytearray()
-    while len(chunks) < size:
-        connection.settimeout(readiness_io_timeout(deadline))
-        chunk = connection.recv(size - len(chunks))
-        if not chunk:
-            raise OSError("Fixture closed its readiness response")
-        chunks.extend(chunk)
-    return bytes(chunks)
-
-
-def check_ready(endpoint, nonce, deadline):
-    """Verify the live authority, without printing its credentials or nonce."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(readiness_io_timeout(deadline))
-        connection.connect(str(endpoint))
-        request = json.dumps({"operation": "catalog", "nonce": nonce}).encode()
-        connection.settimeout(readiness_io_timeout(deadline))
-        connection.sendall(struct.pack("!I", len(request)) + request)
-        size = struct.unpack("!I", receive_exact(connection, 4, deadline))[0]
-        if not 0 < size <= 32 * 1024 * 1024:
-            raise RuntimeError("Invalid fixture readiness frame")
-        response = json.loads(receive_exact(connection, size, deadline))
-        if response.get("success") is not True or not response.get("catalog"):
-            raise RuntimeError("Real PostgreSQL/Lance authority rejected readiness")
-
-
-def prepare_fixture_image(command, workdir, log_file, timeout=300):
-    with log_file.open("wb") as output:
-        try:
-            result = subprocess.run([*command, "--prepare-image"], cwd=workdir,
-                                    stdin=subprocess.DEVNULL, stdout=output,
-                                    stderr=subprocess.STDOUT, timeout=timeout)
-        except subprocess.TimeoutExpired as failure:
-            raise RuntimeError(f"Lance fixture image preparation timed out; see {log_file}") from failure
-    if result.returncode:
-        raise RuntimeError(f"Lance fixture image preparation exited {result.returncode}; see {log_file}")
-
-
-def wait_for_fixture(process, endpoint, ready, database_ready, nonce, log_file,
-                     database_timeout, authority_timeout):
-    # A real container may be healthy before its schema and catalog authority
-    # have been initialized. These independent phases must not share a budget.
-    if database_timeout <= 0 or authority_timeout <= 0:
-        raise ValueError("Lance fixture phase timeouts must be positive")
-    database_started = False
-    phase = "PostgreSQL startup"
-    started = time.monotonic()
-    deadline = started + database_timeout
-    while True:
-        now = time.monotonic()
-        if now >= deadline:
-            raise RuntimeError(f"Lance fixture {phase} timed out; see {log_file}")
-        if not database_started and database_ready.is_file():
-            print(f"Lance fixture PostgreSQL ready in {now - started:.1f}s", flush=True)
-            database_started = True
-            phase = "schema/authority initialization"
-            started = now
-            deadline = now + authority_timeout
-        code = process.poll()
-        if code is not None:
-            raise RuntimeError(f"Lance fixture exited {code} during {phase}; see {log_file}")
-        if database_started and endpoint.is_socket() and ready.is_file():
-            check_ready(endpoint, nonce, deadline)
-            now = time.monotonic()
-            if now >= deadline:
-                raise RuntimeError(f"Lance fixture {phase} timed out; see {log_file}")
-            print(f"Lance fixture schema/authority ready in {now - started:.1f}s", flush=True)
-            return
-        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
-
-
-@contextmanager
-def fixture(command, workdir, log_file, database_timeout=180, authority_timeout=300, stop_timeout=30):
-    # A short Unix socket path also fits macOS's sockaddr_un limit.
-    with tempfile.TemporaryDirectory(prefix="pgf-", dir="/tmp") as temporary:
-        directory = Path(temporary)
-        directory.chmod(0o700)
-        endpoint, ready = directory / "s", directory / "ready.json"
-        database_ready = directory / "database-ready"
-        nonce = secrets.token_hex(32)
-        environment = dict(os.environ, PANGROVA_LANCE_FIXTURE_SOCKET=str(endpoint),
-                           PANGROVA_LANCE_FIXTURE_NONCE=nonce)
-        with log_file.open("wb") as output:
-            process = subprocess.Popen(
-                [*command, str(endpoint), str(ready), str(database_ready)], cwd=workdir,
-                env=environment, stdin=subprocess.DEVNULL,
-                stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
-            try:
-                wait_for_fixture(process, endpoint, ready, database_ready, nonce, log_file,
-                                 database_timeout, authority_timeout)
-                yield environment
-                if process.poll() is not None:
-                    raise RuntimeError(f"Lance fixture exited during CTest; see {log_file}")
-            finally:
-                if not stop_process_group(process, stop_timeout):
-                    raise RuntimeError(f"Lance fixture did not shut down cleanly; see {log_file}")
-
-
 def prepare_java(root, logs):
+    """Prepare the connector test classpath used by the Native catalogue comparison."""
     classpath = logs / "classpath.txt"
     commands = [
         ["mvn", "-q", "-pl", MODULE, "-am", "-DskipTests",
@@ -191,16 +81,11 @@ def prepare_java(root, logs):
 
 
 def java_classpath(root, directory):
-    classes = root / MODULE / "target"
-    broker = classes / "test-classes" / (BROKER.replace(".", "/") + ".class")
-    if not broker.is_file():
-        raise RuntimeError(f"Prepared Java fixture is missing the broker class: {broker}")
     classpath = directory / "classpath.txt"
     dependencies = classpath.read_text().strip()
     if not dependencies:
         raise RuntimeError(f"Prepared Java fixture dependency classpath is empty: {classpath}")
-    entries = [str(classes / "test-classes"), str(classes / "classes"), dependencies]
-    return os.pathsep.join(entries)
+    return dependencies
 
 
 def retain_ctest_log(build, logs, started_ns):
@@ -237,19 +122,16 @@ def main():
     parser.add_argument("--build-dir", type=Path, default=native / "build")
     preparation = parser.add_mutually_exclusive_group()
     preparation.add_argument("--prepare-java", type=Path, metavar="DIRECTORY",
-                             help="Build the Java fixture and write its classpath before building Native tests")
+                             help="Prepare the Java connector test classpath before the Native build")
     preparation.add_argument("--prepared-java", type=Path, metavar="DIRECTORY",
-                             help="Use a Java fixture prepared earlier in this checkout")
+                             help="Use a Java connector test classpath prepared earlier in this checkout")
     parser.add_argument("ctest_args", nargs=argparse.REMAINDER,
                         help="CTest options after --, e.g. -- -R IcebergManifestEntryReaderTest")
     arguments = parser.parse_args()
     def terminate(signum, _frame):
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGTERM, terminate)
-    java = Path(os.environ["JAVA_HOME"]) / "bin/java" if os.environ.get("JAVA_HOME") else shutil.which("java")
-    if not java:
-        parser.error("JDK 17 must be available")
-    if arguments.prepared_java is None and not shutil.which("mvn"):
+    if arguments.prepare_java is not None and not shutil.which("mvn"):
         parser.error("Maven must be available to prepare the Java fixture")
     build = arguments.build_dir.resolve()
     if arguments.prepare_java is not None:
@@ -264,22 +146,12 @@ def main():
     try:
         if arguments.prepare_java is not None:
             logs.mkdir(parents=True)
-        if arguments.prepared_java is None:
             prepare_java(native.parent, logs)
-        classpath = java_classpath(native.parent, arguments.prepared_java or logs)
-        if arguments.prepare_java is not None:
             return 0
-        # Use the same Docker API level as the Maven Testcontainers JVMs.
-        command = [str(java), "-Dapi.version=1.44", "--add-opens=java.base/java.nio=ALL-UNNAMED",
-                   "-cp", classpath, BROKER]
-        # A cold macOS Docker image can consume the preparation budget.
-        # Keep that work separate from database and authority readiness.
-        if sys.platform == "darwin":
-            prepare_fixture_image(command, native.parent, logs / "container-image.log")
-        # Honor the caller's Docker/Testcontainers endpoint and ASAN_OPTIONS.
-        with (fixture(command, native.parent, logs / "broker.log") as environment,
-              artifact_s3_fixture(native) as artifact_environment):
-            environment.update(artifact_environment)
+        if arguments.prepared_java is not None:
+            java_classpath(native.parent, arguments.prepared_java)
+        with artifact_s3_fixture(native) as artifact_environment:
+            environment = dict(os.environ, **artifact_environment)
             options = arguments.ctest_args
             if options[:1] == ["--"]:
                 options = options[1:]

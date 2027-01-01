@@ -99,8 +99,8 @@ reads the symbol table of the entire archive. The pinned Rust toolchain installs
 `llvm-tools-preview` to inspect its own bitcode with the matching `llvm-nm`. A host verifying a prebuilt archive can supply a compatible
 `llvm-nm` or `nm` on its executable path. An unreadable member fails verification.
 Rebuild it when inputs change, rather than reusing an incompatible archive.
-Build the `pangrova_lance_fixture_tool` target for the Lance SDK tests;
-set `-Dpangrova.lance.fixture.tool` if using a separate build directory.
+Build the `pangrova_lance_fixture_tool` target for the Java Meta-native Lance
+dataset tests; set `-Dpangrova.lance.fixture.tool` if using a separate build directory.
 On macOS, CMake checks that standalone Clang can link the C++ memory resource
 used by the Worker artifact cache. If the system library lacks that symbol, the
 build verifies and links the libc++ installed with the selected compiler.
