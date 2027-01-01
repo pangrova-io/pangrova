@@ -315,7 +315,8 @@ pub(in crate::source) fn dependency_task_authority(selected:&mut Selected<'_, '_
         ||refresh.operation_id().map_err(err)?!=selection.reservation||refresh.prepared.table_uuid!=selection.table_uuid{return Ok(None)}
     let Some(until)=current_seed(selected,&refresh,revision,route,now,provider)? else{return Ok(None)};
     let Some((pin,row,generation))=super::dependency_seed::selected(selected,&refresh.seed(),now)? else{return Ok(None)};
-    if pin!=signed.pin_revision||row.intent.publication_revision!=signed.publication_revision||row.intent.digest().map_err(err)?!=signed.reader_intent_sha256
+    if input.snapshot.snapshot_id==0 || signed.empty!=(input.data_sha256==meta_protocol::source::materialization::empty_dependency_roster())
+        ||pin!=signed.pin_revision||row.intent.publication_revision!=signed.publication_revision||row.intent.digest().map_err(err)?!=signed.reader_intent_sha256
         ||input.catalog!=row.intent.logical.catalog||input.catalog_incarnation!=generation.catalog_incarnation||input.catalog_revision!=generation.catalog_revision
         ||input.schema!=CANDIDATE_SCHEMA||input.table!=generation.physical||input.table_uuid!=generation.table_uuid
         ||input.snapshot.head_revision!=generation.native_head_revision||input.snapshot.snapshot_id!=generation.native_snapshot||input.snapshot.head_sha256!=generation.native_head_sha256{return Ok(None)}
@@ -326,7 +327,7 @@ pub(in crate::source) fn dependency_task_authority(selected:&mut Selected<'_, '_
     let IcebergInputProvenance::NativeMembershipEvidence{digest,canonical,namespace}=IcebergInputProvenance::selected_native(&head,true).map_err(err)? else{return Ok(None)};
     let Some(policy)=super::native_origin::current_for_identity(selected,route,now,provider,&head.identity)? else{return Ok(None)};
     if digest!=input.roster_sha256||policy.body.namespace(policy.original.clone()).map_err(err)?!=*namespace||selected.exhausted{return Ok(None)}
-    let evidence=dependency_native_evidence(&row,signed,&canonical,digest).map_err(err)?;
+    let evidence=dependency_native_evidence(&row,signed,&canonical,digest,&source.location).map_err(err)?;
     let output=Box::new(crate::source::worker::IcebergWriteHead{canonical_metadata_ref:refresh.metadata_reference().map_err(err)?,
         table_location:refresh.prepared.location.clone(),metadata_location:refresh.prepared.metadata_location.clone(),format_version:refresh.prepared.format_version});
     Ok(Some((until.min(row.valid_through),output,evidence)))

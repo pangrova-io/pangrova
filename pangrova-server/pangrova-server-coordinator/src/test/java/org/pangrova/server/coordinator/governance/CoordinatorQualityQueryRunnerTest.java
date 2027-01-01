@@ -24,11 +24,13 @@ import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.StatementAuthorityBinding;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityRead;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
 import org.pangrova.security.api.enums.TenantRole;
 import org.pangrova.security.api.enums.TenantStatus;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
@@ -458,6 +460,60 @@ class CoordinatorQualityQueryRunnerTest {
         return new DataQualityRule(17L, "positive", "catalog", "schema", "orders", "amount > 0",
                 Severity.ERROR, "msg", true, null, Instant.EPOCH, Instant.EPOCH,
                 new QualityExecutionIdentity("quality-user", TENANT), TABLE_ID);
+    }
+
+    private CoordinatorQualityQueryRunner.ManualRead cleanWrite(ExecutionAnchor parent,
+            java.util.function.Consumer<QualityReadRequest> authorize) {
+        record Writer(String queryId, String tenantId, String principal) implements StatementAuthorityBinding {}
+        var proof = new ForegroundAuthenticationProof() {
+            public UserIdentity identity() {
+                return new UserIdentity("writer", java.util.Set.of(), Map.of("tenant_id", TENANT), Instant.EPOCH);
+            }
+            public void bindRequest(ForegroundQueryRequest request) { throw new AssertionError(); }
+            public void bindAdmission(ForegroundQueryAdmission admission) { throw new AssertionError(); }
+            public void bindSessionRequest(ForegroundSqlSessionRequest request) { throw new AssertionError(); }
+        };
+        var read = manual().forWrite(parent, new Writer("run", TENANT, "writer"), proof, rule(), 21L,
+                authorize, "12".repeat(32));
+        cursor = new FakeCursor(List.of(countColumn("total_rows"), countColumn("failed_rows")),
+                List.of(List.of(5L, 0L)));
+        var counted = read.execute(request(rule().checkExpression(), QualityQueryType.COUNTS),
+                rule().executionIdentity());
+        assertThat(counted.failedRows()).isZero();
+        return read;
+    }
+
+    @Test
+    void appendOnlyViolationTakesOneEmptySampleAsTheOriginalRuleOwner() {
+        var parent = parent();
+        var checked = new ArrayList<QualityReadRequest>();
+        gateway.observed = Map.of("catalog.schema.orders", new SourceSnapshot("paimon", "71"));
+        var read = cleanWrite(parent, checked::add);
+        var first = gateway.queryId;
+        cursor = new FakeCursor(List.of(column("id")), List.of());
+        read.confirmCleanBase();
+        assertThat(gateway.queryId).isNotEqualTo(first);
+        assertThat(gateway.session.userIdentity().principal()).isEqualTo("quality-user");
+        assertThat(gateway.session.sourceSnapshots()).containsExactlyEntriesOf(Map.of("catalog.schema.orders", 71L));
+        assertThat(checked.get(1).type()).isEqualTo(QualityQueryType.SAMPLES);
+        assertThat(checked.get(1).sources()).isEqualTo(gateway.observed);
+        assertThatThrownBy(read::confirmCleanBase).isInstanceOf(GovernanceQueryException.class);
+        assertThat(gateway.parents).containsExactly(parent, parent);
+        assertThat(gateway.ordinary).isZero();
+    }
+
+    @Test
+    void contradictoryOrRevokedCleanBaseProofCannotBeReissued() {
+        var read = cleanWrite(parent(), request -> {});
+        cursor = new FakeCursor(List.of(column("id")), List.of(List.of(9L)));
+        assertThatThrownBy(read::confirmCleanBase).isInstanceOf(GovernanceQueryException.class);
+        assertThatThrownBy(read::confirmCleanBase).isInstanceOf(GovernanceQueryException.class);
+        var revoked = cleanWrite(parent(), request -> {
+            if (request.type() == QualityQueryType.SAMPLES) throw new SecurityException("revoked");
+        });
+        assertThatThrownBy(revoked::confirmCleanBase).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(revoked::confirmCleanBase).isInstanceOf(GovernanceQueryException.class);
+        assertThat(gateway.parents).hasSize(3);
     }
 
     @Test

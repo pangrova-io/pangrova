@@ -441,6 +441,7 @@ async fn source_mutation_and_resolution_deliver_large_profile_receipt() {
         .resolve_source_authority(wire::ResolveSourceAuthorityRequest {
             original: Some(original),
             status_deadline: receipt.original_deadline,
+            ..Default::default()
         })
         .await;
     assert_eq!(entered.load(Ordering::SeqCst), 2);

@@ -15,6 +15,28 @@ import java.util.function.Function;
 /** Decode the original document using the same format invariants as native table reads. */
 public final class LanceManagedDeclarationFormat implements LanceDeclarationFormat {
     @Override
+    public ConnectorTableMetadata describe(org.pangrova.connector.api.metadata.table.SchemaTableName name,
+            byte[] columns) {
+        try {
+            var declared = java.util.List.of(LanceOutputHandleCodec.MAPPER.readValue(columns, LanceColumn[].class));
+            var names = declared.stream().map(LanceColumn::name).toList();
+            if (declared.isEmpty() || java.util.Set.copyOf(names).size() != names.size()) {
+                throw new IllegalArgumentException("Invalid managed Lance column projection");
+            }
+            var metadata = declared.stream().map(column -> {
+                var field = column.metadata();
+                if (!column.equals(LanceColumn.from(field))) {
+                    throw new IllegalArgumentException("Inconsistent managed Lance column type");
+                }
+                return field;
+            }).toList();
+            return new ConnectorTableMetadata(name, names, metadata, java.util.Map.of());
+        } catch (java.io.IOException malformed) {
+            throw new IllegalArgumentException("Invalid managed Lance column projection", malformed);
+        }
+    }
+
+    @Override
     public SourceTableState declare(String catalog, String tenant, String physicalId, String uri,
             ConnectorTableMetadata table, Function<NativeDatasetSchemaProfile, byte[]> fingerprint) {
         LanceMetadata.requireManagedDeclaration(table);

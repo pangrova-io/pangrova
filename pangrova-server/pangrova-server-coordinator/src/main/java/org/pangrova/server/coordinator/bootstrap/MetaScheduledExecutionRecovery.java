@@ -16,14 +16,14 @@ import java.util.function.Function;
 
 /** Confined to the leadership scheduler. Each turn submits or resolves at most one bounded page. */
 @NotThreadSafe
-final class MetaScheduledQualityRecovery {
+final class MetaScheduledExecutionRecovery {
     private static final Duration BUDGET = Duration.ofSeconds(2);
     private final Function<MetaCallDeadline, MetaExecutionAnchorStore.Authority> authority;
     private long epoch;
     private ScheduledQualityCursor after;
     private ExecutionOwnerOperation pending;
 
-    MetaScheduledQualityRecovery(Function<MetaCallDeadline, MetaExecutionAnchorStore.Authority> authority) {
+    MetaScheduledExecutionRecovery(Function<MetaCallDeadline, MetaExecutionAnchorStore.Authority> authority) {
         this.authority = Objects.requireNonNull(authority, "authority");
     }
 

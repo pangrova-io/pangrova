@@ -53,6 +53,12 @@ The Coordinator checks contiguous ranges back from the selected progress revisio
 A match returns the current offset vector without writing the older offsets.
 An unknown fingerprint, changed target UUID or incomplete history stops the operation.
 
+Each event batch binds its terminal digest to that Worker's seal, the exact
+commit fingerprint and its stage receipts. Across pages the reader checks the
+enrolled physical source, contiguous ranges, the previous data event and the
+direction of base version changes. A retained v2 interval can precede a v3
+interval. Reusing one batch's terminal digest for another batch is invalid.
+
 Snapshot verification checks both directions of the execution index, every
 predecessor and the current tip. A progress row alone cannot restore history.
 
@@ -104,6 +110,12 @@ and again at publication. Once a checkpoint records a table UUID, the
 scheduler and Worker reject a different UUID even if the name matches.
 After a lost terminal response the Coordinator reads back the original
 event and receipt before it can release the execution slot.
+If that lookup is also unavailable, each discovery cycle checks at most one
+pending terminal against its original query, event ID, time, acceptance and
+audit evidence. It checks the execution owner before and after the lookup.
+Only the same grant or its renewal can be released. The execution store
+resolves a lost release response. A new process relies on durable Meta
+evidence and cannot infer successful completion from an advanced offset.
 
 The write journal retains the joined Worker receipt together with its
 original source transcript. If publication is uncertain, the Coordinator

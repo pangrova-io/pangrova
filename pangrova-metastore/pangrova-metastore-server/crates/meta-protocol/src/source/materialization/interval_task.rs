@@ -79,7 +79,7 @@ pub fn interval_window_digests(id:&[u8])->Result<Option<(Hash,Hash,Hash)>,CodecE
 }
 pub fn original_materialization_window(id:&[u8])->Result<Option<usize>,CodecError>{
     if interval_window_digests(id)?.is_some(){Ok(Some(2))}
-    else if dependency_window_digests(id)?.is_some(){Ok(Some(1))}
+    else if let Some((empty,..))=dependency_window_digests(id)?{Ok(Some(if empty{0}else{1}))}
     else if let Some((empty,..))=full_window_digests(id)? {Ok(Some(if empty{0}else{1}))}else{Ok(None)}
 }
 pub fn interval_task_roster(seal:Hash,raw:&[u8])->Result<Vec<u8>,CodecError>{
@@ -132,7 +132,7 @@ mod tests{
     use super::*;
     #[test]fn own_window_and_signature_never_alias_dependency(){
         let binding=interval_writer_binding([1;32],[2;32],[3;32],8,7).unwrap();
-        assert_ne!(binding,dependency_writer_binding([1;32],[2;32],[3;32],8,7).unwrap());
+        assert_ne!(binding,dependency_writer_binding(false,[1;32],[2;32],[3;32],8,7).unwrap());
         let raw=b"\xffMIVoriginal";let signature=Sha256::digest(raw).into();
         let id=interval_window_id([4;32],binding,signature).unwrap();
         assert_eq!(original_materialization_window(&id).unwrap(),Some(2));

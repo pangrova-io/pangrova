@@ -193,6 +193,7 @@ fn only_original_frames_can_initiate_registration() {
         original_deadline: DEADLINE,
         archive_evidence: None,
         expected_digest: None,
+        status_only: false,
     };
     dedicated.require_registration_inputs().unwrap();
 }

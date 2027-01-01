@@ -285,6 +285,7 @@ pub(super) async fn create_bindings(
                         .resolve_source_authority(wire::ResolveSourceAuthorityRequest {
                             original: Some(request),
                             status_deadline: Some(wire_time(deadline)),
+                            ..Default::default()
                         })
                         .await
                         .unwrap()

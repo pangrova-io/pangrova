@@ -400,6 +400,7 @@ impl RunningGroup {
             original_deadline: deadline.absolute_deadline(),
             archive_evidence,
             expected_digest: None,
+            status_only: false,
         };
         self.submit_source_mutation(mutation, certificate, deadline, clock)
             .await
@@ -420,6 +421,7 @@ impl RunningGroup {
             original_deadline: deadline.absolute_deadline(),
             archive_evidence,
             expected_digest: None,
+            status_only: false,
         };
         self.submit_source_mutation(mutation, certificate, deadline, clock)
             .await
@@ -440,6 +442,7 @@ impl RunningGroup {
             original_deadline: deadline.absolute_deadline(),
             archive_evidence,
             expected_digest: None,
+            status_only: false,
         };
         self.submit_source_mutation(mutation, certificate, deadline, clock)
             .await
@@ -460,18 +463,20 @@ impl RunningGroup {
             original_deadline: deadline.absolute_deadline(),
             archive_evidence,
             expected_digest: None,
+            status_only: false,
         };
         self.submit_source_mutation(mutation, certificate, deadline, clock)
             .await
     }
 
-    async fn submit_source_mutation(
+    async fn prepare_source(
         &self,
         mutation: SourceMutation,
         certificate: [u8; 32],
         deadline: ReadDeadline,
         mut clock: Arc<dyn TrustedReadClock>,
-    ) -> SourceResult<TypedResponse> {
+    ) -> SourceResult<SourceAuthorityPrepared> {
+        let status_only = mutation.status_only();
         let (prepared, publication) = authority::prepare(
             &self.raft,
             mutation,
@@ -487,12 +492,15 @@ impl RunningGroup {
                 actor,
                 activation_version,
             } => {
-                let limit =
-                    publication.continuation_until(clock.as_ref(), original.absolute_deadline)?;
+                let limit = if status_only {
+                    publication.continuation(clock.as_ref())?
+                } else {
+                    publication.continuation_until(clock.as_ref(), original.absolute_deadline)?
+                };
                 let (bounded, accumulated, evidence) = self
                     .cold_source_authority_original(
                         &original,
-                        false,
+                        status_only,
                         certificate,
                         limit,
                         clock,
@@ -508,6 +516,7 @@ impl RunningGroup {
                         archive_evidence: evidence,
                         original_deadline: original.absolute_deadline,
                         expected_digest: Some(original.intent_sha256),
+                        status_only,
                     },
                     None => {
                         original.archive_evidence = evidence;
@@ -525,6 +534,57 @@ impl RunningGroup {
             }
             other => (other, publication),
         };
+        Ok((prepared, publication, clock))
+    }
+
+    /// Rebuild only the exact issued or released task on its original transport.
+    /// This entry point does not submit commands, even for a proven absent operation.
+    pub async fn resolve_original_source_task(
+        &self,
+        route: MetaScopeRoute,
+        request: meta_protocol::source::task::OriginalTaskEvidence,
+        original_deadline: meta_protocol::command::InstantValue,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> SourceResult<(SourceAuthorityStatus, [u8; 32])> {
+        use meta_protocol::source::task::OriginalTaskEvidence;
+        if !matches!(&request, OriginalTaskEvidence::Issued(_) | OriginalTaskEvidence::Finished(_)) {
+            return Err(ReadFailure::PermissionDenied);
+        }
+        let lookup = SourceMutation::Register {
+            route,
+            request,
+            original_deadline,
+            archive_evidence: None,
+            expected_digest: None,
+            status_only: true,
+        };
+        let (prepared, publication, clock) = self.prepare_source(lookup, certificate, deadline, clock).await?;
+        let result = match prepared {
+            SourceAuthorityPrepared::Known(receipt) => {
+                let digest = receipt.intent_sha256;
+                (SourceAuthorityStatus::Receipt(receipt), digest)
+            }
+            SourceAuthorityPrepared::Missing { applied, observed, intent_sha256 } => {
+                (SourceAuthorityStatus::KnownMissing { applied, observed }, intent_sha256)
+            }
+            _ => return Err(ReadFailure::Unavailable),
+        };
+        Ok((result, publication, clock))
+    }
+
+    async fn submit_source_mutation(
+        &self,
+        mutation: SourceMutation,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> SourceResult<TypedResponse> {
+        if mutation.status_only() {
+            return Err(ReadFailure::PermissionDenied);
+        }
+        let (prepared, publication, clock) = self.prepare_source(mutation, certificate, deadline, clock).await?;
         let reply = match prepared {
             SourceAuthorityPrepared::Known(receipt) => TypedResponse::SourceAuthority(receipt),
             SourceAuthorityPrepared::New(command) => {
@@ -536,7 +596,9 @@ impl RunningGroup {
                 )
                 .await?
             }
-            SourceAuthorityPrepared::Cold { .. } => return Err(ReadFailure::Unavailable),
+            SourceAuthorityPrepared::Cold { .. } | SourceAuthorityPrepared::Missing { .. } => {
+                return Err(ReadFailure::Unavailable);
+            }
         };
         Ok((reply, publication, clock))
     }

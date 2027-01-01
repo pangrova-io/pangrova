@@ -202,10 +202,10 @@ impl PrivateNativeTerminal{
         if let Some(d)=self.retained_interval_sha256{nonzero(&d)?;}
         let (at,root,slot)=self.window()?;
         let q=&request.original;let id=&root.identity;
-        let (source,writer)=if let Some((source,writer,_))=m::dependency_window_digests(&id.window_id)?{
+        let (source,writer)=if let Some((empty,source,writer,_))=m::dependency_window_digests(&id.window_id)?{
             if self.retained_interval_sha256.is_some()||self.original_read_revision<=self.original_publication_cut
                 ||self.original_read_revision>=request.freeze_revision
-                ||writer!=m::dependency_writer_binding(q.reservation,q.output_binding_sha256,q.authorization_receipt_sha256,
+                ||writer!=m::dependency_writer_binding(empty,q.reservation,q.output_binding_sha256,q.authorization_receipt_sha256,
                     self.original_read_revision,self.original_publication_cut)?{return Err(CodecError::Inconsistent)}
             (source,writer)
         }else if let Some((source,writer,_))=m::interval_window_digests(&id.window_id)?{
@@ -263,10 +263,10 @@ impl PrivateNativeTerminal{
         }
         let (_,root,_)=self.window()?;let id=&root.identity.window_id;let q=&request.original;
         if let Some(dependency)=&r.dependency{
-            let Some((source,writer,_))=m::dependency_window_digests(id)? else{return Err(CodecError::Inconsistent)};
+            let Some((empty,source,writer,_))=m::dependency_window_digests(id)? else{return Err(CodecError::Inconsistent)};
             if preparation.is_some()||r.interval.is_some()||self.retained_interval_sha256.is_some()
                 ||target.logical.is_none()||source!=dependency.reader_intent_sha256
-                ||writer!=m::dependency_writer_binding(q.reservation,q.output_binding_sha256,q.authorization_receipt_sha256,
+                ||writer!=m::dependency_writer_binding(empty,q.reservation,q.output_binding_sha256,q.authorization_receipt_sha256,
                     self.original_read_revision,self.original_publication_cut)?{
                 return Err(CodecError::Inconsistent)
             }

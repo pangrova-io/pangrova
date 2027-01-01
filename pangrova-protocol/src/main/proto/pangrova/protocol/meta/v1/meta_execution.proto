@@ -155,6 +155,8 @@ message WorkerExecutionAuthorityObservation {
   // True only for closing a committed compaction assignment. Mutually exclusive
   // with task approvals. An exit observation never authorizes execution.
   optional bool compaction_seal_only = 45;
+  // Authenticated Iceberg files for a single Shuffle input. Excludes materialization_native_input.
+  bytes shuffle_iceberg_native_input = 46;
 }
 
 message ReadWorkerExecutionAuthorityResponse {

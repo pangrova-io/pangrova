@@ -6,6 +6,9 @@ import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataR
 import java.io.*;
 import java.util.*;
 
+import static org.pangrova.metastore.client.MaterializationInputCodec.frame;
+import static org.pangrova.metastore.client.MaterializationInputCodec.text;
+
 /** Decode the same applied original source policy selected by Meta for MAE only. */
 @Internal
 public record MaterializationEmptyEvidence(UUID uuid,String root,MetadataReceipt metadata,
@@ -20,7 +23,7 @@ public record MaterializationEmptyEvidence(UUID uuid,String root,MetadataReceipt
             if (!Arrays.equals(in.readNBytes(4),new byte[]{'M','E','S','1'})) throw denied();
             var uuid=new UUID(in.readLong(),in.readLong());
             String root=text(in,4096),uri=text(in,4096);
-            var exact=ImmutableRootRefCodec.decodeObject(frame(in,16*1024),1024*1024);
+            var exact=ImmutableRootRefCodec.decodeObject(frame(in,16*1024).toByteArray(),1024*1024);
             var head=ByteString.copyFrom(in.readNBytes(32));
             var proof=ByteString.copyFrom(in.readNBytes(32));
             int n=in.readUnsignedShort();
@@ -37,14 +40,6 @@ public record MaterializationEmptyEvidence(UUID uuid,String root,MetadataReceipt
             return new MaterializationEmptyEvidence(uuid,root,new MetadataReceipt(uri,exact.revision(),exact.contentSha256()),
                     head,proof,fields);
         }
-    }
-    private static byte[] frame(DataInputStream in,int max)throws IOException{
-        int n=in.readInt();if(n<=0 || n>max)throw denied();
-        byte[] value=in.readNBytes(n);if(value.length!=n)throw denied();return value;
-    }
-    private static String text(DataInputStream in,int max)throws IOException{
-        var raw=ByteString.copyFrom(frame(in,max));if(!raw.isValidUtf8()||raw.toStringUtf8().isBlank())throw denied();
-        return raw.toStringUtf8();
     }
     private static IOException denied(){return new IOException("Invalid original empty Iceberg declaration");}
 }

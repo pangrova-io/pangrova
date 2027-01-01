@@ -66,7 +66,12 @@ final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMet
         if (task.getDeadlineEpochMs() <= 0) {
             throw new IllegalStateException("Meta original source task selection requires an exact task deadline");
         }
-        runtime.requireLive();
+        var deadline = Instant.ofEpochMilli(task.getDeadlineEpochMs());
+        if (!deadline.isAfter(Instant.now())) {
+            throw new IllegalStateException("Meta original source task selection deadline already expired");
+        }
+        MetaCallDeadline workflow = MetaCallDeadline.start(deadline, MAX_CALL_BUDGET);
+        runtime.requireConfirmedReady(workflow);
         long authorityEpoch = runtime.executionAuthorityEpoch();
         var processFence = runtime.currentProcessFence();
         var identity = processFence.getIdentity();
@@ -103,12 +108,6 @@ final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMet
         }
         var arena = runtime.sourceRoute();
         var sourceClient = runtime.sourcePublicationAuthority();
-        var deadline = Instant.ofEpochMilli(task.getDeadlineEpochMs());
-        Instant now = Instant.now();
-        if (!deadline.isAfter(now)) {
-            throw new IllegalStateException("Meta original source task selection deadline already expired");
-        }
-        MetaCallDeadline workflow = MetaCallDeadline.start(deadline, MAX_CALL_BUDGET);
         var selection = OriginalSourceTaskSelection.resolve(exactRequest, writeTracker, taskTracker);
         byte[] taskBytes = canonicalBytes(task);
         byte[] sealBytes = canonicalBytes(canonicalSeal);
@@ -121,8 +120,7 @@ final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMet
             throw new IllegalStateException("Invalid original source task registration inputs", invalid);
         }
         Runnable live = () -> {
-            runtime.requireLive();
-            workflow.requireLive();
+            runtime.requireConfirmedReady(workflow);
             if (!runtime.sourceRoute().equals(arena)
                     || runtime.executionAuthorityEpoch() != authorityEpoch
                     || !runtime.currentProcessFence().getIdentity().equals(identity)) {

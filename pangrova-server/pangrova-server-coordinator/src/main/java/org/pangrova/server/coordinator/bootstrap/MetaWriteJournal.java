@@ -13,6 +13,7 @@ import org.pangrova.coordinator.query.task.ManagedWriteJournal;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.WriteFields;
+import org.pangrova.metastore.client.QueryJournalWrite;
 import org.pangrova.metastore.client.WriteQualityRules;
 import org.pangrova.persistence.query.api.commit.CdcPreparedExecution;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
@@ -286,6 +287,19 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                 throw new SecurityException("Foreign realtime proposal");
             }
             recordCandidate(proposal, deadline, workflow);
+        }
+
+        /** A newer stream position alone is never proof that this Worker cohort committed. */
+        Optional<QueryJournalWrite> committedEvent(Instant deadline, MetaCallDeadline workflow) {
+            if (!entered.get() || !originalStarted.get() || committed || stream.isEmpty()
+                    || !permit().original().commitFingerprint().equals(redo.commitFingerprint())) {
+                throw new IllegalStateException("No pending original event checkpoint");
+            }
+            try {
+                return journal.resolveWrite(permit().original(), deadline, workflow);
+            } catch (IOException failure) {
+                throw new java.io.UncheckedIOException("Cannot read original event checkpoint", failure);
+            }
         }
 
         void genesisCandidate(ManagedInsertAuthority.BlobExtentApproval approved, EncodedIntent proposal,

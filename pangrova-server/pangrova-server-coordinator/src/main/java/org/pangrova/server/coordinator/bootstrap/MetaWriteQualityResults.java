@@ -60,11 +60,12 @@ record MetaWriteQualityResults(WriteQualityRules.Original original, WriteQuality
         boolean blocked = false;
         int remaining = QualityMeasurementPayload.MAX_BYTES;
         for (var rule : rules) {
+            var read = runner.forWrite(original.owner().anchor(), session,
+                    session instanceof MetaRetainedFileAdmission file ? file.foregroundProof()
+                            : ((SqlSessionAdmission) session).foregroundProof().orElseThrow(), rule,
+                    roster.revision(), request -> current.get(), original.commitFingerprint());
             var committed = ManualQualityMeasurement.execute(execution, rule.executionIdentity(), roster.revision(),
-                    List.of(rule), selected -> runner.forWrite(original.owner().anchor(), session,
-                            session instanceof MetaRetainedFileAdmission file ? file.foregroundProof()
-                                    : ((SqlSessionAdmission) session).foregroundProof().orElseThrow(), selected,
-                            roster.revision(), request -> current.get(), original.commitFingerprint()));
+                    List.of(rule), selected -> read);
             var bytes = committed.bytes();
             if (bytes.length > remaining) throw new IOException("Write quality measurements exceed byte budget");
             remaining -= bytes.length;
@@ -81,6 +82,16 @@ record MetaWriteQualityResults(WriteQualityRules.Original original, WriteQuality
                     && (measured.measurement()==null || !measured.measurement().includesAppend())) {
                 // A passing committed snapshot alone cannot authorize new unmeasured native rows.
                 throw new SecurityException("Original native INSERT candidate quality was not measured");
+            }
+            if (result.passed() && measured.failedRows() > 0) {
+                if (!measured.measurement().includesAppend() || measured.totalRows() <= result.totalRows()
+                        || measured.failedRows() > measured.totalRows() - result.totalRows()) {
+                    throw new SecurityException("Write quality failures do not belong to the measured append");
+                }
+                var sourceKind = result.measurement().sources().values().iterator().next().connectorId();
+                if ("lance".equalsIgnoreCase(sourceKind) || "paimon".equalsIgnoreCase(sourceKind)) {
+                    read.confirmCleanBase();
+                }
             }
             blocked |= rule.severity() == Severity.ERROR && !measured.passed();
             rows.add(new Row(bytes, measured.measurement().includesAppend(),

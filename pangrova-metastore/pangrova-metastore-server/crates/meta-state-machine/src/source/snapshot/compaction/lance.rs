@@ -18,6 +18,53 @@ use meta_protocol::{
 };
 
 impl SourceSnapshotContext<'_, '_> {
+    pub(super) fn check_lance_exit(
+        &mut self,
+        revision: u64,
+        run: &maintenance::Run,
+        root: &meta_protocol::source::compaction::objects::Ledger,
+    ) -> io::Result<()> {
+        let id = &root.id;
+        let g = self.generation;
+        let success = run.terminal.as_ref().is_some_and(|t| t.state == 1);
+        for role in [1u8, 2] {
+            let raw =
+                self.optional_record(lance::part_key(g, id, u32::from(role)).map_err(err)?)?;
+            let issue = if let Some(original) = raw {
+                if original.revision >= revision {
+                    return Err(err("late Lance finalization"));
+                }
+                let SourceRelativeValue::Source(SourceCell::CompactionPage(cell)) = original.value
+                else {
+                    return Err(err("invalid Lance role"));
+                };
+                let Cell::Lance(part) = *cell else {
+                    return Err(err("invalid Lance assignment"));
+                };
+                match (role, part.value) {
+                    (1, Value::Producer(v)) | (2, Value::Observer(v)) => Some(v),
+                    _ => return Err(err("foreign Lance assignment")),
+                }
+            } else {
+                None
+            };
+            if !crate::source::apply::compaction::lance::custody::safe_to_finish(
+                (g, revision),
+                run,
+                root,
+                role,
+                issue.as_deref(),
+                success,
+                |k| self.optional_raw(&k),
+            )? {
+                return Err(err(
+                    "Lance maintenance terminated before the original Worker exited",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn lance_part(&mut self, id: &PageId, role: u32) -> io::Result<(u64, Value)> {
         let (at, Cell::Lance(part)) =
             self.compaction_record(lance::part_key(self.generation, id, role).map_err(err)?)?

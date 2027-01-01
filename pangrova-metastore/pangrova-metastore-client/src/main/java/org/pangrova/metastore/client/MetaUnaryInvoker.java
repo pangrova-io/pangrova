@@ -31,7 +31,7 @@ final class MetaUnaryInvoker {
         if (request.getSerializedSize() > maxRequestBytes) {
             throw new IllegalArgumentException("Meta request exceeds method bound");
         }
-        return dispatch(channel, method, request, workflow, onDispatch);
+        return dispatch(channel, method, request, workflow, onDispatch, false);
     }
 
     /** One dispatch with a fresh bounded deadline and validated response. */
@@ -51,13 +51,24 @@ final class MetaUnaryInvoker {
     static <Q extends Message, S extends Message> S invoke(Channel channel, MethodDescriptor<Q, S> method,
             Q request, MetaCallDeadline workflow, Runnable onDispatch, String invalidDescription,
             Consumer<S> validation) {
-        S response = dispatch(channel, method, request, workflow, onDispatch);
+        S response = dispatch(channel, method, request, workflow, onDispatch, false);
         return validate(response, workflow, invalidDescription, validation);
     }
 
+    /** Keep the same authority and monotonic budget for the read-only lookup after a lost mutation reply. */
+    static <Q extends Message, S extends Message> S submitBeforeLookup(Channel channel, MethodDescriptor<Q, S> method,
+            Q request, int maxRequestBytes, MetaCallDeadline workflow) {
+        if (request.getSerializedSize() > maxRequestBytes) {
+            throw new IllegalArgumentException("Meta request exceeds method bound");
+        }
+        return dispatch(channel, method, request, workflow, () -> {}, true);
+    }
+
     private static <Q extends Message, S extends Message> S dispatch(Channel channel, MethodDescriptor<Q, S> method,
-            Q request, MetaCallDeadline workflow, Runnable onDispatch) {
-        var options = CallOptions.DEFAULT.withDeadlineAfter(workflow.remainingNanos(), TimeUnit.NANOSECONDS);
+            Q request, MetaCallDeadline workflow, Runnable onDispatch, boolean reserveLookup) {
+        long nanos = workflow.remainingNanos();
+        if (reserveLookup) nanos -= Math.min(TimeUnit.SECONDS.toNanos(2), nanos / 3);
+        var options = CallOptions.DEFAULT.withDeadlineAfter(nanos, TimeUnit.NANOSECONDS);
         if (Thread.currentThread().isInterrupted()) {
             throw Status.CANCELLED.withDescription("Interrupted before Meta dispatch").asRuntimeException();
         }

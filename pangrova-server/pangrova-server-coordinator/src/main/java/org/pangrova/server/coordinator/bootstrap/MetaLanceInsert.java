@@ -455,19 +455,25 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
         return issued.lease();
     }
 
-    static void bindRejectedOrdinary(CoordinatorMetaRuntime runtime,ManagedInsertAuthority.LanceApproval approval,
+    long electedInputRows(org.pangrova.persistence.query.api.commit.WriteCommitEntry entry) {
+        requireCurrent();
+        return sourceElection.qualityRows(target.table(), source, entry);
+    }
+
+    static void bindRejectedWrite(CoordinatorMetaRuntime runtime,ManagedInsertAuthority.LanceApproval approval,
             org.pangrova.query.lifecycle.QueryStateMachine state,org.pangrova.metastore.client.WriteQualityRules.Original original,
             org.pangrova.persistence.query.api.commit.WriteCommitEntry entry,
             java.util.function.Supplier<org.pangrova.execution.api.ownership.ExecutionAnchor> grant,
             java.util.function.Supplier<Access> current) {
         var lease=accepted(approval);
-        if(!(approval instanceof Foreground) || lease.blobGenesis || lease.parent.blobParent().isPresent())
-            throw new SecurityException("Rejected ordinary writer cannot borrow a retained Blob cleanup");
+        boolean blob = approval instanceof Genesis || approval instanceof ExtentAppend;
+        if ((!blob && !(approval instanceof Foreground)) || blob != (lease.blobGenesis || lease.parent.blobParent().isPresent())) {
+            throw new SecurityException("Rejected writer differs from its original Lance allocation");
+        }
         var owner=original.owner().anchor();
         if(!owner.equals(state.journalGrant()) || !owner.executionId().equals(entry.queryId())
                 || !entry.commitFingerprint().equals(original.commitFingerprint()) || !entry.authorizationReceipt().equals(approval.receipt())
                 || !stableId(approval).equals(original.scope().tableUuid()))throw new SecurityException("Rejected Lance winner changed");
-        var verified=MetaLanceWinners.require(runtime,approval,entry);
         var access=current.get();var descriptor=approval.catalog().getDescriptor();
         var deployment=new org.pangrova.connector.api.metadata.SourceCatalogDeployment(descriptor.name(),descriptor.incarnationId(),descriptor.revision());
         var storage=new org.pangrova.coordinator.metadata.OrdinaryPublicationStorage(lease.target.authority().secrets());
@@ -476,7 +482,26 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
             if(!MetaExecutionGrants.sameOrRenewed(owner,active) || !active.expiresAt().isAfter(java.time.Instant.now()))
                 throw new SecurityException("Original rejected Lance writer lost its live retirement owner");
         };
-        state.bindRejectedWriteCleanup(owner,()->{
+        if (blob) {
+            var elected = lease.sourceElection.reject(lease.target.table(), lease.source, entry);
+            var fragments = new java.util.LinkedHashMap<TaskRequest, ByteString>();
+            for (var task : elected) {
+                var winner = lease.winners.get(task.getAttempt().getTaskId());
+                if (winner == null || !winner.task().equals(task) || fragments.put(task, winner.fragment()) != null) {
+                    throw new SecurityException("Changed rejected Blob winner");
+                }
+            }
+            if (fragments.size() != lease.winnerCount() || fragments.size() != entry.fragments().size()
+                    || !new java.util.HashSet<>(fragments.values()).equals(entry.fragments().stream()
+                            .map(ByteString::copyFrom).collect(java.util.stream.Collectors.toSet()))) {
+                throw new SecurityException("Incomplete rejected Blob roster");
+            }
+            var cleanup = storage.rejectedArrowInputs(descriptor, lease.source, fragments, terminalOwner);
+            state.bindRejectedWriteCleanup(state.journalGrant(), cleanup);
+            return;
+        }
+        var verified=MetaLanceWinners.require(runtime,approval,entry);
+        state.bindRejectedWriteCleanup(state.journalGrant(),()->{
             try{storage.reclaimRejectedOrdinary(descriptor,verified.publication(),deployment,terminalOwner);}
             catch(java.io.IOException failure){throw new java.io.UncheckedIOException("Original rejected Lance retirement is unconfirmed",failure);}
         });

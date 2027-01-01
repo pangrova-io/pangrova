@@ -11,7 +11,6 @@ import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
-import org.pangrova.parser.api.ast.statement.DescribeTableStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.query.dispatch.StatementExecutionContext;
@@ -82,8 +81,7 @@ record MetaPaimonTables(CoordinatorMetaCatalogAuthority authority, MetaCatalogDe
         if (statement instanceof AlterTableStatement.AddColumn) {
             return access.canManage(ManagedDdl.ALTER, catalog, schema);
         }
-        return statement instanceof DescribeTableStatement && access.canAccessSchema(catalog, schema)
-                && access.canShowColumns(catalog, schema, target.table());
+        return false;
     }
 
     Map<String, String> resolved(Selection selection) {

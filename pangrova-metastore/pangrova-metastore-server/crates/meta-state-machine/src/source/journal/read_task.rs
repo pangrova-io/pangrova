@@ -30,6 +30,7 @@ pub struct ReadTaskApproval {
     pub generation: Option<(String, u16, String)>,
     /// Signed stage/partition coordinates, receiver port and exchange-only purpose.
     pub remote_shuffle: Option<([u8; 8], u16, bool)>,
+    pub shuffle_native: bool,
     pub realtime_event: Option<i64>,
     pub iceberg_cdc: bool,
     pub native_ann: Option<meta_protocol::source::generation::ann_task::Task>,
@@ -123,6 +124,11 @@ impl ReadTaskApproval {
         intent: &WorkerExecutionProofIntent,
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
+        if self.shuffle_native && (self.remote_shuffle.is_none() || self.iceberg.is_none()
+            || self.materialization_native || self.materialization.is_some() || self.materialization_full.is_some()
+            || self.materialization_empty.is_some() || self.materialization_reader.is_some()) {
+            return false;
+        }
         if let Some(p)=&self.lance_quality{
             let i=&p.intent;
             if p.canonical().is_err() || i.actor.tenant!=self.tenant || i.actor.principal!=self.principal
@@ -548,7 +554,7 @@ pub fn read_accepted_task_authority(
         return Ok(Some(SelectedWorkerExecutionProof{
             original_frame_policy:None,write_head:None,ordinary_scalar_input:None,
             lance_quality_input:None,protected_lance_input:None,materialization_reader:None,
-            materialization_empty_declaration:None,materialization_native_input:None,
+            materialization_empty_declaration:None,materialization_native_input:None, shuffle_iceberg_native_input:None,
             expires_at,task_revision,worker_enrollment_revision:transport.enrollment_revision,
             worker_registration_revision:worker.registration_revision,execution_route:execution,
             worker_fence:worker.fence,
@@ -683,7 +689,7 @@ pub fn read_accepted_task_authority(
             ordinary_scalar_input:None,protected_lance_input:None,lance_quality_input:None,
             materialization_reader: None,
             materialization_empty_declaration:None,
-            materialization_native_input:None,
+            materialization_native_input:None, shuffle_iceberg_native_input:None,
             expires_at,
             task_revision: dispatch.revision,
             worker_enrollment_revision: transport.enrollment_revision,
@@ -1031,6 +1037,7 @@ pub fn read_accepted_task_authority(
         }
     }
     let mut materialization_native_input=None;
+    let mut shuffle_iceberg_native_input = None;
     if let Some(input) = &approval.iceberg {
         let Some((until, head, native_input)) = iceberg::authorized(
             &mut selected,
@@ -1048,9 +1055,17 @@ pub fn read_accepted_task_authority(
         };
         expires_at = expires_at.min(until);
         write_head = head;
-        materialization_native_input=native_input;
+        if approval.shuffle_native {
+            if approval.remote_shuffle.is_none() || write_head.is_some() { return Ok(None); }
+            shuffle_iceberg_native_input = native_input;
+        } else {
+            materialization_native_input=native_input;
+        }
     }
-    if materialization_native_input.is_some()!=approval.materialization_native{return Ok(None);}
+    if materialization_native_input.is_some()!=approval.materialization_native
+        || shuffle_iceberg_native_input.is_some() != approval.shuffle_native {
+        return Ok(None);
+    }
     let mut materialization_empty_declaration=None;
     if let Some(empty)=&approval.materialization_empty {
         let Some((until,head,evidence))=crate::source::apply::refresh::empty_task_authority(
@@ -1073,6 +1088,7 @@ pub fn read_accepted_task_authority(
         materialization_reader,
         materialization_empty_declaration,
         materialization_native_input,
+        shuffle_iceberg_native_input,
         expires_at,
         task_revision: dispatch.revision,
         worker_enrollment_revision: transport.enrollment_revision,

@@ -954,6 +954,13 @@ publication and the original foreground authorization. The policy compiler
 checks the selected field in that version. A single row uses one original
 task with partition and attempt zero. The Worker, observation and commit
 each verify the holder and input digest against the original admission.
+The write quality gate uses the confirmed original Arrow election to count
+new rows. Missing measurements cannot authorize a gated write. After a
+confirmed rejection, a failed terminal journal entry and joined task exits
+permit retirement of only the elected attempt's Arrow segments. Each
+segment retains its version and checksum. An uncertain delete is followed
+only by observation of that exact version. Neither the source FILE nor
+the previous Blob snapshot belongs to this cleanup.
 
 A private retained FILE window uses the Stage journal independently of SQL
 output tasks. The issuance contains the original task seal, Worker process,

@@ -1761,6 +1761,16 @@ impl QueryJournalRecord {
         clock: InstantValue,
         applied: PersistedLogId,
     ) -> Result<Self, CodecError> {
+        let Self::Accepted { value, terminal_transfer: Some(t), .. } = self else {
+            return Err(CodecError::Inconsistent);
+        };
+        t.draft.require_current(value, policy, current, route, clock)?;
+        self.publish_verified_terminal(policy, applied)
+    }
+
+    fn publish_verified_terminal(
+        &self, policy: &QueryJournalProviderPolicy, applied: PersistedLogId,
+    ) -> Result<Self, CodecError> {
         let Self::Accepted {
             value,
             accepted_transfer,
@@ -1772,8 +1782,6 @@ impl QueryJournalRecord {
         else {
             return Err(CodecError::Inconsistent);
         };
-        t.draft
-            .require_current(value, policy, current, route, clock)?;
         let exact = t.transfer.verified()?;
         policy.require_revision(
             &t.draft.owner.execution_id,

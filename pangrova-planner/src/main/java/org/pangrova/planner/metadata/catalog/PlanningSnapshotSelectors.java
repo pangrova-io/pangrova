@@ -131,6 +131,17 @@ public final class PlanningSnapshotSelectors {
         return identity;
     }
 
+    /** A retained FILE policy selection must be the sole original source on this query. */
+    public static Optional<ConnectorReadSelection> retainedFile(ConnectorSession session, QualifiedTableName name) {
+        var exact = exactSelections(session);
+        if (exact.size() != 1 || !exact.containsKey(name) || history(session).isPresent()
+                || !metadataOnlyDeployments(session).isEmpty()) return Optional.empty();
+        var selected = exact.get(name);
+        return selected.handle() instanceof org.pangrova.connector.api.metadata.SelectedTableRead.RetainedFilePin pin
+                && session.getQueryAuthority().filter(owner -> owner.queryId().equals(pin.queryId())).isPresent()
+                ? Optional.of(selected) : Optional.empty();
+    }
+
     static Map<QualifiedTableName, ConnectorReadSelection> exactSelections(ConnectorSession session) {
         return session instanceof SelectedSession selected ? selected.exactSelections() : Map.of();
     }

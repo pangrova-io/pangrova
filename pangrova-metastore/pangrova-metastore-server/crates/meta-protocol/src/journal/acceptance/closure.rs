@@ -71,3 +71,54 @@ impl ScheduledQualityClosure {
         })
     }
 }
+
+impl QueryJournalRecord {
+    /// Complete only the terminal already verified by the original CDC publisher.
+    /// The successor cannot change the event, admit work, or mint an object receipt.
+    pub fn recover_verified_cdc(
+        &self,
+        policy: &QueryJournalProviderPolicy,
+        admission: &OriginalQueryAdmission,
+        receipt: &VerifiedWriteCommit,
+        proof: &ScheduledQualityClosure,
+    ) -> Result<Self, CodecError> {
+        let Self::Accepted {
+            value,
+            write_commit: Some(link),
+            terminal_transfer: Some(t),
+            terminal_proof: None,
+            ..
+        } = self
+        else {
+            return Err(CodecError::Inconsistent);
+        };
+        let QueryOrigin::ScheduledCdc(run) = admission.origin else {
+            return Err(CodecError::Kind);
+        };
+        self.require_original_admission(admission)?;
+        let verified = t
+            .transfer
+            .cuts
+            .verified_cut()
+            .ok_or(CodecError::Inconsistent)?;
+        proof.append(&mut Vec::new(), verified, proof.applied.index)?;
+        if run.term != proof.original_epoch
+            || value.terminal.is_some()
+            || value.assignment_statement_sha256.is_some()
+            || receipt.operation_id != link.operation()
+            || receipt.intent_sha256 != link.digest()?
+            || receipt.committed_at != link.committed_at
+            || receipt.acceptance_sha256 != value.accepted.acceptance_sha256
+            || link.committed_at.index >= t.transfer.reserved_at.index
+            || !link.committed_at.at_or_before(t.transfer.reserved_at)
+            || t.draft.owner != value.original_owner
+            || t.draft.state != TerminalQueryState::Finished
+            || t.draft.timestamp_ms < value.accepted.timestamp_ms
+            || t.draft.timestamp_ms > event_millis(proof.anchor_expiry)?
+            || t.draft.event_id == value.accepted.event_id
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        self.publish_verified_terminal(policy, proof.applied)
+    }
+}

@@ -1846,6 +1846,7 @@ file {
     field { name: "generation_approval_sha256" number: 44 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "generationApprovalSha256" }
     field { name: "protected_lance_input" number: 37 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "protectedLanceInput" }
     field { name: "compaction_seal_only" number: 45 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 5 json_name: "compactionSealOnly" proto3_optional: true }
+    field { name: "shuffle_iceberg_native_input" number: 46 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "shuffleIcebergNativeInput" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }
@@ -3598,6 +3599,8 @@ file {
     name: "ResolveSourceAuthorityRequest"
     field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityMutationRequest" json_name: "original" }
     field { name: "status_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "statusDeadline" }
+    field { name: "registration" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest" json_name: "registration" }
+    field { name: "finish" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FinishOriginalSourceTaskRequest" json_name: "finish" }
   }
   message_type {
     name: "SourceAuthorityMissing"

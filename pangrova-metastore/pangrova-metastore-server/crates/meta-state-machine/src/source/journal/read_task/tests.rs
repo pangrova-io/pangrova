@@ -118,6 +118,7 @@ fn accepted_read() -> (ReadTaskApproval, QueryJournalAcceptance) {
         iceberg_cdc: false,
         indexed:None,
         remote_shuffle: None,
+        shuffle_native: false,
         lance_ordinary: None,
         materialization: None,
         quality: None,

@@ -157,7 +157,8 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                 .filter(reader::supports).orElseThrow();
         // The scalar planning RPC proves the original admission and exact historical manifest.
         // Never resolve through the target write lease, even when both tables share a catalog.
-        var decision = reader.ordinary.decision(access, source, version, catalog, owner, reader.acceptance(access, owner));
+        var acceptance = reader.acceptance(access, owner);
+        var decision = reader.ordinary.decision(access, source, version, catalog, owner, acceptance);
         if (!(decision instanceof org.pangrova.metastore.client.LanceScalarRead.Ordinary selected)
                 || selected.btree().isPresent() || selected.version() != version) {
             throw new SecurityException("Expected an untransformed original FILE version");
@@ -181,7 +182,9 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         });
         projection.requireCurrent(access.tenant(), List.of(catalog));
         access.requireLive();
-        return new RetainedFileSource(selection, snapshot);
+        var pin = new MetaRetainedFilePin(access, source, snapshot.deployment(), owner, reader, acceptance,
+                selected, field, selection);
+        return new RetainedFileSource(pin.binding(), snapshot, descriptor);
     }
 
     @Override

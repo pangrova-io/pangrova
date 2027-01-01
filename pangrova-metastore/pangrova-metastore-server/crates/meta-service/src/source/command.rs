@@ -148,23 +148,47 @@ pub(super) async fn resolve(
 ) -> Result<Response<wire::ResolveSourceAuthorityResponse>, Status> {
     use wire::resolve_source_authority_response::Result as R;
 
-    let w = request;
-    let absolute = time(required(
-        w.status_deadline,
-        "independent source status deadline",
-    )?)?;
-    let original = decode(required(w.original, "exact original source intent")?)?;
-    let operation_id = original.operation_id.clone();
-    let intent_sha256 = original.intent_sha256.to_vec();
+    use meta_protocol::source::task::OriginalTaskEvidence;
+    use prost::Message;
+    let absolute = time(required(request.status_deadline, "independent source status deadline")?)?;
+    let (ordinary, task) = match (request.original, request.registration, request.finish) {
+        (Some(value), None, None) => {
+            if value.encoded_len() > super::transport::SOURCE_REQUEST_BYTES {
+                return Err(Status::resource_exhausted("source authority status input bound"));
+            }
+            (Some(decode(value)?), None)
+        }
+        (None, Some(value), None) => {
+            let (route, end, original) = super::task::decode_registration(value)?;
+            let id = original.operation_id.clone();
+            (None, Some((route, end, id, OriginalTaskEvidence::Issued(original))))
+        }
+        (None, None, Some(value)) => {
+            let (route, end, original) = super::task::decode_finish(value)?;
+            let id = original.operation_id.clone();
+            (None, Some((route, end, id, OriginalTaskEvidence::Finished(original))))
+        }
+        _ => return Err(Status::invalid_argument("expected one exact original source operation")),
+    };
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
-        if let Err(reason) = original.intent.require_ordinary_authority() {
-            return Ok(R::Unavailable(rejected(reason)));
-        }
-        let (outcome, publication, clock) = service
-            .root
-            .resolve_source_authority(original, certificate, d, service.clock.clone())
-            .await?;
+        let (outcome, publication, clock, operation_id, intent_sha256) = if let Some(original) = ordinary {
+            if let Err(reason) = original.intent.require_ordinary_authority() {
+                return Ok(R::Unavailable(rejected(reason)));
+            }
+            let id = original.operation_id.clone();
+            let digest = original.intent_sha256;
+            let (status, publication, clock) = service.root.resolve_source_authority(
+                original, certificate, d, service.clock.clone(),
+            ).await?;
+            (status, publication, clock, id, digest.to_vec())
+        } else {
+            let (route, end, id, evidence) = task.ok_or(ReadFailure::PermissionDenied)?;
+            let ((status, digest), publication, clock) = service.root.resolve_original_source_task(
+                route, evidence, end, certificate, d, service.clock.clone(),
+            ).await?;
+            (status, publication, clock, id, digest.to_vec())
+        };
         let reply = match outcome {
             SourceAuthorityStatus::Receipt(r) => Ok(R::Receipt(receipt(r)?)),
             SourceAuthorityStatus::KnownMissing { applied, observed } => {

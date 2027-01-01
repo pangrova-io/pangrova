@@ -74,19 +74,30 @@ pub(super) fn authorized(
         return Ok(None);
     }
     let expires = expires_at.min(actual.valid_through);
-    if let Some(task) = &approval.materialization {
-        let native_input=if approval.materialization_native {
+    if approval.shuffle_native || approval.materialization.is_some() {
+        let native_input=if approval.materialization_native || approval.shuffle_native {
             use meta_protocol::managed::iceberg::IcebergInputProvenance;
             let IcebergInputProvenance::NativeMembershipEvidence{namespace,..}=&actual.provenance else{return Ok(None);};
             let Some(policy)=crate::source::apply::native_origin::current_for_table(selected,route,now,provider,&actual.table)? else{return Ok(None);};
             if policy.body.namespace(policy.original.clone()).map_err(err)?!=**namespace {return Ok(None);}
             // The current Native root is only returned to the original Worker.
             // Its actual provider archive and official SDK must prove that file.
-            Some(meta_protocol::source::materialization::native_input_evidence(input,&actual).map_err(err)?)
+            let Ok(proof) = meta_protocol::source::materialization::native_input_evidence(input, &actual) else {
+                return Ok(None);
+            };
+            Some(proof)
         } else {
             if !input.admits(&actual){return Ok(None);}
             None
         };
+        if approval.shuffle_native {
+            if approval.remote_shuffle.is_none() || approval.materialization.is_some() || insert
+                || approval.materialization_native || approval.quality.is_some() || selected.exhausted {
+                return Ok(None);
+            }
+            return Ok(Some((expires, None, native_input)));
+        }
+        let Some(task) = &approval.materialization else { return Ok(None); };
         let Some((until, head)) = crate::source::apply::refresh::task_authority(
             selected,
             parent,

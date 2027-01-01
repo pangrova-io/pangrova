@@ -37,10 +37,15 @@ pub(crate) enum SourceMutation {
         original_deadline: InstantValue,
         archive_evidence: Option<ArchiveAdmissionEvidence>,
         expected_digest: Option<[u8; 32]>,
+        status_only: bool,
     },
 }
 
 impl SourceMutation {
+    pub(crate) fn status_only(&self) -> bool {
+        matches!(self, Self::Register { status_only: true, .. })
+    }
+
     fn require_registration_inputs(&self) -> Result<(), ReadFailure> {
         // Only the dedicated path may derive Register from the three original
         // frames. The derived intent remains valid for replay and resolution.
@@ -75,6 +80,11 @@ impl SourceMutation {
 pub(crate) enum SourceAuthorityPrepared {
     Known(SourceAuthorityReceipt),
     New(SourceAuthorityCommand),
+    Missing {
+        applied: meta_protocol::storage::PersistedLogId,
+        observed: InstantValue,
+        intent_sha256: [u8; 32],
+    },
     Cold {
         original: SourceAuthorityOriginal,
         registration: Option<OriginalTaskEvidence>,
@@ -91,6 +101,12 @@ pub(crate) async fn prepare(
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<(SourceAuthorityPrepared, ReadPublication), ReadFailure> {
     mutation.require_registration_inputs()?;
+    let status_only = mutation.status_only();
+    let purpose = if status_only {
+        ReceiptAdmissionPurpose::SourceAuthorityResolve
+    } else {
+        ReceiptAdmissionPurpose::SourceAuthorityMutation
+    };
     let cut = with_verified_view(
         root,
         deadline,
@@ -120,6 +136,7 @@ pub(crate) async fn prepare(
                     original_deadline,
                     archive_evidence,
                     expected_digest,
+                    status_only: _,
                 } => {
                     if route.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE {
                         return Ok(Err(ReadFailure::StaleRoute));
@@ -269,7 +286,7 @@ pub(crate) async fn prepare(
                     Err(e) => return Ok(Err(e)),
                 };
             if let Err(e) =
-                caller.require_command(ReceiptAdmissionPurpose::SourceAuthorityMutation, &command)
+                caller.require_command(purpose, &command)
             {
                 return Ok(Err(e));
             }
@@ -324,6 +341,14 @@ pub(crate) async fn prepare(
                     return Ok(Err(ReadFailure::Unavailable));
                 }
                 AdmissionDecision::ProvenNewOperation => (),
+            }
+            // A status request cannot reserve a command or pass a mutation to the proposer.
+            if status_only {
+                return finish(SourceAuthorityPrepared::Missing {
+                    applied,
+                    observed,
+                    intent_sha256: command.intent_sha256,
+                });
             }
             if !meta_state_machine::recovery::source_custody_completion(&command.intent) {
                 if let Err(e) = require_live_ordinary_floor(inner, view, observed)? {

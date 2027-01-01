@@ -48,7 +48,6 @@ final class MetaStreamDiscovery implements AutoCloseable {
     private final ScheduledExecutorService scheduler;
     private final MetaStreamWatermarks watermarks =
             new MetaStreamWatermarks(new CommittedWatermarkProjection());
-    private long scannedTerm;
     private volatile ScheduledFuture<?> active;
 
     MetaStreamDiscovery(CoordinatorMetaRuntime runtime, Supplier<OptionalLong> held, MetaSourceObjects objects,
@@ -72,7 +71,6 @@ final class MetaStreamDiscovery implements AutoCloseable {
     synchronized void stop() {
         if (active != null) active.cancel(false);
         active = null;
-        scannedTerm = 0;
         watermarks.reset();
     }
 
@@ -86,6 +84,15 @@ final class MetaStreamDiscovery implements AutoCloseable {
     /** One cursor per leadership interval. Slow providers cannot starve later entries on a page. */
     static final class Scan {
         private Optional<ByteString> cursor = Optional.empty();
+        private long term;
+
+        boolean begin(long current) {
+            if (current <= 0) throw new IllegalArgumentException("Invalid maintenance term");
+            if (term == current) return false;
+            term = current;
+            cursor = Optional.empty();
+            return true;
+        }
 
         Optional<ByteString> cursor() { return cursor; }
 
@@ -105,9 +112,11 @@ final class MetaStreamDiscovery implements AutoCloseable {
             var term = held.get();
             if (term.isEmpty()) return;
             long selectedTerm = term.getAsLong();
-            if (selectedTerm != scannedTerm) {
-                scannedTerm = selectedTerm;
-                watermarks.reset();
+            if (scan.begin(selectedTerm)) watermarks.reset();
+            try {
+                work.scheduled().resolveOne();
+            } catch (RuntimeException failure) {
+                LOG.warn("event=stream_terminal_unconfirmed cause={}", failure.getClass().getSimpleName());
             }
             var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
             var workflow = MetaCallDeadline.start(deadline, BUDGET);

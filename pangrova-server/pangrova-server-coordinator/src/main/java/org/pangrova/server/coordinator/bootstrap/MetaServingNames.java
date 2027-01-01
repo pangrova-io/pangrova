@@ -37,7 +37,7 @@ record MetaServingNames(Access access, CatalogSnapshot catalog) {
             if (reserved(name) || !access.canAccessSchema(catalog.name(), name)
                     || !access.canShowTables(catalog.name(), name)) continue;
             for (var table : access.visibleNames(catalog, Optional.of(name))) {
-                result.add(new SchemaTableName(name, table));
+                if (access.canSelectTable(catalog.name(), name, table)) result.add(new SchemaTableName(name, table));
             }
         }
         return List.copyOf(result);

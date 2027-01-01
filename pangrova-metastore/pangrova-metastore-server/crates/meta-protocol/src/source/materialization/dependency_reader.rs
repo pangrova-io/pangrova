@@ -138,6 +138,8 @@ pub(super) fn read_seed(
 /// and output reservation, not a normal MRD read approval.
 #[derive(Clone,Debug)]
 pub struct DependencyTaskSelection {
+    /// An empty SDK roster can still reference a real positive snapshot.
+    pub empty:bool,
     pub reader_intent_sha256:Hash,
     pub pin_revision:u64,
     pub publication_revision:u64,
@@ -149,38 +151,52 @@ pub struct DependencyTaskSelection {
     pub writer_binding_sha256: Hash,
 }
 
+pub const EMPTY_DEPENDENCY_WINDOW_PREFIX:&[u8]=b"materialization-dependency-empty/v2/";
+
+/// Derived from the same signed plan roster as MaterializationTaskContract.
+/// A zero snapshot or an absent source cannot stand in for this digest.
+pub fn empty_dependency_roster()->Hash{
+    let mut sha=Sha256::new();
+    sha.update(b"PANGROVA-MATERIALIZATION-NATIVE-ROSTER-V17\0");
+    sha.update(0_u32.to_be_bytes());
+    sha.finalize().into()
+}
+
 pub const DEPENDENCY_WINDOW_PREFIX: &[u8] = b"materialization-dependency/v2/";
 
 /// The exact original dependency window includes its reader and enrolled
 /// Coordinator approval. These are binary commitments, not lossy labels.
-pub fn dependency_writer_binding(reservation:Hash, output:Hash, authorization:Hash, pin:u64, cut:u64)->Result<Hash,CodecError>{
+pub fn dependency_writer_binding(empty:bool,reservation:Hash, output:Hash, authorization:Hash, pin:u64, cut:u64)->Result<Hash,CodecError>{
     for digest in [reservation,output,authorization] {require_hash(&digest)?;}
     if cut==0 || pin<=cut{return Err(CodecError::Inconsistent)}
     let mut sha=Sha256::new();
-    sha.update(b"PANGROVA-META-DEPENDENCY-WRITER-BINDING-V17\0");
+    if empty { sha.update(b"PANGROVA-META-DEPENDENCY-EMPTY-WRITER-BINDING-V17\0"); }
+    else { sha.update(b"PANGROVA-META-DEPENDENCY-WRITER-BINDING-V17\0"); }
     sha.update(reservation);sha.update(output);sha.update(authorization);
     sha.update(pin.to_be_bytes());sha.update(cut.to_be_bytes());
     Ok(sha.finalize().into())
 }
-pub fn dependency_window_id(reader:Hash, binding:Hash, approval:Hash)->Result<Vec<u8>,CodecError>{
+pub fn dependency_window_id(empty:bool,reader:Hash, binding:Hash, approval:Hash)->Result<Vec<u8>,CodecError>{
     require_hash(&reader)?;
     require_hash(&binding)?;
     require_hash(&approval)?;
-    let mut id=DEPENDENCY_WINDOW_PREFIX.to_vec();
+    let mut id=(if empty {EMPTY_DEPENDENCY_WINDOW_PREFIX} else {DEPENDENCY_WINDOW_PREFIX}).to_vec();
     id.extend(reader);id.extend(binding);id.extend(approval);
     Ok(id)
 }
 
 /// Extract only a canonical dependency window. An unrelated task purpose
 /// cannot be interpreted as a private source writer.
-pub fn dependency_window_digests(id:&[u8])->Result<Option<(Hash,Hash,Hash)>,CodecError>{
-    let Some(suffix)=id.strip_prefix(DEPENDENCY_WINDOW_PREFIX) else{return Ok(None)};
+pub fn dependency_window_digests(id:&[u8])->Result<Option<(bool,Hash,Hash,Hash)>,CodecError>{
+    let (empty,suffix)=if let Some(v)=id.strip_prefix(EMPTY_DEPENDENCY_WINDOW_PREFIX){(true,v)}
+        else if let Some(v)=id.strip_prefix(DEPENDENCY_WINDOW_PREFIX){(false,v)}
+        else{return Ok(None)};
     if suffix.len()!=96 {return Err(CodecError::Bounds)}
     let reader=suffix[..32].try_into().map_err(|_|CodecError::Bounds)?;
     let binding=suffix[32..64].try_into().map_err(|_|CodecError::Bounds)?;
     let approval=suffix[64..].try_into().map_err(|_|CodecError::Bounds)?;
     require_hash(&reader)?;require_hash(&binding)?;require_hash(&approval)?;
-    Ok(Some((reader,binding,approval)))
+    Ok(Some((empty,reader,binding,approval)))
 }
 
 /// The private original roster stores the complete authenticated approval in
@@ -198,7 +214,8 @@ pub fn dependency_task_roster(seal:Hash, raw:&[u8])->Result<Vec<u8>,CodecError>{
 /// original TaskReport and its exact immutable provider reference. This is
 /// called both at action validation and at the original dispatch's completion.
 pub const MAX_DEPENDENCY_REPORT_BYTES: usize = 4096;
-pub fn dependency_report(
+#[cfg(test)]
+fn dependency_report(
     raw: &[u8],
     original: &crate::object::ImmutableObjectRef,
 ) -> Result<(meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId,Hash), CodecError> {
@@ -299,7 +316,7 @@ pub fn dependency_elected_fragments(fragment: Hash) -> Result<Hash,CodecError> {
     Ok(sha.finalize().into())
 }
 
-pub fn dependency_native_evidence(row:&ReaderRow,selection:&DependencyTaskSelection,canonical_membership:&[u8],membership_sha256:Hash)->Result<Vec<u8>,CodecError>{
+pub fn dependency_native_evidence(row:&ReaderRow,selection:&DependencyTaskSelection,canonical_membership:&[u8],membership_sha256:Hash,source_root:&str)->Result<Vec<u8>,CodecError>{
     if row.intent.dependency.is_none()||row.intent.digest()?!=selection.reader_intent_sha256||row.intent.publication_revision!=selection.publication_revision
         ||selection.pin_revision<=selection.publication_revision||!matches!(&row.selection,ReaderSelection::Pinned(_)){
         return Err(CodecError::Inconsistent);
@@ -310,7 +327,10 @@ pub fn dependency_native_evidence(row:&ReaderRow,selection:&DependencyTaskSelect
     framed(&mut body,&original)?;framed(&mut body,&row.wire_bytes()?)?;
     body.extend(selection.pin_revision.to_be_bytes());body.extend(selection.publication_revision.to_be_bytes());body.extend(selection.fields_sha256);
     body.extend(membership_sha256);if canonical_membership.is_empty()||canonical_membership.len()>32*1024{return Err(CodecError::Bounds)};
-    framed(&mut body,canonical_membership)?;if body.len()>64*1024{return Err(CodecError::Bounds)}Ok(body)
+    crate::managed::format::canonical_root(source_root)?;
+    framed(&mut body,canonical_membership)?;
+    framed(&mut body,source_root.as_bytes())?;
+    if body.len()>64*1024{return Err(CodecError::Bounds)}Ok(body)
 }
 
 
@@ -352,15 +372,15 @@ mod original_window_tests {
 
     #[test]
     fn window_identity_binds_original_reader_writer_and_full_signed_bytes(){
-        let binding=dependency_writer_binding([1;32],[2;32],[3;32],8,7).unwrap();
+        let binding=dependency_writer_binding(false,[1;32],[2;32],[3;32],8,7).unwrap();
         let raw=b"\xffMDWoriginal-signed-fixture";
         let approval=Sha256::digest(raw).into();
-        let id=dependency_window_id([4;32],binding,approval).unwrap();
+        let id=dependency_window_id(false,[4;32],binding,approval).unwrap();
         assert!(id.len()<=128);
-        assert_eq!(dependency_window_digests(&id).unwrap(),Some(([4;32],binding,approval)));
-        assert_ne!(binding,dependency_writer_binding([1;32],[2;32],[3;32],9,7).unwrap());
+        assert_eq!(dependency_window_digests(&id).unwrap(),Some((false,[4;32],binding,approval)));
+        assert_ne!(binding,dependency_writer_binding(false,[1;32],[2;32],[3;32],9,7).unwrap());
         assert!(dependency_window_digests(&id[..id.len()-1]).is_err());
-        assert!(dependency_writer_binding([1;32],[2;32],[3;32],7,7).is_err());
+        assert!(dependency_writer_binding(false,[1;32],[2;32],[3;32],7,7).is_err());
         let roster=dependency_task_roster([8;32],raw).unwrap();
         assert_eq!(&roster[..4],b"MDW1");
         assert_eq!(&roster[4..36],&[8;32]);

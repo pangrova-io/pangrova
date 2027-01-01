@@ -340,7 +340,9 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                 }
                 boolean needsAppendMeasurement = approval instanceof MetaPaimonInsert.Selected
                         && intent.fragments().stream().anyMatch(fragment -> !org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.isEnvelope(fragment));
-                if (approval instanceof LanceApproval selected) {
+                if (approval instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobExtentApproval blob) {
+                    needsAppendMeasurement = MetaLanceInsert.accepted(blob).electedInputRows(intent) > 0;
+                } else if (approval instanceof LanceApproval selected) {
                     // The verified ordinary roster supplies the actual number of new rows.
                     // A zero-output attempt does not need a synthetic input measurement.
                     needsAppendMeasurement=MetaLanceWinners.require(runtime,selected,intent).publication().winners().stream()
@@ -352,7 +354,7 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                             if (approval instanceof MetaPaimonInsert.Selected selected) {
                                 selected.bindRejectedCleanup(state,original,intent,currentGrant,current);
                             } else if (approval instanceof LanceApproval selected) {
-                                MetaLanceInsert.bindRejectedOrdinary(runtime,selected,state,original,intent,currentGrant,current);
+                                MetaLanceInsert.bindRejectedWrite(runtime,selected,state,original,intent,currentGrant,current);
                             } else {
                                 MetaRejectedInsert.bind(state, original,intent,approval,currentGrant,rejected);
                             }

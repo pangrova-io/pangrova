@@ -303,7 +303,7 @@ pub(super) fn read(
         protected_lance_input: None,
         materialization_reader: None,
         materialization_empty_declaration: None,
-        materialization_native_input: None,
+        materialization_native_input:None, shuffle_iceberg_native_input:None,
         expires_at: expiry.min(anchor.anchor.expires_at).min(worker.expires_at),
         task_revision: revision,
         worker_enrollment_revision: transport.enrollment_revision,

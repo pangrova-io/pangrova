@@ -150,7 +150,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
         }
 
         /** Only the bound writer acquires the complete roster. The child still executes as the rule owner. */
-        public GovernanceQueryRunner forWrite(ExecutionAnchor parent, StatementAuthorityBinding session,
+        public ManualRead forWrite(ExecutionAnchor parent, StatementAuthorityBinding session,
                 org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof,
                 DataQualityRule rule,
                 long ruleRevision, Consumer<QualityReadRequest> authorize, String commitFingerprint) {
@@ -167,7 +167,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
                     Optional.of(commitFingerprint));
         }
 
-        private GovernanceQueryRunner assigned(ExecutionAnchor parent, String queryId, String tenant,
+        private ManualRead assigned(ExecutionAnchor parent, String queryId, String tenant,
                 UserIdentity user, DataQualityRule rule,
                 long ruleRevision, Consumer<QualityReadRequest> authorize, Optional<String> fingerprint) {
             Objects.requireNonNull(authorize, "authorize");
@@ -193,7 +193,8 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             var runner = new CoordinatorQualityQueryRunner(queries, subject, traces, results, timeout,
                     Clock.systemUTC(), System::nanoTime);
             var borrowed = new Borrowed(parent, OptionalLong.of(ruleRevision), user.principal(), fingerprint);
-            return new ManualRead((request, identity) -> runner.executeRead(request, identity, null, borrowed));
+            return new ManualRead((request, identity) -> runner.executeRead(request, identity, null, borrowed),
+                    fingerprint.isPresent());
         }
     }
 
@@ -272,13 +273,30 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
     }
 
     /** A single RUN can issue one count, then at most one sample of the same observed revision. */
-    private static final class ManualRead implements GovernanceQueryRunner {
+    public static final class ManualRead implements GovernanceQueryRunner {
         private final GovernanceQueryRunner child;
+        private final boolean writer;
         private QualityQueryType next = QualityQueryType.COUNTS;
         private Map<String, SourceSnapshot> sources = Map.of();
+        private Runnable cleanBase;
 
-        private ManualRead(GovernanceQueryRunner child) {
+        private ManualRead(GovernanceQueryRunner child, boolean writer) {
             this.child = child;
+            this.writer = writer;
+        }
+
+        /** An append-only violation still requires a sample pin on the counted native version.
+         * This read cannot return another owner's values, change the target or be replayed. */
+        public void confirmCleanBase() {
+            Runnable confirm;
+            synchronized (this) {
+                if (cleanBase == null) {
+                    throw new GovernanceQueryException("", "Missing clean committed write count");
+                }
+                confirm = cleanBase;
+                cleanBase = null;
+            }
+            confirm.run();
         }
 
         @Override
@@ -298,6 +316,19 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
                     synchronized (this) {
                         sources = result.sources();
                         next = QualityQueryType.SAMPLES;
+                    }
+                } else if (writer) {
+                    var sample = new QualityReadRequest(request.ruleId(), request.catalog(), request.schema(),
+                            request.table(), request.tableId(), request.expression(), QualityQueryType.SAMPLES,
+                            result.sources());
+                    synchronized (this) {
+                        cleanBase = () -> {
+                            var checked = child.execute(sample, identity);
+                            if (!checked.sources().equals(result.sources()) || checked.totalRows() != 0
+                                    || checked.failedRows() != 0 || !checked.failingSamples().isEmpty()) {
+                                throw new GovernanceQueryException("", "Write sample contradicts the committed count");
+                            }
+                        };
                     }
                 }
             }

@@ -1039,14 +1039,18 @@ working set. For signed BTree rewrites, set `indexedProducerSpillBytes`
 to a positive value within both the group output limit and the 64 MiB
 index limit. The Coordinator rejects incompatible grants at startup.
 
-Apply the bundled PostgreSQL schema through V364 before enabling indexed
-Lance compaction. The producer reserves the manifest, transaction and every
-file in the replacement BTree together. The complete set must fit the group
-working set. Metadata is limited to 8 MiB per file and index files share the
-original producer spill grant. Publication requires verified object versions
-for every slot and matching read receipts for the manifest and index files.
-The transaction stays in the publication metadata. A rewrite without an
-index still requires exactly two metadata files.
+For ordinary Lance compaction, MetaServer binds each rewrite to the original
+table version, maintenance term and Worker attempt. The producer reserves a
+transaction and a manifest, each limited to 8 MiB. Only a fresh grant permits
+a write. If a reply is lost, look up the original operation before proceeding.
+A receipt or a repeated request cannot grant a second write.
+
+A different Worker verifies the output. Both Workers must drain before
+MetaServer can publish the next version, its DATA membership and the terminal
+maintenance record together. Retained and newly produced DATA files share
+a limit of 256 per version. The ordinary path rejects an indexed input.
+A BTree rewrite requires separate authorization and receipts for the complete
+replacement index, including the original spill grant.
 
 For fixed-bucket Paimon merge-on-write compaction, set `mowCatalogs` in the
 Paimon manifest. In a mixed deployment, use `paimon.mowCatalogs`. Each entry

@@ -158,6 +158,9 @@ impl SourceSnapshotContext<'_, '_> {
                 {
                     return Err(err("foreign compaction object ledger"));
                 }
+                if row.group.is_none() && row.phase.lance() && run.terminal.is_some() {
+                    self.check_lance_exit(entry.revision, run, row)?;
+                }
                 if let Some(group) = &row.group {
                     let (_, first) = self.compaction_record(
                         row.admission()

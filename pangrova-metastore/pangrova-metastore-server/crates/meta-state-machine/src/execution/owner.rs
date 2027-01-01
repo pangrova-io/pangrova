@@ -591,7 +591,7 @@ pub(crate) fn stage(
         ) {
             return scheduled::stage(
                 view,
-                g,
+                selected,
                 before,
                 applied,
                 &intent,

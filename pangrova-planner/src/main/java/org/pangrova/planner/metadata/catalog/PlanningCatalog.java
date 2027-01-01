@@ -52,6 +52,8 @@ public interface PlanningCatalog {
                 var evidence = snapshotEvidence.orElseThrow();
                 var identity = evidence.queryPin().orElse(null)
                         instanceof org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.HistoryPin
+                        || binding.handle() instanceof SelectedTableRead.RetainedFilePin file
+                                && evidence.queryPin().orElse(null) == file
                         ? PlanningSnapshotSelectors.requireExactTableIdentity(binding)
                         : binding.schemaIdentity().orElseThrow().tableIdentity();
                 if (!binding.snapshotId().equals(OptionalLong.of(evidence.snapshot()))

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A signed maintenance run owns one immutable DATA roster, producer and observer.
 use super::*;
+pub(in crate::source) mod custody;
 pub(in crate::source) mod membership;
+use custody::validate_window;
 pub(in crate::source) use membership::members;
 use meta_protocol::{
     index::Hash,
@@ -61,12 +63,16 @@ pub(in crate::source) fn active(
     if issue.joined.is_some() || s.exhausted {
         return Ok(None);
     }
+    Ok(Some(assignment(id, role, &issue)))
+}
+
+fn assignment(id: &PageId, role: u8, issue: &Issue) -> Assignment {
     let w = if role == 1 {
         &issue.pair.producer.worker
     } else {
         &issue.pair.observer.worker
     };
-    Ok(Some(Assignment {
+    Assignment {
         task_id: format!(
             "lance-finalization-{}-{role}-{}",
             uuid(&id.run),
@@ -79,7 +85,7 @@ pub(in crate::source) fn active(
             admission_domain_id: w.admission_domain_id.clone(),
             incarnation_id: w.incarnation_id.clone(),
         }),
-    }))
+    }
 }
 
 fn parent(s: &mut Selected<'_, '_>, id: &PageId) -> Result<(Box<Ledger>, InstantValue), PlanError> {
@@ -267,81 +273,6 @@ pub(in crate::source) fn intent(
         ],
     );
     Ok(d.finalize().into())
-}
-
-// An external write can only start in the original open producer window.
-// An accepted join consumes its physical exit proof, never an arbitrary ACK.
-fn validate_window(
-    s: &mut Selected<'_, '_>,
-    id: &PageId,
-    owner: &DdlExecutionOwner,
-    role: u8,
-    report: Option<Hash>,
-) -> Result<(), PlanError> {
-    let grant = active(s, id, role)?.ok_or_else(conflict)?;
-    let identity = id.finalization_window(role).map_err(err)?;
-    let raw = s
-        .get(task_window_root_key(s.generation, &identity).map_err(err)?)?
-        .ok_or_else(conflict)?;
-    let (at, root) = TaskWindowRoot::decode(&raw).map_err(err)?;
-    prior(at, s.previous)?;
-    let raw = s
-        .get(task_window_slot_key(s.generation, &identity, 0).map_err(err)?)?
-        .ok_or_else(conflict)?;
-    let (at, slot) = TaskWindowSlot::decode(&raw).map_err(err)?;
-    prior(at, s.previous)?;
-    let [attempt] = slot.attempts.as_slice() else {
-        return Err(conflict());
-    };
-    let dispatch = attempt.dispatch.as_ref().ok_or_else(conflict)?;
-    if root.identity != identity
-        || root.roster.expected_slots != 1
-        || root.quota.slot_count != 1
-        || root.quota.reserved_credits != 1
-        || root.roster.plan_roster_sha256 != grant.seal_sha256
-        || root.roster.manifest.content_sha256 != grant.seal_sha256
-        || root.roster.participant_set_sha256 != grant.worker_incarnation_sha256
-        || root.owner_fence.owner_id != owner.owner_id
-        || root.owner_fence.owner_incarnation != owner.owner_incarnation
-        || root.owner_fence.fencing_token != owner.fence
-        || slot.identity != identity
-        || slot.slot_index != 0
-        || slot.task_id != grant.task_id
-        || slot.sink != TaskWindowSinkContract::ExternalWrites
-        || dispatch.task_id != grant.task_id
-        || dispatch.plan_roster_sha256 != grant.seal_sha256
-        || dispatch.worker_incarnation_sha256 != grant.worker_incarnation_sha256
-        || !dispatch
-            .worker
-            .as_ref()
-            .is_some_and(|w| w.worker_id == grant.worker_id)
-        || dispatch.request_checksum == [0; 32]
-        || attempt.attempt_number != 1
-        || attempt.attempt_id == [0; 16]
-    {
-        return Err(conflict());
-    }
-    if let Some(expected) = report {
-        let terminal = attempt.terminal.as_ref().ok_or_else(conflict)?;
-        if root.state != TaskWindowState::Cancelled
-            || !root.released
-            || root.credits_used != 0
-            || attempt.state != TaskWindowAttemptState::Cancelled
-            || !attempt.credit_released
-            || terminal.drain_state != TaskWindowDrainState::Drained
-            || terminal.report_sha256 != expected
-        {
-            return Err(conflict());
-        }
-    } else if root.state != TaskWindowState::Open
-        || root.released
-        || attempt.state != TaskWindowAttemptState::Dispatched
-        || attempt.credit_released
-        || attempt.terminal.is_some()
-    {
-        return Err(conflict());
-    }
-    Ok(())
 }
 
 fn check_issue(

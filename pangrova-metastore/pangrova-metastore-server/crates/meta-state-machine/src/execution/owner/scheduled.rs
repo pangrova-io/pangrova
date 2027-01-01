@@ -1,5 +1,6 @@
 //! Expiry discovery is owned by execution. The journal owns the only
-//! pending-to-closed transition and never rewrites an accepted statement.
+//! closure of verified initial frames and completion of verified CDC terminal
+//! frames. Never invent a receipt, a new event, or a new owner.
 use super::*;
 use meta_protocol::{
     execution::{
@@ -13,7 +14,7 @@ const PAGE_ROWS: usize = 16;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage(
     view: &ReadView<'_>,
-    g: u64,
+    hard: &crate::SelectedHardState,
     before: PersistedLogId,
     applied: PersistedLogId,
     intent: &ExecutionOwnerIntent,
@@ -24,6 +25,7 @@ pub(super) fn stage(
     batch: &mut AtomicBatch,
     advance: &impl Fn(&mut AtomicBatch) -> io::Result<()>,
 ) -> io::Result<TypedResponse> {
+    let g = hard.generation;
     let ExecutionAction::CloseExpiredScheduledQuality {
         maintenance_epoch,
         after,
@@ -100,11 +102,11 @@ pub(super) fn stage(
         let (pr, protection) = ExecutionProtection::decode(&pv).map_err(err)?;
         prior(pr, before.index)?;
         expiry.require(&anchor, ar, &protection, pr).map_err(err)?;
-        if anchor.coordinator_work.is_some() || anchor.query_tenant.is_none() {
+        if anchor.coordinator_work_pending() || anchor.query_tenant.is_none() {
             continue;
         }
         let Some(candidate) = crate::source::journal::closure::verified_scheduled(
-            view, g, before, &anchor, budget, capacity, term.epoch, provider, batch,
+            view, hard, before, &anchor, budget, capacity, term.epoch, provider, batch,
         )?
         else {
             continue;

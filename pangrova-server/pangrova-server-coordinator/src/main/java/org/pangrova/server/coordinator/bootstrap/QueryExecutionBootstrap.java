@@ -450,7 +450,7 @@ final class QueryExecutionBootstrap {
             tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn.class,
                     new MetaPaimonAlterTask(paimon));
             tasks.put(org.pangrova.parser.api.ast.statement.DescribeTableStatement.class,
-                    new MetaPaimonDescribeTask(paimon));
+                    new MetaDescribeTask(authority, metaCatalogProjection, metaSecrets, config.core().pluginDirectory()));
         }
         if (metadataBootstrap != null && moduleBootstrap != null) {
             registerCatalogTasks(tasks, metadataBootstrap.catalogRegistry(), queryDispatcherRef::get);

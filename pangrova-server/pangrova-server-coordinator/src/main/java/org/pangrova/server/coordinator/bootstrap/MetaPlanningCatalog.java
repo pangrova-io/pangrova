@@ -197,6 +197,14 @@ final class MetaPlanningCatalog implements PlanningCatalog {
             return Optional.of(materializations.orElseThrow().selectPhysical(key, snapshot));
         }
         return authorized(access -> {
+            var file = PlanningSnapshotSelectors.retainedFile(session, key);
+            if (file.isPresent()) {
+                var selected = file.orElseThrow();
+                if (!(selected.handle() instanceof MetaRetainedFilePin pin)) {
+                    throw new AccessDeniedException("A Meta-issued FILE policy selection is required");
+                }
+                return Optional.of(pin.select(access, session.getQueryAuthority().orElseThrow(), key, snapshot, selected));
+            }
             var writer = insert(key.catalog());
             var mutation = writer.flatMap(MetaPaimonInsert::mutation);
             if (writer.isPresent() && (mutation.isEmpty() || !mutation.orElseThrow().policy().target().equals(key))) {

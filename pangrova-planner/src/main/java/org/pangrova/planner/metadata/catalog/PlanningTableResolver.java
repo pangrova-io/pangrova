@@ -88,9 +88,14 @@ final class PlanningTableResolver {
             if (history.isPresent() && !admitted) {
                 throw new SecurityException("Changed retained event history selection");
             }
+            var file = PlanningSnapshotSelectors.retainedFile(session, key);
+            boolean admittedFile = file.filter(original -> selected == original && selected == expected
+                    && requested.isPresent() && observed.snapshotEvidence().filter(read -> read.name().equals(key)
+                            && read.queryPin().orElse(null) == original.handle()).isPresent()).isPresent();
+            if (file.isPresent() && !admittedFile) throw new SecurityException("Changed FILE policy selection");
             if (!declaration.table().equals(new SchemaTableName(key.schema(), key.table()))
                     || selected.handle().incrementalRange().isPresent()
-                    || (selected.physicalOwner().isEmpty() && observed.emptyEvidence().isEmpty() && !admitted)
+                    || (selected.physicalOwner().isEmpty() && observed.emptyEvidence().isEmpty() && !admitted && !admittedFile)
                     || requested.isPresent() && !requested.equals(selected.snapshotId())
                     || observed.emptyEvidence().isPresent() && (requested.isPresent() || expected != null)) {
                 throw new IllegalStateException("Selected source differs from the requested physical read");

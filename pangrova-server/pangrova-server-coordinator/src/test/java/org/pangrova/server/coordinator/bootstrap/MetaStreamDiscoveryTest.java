@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.cdc.CdcSourceInventory.PartitionExtent;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetadataPage;
 import org.pangrova.metastore.client.StreamCheckpointClient;
 import org.pangrova.metastore.client.StreamDefinitionClient;
@@ -14,11 +15,14 @@ import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.api.source.SourceRecord;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -115,12 +119,16 @@ class MetaStreamDiscoveryTest {
         var continuation = new StreamCheckpointClient.Current(scope, "invisible", new java.util.UUID(0, 9), 0)
                 .cursor();
         var scan = new MetaStreamDiscovery.Scan();
+        assertThat(scan.begin(7)).isTrue();
         var page = new MetadataPage<StreamCheckpointClient.Current, ByteString>(List.of(),
                 Optional.of(continuation), java.time.Instant.ofEpochSecond(100));
         var visits = new java.util.ArrayList<String>();
         scan.visit(page, () -> {}, row -> visits.add(row.name()));
         assertThat(visits).isEmpty();
+        assertThat(scan.begin(7)).isFalse();
         assertThat(scan.cursor()).contains(continuation);
+        assertThat(scan.begin(8)).isTrue();
+        assertThat(scan.cursor()).isEmpty();
     }
 
     @Test
@@ -145,6 +153,44 @@ class MetaStreamDiscoveryTest {
         scan.visit(remaining, () -> {}, row -> visits.add(row.name()));
         assertThat(visits).containsExactly("a", "b");
         assertThat(scan.cursor()).isEmpty();
+    }
+
+    @Test
+    void terminalLookupSurvivesAnOutageAndOnlyReleasesTheRenewedOriginalOnce() {
+        var original = new ExecutionAnchor("window", "a", "first", 1, Instant.EPOCH, Instant.ofEpochSecond(60));
+        var renewed = new ExecutionAnchor("window", "a", "first", 1, Instant.EPOCH, Instant.ofEpochSecond(90));
+        var calls = new AtomicInteger();
+        var current = new AtomicReference<>(original);
+        var released = new java.util.ArrayList<ExecutionAnchor>();
+        var receipts = new MetaScheduledCdc.PendingTerminals();
+        receipts.retain(original, () -> {
+            if (calls.incrementAndGet() == 1) throw new IllegalStateException("unconfirmed");
+            current.set(renewed);
+        });
+        assertThatThrownBy(() -> receipts.resolveOne(id -> Optional.of(current.get()), released::add))
+                .hasMessage("unconfirmed");
+        assertThat(released).isEmpty();
+        assertThatThrownBy(() -> receipts.resolveOne(id -> Optional.of(current.get()), grant -> {
+            released.add(grant);
+            throw new IllegalStateException("lost release response");
+        })).hasMessage("lost release response");
+        receipts.resolveOne(id -> Optional.of(current.get()), released::add);
+        assertThat(released).containsExactly(renewed);
+        assertThat(calls.get()).isEqualTo(2);
+    }
+
+    @Test
+    void takeoverBeforeOrDuringTerminalLookupCannotReleaseTheSuccessor() {
+        var original = new ExecutionAnchor("window", "a", "first", 1, Instant.EPOCH, Instant.ofEpochSecond(60));
+        var successor = new ExecutionAnchor("window", "a", "next", 2, Instant.EPOCH, Instant.ofEpochSecond(90));
+        var current = new AtomicReference<>(original);
+        var released = new java.util.ArrayList<ExecutionAnchor>();
+        var receipts = new MetaScheduledCdc.PendingTerminals();
+        receipts.retain(original, () -> current.set(successor));
+        receipts.retain(original, () -> { throw new AssertionError("An old process cannot confirm for a new owner"); });
+        receipts.resolveOne(id -> Optional.of(current.get()), released::add);
+        receipts.resolveOne(id -> Optional.of(current.get()), released::add);
+        assertThat(released).isEmpty();
     }
 
     private static final class Source implements CdcSourceReader {

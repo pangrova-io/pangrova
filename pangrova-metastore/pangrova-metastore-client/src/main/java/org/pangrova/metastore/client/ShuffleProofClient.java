@@ -175,27 +175,37 @@ public final class ShuffleProofClient {
         var body = encode(op, digest, page, roster, resumable);
         var hash = ShuffleEvidencePages.digest(body);
         var request = ApplyShuffleCustodyRequest.newBuilder().setCanonicalIntent(body).setIntentSha256(hash).build();
-        ShuffleCustodyReceipt receipt;
-        try {
-            receipt = MetaClient.unary(channel, MetaWireCodec.boundedResponse(
-                    ShuffleCustodyServiceGrpc.getApplyShuffleCustodyMethod(), ShuffleCustodyReceipt.parser(),
-                    MAX_REPLY), request, MAX_REQUEST, workflow);
-        } catch (StatusRuntimeException failure) {
-            switch (failure.getStatus().getCode()) {
-                case DEADLINE_EXCEEDED, UNKNOWN, CANCELLED, UNAVAILABLE ->
-                    receipt = original(op, hash, failure);
-                default -> throw failure;
-            }
-        }
+        var receipt = submitOnce(channel, route, op, request, workflow);
         requireCut(receipt.getCut());
-        if (!hash.equals(receipt.getIntentSha256()) || !op.equals(receipt.getOperationId())
-                || receipt.getCommittedRevision() <= selected.getRevision()
+        if (receipt.getCommittedRevision() <= selected.getRevision()
                 || receipt.getCommittedRevision() > receipt.getCut().getApplied().getIndex()) {
             throw new IllegalStateException("Shuffle receipt differs from original proof");
         }
     }
 
-    private ShuffleCustodyReceipt original(ByteString operation, ByteString hash, StatusRuntimeException failure) {
+    static ShuffleCustodyReceipt submitOnce(Channel channel, ShuffleCustodyRoute route, ByteString op,
+            ApplyShuffleCustodyRequest request, MetaCallDeadline workflow) {
+        var hash = request.getIntentSha256();
+        ShuffleCustodyReceipt receipt;
+        try {
+            receipt = MetaUnaryInvoker.submitBeforeLookup(channel, MetaWireCodec.boundedResponse(
+                    ShuffleCustodyServiceGrpc.getApplyShuffleCustodyMethod(), ShuffleCustodyReceipt.parser(),
+                    MAX_REPLY), request, MAX_REQUEST, workflow);
+        } catch (StatusRuntimeException failure) {
+            switch (failure.getStatus().getCode()) {
+                case DEADLINE_EXCEEDED, UNKNOWN, CANCELLED, UNAVAILABLE ->
+                    receipt = original(channel, route, op, hash, workflow, failure);
+                default -> throw failure;
+            }
+        }
+        if (!hash.equals(receipt.getIntentSha256()) || !op.equals(receipt.getOperationId())) {
+            throw new IllegalStateException("Shuffle receipt differs from original proof");
+        }
+        return receipt;
+    }
+
+    private static ShuffleCustodyReceipt original(Channel channel, ShuffleCustodyRoute route, ByteString operation,
+            ByteString hash, MetaCallDeadline workflow, StatusRuntimeException failure) {
         var request = ReadOriginalShuffleCustodyRequest.newBuilder().setAuthority(route)
                 .setOperationId(operation).setIntentSha256(hash).build();
         try {
@@ -204,8 +214,9 @@ public final class ShuffleProofClient {
                     MAX_REPLY), request, MAX_REQUEST, workflow);
         } catch (StatusRuntimeException unresolved) {
             unresolved.addSuppressed(failure);
-            throw new IllegalStateException("Unresolved Shuffle proof operation "
-                    + java.util.HexFormat.of().formatHex(operation.toByteArray()), unresolved);
+            var hex = java.util.HexFormat.of();
+            throw new IllegalStateException("Unresolved Shuffle proof operation " + hex.formatHex(operation.toByteArray())
+                    + " intent " + hex.formatHex(hash.toByteArray()), unresolved);
         }
     }
 }

@@ -96,7 +96,7 @@ const FINISH_TASK_PATH: &str = "/pangrova.protocol.meta.v1.SourceAuthorityServic
 const REGISTER_TASK_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/RegisterOriginalSourceTask";
 pub(super) const ORDINARY_BYTES: usize = 16 * 1024;
-const SOURCE_REQUEST_BYTES: usize = MAX_SOURCE_COMMAND_BYTES + 4096;
+pub(super) const SOURCE_REQUEST_BYTES: usize = MAX_SOURCE_COMMAND_BYTES + 4096;
 // Mutation and resolution return the same persisted SourceAuthorityReceipt.
 // Its codec allows a full source cell. Reserve 4 KiB for protobuf framing,
 // including the nested tags and lengths of up to 64 storage profile options.
@@ -109,6 +109,7 @@ pub struct SourceAuthorityTransport<T: SourceRpc> {
     file_registry: SourceAuthorityServiceServer<T>,
     source: SourceAuthorityServiceServer<T>,
     receipt: SourceAuthorityServiceServer<T>,
+    status: SourceAuthorityServiceServer<T>,
     catalog_acl: SourceAuthorityServiceServer<T>,
     quality: SourceAuthorityServiceServer<T>,
     semantic: SourceAuthorityServiceServer<T>,
@@ -125,6 +126,7 @@ impl<T: SourceRpc> Clone for SourceAuthorityTransport<T> {
             security_audit: self.security_audit.clone(),
             source: self.source.clone(),
             receipt: self.receipt.clone(),
+            status: self.status.clone(),
             catalog_acl: self.catalog_acl.clone(),
             quality: self.quality.clone(),
             semantic: self.semantic.clone(),
@@ -153,6 +155,10 @@ impl<T: SourceRpc> SourceAuthorityTransport<T> {
             source: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(SOURCE_REQUEST_BYTES)
                 .max_encoding_message_size(ORDINARY_BYTES),
+            // One maximum-size original task, plus its nested protobuf tag and independent deadline.
+            status: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(MAX_REGISTER_ORIGINAL_TASK_BYTES + 32)
+                .max_encoding_message_size(RECEIPT_REPLY_BYTES),
             receipt: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(SOURCE_REQUEST_BYTES)
                 .max_encoding_message_size(RECEIPT_REPLY_BYTES),
@@ -193,7 +199,8 @@ where
     }
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
         let service = match req.uri().path() {
-            MUTATE_PATH | RESOLVE_PATH => &mut self.receipt,
+            MUTATE_PATH => &mut self.receipt,
+            RESOLVE_PATH => &mut self.status,
             EMBEDDING_READ_PATH | AI_MODEL_READ_PATH | SECURITY_AUDIT_READ_PATH | COMPACTION_READ_PATH | MAINTENANCE_READ_PATH => {
                 &mut self.security_audit
             }

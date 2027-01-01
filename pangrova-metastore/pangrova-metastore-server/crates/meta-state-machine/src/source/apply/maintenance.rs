@@ -53,6 +53,16 @@ pub(super) fn terminal_allowed(
         epoch: run.epoch,
         ordinal: 0,
     };
+    // A settled rewrite is not a finalizer exit. A generic failure must not
+    // release a table while either private Worker can still write or observe.
+    if !recovery && !success {
+        let key = id.objects_key(selected.generation, None).map_err(err)?;
+        if let Some(compaction::Cell::Objects(row, _)) = selected.compaction_cell(key)? {
+            if row.phase.lance() && !super::compaction::lance::custody::failure_permitted(selected, run, &row)? {
+                return Ok(false);
+            }
+        }
+    }
     // Window roots survive release, including Lance planning windows. Group
     // ledgers and stages require their window at admission. An unsettled
     // first page alone is a durable plan, never evidence of Worker exit.

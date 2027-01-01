@@ -77,7 +77,7 @@ impl Ledger {
                     check(
                         manifest.kind == 3
                             && (manifest.state == 0 || tx.state == 3)
-                            && manifest.bytes <= 8 * 1024 * 1024 - tx.bytes
+                            && manifest.bytes <= 8 * 1024 * 1024
                             && manifest
                                 .uri
                                 .strip_prefix(&format!("{}/_pangrova/prepared/", self.root))

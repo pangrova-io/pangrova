@@ -231,8 +231,12 @@ pub fn read_lance_namespace(
             || VisibleNames::reserved_table(&q.table.table) { return Ok(None); }
         let Some(acl) = load_acl(&mut selected, &name.tenant, &q.principal)? else { return Ok(None) };
         let refs = acl.refs();
-        if acl.view(&refs).require_metadata(&q.principal, &name.tenant, &name.catalog,
-            Some(&name.schema), Some(&q.table.table), "SHOW_COLUMNS").is_err() {
+        // A grant on a retired name alone cannot disclose a replacement declaration.
+        let view = acl.view(&refs);
+        let Ok(rights) = view.scope_privileges(&q.principal, &name.tenant) else { return Ok(None) };
+        if !iceberg::covers_tables(&rights, &name.catalog, Some(&name.schema), "SELECT")
+            || view.require_metadata(&q.principal, &name.tenant, &name.catalog,
+                Some(&name.schema), Some(&q.table.table), "SHOW_COLUMNS").is_err() {
             return Ok(None);
         }
     }

@@ -170,6 +170,7 @@ impl SignedReadTaskApproval {
         let mut realtime_event = None;
         let mut lance_ordinary = None;
         let mut remote_shuffle = None;
+        let mut shuffle_native = false;
         let mut generation = None;
         let (iceberg, quality) = if self.is_generation() {
             input = input.strip_prefix(Self::GENERATION)?;
@@ -186,11 +187,10 @@ impl SignedReadTaskApproval {
             let port = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?);
             // Signed independently of the coordinates. A recovery owner can
             // consume approved exchange inputs, never open another scan.
-            let exchange = match input.split_off(..1)?[0] {
-                0 => false,
-                1 => true,
-                _ => return None,
-            };
+            let kind = input.split_off(..1)?[0];
+            if kind > 3 { return None; }
+            let exchange = kind & 1 != 0;
+            shuffle_native = kind & 2 != 0;
             remote_shuffle = Some((partition, port, exchange));
             (Some(Box::new(iceberg_selection(&mut input, false)?)), None)
         } else if self.is_lance_quality(){
@@ -417,11 +417,13 @@ impl SignedReadTaskApproval {
                 let pin_revision=number(&mut input)?;
                 let publication_revision=number(&mut input)?;
                 let fields_sha256=digest(&mut input)?;
+                let empty=source.data_sha256==meta_protocol::source::materialization::empty_dependency_roster();
                 Some(meta_protocol::source::materialization::DependencyTaskSelection{
+                    empty,
                     reader_intent_sha256,pin_revision,publication_revision,fields_sha256,
                     signed_approval_sha256:Sha256::digest(&self.raw).into(),
                     signed_roster_sha256:Sha256::digest(meta_protocol::source::materialization::dependency_task_roster(intent.seal_sha256,&self.raw).ok()?).into(),
-                    writer_binding_sha256:meta_protocol::source::materialization::dependency_writer_binding(reservation,output,authorization,pin_revision,publication_revision).ok()?,
+                    writer_binding_sha256:meta_protocol::source::materialization::dependency_writer_binding(empty,reservation,output,authorization,pin_revision,publication_revision).ok()?,
                 })
             }else{None};
             if materialization_native&&!materialization_dependency {
@@ -620,6 +622,7 @@ impl SignedReadTaskApproval {
             projected,
             indexed,
             remote_shuffle,
+            shuffle_native,
             lance_ordinary,
             ordinary_scalar,protected_lance,lance_quality,dataset_snapshot,dataset_flight,
             realtime_event,

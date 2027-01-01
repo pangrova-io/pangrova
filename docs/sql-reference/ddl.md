@@ -96,8 +96,10 @@ SHOW SCHEMAS;
 SHOW SCHEMAS IN prod;
 ```
 
-The dedicated Meta QUERY endpoint lists schemas in an active Meta-managed
-Iceberg catalog. Use `IN` or `FROM` to select the catalog. An unqualified
+The dedicated Meta QUERY endpoint lists schemas in active Meta-managed
+Iceberg, Lance and Paimon catalogs. A newly created Lance schema appears
+before its first table. A dropped schema stays hidden until a new creation
+is committed. Use `IN` or `FROM` to select the catalog. An unqualified
 request uses `default`. The result has one column, `schema_name`, in ascending
 UTF-8 byte order.
 
@@ -308,7 +310,7 @@ SHOW TABLES IN prod.analytics;
 ```
 
 On the dedicated Meta QUERY endpoint, use `SHOW TABLES FROM lake.sales`
-or `SHOW TABLES IN lake.sales` for a Meta-managed Iceberg namespace.
+or `SHOW TABLES IN lake.sales` for a Meta-managed Iceberg, Lance or Paimon namespace.
 The result has one column, `table_name`, sorted by UTF-8 bytes. The
 caller needs `SHOW_TABLES` for the namespace. Only names covered by
 tenant access and a `SELECT` policy for all tables in that namespace
@@ -328,6 +330,13 @@ DESCRIBE prod.analytics.orders;
 
 DESCRIBE TABLE prod.analytics.events EXTENDED;
 ```
+
+The Meta QUERY endpoint supports ordinary `DESCRIBE` on managed Iceberg,
+Lance and Paimon tables. It checks the live SQL owner, tenant, schema access
+and `SHOW_COLUMNS` privilege before resolving the declaration. Lance returns
+only its typed columns. Iceberg uses the exact authorized metadata object,
+and Paimon uses the selected SDK schema. The endpoint rejects `EXTENDED`
+and metadata relations when it cannot prove their additional fields.
 
 The original `DESCRIBE` returns the same two columns, `column_name` and
 `data_type`. `data_type` is the declared SQL type of the column including the

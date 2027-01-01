@@ -833,8 +833,11 @@ message SourceAuthorityMutationResponse {
 }
 
 message ResolveSourceAuthorityRequest {
+  // Exactly one original. Reconstruct a private task on its original authenticated channel.
   SourceAuthorityMutationRequest original = 1;
   AnchorInstant status_deadline = 2;
+  RegisterOriginalSourceTaskRequest registration = 3;
+  FinishOriginalSourceTaskRequest finish = 4;
 }
 
 message SourceAuthorityMissing {

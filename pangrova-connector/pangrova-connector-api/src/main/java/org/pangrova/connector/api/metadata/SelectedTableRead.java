@@ -17,6 +17,9 @@ public record SelectedTableRead(String tenant, String principal, long authorizat
     /** Only the issuing host can revalidate such a selection against its original admitted query. */
     public interface QueryPin { String queryId(); }
 
+    /** Policy-only declaration issued for a single retained FILE field. Never a Worker scan permit. */
+    public interface RetainedFilePin extends QueryPin { String column(); }
+
     /** A typed planning hint for an admitted, exact quality child, not a data grant. */
     public interface QualityQueryPin extends QueryPin {}
 

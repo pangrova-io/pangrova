@@ -26,6 +26,9 @@ public interface LanceDeclarationFormat {
         return declare(catalog, tenant, physicalId, uri, table, ordinary);
     }
 
+    /** Decode the authorized columns-only projection without creating a native handle. */
+    ConnectorTableMetadata describe(org.pangrova.connector.api.metadata.table.SchemaTableName name, byte[] columns);
+
     /** Decode an original schema under its exact catalog, tenant, physical identity and native fingerprint. */
     ConnectorTableMetadata restore(String catalog, SourceTableState original);
 

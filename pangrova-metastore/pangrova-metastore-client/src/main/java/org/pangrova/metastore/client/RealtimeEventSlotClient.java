@@ -197,6 +197,17 @@ public final class RealtimeEventSlotClient {
         }
     }
 
+    /** A checkpoint has no external permit. Only its exact durable journal may resolve a lost status. */
+    boolean commitCheckpoint(byte[] body, Instant deadline, MetaCallDeadline workflow) {
+        var original = operation(request(body, deadline));
+        try {
+            return original.mutate(deadline, workflow);
+        } catch (io.grpc.StatusRuntimeException unknown) {
+            if (!SourceAuthorityChecks.unknownAck(unknown.getStatus().getCode())) throw unknown;
+            return false;
+        }
+    }
+
     private void mutate(Call call, byte[] body, boolean start) {
         var request = request(body, call.deadline());
         var mutation = operation(request);

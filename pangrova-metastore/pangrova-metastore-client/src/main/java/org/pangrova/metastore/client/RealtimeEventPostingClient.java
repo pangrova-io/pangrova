@@ -197,7 +197,8 @@ public final class RealtimeEventPostingClient {
     /** Bind all terminal receipts to the original journal proposal before consuming the stream offset. */
     public void commit(Call call, RealtimeEventPublicationObservation row, WriteQualityRules.Permit permit,
             ManagedIcebergCatalogIntentCodec.StreamCommit stream,
-            java.util.function.Consumer<SourcePublicationIntentCodec.EncodedIntent> persist) {
+            java.util.function.Consumer<SourcePublicationIntentCodec.EncodedIntent> persist,
+            java.util.function.Supplier<Optional<QueryJournalWrite>> lookup) {
         var original = permit.original();
         var claim = row.getSelection().getClaim();
         if (!row.getSelection().hasClaim() || row.getSeal().isEmpty()
@@ -223,8 +224,24 @@ public final class RealtimeEventPostingClient {
             out.writeLong(stream.maintenanceTerm());
             SourceCatalogIntentCodec.frame(out, stream.transcript().toByteArray());
         });
-        persist.accept(RealtimeEventSlotClient.proposal(body, call.deadline()));
-        new RealtimeEventSlotClient(channel, route).posting(body, call.deadline(), call.workflow(), false);
+        var proposal = RealtimeEventSlotClient.proposal(body, call.deadline());
+        persist.accept(proposal);
+        if (!new RealtimeEventSlotClient(channel, route).commitCheckpoint(body, call.deadline(), call.workflow())) {
+            call.workflow().requireLive();
+            var write = lookup.get().orElseThrow(
+                    () -> new IllegalStateException("Original event checkpoint remains unconfirmed"));
+            write.requireProposal(proposal.discriminator(), proposal.operationId().toByteArray(),
+                    proposal.originalDeadline(), proposal.canonicalOriginalBody().toByteArray());
+            var head = write.committedSourceHead();
+            if (head.sourceKind() != org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_EVENT_SLOT
+                    || !head.table().equals(original.scope().tableUuid())
+                    || head.expectedRevision() != original.expectedHeadRevision()
+                    || head.committedRevision() != head.expectedRevision()
+                    || !write.commitFingerprint().equals(original.commitFingerprint())) {
+                throw invalid(ERROR);
+            }
+            call.workflow().requireLive();
+        }
     }
 
     static byte[] terminalDigest(RealtimeEventPublicationObservation row, byte[] seal, ByteString fingerprint) {

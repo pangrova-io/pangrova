@@ -67,8 +67,9 @@ final class MetaRealtimeEventPublication implements RealtimeEventPublicationAuth
         var row = selected(call, claim);
         seal(row, claim);
         runtime.streamDefinitions().eventPostings().commit(call, row, journal.permit(),
-                journal.stream().orElseThrow(), proposal ->
-                        journal.eventCandidate(proposal, call.deadline(), call.workflow()));
+                journal.stream().orElseThrow(),
+                proposal -> journal.eventCandidate(proposal, call.deadline(), call.workflow()),
+                () -> journal.committedEvent(call.deadline(), call.workflow()));
         journal.confirm();
     }
 

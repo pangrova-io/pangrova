@@ -3,6 +3,8 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import io.grpc.Channel;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.meta.v1.LanceNamespaceObservation;
 import org.pangrova.metastore.client.LanceDeclarationClient.Name;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.ReadLanceNamespaceRequest;
@@ -28,6 +30,7 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 @Internal
 public final class LanceNamespaceClient {
     private static final int MAX_FRAME = 32 * 1024;
+    private static final int MAX_COLUMNS = 48 * 1024;
     private static final int MAX_NAME = 512;
     private static final String ERROR = "Invalid Lance namespace";
     private static final byte[] STATEMENT = ascii("PANGROVA-META-LANCE-NAMESPACE-DDL-V17\0");
@@ -51,7 +54,7 @@ public final class LanceNamespaceClient {
 
     public record Observed(Name name, Purpose purpose, long generation, boolean live, Optional<Binding> table) {
         public Observed {
-            if (purpose == Purpose.UNRECOGNIZED || purpose == Purpose.UNSPECIFIED
+            if (purpose == Purpose.UNRECOGNIZED || purpose == Purpose.UNSPECIFIED || purpose == Purpose.DESCRIBE_TABLE
                     || (purpose == Purpose.DROP_EMPTY_TABLE) == name.table().isEmpty()
                     || generation < 0 || live && generation == 0
                     || table.isPresent() && (!live || purpose != Purpose.DROP_EMPTY_TABLE)) {
@@ -110,10 +113,39 @@ public final class LanceNamespaceClient {
 
     public Observed inspect(SourceCoordinatorActor actor, Name name, Purpose purpose, Instant deadline,
             MetaCallDeadline workflow) {
+        if (purpose == Purpose.DESCRIBE_TABLE) throw invalid(ERROR);
+        var row = lookup(actor, name, purpose, deadline, workflow);
+        if (row.hasDescription()) throw invalid(ERROR);
+        var table = row.getTable();
+        return new Observed(name, purpose, row.getGeneration(), row.getLive(),
+                row.hasTable() ? Optional.of(new Binding(table.getUuid(), table.getDeclarationSha256(),
+                        table.getVersion())) : Optional.empty());
+    }
+
+    /** This projection carries no physical declaration, object read proof or DDL precondition. */
+    public ByteString describe(SourceCoordinatorActor actor, Name name, Instant deadline, MetaCallDeadline workflow) {
+        if (name.table().isBlank()) throw invalid(ERROR);
+        return requireDescription(lookup(actor, name, Purpose.DESCRIBE_TABLE, deadline, workflow));
+    }
+
+    static ByteString requireDescription(LanceNamespaceObservation row) {
+        var columns = row.getDescription().getColumnsJson();
+        if (row.getOriginal().getPurpose() != Purpose.DESCRIBE_TABLE
+                || !row.getLive() || row.getGeneration() <= 0 || row.hasTable()
+                || !row.hasDescription() || columns.isEmpty() || columns.size() > MAX_COLUMNS
+                || !row.getDescription().getColumnsSha256().equals(
+                        ByteString.copyFrom(Sha256Digests.sha256().digest(columns.toByteArray())))) {
+            throw invalid(ERROR);
+        }
+        return columns;
+    }
+
+    private LanceNamespaceObservation lookup(SourceCoordinatorActor actor, Name name, Purpose purpose,
+            Instant deadline, MetaCallDeadline workflow) {
         var selection = new LanceDeclarationClient(channel, route).request(actor, name, deadline).build();
         var call = ReadLanceNamespaceRequest.newBuilder().setSelection(selection).setPurpose(purpose).build();
         var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceNamespaceMethod(),
-                ReadLanceNamespaceResponse.parser(), MAX_FRAME);
+                ReadLanceNamespaceResponse.parser(), purpose == Purpose.DESCRIBE_TABLE ? MAX_FRAME + MAX_COLUMNS : MAX_FRAME);
         workflow.limit(deadline);
         var response = MetaClient.unary(channel, method, call, MAX_FRAME, workflow);
         if (response.hasUnavailable()) {
@@ -125,10 +157,7 @@ public final class LanceNamespaceClient {
         var observed = ReadObservationChecks.requireReadCut(route, row.getOriginal().getSelection().getRoute(),
                 row.getApplied(), row.getObservedAt(), deadline);
         workflow.limit(ReadObservationChecks.requireExpiry(observed, row.getObservationExpiresAt(), deadline, ERROR));
-        var table = row.getTable();
-        return new Observed(name, purpose, row.getGeneration(), row.getLive(),
-                row.hasTable() ? Optional.of(new Binding(table.getUuid(), table.getDeclarationSha256(),
-                        table.getVersion())) : Optional.empty());
+        return row;
     }
 
     public long apply(Intent intent, Instant deadline, MetaCallDeadline workflow) {

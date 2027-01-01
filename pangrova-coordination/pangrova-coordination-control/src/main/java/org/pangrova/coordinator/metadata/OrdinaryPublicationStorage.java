@@ -174,6 +174,13 @@ public final class OrdinaryPublicationStorage {
         }
     }
 
+    /** Freeze only original Worker-produced Arrow slots, before scheduling joined rejection cleanup. */
+    public Runnable rejectedArrowInputs(CatalogDescriptor catalog, SourceTableState source,
+            Map<org.pangrova.protocol.v2.TaskRequest, ByteString> winners, Runnable terminalOwner) {
+        return new RejectedArrowInputs(catalog, source, winners, terminalOwner, providers,
+                () -> credentials(catalog, source.key().tenant(), source.datasetUri(), secrets));
+    }
+
     /** Reopen both existing immutable versions, never issue a new write. The original joined bytes are checked. */
     public org.pangrova.connector.api.metadata.PreparedSourcePublication recover(CatalogDescriptor catalog,
             LanceOrdinaryFinalObjects.RecoverySession session) throws IOException {
@@ -324,21 +331,25 @@ public final class OrdinaryPublicationStorage {
     static ObjectLocation exactManagedLocation(CatalogDescriptor catalog,
             org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment, String tenant, String datasetUri,
             String exactScope, SecretResolver secrets) {
-        var location = managedLocation(catalog, deployment, datasetUri, () -> {
-            var properties = catalog.properties();
-            var provider = StorageObjectScope.requireRemoteProvider(datasetUri);
-            String prefix = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".";
-            var credentials = new HashMap<String, String>();
-            credentials.put("access-key-id", secret(secrets, properties, prefix + "access-key", tenant));
-            credentials.put("secret-access-key", secret(secrets, properties, prefix + "secret-key", tenant));
-            String token = properties.getOrDefault(prefix + "security-token", "");
-            if (!token.isEmpty()) credentials.put("session-token", SecretTemplates.resolve(secrets, token, tenant));
-            return credentials;
-        });
+        var location = managedLocation(catalog, deployment, datasetUri,
+                () -> credentials(catalog, tenant, datasetUri, secrets));
         if (!exactScope.equals(location.revisionScopeSha256())) {
             throw new IllegalArgumentException("Ordinary final metadata differs from its original exact provider");
         }
         return location;
+    }
+
+    private static Map<String, String> credentials(CatalogDescriptor catalog, String tenant,
+            String datasetUri, SecretResolver secrets) {
+        var properties = catalog.properties();
+        var provider = StorageObjectScope.requireRemoteProvider(datasetUri);
+        String prefix = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".";
+        var credentials = new HashMap<String, String>();
+        credentials.put("access-key-id", secret(secrets, properties, prefix + "access-key", tenant));
+        credentials.put("secret-access-key", secret(secrets, properties, prefix + "secret-key", tenant));
+        String token = properties.getOrDefault(prefix + "security-token", "");
+        if (!token.isEmpty()) credentials.put("session-token", SecretTemplates.resolve(secrets, token, tenant));
+        return credentials;
     }
 
     /** Derive the exact deployment namespace without resolving or transmitting secrets. */

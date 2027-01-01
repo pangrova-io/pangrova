@@ -29,7 +29,7 @@ pub(super) enum Issued {
     IcebergCdc(u64),
     LanceOrdinary(u64, [u8; 32]),
     Materialization(u64),
-    MaterializationDependency(u64, [u8;32], [u8;32], [u8;32], [u8;32]),
+    MaterializationDependency(u64, bool, [u8;32], [u8;32], [u8;32], [u8;32]),
     MaterializationInterval(u64,[u8;32],[u8;32],[u8;32],[u8;32]),
     MaterializationEmpty(u64),
     MaterializationFull(u64,meta_protocol::source::materialization::FullTaskWindowSelection),
@@ -73,7 +73,7 @@ impl Issued {
             if let Some(v)=&materialization.interval{return Self::MaterializationInterval(revision,v.preparation,v.writer_binding_sha256,
                 v.signed_approval_sha256,v.signed_roster_sha256);}
             if let Some(d) = &materialization.dependency {
-                return Self::MaterializationDependency(revision,d.reader_intent_sha256,d.writer_binding_sha256,d.signed_approval_sha256,d.signed_roster_sha256);
+                return Self::MaterializationDependency(revision,d.empty,d.reader_intent_sha256,d.writer_binding_sha256,d.signed_approval_sha256,d.signed_roster_sha256);
             }
             return Self::Materialization(revision);
         }
@@ -115,7 +115,8 @@ impl Issued {
             Self::Paimon(r) => (r, b"paimon-insert-output/v1"),
             Self::PaimonMutation(r,b) => (r,b.as_ref().map_or(meta_protocol::source::paimon::mutation::WINDOW,|v|v.window())),
             Self::Materialization(r) => (r, b"materialization-output/v1"),
-            Self::MaterializationDependency(r, ..) => (r, meta_protocol::source::materialization::DEPENDENCY_WINDOW_PREFIX),
+            Self::MaterializationDependency(r, empty,..) => (r, if empty{meta_protocol::source::materialization::EMPTY_DEPENDENCY_WINDOW_PREFIX}
+                else{meta_protocol::source::materialization::DEPENDENCY_WINDOW_PREFIX}),
             Self::MaterializationInterval(r,..)=>(r,meta_protocol::source::materialization::INTERVAL_WINDOW_PREFIX),
             Self::MaterializationEmpty(r)=>(r,b"materialization-empty-output/v1"),
             Self::MaterializationFull(r,full)=>(r,if full.empty{meta_protocol::source::materialization::EMPTY_FULL_WINDOW_PREFIX}
@@ -213,7 +214,7 @@ pub(super) fn select(
         _ => None,
     };
     let dependency = match &issued {
-        Issued::MaterializationDependency(_, reader,binding,signed,roster) => Some((false,*reader,*binding,*signed,*roster)),
+        Issued::MaterializationDependency(_, _, reader,binding,signed,roster) => Some((false,*reader,*binding,*signed,*roster)),
         Issued::MaterializationInterval(_,prep,binding,signed,roster)=>Some((true,*prep,*binding,*signed,*roster)),
         _ => None,
     };
@@ -228,10 +229,11 @@ pub(super) fn select(
         Issued::PartitionedInsert(_, _) => return Ok(None),
         _ => None,
     };
+    let empty_dependency=matches!(&issued,Issued::MaterializationDependency(_,true,..));
     let (accepted_revision, prefix) = issued.binding();
     let mut window_id = if let Some((interval,original,binding,signed,_))=dependency {
         if interval{meta_protocol::source::materialization::interval_window_id(original,binding,signed).map_err(err)?}
-        else{meta_protocol::source::materialization::dependency_window_id(original,binding,signed).map_err(err)?}
+        else{meta_protocol::source::materialization::dependency_window_id(empty_dependency,original,binding,signed).map_err(err)?}
     } else if let Some(f)=&full{
         meta_protocol::source::materialization::full_window_id(f.empty,f.source_sha256,f.writer_binding_sha256,f.signed_approval_sha256).map_err(err)?
     } else {prefix.to_vec()};

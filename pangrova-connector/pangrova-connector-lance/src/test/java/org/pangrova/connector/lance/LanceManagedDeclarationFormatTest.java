@@ -28,6 +28,23 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 final class LanceManagedDeclarationFormatTest {
     @Test
+    void describeRestoresOnlyTheTypedColumnsAndRejectsPhysicalMetadata() {
+        var format = new LanceManagedDeclarationFormat();
+        var name = new SchemaTableName("sales", "files");
+        var projection = """
+                [{"name":"id","type":"BIGINT","signature":{"base":"BIGINT","parameters":[]}}]
+                """.strip();
+        var selected = format.describe(name, projection.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals(name, selected.table());
+        assertEquals(List.of("id"), selected.columns());
+        assertEquals(PangrovaType.BIGINT, selected.typedColumns().get(0).type());
+        assertEquals(Map.of(), selected.properties());
+        var mixed = projection.replace("\"name\"", "\"datasetUri\":\"s3://hidden\",\"name\"");
+        assertThrows(IllegalArgumentException.class,
+                () -> format.describe(name, mixed.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
+    @Test
     void preservesFileDeclarationAndRejectsChangesToTheOriginalIdentity() {
         var format = new LanceManagedDeclarationFormat();
         var typed = new ConnectorTableMetadata.Column("picture", PangrovaType.STRUCT, OptionalInt.empty(),

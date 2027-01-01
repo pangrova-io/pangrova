@@ -1150,8 +1150,8 @@ public final class CoordinatorBootstrap {
         }
         maintenanceLeadership = new MaintenanceLeadershipBootstrap(
                 maintenanceLeaderElection, moduleBootstrap);
-        maintenanceLeadership.start(config.governanceEnabled()
-                ? java.util.Optional.of(new MetaScheduledQualityRecovery(this::metaAuthority))
+        maintenanceLeadership.start(config.governanceEnabled() || config.streamingEnabled()
+                ? java.util.Optional.of(new MetaScheduledExecutionRecovery(this::metaAuthority))
                 : java.util.Optional.empty());
     }
 

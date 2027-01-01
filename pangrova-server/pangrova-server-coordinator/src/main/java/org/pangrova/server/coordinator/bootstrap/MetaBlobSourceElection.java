@@ -35,6 +35,9 @@ final class MetaBlobSourceElection {
     private record Elected(SourcePublicationIntentCodec.Write write,String cohort,String fragments,String authorization,
             long rows,Instant deadline,List<OriginalSourceTaskSelection.Released> winners) {}
     private Elected election;
+    private boolean voteStarted;
+    private boolean allocationStarted;
+    private boolean rejected;
     private MetaSourceObjects frames;
     private final Map<Partition, Registered> registrations = new HashMap<>();
     private final Map<Partition, OriginalSourceTaskSelection.Released> releases = new HashMap<>();
@@ -125,6 +128,14 @@ final class MetaBlobSourceElection {
                 "pangrova-elected-blob-genesis-v17\0" + frozen.commitment() + elected.fingerprint())));
         var elect = client.originalTask(frozen, owner.coordinatorCertificate(),
                 new SourceTaskIntentCodec.Elect(elected.fingerprint()), operation, deadline);
+        synchronized (this) {
+            if (voteStarted) {
+                // A confirmed election may be read again. Never repeat an uncertain mutation.
+                requireElection(target, empty, entry);
+                return;
+            }
+            voteStarted = true;
+        }
         if (!(client.mutate(elect, workflow) instanceof SourcePublicationAuthorityClient.Known voted)
                 || voted.receipt().getTaskProgress().getAction() != 4) throw new IllegalStateException("Original election not confirmed");
         requireCurrent.run();
@@ -135,15 +146,48 @@ final class MetaBlobSourceElection {
             election=actual;
         }
     }
+    /** Rejoin the immutable vote and original released task frames. No provider allocation is needed. */
+    private synchronized Elected requireElection(QualifiedTableName target, SourceTableState source, WriteCommitEntry entry) {
+        var actual = election;
+        if (actual == null || rejected || allocationStarted || !actual.deadline().isAfter(Instant.now())
+                || !actual.write().source().datasetUri().equals(source.datasetUri())
+                || !actual.write().source().tableId().equals(source.tableId())
+                || actual.write().source().generation() != source.generation()
+                || !actual.write().source().tenant().equals(entry.tenantId())
+                || !actual.write().owner().anchor().executionId().equals(entry.queryId())
+                || actual.write().baseVersion() != source.version() || !actual.write().source().table().equals(target.table())
+                || !actual.write().source().schema().equals(target.schema())
+                || !actual.write().source().catalog().equals(target.catalog())) {
+            throw new SecurityException("No exact original election for this publication");
+        }
+        var vote = source.version() == 0
+                ? OriginalSourceTaskSelection.electGenesis(source, entry, target, plan.partitions(), actual.winners())
+                : OriginalSourceTaskSelection.electAppend(source, entry, target, plan.partitions(), actual.winners());
+        if (!actual.write().fingerprint().equals(vote.fingerprint()) || !actual.cohort().equals(vote.cohortSha256())
+                || !actual.fragments().equals(vote.fragmentsSha256()) || actual.rows() != vote.rows()
+                || !actual.authorization().equals(vote.authorizationSha256())) {
+            throw new SecurityException("Changed original Blob election");
+        }
+        return actual;
+    }
+
+    long qualityRows(QualifiedTableName target, SourceTableState source, WriteCommitEntry entry) {
+        return requireElection(target, source, entry).rows();
+    }
+
+    synchronized List<TaskRequest> reject(QualifiedTableName target, SourceTableState source, WriteCommitEntry entry) {
+        var actual = requireElection(target, source, entry);
+        rejected = true;
+        return actual.winners().stream().map(OriginalSourceTaskSelection.Released::request).toList();
+    }
+
     Allocated allocate(CoordinatorMetaRuntime runtime, QualifiedTableName target, SourceTableState source,
             WriteCommitEntry entry,Runnable requireCurrent) {
         final Elected actual;
-        synchronized(this){actual=election;}
-        if(actual==null || !actual.write().fingerprint().equals(entry.commitFingerprint())
-                || !actual.write().owner().anchor().executionId().equals(entry.queryId())
-                || actual.write().baseVersion()!=source.version() || !actual.write().source().table().equals(target.table())
-                || !actual.write().source().schema().equals(target.schema()) || !actual.write().source().catalog().equals(target.catalog()))
-            throw new SecurityException("No exact original election for this publication");
+        synchronized (this) {
+            actual = requireElection(target, source, entry);
+            allocationStarted = true;
+        }
         requireCurrent.run();
         var write=actual.write();var deadline=actual.deadline();
         var client=runtime.sourcePublicationAuthority();var workflow=MetaCallDeadline.start(deadline,Duration.ofSeconds(30));

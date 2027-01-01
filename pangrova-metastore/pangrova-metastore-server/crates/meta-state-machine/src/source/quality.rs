@@ -209,11 +209,8 @@ pub(super) fn authorize_result(
     let Some(table) = binding(selected, &request.target, &request.principal, false)? else {
         return Ok(None);
     };
-    // A native Lance publication is not a signed quality scan. Do not let a
-    // submitted result infer execution authority from an existing rule.
-    if table.lance.is_some() {
-        return Ok(None);
-    }
+    // A publication alone never authorizes RUN. Require the original child
+    // holds for every native-format rule before matching the complete roster.
     if table.paimon.is_some() && !apply::paimon_quality_reader::result_holds(selected,request,now)? {return Ok(None);}
     if table.lance.is_some() && !apply::lance_quality_reader::result_holds(selected,request,now)? {return Ok(None);}
     Ok(selected

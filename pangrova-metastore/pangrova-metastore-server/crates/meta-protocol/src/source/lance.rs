@@ -424,6 +424,31 @@ mod tests {
     }
 
     #[test]
+    fn describe_projects_only_verified_columns_of_the_selected_identity() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut d = command().declaration;
+        let columns = r#"[{"name":"id","type":"BIGINT","signature":{"base":"BIGINT","parameters":[]}}]"#;
+        let doc = serde_json::json!({
+            "catalog": "lake", "tenantId": "tenant", "table": {"schema":"sales","table":"files"},
+            "datasetUri": d.source.dataset_uri, "tableId": d.source.table_id,
+            "schemaFence": STANDARD.encode(d.schema_sha256),
+            "version":0,"revision":1,"rowCount":0,
+            "properties":{"private":"not visible"},
+            "columns": serde_json::from_str::<serde_json::Value>(columns).unwrap()
+        });
+        d.document = serde_json::to_vec(&doc).unwrap();
+        d.declaration_sha256 = Sha256::digest(&d.document).into();
+        let selected = namespace::Description::project(&d).unwrap();
+        assert_eq!(selected.columns, columns.as_bytes());
+        assert_eq!(hex(&selected.digest), "72a8aad8a194912730ba90c4af58e9fe06dec2c05f7f8ae2faf5e0dd79527904");
+        let mut other = d.clone();
+        other.source.table_id = "different".into();
+        assert!(namespace::Description::project(&other).is_err());
+        d.declaration_sha256[0] ^= 1;
+        assert!(namespace::Description::project(&d).is_err());
+    }
+
+    #[test]
     fn event_declaration_requires_the_original_typed_primary_key() {
         let mut declaration=command().declaration;
         for document in [

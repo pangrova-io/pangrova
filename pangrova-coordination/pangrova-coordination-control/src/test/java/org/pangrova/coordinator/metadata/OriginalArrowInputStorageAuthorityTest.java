@@ -49,6 +49,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
 class OriginalArrowInputStorageAuthorityTest {
@@ -56,12 +57,16 @@ class OriginalArrowInputStorageAuthorityTest {
     private static final String ENDPOINT = "https://storage.example.invalid";
     private static final String REGION = "test-region";
 
-    @Test
-    void dispatcherFreezesOriginalGenerationAfterFinalAuthorityAndReopensItWithoutReresolving() {
-        var descriptor = new CatalogDescriptor("catalog", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
+    private static CatalogDescriptor deployment() {
+        return new CatalogDescriptor("catalog", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
                 Map.of("warehouse", "s3://warehouse", "native.storage.s3.endpoint", ENDPOINT,
                         "native.storage.s3.region", REGION, "native.storage.s3.path-style-access", "true",
                         "native.storage.s3.tls-enabled", "true"), "", Set.of("tenant"), "incarnation", 3);
+    }
+
+    @Test
+    void dispatcherFreezesOriginalGenerationAfterFinalAuthorityAndReopensItWithoutReresolving() {
+        var descriptor = deployment();
         var initial = task(descriptor);
         var resolutions = new AtomicInteger();
         var registry = new CatalogRegistry(memoryTableStores(), new MetadataBootstrapTest.InMemoryCatalogDeployments(),
@@ -96,6 +101,74 @@ class OriginalArrowInputStorageAuthorityTest {
         } finally {
             registry.shutdown();
         }
+    }
+
+    @Test
+    void rejectedArrowRetiresOnlyOriginalAttemptAndObservesAnUncertainDelete() {
+        var catalog = deployment();
+        TaskRequest issued;
+        try (var dispatcher = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), new NoOpTracingProvider())) {
+            dispatcher.setControlEpochSupplier(() -> 7);
+            dispatcher.setExecutionOwnerResolver(ignored -> new ExecutionOwnerIdentity("owner", "instance", 5));
+            dispatcher.setOriginalInputStorageResolver(task -> OriginalArrowInputStorageAuthority.resolve(catalog, task));
+            issued = dispatcher.bindControlIdentity(SubmitTaskRequest.from(task(catalog))).taskRequest();
+        }
+        var plan = OriginalArrowInputTaskPlan.require(issued);
+        var source = new org.pangrova.connector.api.metadata.SourceTableState(
+                new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "media")),
+                "physical", ROOT, 1, 1, 0, 0, ProtocolChecksums.sha256(new byte[]{1}).getDigest().toByteArray(),
+                new byte[]{1});
+        var uri = plan.getObjectUris(0);
+        var revision = org.pangrova.protocol.v2.ExactObjectRevisionRef.newBuilder()
+                .setProvider(org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_S3)
+                .setScopeSha256(plan.getStorageAuthority().getExactRevisionScopeSha256())
+                .setObjectKey(java.net.URI.create(uri).getPath().substring(1))
+                .setVersionId("created-version").setSizeBytes(128);
+        var slot = org.pangrova.protocol.v2.ArtifactObject.newBuilder().setObjectId("arrow")
+                .setOpaqueUri(uri).setChecksum(ProtocolChecksums.sha256(new byte[]{2})).setSizeBytes(128)
+                .setObjectRole("TABULAR_DATA").setRowCount(1).setSourceObjectId(issued.getAttempt().getTaskId())
+                .setScope(org.pangrova.protocol.v2.ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT)
+                .setS3VersionId("created-version").setExactRevision(revision).build();
+        var fragment = org.pangrova.protocol.v2.LanceOriginalArrowInputFragment.newBuilder()
+                .setTaskAttempt(issued.getAttempt()).setContractVersion(1)
+                .setAllocationSha256(ProtocolChecksums.sha256(plan.toByteArray())).setIssuedTask(plan)
+                .addObjects(slot).setRowsWritten(1).setInputBytes(128).build();
+        var live = new java.util.concurrent.atomic.AtomicBoolean();
+        var effects = new java.util.ArrayList<String>();
+        var expected = ArtifactStorageAuthorityContract.decodeTypedRevision(slot).orElseThrow();
+        var accessorType = org.pangrova.filesystem.api.object.ObjectStoreAccessor.class;
+        var accessor = accessorType.cast(java.lang.reflect.Proxy.newProxyInstance(accessorType.getClassLoader(),
+                new Class<?>[]{accessorType}, (proxy, method, args) -> {
+                    if (method.getName().equals("storageType")) return StorageType.S3;
+                    if (method.getName().equals("supportsExactVersionReads")) return true;
+                    assertThat(args[1]).isEqualTo(expected);
+                    ((Runnable) args[3]).run();
+                    effects.add(method.getName());
+                    if (method.getName().equals("reclaimRevisionWithEvidence")) throw new java.io.IOException("lost reply");
+                    return java.util.Optional.of(new org.pangrova.common.file.ExactObjectReclaimEvidence(
+                            expected, (String) args[2], org.pangrova.common.enums.ExactObjectReclaimObservation.ALREADY_ABSENT,
+                            org.pangrova.common.enums.ExactObjectAbsenceReason.NO_SUCH_VERSION));
+                }));
+        var provider = new org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider() {
+            @Override public StorageType storageType() { return StorageType.S3; }
+            @Override public org.pangrova.filesystem.api.object.ObjectStoreAccessor accessor(
+                    org.pangrova.filesystem.api.profile.StorageProfile profile) { return accessor; }
+            @Override public void close() {}
+        };
+        Runnable owner = () -> { if (!live.get()) throw new SecurityException("lost owner"); };
+        var changed = fragment.toBuilder().setObjects(0, slot.toBuilder().setOpaqueUri(plan.getObjectUris(1))).build();
+        assertThatThrownBy(() -> new RejectedArrowInputs(catalog, source, Map.of(issued, changed.toByteString()),
+                owner, ignored -> provider, Map::of)).isInstanceOf(IllegalArgumentException.class);
+        var cleanup = new RejectedArrowInputs(catalog, source, Map.of(issued, fragment.toByteString()),
+                owner, ignored -> provider, Map::of);
+        assertThatThrownBy(cleanup::run).isInstanceOf(SecurityException.class);
+        assertThat(effects).isEmpty();
+        live.set(true);
+        assertThatThrownBy(cleanup::run).isInstanceOf(java.io.UncheckedIOException.class);
+        cleanup.run();
+        cleanup.run();
+        assertThat(effects).containsExactly("reclaimRevisionWithEvidence", "observeRevisionAbsence");
     }
 
     /** Only deployed catalog identity is used by the original-input planning path. */

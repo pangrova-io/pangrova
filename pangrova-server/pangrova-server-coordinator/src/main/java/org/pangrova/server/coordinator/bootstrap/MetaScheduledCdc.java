@@ -27,16 +27,43 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /** Single-partition maintenance windows use the stream creator and a charged execution, never a SQL session. */
-record MetaScheduledCdc(CoordinatorMetaRuntime runtime, MetaExecutionAnchorStore anchors,
-                        MetaQueryJournalPublisher publisher, Duration lease,
-                        Function<UserIdentity, VerifiedTenant> tenantAdmission, NativeDatasetControlBootstrap nativeControl) {
+final class MetaScheduledCdc {
     private static final Duration BUDGET = Duration.ofSeconds(5);
+    private final CoordinatorMetaRuntime runtime;
+    private final MetaExecutionAnchorStore anchors;
+    private final MetaQueryJournalPublisher publisher;
+    private final Duration lease;
+    private final Function<UserIdentity, VerifiedTenant> tenantAdmission;
+    private final NativeDatasetControlBootstrap nativeControl;
+    private final PendingTerminals pending = new PendingTerminals();
+
+    MetaScheduledCdc(CoordinatorMetaRuntime runtime, MetaExecutionAnchorStore anchors,
+            MetaQueryJournalPublisher publisher, Duration lease,
+            Function<UserIdentity, VerifiedTenant> tenantAdmission, NativeDatasetControlBootstrap nativeControl) {
+        this.runtime = runtime;
+        this.anchors = anchors;
+        this.publisher = publisher;
+        this.lease = lease;
+        this.tenantAdmission = tenantAdmission;
+        this.nativeControl = nativeControl;
+    }
+
+    NativeDatasetControlBootstrap nativeControl() {
+        return nativeControl;
+    }
+
+    MetaQueryJournalPublisher publisher() {
+        return publisher;
+    }
 
     record Grant(ExecutionAnchor anchor, long controlEpoch, MetaQueryJournalPublisher.InitialQueryEvent initial,
                  QueryAcceptanceRequest request, ScheduledCdc origin, UUID tableUuid) {}
@@ -44,6 +71,7 @@ record MetaScheduledCdc(CoordinatorMetaRuntime runtime, MetaExecutionAnchorStore
     Grant request(StreamState stream, Scope scope, Definition definition, CoordinatorProcessFence holder, long term,
             Map<TopicPartitionOffset, Long> startOffsets, Map<TopicPartitionOffset, Long> endOffsets,
             UUID tableUuid) {
+        pending.requireSpace();
         if (!scope.tenant().equals(stream.tenantId()) || !scope.principal().equals(stream.creatorIdentity())
                 || !definition.name().equals(stream.streamName()) || stream.epoch() != definition.epoch()
                 || !stream.checkpointId().equals("stream:" + definition.checkpoint())
@@ -87,7 +115,8 @@ record MetaScheduledCdc(CoordinatorMetaRuntime runtime, MetaExecutionAnchorStore
         try {
             var selected = publisher.resolveWrite(initial.subject(), initial.owner(), initial.acceptanceSha256(),
                     deadline, MetaCallDeadline.start(deadline, BUDGET));
-            if (selected.isEmpty() || !selected.orElseThrow().commitFingerprint().equals(commitFingerprint)) {
+            if (selected.isEmpty() || !selected.orElseThrow().commitFingerprint().equals(commitFingerprint)
+                    || !selected.orElseThrow().committedSourceHead().table().equals(grant.tableUuid())) {
                 throw new SecurityException("CDC commit has no matching durable write and receipt");
             }
         } catch (IOException failure) {
@@ -120,16 +149,60 @@ record MetaScheduledCdc(CoordinatorMetaRuntime runtime, MetaExecutionAnchorStore
         } catch (StatusRuntimeException | QueryRejectedException | SqlSessionException | IllegalStateException lost) {
             if (!attempt.dispatched()) throw lost;
             // A committed terminal may have lost its response. Never issue another reservation or provider write.
+            Runnable confirm = () -> publisher.confirmTerminal(binding, grant.request(), state, eventId,
+                    now.toEpochMilli(), outcome, audit);
             try {
-                publisher.confirmTerminal(binding, grant.request(), state, eventId, now.toEpochMilli(), outcome, audit);
-            } catch (IllegalStateException | QueryRejectedException | SqlSessionException | StatusRuntimeException pending) {
-                lost.addSuppressed(pending);
+                confirm.run();
+            } catch (IllegalStateException | QueryRejectedException | SqlSessionException | StatusRuntimeException unresolved) {
+                pending.retain(current, confirm);
+                lost.addSuppressed(unresolved);
                 throw lost;
             }
         }
         // Renewal can advance the lease during object storage I/O. A replacement grant must never be released.
         if (!anchors.releaseLocallyDrainedQuery(currentGrant(current))) {
             throw new IllegalStateException("CDC execution retirement remains unconfirmed");
+        }
+    }
+
+    void resolveOne() {
+        pending.resolveOne(anchors::current, anchors::releaseLocallyDrainedQuery);
+    }
+
+    /** Discovery-thread locators only. The original immutable Meta frames are the sole proof of completion. */
+    static final class PendingTerminals {
+        private record Locator(ExecutionAnchor owner, Runnable confirm) {}
+
+        private final ArrayDeque<Locator> unresolved = new ArrayDeque<>();
+
+        void requireSpace() {
+            if (unresolved.size() >= CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS) {
+                throw new IllegalStateException("CDC terminal recovery has reached the execution limit");
+            }
+        }
+
+        void retain(ExecutionAnchor owner, Runnable confirm) {
+            requireSpace();
+            unresolved.addLast(new Locator(owner, confirm));
+        }
+
+        void resolveOne(Function<String, Optional<ExecutionAnchor>> current, Predicate<ExecutionAnchor> release) {
+            var original = unresolved.pollFirst();
+            if (original == null) return;
+            var owner = original.owner();
+            ExecutionAnchor after;
+            try {
+                var before = current.apply(owner.executionId()).orElse(null);
+                if (!MetaExecutionGrants.sameOrRenewed(owner, before)) return;
+                original.confirm().run();
+                after = current.apply(owner.executionId()).orElse(null);
+                if (!MetaExecutionGrants.sameOrRenewed(before, after)) return;
+            } catch (RuntimeException failure) {
+                unresolved.addLast(original);
+                throw failure;
+            }
+            // Once submitted, release and any lost response belong solely to MetaExecutionAnchorStore.
+            if (!release.test(after)) throw new IllegalStateException("CDC execution retirement remains unconfirmed");
         }
     }
 

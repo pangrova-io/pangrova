@@ -980,7 +980,15 @@ final class CoordinatorMetaRuntimeTlsTest {
             var harness = OriginalTaskHarness.create(fixture.runtime);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
                     harness.location, harness.accessor, harness.tasks, harness.writes, id -> null, temporary);
-            emitter.emit(harness.request, harness.worker);
+            var registrar = new CoordinatorMetaOriginalSourceTaskRegistrar(
+                    harness.location, harness.accessor, harness.tasks, harness.writes);
+            var seal = CanonicalTaskAdmissionSeals.create(harness.request.taskRequest());
+            // The production emitter cannot register or send this task without its accepted statement.
+            assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("original foreground admission");
+            assertThat(fixture.sourceAuthority.registrations).hasValue(0);
+            assertThat(harness.accessor.puts).hasValue(0);
+            registrar.ensureOriginalTaskSelection(fixture.runtime, harness.request, seal, harness.worker);
             assertThat(fixture.sourceAuthority.registrations).hasValue(1);
             var first = fixture.sourceAuthority.last;
             assertThat(first).isNotNull();
@@ -1007,7 +1015,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(harness.accessor.puts).hasValue(2);
             assertThat(harness.accessor.verifiedHeads).hasValue(2);
 
-            emitter.emit(harness.request, harness.worker);
+            registrar.ensureOriginalTaskSelection(fixture.runtime, harness.request, seal, harness.worker);
             assertThat(fixture.sourceAuthority.registrations).hasValue(2);
             assertThat(fixture.sourceAuthority.last).isEqualTo(first);
             assertThat(harness.accessor.puts).hasValue(2);
@@ -1022,6 +1030,9 @@ final class CoordinatorMetaRuntimeTlsTest {
             var harness = OriginalTaskHarness.create(fixture.runtime);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
                     harness.location, harness.accessor, harness.tasks, harness.writes, id -> null, temporary);
+            var registrar = new CoordinatorMetaOriginalSourceTaskRegistrar(
+                    harness.location, harness.accessor, harness.tasks, harness.writes);
+            var seal = CanonicalTaskAdmissionSeals.create(harness.request.taskRequest());
             var foreignWorker = new WorkerInfo("worker-a", "worker.example", 8090, 8091, 0,
                     org.pangrova.scheduler.api.enums.HealthState.ACTIVE,
                     org.pangrova.common.enums.MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024,
@@ -1048,7 +1059,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("execution owner");
             var tooWide = OriginalTaskHarness.worker(Character.toString(0x1f680).repeat(32) + "x");
-            assertThatThrownBy(() -> emitter.emit(harness.request, tooWide))
+            assertThatThrownBy(() -> registrar.ensureOriginalTaskSelection(fixture.runtime, harness.request, seal, tooWide))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("registration inputs");
             assertThat(harness.accessor.puts).hasValue(0);
@@ -1056,24 +1067,24 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(fixture.sourceAuthority.registrations).hasValue(0);
 
             fixture.sourceAuthority.denied = true;
-            assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
+            assertThatThrownBy(() -> registrar.ensureOriginalTaskSelection(fixture.runtime, harness.request, seal, harness.worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("denied or unavailable");
             fixture.sourceAuthority.denied = false;
             fixture.sourceAuthority.unavailable = true;
-            assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
+            assertThatThrownBy(() -> registrar.ensureOriginalTaskSelection(fixture.runtime, harness.request, seal, harness.worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("denied or unavailable");
             fixture.sourceAuthority.unavailable = false;
             assertThat(fixture.sourceAuthority.registrations).hasValue(2);
 
-            // A second emitter owns its own task/write trackers; production constructs exactly one per process.
             var isolatedTasks = new CoordinatorTaskTracker();
             isolatedTasks.registerTask(harness.executionId, harness.taskId);
             isolatedTasks.registerTaskRequest(harness.taskId, harness.request);
-            var missingRoute = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    null, null, isolatedTasks, new NativeWriteCommitTracker(), id -> null, temporary);
-            assertThatThrownBy(() -> missingRoute.emit(harness.request, harness.worker))
+            var missingRoute = new CoordinatorMetaOriginalSourceTaskRegistrar(
+                    null, null, isolatedTasks, new NativeWriteCommitTracker());
+            assertThatThrownBy(() -> missingRoute.ensureOriginalTaskSelection(
+                    fixture.runtime, harness.request, seal, harness.worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("meta.source-frame-provider.storage.*");
         }
@@ -1131,9 +1142,10 @@ final class CoordinatorMetaRuntimeTlsTest {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
             var harness = new OriginalTaskHarness(fixture.runtime, 1, generation, matchingManifest, namingScheme);
-            var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null, temporary);
-            assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
+            var registrar = new CoordinatorMetaOriginalSourceTaskRegistrar(
+                    harness.location, harness.accessor, harness.tasks, harness.writes);
+            var seal = CanonicalTaskAdmissionSeals.create(harness.request.taskRequest());
+            assertThatThrownBy(() -> registrar.ensureOriginalTaskSelection(fixture.runtime, harness.request, seal, harness.worker))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining(reason);
             assertThat(harness.accessor.puts).hasValue(0);
@@ -1147,9 +1159,10 @@ final class CoordinatorMetaRuntimeTlsTest {
         try (var fixture = new Fixture()) {
             fixture.runtime.start(18080);
             var harness = new OriginalTaskHarness(fixture.runtime, 257);
-            var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null, temporary);
-            assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
+            var registrar = new CoordinatorMetaOriginalSourceTaskRegistrar(
+                    harness.location, harness.accessor, harness.tasks, harness.writes);
+            var seal = CanonicalTaskAdmissionSeals.create(harness.request.taskRequest());
+            assertThatThrownBy(() -> registrar.ensureOriginalTaskSelection(fixture.runtime, harness.request, seal, harness.worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("registration inputs")
                     .cause().isInstanceOf(IllegalArgumentException.class)

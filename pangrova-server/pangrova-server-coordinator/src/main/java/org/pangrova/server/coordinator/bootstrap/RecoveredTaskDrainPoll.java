@@ -26,7 +26,6 @@ import org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorCallbackLi
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.pangrova.server.coordinator.bootstrap.enums.CompactionVisit;
-import org.pangrova.server.coordinator.bootstrap.enums.CdcVisit;
 
 /** Collects compact Worker exit evidence independently of logical query replay. */
 final class RecoveredTaskDrainPoll implements AutoCloseable {
@@ -43,15 +42,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         void defer(ExecutionAnchor claim);
     }
 
-    private volatile java.util.function.Function<ExecutionAnchor, CdcVisit> cdcRecovery;
     private volatile CompactionRecovery compactionRecovery;
-
-    synchronized void installCdcRecovery(java.util.function.Function<ExecutionAnchor, CdcVisit> recovery) {
-        if (closed || scheduler != null || cdcRecovery != null) {
-            throw new IllegalStateException("CDC recovery must be installed before the HA drain owner starts");
-        }
-        cdcRecovery = java.util.Objects.requireNonNull(recovery);
-    }
 
     synchronized void installCompactionRecovery(CompactionRecovery recovery) {
         if (closed || scheduler != null || compactionRecovery != null) {
@@ -215,23 +206,6 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         boolean submitted = false;
         CoordinatorCallbackLifetime.Operation continuation = null;
         try {
-            var cdc = cdcRecovery;
-            if (cdc != null) {
-                switch (cdc.apply(current.claim())) {
-                    case RETIRED, DEFERRED -> {
-                        submitted = true;
-                        complete(current, null);
-                        return;
-                    }
-                    case RETRY -> {
-                        submitted = true;
-                        complete(current, current.delayed(retryNanos));
-                        return;
-                    }
-                    case OTHER -> { }
-                    default -> throw new IllegalStateException("Unknown CDC recovery disposition");
-                }
-            }
             var compaction = compactionRecovery;
             if (compaction != null) {
                 switch (compaction.visit(current.claim())) {

@@ -259,6 +259,7 @@ impl ExecutionOwnerService {
                     .map_or_else(Vec::new, |proof| proof.canonical_generation.clone()),
                 materialization_empty_declaration:v.selected.materialization_empty_declaration.unwrap_or_default(),
                 materialization_native_input:v.selected.materialization_native_input.unwrap_or_default(),
+                shuffle_iceberg_native_input: v.selected.shuffle_iceberg_native_input.unwrap_or_default(),
                 iceberg_write_head: v.selected.write_head.map(|h| wire::IcebergWriteHead {
                     canonical_metadata_ref: h.canonical_metadata_ref,
                     table_location: h.table_location,
@@ -266,7 +267,7 @@ impl ExecutionOwnerService {
                     format_version: h.format_version.into(),
                 }),
             };
-            let response_limit = if ordinary_scalar || protected_lance || lance_quality || materialization_reader || materialization_empty || materialization_native { transport::WORKER_MRD_PROOF_BYTES } else { transport::WORKER_PROOF_BYTES };
+            let response_limit = if ordinary_scalar || protected_lance || lance_quality || materialization_reader || materialization_empty || materialization_native || !observation.shuffle_iceberg_native_input.is_empty() { transport::WORKER_MRD_PROOF_BYTES } else { transport::WORKER_PROOF_BYTES };
             if observation.encoded_len() > response_limit {
                 return Err(ReadFailure::Unavailable);
             }

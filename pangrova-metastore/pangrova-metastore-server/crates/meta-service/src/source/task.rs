@@ -45,7 +45,7 @@ fn task_frame_reference(
     })
 }
 
-fn decode_registration(
+pub(super) fn decode_registration(
     w: wire::RegisterOriginalSourceTaskRequest,
 ) -> Result<(MetaScopeRoute, InstantValue, OriginalTaskSelectionRequest), Status> {
     use prost::Message;
@@ -155,7 +155,21 @@ pub(super) async fn finish(
     certificate: [u8; 32],
     w: wire::FinishOriginalSourceTaskRequest,
 ) -> Result<Response<wire::SourceAuthorityMutationResponse>, Status> {
-    use meta_protocol::source::task::{OriginalTaskEvidence, OriginalTaskFinishRequest};
+    let (route, absolute, input) = decode_finish(w)?;
+    submit(
+        service,
+        certificate,
+        route,
+        absolute,
+        meta_protocol::source::task::OriginalTaskEvidence::Finished(input),
+    )
+    .await
+}
+
+pub(super) fn decode_finish(
+    w: wire::FinishOriginalSourceTaskRequest,
+) -> Result<(MetaScopeRoute, InstantValue, meta_protocol::source::task::OriginalTaskFinishRequest), Status> {
+    use meta_protocol::source::task::OriginalTaskFinishRequest;
     use prost::Message;
     if w.encoded_len() > MAX_REGISTER_ORIGINAL_TASK_BYTES {
         return Err(Status::resource_exhausted("original terminal input bound"));
@@ -180,14 +194,7 @@ pub(super) async fn finish(
     input
         .validate_selector()
         .map_err(|_| invalid("invalid original terminal selector"))?;
-    submit(
-        service,
-        certificate,
-        route,
-        absolute,
-        OriginalTaskEvidence::Finished(input),
-    )
-    .await
+    Ok((route, absolute, input))
 }
 
 pub(super) async fn stage_result(
