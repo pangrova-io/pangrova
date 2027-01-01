@@ -123,18 +123,6 @@ fn write_cut(i:&Intent,pin:&Pin)->io::Result<Option<journal::WriteSourceQualityC
     }))
 }
 
-pub(in crate::source) fn current(
-    selected: &mut Selected<'_, '_>, i: &Intent, route: &MetaScopeRoute, transport: &SourceTransportActor,
-    now: InstantValue, provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<Option<(u64, Pin)>> {
-    if authorize(selected, i, route, transport, now, provider)?.is_none() { return Ok(None); }
-    let Some((revision, pin)) = both(selected, i.owner_key(selected.generation).map_err(err)?)? else { return Ok(None) };
-    if &pin.intent != i || observe(selected, i, now)?.as_ref() != Some(&pin) || selected.exhausted {
-        return Ok(None);
-    }
-    Ok(Some((revision, pin)))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(in crate::source) fn read(
     selected:&mut Selected<'_, '_>, q:&lance::Query, selection:&quality_read::Selection, route:&MetaScopeRoute,

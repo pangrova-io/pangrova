@@ -138,7 +138,6 @@ impl SourceSnapshotContext<'_, '_> {
                 }
                 Ok(())
             }
-            _ => Err(err("orphan maintenance execution index")),
         }
     }
 }

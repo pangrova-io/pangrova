@@ -49,7 +49,7 @@ impl ModeChangeIntent{
                 ||self.fence.replacement&&self.original.request.identity.dynamic_table{return Err(CodecError::Inconsistent)}
         self.fence.append(p)?;if self.fence.replacement{p.push(REPLACEMENT)}self.original.append(p)
     }
-    pub fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
         let mut fence=ModeChangeFence::read(r)?;
         if r.rest.first()==Some(&REPLACEMENT){r.u8()?;fence.replacement=true}
         let value=Self{fence,original:Intent::read(r)?};value.append(&mut Vec::new())?;Ok(value)
@@ -136,7 +136,7 @@ impl ModeChangeRow{
         if self.fence.replacement{p.push(REPLACEMENT)}
         Ok(())
     }
-    pub fn read(r:&mut Cursor<'_>,revision:u64)->Result<Self,CodecError>{
+    pub(crate) fn read(r:&mut Cursor<'_>,revision:u64)->Result<Self,CodecError>{
         let mut fence=ModeChangeFence::read(r)?;let original_statement_sha256=hash(r)?;let pending=Pending::read(r)?;let previous=Box::new(Declaration::read(r)?);
         let committed=match r.u8()?{0=>None,1=>Some(PersistedLogId::read_payload(r)?),_=>return Err(CodecError::Kind)};
         if r.rest.first()==Some(&REPLACEMENT){r.u8()?;fence.replacement=true}

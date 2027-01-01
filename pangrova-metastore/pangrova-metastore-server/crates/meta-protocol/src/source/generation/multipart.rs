@@ -91,7 +91,7 @@ impl State {
         p.push(u8::from(self.verified));
         Ok(())
     }
-    pub fn read(r: &mut Cursor<'_>) -> Result<Self> {
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
         let ordinal = r.u16()?;
         let size = r.u64()?;
         let hash = digest(r)?;
