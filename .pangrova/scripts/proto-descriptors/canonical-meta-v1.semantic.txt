@@ -4131,6 +4131,20 @@ file {
     field { name: "compact" number: 13 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "compact" }
   }
   message_type {
+    name: "ManagedPaimonReadColumn"
+    field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "fieldId" }
+    field { name: "name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    field { name: "readable" number: 3 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "readable" }
+    field { name: "mask" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "mask" proto3_optional: true }
+    oneof_decl { name: "_mask" }
+  }
+  message_type {
+    name: "ManagedPaimonReadPolicy"
+    field { name: "row_filter" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "rowFilter" proto3_optional: true }
+    field { name: "columns" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonReadColumn" json_name: "columns" }
+    oneof_decl { name: "_row_filter" }
+  }
+  message_type {
     name: "ManagedPaimonSchemaObservation"
     field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
     field { name: "table" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
@@ -4148,6 +4162,7 @@ file {
     field { name: "schema_revision" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "schemaRevision" }
     field { name: "publication" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonPage" json_name: "publication" }
     field { name: "raw_read" number: 16 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "rawRead" }
+    field { name: "read_policy" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonReadPolicy" json_name: "readPolicy" }
   }
   message_type {
     name: "ManagedIcebergTableByIdQuery"

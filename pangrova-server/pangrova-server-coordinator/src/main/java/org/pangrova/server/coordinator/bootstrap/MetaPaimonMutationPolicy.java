@@ -100,16 +100,25 @@ record MetaPaimonMutationPolicy(PaimonMutationActions actions, QualifiedTableNam
                 || !observation.writePrivileges().equals(original) || observation.declaration().hasGeneratedColumns()
                 || observation.synchronousInsert().isPresent() || observation.reads().size() != 1) throw denied();
         var read = observation.reads().get(0);
-        if (!read.table().equals(target) || read.privilege() != Privilege.SELECT || read.columns().isEmpty()
-                || read.readMode() != AuthorizedReadMode.SECURITY_TRANSFORMED || read.observedPolicy().rowFilter().isPresent()
-                || !read.observedPolicy().columnMasks().keySet().equals(read.columns())
-                || read.observedPolicy().columnMasks().values().stream().anyMatch(Optional::isPresent)) throw denied();
+        if (!read.table().equals(target)) throw denied();
+        requireUnmaskedRead(read);
         var evidence = new ArrayList<TablePermission>();
         evidence.add(read);
         for (var requirement : original) evidence.add(new TablePermission(target, Set.of(),
                 requirement, AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty()));
         return DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(evidence,
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(observation.declaration(), List.of()))));
+    }
+
+    /** A fixed-PK mutation reads only RAW rows: filters, masks and partial columns fail closed. */
+    static void requireUnmaskedRead(DeferredAuthorizationScope.TablePermission read) {
+        if (read.privilege() != Privilege.SELECT || read.columns().isEmpty()
+                || read.readMode() != AuthorizedReadMode.SECURITY_TRANSFORMED
+                || read.observedPolicy().rowFilter().isPresent()
+                || !read.observedPolicy().columnMasks().keySet().equals(read.columns())
+                || read.observedPolicy().columnMasks().values().stream().anyMatch(Optional::isPresent)) {
+            throw denied();
+        }
     }
 
     private EnumSet<Privilege> requiredWrites() {

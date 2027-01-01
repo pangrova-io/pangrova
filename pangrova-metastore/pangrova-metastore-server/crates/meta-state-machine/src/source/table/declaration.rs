@@ -166,26 +166,55 @@ fn authorized_at(
     }
     if matches!(purpose, PaimonSchemaPurpose::Read | PaimonSchemaPurpose::Dataset(_)
         | PaimonSchemaPurpose::Publication { retained: Some(_), .. }) {
-        let id = AclIdentity::PaimonRead(target.clone(), catalog.incarnation.clone());
-        let Some(AclCell::PaimonRead(p)) = selected.acl(id)? else {
-            return Ok(None);
-        };
-        // Only a current foreground READ may observe an authentically unpublished declaration.
-        // Dataset and retained page requests still require a real, accepted publication.
-        if (value.publication.is_none() && purpose != PaimonSchemaPurpose::Read)
-            || p.table != target
-            || p.claimed != Some((value.declaration.uuid, value.schema_sha256))
-            || p.catalog_revision != catalog.revision
-            || p.catalog_incarnation != catalog.incarnation
-            || p.authorization_revision != revision
-            || p.principal != subject.principal
-            || p.direct_roles != subject.roles
-            || p.fingerprint != value.fingerprint
-            || selected.exhausted
-        {
-            return Ok(None);
+        // A restricted cell is additional to role grants and never falls back to the
+        // whole-table cell when its binding or schema digest is stale.
+        let restricted_id = AclIdentity::PaimonRestrictedRead(
+            target.clone(),
+            catalog.incarnation.clone(),
+            subject.principal.clone(),
+        );
+        let restricted = selected.acl(restricted_id)?;
+        if let Some(AclCell::PaimonRestrictedRead(p)) = restricted {
+            if (value.publication.is_none() && purpose != PaimonSchemaPurpose::Read)
+                || p.table != target
+                || p.claimed != Some((value.declaration.uuid, value.schema_sha256))
+                || p.catalog_revision != catalog.revision
+                || p.catalog_incarnation != catalog.incarnation
+                || p.authorization_revision != revision
+                || p.principal != subject.principal
+                || p.direct_roles != subject.roles
+                || p.fingerprint != value.fingerprint
+                || selected.exhausted
+            {
+                return Ok(None);
+            }
+            value.read_policy = Some(meta_protocol::managed::iceberg::ManagedPaimonReadPolicy {
+                row_filter: p.row_filter.clone(),
+                columns: p.columns.clone(),
+            });
+            value.raw_read = true;
+        } else {
+            let id = AclIdentity::PaimonRead(target.clone(), catalog.incarnation.clone());
+            let Some(AclCell::PaimonRead(p)) = selected.acl(id)? else {
+                return Ok(None);
+            };
+            // Only a current foreground READ may observe an authentically unpublished declaration.
+            // Dataset and retained page requests still require a real, accepted publication.
+            if (value.publication.is_none() && purpose != PaimonSchemaPurpose::Read)
+                || p.table != target
+                || p.claimed != Some((value.declaration.uuid, value.schema_sha256))
+                || p.catalog_revision != catalog.revision
+                || p.catalog_incarnation != catalog.incarnation
+                || p.authorization_revision != revision
+                || p.principal != subject.principal
+                || p.direct_roles != subject.roles
+                || p.fingerprint != value.fingerprint
+                || selected.exhausted
+            {
+                return Ok(None);
+            }
+            value.raw_read = true;
         }
-        value.raw_read = true;
     }
     Ok(Some(value))
 }
@@ -292,6 +321,7 @@ fn resolve_at(
         };
     Ok(Some(ManagedPaimonSchemaRead {
         raw_read: false,
+        read_policy: None,
         publication: None,
         schema_revision,
         declaration,

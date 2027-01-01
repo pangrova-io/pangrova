@@ -2,6 +2,9 @@ package org.pangrova.metastore.client;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.protocol.meta.v1.ManagedPaimonReadColumn;
+import org.pangrova.protocol.meta.v1.ManagedPaimonReadPolicy;
+import org.pangrova.protocol.meta.v1.ManagedPaimonSchemaObservation;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadColumn;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadMember;
@@ -44,6 +47,101 @@ final class SourceBootstrapReadPolicyTest {
         assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(List.of(row, other)));
         assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclPaimonRead(
                 "tenant", "lake", "raw", "events", "d1", 4, "00".repeat(32), subject));
+    }
+
+    @Test
+    void signsRestrictedPaimonPolicyBoundToSubjectAndRejectsMalformedRosters() throws NoSuchAlgorithmException {
+        var subject = new ReadSubject("alex", 3, ROLES);
+        var columns = List.of(
+                new SourceBootstrapCodec.PaimonReadColumn(0, "id", true, Optional.empty()),
+                new SourceBootstrapCodec.PaimonReadColumn(1, "name", true, Optional.of("hide(name)")));
+        var row = SourceBootstrapCodec.aclPaimonRestrictedRead("tenant", "lake", "raw", "events", "d1", 4,
+                "09".repeat(32), subject, Optional.of("id>3"), columns);
+        assertEquals("0f0bc0d66ffce09a45e803216a99978c9978772f952526922211cd9968a2279a",
+                HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(row.value())));
+        assertEquals(1, SourceBootstrapCodec.rosterSummary(List.of(row)).records());
+        var old = SourceBootstrapCodec.aclPaimonRead("tenant", "lake", "raw", "events", "d1", 4,
+                "09".repeat(32), subject);
+        org.junit.jupiter.api.Assertions.assertFalse(Arrays.equals(old.relativeKey(), row.relativeKey()));
+        var otherPrincipal = SourceBootstrapCodec.aclPaimonRestrictedRead("tenant", "lake", "raw", "events", "d1", 4,
+                "09".repeat(32), new ReadSubject("bob", 3, ROLES), Optional.of("id>3"), columns);
+        assertEquals(2, SourceBootstrapCodec.rosterSummary(List.of(row, otherPrincipal)).records());
+        var changed = SourceBootstrapCodec.aclPaimonRestrictedRead("tenant", "lake", "raw", "events", "d1", 4,
+                "09".repeat(32), subject, Optional.of("id<3"), columns);
+        assertThrows(IllegalArgumentException.class,
+                () -> SourceBootstrapCodec.rosterSummary(List.of(row, changed)));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclPaimonRestrictedRead(
+                "tenant", "lake", "raw", "events", "d1", 0, "09".repeat(32), subject, Optional.empty(), columns));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclPaimonRestrictedRead(
+                "tenant", "lake", "raw", "events", "d1", 4, "00".repeat(32), subject, Optional.empty(), columns));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclPaimonRestrictedRead(
+                "tenant", "lake", "raw", "events", "d1", 4, "09".repeat(32), subject, Optional.empty(), List.of()));
+        assertThrows(IllegalArgumentException.class,
+                () -> new SourceBootstrapCodec.PaimonReadColumn(-1, "id", true, Optional.empty()));
+        assertThrows(IllegalArgumentException.class,
+                () -> new SourceBootstrapCodec.PaimonReadColumn(0, "*", true, Optional.empty()));
+        assertThrows(IllegalArgumentException.class,
+                () -> new SourceBootstrapCodec.PaimonReadColumn(0, "id", true, Optional.of(" ")));
+        assertThrows(IllegalArgumentException.class,
+                () -> new SourceBootstrapCodec.PaimonReadColumn(0, "id", false, Optional.of("hide(id)")));
+        for (var bad : List.of(
+                List.of(new SourceBootstrapCodec.PaimonReadColumn(1, "id", true, Optional.empty()),
+                        new SourceBootstrapCodec.PaimonReadColumn(0, "name", true, Optional.empty())),
+                List.of(new SourceBootstrapCodec.PaimonReadColumn(0, "id", true, Optional.empty()),
+                        new SourceBootstrapCodec.PaimonReadColumn(1, "ID", true, Optional.empty())))) {
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclPaimonRestrictedRead(
+                    "tenant", "lake", "raw", "events", "d1", 4, "09".repeat(32), subject, Optional.empty(), bad));
+        }
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclPaimonRestrictedRead(
+                "tenant", "lake", "raw", "events", "d1", 4, "09".repeat(32), subject, Optional.of(" "), columns));
+    }
+
+    @Test
+    void decodesRestrictedPaimonObservationPolicyAndRefusesMalformedOrForeignShapes() {
+        var valid = ManagedPaimonSchemaObservation.newBuilder().setRawRead(true)
+                .setReadPolicy(ManagedPaimonReadPolicy.newBuilder().setRowFilter("id > 0")
+                        .addColumns(ManagedPaimonReadColumn.newBuilder().setFieldId(0).setName("id")
+                                .setReadable(true))
+                        .addColumns(ManagedPaimonReadColumn.newBuilder().setFieldId(1).setName("email")
+                                .setReadable(true).setMask("NULL")))
+                .build();
+        var policy = PaimonCatalogClient.readPolicy(valid, PaimonCatalogClient.SchemaPurpose.READ).orElseThrow();
+        assertEquals(Optional.of("id > 0"), policy.rowFilter());
+        assertEquals(2, policy.columns().size());
+        assertEquals(0, policy.columns().get(0).fieldId());
+        assertEquals(Optional.of("NULL"), policy.columns().get(1).mask());
+        assertEquals(Optional.empty(),
+                PaimonCatalogClient.readPolicy(valid.toBuilder().clearReadPolicy().build(),
+                        PaimonCatalogClient.SchemaPurpose.READ));
+        assertThrows(RuntimeException.class, () -> PaimonCatalogClient.readPolicy(
+                valid, PaimonCatalogClient.SchemaPurpose.DESCRIBE));
+        assertThrows(RuntimeException.class, () -> PaimonCatalogClient.readPolicy(
+                valid.toBuilder().setRawRead(false).build(), PaimonCatalogClient.SchemaPurpose.READ));
+        var noColumns = valid.toBuilder().setReadPolicy(
+                ManagedPaimonReadPolicy.newBuilder().setRowFilter("id > 0")).build();
+        assertThrows(RuntimeException.class, () -> PaimonCatalogClient.readPolicy(
+                noColumns, PaimonCatalogClient.SchemaPurpose.READ));
+        var blankMask = valid.toBuilder().setReadPolicy(ManagedPaimonReadPolicy.newBuilder()
+                .addColumns(ManagedPaimonReadColumn.newBuilder().setFieldId(0).setName("id")
+                        .setReadable(true).setMask(" "))).build();
+        assertThrows(RuntimeException.class, () -> PaimonCatalogClient.readPolicy(
+                blankMask, PaimonCatalogClient.SchemaPurpose.READ));
+        var unreadableMask = valid.toBuilder().setReadPolicy(ManagedPaimonReadPolicy.newBuilder()
+                .addColumns(ManagedPaimonReadColumn.newBuilder().setFieldId(0).setName("id")
+                        .setReadable(false).setMask("NULL"))).build();
+        assertThrows(RuntimeException.class, () -> PaimonCatalogClient.readPolicy(
+                unreadableMask, PaimonCatalogClient.SchemaPurpose.READ));
+        var unordered = valid.toBuilder().setReadPolicy(ManagedPaimonReadPolicy.newBuilder()
+                .addColumns(ManagedPaimonReadColumn.newBuilder().setFieldId(1).setName("id").setReadable(true))
+                .addColumns(ManagedPaimonReadColumn.newBuilder().setFieldId(0).setName("email").setReadable(true)))
+                .build();
+        assertThrows(RuntimeException.class, () -> PaimonCatalogClient.readPolicy(
+                unordered, PaimonCatalogClient.SchemaPurpose.READ));
+        var hugeId = valid.toBuilder().setReadPolicy(ManagedPaimonReadPolicy.newBuilder()
+                .addColumns(ManagedPaimonReadColumn.newBuilder().setFieldId(-1).setName("id").setReadable(true)))
+                .build();
+        assertThrows(RuntimeException.class, () -> PaimonCatalogClient.readPolicy(
+                hugeId, PaimonCatalogClient.SchemaPurpose.READ));
     }
 
     private static byte[] metadata() {

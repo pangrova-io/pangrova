@@ -1429,6 +1429,19 @@ message ManagedPaimonPage {
   bool compact = 13;
 }
 
+// One exact restricted schema roster. Field IDs follow the Paimon SDK zeros-based schema.
+message ManagedPaimonReadColumn {
+  uint32 field_id = 1;
+  string name = 2;
+  bool readable = 3;
+  optional string mask = 4;
+}
+
+message ManagedPaimonReadPolicy {
+  optional string row_filter = 1;
+  repeated ManagedPaimonReadColumn columns = 2;
+}
+
 message ManagedPaimonSchemaObservation {
   string namespace = 1;
   string table = 2;
@@ -1448,6 +1461,8 @@ message ManagedPaimonSchemaObservation {
   uint64 schema_revision = 14;
   ManagedPaimonPage publication = 15;
   bool raw_read = 16;
+  // Present only for a Meta-proven restricted read policy cell bound to this exact schema cut.
+  ManagedPaimonReadPolicy read_policy = 17;
 }
 
 message ManagedIcebergTableByIdQuery { bytes table_uuid = 1; }

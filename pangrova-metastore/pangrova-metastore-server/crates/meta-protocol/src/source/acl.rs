@@ -13,7 +13,7 @@ pub use delegation::{Delegations, Override};
 pub mod privilege;
 mod read_members;
 mod scopes;
-mod table_read;
+pub(crate) mod table_read;
 mod lance_protected;
 pub use lance_protected::{BigintOperand, LanceProtectedPolicy};
 mod ordinary_write;
@@ -22,7 +22,7 @@ mod private_paimon;
 pub use private_paimon::{PrivatePaimonCatalog, PrivatePaimonDatasetGrant, PrivatePaimonEnrollment};
 pub use read_members::{IcebergReadMember, IcebergReadRole};
 pub use scopes::ScopePrivileges;
-pub use table_read::{GeneratedWritePolicy, IcebergReadPolicy, PaimonReadPolicy, ReadColumn};
+pub use table_read::{GeneratedWritePolicy, IcebergReadPolicy, PaimonReadPolicy, PaimonRestrictedReadPolicy, ReadColumn};
 
 pub const FEATURE_SOURCE_PUBLICATION: u64 = 256;
 pub const MAX_ACL_CELL_BYTES: usize = 1024 * 1024;
@@ -438,6 +438,7 @@ pub enum AclCell {
     },
     AuthorizationRevision(u64),
     PaimonRead(Box<PaimonReadPolicy>),
+    PaimonRestrictedRead(Box<PaimonRestrictedReadPolicy>),
     IcebergRead(Box<IcebergReadPolicy>),
     GeneratedWrite(Box<GeneratedWritePolicy>),
     LanceProtectedRead(Box<LanceProtectedPolicy>),
@@ -482,6 +483,10 @@ impl AclCell {
             }
             Self::PaimonRead(policy) => {
                 p.push(12);
+                policy.append(&mut p)?;
+            }
+            Self::PaimonRestrictedRead(policy) => {
+                p.push(17);
                 policy.append(&mut p)?;
             }
             Self::IcebergRead(policy) => {
@@ -611,6 +616,7 @@ impl AclCell {
             14 => Self::PrivatePaimon(Box::new(PrivatePaimonEnrollment::read(&mut r)?)),
             13 => Self::OrdinaryFirstWrite(Box::new(OrdinaryFirstWritePolicy::read(&mut r)?)),
             12 => Self::PaimonRead(Box::new(PaimonReadPolicy::read(&mut r)?)),
+            17 => Self::PaimonRestrictedRead(Box::new(PaimonRestrictedReadPolicy::read(&mut r)?)),
             11 => Self::GeneratedWrite(Box::new(GeneratedWritePolicy::read(&mut r)?)),
             7 => Self::IcebergRead(Box::new(IcebergReadPolicy::read(&mut r)?)),
             5 => {
@@ -661,6 +667,11 @@ impl AclCell {
                 policy.table.clone(),
                 policy.catalog_incarnation.clone(),
             ),
+            Self::PaimonRestrictedRead(policy) => AclIdentity::PaimonRestrictedRead(
+                policy.table.clone(),
+                policy.catalog_incarnation.clone(),
+                policy.principal.clone(),
+            ),
             Self::IcebergRead(policy) => AclIdentity::IcebergRead(
                 policy.table.tenant.clone(),
                 policy.table_uuid,
@@ -682,6 +693,7 @@ pub enum AclIdentity {
     PrivilegeRecord(String, String, String),
     AuthorizationRevision,
     PaimonRead(TableIdentity, String),
+    PaimonRestrictedRead(TableIdentity, String, String),
     IcebergRead(String, [u8; 16], String),
     GeneratedWrite(TableIdentity, String),
     LanceProtectedRead(TableIdentity, String),
@@ -691,6 +703,10 @@ pub enum AclIdentity {
 }
 /// Shared exact prefix for every ACL cell in the selected source generation.
 /// No caller may scan another scope through this helper.
+pub fn acl_cell_prefix(generation: u64) -> Result<Vec<u8>, CodecError> {
+    source_acl_prefix(generation)
+}
+
 fn source_acl_prefix(generation: u64) -> Result<Vec<u8>, CodecError> {
     let mut p = crate::state::generation_prefix(generation)?;
     p.extend([30, 1]);
@@ -877,6 +893,12 @@ impl AclIdentity {
                 identity.push(12);
                 table.append(&mut identity)?;
                 string(&mut identity, incarnation)?;
+            }
+            Self::PaimonRestrictedRead(table, incarnation, principal) => {
+                identity.push(17);
+                table.append(&mut identity)?;
+                string(&mut identity, incarnation)?;
+                string(&mut identity, principal)?;
             }
             Self::IcebergRead(tenant, uuid, principal) => {
                 if *uuid == [0; 16] || tenant == "*" || principal == "*" {

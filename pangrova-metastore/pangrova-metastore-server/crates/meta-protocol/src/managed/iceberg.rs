@@ -392,11 +392,25 @@ impl VisibleNames {
     }
 }
 
+/// Validated Meta Paimon restricted read policy carried with one schema cut.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedPaimonReadPolicy {
+    pub row_filter: Option<String>,
+    pub columns: Vec<crate::source::acl::ReadColumn>,
+}
+
+impl ManagedPaimonReadPolicy {
+    fn validate(&self) -> Result<(), CodecError> {
+        crate::source::acl::table_read::validate_paimon_read_policy(&self.row_filter, &self.columns)
+    }
+}
+
 /// Original declaration, latest schema and optional summary. Only a publication read
 /// may include an immutable SDK request page. It does not grant external I/O.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedPaimonSchemaRead {
     pub raw_read: bool,
+    pub read_policy: Option<ManagedPaimonReadPolicy>,
     pub publication: Option<crate::source::paimon::publication::Page>,
     pub schema_revision: u64,
     pub reference_revision: crate::managed::format::PaimonReferenceRevision,
@@ -447,8 +461,12 @@ impl ManagedPaimonSchemaRead {
             || self.schema_json.len() > crate::source::paimon::MAX_INITIAL_SCHEMA
             || std::str::from_utf8(&self.schema_json).is_err()
             || <[u8; 32]>::from(Sha256::digest(&self.schema_json)) != self.schema_sha256
+            || self.read_policy.is_some() && !self.raw_read
         {
             return Err(CodecError::Inconsistent);
+        }
+        if let Some(policy) = &self.read_policy {
+            policy.validate()?;
         }
         Ok(())
     }

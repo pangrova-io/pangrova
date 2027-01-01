@@ -197,8 +197,8 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
             write.put(Family::State, &cell.identity().key(2).unwrap(), &cell.encode(2).unwrap()).unwrap();
             assert_eq!(db.commit(write).unwrap(), CommitOutcome::Applied);
             let checked = db.read_view().unwrap();
-            assert!(read(&checked, &catalog, PaimonSchemaPurpose::Read, COMPLETE).unwrap().is_none());
-            let value = read(&checked, &catalog, PaimonSchemaPurpose::Read, COMPLETE + 1).unwrap();
+            assert!(read(&checked, &catalog, PaimonSchemaPurpose::Read, COMPLETE + 1).unwrap().is_none());
+            let value = read(&checked, &catalog, PaimonSchemaPurpose::Read, COMPLETE + 2).unwrap();
             assert_eq!(value.is_some(), matches);
             if let Some(empty) = value {
                 assert!(empty.raw_read && empty.publication.is_none());
@@ -207,6 +207,118 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
             }
             assert!(read(&checked, &catalog, PaimonSchemaPurpose::Dataset(1), 32).unwrap().is_none());
         }
+    }
+    {
+        // Restricted Paimon policy: exact success, stale/no-fallback, and identity refusals.
+        let direct = load_acl(&mut selected(&both, 32), "tenant", "writer")
+            .unwrap().unwrap().direct_roles;
+        let mut restricted = meta_protocol::source::acl::PaimonRestrictedReadPolicy {
+            table: declaration.table.clone(),
+            catalog_incarnation: declaration.incarnation.clone(),
+            catalog_revision: declaration.catalog_revision,
+            principal: "writer".into(),
+            authorization_revision: 2,
+            direct_roles: direct.roles.clone(),
+            fingerprint: declaration.fingerprint,
+            claimed: Some((declaration.uuid, declaration.schema_sha256)),
+            row_filter: Some("id>0".into()),
+            columns: vec![
+                meta_protocol::source::acl::ReadColumn {
+                    field_id: 0, name: "id".into(), readable: true, mask: None,
+                },
+                meta_protocol::source::acl::ReadColumn {
+                    field_id: 1, name: "name".into(), readable: true, mask: Some("hide(name)".into()),
+                },
+            ],
+        };
+        let replace = |policy: &meta_protocol::source::acl::PaimonRestrictedReadPolicy| {
+            let cell = AclCell::PaimonRestrictedRead(Box::new(policy.clone()));
+            let mut write = AtomicBatch::new(limits);
+            write.put(Family::State, &cell.identity().key(2).unwrap(), &cell.encode(2).unwrap()).unwrap();
+            assert_eq!(db.commit(write).unwrap(), CommitOutcome::Applied);
+        };
+        replace(&restricted);
+        let checked = db.read_view().unwrap();
+        let value = read(&checked, &catalog, PaimonSchemaPurpose::Read, 64).unwrap().unwrap();
+        assert!(value.raw_read);
+        let policy = value.read_policy.as_ref().unwrap();
+        assert_eq!(policy.row_filter.as_deref(), Some("id>0"));
+        assert_eq!(policy.columns.len(), 2);
+        assert_eq!(policy.columns[0].field_id, 0);
+        assert_eq!(policy.columns[1].mask.as_deref(), Some("hide(name)"));
+        drop(checked);
+        drop(value);
+        // A changed claimed digest fails closed.
+        restricted.claimed = Some((declaration.uuid, [5; 32]));
+        replace(&restricted);
+        assert!(read(&db.read_view().unwrap(), &catalog, PaimonSchemaPurpose::Read, 64).unwrap().is_none());
+        // A valid whole-table cell never overrides a stale restricted cell for the same writer.
+        restricted.claimed = Some((declaration.uuid, declaration.schema_sha256));
+        let old = AclCell::PaimonRead(Box::new(meta_protocol::source::acl::PaimonReadPolicy {
+            table: declaration.table.clone(),
+            catalog_incarnation: declaration.incarnation.clone(),
+            catalog_revision: declaration.catalog_revision,
+            principal: "writer".into(),
+            authorization_revision: 2,
+            direct_roles: direct.roles.clone(),
+            fingerprint: declaration.fingerprint,
+            claimed: Some((declaration.uuid, declaration.schema_sha256)),
+        }));
+        let mut write = AtomicBatch::new(limits);
+        write.put(Family::State, &old.identity().key(2).unwrap(), &old.encode(2).unwrap()).unwrap();
+        assert_eq!(db.commit(write).unwrap(), CommitOutcome::Applied);
+        restricted.fingerprint = [6; 32];
+        replace(&restricted);
+        assert!(read(&db.read_view().unwrap(), &catalog, PaimonSchemaPurpose::Read, 64).unwrap().is_none());
+        restricted.fingerprint = declaration.fingerprint;
+        restricted.authorization_revision = 1;
+        replace(&restricted);
+        assert!(read(&db.read_view().unwrap(), &catalog, PaimonSchemaPurpose::Read, 64).unwrap().is_none());
+        restricted.authorization_revision = 2;
+        // Remove the writer's restricted cell; another tenant/principal/incarnation cell never widens it.
+        let writer_cell = AclCell::PaimonRestrictedRead(Box::new(restricted.clone()));
+        let mut write = AtomicBatch::new(limits);
+        write.delete(Family::State, &writer_cell.identity().key(2).unwrap()).unwrap();
+        let mut foreign = restricted.clone();
+        foreign.principal = "other".into();
+        let foreign_cell = AclCell::PaimonRestrictedRead(Box::new(foreign));
+        write.put(Family::State, &foreign_cell.identity().key(2).unwrap(),
+            &foreign_cell.encode(2).unwrap()).unwrap();
+        let mut other_tenant = restricted.clone();
+        other_tenant.table.tenant = "other".into();
+        let tenant_cell = AclCell::PaimonRestrictedRead(Box::new(other_tenant));
+        write.put(Family::State, &tenant_cell.identity().key(2).unwrap(),
+            &tenant_cell.encode(2).unwrap()).unwrap();
+        let mut other_inc = restricted.clone();
+        other_inc.catalog_incarnation = "other-inc".into();
+        let inc_cell = AclCell::PaimonRestrictedRead(Box::new(other_inc));
+        write.put(Family::State, &inc_cell.identity().key(2).unwrap(),
+            &inc_cell.encode(2).unwrap()).unwrap();
+        assert_eq!(db.commit(write).unwrap(), CommitOutcome::Applied);
+        // The old cell is now used for writer because no writer restricted cell exists.
+        assert!(read(&db.read_view().unwrap(), &catalog, PaimonSchemaPurpose::Read, 64).unwrap().is_some());
+        // Make the old cell stale: neither foreign cell authorizes writer.
+        let stale_old = AclCell::PaimonRead(Box::new(meta_protocol::source::acl::PaimonReadPolicy {
+            table: declaration.table.clone(),
+            catalog_incarnation: declaration.incarnation.clone(),
+            catalog_revision: declaration.catalog_revision,
+            principal: "writer".into(),
+            authorization_revision: 2,
+            direct_roles: direct.roles.clone(),
+            fingerprint: declaration.fingerprint,
+            claimed: Some(([7; 16], declaration.schema_sha256)),
+        }));
+        let mut write = AtomicBatch::new(limits);
+        write.put(Family::State, &stale_old.identity().key(2).unwrap(), &stale_old.encode(2).unwrap()).unwrap();
+        assert_eq!(db.commit(write).unwrap(), CommitOutcome::Applied);
+        assert!(read(&db.read_view().unwrap(), &catalog, PaimonSchemaPurpose::Read, 64).unwrap().is_none());
+        // Clean up old/foreign cells so later assertions observe their original state.
+        let mut write = AtomicBatch::new(limits);
+        write.delete(Family::State, &stale_old.identity().key(2).unwrap()).unwrap();
+        write.delete(Family::State, &foreign_cell.identity().key(2).unwrap()).unwrap();
+        write.delete(Family::State, &tenant_cell.identity().key(2).unwrap()).unwrap();
+        write.delete(Family::State, &inc_cell.identity().key(2).unwrap()).unwrap();
+        assert_eq!(db.commit(write).unwrap(), CommitOutcome::Applied);
     }
     let scope = QualityScope {
         target: QualityTarget {

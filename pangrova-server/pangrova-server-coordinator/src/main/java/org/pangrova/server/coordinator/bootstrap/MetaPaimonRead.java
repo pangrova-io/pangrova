@@ -210,7 +210,9 @@ final class MetaPaimonRead {
                 || access.revision() != expected.authorizationRevision()) throw denied();
         var row = foreground(access, issued(access, expected));
         target.requireCurrent();
-        if (!expected.deployment().incarnation().equals(row.incarnation())
+        if (!access.tenant().equals(row.tenant()) || !access.principal().equals(row.actor())
+                || access.revision() != row.authorizationRevision()
+                || !expected.deployment().incarnation().equals(row.incarnation())
                 || expected.deployment().revision() != row.catalogRevision()
                 || !expected.identity().formatTableUuid().equals(row.uuid().toString())
                 || !expected.identity().location().equals(row.root())
@@ -290,9 +292,12 @@ final class MetaPaimonRead {
         }
     }
 
-    Selection reselect(CoordinatorMetaCatalogAuthority catalogs, Access access, SelectedTableRead expected) {
+    record Reselection(Selection selection, Schema observed) {}
+
+    Reselection reselect(CoordinatorMetaCatalogAuthority catalogs, Access access, SelectedTableRead expected) {
         var target = target(access, expected.name());
-        return bind(catalogs, target, current(target, expected), issued(access, expected));
+        var row = current(target, expected);
+        return new Reselection(bind(catalogs, target, row, issued(access, expected)), row);
     }
 
     private Selection bind(CoordinatorMetaCatalogAuthority catalogs, MetaPaimonTables.Selection target, Schema row, Held held) {

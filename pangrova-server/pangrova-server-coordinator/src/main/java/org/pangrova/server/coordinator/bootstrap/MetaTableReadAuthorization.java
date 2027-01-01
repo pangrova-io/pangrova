@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy;
 import org.pangrova.metastore.client.IcebergInputReader;
+import org.pangrova.metastore.client.PaimonCatalogClient;
 import org.pangrova.metastore.client.IcebergInputReader.Column;
 import org.pangrova.metastore.client.IcebergInputReader.Input;
 import org.pangrova.security.api.authorization.AccessControl;
@@ -79,11 +80,14 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         if (ConnectorFormat.PAIMON.formatName().equals(read.identity().format())) {
             var current = catalogs.paimon().orElseThrow(MetaTableReadAuthorization::denied)
                     .reselect(catalogs, access, read);
-            if (!read.equals(current.evidence())) throw denied();
+            if (!read.equals(current.selection().evidence())) throw denied();
             // Raw reads require a separate signed grant bound to this subject, table UUID and schema digest.
-            var decision = current.binding().schemaIdentity().orElseThrow(MetaTableReadAuthorization::denied);
-            var policy = Policy.wholeTable(read, Owner.PAIMON, ConnectorFormat.PAIMON.formatName(),
-                    declared(decision.fields()));
+            var decision = current.selection().binding().schemaIdentity().orElseThrow(MetaTableReadAuthorization::denied);
+            var observed = current.observed();
+            var policy = observed.readPolicy().isPresent()
+                    ? Policy.paimonRestricted(read, observed, decision.fields())
+                    : Policy.wholeTable(read, Owner.PAIMON, ConnectorFormat.PAIMON.formatName(),
+                            declared(decision.fields()));
             access.requireLive();
             selected.put(key, policy);
             return;
@@ -205,15 +209,44 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         EXTERNAL_LANCE
     }
 
-    record Policy(SelectedTableRead read, Optional<String> rowFilter, Map<String, Column> columns, Owner owner) {
+    record Policy(SelectedTableRead read, Optional<String> rowFilter, Map<String, Column> columns, Owner owner,
+            boolean metaProvenPaimon) {
+        Policy(SelectedTableRead read, Optional<String> rowFilter, Map<String, Column> columns, Owner owner) {
+            this(read, rowFilter, columns, owner, false);
+        }
+
         Policy {
             java.util.Objects.requireNonNull(read, "read");
             java.util.Objects.requireNonNull(rowFilter, "rowFilter");
             java.util.Objects.requireNonNull(owner, "owner");
             if (columns == null || columns.isEmpty()) throw denied();
             columns = Map.copyOf(columns);
-            // A whole-table owner cannot restrict rows; only the typed Iceberg input states a filter.
-            if (owner != Owner.ICEBERG_INPUT && rowFilter.isPresent()) throw denied();
+            if (owner == Owner.ICEBERG_INPUT) {
+                // The typed Iceberg input owns its filter and column roster.
+            } else if (owner == Owner.PAIMON && metaProvenPaimon) {
+                if (!ConnectorFormat.PAIMON.formatName().equals(read.identity().format())
+                        || !read.identity().hasFormatUuid() || read.identity().formatTableUuid().isBlank()
+                        || read.identity().schemaFingerprint() == null
+                        || read.identity().schemaFingerprint().isBlank()) {
+                    throw denied();
+                }
+                for (var column : columns.values()) {
+                    if (column == null || !column.readable() || column.tags() == null
+                            || !column.tags().isEmpty()) {
+                        throw denied();
+                    }
+                }
+            } else {
+                // Only a whole-table owner states an unfiltered, unmasked roster.
+                if (rowFilter.isPresent()) throw denied();
+                for (var column : columns.values()) {
+                    if (column == null || !column.readable() || column.mask().isPresent()
+                            || column.tags() == null || !column.tags().isEmpty()) {
+                        throw denied();
+                    }
+                }
+            }
+            if (metaProvenPaimon && owner != Owner.PAIMON) throw denied();
         }
 
         static Policy require(SelectedTableRead read, Input input) {
@@ -248,6 +281,67 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
                 throw denied();
             }
             return new Policy(read, Optional.empty(), roster(fields), owner);
+        }
+
+        /**
+         * Admit only a Meta-proven restricted Paimon observation bound to this exact read,
+         * deployment, subject, revision, table identity, schema digest, publication and
+         * complete column roster. Any drift fails closed.
+         */
+        static Policy paimonRestricted(SelectedTableRead read, PaimonCatalogClient.Schema observed,
+                List<ConnectorTableMetadata.Column> fields) {
+            if (read == null || observed == null || fields == null
+                    || !ConnectorFormat.PAIMON.formatName().equals(read.identity().format())
+                    || !read.identity().hasFormatUuid() || read.identity().formatTableUuid().isBlank()
+                    || read.identity().schemaFingerprint() == null
+                    || read.identity().schemaFingerprint().isBlank()) {
+                throw denied();
+            }
+            var restriction = observed.readPolicy().orElseThrow(MetaTableReadAuthorization::denied);
+            if (!read.tenant().equals(observed.tenant())
+                    || !read.principal().equals(observed.actor())
+                    || read.authorizationRevision() != observed.authorizationRevision()
+                    || !read.deployment().catalog().equals(observed.catalog())
+                    || !read.deployment().incarnation().equals(observed.incarnation())
+                    || read.deployment().revision() != observed.catalogRevision()
+                    || !read.name().catalog().equals(observed.catalog())
+                    || !read.name().schema().equals(observed.schema())
+                    || !read.name().table().equals(observed.table())
+                    || !read.identity().formatTableUuid().equals(observed.uuid().toString())
+                    || !read.identity().location().equals(observed.root())
+                    || !read.identity().schemaFingerprint().equals(observed.fingerprint())
+                    || observed.schemaSha256() == null
+                    || !read.metadata().sha256().equals(observed.schemaSha256())
+                    || observed.published().isEmpty()
+                    || read.headRevision() != observed.headRevision()
+                    || read.snapshot() != observed.parentSnapshot()
+                    || !read.headSha256().equals(observed.published().get().requestDigest())) {
+                throw denied();
+            }
+            if (fields.size() > MAX_READ_COLUMNS || restriction.columns().size() != fields.size()) {
+                throw denied();
+            }
+            var byId = new HashMap<Integer, PaimonCatalogClient.ReadColumn>();
+            for (var column : restriction.columns()) {
+                if (byId.put(column.fieldId(), column) != null) throw denied();
+                if (!column.readable() || column.name().isBlank()
+                        || column.mask().isPresent() && column.mask().get().isBlank()) throw denied();
+            }
+            var columns = new HashMap<String, Column>();
+            for (var field : fields) {
+                int id = field.fieldId().orElseThrow(MetaTableReadAuthorization::denied);
+                var column = byId.get(id);
+                if (column == null || field.name() == null || field.name().isBlank()
+                        || !field.name().equals(column.name())) {
+                    throw denied();
+                }
+                if (columns.put(column.name(), new Column(column.fieldId(), column.name(), true,
+                        column.mask(), Map.of())) != null) {
+                    throw denied();
+                }
+            }
+            if (columns.size() != byId.size()) throw denied();
+            return new Policy(read, restriction.rowFilter(), columns, Owner.PAIMON, true);
         }
 
         Optional<String> mask(String name) {

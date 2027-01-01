@@ -496,6 +496,15 @@ pub(super) async fn read_managed_iceberg(
                     let d = &schema.declaration;
                     wire::ManagedPaimonSchemaObservation {
                         raw_read: schema.raw_read,
+                        read_policy: schema.read_policy.as_ref().map(|p| wire::ManagedPaimonReadPolicy {
+                            row_filter: p.row_filter.clone(),
+                            columns: p.columns.iter().map(|c| wire::ManagedPaimonReadColumn {
+                                field_id: c.field_id,
+                                name: c.name.clone(),
+                                readable: c.readable,
+                                mask: c.mask.clone(),
+                            }).collect(),
+                        }),
                         namespace: d.table.schema.clone(),
                         table: d.table.table.clone(),
                         table_uuid: d.uuid.to_vec(),

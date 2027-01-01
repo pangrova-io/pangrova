@@ -51,6 +51,76 @@ pub struct PaimonReadPolicy {
     pub claimed: Option<([u8; 16], [u8; 32])>,
 }
 
+/// Explicit restricted row read for one exact Paimon schema and subject.
+/// A role grant alone never confers access, and a restriction is never
+/// inherited from an earlier schema or a different principal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaimonRestrictedReadPolicy {
+    pub table: TableIdentity,
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
+    pub principal: String,
+    pub authorization_revision: u64,
+    pub direct_roles: Vec<String>,
+    pub fingerprint: [u8; 32],
+    pub claimed: Option<([u8; 16], [u8; 32])>,
+    pub row_filter: Option<String>,
+    pub columns: Vec<ReadColumn>,
+}
+
+impl PaimonRestrictedReadPolicy {
+    pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        if !(1..=i64::MAX as u64).contains(&self.catalog_revision)
+            || self.claimed.is_some_and(|(uuid, hash)| uuid == [0; 16] || hash == [0; 32])
+            || self.fingerprint == [0; 32]
+            || !(1..=i64::MAX as u64).contains(&self.authorization_revision)
+            || self.direct_roles.is_empty()
+            || self.direct_roles.iter().any(|role| role == "*")
+            || self.principal == "*"
+            || self.catalog_incarnation == "*"
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        self.table.append(out)?;
+        string(out, &self.catalog_incarnation)?;
+        out.extend(self.catalog_revision.to_be_bytes());
+        string(out, &self.principal)?;
+        out.extend(self.authorization_revision.to_be_bytes());
+        texts(out, &self.direct_roles, MAX_ROLE_ROSTER)?;
+        out.extend(self.fingerprint);
+        out.push(u8::from(self.claimed.is_some()));
+        if let Some((uuid, digest)) = self.claimed {
+            out.extend(uuid);
+            out.extend(digest);
+        }
+        option_text(out, &self.row_filter)?;
+        append_paimon_columns(out, &self.columns)?;
+        Ok(())
+    }
+
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            table: TableIdentity::read(r)?,
+            catalog_incarnation: read_string(r)?,
+            catalog_revision: r.u64()?,
+            principal: read_string(r)?,
+            authorization_revision: r.u64()?,
+            direct_roles: read_texts(r, MAX_ROLE_ROSTER)?,
+            fingerprint: r.take(32)?.try_into().map_err(|_| CodecError::Truncated)?,
+            claimed: if boolean(r)? {
+                Some((
+                    r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
+                    r.take(32)?.try_into().map_err(|_| CodecError::Truncated)?,
+                ))
+            } else {
+                None
+            },
+            row_filter: read_option_text(r)?,
+            columns: read_paimon_columns(r)?,
+        })
+    }
+}
+
 impl PaimonReadPolicy {
     pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         if !(1..=i64::MAX as u64).contains(&self.catalog_revision)
@@ -213,6 +283,70 @@ pub(super) fn read_columns(r: &mut Cursor<'_>) -> Result<Vec<ReadColumn>, CodecE
     }
 
     Ok(columns)
+}
+
+fn check_paimon_columns(columns: &[ReadColumn]) -> Result<(), CodecError> {
+    if !(1..=MAX_COLUMNS).contains(&columns.len()) {
+        return Err(CodecError::Bounds);
+    }
+    let mut previous: Option<u32> = None;
+    let mut names = BTreeSet::new();
+    for column in columns {
+        if previous.is_some_and(|prior| column.field_id <= prior)
+            || column.field_id > i32::MAX as u32
+            || !column.readable && column.mask.is_some()
+            || column.name == "*"
+            || column.name.bytes().any(|c| c.is_ascii_control())
+            || column.name.trim().is_empty()
+            || !names.insert(column.name.to_lowercase())
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        previous = Some(column.field_id);
+    }
+    Ok(())
+}
+
+fn append_paimon_columns(out: &mut Vec<u8>, columns: &[ReadColumn]) -> Result<(), CodecError> {
+    check_paimon_columns(columns)?;
+    out.extend((columns.len() as u16).to_be_bytes());
+    for column in columns {
+        out.extend(column.field_id.to_be_bytes());
+        string(out, &column.name)?;
+        out.push(u8::from(column.readable));
+        option_text(out, &column.mask)?;
+        if out.len() > MAX_ACL_CELL_BYTES {
+            return Err(CodecError::Bounds);
+        }
+    }
+    Ok(())
+}
+
+fn read_paimon_columns(r: &mut Cursor<'_>) -> Result<Vec<ReadColumn>, CodecError> {
+    let count = r.u16()? as usize;
+    if !(1..=MAX_COLUMNS).contains(&count) {
+        return Err(CodecError::Bounds);
+    }
+    let mut columns = Vec::with_capacity(count);
+    for _ in 0..count {
+        columns.push(ReadColumn {
+            field_id: r.u32()?,
+            name: read_string(r)?,
+            readable: boolean(r)?,
+            mask: read_option_text(r)?,
+        });
+    }
+    check_paimon_columns(&columns)?;
+    Ok(columns)
+}
+
+/// Validate the exact Paimon restricted column roster and optional expression.
+pub(crate) fn validate_paimon_read_policy(
+    row_filter: &Option<String>,
+    columns: &[ReadColumn],
+) -> Result<(), CodecError> {
+    check_paimon_columns(columns)?;
+    option_text(&mut Vec::new(), row_filter)
 }
 
 /// An administrator may authorize a specific declaration for one future CREATE.
@@ -490,5 +624,100 @@ mod tests {
         reject(|p| p.row_filter = Some("界".repeat(342)));
         reject(|p| p.columns.resize(MAX_COLUMNS + 1, p.columns[0].clone()));
         reject(|p| p.row_filter = Some(String::new()));
+    }
+
+    fn restricted_paimon() -> PaimonRestrictedReadPolicy {
+        PaimonRestrictedReadPolicy {
+            table: TableIdentity {
+                tenant: "tenant".into(),
+                catalog: "lake".into(),
+                schema: "raw".into(),
+                table: "events".into(),
+            },
+            catalog_incarnation: "d1".into(),
+            catalog_revision: 4,
+            principal: "alex".into(),
+            authorization_revision: 3,
+            direct_roles: vec!["ddl".into(), "reader".into()],
+            fingerprint: [9; 32],
+            claimed: Some(([7; 16], [3; 32])),
+            row_filter: Some("id>3".into()),
+            columns: vec![
+                ReadColumn {
+                    field_id: 0,
+                    name: "id".into(),
+                    readable: true,
+                    mask: None,
+                },
+                ReadColumn {
+                    field_id: 1,
+                    name: "name".into(),
+                    readable: true,
+                    mask: Some("hide(name)".into()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn restricted_paimon_policy_round_trips_and_rejects_malformed_bounds() {
+        let policy = restricted_paimon();
+        let cell = AclCell::PaimonRestrictedRead(Box::new(policy.clone()));
+        let bytes = cell.encode(2).unwrap();
+        assert_eq!(AclCell::decode(&bytes).unwrap(), (2, cell.clone()));
+        let mut unclaimed = policy.clone();
+        unclaimed.claimed = None;
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&AclCell::PaimonRestrictedRead(Box::new(unclaimed)).encode(1).unwrap())),
+            "0f0bc0d66ffce09a45e803216a99978c9978772f952526922211cd9968a2279a"
+        );
+        // The old whole-table cell remains decodable and has a distinct identity key.
+        let mut old = PaimonReadPolicy {
+            table: policy.table.clone(),
+            catalog_incarnation: "d1".into(),
+            catalog_revision: 4,
+            principal: "alex".into(),
+            authorization_revision: 3,
+            direct_roles: vec!["ddl".into(), "reader".into()],
+            fingerprint: [9; 32],
+            claimed: None,
+        };
+        let old_bytes = AclCell::PaimonRead(Box::new(old.clone())).encode(1).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&old_bytes)),
+            "3e2464e64aed0ad7b422fa6e47d4043bdebf1ca68144a6dc59037dec933d004f"
+        );
+        assert_ne!(cell.identity().key(2).unwrap(), AclCell::PaimonRead(Box::new(old.clone())).identity().key(2).unwrap());
+        old.claimed = Some(([7; 16], [3; 32]));
+        assert_ne!(cell.identity().key(2).unwrap(), AclCell::PaimonRead(Box::new(old)).identity().key(2).unwrap());
+        let reject = |change: fn(&mut PaimonRestrictedReadPolicy)| {
+            let mut p = policy.clone();
+            change(&mut p);
+            assert!(AclCell::PaimonRestrictedRead(Box::new(p)).encode(2).is_err());
+        };
+        reject(|p| p.principal = "*".into());
+        reject(|p| p.catalog_incarnation = "*".into());
+        reject(|p| p.direct_roles.clear());
+        reject(|p| p.direct_roles = vec!["*".into()]);
+        reject(|p| p.catalog_revision = 0);
+        reject(|p| p.authorization_revision = 0);
+        reject(|p| p.fingerprint = [0; 32]);
+        reject(|p| p.claimed = Some(([0; 16], [3; 32])));
+        reject(|p| p.claimed = Some(([7; 16], [0; 32])));
+        reject(|p| p.row_filter = Some(String::new()));
+        reject(|p| p.row_filter = Some(" ".into()));
+        reject(|p| p.row_filter = Some("id\0>3".into()));
+        reject(|p| p.columns.clear());
+        reject(|p| p.columns.resize(MAX_COLUMNS + 1, p.columns[0].clone()));
+        reject(|p| p.columns[0].field_id = 1);
+        reject(|p| p.columns[1].field_id = 0);
+        reject(|p| p.columns[1].field_id = i32::MAX as u32 + 1);
+        reject(|p| p.columns[1].name = "*".into());
+        reject(|p| p.columns[1].name = "name\n".into());
+        reject(|p| p.columns[1].name = " ".into());
+        reject(|p| p.columns[1].name = "ID".into());
+        reject(|p| p.columns[1].readable = false);
+        reject(|p| p.columns[1].mask = Some(" ".into()));
+        reject(|p| p.columns[1].mask = Some("界".repeat(342)));
     }
 }

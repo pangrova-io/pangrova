@@ -354,6 +354,16 @@ public final class SourceBootstrapCodec {
         }
     }
 
+    /** One Paimon SDK schema column; field identifiers are zero-based in Paimon. */
+    public record PaimonReadColumn(int fieldId, String name, boolean readable, Optional<String> mask) {
+        public PaimonReadColumn {
+            if (fieldId < 0) throw new IllegalArgumentException("Invalid Paimon field ID");
+            QualityRuleIntentCodec.identifier(name, MAX_NAME_BYTES);
+            if (!readable && mask.isPresent()) throw new IllegalArgumentException("Mask on a denied Paimon field");
+            mask.ifPresent(SourceBootstrapCodec::policyText);
+        }
+    }
+
     /** Full set of directly assigned roles in the same authorization revision. */
     public record ReadSubject(String principal, long authorizationRevision, List<String> directRoles) {
         public ReadSubject {
@@ -446,6 +456,14 @@ public final class SourceBootstrapCodec {
             String catalogIncarnation, long catalogRevision, String fingerprint, ReadSubject subject) {
         return SourceBootstrapRoster.aclPaimonRead(tenant, catalog, schema, table, catalogIncarnation,
                 catalogRevision, fingerprint, subject);
+    }
+
+    /** A restricted Paimon read bound to one exact table, incarnation, principal, schema and first occupant. */
+    public static Row aclPaimonRestrictedRead(String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, long catalogRevision, String fingerprint, ReadSubject subject,
+            Optional<String> rowFilter, List<PaimonReadColumn> columns) {
+        return SourceBootstrapRoster.aclPaimonRestrictedRead(tenant, catalog, schema, table, catalogIncarnation,
+                catalogRevision, fingerprint, subject, rowFilter, columns);
     }
 
     /** A single explicitly private operator descriptor before provider I/O. A signed roster does not create the descriptor. */

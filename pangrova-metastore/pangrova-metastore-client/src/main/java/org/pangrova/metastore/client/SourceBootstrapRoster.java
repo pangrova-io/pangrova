@@ -2,6 +2,7 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.metastore.client.SourceBootstrapCodec.CatalogConfigPolicy;
+import org.pangrova.metastore.client.SourceBootstrapCodec.PaimonReadColumn;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadColumn;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadSnapshot;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadSubject;
@@ -66,6 +67,7 @@ final class SourceBootstrapRoster {
     private static final int ACL_MEMBERSHIP_TAG = 2;
     private static final int ACL_REVISION_TAG = 6;
     private static final int ACL_PAIMON_READ_TAG = 12;
+    private static final int ACL_PAIMON_RESTRICTED_READ_TAG = 17;
     private static final int ACL_ICEBERG_READ_TAG = 7;
     private static final int ACL_GENERATED_WRITE_TAG = 11;
     private static final int ACL_ORDINARY_FIRST_WRITE_TAG = 13;
@@ -176,6 +178,62 @@ final class SourceBootstrapRoster {
         payload.write(0);
         byte[] value = envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, payload.toByteArray());
         return new Row(key.toByteArray(), value, 1, false);
+    }
+
+    /** Restricted rows bound to one exact principal and first occupant; old whole-table cells stay unchanged. */
+    static Row aclPaimonRestrictedRead(String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, long catalogRevision, String fingerprint, ReadSubject subject,
+            Optional<String> rowFilter, List<PaimonReadColumn> columns) {
+        columns = List.copyOf(columns);
+        if (catalogRevision <= 0 || ZERO_DIGEST.equals(fingerprint) || columns.isEmpty()
+                || columns.size() > MAX_READ_COLUMNS) {
+            throw new IllegalArgumentException("Invalid Paimon restricted read policy");
+        }
+        int previous = -1;
+        var names = new HashSet<String>();
+        for (var column : columns) {
+            if (column.fieldId() <= previous || !names.add(column.name().toLowerCase(Locale.ROOT))) {
+                throw new IllegalArgumentException("Duplicate or unordered Paimon read fields");
+            }
+            previous = column.fieldId();
+        }
+        rowFilter.ifPresent(SourceBootstrapRoster::policyText);
+        var payload = new ByteArrayOutputStream();
+        payload.write(ACL_PAIMON_RESTRICTED_READ_TAG);
+        for (String value : List.of(tenant, catalog, schema, table, catalogIncarnation)) {
+            frame(payload, policyName(value));
+        }
+        writeU64(payload, catalogRevision);
+        frame(payload, policyName(subject.principal()));
+        writeU64(payload, subject.authorizationRevision());
+        texts(payload, subject.directRoles());
+        payload.writeBytes(SourceCatalogIntentCodec.digestBytes(fingerprint));
+        payload.write(0); // Only the original CREATE may bind the first UUID and schema.
+        writeExpression(payload, rowFilter);
+        writePaimonReadColumns(payload, columns);
+        requireAclSize(payload.size());
+        byte[] value = envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, payload.toByteArray());
+        var identity = new ByteArrayOutputStream();
+        identity.write(ACL_PAIMON_RESTRICTED_READ_TAG);
+        for (String name : List.of(tenant, catalog, schema, table, catalogIncarnation)) {
+            frame(identity, policyName(name));
+        }
+        frame(identity, policyName(subject.principal()));
+        var key = new ByteArrayOutputStream();
+        key.writeBytes(new byte[] {ACL_TAG, 1});
+        frame(key, SOURCE_SCOPE.toByteArray());
+        frame(key, identity.toByteArray());
+        return new Row(key.toByteArray(), value, 1, false);
+    }
+
+    private static void writePaimonReadColumns(ByteArrayOutputStream payload, List<PaimonReadColumn> columns) {
+        writeU16(payload, columns.size());
+        for (PaimonReadColumn column : columns) {
+            writeU32(payload, column.fieldId());
+            frame(payload, policyText(column.name()));
+            payload.write(column.readable() ? 1 : 0);
+            writeExpression(payload, column.mask());
+        }
     }
 
     static Row aclPrivatePaimonCatalog(String tenant, String catalog, String incarnation, ReadSubject actor, String draft) {
@@ -538,6 +596,7 @@ final class SourceBootstrapRoster {
         try (var in = new DataInputStream(new ByteArrayInputStream(raw, start, length))) {
             int tag = in.readUnsignedByte();
             if (tag == ACL_ICEBERG_READ_TAG || tag == ACL_GENERATED_WRITE_TAG || tag == ACL_PAIMON_READ_TAG
+                    || tag == ACL_PAIMON_RESTRICTED_READ_TAG
                     || tag == ACL_ORDINARY_FIRST_WRITE_TAG || tag == ACL_PAIMON_PRIVATE_CREATE_TAG) {
                 Row original = readTablePolicy(in, tag);
                 if (in.read() != -1 || !Arrays.equals(relative, original.relativeKey())
@@ -601,7 +660,8 @@ final class SourceBootstrapRoster {
         boolean write = tag == ACL_GENERATED_WRITE_TAG;
         boolean ordinary = tag == ACL_ORDINARY_FIRST_WRITE_TAG;
         boolean privatePaimon = tag == ACL_PAIMON_PRIVATE_CREATE_TAG;
-        boolean paimon = tag == ACL_PAIMON_READ_TAG || privatePaimon;
+        boolean restrictedPaimon = tag == ACL_PAIMON_RESTRICTED_READ_TAG;
+        boolean paimon = tag == ACL_PAIMON_READ_TAG || privatePaimon || restrictedPaimon;
         String tenant = CatalogCellVerifier.text(in);
         String catalog = CatalogCellVerifier.text(in);
         String schema = CatalogCellVerifier.text(in);
@@ -642,7 +702,22 @@ final class SourceBootstrapRoster {
             if (!writerId.toString().equals(id) || in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed private Paimon CREATE");
             return aclPrivatePaimonCreate(tenant, catalog, schema, table, incarnation, catalogRevision, request, fingerprint, writerId, writeRequest, subject, datasets, successor);
         }
-        if (paimon) {
+        if (restrictedPaimon) {
+            String fingerprint = java.util.HexFormat.of().formatHex(in.readNBytes(32));
+            if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed Paimon restricted read policy");
+            Optional<String> filter = readExpression(in);
+            int count = in.readUnsignedShort();
+            if (count == 0 || count > MAX_READ_COLUMNS) throw new IllegalArgumentException("Empty Paimon read roster");
+            var fields = new ArrayList<PaimonReadColumn>(count);
+            for (int i = 0; i < count; i++) {
+                fields.add(new PaimonReadColumn(in.readInt(), CatalogCellVerifier.text(in), in.readBoolean(),
+                        readExpression(in)));
+            }
+            if (in.read() != -1) throw new IllegalArgumentException("Trailing Paimon restricted read bytes");
+            return aclPaimonRestrictedRead(tenant, catalog, schema, table, incarnation, catalogRevision,
+                    fingerprint, subject, filter, fields);
+        }
+        if (tag == ACL_PAIMON_READ_TAG) {
             String fingerprint = java.util.HexFormat.of().formatHex(in.readNBytes(32));
             if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed Paimon read policy");
             return aclPaimonRead(tenant, catalog, schema, table, incarnation, catalogRevision, fingerprint, subject);

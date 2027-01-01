@@ -147,6 +147,75 @@ impl<'a, 'b> Selected<'a, 'b> {
         };
         checked_acl(&raw, id, self.previous).map(Some)
     }
+    /// Bounded enumeration of unclaimed restricted Paimon read cells for one
+    /// exact table and incarnation so a single CREATE can bind the first
+    /// occupant without changing every principal's signed obligation.
+    pub(super) fn claimable_paimon_restricted_reads(
+        &mut self,
+        table: &meta_protocol::source::acl::TableIdentity,
+        incarnation: &str,
+    ) -> io::Result<Option<Vec<(
+        meta_protocol::source::acl::AclIdentity,
+        meta_protocol::source::acl::PaimonRestrictedReadPolicy,
+    )>>> {
+        use meta_protocol::source::acl::{AclCell, AclIdentity};
+        use meta_storage::{ScanStart, StateFamily};
+        let prefix = meta_protocol::source::acl::acl_cell_prefix(self.generation).map_err(err)?;
+        let end = meta_protocol::state::prefix_upper_bound(&prefix).map_err(err)?;
+        let mut cursor = self
+            .view
+            .state_cursor(StateFamily::State, ScanStart::Inclusive(&prefix), Some(&end))
+            .map_err(err)?;
+        let mut result = Vec::new();
+        let mut scanned = 0usize;
+        loop {
+            let page = cursor
+                .next_page(super::SOURCE_PAGE_RECORDS, super::SOURCE_PAGE_BYTES)
+                .map_err(err)?;
+            if page.has_more && page.records.is_empty() {
+                return Err(err("ACL scan made no progress"));
+            }
+            for record in page.records {
+                if !record.key.starts_with(&prefix) {
+                    return Err(err("ACL scan escaped its prefix"));
+                }
+                scanned = scanned.saturating_add(1);
+                if scanned > 16384 {
+                    return Ok(None);
+                }
+                if record.key.len() < prefix.len() + 3 || record.key[prefix.len() + 2] != 17 {
+                    continue;
+                }
+                let (revision, cell) = AclCell::decode(&record.value).map_err(err)?;
+                prior(revision, self.previous)?;
+                let AclCell::PaimonRestrictedRead(policy) = &cell else {
+                    return Err(err("restricted Paimon ACL key/body mismatch"));
+                };
+                if policy.table != *table || policy.catalog_incarnation != incarnation {
+                    continue;
+                }
+                let id = AclIdentity::PaimonRestrictedRead(
+                    policy.table.clone(),
+                    policy.catalog_incarnation.clone(),
+                    policy.principal.clone(),
+                );
+                if id.key(self.generation).map_err(err)? != record.key
+                    || self.get(record.key)?.is_none()
+                {
+                    return Err(err("restricted Paimon ACL key/body mismatch"));
+                }
+                result.push((id, (**policy).clone()));
+                if self.exhausted {
+                    return Ok(None);
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+        }
+        Ok(Some(result))
+    }
+
     pub(super) fn source(&mut self, key: Vec<u8>) -> io::Result<Option<SourceCell>> {
         Ok(self.table_cell(key)?.map(|(_, cell)| cell))
     }

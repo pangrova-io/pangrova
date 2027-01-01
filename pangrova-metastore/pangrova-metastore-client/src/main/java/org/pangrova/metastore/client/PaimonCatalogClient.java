@@ -6,6 +6,7 @@ import io.grpc.Status;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.ManagedPaimonSchemaObservation;
 import org.pangrova.protocol.meta.v1.ManagedPaimonSchemaQuery;
 import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogRequest;
 import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogResponse;
@@ -163,18 +164,63 @@ public final class PaimonCatalogClient {
             throw declined;
         }
     }
+    /** One validated per-column read decision carried by a Meta restricted schema cut. */
+    public record ReadColumn(int fieldId, String name, boolean readable, java.util.Optional<String> mask) {
+        public ReadColumn {
+            Objects.requireNonNull(mask);
+            if (fieldId < 0) throw invalid("Invalid Paimon restricted field ID");
+            QualityRuleIntentCodec.identifier(name, MAX_NAME_BYTES);
+            if (!readable && mask.isPresent()) throw invalid("Mask on a denied Paimon field");
+            mask.ifPresent(SourceBootstrapCodec::policyText);
+        }
+    }
+
+    /** A Meta-proven restricted row and complete column roster. */
+    public record ReadPolicy(java.util.Optional<String> rowFilter, java.util.List<ReadColumn> columns) {
+        public ReadPolicy {
+            Objects.requireNonNull(rowFilter);
+            Objects.requireNonNull(columns);
+            columns = java.util.List.copyOf(columns);
+            rowFilter.ifPresent(SourceBootstrapCodec::policyText);
+            if (columns.isEmpty() || columns.size() > 1024) throw invalid("Invalid Paimon restricted roster");
+            int previous = -1;
+            var names = new java.util.HashSet<String>();
+            for (ReadColumn column : columns) {
+                if (column.fieldId() <= previous
+                        || !names.add(column.name().toLowerCase(java.util.Locale.ROOT))) {
+                    throw invalid("Duplicate or unordered Paimon restricted roster");
+                }
+                previous = column.fieldId();
+            }
+        }
+    }
+
     public record Schema(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
             String schema, String table, UUID uuid, String root, String storageNamespaceSha256,
             ByteString nativeNamespace, long schemaId, String fingerprint, String schemaSha256, byte[] schemaJson,
             String declarationSha256, long authorizationRevision, UUID reference, long schemaRevision,
-            java.util.Optional<PaimonPublicationReader.Head> published) {
+            java.util.Optional<PaimonPublicationReader.Head> published,
+            java.util.Optional<ReadPolicy> readPolicy) {
+        public Schema(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
+                String schema, String table, UUID uuid, String root, String storageNamespaceSha256,
+                ByteString nativeNamespace, long schemaId, String fingerprint, String schemaSha256, byte[] schemaJson,
+                String declarationSha256, long authorizationRevision, UUID reference, long schemaRevision,
+                java.util.Optional<PaimonPublicationReader.Head> published) {
+            this(tenant, actor, catalog, incarnation, catalogRevision, schema, table, uuid, root,
+                    storageNamespaceSha256, nativeNamespace, schemaId, fingerprint, schemaSha256, schemaJson,
+                    declarationSha256, authorizationRevision, reference, schemaRevision, published,
+                    java.util.Optional.empty());
+        }
+
         public Schema {
             org.pangrova.protocol.catalog.PaimonWriteTaskContract.requireReference(reference);
             Objects.requireNonNull(published);
+            Objects.requireNonNull(readPolicy);
             if (published.isPresent() && (published.get().applied() <= schemaRevision
                     || published.get().reference().equals(reference))) {
                 throw invalid("Paimon publication must follow its original parent");
             }
+            if (readPolicy.isPresent() && published.isEmpty()) throw invalid("Restricted Paimon read requires its publication");
             digestBytes(fingerprint);
             digestBytes(declarationSha256);
             digestBytes(storageNamespaceSha256);
@@ -404,6 +450,7 @@ public final class PaimonCatalogClient {
         if (row.getRawRead() != (purpose == SchemaPurpose.READ)) {
             throw invalid("Missing or unexpected Paimon row authorization");
         }
+        java.util.Optional<ReadPolicy> readPolicy = readPolicy(row, purpose);
         if (row.hasPublication() && (purpose == SchemaPurpose.ALTER
                 || row.getPublication().getImmutableMembersCount() != 0
                 || !row.getPublication().getRequestChunk().isEmpty()
@@ -422,7 +469,30 @@ public final class PaimonCatalogClient {
                 hex.formatHex(row.getDeclarationSha256().toByteArray()), row.getAuthorizationRevision(),
                 new UUID(reference.getLong(), reference.getLong()), row.getSchemaRevision(),
                 row.hasPublication() ? java.util.Optional.of(PaimonPublicationReader.head(
-                        row.getPublication(), value.getApplied().getIndex())) : java.util.Optional.empty()), value.getApplied().getIndex());
+                        row.getPublication(), value.getApplied().getIndex())) : java.util.Optional.empty(),
+                readPolicy), value.getApplied().getIndex());
+    }
+
+    static java.util.Optional<ReadPolicy> readPolicy(ManagedPaimonSchemaObservation row, SchemaPurpose purpose) {
+        if (!row.hasReadPolicy()) return java.util.Optional.empty();
+        if (purpose != SchemaPurpose.READ || !row.getRawRead()) {
+            throw invalid("Unexpected Paimon restricted read policy");
+        }
+        var original = row.getReadPolicy();
+        var filter = original.hasRowFilter() ? java.util.Optional.of(original.getRowFilter())
+                : java.util.Optional.<String>empty();
+        if (original.getColumnsCount() == 0 || original.getColumnsCount() > 1024) {
+            throw invalid("Missing Paimon restricted read columns");
+        }
+        var columns = new java.util.ArrayList<ReadColumn>(original.getColumnsCount());
+        for (var column : original.getColumnsList()) {
+            long id = Integer.toUnsignedLong(column.getFieldId());
+            if (id > Integer.MAX_VALUE) throw invalid("Oversized Paimon restricted field ID");
+            var mask = column.hasMask() ? java.util.Optional.of(column.getMask())
+                    : java.util.Optional.<String>empty();
+            columns.add(new ReadColumn((int) id, column.getName(), column.getReadable(), mask));
+        }
+        return java.util.Optional.of(new ReadPolicy(filter, columns));
     }
 
     /** Resolve only the immutable SDK original from a previously selected published head. */

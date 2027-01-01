@@ -735,7 +735,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                         { return Err(err("private Paimon enrollment differs from its original statement, schema or actor")); }
                     }
                 }
-                AclCell::IcebergRead(_) | AclCell::PaimonRead(_) => {
+                AclCell::IcebergRead(_) | AclCell::PaimonRead(_) | AclCell::PaimonRestrictedRead(_) => {
                     if let AclCell::PaimonRead(p) = cell {
                         if let Some((uuid, digest)) = p.claimed {
                             let key = meta_protocol::source::paimon::schema_key(self.generation, uuid)
@@ -752,9 +752,26 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                             }
                         }
                     }
+                    if let AclCell::PaimonRestrictedRead(p) = cell {
+                        if let Some((uuid, digest)) = p.claimed {
+                            let key = meta_protocol::source::paimon::schema_key(self.generation, uuid)
+                                .map_err(err)?;
+                            let SourceCell::Paimon(bound) = self.source(key)? else {
+                                return Err(err("missing original restricted Paimon read claim"));
+                            };
+                            let meta_protocol::source::paimon::PaimonCell::Schema(d, _, _) = *bound else {
+                                return Err(err("missing claimed restricted Paimon declaration"));
+                            };
+                            if d.uuid != uuid || d.schema_sha256 != digest || d.table != p.table
+                                || d.incarnation != p.catalog_incarnation {
+                                return Err(err("restricted Paimon read claim differs from the first occupant"));
+                            }
+                        }
+                    }
                     let (tenant, principal, revision, roles) = match &cell {
                         AclCell::IcebergRead(p) => (&p.table.tenant, &p.principal, p.authorization_revision, &p.direct_roles),
                         AclCell::PaimonRead(p) => (&p.table.tenant, &p.principal, p.authorization_revision, &p.direct_roles),
+                        AclCell::PaimonRestrictedRead(p) => (&p.table.tenant, &p.principal, p.authorization_revision, &p.direct_roles),
                         _ => return Err(err("missing signed read policy")),
                     };
                     // The signed roster can precede native CREATE. An older restriction

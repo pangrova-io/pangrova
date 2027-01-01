@@ -209,6 +209,22 @@ impl Transition<'_> {
                 ));
             }
         }
+        // The same first-occupant claim binds every signed restricted policy for
+        // this exact table/incarnation, so a later table can never inherit one.
+        let Some(restricted) = selected.claimable_paimon_restricted_reads(&d.table, &d.incarnation)? else {
+            return Err(PlanError::Denied);
+        };
+        for (restricted_id, mut policy) in restricted {
+            if policy.claimed.is_none() {
+                policy.claimed = Some((d.uuid, d.schema_sha256));
+                changes.push(Change::Put(
+                    restricted_id.key(selected.generation).map_err(err)?,
+                    AclCell::PaimonRestrictedRead(Box::new(policy))
+                        .encode(self.applied.index)
+                        .map_err(err)?,
+                ));
+            }
+        }
         Ok(Mutation {
             changes,
             receipt: SourceAuthorityReceipt {
