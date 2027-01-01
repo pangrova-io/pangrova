@@ -39,6 +39,16 @@ pub(super) enum Projection {
 }
 
 impl Projection {
+    fn accepts_custody(self, s3: bool, phase: u8, local: bool, members: bool) -> bool {
+        // Only the declaration can be resolved before acquisition. An external ACK never
+        // substitutes for a missing ordinary S3 reverse owner, including on Worker dispatch.
+        if s3 {
+            return (phase == 3 && local)
+                || (self == Self::Dataset && phase == 1 && !local && !members);
+        }
+        !local && self != Self::ExportDeclaration
+    }
+
     fn accepts(self, stage: u8, members: bool, pinned: bool) -> bool {
         match self {
             Self::Dataset => stage <= 1,
@@ -60,10 +70,12 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
             dataset.holds.iter().all(|h| h.phase == 3))
     { return Ok(None); }
     let name = format!("{}.{}.{}", table.catalog, table.schema, table.table);
-    let Some(physical) = dataset.holds.iter().find(|h| h.source == name && h.identity == held.hold
-        && h.phase != 0 && (!held.include_members || h.phase == 3)).and_then(|h| h.lance.as_ref())
+    let Some(member) = dataset.holds.iter().find(|h| h.source == name && h.identity == held.hold
+        && h.phase != 0 && (!held.include_members || h.phase == 3))
     else { return Ok(None); };
-    if projection == Projection::ExportDeclaration && !physical.co_located {
+    let Some(physical) = &member.lance else { return Ok(None); };
+    if !projection.accepts_custody(current.source.dataset_uri.starts_with("s3://"),
+            member.phase, physical.co_located, held.include_members) {
         return Ok(None);
     }
     if dataset.id != held.key || dataset.principal != principal || dataset.expires <= now
@@ -176,6 +188,19 @@ pub(in crate::source) fn dataset_pin(
 #[cfg(test)]
 mod tests {
     use super::Projection;
+
+    #[test]
+    fn ordinary_s3_needs_a_local_pin_after_the_declaration_read() {
+        assert!(Projection::Dataset.accepts_custody(true, 1, false, false));
+        assert!(!Projection::Dataset.accepts_custody(true, 1, false, true));
+        assert!(!Projection::Dataset.accepts_custody(true, 2, false, false));
+        for projection in [Projection::Dataset, Projection::ExportMembers] {
+            assert!(!projection.accepts_custody(true, 3, false, true));
+            assert!(projection.accepts_custody(true, 3, true, true));
+            assert!(projection.accepts_custody(false, 3, false, true));
+            assert!(!projection.accepts_custody(false, 3, true, true));
+        }
+    }
 
     #[test]
     fn export_declaration_can_never_reveal_the_worker_roster() {
