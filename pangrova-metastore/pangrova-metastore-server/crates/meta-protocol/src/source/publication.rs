@@ -637,6 +637,7 @@ pub enum SourceCell {
     NativeNameCustody(Box<crate::managed::names::NativeNameCustody>),
     Index(Box<crate::source::indexing::Directory>),
     Embedding(Box<crate::source::embedding::Model>),
+    AiModel(Box<crate::source::ai_model::Model>),
     ModelReference(Box<crate::managed::iceberg::ModelReference>),
     GeneratedPublication(Box<crate::source::generated::Publication>),
     GeneratedWork(Box<crate::managed::iceberg::GeneratedWork>),
@@ -878,6 +879,10 @@ impl SourceCell {
             }
             Self::Embedding(v) => {
                 p.push(35);
+                v.append(&mut p)?;
+            }
+            Self::AiModel(v) => {
+                p.push(39);
                 v.append(&mut p)?;
             }
             Self::EventHead(v) => {
@@ -1152,6 +1157,7 @@ impl SourceCell {
                 &mut r,
             )?)),
             35 => Self::Embedding(Box::new(crate::source::embedding::Model::read(&mut r)?)),
+            39 => Self::AiModel(Box::new(crate::source::ai_model::Model::read(&mut r)?)),
             41 => Self::EventHead(Box::new(crate::source::event::Head::read(&mut r)?)),
             46 => Self::EventDispatch(Box::new(crate::source::event::dispatch::Dispatch::read(
                 &mut r,
@@ -1506,6 +1512,7 @@ impl SourceCell {
             Self::TaskFrame(v) => original_task_frame_key(generation, &v.owner.execution, &v.role),
             Self::Index(v) => crate::source::indexing::key(generation, &v.target),
             Self::Embedding(v) => v.key(generation),
+            Self::AiModel(v) => v.key(generation),
             Self::ModelReference(v) => v.key(generation),
             Self::GeneratedPublication(v) => crate::source::generated::key(generation, &v.work),
             Self::GeneratedWork(v) => v.key(generation),
@@ -1885,6 +1892,7 @@ pub enum SourceIntent {
     TableMaintenance(Box<crate::source::maintenance::Intent>),
     Index(Box<crate::source::indexing::Intent>),
     Embedding(Box<crate::source::embedding::Intent>),
+    AiModel(Box<crate::source::ai_model::Intent>),
     EventPublication(Box<crate::source::event::publication::Intent>),
     EventSlot(Box<crate::source::event::slot::Command>),
     LanceOrdinarySlot(Box<crate::source::ordinary::Command>),
@@ -1975,6 +1983,7 @@ impl SourceIntent {
             | Self::TableMaintenance(_)
             | Self::Index(_)
             | Self::Embedding(_)
+            | Self::AiModel(_)
             | Self::EventPublication(_)
             | Self::EventSlot(_)
             | Self::LanceOrdinarySlot(_)
@@ -2041,6 +2050,7 @@ impl SourceIntent {
             SourceIntent::TableMaintenance(_) => 71,
             SourceIntent::Index(_) => 54,
             SourceIntent::Embedding(_) => 58,
+            SourceIntent::AiModel(_) => 108,
             SourceIntent::EventPublication(_) => 68,
             SourceIntent::EventSlot(_) => 65,
             SourceIntent::LanceOrdinarySlot(_) => 67,
@@ -2142,6 +2152,7 @@ impl SourceIntent {
             SourceIntent::TableMaintenance(i) => i.append(p)?,
             SourceIntent::Index(i) => i.append(p)?,
             SourceIntent::Embedding(i) => i.append(p)?,
+            SourceIntent::AiModel(i) => i.append(p)?,
             SourceIntent::EventPublication(i) => i.append(p)?,
             SourceIntent::EventSlot(i) => i.append(p)?,
             SourceIntent::LanceOrdinarySlot(i) => i.append(p)?,
@@ -2222,6 +2233,7 @@ impl SourceIntent {
             }
             54 => SourceIntent::Index(Box::new(crate::source::indexing::Intent::read(r)?)),
             58 => SourceIntent::Embedding(Box::new(crate::source::embedding::Intent::read(r)?)),
+            108 => SourceIntent::AiModel(Box::new(crate::source::ai_model::Intent::read(r)?)),
             68 => SourceIntent::EventPublication(Box::new(
                 crate::source::event::publication::Intent::read(r)?,
             )),
@@ -2479,6 +2491,7 @@ impl SourceIntent {
             (Self::TableMaintenance(i), SourceOutcome::TableMaintenance(d)) => i.digest()? == *d,
             (Self::Index(i), SourceOutcome::Index(o)) => &i.outcome() == o,
             (Self::Embedding(i), SourceOutcome::Embedding(d)) => i.model.digest()? == *d,
+            (Self::AiModel(i), SourceOutcome::AiModel(d)) => i.model.digest()? == *d,
             (Self::EventPublication(i), SourceOutcome::EventPublication(o)) => {
                 i.operation_id()? == *o
             }
@@ -2698,6 +2711,7 @@ impl SourceIntent {
                 Some(i.owner.coordinator_enrollment_revision),
             ),
             Self::Embedding(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::AiModel(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::EventPublication(i) => (
                 Role::Coordinator,
                 i.owner.coordinator_certificate_sha256,
@@ -3120,6 +3134,7 @@ pub enum SourceOutcome {
     TableMaintenance(Hash),
     Index(crate::source::indexing::Outcome),
     Embedding(Hash),
+    AiModel(Hash),
     MaterializationRefresh([u8; 32]),
     IcebergCreateSeed([u8; 32]),
     NativeOriginInspection([u8; 32]),
@@ -3452,6 +3467,11 @@ impl SourceAuthorityReceipt {
             }
             SourceOutcome::Embedding(d) => {
                 p.push(35);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::AiModel(d) => {
+                p.push(105);
                 crate::source::session::require_hash(&d)?;
                 p.extend(d);
             }
@@ -3841,6 +3861,7 @@ impl SourceAuthorityReceipt {
             57 => SourceOutcome::TableMaintenance(hash(&mut r)?),
             31 => SourceOutcome::Index(crate::source::indexing::Outcome::read(&mut r)?),
             35 => SourceOutcome::Embedding(hash(&mut r)?),
+            105 => SourceOutcome::AiModel(hash(&mut r)?),
             44 => SourceOutcome::EventPublication(hash(&mut r)?),
             42 => SourceOutcome::EventSlot(hash(&mut r)?),
             43 => SourceOutcome::LanceOrdinarySlot(hash(&mut r)?),

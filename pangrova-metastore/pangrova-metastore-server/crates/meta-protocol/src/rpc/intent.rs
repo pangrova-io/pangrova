@@ -67,6 +67,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::TableMaintenance(v) => (Kind::TableMaintenance, v),
             Action::Index(v) => (Kind::Index, v),
             Action::Embedding(v) => (Kind::Embedding, v),
+            Action::AiModel(v) => (Kind::AiModel, v),
             Action::EventPublication(v) => (Kind::EventPublication, v),
             Action::EventSlot(v) => (Kind::EventSlot, v),
             Action::LanceOrdinarySlot(v) => (Kind::LanceOrdinarySlot, v),

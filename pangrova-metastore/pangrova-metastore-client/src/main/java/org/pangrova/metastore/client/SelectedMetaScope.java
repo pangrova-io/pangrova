@@ -188,6 +188,10 @@ public final class SelectedMetaScope {
         return client.embeddingAuthority(route);
     }
 
+    public AiModelAuthorityClient aiModelAuthority() {
+        return client.aiModelAuthority(route);
+    }
+
     public CdcAuthorityClient cdcAuthority() {
         return client.cdcAuthority(route);
     }

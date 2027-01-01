@@ -540,6 +540,10 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return sourceRoute.on(selectedClient()).embeddingAuthority();
     }
 
+    synchronized org.pangrova.metastore.client.AiModelAuthorityClient aiModelAuthority() {
+        return sourceRoute.on(selectedClient()).aiModelAuthority();
+    }
+
     synchronized org.pangrova.metastore.client.CdcAuthorityClient cdcAuthority() {
         return sourceRoute.on(selectedClient()).cdcAuthority();
     }

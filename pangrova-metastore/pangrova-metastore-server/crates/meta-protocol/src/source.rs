@@ -1,5 +1,6 @@
 //! Source publication protocols grouped by their persisted domain.
 pub mod acl;
+pub mod ai_model;
 pub mod bootstrap;
 pub mod budget;
 pub mod catalog;

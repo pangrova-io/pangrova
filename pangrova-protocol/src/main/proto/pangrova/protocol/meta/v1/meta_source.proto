@@ -142,6 +142,7 @@ service SourceAuthorityService {
   // Worker-only progression of one already admitted native Blob reader command.
   rpc AdvanceOriginalBlobReadControl(AdvanceOriginalBlobReadControlRequest) returns (SourceAuthorityMutationResponse);
   rpc ReadEmbeddingModels(ReadEmbeddingModelsRequest) returns (ReadEmbeddingModelsResponse);
+  rpc ReadAiModels(ReadAiModelsRequest) returns (ReadAiModelsResponse);
   rpc ReadRealtimeEventPublication(ReadRealtimeEventPublicationRequest) returns (ReadRealtimeEventPublicationResponse);
   rpc ReadRealtimeEventSlot(ReadRealtimeEventSlotRequest) returns (ReadRealtimeEventSlotResponse);
   rpc ReadLanceOrdinarySlot(ReadLanceOrdinarySlotRequest) returns (ReadLanceOrdinarySlotResponse);
@@ -227,6 +228,16 @@ message RegisterOriginalSourceTaskRequest {
   repeated OriginalTaskPartition partitions = 12;
 }
 
+// Registered model kind carried by the native AI model catalog. Embedding
+// revisions keep their existing state record; AI_COMPLETE and MULTIMODAL use
+// the versioned AI model record and share the same exact tenant/model namespace.
+enum ModelKind {
+  MODEL_KIND_UNSPECIFIED = 0;
+  MODEL_KIND_EMBEDDING = 1;
+  MODEL_KIND_AI_COMPLETE = 2;
+  MODEL_KIND_MULTIMODAL = 3;
+}
+
 // Canonical domain tags for IntentEnvelope.kind. These values are also
 // included in the original source digest and differ from oneof field numbers.
 enum SourceIntentKind {
@@ -287,6 +298,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN = 59;
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
   SOURCE_INTENT_KIND_EMBEDDING = 58;
+  SOURCE_INTENT_KIND_AI_MODEL = 108;
   SOURCE_INTENT_KIND_CDC = 51;
   SOURCE_INTENT_KIND_STAGE_IMPORT = 64;
   SOURCE_INTENT_KIND_INDEX = 54;
@@ -359,6 +371,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope paimon_add_column = 40;
     IntentEnvelope privilege = 31;
     IntentEnvelope embedding = 39;
+    IntentEnvelope ai_model = 88;
     IntentEnvelope cdc = 32;
     IntentEnvelope stage_import = 45;
     IntentEnvelope index = 35;
@@ -776,6 +789,7 @@ message SourceAuthorityMutationReceipt {
     SourcePrivilegeOutcome privilege = 34;
     SourceIndexOutcome index = 38;
     SourceEmbeddingOutcome embedding = 42;
+    SourceAiModelOutcome ai_model = 91;
     SourceCdcOutcome cdc = 35;
     bytes stage_import_sha256 = 48;
   }
@@ -2539,6 +2553,7 @@ message ReadScheduledQualityRulesResponse {
 // Coordinator. No user-facing SQL or cross-deployment read capability.
 // Per-model authorization and mutable revision checks share the selected view.
 message SourceEmbeddingOutcome { bytes model_sha256 = 1; }
+message SourceAiModelOutcome { bytes model_sha256 = 1; }
 
 message ReadEmbeddingModelsRequest {
   ReadRoute route = 1;
@@ -2580,6 +2595,52 @@ message EmbeddingModelsPage {
 message ReadEmbeddingModelsResponse {
   oneof result {
     EmbeddingModelsPage page = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+message ReadAiModelsRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string tenant = 3;
+  string principal = 4;
+  optional string name = 5;
+  bool manage = 6;
+  // Absent lists every AI_COMPLETE and MULTIMODAL revision in the tenant;
+  // present selects one exact kind. Embedding revisions are read separately.
+  optional ModelKind kind = 7;
+}
+
+message AiModelRevision {
+  string tenant = 1;
+  string name = 2;
+  ModelKind kind = 3;
+  bytes incarnation = 4;
+  uint32 version = 5;
+  string provider = 6;
+  string model = 7;
+  string endpoint = 8;
+  string credential_reference = 9;
+  repeated string capabilities = 10;
+  uint32 max_output_tokens = 11;
+  uint64 max_media_bytes = 12;
+  uint32 max_batch = 13;
+  uint32 max_rps = 14;
+  string deployment_version = 15;
+  bytes deployment_signature = 16;
+}
+
+message AiModelsPage {
+  ReadAiModelsRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  repeated AiModelRevision models = 5;
+}
+
+message ReadAiModelsResponse {
+  oneof result {
+    AiModelsPage page = 1;
     SourceAuthorityUnavailable unavailable = 2;
   }
 }

@@ -295,6 +295,9 @@ pub(super) fn receipt(
         SourceOutcome::Embedding(d) => O::Embedding(wire::SourceEmbeddingOutcome {
             model_sha256: d.to_vec(),
         }),
+        SourceOutcome::AiModel(d) => O::AiModel(wire::SourceAiModelOutcome {
+            model_sha256: d.to_vec(),
+        }),
         SourceOutcome::IndexBuild(o) => O::IndexBuild(wire::SourceIndexBuildOutcome {
             operation_sha256: o.operation.to_vec(),
             accepted: o.accepted,

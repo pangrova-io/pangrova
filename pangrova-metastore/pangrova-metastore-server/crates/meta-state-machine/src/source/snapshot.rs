@@ -2619,6 +2619,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
                 model.digest().map_err(err)?;
             }
+            SourceRelativeValue::Source(SourceCell::AiModel(model)) => {
+                model.digest().map_err(err)?;
+            }
             SourceRelativeValue::Source(SourceCell::IcebergMembershipArchive(custody)) => {
                 let key = meta_protocol::source::publication::original_journal_key(
                     self.generation, &custody.write.owner.execution_id).map_err(err)?;

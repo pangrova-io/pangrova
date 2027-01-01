@@ -141,6 +141,7 @@ pub fn source_dispatch_time_mut(command: &mut SourceAuthorityCommand) -> Option<
             | SourceIntent::TableMaintenance(_)
             | SourceIntent::Index(_)
             | SourceIntent::Embedding(_)
+            | SourceIntent::AiModel(_)
             | SourceIntent::EventPublication(_)
             | SourceIntent::EventSlot(_)
             | SourceIntent::LanceOrdinarySlot(_)

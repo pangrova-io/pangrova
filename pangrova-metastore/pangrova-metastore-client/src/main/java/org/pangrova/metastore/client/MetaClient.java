@@ -317,6 +317,11 @@ public final class MetaClient implements AutoCloseable {
         return new EmbeddingAuthorityClient(selected.channel(), route, selected.localLeafSha256());
     }
 
+    AiModelAuthorityClient aiModelAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new AiModelAuthorityClient(selected.channel(), route, selected.localLeafSha256());
+    }
+
     CdcAuthorityClient cdcAuthority(MetaRoute route) {
         requireRoute(route);
         return new CdcAuthorityClient(selected.channel(), route, selected.localLeafSha256());

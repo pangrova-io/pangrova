@@ -11,6 +11,7 @@ pub(super) mod checkpoint;
 pub(super) mod compaction;
 pub(super) mod generation;
 mod maintenance;
+pub(super) mod ai_model;
 pub(super) mod embedding;
 pub(super) mod event_dispatch;
 pub(super) mod event_publication;
@@ -205,6 +206,7 @@ impl Transition<'_> {
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
             SourceIntent::Index(i) => self.index_mutation(selected, i),
             SourceIntent::Embedding(i) => self.embedding(selected, i),
+            SourceIntent::AiModel(i) => self.ai_model(selected, i),
             SourceIntent::EventPublication(i) => self.event_publication(selected, i),
             SourceIntent::EventSlot(i) => {
                 let mutation = self.event_slot(selected,i)?;

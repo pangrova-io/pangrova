@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.api.model.AiModelKind;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.AiInvocationOperatorBinder;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.DAGStagePlanBinder;
 import org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.RetrievalPlanBinder;
@@ -76,8 +77,8 @@ public final class FeatureExportBindingResolver {
             var modelOutputTypes = new HashMap<String, LogicalType>();
             for (var hint : hints) {
                 var binding = AiInvocationOperatorBinder.bindTemplate(hint, workers, scope.user());
-                var snapshot = identities.require(scope.tenantId(), scope.user(), hint.modelName(),
-                        scope.deadline());
+                var snapshot = identities.require(scope.tenantId(), scope.user(),
+                        modelKind(hint.operation()), hint.modelName(), scope.deadline());
                 requireCurrentModel(hint.modelName(), binding, snapshot);
                 var prior = models.putIfAbsent(hint.modelName(), snapshot);
                 if (prior != null && !prior.equals(snapshot)) {
@@ -109,6 +110,14 @@ public final class FeatureExportBindingResolver {
         }
         return stages.isEmpty() ? FeatureExportBindings.NONE
                 : new FeatureExportBindings(stages, List.copyOf(models.values()));
+    }
+
+    private static AiModelKind modelKind(AiInvocationOperation operation) {
+        return switch (operation) {
+            case EMBEDDING -> AiModelKind.EMBEDDING;
+            case TEXT_GENERATION -> AiModelKind.AI_COMPLETE;
+            case MULTIMODAL_GENERATION -> AiModelKind.MULTIMODAL;
+        };
     }
 
     private static void requireCurrentModel(String modelName, OperatorBinding binding, ModelSnapshot snapshot) {

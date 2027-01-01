@@ -3,6 +3,7 @@
 //! the genuinely new original operation; exact receipt replay cannot reenter.
 
 mod acl;
+mod ai_model;
 mod bootstrap;
 mod catalog;
 mod codec;
@@ -138,6 +139,13 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     ) -> Result<Response<wire::ReadEmbeddingModelsResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         embedding::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_ai_models(
+        &self,
+        request: Request<wire::ReadAiModelsRequest>,
+    ) -> Result<Response<wire::ReadAiModelsResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        ai_model::read(self, certificate, request.into_inner()).await
     }
     async fn read_realtime_event_publication(
         &self,

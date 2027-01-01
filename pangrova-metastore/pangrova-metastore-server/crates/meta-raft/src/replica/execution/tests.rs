@@ -44,6 +44,7 @@ use meta_protocol::{
 use meta_storage::{BatchLimits, Family, GroupDb, GroupDirectory};
 use openraft::storage::RaftStateMachine;
 use std::{fs, path::PathBuf, sync::Arc};
+mod ai_model;
 mod ddl;
 mod embedding;
 mod iceberg;
@@ -563,6 +564,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             SourceFixture::Embedding | SourceFixture::GeneratedIceberg
         ) {
             embedding::configure(&mut policy, &mut page);
+            ai_model::configure(&mut policy, &mut page);
         }
         if matches!(source, SourceFixture::Privilege) {
             privilege::configure(&mut policy, &mut page);
@@ -2417,6 +2419,7 @@ enum JournalScenario {
     Privilege(bool),
     External,
     Embedding,
+    AiModel,
     SecurityAudit,
     TenantAdmin,
     SharedReceiptReserve,
@@ -2721,6 +2724,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             | JournalScenario::External
             | JournalScenario::TenantAdmin
             | JournalScenario::Semantic
+            | JournalScenario::AiModel
             | JournalScenario::Maintenance => MIN_EXECUTION_RECEIPTS + 80,
             _ => MIN_EXECUTION_RECEIPTS,
         },
@@ -2732,7 +2736,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             SourceFixture::GeneratedIceberg
         } else if matches!(scenario, JournalScenario::Iceberg) {
             SourceFixture::ManagedCatalog("iceberg")
-        } else if matches!(scenario, JournalScenario::Embedding) {
+        } else if matches!(scenario, JournalScenario::Embedding | JournalScenario::AiModel) {
             SourceFixture::Embedding
         } else if matches!(
             scenario,
@@ -2791,6 +2795,18 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     .unwrap();
     if matches!(scenario, JournalScenario::Embedding) {
         Box::pin(embedding::exercise(
+            &db,
+            &mut sm,
+            &mut f,
+            &source,
+            member,
+            apply_limits,
+        ))
+        .await;
+        return;
+    }
+    if matches!(scenario, JournalScenario::AiModel) {
+        Box::pin(ai_model::exercise(
             &db,
             &mut sm,
             &mut f,

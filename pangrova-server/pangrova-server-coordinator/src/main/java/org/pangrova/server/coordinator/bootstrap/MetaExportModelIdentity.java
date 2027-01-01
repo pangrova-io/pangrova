@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.ai.api.model.AiModelKind;
 import org.pangrova.ai.control.exception.ModelNotFoundException;
 import org.pangrova.coordinator.feature.FeatureExportModelIdentity;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -26,16 +27,33 @@ final class MetaExportModelIdentity implements FeatureExportModelIdentity {
     }
 
     @Override
-    public ModelSnapshot require(String tenantId, UserIdentity user, String logicalName, Instant deadline) {
+    public ModelSnapshot require(String tenantId, UserIdentity user, AiModelKind kind,
+                                 String logicalName, Instant deadline) {
         Objects.requireNonNull(user, "Authenticated export model principal required");
+        Objects.requireNonNull(kind, "Export model kind required");
         var workflow = MetaCallDeadline.start(deadline, BUDGET);
-        var rows = runtime.embeddingAuthority().read(tenantId, user.principal(), Optional.of(logicalName), false,
-                deadline, workflow).orElseThrow(() ->
+        if (kind == AiModelKind.EMBEDDING) {
+            var rows = runtime.embeddingAuthority().read(tenantId, user.principal(), Optional.of(logicalName),
+                    false, deadline, workflow).orElseThrow(() ->
+                        new AuthorizationDeniedException("Export model requires USAGE_MODEL"));
+            if (rows.size() != 1) throw new ModelNotFoundException(logicalName);
+            var selected = MetaEmbeddingRegistry.decode(rows.get(0));
+            workflow.requireLive();
+            var descriptor = selected.descriptor();
+            return new ModelSnapshot(descriptor.name(), selected.incarnationId(), descriptor.version(),
+                    descriptor.deploymentVersion(), descriptor.deploymentSignatureSha256());
+        }
+        var expected = MetaAiModelRegistry.protoKind(kind);
+        var rows = runtime.aiModelAuthority().read(tenantId, user.principal(), Optional.of(logicalName),
+                Optional.of(expected), false, deadline, workflow).orElseThrow(() ->
                     new AuthorizationDeniedException("Export model requires USAGE_MODEL"));
-        if (rows.size() != 1) throw new ModelNotFoundException(logicalName);
-        var selected = MetaEmbeddingRegistry.decode(rows.get(0));
+        if (rows.size() != 1 || rows.get(0).getKind() != expected) {
+            throw new ModelNotFoundException(logicalName);
+        }
+        var selected = MetaAiModelRegistry.decode(rows.get(0));
         workflow.requireLive();
         var descriptor = selected.descriptor();
+        if (descriptor.kind() != kind) throw new ModelNotFoundException(logicalName);
         return new ModelSnapshot(descriptor.name(), selected.incarnationId(), descriptor.version(),
                 descriptor.deploymentVersion(), descriptor.deploymentSignatureSha256());
     }

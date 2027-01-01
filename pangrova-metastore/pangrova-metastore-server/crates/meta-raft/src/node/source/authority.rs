@@ -200,6 +200,25 @@ impl RunningGroup {
         .await
     }
 
+    pub async fn read_ai_models(
+        &self,
+        route: meta_protocol::command::MetaScopeRoute,
+        query: meta_protocol::source::ai_model::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<crate::replica::source::ai_model::SelectedAiModelDirectory, ReadFailure> {
+        crate::replica::source::ai_model::read_ai_models(
+            &self.raft,
+            route,
+            query,
+            certificate,
+            deadline,
+            clock,
+        )
+        .await
+    }
+
     pub async fn read_stream_definitions(
         &self,
         route: meta_protocol::command::MetaScopeRoute,

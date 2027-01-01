@@ -46,13 +46,18 @@ pub fn read_embedding_models(
         }
         let key = embedding::key(generation, &query.tenant, name).map_err(err)?;
         if let Some(cell) = selected.source(key)? {
-            let SourceCell::Embedding(model) = cell else {
-                return Err(err("unexpected embedding record"));
-            };
-            if query.manage {
-                managed_iceberg_reference = Some(has_managed_reference(&mut selected, &model)?);
+            match cell {
+                SourceCell::Embedding(model) => {
+                    if query.manage {
+                        managed_iceberg_reference =
+                            Some(has_managed_reference(&mut selected, &model)?);
+                    }
+                    rows.push(*model);
+                }
+                // Another versioned model kind owns this exact logical name.
+                SourceCell::AiModel(_) => {}
+                _ => return Err(err("unexpected embedding record")),
             }
-            rows.push(*model);
         }
     } else {
         let prefix = embedding::prefix(generation, &query.tenant).map_err(err)?;
@@ -61,11 +66,14 @@ pub fn read_embedding_models(
             embedding::DIRECTORY_LIMIT,
             |_, page| {
                 for (_, cell) in page.rows {
-                    let SourceCell::Embedding(model) = cell else {
-                        return Err(err("unexpected embedding directory record"));
-                    };
-                    if acl.covers_model(&model.name, false) {
-                        rows.push(*model)
+                    match cell {
+                        SourceCell::Embedding(model) => {
+                            if acl.covers_model(&model.name, false) {
+                                rows.push(*model)
+                            }
+                        }
+                        SourceCell::AiModel(_) => {}
+                        _ => return Err(err("unexpected embedding directory record")),
                     }
                 }
                 Ok(())
@@ -132,7 +140,7 @@ pub(super) fn require_current(
     }
     match selected.source(key)? {
         Some(SourceCell::Embedding(model)) => Ok(model.digest().map_err(err)? == *digest),
+        Some(SourceCell::AiModel(_)) | None => Ok(false),
         Some(_) => Err(err("unexpected embedding record")),
-        None => Ok(false),
     }
 }

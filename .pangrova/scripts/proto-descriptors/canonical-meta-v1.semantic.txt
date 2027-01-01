@@ -3076,6 +3076,7 @@ file {
     field { name: "paimon_add_column" number: 40 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonAddColumn" }
     field { name: "privilege" number: 31 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "privilege" }
     field { name: "embedding" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "embedding" }
+    field { name: "ai_model" number: 88 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "aiModel" }
     field { name: "cdc" number: 32 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "cdc" }
     field { name: "stage_import" number: 45 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "stageImport" }
     field { name: "index" number: 35 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "index" }
@@ -3529,6 +3530,7 @@ file {
     field { name: "privilege" number: 34 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePrivilegeOutcome" oneof_index: 0 json_name: "privilege" }
     field { name: "index" number: 38 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceIndexOutcome" oneof_index: 0 json_name: "index" }
     field { name: "embedding" number: 42 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceEmbeddingOutcome" oneof_index: 0 json_name: "embedding" }
+    field { name: "ai_model" number: 91 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAiModelOutcome" oneof_index: 0 json_name: "aiModel" }
     field { name: "cdc" number: 35 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCdcOutcome" oneof_index: 0 json_name: "cdc" }
     field { name: "stage_import_sha256" number: 48 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "stageImportSha256" }
     oneof_decl { name: "outcome" }
@@ -5314,6 +5316,10 @@ file {
     field { name: "model_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "modelSha256" }
   }
   message_type {
+    name: "SourceAiModelOutcome"
+    field { name: "model_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "modelSha256" }
+  }
+  message_type {
     name: "ReadEmbeddingModelsRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
@@ -5353,6 +5359,51 @@ file {
   message_type {
     name: "ReadEmbeddingModelsResponse"
     field { name: "page" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.EmbeddingModelsPage" oneof_index: 0 json_name: "page" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
+    name: "ReadAiModelsRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "tenant" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "name" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "name" proto3_optional: true }
+    field { name: "manage" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "manage" }
+    field { name: "kind" number: 7 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.ModelKind" oneof_index: 1 json_name: "kind" proto3_optional: true }
+    oneof_decl { name: "_name" }
+    oneof_decl { name: "_kind" }
+  }
+  message_type {
+    name: "AiModelRevision"
+    field { name: "tenant" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    field { name: "kind" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.ModelKind" json_name: "kind" }
+    field { name: "incarnation" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "incarnation" }
+    field { name: "version" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "version" }
+    field { name: "provider" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "provider" }
+    field { name: "model" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "model" }
+    field { name: "endpoint" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "endpoint" }
+    field { name: "credential_reference" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "credentialReference" }
+    field { name: "capabilities" number: 10 label: LABEL_REPEATED type: TYPE_STRING json_name: "capabilities" }
+    field { name: "max_output_tokens" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maxOutputTokens" }
+    field { name: "max_media_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maxMediaBytes" }
+    field { name: "max_batch" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maxBatch" }
+    field { name: "max_rps" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maxRps" }
+    field { name: "deployment_version" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "deploymentVersion" }
+    field { name: "deployment_signature" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "deploymentSignature" }
+  }
+  message_type {
+    name: "AiModelsPage"
+    field { name: "selection" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadAiModelsRequest" json_name: "selection" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "models" number: 5 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AiModelRevision" json_name: "models" }
+  }
+  message_type {
+    name: "ReadAiModelsResponse"
+    field { name: "page" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AiModelsPage" oneof_index: 0 json_name: "page" }
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
     oneof_decl { name: "result" }
   }
@@ -6454,6 +6505,13 @@ file {
     oneof_decl { name: "result" }
   }
   enum_type {
+    name: "ModelKind"
+    value { name: "MODEL_KIND_UNSPECIFIED" number: 0 }
+    value { name: "MODEL_KIND_EMBEDDING" number: 1 }
+    value { name: "MODEL_KIND_AI_COMPLETE" number: 2 }
+    value { name: "MODEL_KIND_MULTIMODAL" number: 3 }
+  }
+  enum_type {
     name: "SourceIntentKind"
     value { name: "SOURCE_INTENT_KIND_UNSPECIFIED" number: 0 }
     value { name: "SOURCE_INTENT_KIND_ACCEPT" number: 22 }
@@ -6512,6 +6570,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN" number: 59 }
     value { name: "SOURCE_INTENT_KIND_PRIVILEGE" number: 50 }
     value { name: "SOURCE_INTENT_KIND_EMBEDDING" number: 58 }
+    value { name: "SOURCE_INTENT_KIND_AI_MODEL" number: 108 }
     value { name: "SOURCE_INTENT_KIND_CDC" number: 51 }
     value { name: "SOURCE_INTENT_KIND_STAGE_IMPORT" number: 64 }
     value { name: "SOURCE_INTENT_KIND_INDEX" number: 54 }
@@ -6590,6 +6649,7 @@ file {
     method { name: "RecordOriginalStageResult" input_type: ".pangrova.protocol.meta.v1.RecordOriginalStageResultRequest" output_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationResponse" }
     method { name: "AdvanceOriginalBlobReadControl" input_type: ".pangrova.protocol.meta.v1.AdvanceOriginalBlobReadControlRequest" output_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationResponse" }
     method { name: "ReadEmbeddingModels" input_type: ".pangrova.protocol.meta.v1.ReadEmbeddingModelsRequest" output_type: ".pangrova.protocol.meta.v1.ReadEmbeddingModelsResponse" }
+    method { name: "ReadAiModels" input_type: ".pangrova.protocol.meta.v1.ReadAiModelsRequest" output_type: ".pangrova.protocol.meta.v1.ReadAiModelsResponse" }
     method { name: "ReadRealtimeEventPublication" input_type: ".pangrova.protocol.meta.v1.ReadRealtimeEventPublicationRequest" output_type: ".pangrova.protocol.meta.v1.ReadRealtimeEventPublicationResponse" }
     method { name: "ReadRealtimeEventSlot" input_type: ".pangrova.protocol.meta.v1.ReadRealtimeEventSlotRequest" output_type: ".pangrova.protocol.meta.v1.ReadRealtimeEventSlotResponse" }
     method { name: "ReadLanceOrdinarySlot" input_type: ".pangrova.protocol.meta.v1.ReadLanceOrdinarySlotRequest" output_type: ".pangrova.protocol.meta.v1.ReadLanceOrdinarySlotResponse" }

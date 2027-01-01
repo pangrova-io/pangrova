@@ -9,6 +9,7 @@ import io.substrait.proto.Rel;
 import io.substrait.proto.RelRoot;
 import io.substrait.proto.Type;
 import org.junit.jupiter.api.Test;
+import org.pangrova.ai.api.model.AiModelKind;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
@@ -71,7 +72,8 @@ class FeatureExportModelBindingProductionTest {
         var availability = model("catalog.embed", BuiltInCapabilityCatalog.aiEmbeddingPlanRef(),
                 VectorLogicalType.create(3));
         var snapshot = snapshot(availability, "catalog-incarnation-1");
-        var resolver = new FeatureExportBindingResolver(selector(availability), identity(snapshot));
+        var resolver = new FeatureExportBindingResolver(selector(availability),
+                identity(snapshot, AiModelKind.EMBEDDING));
 
         var bindings = resolver.resolve(graph, SCOPE, PREFIX);
         assertThat(bindings.models()).containsExactly(snapshot);
@@ -114,9 +116,11 @@ class FeatureExportModelBindingProductionTest {
         assertThatThrownBy(() -> resolver(availability, foreign).resolve(graph, SCOPE, PREFIX))
                 .hasMessageContaining("differs from its bound deployment");
 
-        var revoked = new FeatureExportBindingResolver(selector(availability), (tenant, user, name, deadline) -> {
-            throw new AuthorizationDeniedException("Export model requires USAGE_MODEL");
-        });
+        var revoked = new FeatureExportBindingResolver(selector(availability),
+                (tenant, user, kind, name, deadline) -> {
+                    assertThat(kind).isEqualTo(AiModelKind.AI_COMPLETE);
+                    throw new AuthorizationDeniedException("Export model requires USAGE_MODEL");
+                });
         assertThatThrownBy(() -> revoked.resolve(graph, SCOPE, PREFIX))
                 .isInstanceOf(AuthorizationDeniedException.class);
 
@@ -127,6 +131,31 @@ class FeatureExportModelBindingProductionTest {
     }
 
     @Test
+    void multimodalExportRequiresItsExactRegisteredKindAndMediaContract() {
+        var hint = new AiInvocationPlanHint("ai-multimodal-0", "ai_multimodal", "catalog.vision",
+                AiInvocationOperation.MULTIMODAL_GENERATION, true);
+        var graph = graph(List.of(), List.of(hint), List.of(), plan());
+        var availability = model("catalog.vision",
+                BuiltInCapabilityCatalog.aiMultimodalGenerationPlanRef(), varchar());
+        var snapshot = snapshot(availability, "vision-incarnation-1");
+        var resolver = new FeatureExportBindingResolver(selector(availability),
+                identity(snapshot, AiModelKind.MULTIMODAL));
+        var bindings = resolver.resolve(graph, SCOPE, PREFIX);
+        assertThat(bindings.models()).containsExactly(snapshot);
+        assertThat(bindings.stages()).containsOnlyKeys(0);
+        FeatureExportStageGraph.requireAdmitted(graph, Set.of(SOURCE), false,
+                bindings.stages(), bindings.models());
+
+        var wrongKind = new FeatureExportBindingResolver(selector(availability),
+                (tenant, user, kind, name, deadline) -> {
+                    assertThat(kind).isEqualTo(AiModelKind.MULTIMODAL);
+                    throw new IllegalArgumentException("Export model kind does not match registration");
+                });
+        assertThatThrownBy(() -> wrongKind.resolve(graph, SCOPE, PREFIX))
+                .hasMessageContaining("kind does not match registration");
+    }
+
+    @Test
     void approximateRetrievalExportRequiresItsFrozenPublishedGeneration() {
         var hint = new RetrievalTopKPlanHint(RetrievalKind.VECTOR, SOURCE, 0, 5,
                 RetrievalScoreDirection.HIGHER_IS_BETTER, List.of(0), schema("label", "score").toByteArray());
@@ -134,7 +163,7 @@ class FeatureExportModelBindingProductionTest {
         var availability = model("catalog.embed", BuiltInCapabilityCatalog.aiEmbeddingPlanRef(),
                 VectorLogicalType.create(3));
         var resolver = new FeatureExportBindingResolver(selector(availability),
-                identity(snapshot(availability, "catalog-incarnation-1")));
+                identity(snapshot(availability, "catalog-incarnation-1"), AiModelKind.EMBEDDING));
         assertThatThrownBy(() -> resolver.resolve(graph, SCOPE, PREFIX))
                 .hasMessageContaining("exact published generation intent");
     }
@@ -144,9 +173,9 @@ class FeatureExportModelBindingProductionTest {
         var availability = model("catalog.chat", BuiltInCapabilityCatalog.aiTextGenerationPlanRef(), varchar());
         assertThat(TrainingDatasetStatementService.modelBindings(selector(availability), null)).isEmpty();
         assertThat(TrainingDatasetStatementService.modelBindings(selector(availability),
-                identity(snapshot(availability, "catalog-incarnation-1")))).isPresent();
+                identity(snapshot(availability, "catalog-incarnation-1"), AiModelKind.AI_COMPLETE))).isPresent();
         assertThatThrownBy(() -> TrainingDatasetStatementService.modelBindings(null,
-                identity(snapshot(availability, "catalog-incarnation-1"))))
+                identity(snapshot(availability, "catalog-incarnation-1"), AiModelKind.AI_COMPLETE)))
                 .isInstanceOf(NullPointerException.class);
     }
 
@@ -155,20 +184,21 @@ class FeatureExportModelBindingProductionTest {
         var graph = graph(List.of(), List.of(), List.of(), plan());
         var resolver = new FeatureExportBindingResolver(selector(
                 model("catalog.chat", BuiltInCapabilityCatalog.aiTextGenerationPlanRef(), varchar())),
-                (tenant, user, name, deadline) -> {
+                (tenant, user, kind, name, deadline) -> {
                     throw new AssertionError("A plain export must not read a model identity");
                 });
         assertThat(resolver.resolve(graph, SCOPE, PREFIX)).isEqualTo(FeatureExportBindings.NONE);
     }
 
     private static FeatureExportBindingResolver resolver(ModelAvailability availability, ModelSnapshot snapshot) {
-        return new FeatureExportBindingResolver(selector(availability), identity(snapshot));
+        return new FeatureExportBindingResolver(selector(availability), identity(snapshot, AiModelKind.AI_COMPLETE));
     }
 
-    private static FeatureExportModelIdentity identity(ModelSnapshot snapshot) {
-        return (tenant, user, name, deadline) -> {
+    private static FeatureExportModelIdentity identity(ModelSnapshot snapshot, AiModelKind expectedKind) {
+        return (tenant, user, kind, name, deadline) -> {
             assertThat(tenant).isEqualTo(SCOPE.tenantId());
             assertThat(user).isEqualTo(USER);
+            assertThat(kind).isEqualTo(expectedKind);
             assertThat(deadline).isEqualTo(DEADLINE);
             return snapshot;
         };
@@ -233,7 +263,7 @@ class FeatureExportModelBindingProductionTest {
                         .setMaxBatchItems(16).setMaxInputTokens(8_192).setMaxOutputTokens(1_024)
                         .setMaxConcurrency(4).setMaxProviderItemsPerTask(10)
                         .setMaxProviderAttemptsPerTask(10).setMaxRequestBytes(1_048_576)
-                        .setMaxResponseBytes(2_097_152).setMaxInputBytes(1_048_576).build())
+                        .setMaxResponseBytes(2_097_152).setMaxInputBytes(1_048_576).setMaxMediaBytes(4_096).build())
                 .build();
     }
 

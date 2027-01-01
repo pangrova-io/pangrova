@@ -649,6 +649,14 @@ pub fn qualify_source_transport(
                 expires_at: Some(expires),
             }
         }
+        SourceIntent::AiModel(i) => {
+            let Some(expires) = apply::ai_model::authorize(&mut selected, i, target, now)? else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(expires),
+            }
+        }
         SourceIntent::StageImport(i) => {
             let Some(expires) = apply::stage_import::authorize(&mut selected, i, target, now)?
             else {

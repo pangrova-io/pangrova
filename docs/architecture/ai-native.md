@@ -188,15 +188,23 @@ still produces a stable binding.
 
 ## Generated values and embeddings
 
-MetaServer owns the embedding registry. Each tenant and model name selects
-one current revision with an immutable incarnation, provider, dimension,
-endpoint, optional credential reference, text prefixes, serving limits and
-the exact Worker deployment fence. Each text field is bounded to 1,024 UTF-8
-bytes. Credential references use `scheme://key` syntax. The registry never
-resolves the credential value. A new model starts at revision zero. ALTER
-checks the previous revision digest, incarnation, provider and dimension,
-then commits the next revision and receipt together. A repeated original
-command returns its receipt without another update.
+MetaServer owns the model registry. Each tenant and logical model name selects
+one current revision in a shared namespace: legacy embedding revisions keep
+their original `EmbeddingModelRevision` record and digest unchanged, while
+AI_COMPLETE and MULTIMODAL revisions use a newer versioned record carrying the
+exact kind, immutable incarnation, provider and upstream model identity,
+capability set, output-token and media-byte limits, endpoint, optional
+credential reference, serving limits and the exact Worker deployment fence.
+A logical name cannot be registered under two kinds. Each text field is
+bounded to 1,024 UTF-8 bytes. Credential references use `scheme://key` syntax.
+The registry never resolves the credential value. A new model starts at
+revision zero. ALTER checks the previous revision digest, incarnation, kind,
+provider, model contract and capabilities, allowing only serving endpoint,
+credential-reference and rate-limit changes, then commits the next revision
+and receipt together. A repeated original command returns its receipt without
+another update. Governed feature/dataset exports resolve the exact registered
+kind from the same original tenant, principal and deadline before freezing a
+model snapshot; an absent or wrong-kind registration fails closed.
 
 Authorization is checked before revealing a name and again at commit
 using the selected tenant membership and MODEL grants. `MANAGE_MODEL`

@@ -71,7 +71,11 @@ impl Transition<'_> {
         let current = match selected.source(key)? {
             Some(SourceCell::Embedding(row)) => Some(row),
             None => None,
-            _ => return Err(err("unexpected model record").into()),
+            // A versioned AI model record owns this exact logical name.
+            Some(SourceCell::AiModel(_)) => {
+                return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict))
+            }
+            Some(_) => return Err(err("unexpected model record").into()),
         };
         if selected.exhausted {
             return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));

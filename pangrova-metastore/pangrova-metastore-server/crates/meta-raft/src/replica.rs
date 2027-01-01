@@ -53,6 +53,7 @@ pub(crate) mod source {
     pub(crate) mod generation;
     pub(crate) mod compaction;
     pub(crate) mod maintenance;
+    pub(crate) mod ai_model;
     pub(crate) mod embedding;
     pub(crate) mod file;
     pub(crate) mod security_audit;

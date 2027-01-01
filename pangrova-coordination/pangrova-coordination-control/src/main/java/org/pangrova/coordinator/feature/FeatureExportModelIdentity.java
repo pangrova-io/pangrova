@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.api.model.AiModelKind;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.security.api.identity.UserIdentity;
 
@@ -18,9 +19,11 @@ public interface FeatureExportModelIdentity {
      *
      * @param tenantId authenticated tenant of the original export request
      * @param user     authenticated principal that must still hold current model usage
+     * @param kind     exact model kind required by the planned invocation
      * @param logicalName exact logical model name compiled into the export plan
      * @param deadline absolute request deadline; implementations must not extend it
-     * @throws RuntimeException when the model is absent, unreadable or not registered for export
+     * @throws RuntimeException when the model is absent, unreadable, of another kind or not registered for export
      */
-    ModelSnapshot require(String tenantId, UserIdentity user, String logicalName, Instant deadline);
+    ModelSnapshot require(String tenantId, UserIdentity user, AiModelKind kind, String logicalName,
+            Instant deadline);
 }
