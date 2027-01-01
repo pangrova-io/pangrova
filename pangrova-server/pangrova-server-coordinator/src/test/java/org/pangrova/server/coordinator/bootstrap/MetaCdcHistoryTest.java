@@ -75,6 +75,60 @@ class MetaCdcHistoryTest {
     }
 
     @Test
+    void headRequiresExactCommittedOffsetsWhileAnOlderIntervalCanEndEarlier() {
+        var rows = receipts(8, 3);
+        var original = definition(rows);
+        var progress = original.progress().orElseThrow().toBuilder();
+        progress.getPointsBuilder(0).setNext(9);
+        var history = withOffsets(rows, original.enrollment().orElseThrow(), progress.build());
+        assertEquals(4, history.committedCdcRange(Optional.empty(), "q4").size());
+        assertThrows(CatalogBackendException.class, history::committedCdcEventProgress);
+        assertTrue(history.original(caller("tenant", "alice"),
+                new QualifiedTableName("lake", "sales", "orders"), "q3").isEmpty());
+        assertThrows(CatalogBackendException.class, () -> history.committedCdcRange(Optional.of("q8"), "q8"));
+
+        progress.getPointsBuilder(0).setNext(3);
+        var behind = withOffsets(rows, original.enrollment().orElseThrow(), progress.build());
+        assertThrows(CatalogBackendException.class, () -> behind.committedCdcRange(Optional.of("q4"), "q4"));
+    }
+
+    @Test
+    void historyAndLateAcknowledgementCannotCrossTheOriginalPartitionBoundary() {
+        var rows = receipts(8, 3);
+        var original = definition(rows);
+        var fingerprint = HexFormat.of().formatHex(rows.get(0).getFingerprint().toByteArray());
+        var enrollment = original.enrollment().orElseThrow().toBuilder();
+        enrollment.getPartitionsBuilder(0).setBegin(1).setNext(1);
+        var moved = withOffsets(rows, enrollment.build(), original.progress().orElseThrow());
+        assertThrows(CatalogBackendException.class, () -> moved.committedCdcRange(Optional.empty(), "q8"));
+        assertThrows(IOException.class, () -> moved.committed(fingerprint));
+
+        var progress = original.progress().orElseThrow().toBuilder();
+        enrollment.getPartitionsBuilder(0).setPartition(1);
+        progress.getPointsBuilder(0).setPartition(1);
+        var other = withOffsets(rows, enrollment.build(), progress.build());
+        assertThrows(CatalogBackendException.class, other::committedCdcEventHead);
+        assertThrows(CatalogBackendException.class, () -> other.committedCdcRange(Optional.of("q3"), "q3"));
+    }
+
+    @Test
+    void completeWalkRequiresAReceiptForEachAdvancedPartitionButAllowsIdleEnrollment() throws IOException {
+        var rows = receipts(8, 3);
+        var original = definition(rows);
+        var fingerprint = HexFormat.of().formatHex(rows.get(0).getFingerprint().toByteArray());
+        var enrollment = original.enrollment().orElseThrow().toBuilder().addPartitions(StreamInitialOffset.newBuilder()
+                .setTopic("orders").setPartition(1).setOrigin(1).setBegin(5).setEnd(100).setNext(5)).build();
+        var idle = withOffsets(rows, enrollment, original.progress().orElseThrow());
+        assertEquals(8, idle.committedCdcRange(Optional.empty(), "q8").size());
+        assertEquals("q1", idle.committed(fingerprint).queryId());
+        var advanced = original.progress().orElseThrow().toBuilder().addPoints(StreamPartitionProgress.newBuilder()
+                .setTopic("orders").setPartition(1).setNext(6)).build();
+        var missing = withOffsets(rows, enrollment, advanced);
+        assertThrows(CatalogBackendException.class, () -> missing.committedCdcRange(Optional.empty(), "q8"));
+        assertThrows(IOException.class, () -> missing.committed(fingerprint));
+    }
+
+    @Test
     void aChangedFingerprintMissingPredecessorOrNonEventReceiptCannotBecomeHistory() {
         var rows = receipts(8, 8);
         var original = rows.get(4);
@@ -175,6 +229,14 @@ class MetaCdcHistoryTest {
 
     private static MetaCdcHistory history(List<StreamCommitReceipt> rows) {
         return new MetaCdcHistory(SCOPE, definition(rows), pages(rows));
+    }
+
+    private static MetaCdcHistory withOffsets(List<StreamCommitReceipt> rows, StreamEnrollment enrollment,
+            StreamCommitProgress progress) {
+        var row = definition(rows);
+        var selected = new Definition(row.name(), row.checkpoint(), row.epoch(), row.suspended(), row.table(),
+                row.original(), row.digest(), row.created(), row.updated(), Optional.of(enrollment), Optional.of(progress));
+        return new MetaCdcHistory(SCOPE, selected, pages(rows));
     }
 
     static Definition definition(List<StreamCommitReceipt> rows) {

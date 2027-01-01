@@ -16,6 +16,8 @@ import org.pangrova.protocol.meta.v1.StreamCommitReceipt;
 import org.pangrova.protocol.meta.v1.StreamEventBase;
 import org.pangrova.protocol.meta.v1.StreamEventPublication;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.streaming.api.checkpoint.CdcSourceCheckpoint;
+import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -115,13 +117,13 @@ final class MetaCdcHistory {
     private Selection collect(StreamCommitPage start, long lower, Optional<String> first, boolean head)
             throws IOException {
         require(start.hasBase() && digest(start.getBase().getDigest()));
-        var chain = new Chain();
         var result = new ArrayDeque<CdcWriteCheckpoint>();
         var verified = new HashMap<String, HistoryReceipt>();
         var target = definition.table();
         var table = new QualifiedTableName(target.catalog(), target.schema(), target.table());
         long ordinal = start.getRows(0).getOrdinal();
         require(ordinal > 0 && ordinal <= start.getTotal());
+        var chain = new Chain(ordinal == start.getTotal());
         var page = start;
         while (true) {
             requireSameCut(start, page);
@@ -152,10 +154,7 @@ final class MetaCdcHistory {
      */
     CdcWriteCheckpoint committed(String fingerprint) throws IOException {
         if (!fingerprint.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Invalid CDC fingerprint");
-        var chain = new Chain();
-        MetaCdcPartitionVector.from(definition.enrollment(), definition.progress())
-                .checkpoint().nextOffsets().forEach((partition, next) ->
-                chain.offsets.put(new Partition(partition.topic(), partition.partition()), next));
+        var chain = new Chain(true);
         var first = pages.read(Optional.empty(), 0);
         long ordinal = first.getTotal();
         var page = first;
@@ -164,7 +163,7 @@ final class MetaCdcHistory {
             require(page.getRowsCount() > 0);
             for (var row : page.getRowsList()) {
                 require(ordinal > 0 && row.getOrdinal() == ordinal);
-                var checkpoint = chain.original(row, ordinal == first.getTotal(), true);
+                var checkpoint = chain.original(row, ordinal == first.getTotal());
                 if (fingerprint.equals(checkpoint.commitFingerprint())) return checkpoint;
                 ordinal--;
             }
@@ -173,26 +172,30 @@ final class MetaCdcHistory {
         throw new SecurityException("No exact committed CDC receipt");
     }
 
-    private record Partition(String topic, int partition) {}
-
     /** Walk backwards. A control batch carries the last data fingerprint without becoming its successor. */
     private final class Chain {
-        private final HashMap<Partition, Long> offsets = new HashMap<>();
+        private final CdcSourceCheckpoint checkpoint = MetaCdcPartitionVector
+                .from(definition.enrollment(), definition.progress()).checkpoint();
+        private final HashMap<TopicPartitionOffset, Long> offsets = new HashMap<>();
         private final HashSet<String> queries = new HashSet<>();
         private long epoch = definition.epoch();
         private long revision;
         private ByteString previous;
         private ByteString source;
 
+        Chain(boolean atHead) {
+            // Older intervals omit later advances. Only a walk from the tip must match every current offset.
+            if (atHead) offsets.putAll(checkpoint.nextOffsets());
+        }
+
         CdcWriteCheckpoint accept(StreamCommitReceipt row, boolean tip) throws IOException {
             require(row.hasEvent());
-            var checkpoint = original(row, tip, false);
+            var checkpoint = original(row, tip);
             publication(row, checkpoint);
             return checkpoint;
         }
 
-        private CdcWriteCheckpoint original(StreamCommitReceipt row, boolean tip, boolean anchored)
-                throws IOException {
+        private CdcWriteCheckpoint original(StreamCommitReceipt row, boolean tip) throws IOException {
             var progress = definition.progress().orElseThrow();
             require(digest(row.getFingerprint()) && !row.getQueryId().isBlank()
                     && queries.add(row.getQueryId()) && row.getApplied() > 0
@@ -214,9 +217,17 @@ final class MetaCdcHistory {
             epoch = fence.streamEpoch();
             for (int i = identity.ranges().size() - 1; i >= 0; i--) {
                 var range = identity.ranges().get(i);
-                var key = new Partition(range.topic(), range.partition());
+                var key = new TopicPartitionOffset(range.topic(), range.partition());
+                var initial = checkpoint.initialPositions().get(key);
+                require(initial != null && range.startOffset() >= initial.nextOffset());
                 var next = offsets.put(key, range.startOffset());
-                require(next == null ? !anchored : next == range.endOffset());
+                require(next == null ? range.endOffset() <= checkpoint.nextOffsets().get(key)
+                        : range.endOffset() == next);
+            }
+            if (row.getOrdinal() == 1) {
+                for (var entry : offsets.entrySet()) {
+                    require(entry.getValue() == checkpoint.initialPositions().get(entry.getKey()).nextOffset());
+                }
             }
             return new CdcWriteCheckpoint(row.getQueryId(), fingerprint, WriteCommitState.COMMITTED, identity);
         }
