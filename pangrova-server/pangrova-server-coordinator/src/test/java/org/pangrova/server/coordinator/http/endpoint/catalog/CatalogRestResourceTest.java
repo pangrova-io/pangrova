@@ -189,7 +189,7 @@ class CatalogRestResourceTest {
                 queryManager, taskTracker, workerManager, new InMemoryWriteCommitJournal()));
 
         var context = new CoordinatorHttpServerContext(receiver, null, null, authenticationManager,
-                null, null, null, null, null, new CoordinatorHttpServerContext.CatalogRoutes(null, service), null, () -> 1L, null, null, null, null, null,
+                null, null, null, null, null, new CoordinatorHttpServerContext.CatalogRoutes(null, service), null, null, null, null, null, null,
                 null, null, new TenantResolver(tenantStore()), accessControl(), null, null);
         return new CoordinatorHttpServer(0, context);
     }

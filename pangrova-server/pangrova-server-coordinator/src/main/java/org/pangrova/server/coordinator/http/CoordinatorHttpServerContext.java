@@ -20,7 +20,6 @@ import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.streaming.api.cdc.CdcLifecycleManager;
 
 import java.util.function.Consumer;
-import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -32,10 +31,9 @@ import java.util.function.Supplier;
  * @param tracingHttpFilter     tracing filter for W3C context propagation (nullable)
  * @param authenticationManager authentication chain (nullable — auth filter skipped if null)
  * @param healthCheckEndpoint   health check endpoint (nullable — health endpoint skipped if null)
- * @param workerManager         worker registry for heartbeat processing (nullable)
+ * @param workerManager         worker registry for cluster observations (nullable)
  * @param profilerEndpoint      query profiling endpoint (nullable)
  * @param cdcHandler            CDC lifecycle manager SPI (nullable)
- * @param coordinatorEpochSupplier current cluster control term published to Workers (never null)
  * @param copySourceReadResource optional COPY source-read endpoint
  * @param fileSpaceFilesResource optional Volume/Stage Files API ticket endpoint
  * @param sqlSessionResource    optional exact durable SQL session endpoint
@@ -58,7 +56,6 @@ public record CoordinatorHttpServerContext(
         QueryProfileService queryProfileService,
         CatalogRoutes catalogs,
         String internalAuthSecret,
-        LongSupplier coordinatorEpochSupplier,
         CopySourceReadResource copySourceReadResource,
         org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
         MetricsProvider metricsProvider,
@@ -82,9 +79,6 @@ public record CoordinatorHttpServerContext(
 
     public CoordinatorHttpServerContext {
         checkNotNull(receiver, "receiver must not be null");
-        coordinatorEpochSupplier = coordinatorEpochSupplier == null
-                ? () -> 1L
-                : coordinatorEpochSupplier;
     }
 
     /** Registration owns the existing endpoint; only the router can publish it. */
@@ -104,7 +98,7 @@ public record CoordinatorHttpServerContext(
     public static CoordinatorHttpServerContext minimal(TaskStatusReceiver receiver) {
         return new CoordinatorHttpServerContext(
                 receiver, null, null, null, null, null, null, null,
-                null, null, null, () -> 1L, null, null, null, null,
+                null, null, null, null, null, null, null,
                 null, null, null, null, null, null, null);
     }
 }

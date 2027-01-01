@@ -942,8 +942,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                         new org.pangrova.server.coordinator.http.CoordinatorHttpServerContext.CatalogRoutes(
                                 metadataBootstrap.catalogRegistry()::findCatalogDescriptorRevision,
                                 metadataBootstrap.catalogMetadata()),
-                        E2E_INTERNAL_AUTH_SECRET,
-                        () -> requireE2ECoordination().getCurrentEpoch(), null, null, null, null, null, null, null, null, null, null, null));
+                        E2E_INTERNAL_AUTH_SECRET, null, null, null, null, null, null, null, null, null, null, null));
     }
 
     private static synchronized org.pangrova.security.authentication.AuthenticationManager

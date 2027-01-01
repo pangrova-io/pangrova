@@ -325,8 +325,7 @@ class SecurityChainTest extends ContainerTestBase {
                         queryManager, taskTracker, workerManager, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
         return new org.pangrova.server.coordinator.http.CoordinatorHttpServer(
                 0, new org.pangrova.server.coordinator.http.CoordinatorHttpServerContext(
-                        receiver, queryManager, null, authManager, null, null, null, null, null, null, null,
-                        () -> 1L, null, null, null, null, null, null, null, null, null, null, null));
+                        receiver, queryManager, null, authManager, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
     }
 
     /**

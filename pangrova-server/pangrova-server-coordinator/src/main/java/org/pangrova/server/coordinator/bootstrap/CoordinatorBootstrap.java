@@ -601,7 +601,7 @@ public final class CoordinatorBootstrap {
                 anchors::reserveCoordinatorStatement, anchors::recordCoordinatorExit));
         query.configureMetaTaskAuthority(metaRuntime::executionAuthorityEpoch,
                 (tasks, writes) -> metaTaskSelectionEmitter(() -> metaRuntime, meta.sourceFrames(),
-                        metaSourceFrameAccessor, tasks, writes, id -> query.queryManager().getStateMachine(id),
+                        metaSourceFrameAccessor, tasks, writes, id -> query.queryManager().taskAdmissionState(id),
                         admissionStateDirectory, () -> maintenanceLeaderElection == null
                                 ? java.util.OptionalLong.empty() : maintenanceLeaderElection.verifiedHeldEpoch(),
                         metaCatalogProjection, config.shuffleTlsConfig(), query::materializationPin));
@@ -822,18 +822,6 @@ public final class CoordinatorBootstrap {
                         org.pangrova.file.worker.WorkerFileClient.create(
                                 config.internalAuthSecret())),
                 new org.pangrova.server.coordinator.http.endpoint.file.StageFileUrlService(access));
-    }
-
-    /** Current HA epoch published through Worker registration and heartbeat acknowledgements. */
-    long currentCoordinatorEpoch() {
-        if (ha == null) {
-            throw new IllegalStateException("Coordinator HA service is not initialized");
-        }
-        long epoch = ha.haService().getCurrentEpoch();
-        if (epoch <= 0) {
-            throw new IllegalStateException("Coordinator HA epoch is not initialized: " + epoch);
-        }
-        return epoch;
     }
 
     org.pangrova.common.client.query.QueryOwnerEndpoint queryOwnerEndpoint(int httpPort) {

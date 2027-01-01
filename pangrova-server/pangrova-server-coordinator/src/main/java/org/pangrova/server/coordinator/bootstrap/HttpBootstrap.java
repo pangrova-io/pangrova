@@ -101,7 +101,6 @@ final class HttpBootstrap {
                     profilerEndpoint, cdcLifecycleManager, queryProfileService,
                     new CoordinatorHttpServerContext.CatalogRoutes(catalogDeployments, coordinatorBootstrap.restCatalog()),
                     config.internalAuthSecret(),
-                    coordinatorBootstrap::currentCoordinatorEpoch,
                     coordinatorBootstrap.copySourceReadResource(),
                     coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider,
                     CoordinatorHttpServerContext.datasetRoutes(trainingDatasetsResource),

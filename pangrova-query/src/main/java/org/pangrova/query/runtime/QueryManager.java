@@ -1107,6 +1107,15 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         return sm != null ? sm.getResultEndpoint() : Optional.empty();
     }
 
+    /** Only the exact joined owner may prepare a read window before the cohort has committed. */
+    @org.pangrova.common.api.annotation.Internal
+    public QueryStateMachine taskAdmissionState(String queryId) {
+        var active = queries.get(queryId);
+        if (active != null) return active;
+        var pending = queries.pendingSubmission(queryId);
+        return pending != null && pending.hasJoinedTerminal() ? pending : null;
+    }
+
     public QueryStateMachine getStateMachine(String queryId) {
         return queries.get(queryId);
     }

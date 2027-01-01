@@ -169,8 +169,7 @@ public abstract class VirtualWorkerRoutingIntegrationTestBase extends SqlE2ETest
                         null, null, dispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         coordinatorServer = new CoordinatorHttpServer(
                 0, new org.pangrova.server.coordinator.http.CoordinatorHttpServerContext(
-                        receiver, routingQueryManager, null, null, null, null, null, null, null, null, null,
-                        () -> 1L, null, null, null, null, null, null, null, null, null, null, null));
+                        receiver, routingQueryManager, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
         startHttpServer(coordinatorServer);
 
         routingStatusReporter = new RemoteTaskStatusReporter(
@@ -264,8 +263,7 @@ public abstract class VirtualWorkerRoutingIntegrationTestBase extends SqlE2ETest
         int prevPort = coordinatorServer.getPort();
         try { coordinatorServer.stop(); } catch (Exception ignored) {}
         coordinatorServer = new CoordinatorHttpServer(prevPort, new org.pangrova.server.coordinator.http.CoordinatorHttpServerContext(
-                receiver, routingQueryManager, null, null, null, null, null, null, null, null, null,
-                () -> 1L, null, null, null, null, null, null, null, null, null, null, null));
+                receiver, routingQueryManager, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
         startHttpServer(coordinatorServer);
         routingStatusReporter.updateTarget("http://localhost:" + coordinatorServer.getPort());
     }

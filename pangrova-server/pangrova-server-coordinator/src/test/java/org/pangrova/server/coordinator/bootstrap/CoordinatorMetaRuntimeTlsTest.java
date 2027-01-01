@@ -467,7 +467,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                             queries, tasks, manager,
                             new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
             var context = new CoordinatorHttpServerContext(receiver, null, null, auth, null, manager,
-                    null, null, null, null, "private-telemetry", null, null, null, null, null, null, null, null,
+                    null, null, null, null, "private-telemetry", null, null, null, null, null, null, null,
                     null, null, null, null);
             var exchange = new OrdinaryFileCustodyExchange(id -> {
                 throw new AssertionError("No FILE request");
