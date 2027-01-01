@@ -124,7 +124,9 @@ final class RetainedExportReadReceiptPlanner {
         var selected = metadata.bindRead(session, table.withTimeTravelSnapshot(hold.source().snapshot()));
         // Existing connector MATERIALIZATION_INPUT capability is mandatory. An ordinary
         // snapshot or private metadata candidate cannot implicitly activate it.
-        retention.requireQualifiedReadUse(version, hold, selected);
+        TrainingDatasetSourceRetention.requireRetainedSnapshotUse(
+                metadata, session, selected, version.definition().strategy());
+        deployment.verifyCurrent();
         metadata.validateReadBinding(session, selected);
         if (!hold.readIdentity().equals(selected.sourceIdentity())
                 || selected.snapshotId().isEmpty()

@@ -21,6 +21,7 @@ import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.feature.TrainingDatasetDefinitionValidator.SourceSelector;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.ObservedMetadata;
 import org.pangrova.ai.control.feature.TrainingDatasetDefinitions.OrdinaryLanceHolds;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
@@ -722,10 +723,24 @@ final class TrainingDatasetSourceRetention {
         }
     }
 
-    /** Recheck the selected use during metadata inspection against the original deployment. */
-    void requireQualifiedReadUse(Version version, DatasetSourceHold hold, ConnectorReadSelection selected) {
-        var session = retainedSession(version, hold.source());
-        var deployment = deployment(name(hold.source()), session, hold.catalogSha256());
+    /** A foreground split inspection must retain the caller's live query, never borrow the hold creator. */
+    void requireQualifiedReadUse(QuerySession guarded, Version version, DatasetSourceHold hold,
+            ConnectorReadSelection selected) {
+        var name = name(hold.source());
+        var key = PlanningSnapshotSelectors.tableKey(name.catalog(), name.schema(), name.table());
+        var pin = guarded.snapshotReadFence().orElseThrow().requireSource(key);
+        if (guarded.queryAuthority().orElseThrow().isClosed()
+                || !version.definition().key().id().tenantId().equals(guarded.tenantId())
+                || !Objects.equals(guarded.sourceSnapshots().get(key), pin.snapshot())
+                || !hold.source().snapshot().equals(Long.toString(pin.snapshot()))
+                || !hold.catalogSha256().equals(pin.catalogSha256())
+                || !hold.readIdentity().equals(pin.sourceIdentity())
+                || !pin.sourceIdentity().equals(selected.sourceIdentity())
+                || selected.snapshotId().orElseThrow() != pin.snapshot()) {
+            throw new SecurityException("Dataset source differs from the live query's retained selection");
+        }
+        var session = SessionContextConverter.toConnectorSession(guarded, name.catalog(), name.schema());
+        var deployment = deployment(name, session, hold.catalogSha256());
         requireRetainedSnapshotUse(deployment.serving().getMetadata(session), session, selected,
                 version.definition().strategy());
         deployment.verifyCurrent();

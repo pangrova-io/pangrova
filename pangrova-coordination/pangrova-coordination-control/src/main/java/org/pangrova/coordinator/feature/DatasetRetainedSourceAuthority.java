@@ -555,7 +555,7 @@ public final class DatasetRetainedSourceAuthority {
         var ordinary = relation.sources().stream().filter(scan ->
                 !retention.usesAuthoritativePublication(members.get(scan.qualifiedName()))).toList();
         for (var scan : ordinary) {
-            retention.requireQualifiedReadUse(version, members.get(scan.qualifiedName()),
+            retention.requireQualifiedReadUse(guarded, version, members.get(scan.qualifiedName()),
                     scan.readBinding().orElseThrow());
         }
         SplitFetcher.visitBoundConnectorSplits(ordinary, catalogs, guarded.sourceSnapshots(),
