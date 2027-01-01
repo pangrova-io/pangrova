@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.enums.ChangeSetMode;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
+import org.pangrova.metastore.client.MaterializationIntervalClient.Request;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Name;
 import org.pangrova.parser.api.ast.AllColumns;
 import org.pangrova.parser.api.ast.Expression;
@@ -19,6 +21,7 @@ import org.pangrova.parser.api.enums.BinaryExpressionOperator;
 import org.pangrova.protocol.catalog.MaterializationGroupedMembership;
 import org.pangrova.protocol.catalog.MaterializationGroupedMembership.Field;
 import org.pangrova.protocol.catalog.MaterializationGroupedMembership.Scalar;
+import org.pangrova.types.enums.PangrovaType;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -34,12 +37,42 @@ import java.util.Optional;
  *
  * <p>The real planner lowers this query to a base Filter->Read and a target
  * Project/Aggregate/Filter->Read shape accepted by the grouped interval task
- * contract. SQL keyed/CDC refresh remains gated in the session until complete
- * real MetaServer/Worker interval execution is proven end-to-end.</p>
+ * contract. The Worker independently verifies the two predicates and original
+ * endpoint membership before writing the candidate generation.</p>
  */
 final class MetaMaterializationKeyedQuery {
     private static final String TARGET_ALIAS = "__pangrova_keyed_target";
     private MetaMaterializationKeyedQuery() {}
+
+    /** Source IDs belong to the original table. The physical base has its own
+     * IDs, but its ordered output must match the definition without a UNION cast. */
+    static SetQuery prepare(Request request, Query query, MetaMaterializationProjection.Grouped projection,
+            List<Column> source, List<Column> base, MaterializationGroupedMembership held) {
+        var name = request.source().name();
+        if (held == null || !held.equals(request.grouped()) || request.name().equals(name)
+                || query.from().size() != 1 || query.from().get(0).name() == null
+                || !query.from().get(0).name().parts().equals(List.of(name.catalog(), name.schema(), name.table()))
+                || query.where().isPresent()
+                || !projection.grouping().equals(MetaMaterializationIntervalRead.groupingColumns(query))
+                || base.size() != projection.columns().size()) throw denied();
+        for (int index = 0; index < base.size(); index++) {
+            var expected = projection.columns().get(index);
+            var actual = base.get(index);
+            if (!expected.name().equals(actual.name()) || expected.type() != actual.type()) throw denied();
+        }
+        for (var field : held.fields()) {
+            var type = switch (field.scalar()) {
+                case BOOLEAN -> PangrovaType.BOOLEAN;
+                case INTEGER -> PangrovaType.INTEGER;
+                case LONG -> PangrovaType.BIGINT;
+                case STRING -> PangrovaType.VARCHAR;
+                case DATE -> PangrovaType.DATE;
+            };
+            if (source.stream().noneMatch(column -> column.fieldId().orElse(-1) == field.id()
+                    && column.name().equals(field.name()) && column.type() == type)) throw denied();
+        }
+        return refresh(request.mode(), query, request.name(), held);
+    }
 
     static SetQuery refresh(ChangeSetMode mode, Query query, Name base, MaterializationGroupedMembership grouped) {
         if (mode != ChangeSetMode.AFFECTED_KEY && mode != ChangeSetMode.CDC) throw denied();

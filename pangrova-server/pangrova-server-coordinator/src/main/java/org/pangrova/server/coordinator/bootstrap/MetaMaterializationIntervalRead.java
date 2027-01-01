@@ -4,12 +4,15 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.materialization.AffectedKeyMembership;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataObject;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.ManagedIcebergDeclaration;
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
 import io.grpc.StatusRuntimeException;
@@ -17,6 +20,7 @@ import org.pangrova.metastore.client.IcebergInputReader;
 import org.pangrova.metastore.client.MaterializationAuthorityClient;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.ActiveGeneration;
 import org.pangrova.metastore.client.RetainedIcebergOriginalRead;
+import org.pangrova.protocol.catalog.MaterializationGroupedMembership;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.metastore.client.MaterializationIntervalClient;
@@ -62,7 +66,9 @@ final class MetaMaterializationIntervalRead {
                     ||!(expression.expression() instanceof org.pangrova.parser.api.ast.Identifier id)
                     ||id.parts().isEmpty())return List.of();
             var parts=id.parts();
-            if(!names.add(parts.get(parts.size()-1)))return List.of();
+            var name=parts.get(parts.size()-1);
+            if(names.contains(name))return List.of();
+            names.add(name);
         }
         return List.copyOf(names);
     }
@@ -70,7 +76,7 @@ final class MetaMaterializationIntervalRead {
     record Admitted(Observation original,ActiveGeneration active,ManagedIcebergDeclaration.MaterializationInterval plan,
             ManagedIcebergDeclaration.IntervalEndpoint before,ManagedIcebergDeclaration.IntervalEndpoint target,
             ManagedIcebergDeclaration.IntervalEndpoint base,SourceCatalogDeclaration catalog,Runnable requireCurrent,
-            org.pangrova.protocol.catalog.MaterializationGroupedMembership grouped) {
+            MaterializationGroupedMembership grouped) {
         Admitted {
             if(!active.id().equals(original.request().baseGeneration())||active.revision()>original.request().scope().minimumPublicationRevision()
                     ||!active.physicalTableUuid().equals(original.role(3).tableUuid())
@@ -80,6 +86,17 @@ final class MetaMaterializationIntervalRead {
                     ||!base.primary().receipt().uri().equals(original.role(3).metadataUri()))throw denied();
             boolean keyed=plan.mode()==ChangeSetMode.AFFECTED_KEY||plan.mode()==ChangeSetMode.CDC;
             if((grouped!=null)!=keyed)throw denied();
+        }
+
+        /** Bind the immutable physical base from the third role, never from the current logical head. */
+        ConnectorReadSelection baseSelection() {
+            requireCurrent.run();
+            var endpoint = original.role(3);
+            var decoder = MetaIcebergOriginals.decoder();
+            var fields = decoder.exactSnapshotFields(endpoint.tableUuid(), endpoint.root(), endpoint.snapshot(),
+                    base.primary());
+            return decoder.bind(new SchemaTableName(endpoint.table().schema(), endpoint.table().table()),
+                    endpoint.tableUuid(), endpoint.root(), endpoint.snapshot(), fields, base.primary());
         }
 
         /** Whole immutable base plus only the actual SDK-selected target files. The
@@ -170,9 +187,13 @@ final class MetaMaterializationIntervalRead {
         // original endpoint archives. It is derived before any file delta, so an
         // unsupported grouped owner fails closed without an append-shaped result.
         var decoder=MetaIcebergOriginals.decoder();
-        var grouped=grouped(decoder,original,before,target,groupingColumns,current);
+        MaterializationGroupedMembership grouped = null;
         ManagedIcebergDeclaration.MaterializationInterval result;
-        if(original.request().mode()==ChangeSetMode.AFFECTED_KEY||original.request().mode()==ChangeSetMode.CDC){
+        var request = original.request();
+        if (MaterializationGroupedMembership.grouped(request.mode())) {
+            grouped = proveGrouped(decoder, request.mode(), request.baseGeneration(), request.scope().tenant(),
+                    source, request.source().tableUuid(), original.role(1).root(), before, target,
+                    groupingColumns, current);
             result=keyedInterval(original,grouped);
         }else{
             result=decoder.planMaterializationInterval(
@@ -192,7 +213,7 @@ final class MetaMaterializationIntervalRead {
 
     /** Exact grouped interval commitment from the original held endpoints. */
     static ManagedIcebergDeclaration.MaterializationInterval keyedInterval(Observation original,
-            org.pangrova.protocol.catalog.MaterializationGroupedMembership grouped){
+            MaterializationGroupedMembership grouped){
         var request=original.request();
         if((request.mode()!=ChangeSetMode.AFFECTED_KEY&&request.mode()!=ChangeSetMode.CDC)
                 ||grouped==null||!grouped.equals(request.grouped())||grouped.keys().isEmpty())throw denied();
@@ -210,29 +231,30 @@ final class MetaMaterializationIntervalRead {
                 request.targetSnapshot(),List.of(),List.of(),List.of(),List.of(),List.of(),List.of(),fingerprint);
     }
 
-    private static org.pangrova.protocol.catalog.MaterializationGroupedMembership grouped(ManagedIcebergDeclaration decoder,
-            Observation original,ManagedIcebergDeclaration.IntervalEndpoint before,ManagedIcebergDeclaration.IntervalEndpoint target,
-            List<String> groupingColumns,Runnable current)throws IOException{
-        var request=original.request();
-        if(request.mode()!=ChangeSetMode.AFFECTED_KEY&&request.mode()!=ChangeSetMode.CDC)return null;
-        var source=request.source().name();
-        org.pangrova.connector.api.materialization.AffectedKeyMembership proven;
-        try{
-            proven=decoder.planMaterializationGroupedMembership(request.source().tableUuid(),original.role(1).root(),
-                    new SourceRef("iceberg",source.catalog(),source.schema(),source.table()),before,target,
-                    request.mode(),groupingColumns);
-        }catch(UnsupportedOperationException unsupported){
-            throw new PangrovaException(PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
-                    "Grouped "+request.mode()+" interval refresh requires the connector's exact endpoint membership");
+    /** The unsigned observations and the acquired roles must yield the same canonical membership. */
+    private static MaterializationGroupedMembership proveGrouped(ManagedIcebergDeclaration decoder,
+            ChangeSetMode mode, UUID baseGeneration, String tenant, MaterializationAuthorityClient.Name source,
+            UUID tableUuid, String root, ManagedIcebergDeclaration.IntervalEndpoint before,
+            ManagedIcebergDeclaration.IntervalEndpoint target, List<String> groupingColumns, Runnable current)
+            throws IOException {
+        AffectedKeyMembership proven;
+        try {
+            proven = decoder.planMaterializationGroupedMembership(tableUuid, root,
+                    new SourceRef("iceberg", source.catalog(), source.schema(), source.table()),
+                    before, target, mode, groupingColumns);
+        } catch (UnsupportedOperationException unsupported) {
+            throw unavailableGrouped(mode);
         }
         current.run();
-        if(proven==null||proven.fields().isEmpty())throw denied();
-        var names=proven.fields().stream().map(org.pangrova.connector.api.materialization.AffectedKeyMembership.Field::name).toList();
-        if(!new java.util.HashSet<>(names).equals(new java.util.HashSet<>(groupingColumns)))throw denied();
-        var value=org.pangrova.protocol.catalog.MaterializationGroupedMembership.create(request.mode(),request.baseGeneration(),
-                request.beforeSnapshot(),request.targetSnapshot(),request.scope().tenant(),source.catalog(),source.schema(),
-                source.table(),request.source().tableUuid(),proven);
-        current.run();
+        if (proven == null || proven.fields().size() != groupingColumns.size()
+                || !proven.fields().stream().map(AffectedKeyMembership.Field::name)
+                        .collect(java.util.stream.Collectors.toSet()).equals(java.util.Set.copyOf(groupingColumns))) {
+            throw denied();
+        }
+        var value = MaterializationGroupedMembership.create(mode, baseGeneration, before.snapshot(), target.snapshot(),
+                tenant, source.catalog(), source.schema(), source.table(), tableUuid, proven);
+        // The dual-scan contract needs both roles. Reject an empty set before acquiring any physical hold.
+        if (value.keys().isEmpty()) throw unavailableGrouped(mode);
         return value;
     }
 
@@ -282,7 +304,7 @@ final class MetaMaterializationIntervalRead {
     /** Exact before/target membership owned before the interval request is signed.
      * Existing Meta retained-original proofs supply both original native archives;
      * the connector proves the grouping tuples over those same two archives. */
-    static org.pangrova.protocol.catalog.MaterializationGroupedMembership prepareGrouped(
+    static MaterializationGroupedMembership prepareGrouped(
             ChangeSetMode mode,UUID baseGeneration,MaterializationAuthorityClient.Scope scope,
             String catalogIncarnation,long catalogRevision,MaterializationAuthorityClient.Name sourceName,
             UUID tableUuid,MaterializationAuthorityClient.RetainedSource before,long beforeSnapshot,
@@ -293,6 +315,11 @@ final class MetaMaterializationIntervalRead {
         if(groupingColumns==null||groupingColumns.isEmpty()||before.snapshot().isEmpty()
                 ||before.snapshot().orElseThrow()!=beforeSnapshot||targetSnapshot<=0||targetHeadRevision<=0
                 ||!before.source().equals(sourceName))throw denied();
+        // Proving a changed identifier compares entire rows, including fields outside the SELECT list.
+        if (targetInput.rowFilter().isPresent() || targetInput.columns().isEmpty()
+                || targetInput.columns().stream().anyMatch(column -> !column.readable() || column.requiresMask())) {
+            throw denied();
+        }
         var client=access.runtime().managedIcebergCatalogAuthority();
         var previous=retained(client,scope,catalogIncarnation,catalogRevision,sourceName,tableUuid,
                 before.headRevision(),beforeSnapshot,deadline,access.workflow(),mode);
@@ -310,6 +337,8 @@ final class MetaMaterializationIntervalRead {
         }
         var targetRetained=retained(client,scope,catalogIncarnation,catalogRevision,sourceName,tableUuid,
                 targetHeadRevision,targetSnapshot,deadline,access.workflow(),mode);
+        if (!previous.sourcePolicySha256().equals(targetRetained.sourcePolicySha256())
+                || !previous.tableRoot().equals(targetRetained.tableRoot())) throw denied();
         if(!targetInput.uuid().equals(tableUuid)||targetInput.snapshot().snapshotId()!=targetSnapshot
                 ||targetInput.snapshot().headRevision()!=targetHeadRevision
                 ||!targetInput.table().location().equals(targetRetained.tableRoot())
@@ -331,24 +360,8 @@ final class MetaMaterializationIntervalRead {
         var targetEndpoint=intervalEndpoint(new MetadataReceipt(targetRetained.metadataUri(),targetRetained.metadata(),
                         targetRetained.metadataSha256()),targetRetained.tableRoot(),targetRetained.nativeEvidence().orElseThrow(),
                 targetSnapshot,properties,secrets,access,archive,current);
-        var decoder=MetaIcebergOriginals.decoder();
-        org.pangrova.connector.api.materialization.AffectedKeyMembership proven;
-        try{
-            proven=decoder.planMaterializationGroupedMembership(tableUuid,targetRetained.tableRoot(),
-                    new SourceRef("iceberg",sourceName.catalog(),sourceName.schema(),sourceName.table()),
-                    beforeEndpoint,targetEndpoint,mode,groupingColumns);
-        }catch(UnsupportedOperationException unsupported){
-            throw unavailableGrouped(mode);
-        }
-        current.run();
-        if(proven==null||proven.fields().isEmpty())throw denied();
-        var names=proven.fields().stream().map(org.pangrova.connector.api.materialization.AffectedKeyMembership.Field::name).toList();
-        if(!new java.util.HashSet<>(names).equals(new java.util.HashSet<>(groupingColumns)))throw denied();
-        var value=org.pangrova.protocol.catalog.MaterializationGroupedMembership.create(mode,baseGeneration,
-                beforeSnapshot,targetSnapshot,scope.tenant(),sourceName.catalog(),sourceName.schema(),
-                sourceName.table(),tableUuid,proven);
-        current.run();
-        return value;
+        return proveGrouped(MetaIcebergOriginals.decoder(), mode, baseGeneration, scope.tenant(), sourceName,
+                tableUuid, targetRetained.tableRoot(), beforeEndpoint, targetEndpoint, groupingColumns, current);
     }
 
     private static RetainedIcebergOriginalRead retained(

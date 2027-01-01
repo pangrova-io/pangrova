@@ -2,6 +2,7 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
+import org.pangrova.testing.integration.e2e.speculation.ProcessMaterializationOracle.AggregateRow;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.slf4j.Logger;
@@ -18,6 +19,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS;
+import static org.pangrova.testing.integration.e2e.speculation.ProcessMaterializationOracle.assertAggregatePublished;
 import static org.pangrova.testing.integration.e2e.speculation.ProcessMaterializationOracle.assertPublished;
 
 /** Uses the packaged SQL roles without installing any materialization handlers in the fixture. */
@@ -37,6 +39,58 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Materialization diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
+    void keyedViewAndSnapshotCdcUseTheSameOriginalSourceAndSurviveCoordinatorRestart() throws Exception {
+        try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
+            try {
+                IndependentMaterializationFixture.start(processes, storage);
+                processes.command("CREATE TABLE " + SOURCE
+                        + " (id BIGINT, region VARCHAR, amount BIGINT, PRIMARY KEY (id) NOT ENFORCED)", GRPC_TLS);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 'eu', 10), (2, 'us', 7)", GRPC_TLS);
+                var aggregate = " AS SELECT region, SUM(amount) AS total FROM " + SOURCE + " GROUP BY region";
+                processes.query("CREATE DYNAMIC TABLE " + DYNAMIC + " REFRESH_MODE = CDC" + aggregate, GRPC_TLS);
+                processes.query("CREATE MATERIALIZED VIEW " + VIEW
+                        + " REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = AFFECTED_KEY" + aggregate, GRPC_TLS);
+                var initial = List.of(new AggregateRow("eu", 10), new AggregateRow("us", 7));
+                var cdcBase = processes.materializationPhysical(DYNAMIC,
+                        assertAggregatePublished(processes, DYNAMIC, "FULL", null, initial));
+                var keyedBase = processes.materializationPhysical(VIEW,
+                        assertAggregatePublished(processes, VIEW, "FULL", null, initial));
+                // One existing group changes, one is untouched and a nullable group appears.
+                processes.command("INSERT INTO " + SOURCE + " VALUES (3, 'eu', 4), (4, NULL, 9)", GRPC_TLS);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
+                var changed = List.of(new AggregateRow("eu", 14), new AggregateRow("us", 7), new AggregateRow(null, 9));
+                var cdc = assertAggregatePublished(processes, DYNAMIC, "INCREMENTAL_CDC", cdcBase, changed);
+                assertThat(assertAggregatePublished(processes, VIEW, "FULL", null, initial))
+                        .isEqualTo(keyedBase.generation().generation());
+                processes.query("REFRESH MATERIALIZED VIEW " + VIEW, GRPC_TLS);
+                var keyed = assertAggregatePublished(processes, VIEW, "INCREMENTAL_AFFECTED_KEY", keyedBase, changed);
+                // No new source head. Neither a full replacement nor a replay of the last interval is authorized.
+                var refused = processes.executeSql("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
+                assertThat(refused.exitCode()).isNotZero();
+                assertThat(refused.errors() + refused.output()).contains(
+                        org.pangrova.common.enums.PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE.getCode());
+                processes.restartQueryCoordinator();
+                assertThat(assertAggregatePublished(processes, DYNAMIC, "INCREMENTAL_CDC", cdcBase, changed))
+                        .isEqualTo(cdc);
+                assertThat(assertAggregatePublished(processes, VIEW, "INCREMENTAL_AFFECTED_KEY", keyedBase, changed))
+                        .isEqualTo(keyed);
+                // A second refresh must start from the first interval's TARGET, not the bootstrap.
+                var cdcPrior = processes.materializationPhysical(DYNAMIC, cdc);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (5, 'us', 2)", GRPC_TLS);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
+                assertThat(assertAggregatePublished(processes, DYNAMIC, "INCREMENTAL_CDC", cdcPrior,
+                        List.of(new AggregateRow("eu", 14), new AggregateRow("us", 9), new AggregateRow(null, 9))))
+                        .isNotEqualTo(cdc);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Keyed materialization diagnostics at " + processes.retainDiagnostics()));
                 throw failure;
             }
         }

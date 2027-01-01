@@ -17,6 +17,10 @@ import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.metastore.client.IcebergInputReader;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Scope;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Source;
+import org.pangrova.metastore.client.MaterializationIntervalClient.Request;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Name;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.format.AstPrinter;
@@ -57,6 +61,59 @@ class MetaMaterializationKeyedPlanShapeTest {
     private static final UUID SOURCE = new UUID(3, 4);
     private static final String BASE_TABLE = "__pangrova_mat_" + GENERATION.toString().replace("-", "");
 
+    private static final List<ConnectorTableMetadata.Column> INPUT = List.of(
+            column(1, "region", PangrovaType.VARCHAR), column(2, "amount", PangrovaType.BIGINT));
+    private static final List<ConnectorTableMetadata.Column> OUTPUT = List.of(
+            column(4, "region", PangrovaType.VARCHAR), column(5, "total", PangrovaType.BIGINT));
+
+    private static ConnectorTableMetadata.Column column(int id, String name, PangrovaType type) {
+        return new ConnectorTableMetadata.Column(name, type, java.util.OptionalInt.of(id));
+    }
+
+    private static Request request(ChangeSetMode mode, MaterializationGroupedMembership grouped) {
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor("refresh", "coord", "inc", 3,
+                java.time.Instant.ofEpochSecond(1), java.time.Instant.ofEpochSecond(200));
+        return new Request(new DdlOwner(anchor, "19".repeat(32), 1), "21".repeat(32),
+                new Scope("tenant", "alice", 1, 5), new Name("lake", "sales", "totals"),
+                "lake-1", 2, new UUID(1, 2), true, new Source(new Name("lake", "sales", "orders"), "lake-1", SOURCE),
+                2, 3, "26".repeat(32), mode, GENERATION, "31".repeat(32), 17, 23, 8, "51".repeat(32), grouped);
+    }
+
+    private static MetaMaterializationProjection.Grouped projection(Query query) {
+        return MetaMaterializationProjection.grouped(query, INPUT,
+                List.of(new IcebergInputReader.Column(1, "region", true, Optional.empty(), Map.of()),
+                        new IcebergInputReader.Column(2, "amount", true, Optional.empty(), Map.of())));
+    }
+
+    @Test
+    void frozenRequestRejectsReboundSourceAndIncompatibleBaseBeforeWriting() {
+        var parser = new AntlrSqlParser();
+        var query = (Query) parser.parse("SELECT region, SUM(amount) AS total FROM lake.sales.orders GROUP BY region");
+        var grouped = MaterializationGroupedMembership.create(ChangeSetMode.CDC, GENERATION, 17, 23,
+                "tenant", "lake", "sales", "orders", SOURCE,
+                List.of(new Field(1, "region", Scalar.STRING)), List.of(List.of("eu")));
+        var request = request(ChangeSetMode.CDC, grouped);
+        var projection = projection(query);
+        var renamed = (Query) parser.parse("SELECT region, SUM(amount) AS total FROM lake.sales.other GROUP BY region");
+        assertThatThrownBy(() -> MetaMaterializationKeyedQuery.prepare(request, renamed, projection, INPUT, OUTPUT, grouped))
+                .isInstanceOf(SecurityException.class);
+        for (var invalid : List.of(column(9, "region", PangrovaType.VARCHAR),
+                column(1, "region", PangrovaType.INTEGER))) {
+            assertThatThrownBy(() -> MetaMaterializationKeyedQuery.prepare(request, query, projection,
+                    List.of(invalid, INPUT.get(1)), OUTPUT, grouped)).isInstanceOf(SecurityException.class);
+        }
+        for (var invalid : List.of(List.of(OUTPUT.get(1), OUTPUT.get(0)),
+                List.of(OUTPUT.get(0), column(5, "total", PangrovaType.INTEGER)))) {
+            assertThatThrownBy(() -> MetaMaterializationKeyedQuery.prepare(request, query, projection,
+                    INPUT, invalid, grouped)).isInstanceOf(SecurityException.class);
+        }
+        var changed = MaterializationGroupedMembership.create(ChangeSetMode.CDC, GENERATION, 17, 23,
+                "tenant", "lake", "sales", "orders", SOURCE,
+                List.of(new Field(1, "region", Scalar.STRING)), List.of(List.of("jp")));
+        assertThatThrownBy(() -> MetaMaterializationKeyedQuery.prepare(request, query, projection, INPUT, OUTPUT, changed))
+                .isInstanceOf(SecurityException.class);
+    }
+
     @Test
     void realPlannerKeyedRefreshMatchesGroupedProjectionAndDualPredicateRoles() throws Exception {
         var parser = new AntlrSqlParser();
@@ -65,8 +122,8 @@ class MetaMaterializationKeyedPlanShapeTest {
         var grouped = MaterializationGroupedMembership.create(ChangeSetMode.CDC, GENERATION, 17, 23,
                 "tenant", "lake", "sales", "orders", SOURCE,
                 List.of(new Field(1, "region", Scalar.STRING)), List.of(List.of("eu"), List.of("jp")));
-        var sql = new AstPrinter().print(MetaMaterializationKeyedQuery.refresh(ChangeSetMode.CDC, query,
-                new Name("lake", "sales", "totals"), grouped));
+        var sql = new AstPrinter().print(MetaMaterializationKeyedQuery.prepare(
+                request(ChangeSetMode.CDC, grouped), query, projection(query), INPUT, OUTPUT, grouped));
         var planned = new PangrovaPlanner(schema(), List.of("lake", "sales")).planDefinition(sql);
         var converted = new SubstraitConverter().convertWithResult(planned.plan(),
                 planned.preOptimizationColumnNames());
@@ -122,8 +179,8 @@ class MetaMaterializationKeyedPlanShapeTest {
                 List.of(new Field(1, "region", Scalar.STRING)),
                 java.util.Arrays.asList(java.util.Collections.<String>singletonList(null),
                         List.of("eu"), List.of("jp")));
-        var sql = new AstPrinter().print(MetaMaterializationKeyedQuery.refresh(ChangeSetMode.AFFECTED_KEY, query,
-                new Name("lake", "sales", "totals"), grouped));
+        var sql = new AstPrinter().print(MetaMaterializationKeyedQuery.prepare(
+                request(ChangeSetMode.AFFECTED_KEY, grouped), query, projection(query), INPUT, OUTPUT, grouped));
         var planned = new PangrovaPlanner(schema(), List.of("lake", "sales")).planDefinition(sql);
         var converted = new SubstraitConverter().convertWithResult(planned.plan(),
                 planned.preOptimizationColumnNames());

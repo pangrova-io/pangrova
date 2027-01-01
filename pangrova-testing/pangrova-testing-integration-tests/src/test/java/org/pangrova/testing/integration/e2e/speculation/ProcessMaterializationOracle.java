@@ -56,6 +56,48 @@ final class ProcessMaterializationOracle {
         });
     }
 
+    record AggregateRow(String region, long total) {}
+
+    static UUID assertAggregatePublished(IndependentLocalProcesses processes, String name, String kind,
+            Physical previous, List<AggregateRow> expected) throws Exception {
+        var base = previous == null ? null : previous.generation().generation();
+        var before = processes.publication(name).orElseThrow();
+        var active = before.active().orElseThrow();
+        var sqlRows = new ArrayList<AggregateRow>();
+        try (var connection = processes.openJdbc(); var statement = connection.createStatement();
+                var rows = statement.executeQuery("SELECT region, total FROM " + name)) {
+            while (rows.next()) {
+                sqlRows.add(new AggregateRow(rows.getString("region"), rows.getLong("total")));
+                assertThat(rows.wasNull()).isFalse();
+            }
+        }
+        assertThat(sqlRows).containsExactlyInAnyOrderElementsOf(expected);
+        var held = processes.materializationRetained(name, active.id());
+        assertThat(held.kind()).isEqualTo(kind);
+        assertThat(held.baseGeneration()).isEqualTo(Optional.ofNullable(base));
+        if (base != null) {
+            var prior = processes.materializationRetained(name, base).selection(1);
+            var original = held.selection(2);
+            var target = held.selection(1);
+            assertThat(original.tableUuid()).isEqualTo(prior.tableUuid()).isEqualTo(target.tableUuid());
+            assertThat(original.snapshot()).isEqualTo(prior.snapshot()).isNotEqualTo(target.snapshot());
+            assertThat(original.metadata()).isEqualTo(prior.metadata());
+            assertThat(original.proofSha256()).isEqualTo(prior.proofSha256());
+            assertThat(original.headRevision()).isLessThan(target.headRevision());
+            var physicalBase = previous.generation();
+            assertThat(held.selection(3).tableUuid()).isEqualTo(physicalBase.tableUuid());
+            assertThat(held.selection(3).snapshot()).contains(physicalBase.nativeSnapshot());
+        }
+        return verifyPhysical(processes, name, kind, base, before, active, Optional.empty(), table -> {
+            var actual = new ArrayList<AggregateRow>();
+            try (var rows = IcebergGenerics.read(table).useSnapshot(table.currentSnapshot().snapshotId()).build()) {
+                for (var row : rows) actual.add(new AggregateRow((String) row.getField("region"),
+                        (Long) row.getField("total")));
+            }
+            assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+        });
+    }
+
     record DecimalRow(long id, BigDecimal amount) {}
 
     /** Compare exact business values and decimal precision/scale independently

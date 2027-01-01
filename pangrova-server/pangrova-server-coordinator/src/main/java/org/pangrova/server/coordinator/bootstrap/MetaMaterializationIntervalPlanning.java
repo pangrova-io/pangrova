@@ -2,7 +2,6 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.materialization.MaterializationReadPins;
 import org.pangrova.coordinator.materialization.MaterializationReadPins.Capture;
 import org.pangrova.coordinator.materialization.MaterializationReadPins.Pin;
@@ -72,10 +71,7 @@ final class MetaMaterializationIntervalPlanning implements MaterializationReadPi
     @Override public PlanningCatalog.Selection readExact(Pin pin){
         requireCurrent(pin);
         var endpoint=interval.original().role(3);var primary=interval.base().primary();
-        var decoder=MetaIcebergOriginals.decoder();
-        var fields=decoder.exactSnapshotFields(endpoint.tableUuid(),endpoint.root(),endpoint.snapshot(),primary);
-        var declaration=decoder.bind(new SchemaTableName(pin.physical().schema(),pin.physical().table()),
-                endpoint.tableUuid(),endpoint.root(),endpoint.snapshot(),fields,primary);
+        var declaration=interval.baseSelection();
         var selection=new SelectedTableRead(original.tenant(),original.principal(),original.authorizationRevision(),
                 interval.catalog().deployment(),pin.physical(),declaration.schemaIdentity().orElseThrow().tableIdentity(),
                 endpoint.headRevision(),endpoint.snapshot(),endpoint.headSha256(),primary.receipt(),

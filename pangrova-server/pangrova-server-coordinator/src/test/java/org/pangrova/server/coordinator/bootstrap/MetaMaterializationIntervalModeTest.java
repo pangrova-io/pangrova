@@ -4,11 +4,20 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.connector.api.enums.ChangeSetMode;
+import org.pangrova.coordinator.materialization.MaterializationDeclarations;
+import org.pangrova.materialization.api.domain.MaterializationId;
+import org.pangrova.materialization.api.domain.QualifiedName;
+import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.enums.RefreshMode;
 import org.pangrova.parser.api.enums.IncrementalStrategy;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -17,17 +26,30 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class MetaMaterializationIntervalModeTest {
     @Test
     void strategyMappingPreservesAppendPartitionKeyedAndCdcExactly() {
-        assertThat(MetaMaterializationSession.intervalMode(null)).isEqualTo(ChangeSetMode.APPEND_ONLY);
-        assertThat(MetaMaterializationSession.intervalMode(IncrementalStrategy.AUTO))
-                .isEqualTo(ChangeSetMode.APPEND_ONLY);
-        assertThat(MetaMaterializationSession.intervalMode(IncrementalStrategy.APPEND_ONLY))
-                .isEqualTo(ChangeSetMode.APPEND_ONLY);
-        assertThat(MetaMaterializationSession.intervalMode(IncrementalStrategy.PARTITION_REPLACE))
-                .isEqualTo(ChangeSetMode.PARTITION_REPLACE);
-        assertThat(MetaMaterializationSession.intervalMode(IncrementalStrategy.AFFECTED_KEY))
-                .isEqualTo(ChangeSetMode.AFFECTED_KEY);
-        assertThat(MetaMaterializationSession.intervalMode(IncrementalStrategy.CDC))
-                .isEqualTo(ChangeSetMode.CDC);
+        assertThat(mode(RefreshMode.SNAPSHOT, null)).isEmpty();
+        assertThat(mode(RefreshMode.FULL, null)).isEmpty();
+        assertThat(mode(RefreshMode.INCREMENTAL, null)).contains(ChangeSetMode.APPEND_ONLY);
+        assertThat(mode(RefreshMode.AUTO, IncrementalStrategy.AUTO)).contains(ChangeSetMode.APPEND_ONLY);
+        assertThat(mode(RefreshMode.AUTO, IncrementalStrategy.APPEND_ONLY)).contains(ChangeSetMode.APPEND_ONLY);
+        assertThat(mode(RefreshMode.INCREMENTAL, IncrementalStrategy.PARTITION_REPLACE))
+                .contains(ChangeSetMode.PARTITION_REPLACE);
+        assertThat(mode(RefreshMode.INCREMENTAL, IncrementalStrategy.AFFECTED_KEY))
+                .contains(ChangeSetMode.AFFECTED_KEY);
+        assertThat(mode(RefreshMode.INCREMENTAL, IncrementalStrategy.CDC)).contains(ChangeSetMode.CDC);
+        assertThat(mode(RefreshMode.CDC, null)).contains(ChangeSetMode.CDC);
+        assertThat(mode(RefreshMode.CDC, IncrementalStrategy.AUTO)).contains(ChangeSetMode.CDC);
+        assertThatThrownBy(() -> mode(RefreshMode.CDC, IncrementalStrategy.APPEND_ONLY))
+                .isInstanceOf(org.pangrova.materialization.api.exception.MaterializationException.class);
+    }
+
+    private static Optional<ChangeSetMode> mode(RefreshMode refresh, IncrementalStrategy strategy) {
+        var id = new MaterializationId(new TenantId("tenant"), new QualifiedName(List.of("lake", "sales", "totals")));
+        var published = new org.pangrova.materialization.api.domain.MaterializationDeclaration.Generation(
+                new UUID(5, 9), Instant.EPOCH);
+        var status = MaterializationDeclarations.status(id, true, new UUID(1, 2), "alice", Duration.ZERO,
+                Optional.of(refresh), Optional.ofNullable(strategy), 1, false, Instant.EPOCH, Instant.EPOCH,
+                Optional.of(published));
+        return MetaMaterializationSession.intervalMode(status);
     }
 
     @Test
@@ -115,6 +137,15 @@ class MetaMaterializationIntervalModeTest {
                         endpoint(before), endpoint(base)));
         assertThatThrownBy(() -> MetaMaterializationIntervalRead.keyedInterval(changedRoot, grouped))
                 .isInstanceOf(SecurityException.class);
+        for (var stale : List.of(
+                wire(2, 16, sourceUuid, "s3://bucket/root", "62".repeat(32), "63".repeat(32)),
+                wire(2, 17, new UUID(99, 100), "s3://bucket/root", "62".repeat(32), "63".repeat(32)))) {
+            var expired = new org.pangrova.metastore.client.MaterializationIntervalClient.Observation(
+                    request, 9, Instant.ofEpochSecond(200), "72".repeat(32),
+                    List.of(endpoint(target), endpoint(stale), endpoint(base)));
+            assertThatThrownBy(() -> MetaMaterializationIntervalRead.keyedInterval(expired, grouped))
+                    .isInstanceOf(SecurityException.class);
+        }
     }
 
     private static org.pangrova.protocol.meta.v1.MaterializationIntervalSource wire(int role, long snapshot,
@@ -146,6 +177,8 @@ class MetaMaterializationIntervalModeTest {
                 "SELECT city, count(*) AS n FROM raw.events GROUP BY city"))).containsExactly("city");
         assertThat(MetaMaterializationIntervalRead.groupingColumns((Query) parser.parse(
                 "SELECT city, region FROM raw.events GROUP BY city, region"))).containsExactly("city", "region");
+        assertThat(MetaMaterializationIntervalRead.groupingColumns(
+                (Query) parser.parse("SELECT city FROM raw.events GROUP BY city, city"))).isEmpty();
         assertThat(MetaMaterializationIntervalRead.groupingColumns(
                 (Query) parser.parse("SELECT id FROM raw.events"))).isEmpty();
         assertThat(MetaMaterializationIntervalRead.groupingColumns((Query) parser.parse(

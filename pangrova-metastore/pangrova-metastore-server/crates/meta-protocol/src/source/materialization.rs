@@ -548,6 +548,7 @@ pub struct PhysicalQuery {
 }
 #[derive(Clone,Debug)]
 pub struct PhysicalObservation {
+    pub base_generation: Option<[u8; 16]>,
     pub generation:ReaderGeneration,
     pub canonical_membership:Vec<u8>,
     pub membership_sha256:[u8;32],
@@ -560,6 +561,7 @@ pub struct PhysicalObservation {
 /// A read projection only. The source records remain the immutable capture and its declaration.
 #[derive(Clone, Debug)]
 pub struct RetainedObservation {
+    pub base_generation: Option<[u8; 16]>,
     pub generation:[u8;16],
     pub incarnation:[u8;16],
     pub attempt:history::RefreshHistory,

@@ -121,11 +121,12 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
   incremental strategy applies to the definition. Append-only, partition
   replacement, affected-key, and snapshot CDC are registered. Partition
   replacement requires a partition-aligned definition and a connector-proven
-  change set; affected-key and snapshot CDC require an exact single-source
-  Iceberg grouping aggregate on an official JDBC catalog with local
-  HadoopFileIO and declared required identifier fields.
-- `REFRESH_MODE = CDC` selects the snapshot CDC strategy for the same qualified
-  grouping aggregate; `WAREHOUSE` and `WITH` properties are rejected.
+  change set. For a manual MetaServer refresh, affected-key and snapshot CDC
+  require a single managed Iceberg grouping aggregate, required identifier
+  fields and retained native membership at both endpoints.
+- `REFRESH_MODE = CDC` selects snapshot CDC even if the strategy is omitted
+  or set to `AUTO`. A conflicting explicit strategy is rejected. The initial
+  generation is a full aggregate. Later refreshes must prove the exact key set.
 - For scheduled tables, `SUSPEND` pauses scheduling and rejects explicit refreshes
   until `RESUME`. It does not remove the published head: both existing and new
   direct SQL readers use the same committed generation with their own reader
@@ -262,8 +263,8 @@ Each factory supplies its API version, persisted `RefreshKind` and a thread-safe
 A registry validates versions and unique kinds before constructing strategies, checks each product against
 the declared kind and strategy ID, and shares it across its SQL handlers. FULL is required to create
 the initial generation. The bundled provider also implements APPEND_ONLY, PARTITION_REPLACE,
-AFFECTED_KEY and snapshot CDC; keyed strategies require exact retained Iceberg snapshots on a
-qualified JDBC catalog deployment.
+AFFECTED_KEY and snapshot CDC. Keyed strategies require exact retained Iceberg snapshots.
+The MetaServer SQL path binds these through the managed Iceberg authority.
 
 A pinned incremental strategy must be installed and supported by the planned definition. For automatic
 incremental refresh the kernel tries partition replacement before append-only, independently of provider
@@ -302,9 +303,9 @@ passes its planned aggregate column mapping to the catalog's connector. The
 proof uses directly exposed **source** grouping columns, not projection aliases.
 A missing or different grouping, mismatched retained endpoint, or unsupported
 per-source capability stops planning before SQL execution. Both strategies are
-registered and qualified through the public Native CTAS path for exact
-single-source Iceberg grouping aggregates on official JDBC catalogs with local
-HadoopFileIO and declared required identifier fields.
+registered for single-source Iceberg grouping aggregates with declared required
+identifier fields. The managed path obtains the source UUID, catalog incarnation,
+head revision and membership from MetaServer for the requesting definer.
 
 All change-set verification now receives the two actual retained endpoint
 values from the attempt, not only a serialized plan. The connector checks
@@ -464,9 +465,10 @@ original target and current original-definer authorization; the registered
 strategy must produce the same canonical SQL and plan digest. Unqualified
 row filters or masks reject this cohort. The admission records the verified
 connector interval plan/proof and its strategy version independently of
-affected-key membership. Nonempty membership consumes exact target and base
-snapshot scans; empty membership consumes only the original base, but all three
-physical holds still require positive drain and release. Ordinary immutable
+affected-key membership. The MetaServer dual-scan task requires nonempty
+membership and exact target and base snapshot scans. An empty change set is
+rejected before acquiring interval holds. Acquired holds for all three roles
+require positive drain and release. Ordinary immutable
 snapshot fences cannot be substituted with an append-range reading the same
 upper snapshot. Cloud execution requires separate qualification.
 Row filters or column masks remain excluded until affected keys can be proven
@@ -484,18 +486,24 @@ SQL planner and derives the output schema from the original query. Meta's
 retained original endpoint observation supplies the exact grouped membership
 at preparation time, and the connector independently re-proves it over the two
 held endpoints; a connector that cannot prove that membership is refused at
-the interval planner. The Coordinator also constructs the canonical keyed
-refresh query as the base-copy complement plus the grouped derived target with
-the exact membership predicate. Grouped definition admission, the initial
-grouped full-generation plan, the interval task contract's real
-`Project/Aggregate/Filter/Read` target shape, aggregate extension declarations
-and semantic three-valued predicate equivalence, the Worker grouped source and
-output declaration schemas, and the connector's typed grouped target schema
-are now installed and covered by focused protocol, planner, Worker and real
-Iceberg fixture tests. SQL keyed/CDC interval execution itself remains
-fail-closed with `MATERIALIZATION_CAPABILITY_UNAVAILABLE` until the complete
-real MetaServer/Worker keyed interval is exercised end-to-end. An
-append-shaped interval can therefore never stand in for a keyed refresh.
+the interval planner.
+
+For a manual `REFRESH`, the Coordinator verifies the signed field IDs, names
+and types against the source. It verifies output names, order and types against
+the physical base generation using that generation's own field IDs. A
+different source UUID, changed grouping membership, changed read policy, row
+filter or masked column prevents the refresh from using the archived rows.
+The statement freezes the base complement and the grouped target predicate
+together with the interval evidence before reserving the new physical table.
+The Worker independently rechecks the exact endpoint membership and both
+predicates. The seed and publication carry the same interval commitment under
+the original query owner. The new head becomes visible only after MetaServer
+accepts the publication. The existing head stays visible on refusal.
+
+This path requires a single direct source, no SQL `WHERE` filter and at least
+one affected key. Scheduled keyed intervals and empty-key base-only execution
+remain unsupported. Neither condition authorizes an append or full refresh.
+
 
 V228 extends the original retained execution to single-source Iceberg
 `APPEND_ONLY`. Source TARGET

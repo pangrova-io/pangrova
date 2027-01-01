@@ -4,7 +4,11 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.coordinator.materialization.MaterializationDeclarations;
+import org.pangrova.materialization.api.identity.StrategyId;
+import org.pangrova.metastore.client.MaterializationDefinitionClient.Interval;
+import org.pangrova.metastore.client.MaterializationIntervalClient.Request;
 import org.pangrova.coordinator.materialization.MaterializationHistoryRows;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.GenerationId;
@@ -87,9 +91,9 @@ final class MetaMaterializationSession {
     private final Scope scope;
     private final Instant deadline;
     private org.pangrova.metastore.client.MaterializationReaderClient.Request dependencyReader;
-    private org.pangrova.metastore.client.MaterializationIntervalClient.Request intervalRequest;
-    private org.pangrova.metastore.client.MaterializationDefinitionClient.Interval intervalSelection;
-    private String intervalBaseComplement;
+    /** The submitted SQL and the two signed writes must describe the very same held change set. */
+    private record PreparedInterval(Request request, Interval selection, SetQuery query) {}
+    private PreparedInterval preparedInterval;
     private org.pangrova.metastore.client.MaterializationDefinitionClient.ModeChange modeChange;
 
     MetaMaterializationSession(StatementExecutionContext context, MetaMaterializations config) {
@@ -429,50 +433,47 @@ final class MetaMaterializationSession {
         var definition = original(row);
         if (!definition.groups().equals(context.session().userIdentity().groups().stream().sorted().toList())
                 || !(new AntlrSqlParser().parse(definition.sql()) instanceof Query query)) throw denied();
-        if(definition.mode()==RefreshMode.AUTO||definition.mode()==RefreshMode.INCREMENTAL){
-            if(row.active().isPresent())prepareInterval(row,definition,query);
-        }else if(definition.mode()!=null&&definition.mode()!=RefreshMode.FULL&&definition.mode()!=RefreshMode.SNAPSHOT){
-            throw unavailable();
-        }
+        var published = row.active().map(active -> new Generation(active.id(), active.publishedAt()));
+        var status = definition.status(row.epoch(), row.suspended(), row.created(), row.updated(), published,
+                row.targetLagOverride());
+        if (published.isPresent()) intervalMode(status).ifPresent(mode -> prepareInterval(row, mode, query));
         return prepareGeneration(identity(row), row.digest(), Math.incrementExact(row.epoch()), query,
                 Optional.empty());
     }
 
-    static org.pangrova.connector.api.enums.ChangeSetMode intervalMode(IncrementalStrategy strategy){
-        return switch(strategy==null?IncrementalStrategy.AUTO:strategy){
-            case AUTO,APPEND_ONLY->org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY;
-            case PARTITION_REPLACE->org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE;
-            case AFFECTED_KEY->org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY;
-            case CDC->org.pangrova.connector.api.enums.ChangeSetMode.CDC;
-        };
+    /** Use the declaration owner's normalized configuration, including REFRESH_MODE = CDC. */
+    static Optional<ChangeSetMode> intervalMode(Status status) {
+        var object = status.object();
+        if (object.refreshMode() == org.pangrova.materialization.api.enums.RefreshMode.FULL) return Optional.empty();
+        var strategy = object.incrementalStrategy().orElse(StrategyId.APPEND_ONLY);
+        if (strategy.equals(StrategyId.APPEND_ONLY)) return Optional.of(ChangeSetMode.APPEND_ONLY);
+        if (strategy.equals(StrategyId.PARTITION_REPLACE)) return Optional.of(ChangeSetMode.PARTITION_REPLACE);
+        if (strategy.equals(StrategyId.AFFECTED_KEY)) return Optional.of(ChangeSetMode.AFFECTED_KEY);
+        if (strategy.equals(StrategyId.CDC)) return Optional.of(ChangeSetMode.CDC);
+        throw unavailable();
     }
 
-    private void prepareInterval(Declaration row,Original definition,Query query){
-        if(scheduled.isPresent()||row.sources().size()!=1||row.sources().get(0).logical()
-                ||intervalSelection!=null||intervalRequest!=null||dependencyReader!=null)throw unavailable();
-        var mode=intervalMode(definition.strategy());
+    private void prepareInterval(Declaration row, ChangeSetMode mode, Query query) {
+        if (scheduled.isPresent() || row.sources().size() != 1 || row.sources().get(0).logical()
+                || preparedInterval != null || dependencyReader != null) throw unavailable();
         // The planned grouping selection comes from the original query, never
         // from the request or a caller label. A keyed definition without
         // directly exposed grouping columns fails closed here.
         var grouping=MetaMaterializationIntervalRead.groupingColumns(query);
         MetaMaterializationIntervalRead.requireQualifiedMode(mode,grouping);
-        boolean keyed=mode==org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
-                ||mode==org.pangrova.connector.api.enums.ChangeSetMode.CDC;
+        boolean keyed = mode == ChangeSetMode.AFFECTED_KEY || mode == ChangeSetMode.CDC;
         var active=row.active().orElseThrow(MetaMaterializationSession::denied);
         var storage=access.runtime().materializationAuthority();
-        // This historical observation provides only identity of the old source
-        // evidence. No old SDK metadata is opened until original acquisition.
+        // The previous publication identifies the original source. For keyed refresh
+        // only a fresh, authorized retained-original read may open its SDK metadata.
         var previous=storage.retained(scope,row.name(),active.id(),deadline,access.workflow());
         var before=previous.selection(1);
         var source=source(query);
-        // Interval execution admits the exact original projection. A grouped
-        // definition has its own typed output schema; ordinary intervals keep
-        // the exact identity source roster.
-        var identityProjection=source.grouped().map(grouped->source.projection().equals(grouped.output()))
-                .orElseGet(()->source.projection().equals(source.declaration().selection().declaration().requireExactDeclaration().columns()));
-        if(query.where().isPresent()||!identityProjection)throw unavailable();
+        var input = source.declaration().selection().declaration().requireExactDeclaration();
+        if (query.where().isPresent() || keyed != source.grouped().isPresent()
+                || (!keyed && !source.projection().equals(input.columns()))) throw unavailable();
         var actual=source.originalSource();
-        if(!previous.incarnation().equals(row.incarnation())||!before.source().equals(row.sources().get(0).name())
+        if(!previous.generation().equals(active.id())||!previous.incarnation().equals(row.incarnation())||!before.source().equals(row.sources().get(0).name())
                 ||!before.tableUuid().equals(row.sources().get(0).tableUuid())||!source.source().equals(row.sources().get(0))
                 ||before.snapshot().isEmpty()||(!keyed&&actual.nativeEvidence().isEmpty())||actual.snapshot().snapshotId()<=0
                 ||before.snapshot().orElseThrow()==actual.snapshot().snapshotId()||before.headRevision()>=actual.snapshot().headRevision())
@@ -490,7 +491,7 @@ final class MetaMaterializationSession {
                         grouping,descriptor.properties(),config.secrets(),access,archive,deadline,this::requireCurrent);
             }catch(IOException failed){throw failure(failed);}
         }
-        var request=new org.pangrova.metastore.client.MaterializationIntervalClient.Request(binding.owner(),binding.acceptanceSha256(),scope,
+        var request=new Request(binding.owner(),binding.acceptanceSha256(),scope,
                 row.name(),row.catalogIncarnation(),row.catalogRevision(),row.incarnation(),row.dynamicTable(),source.source(),
                 Math.incrementExact(row.epoch()),previous.wire().getAttempt().getDefinitionRevision(),row.digest(),mode,active.id(),
                 HexFormat.of().formatHex(before.useSha256().toByteArray()),before.snapshot().orElseThrow(),actual.snapshot().snapshotId(),
@@ -506,37 +507,23 @@ final class MetaMaterializationSession {
             var admitted=MetaMaterializationIntervalRead.plan(original,active,descriptor.sourceDeclaration(),intervalClient,
                     descriptor.properties(),config.secrets(),access,archive,deadline,this::requireCurrent,grouping);
             var plan=admitted.plan();
-            if(plan.mode()!=mode)throw unavailable();
-            if(keyed){
-                // Grouped definition validation, derived target SQL, protocol
-                // task contracts, Worker declaration checks and the connector
-                // typed target schema are installed and proven by focused
-                // tests. Keep SQL keyed/CDC refresh fail-closed until the
-                // complete real MetaServer/Worker keyed interval execution is
-                // exercised end-to-end; append and partition bytes are untouched.
-                throw unavailable();
+            if (plan.mode() != mode || !request.equals(admitted.original().request())) throw denied();
+            // Reject mismatched key identities and output shapes before reserving a candidate.
+            SetQuery refresh;
+            if (keyed) {
+                var base = admitted.baseSelection().declaration().requireExactDeclaration();
+                refresh = MetaMaterializationKeyedQuery.prepare(request, query, source.grouped().orElseThrow(),
+                        input.typedColumns(), base.typedColumns(), admitted.grouped());
+            } else {
+                refresh = ungroupedInterval(query, row.name(), source, plan);
             }
-            if(mode==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY){
-                if(plan.added().isEmpty()||!plan.removed().isEmpty())throw unavailable();
-            }else{
-                if(plan.changedPartitions().isEmpty()||plan.replacementFiles().isEmpty())throw unavailable();
-                var typed=source.declaration().selection().declaration().requireExactDeclaration().typedColumns();
-                var partition=org.pangrova.protocol.catalog.MaterializationPartitionComplement.requirePartition(
-                        plan.changedPartitions(),source.projection());
-                if(typed.stream().noneMatch(column->column.name().equals(partition.column())
-                        &&column.type()==org.pangrova.types.enums.PangrovaType.BIGINT))throw unavailable();
-                var alignment=new org.pangrova.materialization.api.domain.PartitionAlignment(
-                        org.pangrova.materialization.api.enums.PartitionAlignmentShape.SCAN,List.of(
-                        new org.pangrova.materialization.api.domain.PartitionAlignment.Column(partition.column(),partition.column(),false)));
-                intervalBaseComplement=org.pangrova.materialization.strategy.PartitionReplacementSql
-                        .unchangedPredicate(plan.changedPartitions(),alignment).orElseThrow(MetaMaterializations::unavailable);
-            }
-            CoordinatorMetaSqlSessionAdmission.bindMaterializationInterval(context.session().sqlSessionAdmission().orElseThrow(),request,plan);
-            config.intervalRegistrar().accept(context,admitted);
-            intervalRequest=request;
-            intervalSelection=new org.pangrova.metastore.client.MaterializationDefinitionClient.Interval(mode,active.id(),
-                    request.beforeRetainedUseSha256(),plan.before(),plan.target(),plan.fingerprint(),request.digest(),
-                    admitted.grouped());
+            var selection = new Interval(mode, active.id(), request.beforeRetainedUseSha256(), plan.before(),
+                    plan.target(), plan.fingerprint(), request.digest(), admitted.grouped());
+            admitted.requireCurrent().run();
+            CoordinatorMetaSqlSessionAdmission.bindMaterializationInterval(
+                    context.session().sqlSessionAdmission().orElseThrow(), request, plan);
+            config.intervalRegistrar().accept(context, admitted);
+            preparedInterval = new PreparedInterval(request, selection, refresh);
         }catch(IOException failure){throw failure(failure);}
     }
 
@@ -548,6 +535,7 @@ final class MetaMaterializationSession {
         var logical = id.name();
         selectDependency(id,digest,epoch,bootstrap);
         var source = source(query);
+        var intervalRequest = preparedInterval == null ? null : preparedInterval.request();
         if(intervalRequest!=null&&(!source.source().equals(intervalRequest.source())
                 ||source.head()!=intervalRequest.targetHeadRevision()||source.originalSource().snapshot().snapshotId()!=intervalRequest.targetSnapshot()
                 ||!source.originalSource().snapshot().headSha256().equals(intervalRequest.targetHeadSha256())))
@@ -596,29 +584,37 @@ final class MetaMaterializationSession {
         requireCurrent();
         return new InsertSelectStatement(
                 new Identifier(List.of(logical.catalog(), InternalNamespace.SCHEMA_NAME, table)),
-                Optional.empty(), false, generationQuery(query,logical));
+                Optional.empty(), false, preparedInterval == null ? new SetQuery(List.of(query)) : preparedInterval.query());
     }
 
-    private SetQuery generationQuery(Query query,Name logical){
-        if(intervalRequest==null)return new SetQuery(List.of(query));
+    private static SetQuery ungroupedInterval(Query query, Name logical, Input source,
+            org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.MaterializationInterval plan) {
         // The compiler resolves this logical reference through the original
         // three-role hold, never by exposing the private physical namespace.
         var base=new Query(false,List.of(new org.pangrova.parser.api.ast.AllColumns()),
                 List.of(new TableRef(new Identifier(List.of(logical.catalog(),logical.schema(),logical.table())))),
                 List.of(),Optional.empty(),List.of(),Optional.empty(),Optional.empty(),List.of(),List.of(),
                 Optional.empty(),Optional.empty(),Optional.empty());
-        if(intervalRequest.mode()==org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE){
-            if(intervalBaseComplement==null||!(new AntlrSqlParser().parse(new AstPrinter().print(base)
-                    +" WHERE "+intervalBaseComplement) instanceof Query unchanged))throw unavailable();
-            return new SetQuery(List.of(unchanged,query));
+        if (plan.mode() == ChangeSetMode.APPEND_ONLY) {
+            if (plan.added().isEmpty() || !plan.removed().isEmpty()) throw unavailable();
+            return new SetQuery(List.of(base, query));
         }
-        if(intervalRequest.mode()==org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
-                ||intervalRequest.mode()==org.pangrova.connector.api.enums.ChangeSetMode.CDC) {
-            if(intervalBaseComplement!=null)throw unavailable();
-            return MetaMaterializationKeyedQuery.refresh(intervalRequest.mode(),query,logical,intervalRequest.grouped());
-        }
-        if(intervalBaseComplement!=null||intervalRequest.mode()!=org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY)throw unavailable();
-        return new SetQuery(List.of(base,query));
+        if (plan.mode() != ChangeSetMode.PARTITION_REPLACE || plan.changedPartitions().isEmpty()
+                || plan.replacementFiles().isEmpty()) throw unavailable();
+        var typed = source.declaration().selection().declaration().requireExactDeclaration().typedColumns();
+        var partition = org.pangrova.protocol.catalog.MaterializationPartitionComplement.requirePartition(
+                plan.changedPartitions(), source.projection());
+        if (typed.stream().noneMatch(column -> column.name().equals(partition.column())
+                && column.type() == org.pangrova.types.enums.PangrovaType.BIGINT)) throw unavailable();
+        var alignment = new org.pangrova.materialization.api.domain.PartitionAlignment(
+                org.pangrova.materialization.api.enums.PartitionAlignmentShape.SCAN, List.of(
+                new org.pangrova.materialization.api.domain.PartitionAlignment.Column(
+                        partition.column(), partition.column(), false)));
+        var complement = org.pangrova.materialization.strategy.PartitionReplacementSql
+                .unchangedPredicate(plan.changedPartitions(), alignment).orElseThrow(MetaMaterializations::unavailable);
+        if (!(new AntlrSqlParser().parse(new AstPrinter().print(base)
+                + " WHERE " + complement) instanceof Query unchanged)) throw unavailable();
+        return new SetQuery(List.of(unchanged, query));
     }
 
     CreateBootstrap create(
@@ -658,7 +654,7 @@ final class MetaMaterializationSession {
      * committed together. A missing source never alters the existing head. */
     CreateBootstrap replace(MaterializationId id,Query query,Duration lag,Optional<RefreshMode> mode,
             Optional<IncrementalStrategy> strategy){
-        if(scheduled.isPresent()||modeChange!=null||dependencyReader!=null||intervalRequest!=null)throw denied();
+        if(scheduled.isPresent()||modeChange!=null||dependencyReader!=null||preparedInterval!=null)throw denied();
         var name=name(id);
         var existing=directory().declarations().stream().filter(value->value.name().equals(name)).findFirst();
         if(existing.isEmpty())return create(id,false,query,lag,mode,strategy,false);
@@ -692,7 +688,7 @@ final class MetaMaterializationSession {
     }
 
     CreateBootstrap changeMode(Identifier identifier,boolean dynamic,RefreshMode mode,Optional<IncrementalStrategy> strategy){
-        if(scheduled.isPresent()||modeChange!=null||dependencyReader!=null||intervalRequest!=null)throw denied();
+        if(scheduled.isPresent()||modeChange!=null||dependencyReader!=null||preparedInterval!=null)throw denied();
         var id=MaterializationDeclarations.object(identifier,context);var name=name(id);
         var row=directory().declarations().stream().filter(value->value.name().equals(name)&&value.dynamicTable()==dynamic)
                 .findFirst().orElseThrow(MetaMaterializationSession::missing);
@@ -778,7 +774,7 @@ final class MetaMaterializationSession {
                 &&dependencyReader!=null?Optional.of(org.pangrova.metastore.client.MaterializationDefinitionClient.DependencySeedBinding.original(dependencyReader))
                 :Optional.<org.pangrova.metastore.client.MaterializationDefinitionClient.DependencySeedBinding>empty();
         var interval=(operation instanceof Seed||operation instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh)
-                ?Optional.ofNullable(intervalSelection):Optional.<org.pangrova.metastore.client.MaterializationDefinitionClient.Interval>empty();
+                ? Optional.ofNullable(preparedInterval).map(PreparedInterval::selection) : Optional.<Interval>empty();
         var intent = new Intent(binding.owner(), binding.acceptanceSha256(), scope, id.name(), id.catalog(),
                 id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation, initialLag, bootstrap,interval,dependency,
                 Optional.ofNullable(modeChange));

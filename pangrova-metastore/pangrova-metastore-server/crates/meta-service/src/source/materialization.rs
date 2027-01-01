@@ -342,7 +342,7 @@ pub(super) async fn read(
                 observation_expires_at:Some(wire_time(read.expires_at)),selection:retained_selector,tenant:query.tenant,principal:query.principal,
                 authorization_revision:query.authorization_revision,publication_revision:read.value.revision,generation_id:value.generation.to_vec(),
                 materialization_incarnation:value.incarnation.to_vec(),original_attempt_id:value.attempt.attempt_id.to_vec(),sources,
-                attempt:Some(attempt(value.attempt)?),base_generation_id:None,
+                attempt:Some(attempt(value.attempt)?),base_generation_id:value.base_generation.map(|id|id.to_vec()),
             }))};
             if prost::Message::encoded_len(&response)>SEMANTIC_RESPONSE_BYTES{return Err(ReadFailure::Unavailable);}
             read.publication.check(service.clock.as_ref())?;
@@ -358,7 +358,7 @@ pub(super) async fn read(
                     canonical_generation:value.generation.wire_bytes().map_err(|_|ReadFailure::Unavailable)?,
                     canonical_membership:value.canonical_membership,physical_root:value.physical_root,metadata_uri:value.metadata_uri,
                     attempt:Some(attempt(value.attempt)?),
-                    base_generation_id:None,
+                    base_generation_id:value.base_generation.map(|id|id.to_vec()),
                     membership_sha256:value.membership_sha256.to_vec(),
                     schedule:Some(schedule_status(*value.schedule)),
                 })),

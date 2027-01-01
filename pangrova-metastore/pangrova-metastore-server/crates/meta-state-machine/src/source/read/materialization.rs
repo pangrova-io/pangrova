@@ -229,7 +229,9 @@ fn physical(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePri
         .map_err(|_|err("selected physical schedule applies to another declaration"))? else{return Ok(None);};
     if selected.exhausted {return Ok(None);}
     Ok(Some(PublicationRead{
-        interval:None,physical:Some(PhysicalObservation{generation,canonical_membership:canonical,membership_sha256:digest,
+        interval:None,physical:Some(PhysicalObservation{
+            base_generation: capture.refresh.interval.as_ref().map(|interval| interval.base_generation),
+            generation,canonical_membership:canonical,membership_sha256:digest,
             physical_root:table.location,metadata_uri:table.metadata_location,attempt:attempt.fact,schedule}),
         retained:None,reader:None,reader_location:None,refreshes:vec![],dependencies:vec![],gc:vec![],valid_through:through,revision,
         declarations:vec![],rows:vec![],
@@ -255,32 +257,121 @@ fn retained(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePri
     let Some(origin)=capture.history_origin else{return Ok(None)};
     let attempt=Attempt::selected_origin(&capture.refresh,capture.accepted_at,Some(capture.published_at),capture.history_origin);
     if selected.table_cell::<Cell>(attempt.key(g).map_err(err)?)?!=Some((cut,Cell::Attempt(Box::new(attempt.clone())))){return Ok(None)}
-    let mut sources=Vec::new();
+    let interval = capture.refresh.interval.as_ref();
+    let mut sources = Vec::with_capacity(if interval.is_some() { 3 } else { 1 });
+    let mut source_revision = None;
     for role in [RetainedRole::Target,RetainedRole::Before,RetainedRole::BasePhysical] {
         let mut key=retained_source_prefix(g,&capture.refresh.request.owner.execution_id).map_err(err)?;key.push(role as u8);
         let entry=selected.table_cell::<Cell>(key)?;
-        if role!=RetainedRole::Target {
-            // No synthetic Before/Base is allowed until the real interval
-            // planner writes the exact original role roster / base capture.
-            if entry.is_some(){return Ok(None)} continue;
+        if role != RetainedRole::Target && interval.is_none() {
+            if entry.is_some() { return Ok(None); }
+            continue;
         }
         let Some((at,Cell::RetainedSource(source)))=entry else{return Ok(None)};
         let req=&capture.refresh.request;
-        if source.role!=role||source.original_digest().map_err(err)?!=seal||source.owner!=req.owner||source.acceptance!=req.acceptance
-            || source.subject!=req.identity.subject||source.incarnation!=req.identity.incarnation||source.definition_revision!=origin.definition_revision
-            || !source.matches_refresh(&capture.refresh)
-            || source.held_at.index>=cut {return Ok(None)}
+        // Release and the three reverse-index deletions share one committed revision.
+        if source_revision.replace(at).is_some_and(|revision| revision != at)
+            || source.role != role || source.owner != req.owner || source.acceptance != req.acceptance
+            || source.subject != req.identity.subject || source.incarnation != req.identity.incarnation
+            || source.definition_revision != origin.definition_revision
+            || source.held_at.index >= cut || !source.held_at.at_or_before(capture.applied)
+        {
+            return Ok(None);
+        }
+        if role == RetainedRole::Target
+            && (source.original_digest().map_err(err)? != seal || !source.matches_refresh(&capture.refresh))
+        {
+            return Ok(None);
+        }
         let hold=source.hold().map_err(err)?;
         let reverse=selected.table_cell::<Cell>(hold.key(g).map_err(err)?)?;
         if let Some(released)=&source.released {
-            if reverse.is_some()||at<=released.terminal_revision||released.settled_at>now{return Ok(None)}
+            if reverse.is_some() || at <= released.terminal_revision || released.settled_at > now
+                || released.execution_id != req.owner.execution_id || released.settled_at < capture.published_at
+            {
+                return Ok(None);
+            }
         } else if reverse!=Some((source.held_at.index,Cell::RetainedHold(Box::new(hold))))||at!=source.held_at.index {return Ok(None)}
         sources.push(*source);
+    }
+    if interval.is_some() && !published_interval_matches(selected, &capture, &sources)? {
+        return Ok(None);
     }
     let Some((revision,Cell::Clock(tenant)))=selected.table_cell(clock_key(g,&query.tenant).map_err(err)?)? else{return Ok(None)};
     if tenant!=query.tenant||revision<at||revision<query.minimum_publication_revision||selected.exhausted||through<=now{return Ok(None)}
     Ok(Some(PublicationRead{interval:None,physical:None,retained:Some(RetainedObservation{generation:wanted.generation,incarnation:row.identity.incarnation,
+        base_generation: interval.map(|value| value.base_generation),
         attempt:attempt.fact,sources}),reader:None,reader_location:None,refreshes:vec![],dependencies:vec![],gc:vec![],valid_through:through,revision,declarations:vec![],rows:vec![]}))
+}
+
+/// Check the committed preparation and its immediate predecessor. A historical
+/// read cannot use the live preparation path: the query may already be drained
+/// and its source may have advanced again. No current table name is re-resolved.
+fn published_interval_matches(
+    selected: &mut Selected<'_, '_>,
+    capture: &meta_protocol::source::materialization::Capture,
+    sources: &[meta_protocol::source::materialization::RetainedSourceUse],
+) -> io::Result<bool> {
+    use meta_protocol::source::materialization::{
+        capture_key, interval_preparation_key, retained_source_prefix, RetainedRole, CANDIDATE_SCHEMA,
+    };
+    use sha2::{Digest, Sha256};
+
+    let [target, before, physical] = sources else { return Ok(false) };
+    let Some(interval) = &capture.refresh.interval else { return Ok(false) };
+    let g = selected.generation;
+    let key = interval_preparation_key(g, &capture.refresh.request.owner.execution_id).map_err(err)?;
+    let Some((at, Cell::IntervalPreparation(prepared))) = selected.table_cell::<Cell>(key)? else {
+        return Ok(false);
+    };
+    let Some(consumed) = prepared.consumed_at else { return Ok(false) };
+    if at != consumed.index || at >= capture.applied.index || !consumed.at_or_before(capture.applied)
+        || capture.retained_interval_sha256 != Some(prepared.roster_sha256)
+        || !prepared.original.matches_seed(&capture.refresh.seed())
+        || prepared.require_roles(target, before, physical).is_err()
+    {
+        return Ok(false);
+    }
+
+    let key = capture_key(g, &interval.base_generation).map_err(err)?;
+    let Some((base_at, Cell::Capture(base))) = selected.table_cell::<Cell>(key)? else {
+        return Ok(false);
+    };
+    let identity = &base.declaration.identity;
+    if base_at >= target.held_at.index || !base.applied.at_or_before(target.held_at)
+        || !base.matches(&capture.declaration, base_at)
+        || base.refresh.generation() != interval.base_generation
+        || base.refresh.definition_sha256 != capture.refresh.definition_sha256
+        || base.retained_target_sha256 != Some(interval.before_retained_use_sha256)
+        || physical.source.tenant != identity.name.tenant
+        || physical.source.catalog != identity.name.catalog
+        || physical.source.catalog_incarnation != identity.catalog_incarnation
+        || physical.catalog_revision != identity.catalog_revision
+        || physical.source.schema != CANDIDATE_SCHEMA
+        || physical.source.table_uuid != base.table_uuid || physical.head_revision != base.head_revision
+        || physical.source.table != base.refresh.candidate()
+        || physical.root != base.refresh.prepared.location
+        || Sha256::digest(physical.metadata_uri.as_bytes())[..] != base.metadata_location_sha256
+    {
+        return Ok(false);
+    }
+    let mut key = retained_source_prefix(g, &base.refresh.request.owner.execution_id).map_err(err)?;
+    key.push(RetainedRole::Target as u8);
+    let Some((_, Cell::RetainedSource(previous))) = selected.table_cell::<Cell>(key)? else {
+        return Ok(false);
+    };
+    Ok(previous.role == RetainedRole::Target
+        && previous.owner == base.refresh.request.owner
+        && previous.acceptance == base.refresh.request.acceptance
+        && previous.subject == identity.subject && previous.incarnation == identity.incarnation
+        && previous.original_digest().map_err(err)? == interval.before_retained_use_sha256
+        && previous.matches_refresh(&base.refresh)
+        && previous.definition_revision == before.definition_revision
+        && previous.source == before.source && previous.catalog_revision == before.catalog_revision
+        && previous.root == before.root && previous.metadata_uri == before.metadata_uri
+        && previous.metadata == before.metadata && previous.proof == before.proof
+        && previous.snapshot == before.snapshot && previous.head_sha256 == before.head_sha256
+        && previous.head_revision == before.head_revision && before.head_revision < target.head_revision)
 }
 
 /// Derive transitive history only from actual direct links selected under the
