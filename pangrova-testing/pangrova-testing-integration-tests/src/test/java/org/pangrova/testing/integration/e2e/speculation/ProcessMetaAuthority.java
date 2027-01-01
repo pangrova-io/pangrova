@@ -470,6 +470,35 @@ final class ProcessMetaAuthority implements AutoCloseable {
     }
 
     record SealedIndexObject(String key,String version,String grade,String reason,java.time.Instant witnessed){}
+    synchronized org.pangrova.metastore.client.IndexObservationWire.Directory indexDirectory(
+            String coordinator, String fqn, String indexName) throws IOException {
+        var parts = fqn.split("\\.", -1);
+        if (parts.length != 3 || java.util.Arrays.stream(parts).anyMatch(String::isBlank)) {
+            throw new IOException("A three-part index source is required");
+        }
+        commands.write(93);
+        for (var value : List.of(coordinator, ProcessSecurityAuthority.USER, ProcessSecurityAuthority.TENANT,
+                parts[0], parts[1], parts[2], indexName)) commands.writeUTF(value);
+        commands.flush();
+        response();
+        return org.pangrova.metastore.client.IndexObservationWire.readDirectory(replies);
+    }
+
+    synchronized org.pangrova.metastore.client.IndexObservationWire.Retained indexRetained(String coordinator,
+            String fqn, String indexId, int generation) throws IOException {
+        var parts = fqn.split("\\.", -1);
+        if (parts.length != 3 || java.util.Arrays.stream(parts).anyMatch(String::isBlank)) {
+            throw new IOException("A three-part index source is required");
+        }
+        commands.write(94);
+        for (var value : List.of(coordinator, ProcessSecurityAuthority.USER, ProcessSecurityAuthority.TENANT,
+                parts[0], parts[1], parts[2], indexId)) commands.writeUTF(value);
+        commands.writeInt(generation);
+        commands.flush();
+        response();
+        return org.pangrova.metastore.client.IndexObservationWire.readRetained(replies);
+    }
+
     synchronized java.util.Optional<List<SealedIndexObject>> sealedText(String coordinator,org.pangrova.metastore.client.NativeIndexAcceptance.Cut cut)throws IOException{
         var h=cut.header();var p=h.publication().orElseThrow();var scope=h.scope();
         commands.write(86);for(String v:List.of(coordinator,scope.tenant(),scope.principal(),scope.catalog(),scope.schema(),scope.table(),scope.incarnation()))commands.writeUTF(v);

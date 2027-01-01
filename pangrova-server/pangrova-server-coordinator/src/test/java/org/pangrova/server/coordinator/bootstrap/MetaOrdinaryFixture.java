@@ -89,6 +89,7 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
     private final CoordinatorBootstrap coordinator;
     private final boolean owner;
     private final CoordinatorBootstrapConfig.TransportConfig transport;
+    private final Map<String, MetaQueryJournalPublisher.InitialQueryEvent> accepted = new java.util.concurrent.ConcurrentHashMap<>();
 
     public static MetaOrdinaryFixture open(Path directory) throws Exception {
         return open(directory, CoordinatorBootstrapConfig.TransportConfig.defaults());
@@ -303,6 +304,114 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
         }
         access.requireLive();
         return access;
+    }
+
+    /** The original Meta catalog/ordinary authority bound to this live Coordinator identity. */
+    public org.pangrova.connector.api.metadata.ManagedSourceCatalog catalog(ExecutionAnchor owner) {
+        if (owner == null || !ownerId().equals(owner.ownerId()) || !incarnation().equals(owner.ownerIncarnation())
+                || !anchors().current(owner.executionId()).filter(owner::equals).isPresent()) {
+            throw new IllegalStateException("Original Meta catalog owner is not current");
+        }
+        var descriptor = host().originalCatalogs().getCatalogDescriptor("lake")
+                .orElseThrow(() -> new IllegalStateException("The original Lance catalog is not deployed"));
+        var owners = new MetaNativeDatasetAuthorities(runtime(), host().originalCatalogs(),
+                () -> java.util.OptionalLong.empty());
+        var eligible = new MetaNativeDatasetAuthorities.EligibleReads(
+                ignored -> false, ignored -> false, ignored -> false, ignored -> false);
+        var managed = owners.sourceCatalog(descriptor, eligible)
+                .orElseThrow(() -> new IllegalStateException("The original managed source catalog is unavailable"));
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                descriptor.name(), descriptor.incarnationId(), descriptor.revision());
+        var ordinary = owners.ordinaryFiles(deployment);
+        var interfaces = new Class<?>[] {
+                org.pangrova.connector.api.metadata.ManagedSourceCatalog.class,
+                org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.class,
+                org.pangrova.protocol.catalog.SourceExactClosureAuthority.class,
+                org.pangrova.protocol.catalog.LanceScalarIndexAuthority.class};
+        return (org.pangrova.connector.api.metadata.ManagedSourceCatalog) java.lang.reflect.Proxy.newProxyInstance(
+                MetaOrdinaryFixture.class.getClassLoader(), interfaces, (proxy, method, arguments) -> {
+                    if (method.getDeclaringClass() == Object.class) {
+                        return switch (method.getName()) {
+                            case "equals" -> proxy == arguments[0];
+                            case "hashCode" -> System.identityHashCode(proxy);
+                            case "toString" -> "MetaQualifiedCatalog[" + deployment.catalog() + "]";
+                            default -> throw new UnsupportedOperationException(method.getName());
+                        };
+                    }
+                    try {
+                        if (method.getDeclaringClass().isInstance(managed)) {
+                            return method.invoke(managed, arguments);
+                        }
+                        if (method.getDeclaringClass().isInstance(ordinary)) {
+                            return method.invoke(ordinary, arguments);
+                        }
+                    } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                    throw new UnsupportedOperationException("Meta index qualification does not expose "
+                            + method.getDeclaringClass().getSimpleName() + "." + method.getName());
+                });
+    }
+
+    /** Original Meta lane definition fixture is retired; only an authenticated SQL CREATE may declare a table. */
+    public void define(ExecutionAnchor owner, org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
+            org.pangrova.connector.api.metadata.SourceTableState empty) {
+        throw new UnsupportedOperationException(
+                "Meta Lance table declaration requires the original authenticated SQL CREATE admission");
+    }
+
+    /** Accept the original Native ordinary command through the real Meta issuer/journal owner. */
+    public void issue(ExecutionAnchor owner, TaskRequest task,
+            org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original original) {
+        org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Issued.require(original);
+        accepted.put(task.getAttempt().getTaskId(), accept(owner, task));
+    }
+
+    /** Confirm the task remains joined to its original accepted Meta query and live execution owner. */
+    public void joined(TaskRequest task) {
+        var initial = accepted.get(task.getAttempt().getTaskId());
+        if (initial == null || !initial.owner().anchor().executionId().equals(task.getAttempt().getQueryOrJobId())
+                || !anchors().current(task.getAttempt().getQueryOrJobId()).isPresent()) {
+            throw new IllegalStateException("Task lacks its original accepted Meta execution");
+        }
+    }
+
+    /** Record the original ordinary write redo in the durable Meta query journal. */
+    public org.pangrova.persistence.query.api.enums.WriteCommitState recordOrdinaryIntent(
+            org.pangrova.persistence.query.api.commit.WriteCommitEntry entry) {
+        var initial = acceptedEvent(entry.queryId());
+        var event = new org.pangrova.metastore.client.QueryJournalIntentCodec.WriteFields(
+                initial.owner(), UUID.randomUUID(), initial.acceptanceSha256(), entry.commitFingerprint(),
+                Optional.empty());
+        coordinator.runningQuery().originalPublisher().publishWrite(event, MetaWriteFrame.redo(event, entry));
+        return org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING;
+    }
+
+    /** Whether the original Meta write journal already holds a confirmed publication for this intent. */
+    public boolean ordinaryPublicationStarted(org.pangrova.persistence.query.api.commit.WriteCommitEntry entry) {
+        var initial = acceptedEvent(entry.queryId());
+        var deadline = MetaCallDeadline.absoluteAfter(CALL);
+        var workflow = MetaCallDeadline.start(deadline, CALL);
+        try {
+            return coordinator.runningQuery().originalPublisher().resolveWrite(
+                    new SourceIssuerIntentCodec.Owner(initial.subject().tenant(), initial.subject().principal()),
+                    initial.owner(), initial.acceptanceSha256(), deadline, workflow).isPresent();
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot observe original Meta write publication", failure);
+        }
+    }
+
+    private MetaQueryJournalPublisher.InitialQueryEvent acceptedEvent(String execution) {
+        return accepted.values().stream()
+                .filter(value -> value.owner().anchor().executionId().equals(execution))
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException("Task has no original accepted Meta execution"));
+    }
+
+    /** Retain the exact original provider acknowledgement through Meta's ordinary slot authority. */
+    public org.pangrova.common.file.ExactObjectRevision retain(
+            org.pangrova.protocol.catalog.LanceOrdinaryAcknowledgement proof) {
+        return new MetaLanceOrdinarySlots(runtime(), host().originalCatalogs()).retain(proof);
     }
 
     /** Freeze the real native request on the authenticated sessionless route before any task is issued. */

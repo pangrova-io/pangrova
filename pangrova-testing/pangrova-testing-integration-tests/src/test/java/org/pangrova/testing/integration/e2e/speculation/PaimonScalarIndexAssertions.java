@@ -9,11 +9,11 @@ import org.pangrova.indexing.api.data.btree.BTreeIndexData;
 import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
+import org.pangrova.indexing.api.enums.IndexType;
+import org.pangrova.metastore.client.IndexObservationWire;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 
-import javax.sql.DataSource;
 import java.net.URI;
-import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -30,8 +30,8 @@ final class PaimonScalarIndexAssertions {
     private PaimonScalarIndexAssertions() {}
 
     record Artifact(ExactObjectRevision revision, String checksum) {}
-    record Publication(String id, int generation, String attempt, String fingerprint, String manifest,
-                       Map<String, Artifact> files) {}
+    record Publication(String id, int generation, String schema, String table, String source, String physical,
+                       String fingerprint, String manifest, Map<String, Artifact> files) {}
 
     static Map<String, List<Long>> sdkKeys(FileStoreTable table, long snapshot) throws Exception {
         assertThat(table.primaryKeys()).isEmpty();
@@ -69,83 +69,58 @@ final class PaimonScalarIndexAssertions {
         return Map.copyOf(files);
     }
 
-    static Publication awaitPublication(DataSource db, PaimonRetainedPublication source, ObjectLocation root,
-            Map<String, List<Long>> byFile) {
+    static Publication awaitPublication(ProcessPaimonCatalog serving, PaimonRetainedPublication source,
+            ObjectLocation root, Map<String, List<Long>> byFile) {
         return await("Paimon B-tree at snapshot " + source.snapshot()).atMost(90, TimeUnit.SECONDS)
-                .until(() -> publication(db, source, root, byFile), Objects::nonNull);
+                .until(() -> publication(serving, source, root, byFile), Objects::nonNull);
     }
 
-    private static Publication publication(DataSource db, PaimonRetainedPublication source, ObjectLocation root,
-            Map<String, List<Long>> byFile) throws SQLException {
-        try (var c = db.getConnection(); var query = c.prepareStatement("""
-                SELECT d.index_id,d.generation,g.manifest_sha256,g.object_count,g.row_count AS total_rows,
-                       p.attempt_owner,a.fingerprint,m.snapshot_token,m.data_file_path,m.index_file_path,
-                       m.index_size_bytes,m.row_count,m.checksum,
-                       r.provider,r.scope_sha256,r.object_key,r.version_id,r.size_bytes,r.sha256
-                FROM index_descriptors d JOIN index_generation_manifests g USING(index_id,generation)
-                JOIN index_file_mappings m USING(index_id,generation)
-                JOIN index_scalar_snapshot_pins p USING(index_id,generation)
-                JOIN paimon_retained_publication_owners o ON o.tenant_id=p.tenant_id
-                    AND o.owner_id='paimon-scalar-v1:'||encode(sha256(convert_to(p.index_id||':generation:'||
-                        p.generation||':attempt:'||p.attempt_owner,'UTF8')),'hex')
-                JOIN paimon_catalog_publications a ON a.fingerprint=o.fingerprint
-                    AND a.snapshot_id::text=p.source_snapshot AND a.table_uuid=? AND a.branch='main'
-                JOIN scalar_index_object_revisions r ON r.index_id=d.index_id AND r.artifact_path=m.index_file_path
-                    AND r.descriptor_ref=d.index_id AND r.tenant_id=d.tenant_id AND r.catalog_name=d.catalog_name
-                    AND r.schema_name=d.schema_name AND r.table_name=d.table_name AND r.released_at IS NULL
-                    AND r.data_file_path=m.data_file_path AND r.generation=d.generation
-                    AND r.attempt_owner=p.attempt_owner
-                WHERE d.tenant_id=? AND p.tenant_id=d.tenant_id AND d.catalog_name=? AND d.schema_name=?
-                    AND d.table_name=? AND d.index_name='idx_append_id' AND d.index_type='BTREE'
-                    AND d.state='READY' AND g.state='ACTIVE' AND g.source_snapshot=p.source_snapshot
-                    AND a.reference_revision=? AND a.fingerprint=? AND a.snapshot_id=?
-                """)) {
-            query.setObject(1, source.root().tableUuid());
-            query.setString(2, source.root().tenant());
-            query.setString(3, source.root().deployment().catalog());
-            query.setString(4, source.root().schema());
-            query.setString(5, source.root().table());
-            query.setObject(6, source.revision());
-            query.setString(7, source.fingerprint());
-            query.setLong(8, source.snapshot());
-            try (var rows = query.executeQuery()) {
-                if (!rows.next()) return null;
-                var index = rows.getString("index_id");
-                var manifest = rows.getString("manifest_sha256");
-                var attempt = rows.getString("attempt_owner");
-                int generation = rows.getInt("generation");
-                assertThat(manifest).matches("[a-f0-9]{64}");
-                assertThat(rows.getLong("object_count")).isEqualTo(byFile.size());
-                assertThat(rows.getLong("total_rows")).isEqualTo(byFile.values().stream().mapToInt(List::size).sum());
-                var files = new HashMap<String, Artifact>();
-                do {
-                    assertThat(rows.getString("attempt_owner")).isEqualTo(attempt);
-                    assertThat(rows.getString("manifest_sha256")).isEqualTo(manifest);
-                    assertThat(rows.getString("snapshot_token")).isEqualTo(Long.toString(source.snapshot()));
-                    var data = rows.getString("data_file_path");
-                    assertThat(data).startsWith(source.root().scope().tableRoot() + "/");
-                    var name = data.substring(source.root().scope().tableRoot().length() + 1);
-                    assertThat(byFile).containsKey(name);
-                    assertThat(rows.getLong("row_count")).isEqualTo(byFile.get(name).size());
-                    var path = URI.create(rows.getString("index_file_path"));
-                    assertThat(rows.getString("provider")).isEqualTo(root.profile().type().name());
-                    var revision = new ExactObjectRevision(root.profile().type(), rows.getString("scope_sha256"),
-                            rows.getString("object_key"), rows.getString("version_id"), rows.getLong("size_bytes"));
-                    root.requireRevisionPath(revision.provider(), revision);
-                    assertThat(path.getScheme()).isEqualToIgnoringCase(revision.provider().name());
-                    assertThat(path.getAuthority()).isEqualTo(root.profile().bucket());
-                    assertThat(path.getRawPath()).isEqualTo("/" + revision.objectKey());
-                    assertThat(revision.sizeBytes()).isBetween(1L, 1024L * 1024)
-                            .isEqualTo(rows.getLong("index_size_bytes"));
-                    var checksum = rows.getString("checksum");
-                    assertThat(rows.getString("sha256")).isEqualTo(checksum);
-                    assertThat(files.put(name, new Artifact(revision, checksum))).isNull();
-                } while (rows.next());
-                assertThat(files.keySet()).isEqualTo(byFile.keySet());
-                assertThat(files.values()).extracting(Artifact::revision).doesNotHaveDuplicates();
-                return new Publication(index, generation, attempt, source.fingerprint(), manifest, Map.copyOf(files));
-            }
+    private static Publication publication(ProcessPaimonCatalog serving, PaimonRetainedPublication source,
+            ObjectLocation root, Map<String, List<Long>> byFile) {
+        String schema = source.root().schema(), table = source.root().table();
+        var directory = serving.indexDirectory(schema, table, "idx_append_id");
+        assertThat(directory.tableUuid()).isEqualTo(source.root().tableUuid());
+        var rows = directory.rows().stream().filter(row -> row.name().equals("idx_append_id")).toList();
+        if (rows.isEmpty()) return null;
+        assertThat(rows).hasSize(1);
+        var row = rows.get(0);
+        if (row.activeRevision().isEmpty() || directory.publication().isEmpty()) return null;
+        var publication = directory.publication().orElseThrow();
+        assertThat(row.type()).isEqualTo(IndexType.BTREE.getStableId());
+        assertThat(row.snapshotId()).isEqualTo(source.snapshot());
+        assertThat(publication.id()).isEqualTo(row.id());
+        assertThat(publication.generation()).isEqualTo(row.generation());
+        assertThat(publication.revision()).isEqualTo(row.activeRevision().orElseThrow());
+        assertThat(publication.active()).isTrue();
+        assertThat(publication.manifest()).matches("[0-9a-f]{64}");
+        assertThat(publication.files()).hasSize(byFile.size());
+        assertThat(publication.files().stream().mapToLong(IndexObservationWire.Mapping::rows).sum())
+                .isEqualTo(byFile.values().stream().mapToInt(List::size).sum());
+        var files = new HashMap<String, Artifact>();
+        for (var mapping : publication.files()) {
+            assertThat(mapping.snapshot()).isEqualTo(Long.toString(source.snapshot()));
+            String data = mapping.data();
+            assertThat(data).startsWith(source.root().scope().tableRoot() + "/");
+            String name = data.substring(source.root().scope().tableRoot().length() + 1);
+            assertThat(byFile).containsKey(name);
+            assertThat(mapping.rows()).isEqualTo(byFile.get(name).size());
+            assertThat(mapping.original()).as("versioned Meta scalar artifact for %s", name).isPresent();
+            var revision = mapping.original().orElseThrow();
+            var path = URI.create(mapping.artifact());
+            assertThat(revision.provider()).isEqualTo(root.profile().type());
+            root.requireRevisionPath(revision.provider(), revision);
+            assertThat(path.getScheme()).isEqualToIgnoringCase(revision.provider().name());
+            assertThat(path.getAuthority()).isEqualTo(root.profile().bucket());
+            assertThat(path.getRawPath()).isEqualTo("/" + revision.objectKey());
+            assertThat(revision.sizeBytes()).isBetween(1L, 1024L * 1024)
+                    .isEqualTo(mapping.size());
+            assertThat(mapping.checksum()).matches("[0-9a-f]{64}");
+            assertThat(files.put(name, new Artifact(revision, mapping.checksum()))).isNull();
         }
+        assertThat(files.keySet()).isEqualTo(byFile.keySet());
+        assertThat(files.values()).extracting(Artifact::revision).doesNotHaveDuplicates();
+        return new Publication(row.id().toString(), row.generation(), schema, table, publication.source(),
+                publication.physical(), source.fingerprint(), publication.manifest(), Map.copyOf(files));
     }
 
     static void requirePruning(IndependentLocalProcesses processes, String queryId, Map<String, List<Long>> keys,
@@ -165,27 +140,34 @@ final class PaimonScalarIndexAssertions {
         assertThat(stored).containsExactlyElementsOf(keys.stream().sorted().toList());
     }
 
-    static void verifyReleased(DataSource db, Publication publication) {
+    static void verifyReleased(ProcessPaimonCatalog serving, Publication publication) {
         await("Paimon scalar attempt release").atMost(90, TimeUnit.SECONDS).until(() -> {
-            try (var c = db.getConnection(); var query = c.prepareStatement("""
-                    SELECT p.state,o.revoked_at FROM index_scalar_snapshot_pins p
-                    JOIN paimon_retained_publication_owners o ON o.tenant_id=p.tenant_id
-                        AND o.owner_id='paimon-scalar-v1:'||encode(sha256(convert_to(p.index_id||':generation:'||
-                            p.generation||':attempt:'||p.attempt_owner,'UTF8')),'hex')
-                    WHERE p.index_id=? AND p.generation=? AND p.attempt_owner=? AND o.fingerprint=?
-                    """)) {
-                query.setString(1, publication.id());
-                query.setInt(2, publication.generation());
-                query.setString(3, publication.attempt());
-                query.setString(4, publication.fingerprint());
-                try (var rows = query.executeQuery()) {
-                    assertThat(rows.next()).isTrue();
-                    boolean released = "RELEASED".equals(rows.getString("state"));
-                    if (released) assertThat(rows.getTimestamp("revoked_at")).isNotNull();
-                    assertThat(rows.next()).isFalse();
-                    return released;
-                }
+            IndexObservationWire.Directory directory;
+            IndexObservationWire.Retained retained;
+            try {
+                directory = serving.indexDirectory(publication.schema(), publication.table(), "idx_append_id");
+                retained = serving.indexRetained(publication.schema(), publication.table(),
+                        publication.id(), publication.generation());
+            } catch (java.io.UncheckedIOException transientlyUnavailable) {
+                return false;
             }
+            boolean active = directory.rows().stream().anyMatch(row ->
+                    row.id().toString().equals(publication.id()) && row.activeRevision().isPresent());
+            if (active) return false;
+            if (!retained.dropped()) return false;
+            assertThat(retained.tableUuid()).isEqualTo(directory.tableUuid());
+            assertThat(retained.declaration().id().toString()).isEqualTo(publication.id());
+            assertThat(retained.declaration().generation()).isEqualTo(publication.generation());
+            assertThat(retained.original().active()).isFalse();
+            var expectedRevisions = publication.files().values().stream().map(Artifact::revision).toList();
+            var expectedChecksums = publication.files().values().stream().map(Artifact::checksum).toList();
+            var retainedRevisions = retained.original().files().stream()
+                    .map(mapping -> mapping.original().orElseThrow()).toList();
+            var retainedChecksums = retained.original().files().stream()
+                    .map(IndexObservationWire.Mapping::checksum).toList();
+            assertThat(retainedRevisions).containsExactlyInAnyOrderElementsOf(expectedRevisions);
+            assertThat(retainedChecksums).containsExactlyInAnyOrderElementsOf(expectedChecksums);
+            return true;
         });
     }
 }

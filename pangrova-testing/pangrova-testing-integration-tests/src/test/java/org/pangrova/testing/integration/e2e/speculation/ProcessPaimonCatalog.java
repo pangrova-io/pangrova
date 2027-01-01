@@ -57,6 +57,26 @@ record ProcessPaimonCatalog(ProcessMetaAuthority meta, Supplier<String> coordina
         }
     }
 
+    org.pangrova.metastore.client.IndexObservationWire.Directory indexDirectory(
+            String schema, String table, String indexName) {
+        try {
+            return meta.indexDirectory(coordinator.get(), declaration.deployment().catalog() + "." + schema + "." + table,
+                    indexName);
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
+    org.pangrova.metastore.client.IndexObservationWire.Retained indexRetained(
+            String schema, String table, String indexId, int generation) {
+        try {
+            return meta.indexRetained(coordinator.get(), declaration.deployment().catalog() + "." + schema + "." + table,
+                    indexId, generation);
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
     Optional<Initial> initial(SourceTableKey key) {
         var view = read(key, 0);
         return view.original().isEmpty() ? Optional.of(view.schema()) : Optional.empty();

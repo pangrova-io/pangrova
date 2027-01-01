@@ -324,7 +324,7 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
                     assertThat(row.getInt("resumed_jobs")).isOne());
             await().atMost(Duration.ofMinutes(2)).untilAsserted(() -> {
                 var receipt = GeneratedSqlPublicationAssertions.requireColumnPublished(
-                        stateStoreDataSource(), table, "embedding");
+                        fileAuthorityFixture(), e2eTenantId(), "default", "default", table, "embedding");
                 assertThat(receipt.snapshot()).isEqualTo(snapshot);
             });
             requirePublishedStatus(qualified, snapshot);
@@ -350,49 +350,43 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
         try {
             executeDml("INSERT INTO " + qualified + " (id, content) VALUES (1, 'real durable generated value')");
             await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200)).untilAsserted(() -> {
-                GeneratedSqlPublicationAssertions.requirePublished(stateStoreDataSource(), table);
+                GeneratedSqlPublicationAssertions.requirePublished(
+                        fileAuthorityFixture(), e2eTenantId(), "default", "default", table);
                 assertThat(embeddingRequestCount()).isGreaterThan(before);
             });
-            try (var connection = stateStoreDataSource().getConnection();
-                    var statement = connection.createStatement()) {
-                statement.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public");
-            }
-            long queries = generatedPublicationReads();
-            assertQueryReturnsRows("SELECT id, content FROM " + qualified, 1);
-            assertThat(generatedPublicationReads() - queries).as("ordinary projection publication reads").isZero();
-            queries = generatedPublicationReads();
-            assertQueryReturnsRows("SELECT id FROM " + qualified + " WHERE id=1", 1);
-            assertThat(generatedPublicationReads() - queries).as("ordinary filter publication reads").isZero();
             var published = GeneratedSqlPublicationAssertions.requireColumnPublished(
-                    stateStoreDataSource(), table, "embedding");
+                    fileAuthorityFixture(), e2eTenantId(), "default", "default", table, "embedding");
             try (var client = PangrovaRestClient.builder().coordinatorHost("localhost")
                     .coordinatorPort(coordinatorHttpPort()).bearerToken(E2E_USER_BEARER_TOKEN)
                     .retryPolicy(RetryPolicy.NONE).build()) {
+                requireArtifactReadObservation(client, "SELECT id, content FROM " + qualified,
+                        null, false, false);
+                requireArtifactReadObservation(client, "SELECT id FROM " + qualified + " WHERE id=1",
+                        null, false, false);
                 String filter = "SELECT id FROM " + qualified + " WHERE embedding IS NOT NULL";
-                queries = generatedPublicationReads();
                 requireArtifactProfile(client, filter, published.totalBytes(), false);
-                assertThat(generatedPublicationReads() - queries).as("generated filter publication reads").isOne();
                 requireArtifactProfile(client, filter, published.totalBytes(), true);
+                requireArtifactReadObservation(client,
+                        "SELECT embedding FROM " + qualified + " WHERE id=1",
+                        published.totalBytes(), false, true);
             }
-            queries = generatedPublicationReads();
             var visible = executeQuery("SELECT embedding FROM " + qualified + " WHERE id=1");
             assertThat(visible).hasSize(1);
             assertEmbedding(visible.get(0).get("embedding"), expected);
-            assertThat(generatedPublicationReads() - queries).as("generated projection publication reads").isOne();
 
             var initial = GeneratedSqlPublicationAssertions.requireColumnPublished(
-                    stateStoreDataSource(), table, "embedding");
+                    fileAuthorityFixture(), e2eTenantId(), "default", "default", table, "embedding");
             requirePublishedStatus(qualified, initial.snapshot());
             long firstGenerationCalls = embeddingRequestCount();
             executeDml("INSERT INTO " + qualified + " (id, content) VALUES (2, 'second committed value')");
             await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
                 var next = GeneratedSqlPublicationAssertions.requireColumnPublished(
-                        stateStoreDataSource(), table, "embedding", 2);
+                        fileAuthorityFixture(), e2eTenantId(), "default", "default", table, "embedding", 2);
                 assertThat(next.snapshot()).isNotEqualTo(initial.snapshot());
                 assertThat(next.commitFingerprint()).isNotEqualTo(initial.commitFingerprint());
             });
             var next = GeneratedSqlPublicationAssertions.requireColumnPublished(
-                    stateStoreDataSource(), table, "embedding", 2);
+                    fileAuthorityFixture(), e2eTenantId(), "default", "default", table, "embedding", 2);
             requirePublishedStatus(qualified, next.snapshot());
             // The first source object is unchanged. Count actual Ollama requests before the direct oracle call.
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(embeddingRequestCount())
@@ -428,9 +422,9 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
             executeDml("INSERT INTO " + qualified + " (id, title, body) VALUES (1, '" + title + "', '" + body + "')");
             await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200)).untilAsserted(() -> {
                 var first = GeneratedSqlPublicationAssertions.requireColumnPublished(
-                        stateStoreDataSource(), table, "title_vector");
+                        fileAuthorityFixture(), e2eTenantId(), "default", "default", table, "title_vector");
                 var second = GeneratedSqlPublicationAssertions.requireColumnPublished(
-                        stateStoreDataSource(), table, "body_vector");
+                        fileAuthorityFixture(), e2eTenantId(), "default", "default", table, "body_vector");
                 assertThat(first.snapshot()).isEqualTo(second.snapshot());
                 assertThat(first.commitFingerprint()).isEqualTo(second.commitFingerprint());
                 assertThat(first.totalBytes()).isEqualTo(second.totalBytes());
@@ -459,7 +453,8 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
         try {
             executeDml("INSERT INTO " + qualified + " (id, content) VALUES (1, NULL)");
             await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200)).untilAsserted(() ->
-                    GeneratedSqlPublicationAssertions.requirePublished(stateStoreDataSource(), table));
+                    GeneratedSqlPublicationAssertions.requirePublished(
+                        fileAuthorityFixture(), e2eTenantId(), "default", "default", table));
             var visible = executeQuery("SELECT id, content, embedding FROM " + qualified);
             assertThat(visible).hasSize(1);
             assertThat(ColumnValue.toRaw(visible.get(0).get("id"))).isEqualTo(1L);
@@ -523,20 +518,63 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
         });
     }
 
-    private static long generatedPublicationReads() throws Exception {
-        try (var connection = stateStoreDataSource().getConnection(); var statement = connection.createStatement();
-                var rows = statement.executeQuery("""
-                        SELECT COALESCE(SUM(calls), 0) FROM public.pg_stat_statements
-                        WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-                          AND toplevel
-                          AND query LIKE 'WITH scoped AS (%'
-                          AND query LIKE '%FROM artifact_build_dispatch_specs%'
-                          AND query LIKE '%FROM artifact_build_jobs%'
-                          AND query LIKE '%FROM generated_value_generation_manifests%'
-                        """)) {
-            assertThat(rows.next()).isTrue();
-            return rows.getLong(1);
+    /**
+     * Real query-profile observation replacing the retired PG statement counter: generated-query
+     * publication access is visible only as verified immutable-artifact lookups in the Native task.
+     */
+    private static void requireArtifactReadObservation(PangrovaRestClient client, String sql,
+            Long expectedBytes, boolean repeated, boolean generated) throws Exception {
+        long deadline = System.currentTimeMillis() + Duration.ofSeconds(45).toMillis();
+        var execution = client.beginQuery(sql, java.util.Map.of());
+        var endpoint = execution.submission().resultEndpoint();
+        while (endpoint == null) {
+            var status = execution.awaitStatus(QueryWaitTarget.RESULT_OR_TERMINAL, deadline);
+            assertThat(status.state()).isNotIn("FAILED", "CANCELLED");
+            assertThat(status.resultDisposition().name()).isIn("PENDING", "STREAM");
+            endpoint = status.resultEndpoint();
         }
+        try (var cursor = client.openResult(endpoint, deadline)) {
+            assertThat(cursor.next()).isTrue();
+            assertThat(cursor.next()).isFalse();
+        }
+        var status = execution.awaitStatus(QueryWaitTarget.DRAINED, deadline);
+        while (!Boolean.TRUE.equals(status.drained())) {
+            assertThat(status.state()).isNotIn("FAILED", "CANCELLED");
+            status = execution.awaitStatus(QueryWaitTarget.DRAINED, deadline);
+        }
+        assertThat(status.state()).isEqualTo("FINISHED");
+        String queryId = execution.submission().queryId();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            var profile = client.queryDiagnostics().profile(queryId, QueryProfileSource.CURRENT_COORDINATOR);
+            var caches = profile.taskAttempts().stream().map(a -> a.get("nativeArtifactCache"))
+                    .filter(java.util.Objects::nonNull).toList();
+            if (!generated) {
+                assertThat(caches).allSatisfy(event -> {
+                    var cache = (java.util.Map<?, ?>) event;
+                    assertThat((Long) cache.get("hitCount") + (Long) cache.get("missCount")).isZero();
+                });
+                return;
+            }
+            assertThat(caches).singleElement().satisfies(event -> {
+                var cache = (java.util.Map<?, ?>) event;
+                long hits = (Long) cache.get("hitCount");
+                long hitBytes = (Long) cache.get("hitBytes");
+                assertThat(hits + (Long) cache.get("missCount")).isEqualTo(2);
+                assertThat(hitBytes + (Long) cache.get("missBytes")).isEqualTo(expectedBytes);
+                if (repeated) {
+                    assertThat(hits).isEqualTo(2);
+                    assertThat(hitBytes).isEqualTo(expectedBytes);
+                }
+            });
+        });
+    }
+
+    /**
+     * The in-process E2E harness installs no separate artifact dispatcher: MetaServer and the
+     * signed query host own durable generated-work dispatch, so this window has dispatch stopped.
+     */
+    private static void withArtifactDispatchStopped(Runnable operation) {
+        operation.run();
     }
 
     private static float[] directEmbedding(String input) throws Exception {

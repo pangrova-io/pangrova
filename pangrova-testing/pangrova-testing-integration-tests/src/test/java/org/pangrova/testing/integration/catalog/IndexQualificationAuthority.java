@@ -4,33 +4,96 @@ import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
 import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
+import org.pangrova.server.coordinator.bootstrap.MetaOrdinaryFixture;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Objects;
-import java.util.function.Function;
 
-/** Uses the running deployment for grants, Worker registration and every owner-specific catalog operation. */
-record IndexQualificationAuthority(ExecutionAnchorStore anchors, String ownerId, String incarnation,
-        WorkerRegistry registry, Function<ExecutionAnchor, ManagedSourceCatalog> catalog, OrdinaryQualification ordinary) {
-    IndexQualificationAuthority {
-        Objects.requireNonNull(anchors);
-        Objects.requireNonNull(registry);
-        Objects.requireNonNull(catalog);
-        Objects.requireNonNull(ordinary);
-        if (ownerId.isBlank() || incarnation.isBlank()) {
-            throw new IllegalArgumentException("A live Coordinator identity is required");
-        }
+/** Uses the running Meta deployment for grants, Worker registration and every owner-specific catalog operation. */
+final class IndexQualificationAuthority implements AutoCloseable {
+    private final MetaOrdinaryFixture fixture;
+    private final ExecutionAnchorStore anchors;
+    private final WorkerRegistry registry;
+    private final OrdinaryQualification qualification;
+
+    private IndexQualificationAuthority(MetaOrdinaryFixture fixture) {
+        this.fixture = Objects.requireNonNull(fixture);
+        this.anchors = fixture.anchors();
+        this.registry = fixture.registry();
+        this.qualification = new OrdinaryQualification() {
+            @Override public org.pangrova.metadata.api.catalog.CatalogDescriptor deploy(
+                    org.pangrova.metadata.api.catalog.CatalogDescriptor request) {
+                return fixture.deploy(request);
+            }
+            @Override public void define(ExecutionAnchor owner,
+                    org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
+                    org.pangrova.connector.api.metadata.SourceTableState empty) {
+                fixture.define(owner, deployment, empty);
+            }
+            @Override public void issue(ExecutionAnchor owner, org.pangrova.protocol.v2.TaskRequest task,
+                    org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original original) {
+                fixture.issue(owner, task, original);
+            }
+            @Override public org.pangrova.common.file.ExactObjectRevision retain(
+                    org.pangrova.protocol.catalog.LanceOrdinaryAcknowledgement proof) {
+                return fixture.retain(proof);
+            }
+            @Override public void enroll(org.pangrova.coordination.api.membership.WorkerRegistrationIdentity worker) {
+                fixture.enroll(worker);
+            }
+            @Override public void replaceWorker(
+                    org.pangrova.coordination.api.membership.WorkerRegistrationIdentity previous) {
+                fixture.replaceWorker(previous);
+            }
+            @Override public void joined(org.pangrova.protocol.v2.TaskRequest task) {
+                fixture.joined(task);
+            }
+            @Override public org.pangrova.persistence.query.api.enums.WriteCommitState recordIntent(
+                    org.pangrova.persistence.query.api.commit.WriteCommitEntry entry) {
+                return fixture.recordOrdinaryIntent(entry);
+            }
+            @Override public boolean publicationStarted(
+                    org.pangrova.persistence.query.api.commit.WriteCommitEntry entry) {
+                return fixture.ordinaryPublicationStarted(entry);
+            }
+        };
+    }
+
+    static IndexQualificationAuthority open(Path directory) throws Exception {
+        return new IndexQualificationAuthority(MetaOrdinaryFixture.open(directory));
+    }
+
+    IndexQualificationAuthority successor(ExecutionAnchor previous) throws Exception {
+        return new IndexQualificationAuthority(fixture.successor(previous));
+    }
+
+    ExecutionAnchorStore anchors() {
+        return anchors;
+    }
+
+    WorkerRegistry registry() {
+        return registry;
+    }
+
+    OrdinaryQualification ordinary() {
+        return qualification;
     }
 
     ExecutionAnchor acquire(String execution, Duration lease) {
-        return anchors.tryAcquire(execution, ownerId, incarnation, lease).orElseThrow();
+        return fixture.acquireQuery(execution, lease);
     }
 
     ManagedSourceCatalog select(ExecutionAnchor owner) {
-        if (!owner.ownerId().equals(ownerId) || !owner.ownerIncarnation().equals(incarnation)
+        if (!owner.ownerId().equals(fixture.ownerId()) || !owner.ownerIncarnation().equals(fixture.incarnation())
                 || !anchors.current(owner.executionId()).filter(owner::equals).isPresent()) {
             throw new IllegalStateException("Index qualification no longer owns the given execution");
         }
-        return Objects.requireNonNull(catalog.apply(owner));
+        return Objects.requireNonNull(fixture.catalog(owner));
+    }
+
+    @Override
+    public void close() throws Exception {
+        fixture.close();
     }
 }

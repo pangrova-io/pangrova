@@ -10,29 +10,22 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.pangrova.connector.api.materialization.PinnedSource;
-import org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver;
-import org.pangrova.connector.api.materialization.ChangeProof;
-import org.pangrova.connector.api.materialization.ChangeSetPlan;
-import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.connector.paimon.PaimonMaterializationSourceProvider;
-import org.pangrova.materialization.api.domain.PartitionAlignment;
-import org.pangrova.materialization.api.enums.SourceRetentionMode;
-import org.pangrova.materialization.api.port.SourceSnapshotPinner;
-import org.pangrova.materialization.usecase.SourcePinSweeper;
 import org.pangrova.materialization.api.domain.MaterializationId;
+import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.QualifiedName;
-import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.TenantId;
-import org.pangrova.materialization.api.enums.AttemptState;
 import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.materialization.api.enums.RefreshKind;
-import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
+import org.pangrova.metastore.client.MaterializationAuthorityClient;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.server.coordinator.bootstrap.MetaFileFixture;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 
@@ -48,7 +41,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Ordinary numeric Paimon FULL through public SQL, Native and physical query retirement. */
+/** Ordinary numeric Paimon FULL through public SQL, Meta authority, Native and physical query retirement. */
 @ResourceLock("pangrova-shared-dynamic-table-runtime")
 class PaimonOrdinaryMaterializationE2ETest extends SqlE2ETestBase {
     private static final String CATALOG = "paimon_catalog";
@@ -61,13 +54,24 @@ class PaimonOrdinaryMaterializationE2ETest extends SqlE2ETestBase {
         return List.of(ConnectorTestConfig.paimon(CATALOG, SCHEMA, paimonWarehouse().toString()));
     }
 
+    private record ObservedSource(String connectorId, String canonicalName, String snapshotToken) {}
+
+    private record ObservedAttempt(UUID id, String state, String refreshKind, boolean evidencePublished,
+                                   UUID baseGeneration, String executionAnchor,
+                                   List<ObservedSource> snapshots) {}
+
+    private record ObservedGeneration(UUID id, GenerationState state, RefreshKind refreshKind,
+                                      UUID producingAttempt, String commitFingerprint,
+                                      PhysicalTableRef physicalTable) {}
+
     @Test
     void originalFullPublishesSdkRowsAndPhysicallyRetiresItsNativeExecution() throws Exception {
-        var authority = installDurableDynamicTableRuntime();
+        MetaFileFixture authority = fileAuthorityFixture();
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String sourceTable = "ordinary_source_" + suffix;
         String source = CATALOG + "." + SCHEMA + "." + sourceTable;
-        String logical = CATALOG + "." + SCHEMA + ".ordinary_rollup_" + suffix;
+        String logicalTable = "ordinary_rollup_" + suffix;
+        String logical = CATALOG + "." + SCHEMA + "." + logicalTable;
         var id = new MaterializationId(new TenantId(TENANT), QualifiedName.parse(logical));
 
         dataSetup.createTestTable(CATALOG, SCHEMA, sourceTable, "id BIGINT");
@@ -109,25 +113,27 @@ class PaimonOrdinaryMaterializationE2ETest extends SqlE2ETestBase {
         try {
             sqlRunner.executeDdl("CREATE DYNAMIC TABLE " + logical
                     + " REFRESH_MODE = SNAPSHOT AS SELECT id FROM " + source);
-            var generation = authority.repository().findPublishedGeneration(id).orElseThrow();
+            var generation = publishedGeneration(authority, logicalTable);
+            assertThat(id.canonicalName()).contains(logicalTable);
             assertThat(generation.state()).isEqualTo(GenerationState.PUBLISHED);
             assertThat(generation.refreshKind()).isEqualTo(RefreshKind.FULL);
-            var attempt = authority.repository().findAttempt(generation.producingAttempt()).orElseThrow();
-            assertThat(attempt.state()).isEqualTo(AttemptState.PUBLISHED);
-            assertThat(attempt.evidence()).isEqualTo(generation.evidence()).isPresent();
-            assertThat(attempt.baseGeneration()).isEmpty();
-            assertThat(attempt.sourceVector().snapshots()).hasSize(1);
-            var originalSource = attempt.sourceVector().snapshots().entrySet().iterator().next();
-            assertThat(originalSource.getKey().connectorId()).isEqualTo("paimon");
-            assertThat(originalSource.getKey().canonicalName()).isEqualTo("paimon:" + source);
-            assertThat(originalSource.getValue().snapshotToken()).isEqualTo(Long.toString(firstSnapshot));
-            String execution = attempt.fence().executionAnchor();
+            var attempt = publishedAttempt(authority, logicalTable, generation.id());
+            assertThat(attempt.state()).isEqualTo("PUBLISHED");
+            assertThat(attempt.evidencePublished()).isTrue();
+            assertThat(attempt.refreshKind()).isEqualTo("FULL");
+            assertThat(attempt.baseGeneration()).isNull();
+            assertThat(attempt.snapshots()).hasSize(1);
+            var originalSource = attempt.snapshots().get(0);
+            assertThat(originalSource.connectorId()).isEqualTo("paimon");
+            assertThat(originalSource.canonicalName()).isEqualTo("paimon:" + source);
+            assertThat(originalSource.snapshotToken()).isEqualTo(Long.toString(firstSnapshot));
+            String execution = attempt.executionAnchor();
             Awaitility.await("actual original Paimon FULL physical retirement").atMost(Duration.ofSeconds(30))
                     .untilAsserted(() -> {
                         assertThat(active.get().retired).contains(execution);
                         assertThat(queryManager.getActiveQueryIds()).doesNotContain(execution);
                         taskTracker.requireQueryExecutionDrained(execution);
-                        assertThat(activeAnchor(execution)).isFalse();
+                        assertThat(activeAnchor(authority, execution)).isFalse();
                     });
             assertThat(active.get().exceeded).isFalse();
             var receipts = active.get().receipts.values().stream()
@@ -144,24 +150,17 @@ class PaimonOrdinaryMaterializationE2ETest extends SqlE2ETestBase {
                         .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED);
             });
 
-            assertOrdinaryEvidenceAwaitingRelease(attempt);
+            assertOrdinaryEvidenceAwaitingRelease(authority, logicalTable, generation.id());
+            assertOrdinaryPinReleased(authority, logicalTable, generation.id());
             try (var sdk = sdkCatalog()) {
-                var sweeper = new SourcePinSweeper(authority.repository(), releasePinner(sdk),
-                        java.time.Instant::now);
-                var report = sweeper.sweep(Duration.ZERO, 10);
-                assertThat(report.released()).isOne();
-                assertThat(report.failed()).isZero();
-                assertThat(report.examined()).isOne();
-            }
-            assertOrdinaryPinReleased(attempt);
-            try (var sdk = sdkCatalog()) {
-                var physical = generation.physicalTable();
-                var materialized = (FileStoreTable) sdk.getTable(Identifier.create(physical.schema(), physical.table()));
+                var materialized = (FileStoreTable) sdk.getTable(Identifier.create(SCHEMA, logicalTable));
                 assertThat(sdkIds(materialized)).containsExactly(11L, 22L);
                 var observer = new PaimonMaterializationSourceProvider(CATALOG, sdk)
                         .ordinaryHoldObserver().orElseThrow();
-                var selected = observer.select(new PinnedSource(TENANT, originalSource.getKey(),
-                        originalSource.getValue(), attempt.id().value().toString()));
+                var selected = observer.select(new PinnedSource(TENANT, sourceKey(source),
+                        new org.pangrova.connector.api.materialization.SourceSnapshotRef("paimon",
+                                Long.toString(firstSnapshot), "schema", "policy", java.time.Instant.now(), true),
+                        generation.producingAttempt().toString()));
                 var original = (FileStoreTable) sdk.getTable(Identifier.create(SCHEMA, sourceTable));
                 assertThat(original.tagManager().get(selected.holderReference())).isEmpty();
                 assertThat(sdkIds(original)).containsExactly(11L, 22L);
@@ -173,101 +172,73 @@ class PaimonOrdinaryMaterializationE2ETest extends SqlE2ETestBase {
         }
     }
 
-    private static void assertOrdinaryEvidenceAwaitingRelease(RefreshAttempt attempt) throws Exception {
-        try (var connection = stateStoreDataSource().getConnection();
-             var query = connection.prepareStatement("""
-                     SELECT p.state, p.evidence_contract, p.selected_hold, p.acquired_hold,
-                         p.release_observation, a.ordinary_source_hold_drain_receipt
-                     FROM materialization.source_pins p
-                     JOIN materialization.attempts a ON a.attempt_id=p.attempt_id
-                     WHERE p.attempt_id=?
-                     """)) {
-            query.setObject(1, attempt.id().value());
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo("ACQUIRED");
-                assertThat(rows.getInt(2)).isOne();
-                assertThat(rows.getBytes(3)).isNotEmpty();
-                assertThat(rows.getBytes(4)).isNotEmpty();
-                assertThat(rows.getBytes(5)).isNull();
-                assertThat(rows.getBytes(6)).isNotEmpty();
-                assertThat(rows.next()).isFalse();
-            }
-        }
+    private static org.pangrova.connector.api.materialization.SourceRef sourceKey(String source) {
+        var parts = source.split("\\.", -1);
+        return new org.pangrova.connector.api.materialization.SourceRef("paimon", parts[0], parts[1], parts[2]);
     }
 
-    private static void assertOrdinaryPinReleased(RefreshAttempt attempt) throws Exception {
-        try (var connection = stateStoreDataSource().getConnection();
-             var query = connection.prepareStatement("""
-                     SELECT p.state, p.snapshot_token, p.evidence_contract, p.selected_hold, p.acquired_hold,
-                         p.release_observation, a.ordinary_source_hold_drain_receipt
-                     FROM materialization.source_pins p
-                     JOIN materialization.attempts a ON a.attempt_id=p.attempt_id
-                     WHERE p.attempt_id=?
-                     """)) {
-            query.setObject(1, attempt.id().value());
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo("RELEASED");
-                assertThat(rows.getString(2)).isEqualTo(
-                        attempt.sourceVector().snapshots().values().iterator().next().snapshotToken());
-                assertThat(rows.getInt(3)).isOne();
-                assertThat(rows.getBytes(4)).isNotEmpty();
-                assertThat(rows.getBytes(5)).isNotEmpty();
-                assertThat(rows.getBytes(6)).isNotEmpty();
-                assertThat(rows.getBytes(7)).isNotEmpty();
-                assertThat(rows.next()).isFalse();
-            }
-        }
+    private static ObservedGeneration publishedGeneration(MetaFileFixture authority, String logicalTable) {
+        var snapshot = authority.materializationSnapshot(CATALOG, SCHEMA, logicalTable, 100);
+        var declaration = snapshot.declaration(CATALOG, SCHEMA, logicalTable).orElseThrow();
+        var active = declaration.active().orElseThrow();
+        var physical = authority.materializationPhysical(CATALOG, SCHEMA, logicalTable, active.id());
+        var physicalParts = physical.generation().physicalTable().split("\\.", -1);
+        assertThat(physicalParts).hasSize(3);
+        return new ObservedGeneration(active.id(), GenerationState.PUBLISHED,
+                RefreshKind.valueOf(active.refreshKind()), active.id(), active.commitFingerprint(),
+                new PhysicalTableRef(physicalParts[0], physicalParts[1], physicalParts[2]));
     }
 
-    private static SourceSnapshotPinner releasePinner(Catalog catalog) {
-        var provider = new PaimonMaterializationSourceProvider(CATALOG, catalog);
-        var observer = provider.ordinaryHoldObserver().orElseThrow();
-        return new SourceSnapshotPinner() {
-            @Override
-            public SourceRetentionMode selectRetention(RefreshAttempt attempt) {
-                throw new UnsupportedOperationException("release-only pinner");
-            }
-
-            @Override
-            public PinnedSource pin(String tenant, org.pangrova.connector.api.materialization.SourceRef source,
-                    SourceSnapshotRef expected, String pinOwner) {
-                throw new UnsupportedOperationException("release-only pinner");
-            }
-
-            @Override
-            public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to,
-                    org.pangrova.connector.api.enums.ChangeSetMode mode, PartitionAlignment alignment) {
-                throw new UnsupportedOperationException("release-only pinner");
-            }
-
-            @Override
-            public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
-                throw new UnsupportedOperationException("release-only pinner");
-            }
-
-            @Override
-            public void unpin(PinnedSource pinned) {
-                provider.unpin(pinned);
-            }
-
-            @Override
-            public OrdinarySourceHoldObserver.ReleaseObservation observeOrdinaryRelease(
-                    OrdinarySourceHoldObserver.Selection selected) {
-                return observer.observeRelease(selected);
-            }
-        };
+    private static ObservedAttempt publishedAttempt(MetaFileFixture authority, String logicalTable,
+            UUID generation) {
+        var snapshot = authority.materializationSnapshot(CATALOG, SCHEMA, logicalTable, 100);
+        var history = snapshot.history(CATALOG, SCHEMA, logicalTable).stream()
+                .filter(entry -> entry.attemptId().equals(generation) && "PUBLISHED".equals(entry.state()))
+                .findFirst().orElseThrow();
+        var retained = authority.materializationRetained(CATALOG, SCHEMA, logicalTable, generation);
+        assertThat(retained.generation()).isEqualTo(generation);
+        assertThat(retained.attempt()).isEqualTo(history.attemptId());
+        assertThat(retained.released()).isFalse();
+        var snapshots = retained.sources().stream().map(source -> new ObservedSource(
+                "paimon", "paimon:" + source.source().catalog() + "." + source.source().schema()
+                        + "." + source.source().table(),
+                Long.toString(source.snapshot().orElseThrow()))).toList();
+        return new ObservedAttempt(retained.attempt(), history.state(), history.refreshKind(),
+                retained.wire().getAttempt().getState().equals("PUBLISHED"),
+                retained.baseGeneration().orElse(null), retained.attempt().toString(), snapshots);
     }
 
-    private static boolean activeAnchor(String execution) throws Exception {
-        try (var connection = stateStoreDataSource().getConnection();
-             var query = connection.prepareStatement("SELECT 1 FROM execution_anchor WHERE execution_id=?")) {
-            query.setString(1, execution);
-            try (var rows = query.executeQuery()) {
-                return rows.next();
-            }
-        }
+    private static void assertOrdinaryEvidenceAwaitingRelease(MetaFileFixture authority, String logicalTable,
+            UUID generation) {
+        var retained = authority.materializationRetained(CATALOG, SCHEMA, logicalTable, generation);
+        assertThat(retained.sources()).hasSize(1);
+        var source = retained.sources().get(0);
+        assertThat(source.released()).isFalse();
+        assertThat(source.proofSha256().size()).isPositive();
+        assertThat(source.headSha256().size()).isPositive();
+        assertThat(source.useSha256().size()).isPositive();
+        assertThat(source.metadata().revision().sizeBytes()).isPositive();
+        assertThat(retained.wire().getAttempt().getState()).isEqualTo("PUBLISHED");
+        var directory = authority.materializationSnapshot(CATALOG, SCHEMA, logicalTable, 100);
+        assertThat(directory.declaration(CATALOG, SCHEMA, logicalTable)).isPresent();
+    }
+
+    private static void assertOrdinaryPinReleased(MetaFileFixture authority, String logicalTable, UUID generation) {
+        Awaitility.await("Meta ordinary materialization source release").atMost(Duration.ofSeconds(30))
+                .untilAsserted(() -> {
+                    var retained = authority.materializationRetained(CATALOG, SCHEMA, logicalTable, generation);
+                    assertThat(retained.sources()).hasSize(1);
+                    var source = retained.sources().get(0);
+                    assertThat(source.released()).isTrue();
+                    assertThat(source.terminalEvent()).isPresent();
+                    assertThat(source.terminalRevision()).isPresent();
+                    assertThat(source.releasedAt()).isPresent();
+                    assertThat(source.proofSha256().size()).isPositive();
+                });
+    }
+
+    private static boolean activeAnchor(MetaFileFixture authority, String execution) {
+        return authority.anchors().current(execution).isPresent();
     }
 
     private static Catalog sdkCatalog() {

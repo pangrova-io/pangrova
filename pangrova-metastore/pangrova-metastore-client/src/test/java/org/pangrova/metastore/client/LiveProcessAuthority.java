@@ -204,6 +204,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                         new LiveRemoteRTree(client, source).observe(requests, replies);
                     }
                 }
+                case 93, 94 -> paimonIndex(command == 94);
                 case 60 -> paimon();
                 case 61 -> {
                     var name = requests.readUTF();
@@ -254,6 +255,66 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
+        }
+    }
+
+
+    private void paimonIndex(boolean retained) throws IOException {
+        var name = requests.readUTF();
+        var id = coordinatorIds.get(name);
+        var config = coordinators.get(name);
+        if (id == null || config == null) throw new IOException("Missing enrolled index observer");
+        String user = requests.readUTF(), tenant = requests.readUTF(), catalog = requests.readUTF(),
+                schema = requests.readUTF(), table = requests.readUTF(), index = requests.readUTF();
+        int generation = retained ? requests.readInt() : 0;
+        try (var client = new MetaClient(config)) {
+            var limit = Duration.ofSeconds(10);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var budget = MetaCallDeadline.start(end, limit);
+            var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, catalog, schema, table);
+            var acl = client.sourceCatalogAuthority(source).readCatalogAcl(tenant, user, Optional.of(check),
+                    OptionalLong.empty(), end, budget);
+            if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
+                    || !current.observation().authorized()
+                    || !current.observation().canAlterAllTables(catalog, schema)) {
+                throw new IOException("Index observer is not authorized for the exact table");
+            }
+            var deployment = current.observation().findCatalog(catalog)
+                    .orElseThrow(() -> new IOException("Missing original index catalog"));
+            var scope = new org.pangrova.metastore.client.IndexAuthorityClient.Scope(tenant, user,
+                    current.observation().authorizationRevision(), catalog, deployment.incarnation(),
+                    deployment.revision(), schema, table);
+            var authority = client.indexAuthority(source);
+            if (!retained) {
+                if (!(authority.read(scope, end, budget) instanceof IndexAuthorityClient.Directory directory)) {
+                    throw new IOException("Original Meta index directory is unavailable");
+                }
+                Optional<IndexPublication> publication = Optional.empty();
+                var matched = directory.rows().stream().filter(row -> row.definition().name().equals(index))
+                        .findFirst();
+                if (matched.isPresent()) {
+                    var row = matched.get();
+                    var detail = authority.read(scope,
+                            Optional.of(new IndexAuthorityClient.Generation(row.id(), row.generation())), end, budget);
+                    if (detail instanceof IndexAuthorityClient.Directory selected) publication = selected.publication();
+                }
+                IndexObservationWire.writeDirectory(replies, new IndexObservationWire.Directory(
+                        directory.tableUuid(), directory.revision(),
+                        directory.rows().stream().map(IndexObservationWire::row).toList(),
+                        publication.map(IndexObservationWire::publication)));
+            } else {
+                var selected = authority.readRetained(scope,
+                        new IndexAuthorityClient.Generation(java.util.UUID.fromString(index), generation), end, budget);
+                if (!(selected instanceof IndexAuthorityClient.RetainedGeneration original)) {
+                    throw new IOException("Original retained Meta index generation is unavailable");
+                }
+                IndexObservationWire.writeRetained(replies, new IndexObservationWire.Retained(
+                        original.tableId(), IndexObservationWire.row(original.declaration()), original.dropped(),
+                        IndexObservationWire.publication(original.original()), original.sourceProtectedThrough()));
+            }
+        } catch (Exception failure) {
+            if (failure instanceof IOException io) throw io;
+            throw new IOException("Original Meta index observation failed", failure);
         }
     }
 

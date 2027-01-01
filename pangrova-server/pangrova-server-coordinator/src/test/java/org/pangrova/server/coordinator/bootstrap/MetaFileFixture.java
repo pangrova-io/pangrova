@@ -286,6 +286,66 @@ public final class MetaFileFixture implements AutoCloseable {
             java.util.List<org.pangrova.generation.api.output.GenerationOutput> outputs,
             java.util.List<org.pangrova.generation.api.page.GenerationPageCompletion> reports) {}
 
+    /** Exact Meta materialization directory observation for the original authenticated SQL host. */
+    public org.pangrova.metastore.client.MaterializationObservationFixture.Snapshot materializationSnapshot(
+            String catalog, String schema, String table, int limit) {
+        var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+        var workflow = MetaCallDeadline.start(deadline, LIMIT);
+        return org.pangrova.metastore.client.MaterializationObservationFixture.snapshot(
+                runtime.materializationAuthority(), materializationScope(), catalog, schema, table, limit,
+                deadline, workflow);
+    }
+
+    public org.pangrova.metastore.client.MaterializationAuthorityClient.Scope materializationScope() {
+        return new org.pangrova.metastore.client.MaterializationAuthorityClient.Scope(
+                tenant, "lake-owner", authorizationRevision(), 0);
+    }
+
+    public org.pangrova.metastore.client.MaterializationAuthorityClient.Physical materializationPhysical(
+            String catalog, String schema, String table, java.util.UUID generation) {
+        var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+        var workflow = MetaCallDeadline.start(deadline, LIMIT);
+        return runtime.materializationAuthority().physical(materializationScope(),
+                new org.pangrova.metastore.client.MaterializationAuthorityClient.Name(catalog, schema, table),
+                generation, deadline, workflow);
+    }
+
+    public org.pangrova.metastore.client.MaterializationAuthorityClient.Retained materializationRetained(
+            String catalog, String schema, String table, java.util.UUID generation) {
+        var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+        var workflow = MetaCallDeadline.start(deadline, LIMIT);
+        return runtime.materializationAuthority().retained(materializationScope(),
+                new org.pangrova.metastore.client.MaterializationAuthorityClient.Name(catalog, schema, table),
+                generation, deadline, workflow);
+    }
+
+    public org.pangrova.metastore.client.MaterializationAuthorityClient.PinState materializationPinState(
+            String catalog, String schema, String table, String execution, java.util.UUID generation,
+            java.util.Optional<org.pangrova.metastore.client.MaterializationAuthorityClient.PinState> prior) {
+        var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+        var workflow = MetaCallDeadline.start(deadline, LIMIT);
+        return runtime.materializationAuthority().pinState(materializationScope(),
+                new org.pangrova.metastore.client.MaterializationAuthorityClient.Name(catalog, schema, table),
+                execution, generation, prior, deadline, workflow);
+    }
+
+    /** Original Meta generated work observation on this signed deployment. */
+    public org.pangrova.metastore.client.GeneratedWorkReader generatedWorkReader() {
+        return runtime.generatedPublication().work();
+    }
+
+    public org.pangrova.metastore.client.GenerationClient generationJobs() {
+        return runtime.generationJobs();
+    }
+
+    public org.pangrova.protocol.meta.v1.CoordinatorProcessFence generatedMaintenanceHolder() {
+        return runtime.currentProcessFence();
+    }
+
+    public long executionAuthorityEpoch() {
+        return runtime.executionAuthorityEpoch();
+    }
+
     public java.util.Optional<Publication> published(String job) {
         return new MetaGenerationJobs(this::runtime).published(tenant, job)
                 .map(row -> new Publication(row.manifest(), row.outputs(), row.reports()));

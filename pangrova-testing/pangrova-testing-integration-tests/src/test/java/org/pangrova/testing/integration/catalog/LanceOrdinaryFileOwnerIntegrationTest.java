@@ -665,12 +665,11 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 auth, baseVersion,
                 output, fingerprint, owner.getOwnerId(), owner.getOwnerIncarnation(), owner.getFencingToken(),
                 null, null, null);
-        var commitJournal = authority.ordinary().journal();
-        assertThat(commitJournal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
+        assertThat(authority.ordinary().recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
         var context = new DistributedWriteCommitContext(execution, actor.tenant(), baseVersion, output, fingerprint,
                 actor.principal(), auth, null, null);
         var reservation = original.catalog().reserve(original.task().source(), winners, context);
-        assertThat(commitJournal.tryBeginPublication(intent, owner.getFencingToken())).isFalse();
+        assertThat(authority.ordinary().publicationStarted(intent)).isFalse();
         var replay = original.catalog().reserve(original.task().source(), winners, context);
         assertThat(replay.fingerprint()).isEqualTo(reservation.fingerprint());
         var elected = original.files().reopenOrdinaryPublication(reservation);

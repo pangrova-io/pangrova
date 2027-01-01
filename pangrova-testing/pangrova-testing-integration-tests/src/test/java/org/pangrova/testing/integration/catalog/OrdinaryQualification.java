@@ -5,7 +5,8 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.protocol.catalog.LanceOrdinaryAcknowledgement;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -19,5 +20,6 @@ interface OrdinaryQualification {
     void enroll(org.pangrova.coordination.api.membership.WorkerRegistrationIdentity worker);
     void replaceWorker(org.pangrova.coordination.api.membership.WorkerRegistrationIdentity previous);
     void joined(TaskRequest task);
-    WriteCommitJournal journal();
+    WriteCommitState recordIntent(WriteCommitEntry entry);
+    boolean publicationStarted(WriteCommitEntry entry);
 }
