@@ -153,13 +153,30 @@ writer work and let all in-flight operations settle before requesting the
 refresh. Keep both currently authorized commitments in the change record.
 MetaServer rechecks the old policy, global custody and active work at commit.
 
+First read the two commitments together. Provide a strict JSON object containing
+only `version` (1), `deadline` (absolute UTC with at most microsecond precision),
+`administratorCertificateSha256` (the enrolled local leaf) and
+`expectedPolicySha256` (the installed policy commitment).
+
+```sh
+java -cp "$COORDINATOR_CLASSPATH" org.pangrova.server.coordinator.bootstrap.NativeFreshQualificationMain \
+  --config "$ABSOLUTE_ADMIN_YAML" --native-refresh-observation "$ABSOLUTE_OBSERVATION_JSON"
+```
+
+Keep the returned JSON pair together. This read grants no authority and creates
+no operation. If the policy or custody changes before submission, review the
+new state before preparing another request. If submission was attempted and its
+outcome is unknown, use only the original request with `RESOLVE_REFRESH`.
+
+Submit the replacement with the observed commitments.
+
 ```sh
 java -cp "$COORDINATOR_CLASSPATH" org.pangrova.server.coordinator.bootstrap.NativeFreshQualificationMain \
   --config "$ABSOLUTE_ADMIN_YAML" --native-refresh-request "$ABSOLUTE_REFRESH_JSON"
 ```
 
 The refresh file uses the same strict JSON and signed-file limits. Supply only
-the following fields. Do not combine the two request flags or supply observer
+the following fields. Do not combine request or observation flags or supply observer
 arguments.
 
 | Field | Value |

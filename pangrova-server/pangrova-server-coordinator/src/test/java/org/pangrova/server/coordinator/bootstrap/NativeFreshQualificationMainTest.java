@@ -142,6 +142,27 @@ class NativeFreshQualificationMainTest {
     }
 
     @Test
+    void custodyObservationRejectsMutationsAndAmbiguousPolicies() throws IOException {
+        var file = dir.resolve("observation.json");
+        var request = """
+                {"version":1,"deadline":"2030-01-01T00:00:00Z",
+                 "administratorCertificateSha256":"%s","expectedPolicySha256":"%s"}
+                """.formatted(h('a'), h('b'));
+        assertEquals(h('b'), NativeFreshQualificationMain.readObservation(
+                Files.writeString(file, request)).expectedPolicySha256());
+        assertThrows(IOException.class, () -> NativeFreshQualificationMain.readRenewal(file));
+        for (var invalid : new String[] {
+                request.replace(h('b'), h('0')),
+                request.replace("00Z", "00.000000001Z"),
+                request.replace("{", "{\"step\":\"REFRESH\","),
+                request.replace("{", "{\"expectedPolicySha256\":\"" + h('c') + "\",")
+        }) {
+            Files.writeString(file, invalid);
+            assertThrows(IOException.class, () -> NativeFreshQualificationMain.readObservation(file));
+        }
+    }
+
+    @Test
     void signedArtifactMustMatchTheActualExactVersionAndPhysicalOriginal() throws IOException {
         var file = Files.writeString(dir.resolve("original.bin"), "original");
         var artifact =

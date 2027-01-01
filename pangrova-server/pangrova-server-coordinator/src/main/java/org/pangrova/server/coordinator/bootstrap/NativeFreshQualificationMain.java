@@ -98,6 +98,22 @@ public final class NativeFreshQualificationMain {
         }
     }
 
+    /** Only an observation of the existing policy. No candidate, signature or write operation. */
+    record RenewalObservation(
+            int version, String deadline, String administratorCertificateSha256, String expectedPolicySha256) {
+        RenewalObservation {
+            if (version != 1 || !Request.digest(administratorCertificateSha256)
+                    || !Request.digest(expectedPolicySha256)
+                    || Instant.parse(deadline).getNano() % 1000 != 0) {
+                throw badInput();
+            }
+        }
+    }
+
+    static RenewalObservation readObservation(Path path) throws IOException {
+        return strict(path, RenewalObservation.class);
+    }
+
     enum RenewalStep {
         REFRESH,
         RESOLVE_REFRESH
@@ -186,6 +202,12 @@ public final class NativeFreshQualificationMain {
                 .orElseThrow(NativeFreshQualificationMain::badInput);
         var fresh = VerifiedRoleDeployment.argument(args, "--native-fresh-request");
         var renewal = VerifiedRoleDeployment.argument(args, "--native-refresh-request");
+        var observation = VerifiedRoleDeployment.argument(args, "--native-refresh-observation");
+        if (observation.isPresent()) {
+            if (fresh.isPresent() || renewal.isPresent() || args.length != 4) throw badInput();
+            observeRenewal(args, readObservation(observation.orElseThrow()));
+            return;
+        }
         if (fresh.isPresent() == renewal.isPresent()) throw badInput();
         if (renewal.isPresent()) {
             if (args.length != 4) throw badInput();
@@ -270,6 +292,23 @@ public final class NativeFreshQualificationMain {
                         "Qualification operation was not confirmed. Keep its original identity; do"
                             + " not start a replacement.");
             System.out.println(request.step() + " revision=" + k.receipt().getAppliedRevision());
+        }
+    }
+
+    private static void observeRenewal(String[] args, RenewalObservation request) throws Exception {
+        var end = Instant.parse(request.deadline());
+        var flow = MetaCallDeadline.start(end, Duration.ofMinutes(5));
+        var config = ServerConfigurationLoader.load(args, "coordinator.yml");
+        try (var opened = new MetaClientDeployment(MetaDeploymentSettings.from(config))) {
+            opened.client().requireLocalLeafSha256(request.administratorCertificateSha256());
+            var client = opened.rootScope()
+                    .resolve(ByteString.copyFromUtf8("system/security-source-publication/v1"), end)
+                    .sourcePublicationAuthority();
+            var custody = client.readNativeRenewal(request.expectedPolicySha256(), end, flow);
+            flow.requireLive();
+            System.out.println(JsonMapperFactory.create().writeValueAsString(Map.of(
+                    "expectedPolicySha256", request.expectedPolicySha256(),
+                    "expectedGlobalCustodySha256", custody)));
         }
     }
 
