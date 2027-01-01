@@ -128,6 +128,11 @@ pub(super) fn planning(s:&mut Selected<'_, '_>,q:&Query,owner:&Owner,lookup:Sele
     if lookup.revision.is_some() && policy.is_some() { return Ok(None); }
     let head = lookup.current.head.clone();
     if !owner.valid() || q.scalar.as_ref()!=Some(owner) {return Ok(None);}
+    if owner.partition_closure && (lookup.revision.is_some() || policy.is_some()
+        || !head.source.dataset_uri.starts_with("s3://"))
+    {
+        return Ok(None);
+    }
     let Some(admitted)=s.admission(owner.query.as_bytes())? else{return Ok(None);};
     if admitted.owner.tenant!=q.table.tenant || admitted.owner.principal!=q.principal || admitted.expires_at<=now
         || !matches!(admitted.origin,meta_protocol::source::query::QueryOrigin::Session{..}|meta_protocol::source::query::QueryOrigin::Ordinary)
@@ -160,7 +165,28 @@ pub(super) fn planning(s:&mut Selected<'_, '_>,q:&Query,owner:&Owner,lookup:Sele
             if !lookup.may_read(s,&q.principal,q.authorization_revision,owner)? {return Ok(None);}
             let Some(pinned)=committed(s,&head,&decl,owner.version)? else{return Ok(None);};
             let pin=lookup.pin(owner,&q.principal,q.authorization_revision,&decl,&pinned,None)?;
-            (Decision::Ordinary(pin),pinned)
+            let decision = if owner.partition_closure {
+                use super::super::compaction::lance::membership;
+                // Keep the complete roster inside the pinned view. Only the independent
+                // Worker task may obtain the actual DATA object revisions.
+                let Some(mut files) = lance_ordinary_slot::accepted_scalar_members(s, &ScalarCut(&pinned))?
+                else { return Ok(None); };
+                if s.exhausted || files.is_empty() && pinned.rows != 0 || files.len() > 256 {
+                    return Ok(None);
+                }
+                files.sort_unstable_by(|a, b| a.object_key.cmp(&b.object_key));
+                if files.windows(2).any(|pair| pair[0].object_key == pair[1].object_key) {
+                    return Ok(None);
+                }
+                Decision::PartitionClosure {
+                    pin,
+                    members: files.len() as u64,
+                    digest: membership::digest(&pinned.source, &files)?,
+                }
+            } else {
+                Decision::Ordinary(pin)
+            };
+            (decision, pinned)
         }
     };
     if s.exhausted{return Ok(None);}
@@ -187,7 +213,7 @@ pub(in crate::source) fn worker(s:&mut Selected<'_, '_>, task:&meta_protocol::so
     let Slot::Document(decl)=*row else{return Ok(None);};let physical=Slot::Physical(current.source.clone());
     if lookup.logical_head(current).source!=*src || current.source!=decl.source || cat.require_lance_source(t,&src.deployment_incarnation,src.deployment_revision,&src.dataset_uri).is_err()
         || s.source(physical.key(s.generation).map_err(err)?)?!=Some(SourceCell::LanceDeclaration(Box::new(physical))) {return Ok(None);}
-    let q=Owner{query:owner.execution_id.clone(),accepted,version:task.version};
+    let q=Owner{query:owner.execution_id.clone(),accepted,version:task.version,partition_closure:false};
     if !lookup.may_read(s,principal,task.revision,&q)? {return Ok(None);}
     if task.indexed() {
         let Some(evidence) = indexed(s, &q, principal, task.revision, &lookup, &decl)?

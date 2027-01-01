@@ -240,7 +240,11 @@ fn selection(
     }
     let scalar=request.ordinary_scalar_selection.as_ref().map(|input| {
         let accepted=input.original_acceptance_sha256.as_slice().try_into().map_err(|_|invalid("Invalid scalar SQL acceptance"))?;
-        let owner=meta_protocol::source::lance::scalar_read::Owner{query:input.query_id.clone(),accepted,version:input.source_version};
+        let owner=meta_protocol::source::lance::scalar_read::Owner{query:input.query_id.clone(),accepted,version:input.source_version,
+            partition_closure:input.partition_closure};
+        if input.partition_closure && (input.source_version == 0 || input.worker_preplan.is_some()) {
+            return Err(invalid("Partition closure requires an explicit version and no Worker preplan"));
+        }
         if !owner.valid() || schema_only || maintenance.is_some() || request.protected_selection.is_some() || request.dataset_original.is_some()
             || request.original_blob_reader.is_some() || request.original_append.is_some() || request.original_blob_custody_counts
             || audit.is_some() || request.original_version!=0 || !request.original_fingerprint.is_empty() {
@@ -452,6 +456,7 @@ fn worker_preplan(request: &wire::ReadLanceDeclarationRequest)
     use meta_protocol::worker::{WorkerFence,WorkerIdentity};
     let (version,fence,pin,command,signature,mode)=match (&request.ordinary_scalar_selection,&request.protected_selection,&request.quality_selection){
         (Some(v),None,None)=>{let Some(p)=&v.worker_preplan else{return Ok(None);};
+            if v.partition_closure { return Err(invalid("Worker preplan cannot request partition closure")); }
             (v.source_version,&p.selected_worker,&p.original_scalar_pin,&p.unsigned_command_sha256,&p.coordinator_approval,1)}
         (None,Some(v),None)=>{let Some(p)=&v.worker_preplan else{return Ok(None);};
             (v.source_version,&p.selected_worker,&p.original_policy_pin,&p.unsigned_command_sha256,&p.coordinator_approval,0)}
@@ -597,12 +602,34 @@ pub(super) async fn read(
             (None,None)=>Vec::new(),
             _=>return Err(ReadFailure::Unavailable),
         };
+        let closure_version = request.ordinary_scalar_selection.as_ref()
+            .filter(|selection| selection.partition_closure).map(|selection| selection.source_version);
+        if closure_version.is_some() != matches!(&v.value.scalar, Some(Decision::PartitionClosure { .. })) {
+            return Err(ReadFailure::Unavailable);
+        }
         let ordinary_scalar_plan=match v.value.scalar {
+            Some(Decision::PartitionClosure { pin, members, digest }) => {
+                let head = &v.value.head;
+                if closure_version != Some(head.version) || head.version == 0 || v.value.name_revision.is_some()
+                    || !head.source.dataset_uri.starts_with("s3://") || head.ordinary.is_none() || head.accepted.is_some()
+                    || pin.len() > 8192 || !pin.starts_with(b"LSP1") || !v.value.data.is_empty()
+                    || v.value.protected_policy.is_some() || members > 256 || (members == 0 && head.rows != 0)
+                    || digest == [0; 32]
+                {
+                    return Err(ReadFailure::Unavailable);
+                }
+                Some(wire::LanceScalarPlanningEvidence {
+                    decision: Some(ResultKind::OrdinaryPin(pin)),
+                    partition_closure: Some(wire::LanceOrdinaryPartitionClosure {
+                        members, membership_sha256: digest.to_vec(),
+                    }),
+                })
+            }
             Some(Decision::Protected(hash))=>{
                 if hash==[0;32] || !v.value.data.is_empty() || v.value.protected_policy.is_some() {return Err(ReadFailure::Unavailable);}
                 let result=wire::LanceDeclarationObservation{selection:Some(request),applied:Some(wire_log(v.applied)),
                     observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
-                    ordinary_scalar_plan:Some(wire::LanceScalarPlanningEvidence{decision:Some(ResultKind::ProtectedPolicyRequired(hash.to_vec()))}),
+                    ordinary_scalar_plan:Some(wire::LanceScalarPlanningEvidence{partition_closure:None,decision:Some(ResultKind::ProtectedPolicyRequired(hash.to_vec()))}),
                     ..Default::default()};
                 v.publication.check(service.clock.as_ref())?;return Ok(R::Observation(result));
             }
@@ -610,14 +637,14 @@ pub(super) async fn read(
                 if pin.len()>8192 || !pin.starts_with(b"LSP1") || !v.value.data.is_empty()
                     || v.value.head.ordinary.is_none() || v.value.head.accepted.is_some() || v.value.protected_policy.is_some() {
                     return Err(ReadFailure::Unavailable);}
-                Some(wire::LanceScalarPlanningEvidence{decision:Some(ResultKind::OrdinaryPin(pin))})
+                Some(wire::LanceScalarPlanningEvidence{partition_closure:None,decision:Some(ResultKind::OrdinaryPin(pin))})
             }
             Some(Decision::Indexed(pin))=>{
                 if pin.len()>8192 || !pin.starts_with(b"LBP1") || !(2..=264).contains(&v.value.data.len())
                     || !v.value.head.source.dataset_uri.starts_with("oss://") || v.value.head.rows==0
                     || v.value.head.ordinary.is_none() || v.value.head.accepted.is_some() || v.value.protected_policy.is_some() {
                     return Err(ReadFailure::Unavailable);}
-                Some(wire::LanceScalarPlanningEvidence{decision:Some(ResultKind::OrdinaryPin(pin))})
+                Some(wire::LanceScalarPlanningEvidence{partition_closure:None,decision:Some(ResultKind::OrdinaryPin(pin))})
             }
             None=>None
         };

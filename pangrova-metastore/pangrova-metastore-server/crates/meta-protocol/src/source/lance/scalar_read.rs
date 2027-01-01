@@ -7,14 +7,26 @@ mod tests;
 
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Owner { pub query:String, pub accepted:Hash, pub version:u64 }
+pub struct Owner {
+    pub query: String,
+    pub accepted: Hash,
+    pub version: u64,
+    /// Exact S3 manifest discovery only. This does not authorize a Worker task.
+    pub partition_closure: bool,
+}
 impl Owner {
     pub fn valid(&self)->bool {
         crate::state::execution_owner_scope(&self.query).is_ok() && self.accepted!=[0;32]
             && self.version<=i64::MAX as u64
+            && (!self.partition_closure || (1..=256).contains(&self.version))
     }
 }
-pub enum Decision { Ordinary(Vec<u8>), Protected(Hash), Indexed(Vec<u8>) }
+pub enum Decision {
+    Ordinary(Vec<u8>),
+    Protected(Hash),
+    Indexed(Vec<u8>),
+    PartitionClosure { pin: Vec<u8>, members: u64, digest: Hash },
+}
 
 /// The observer's one published B-tree segment and its complete native membership.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +78,7 @@ pub fn pin(q:&Owner, principal:&str, revision:u64, decl:&Declaration, h:&SourceH
 pub fn selection(q:&Owner, principal:&str, revision:u64, decl:&Declaration, h:&SourceHead,
         index: Option<&Index>)->Result<Vec<u8>,CodecError> {
     let root=h.ordinary.as_ref().ok_or(CodecError::Inconsistent)?;
-    if !q.valid() || principal.is_empty() || revision==0 || revision>i64::MAX as u64
+    if !q.valid() || q.partition_closure && index.is_some() || principal.is_empty() || revision==0 || revision>i64::MAX as u64
         || (q.version!=0 && q.version!=h.version) || h.version==0 || h.version.checked_add(1)!=Some(h.head_revision)
         || h.accepted.is_some() || decl.source!=h.source || decl.schema_sha256!=h.schema_sha256
         || !h.source.dataset_uri.starts_with(if index.is_some() { "oss://" } else { "s3://" })

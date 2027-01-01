@@ -14,7 +14,6 @@ import org.pangrova.metastore.client.LanceDeclarationClient;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.metastore.client.LanceScalarRead;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
-import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.LanceServingSnapshots;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
@@ -71,16 +70,16 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
         this.dispatches = dispatches;
     }
 
-    private record OrdinarySelection(LanceDeclarationClient.Name name, LanceScalarRead.Ordinary original,
-                                     SourceSnapshot snapshot) {}
+    private record OrdinarySelection(SourceSnapshot snapshot,
+                                     Optional<LanceDeclarationClient.PartitionClosure> closure) {}
 
     @Override
     public SourceSnapshot ordinarySnapshot(ConnectorSession session, SourceTableKey key, long version) {
-        return names.authorized(session, cut -> ordinary(cut, session, key, version).snapshot());
+        return names.authorized(session, cut -> ordinary(cut, session, key, version, false).snapshot());
     }
 
     private OrdinarySelection ordinary(MetaLanceServingNames.Cut cut, ConnectorSession session,
-            SourceTableKey key, long version) {
+            SourceTableKey key, long version, boolean requireClosure) {
         var table = key.table();
         var access = cut.access();
         if (version < 0 || !cut.tenant().equals(key.tenant())
@@ -93,8 +92,12 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
         if (admission.revision() != access.revision()) throw denied();
         var name = new LanceDeclarationClient.Name(cut.tenant(), cut.principal(), access.revision(),
                 descriptor.name(), descriptor.incarnationId(), descriptor.revision(), table.schema(), table.table());
-        var choice = runtime.sourcePublicationAuthority().lanceDeclarations().scalarPlanning(
-                runtime.sourceActor(deadline), name, query, admission.acceptance(), version, deadline, access.workflow());
+        var client = runtime.sourcePublicationAuthority().lanceDeclarations();
+        var closure = requireClosure ? Optional.of(client.partitionClosure(call.actor(), name, query,
+                admission.acceptance(), version, deadline, access.workflow()))
+                : Optional.<LanceDeclarationClient.PartitionClosure>empty();
+        LanceScalarRead.Decision choice = closure.isPresent() ? closure.get().original()
+                : client.scalarPlanning(call.actor(), name, query, admission.acceptance(), version, deadline, access.workflow());
         if (!(choice instanceof LanceScalarRead.Ordinary original) || original.nameBinding().isPresent()
                 || original.btree().isPresent() || original.version() <= 0
                 || version != 0 && version != original.version()) throw denied();
@@ -107,7 +110,7 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
         var selected = MetaLanceCreation.installed(plugins,
                 format -> format.project(descriptor.name(), initial, original.version(), original.rows()));
         if (selected.revision() != original.headRevision()) throw denied();
-        return new OrdinarySelection(name, original, new SourceSnapshot(selected, reference));
+        return new OrdinarySelection(new SourceSnapshot(selected, reference), closure);
     }
 
     static AcceptedSourceSnapshot ordinaryReference(CatalogDescriptor descriptor, LanceScalarRead.Ordinary original) {
@@ -130,27 +133,13 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
     public AcceptedSourceClosure ordinaryClosure(ConnectorSession session, SourceTableKey key,
             AcceptedSourceSnapshot snapshot) {
         return names.authorized(session, cut -> {
-            var selected = ordinary(cut, session, key, snapshot.version());
+            var selected = ordinary(cut, session, key, snapshot.version(), true);
             var catalog = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
             if (!SourceSnapshotCodec.encode(snapshot, catalog).equals(
                     SourceSnapshotCodec.encode(selected.snapshot().reference(), catalog))) throw denied();
-            var original = selected.original();
-            var source = original.source();
-            var expected = new LanceDeclarationClient.Observed(source.generation(), original.headRevision(),
-                    original.version(), original.rows(), ByteString.copyFrom(snapshot.schemaSha256()),
-                    original.document(), original.uuid(), source.tableId(), source.datasetUri(),
-                    source.exactStorageScopeSha256(), Sha256Digests.sha256Hex(selected.snapshot().table().payload()),
-                    Optional.of(new LanceDeclarationClient.Parent(original.fingerprint(), original.manifest())));
-            var access = cut.access();
-            var members = runtime.sourcePublicationAuthority().lanceDeclarations().originalMembers(
-                    runtime.sourceActor(access.deadline()), selected.name(), expected, access.deadline(), access.workflow());
-            if (!members.indexes().isEmpty()) throw denied();
-            var scope = new CatalogObjectMembership.Scope(expected.storageScope(), expected.uri());
-            var required = members.data().stream().map(member ->
-                    new CatalogObjectMembership.Required(member.uri(), member.revision().sizeBytes()));
-            var checked = CatalogObjectMembership.verifyExact(scope, required.iterator(), members.data().iterator());
-            return new AcceptedSourceClosure(SourceRetentionIdentity.from(snapshot), original.manifest(),
-                    checked.objectCount(scope), checked.digest(scope));
+            var proof = selected.closure().orElseThrow();
+            return new AcceptedSourceClosure(SourceRetentionIdentity.from(snapshot), proof.original().manifest(),
+                    proof.members(), proof.digest());
         });
     }
 

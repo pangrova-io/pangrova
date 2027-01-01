@@ -208,14 +208,46 @@ public final class LanceDeclarationClient {
         return value;
     }
 
+    /** The declaration, ordinary SQL pin and aggregate DATA seal share one authorized read cut. */
+    public record PartitionClosure(LanceScalarRead.Ordinary original, long members, String digest) {
+        public PartitionClosure {
+            if (original == null || original.version() <= 0 || original.rows() < 0
+                    || original.btree().isPresent() || original.nameBinding().isPresent()
+                    || !original.source().datasetUri().startsWith("s3://")
+                    || members < 0 || members > MAX_MEMBERS || members == 0 && original.rows() != 0) {
+                throw invalid(ERROR);
+            }
+            digestBytes(digest);
+        }
+    }
+
+    public PartitionClosure partitionClosure(SourceCoordinatorActor actor, Name name, String query,
+            String acceptance, long version, Instant deadline, MetaCallDeadline workflow) {
+        var request = scalarRequest(actor, name, query, acceptance, version, deadline, true);
+        var row = readScalar(request, deadline, workflow);
+        if (!(scalarDecision(name, request, row) instanceof LanceScalarRead.Ordinary original)) {
+            throw invalid(ERROR);
+        }
+        var closure = row.getOrdinaryScalarPlan().getPartitionClosure();
+        return new PartitionClosure(original, closure.getMembers(), digest(closure.getMembershipSha256()));
+    }
+
     public LanceScalarRead.Decision scalarPlanning(SourceCoordinatorActor actor, Name name, String queryId,
             String acceptance, long version, Instant deadline, MetaCallDeadline workflow) {
-        if(queryId==null || queryId.isBlank() || queryId.length()>128 || version<0)throw invalid(ERROR);
-        var source=request(actor,name,deadline).setOrdinaryScalarSelection(
-                org.pangrova.protocol.meta.v1.LanceScalarPlanSelection.newBuilder().setQueryId(queryId)
-                        .setOriginalAcceptanceSha256(ByteString.copyFrom(digestBytes(acceptance))).setSourceVersion(version)).build();
-        return scalarObservation(name,source,deadline,workflow);
+        var source = scalarRequest(actor, name, queryId, acceptance, version, deadline, false);
+        return scalarObservation(name, source, deadline, workflow);
     }
+
+    private ReadLanceDeclarationRequest scalarRequest(SourceCoordinatorActor actor, Name name, String queryId,
+            String acceptance, long version, Instant deadline, boolean closure) {
+        if (queryId == null || queryId.isBlank() || queryId.length() > MAX_EXECUTION
+                || version < 0 || closure && version == 0) throw invalid(ERROR);
+        return request(actor, name, deadline).setOrdinaryScalarSelection(
+                org.pangrova.protocol.meta.v1.LanceScalarPlanSelection.newBuilder().setQueryId(queryId)
+                        .setOriginalAcceptanceSha256(ByteString.copyFrom(digestBytes(acceptance)))
+                        .setSourceVersion(version).setPartitionClosure(closure)).build();
+    }
+
     public ReadLanceDeclarationRequest scalarPreplanRequest(SourceCoordinatorActor actor,Name name,String query,
             String accepted,LanceScalarRead.Ordinary selected,Instant deadline) {
         return request(actor,name,deadline).setTableUuid(id(selected.uuid())).setPhysicalId(selected.source().tableId())
@@ -223,8 +255,16 @@ public final class LanceDeclarationClient {
                     .newBuilder().setQueryId(query).setOriginalAcceptanceSha256(ByteString.copyFrom(digestBytes(accepted)))
                     .setSourceVersion(selected.version())).build();
     }
-    LanceScalarRead.Decision scalarObservation(Name name,ReadLanceDeclarationRequest source,Instant deadline,MetaCallDeadline workflow) {
-        var queryId=source.getOrdinaryScalarSelection().getQueryId();var version=source.getOrdinaryScalarSelection().getSourceVersion();
+    LanceScalarRead.Decision scalarObservation(Name name, ReadLanceDeclarationRequest source,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (!source.hasOrdinaryScalarSelection() || source.getOrdinaryScalarSelection().getPartitionClosure()) {
+            throw invalid(ERROR);
+        }
+        return scalarDecision(name, source, readScalar(source, deadline, workflow));
+    }
+
+    private LanceDeclarationObservation readScalar(ReadLanceDeclarationRequest source, Instant deadline,
+            MetaCallDeadline workflow) {
         var method=MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),ReadLanceDeclarationResponse.parser(),MAX_FRAME);
         workflow.limit(deadline);var result=MetaClient.unary(channel,method,source,MAX_FRAME,workflow);
         if(!result.hasObservation())throw invalid("No original Lance SQL planning decision");
@@ -235,6 +275,22 @@ public final class LanceDeclarationClient {
                 || row.hasBlobHead() || row.hasMaintenance() || row.getDataFilesCount()>MAX_MEMBERS+MAX_BTREE_MEMBERS)throw invalid(ERROR);
         var observed=ReadObservationChecks.requireReadCut(route,row.getSelection().getRoute(),row.getApplied(),row.getObservedAt(),deadline);
         workflow.limit(ReadObservationChecks.requireExpiry(observed,row.getObservationExpiresAt(),deadline,ERROR));
+        var choice = row.getOrdinaryScalarPlan();
+        boolean closure = source.getOrdinaryScalarSelection().getPartitionClosure();
+        if (closure != choice.hasPartitionClosure() || !choice.getUnknownFields().asMap().isEmpty()
+                || !row.getOriginalOssBtreeDataSha256().isEmpty() || !row.getOriginalQualityPinSha256().isEmpty()
+                || row.hasCompactionMembers()) throw invalid(ERROR);
+        if (closure && (!choice.hasOrdinaryPin() || row.hasNameBinding() || row.getDataFilesCount() != 0
+                || !row.getDatasetUri().startsWith("s3://") || !row.getUnknownFields().asMap().isEmpty()
+                || !row.getManifest().getUnknownFields().asMap().isEmpty()
+                || !choice.getPartitionClosure().getUnknownFields().asMap().isEmpty())) throw invalid(ERROR);
+        return row;
+    }
+
+    private static LanceScalarRead.Decision scalarDecision(Name name, ReadLanceDeclarationRequest source,
+            LanceDeclarationObservation row) {
+        var queryId = source.getOrdinaryScalarSelection().getQueryId();
+        var version = source.getOrdinaryScalarSelection().getSourceVersion();
         var choice=row.getOrdinaryScalarPlan();
         if(choice.hasProtectedPolicyRequired()){
             var hidden=row.toBuilder().clearSelection().clearApplied().clearObservedAt().clearObservationExpiresAt().clearOrdinaryScalarPlan().build();

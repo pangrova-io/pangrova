@@ -6184,6 +6184,7 @@ file {
     field { name: "original_acceptance_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalAcceptanceSha256" }
     field { name: "source_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sourceVersion" }
     field { name: "worker_preplan" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceScalarPreplanWorker" json_name: "workerPreplan" }
+    field { name: "partition_closure" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "partitionClosure" }
   }
   message_type {
     name: "LanceScalarPreplanWorker"
@@ -6196,7 +6197,13 @@ file {
     name: "LanceScalarPlanningEvidence"
     field { name: "ordinary_pin" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryPin" }
     field { name: "protected_policy_required" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "protectedPolicyRequired" }
+    field { name: "partition_closure" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceOrdinaryPartitionClosure" json_name: "partitionClosure" }
     oneof_decl { name: "decision" }
+  }
+  message_type {
+    name: "LanceOrdinaryPartitionClosure"
+    field { name: "members" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "members" }
+    field { name: "membership_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "membershipSha256" }
   }
   message_type {
     name: "LanceBlobVersionAuditQuery"

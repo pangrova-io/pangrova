@@ -3393,6 +3393,8 @@ message LanceScalarPlanSelection {
   // Zero selects the current positive committed Raft version; never provider latest.
   uint64 source_version = 3;
   LanceScalarPreplanWorker worker_preplan = 4;
+  // Explicit positive S3 version only. Never combined with a Worker DATA request.
+  bool partition_closure = 5;
 }
 message LanceScalarPreplanWorker {
   WorkerProcessFence selected_worker = 1;
@@ -3405,6 +3407,12 @@ message LanceScalarPlanningEvidence {
     bytes ordinary_pin = 1; // Exact accepted query, live auth, deploy, journal and original manifest.
     bytes protected_policy_required = 2; // Real installed policy digest; no object metadata is returned.
   }
+  // Returned only alongside the same-cut ordinary pin when explicitly requested.
+  LanceOrdinaryPartitionClosure partition_closure = 3;
+}
+message LanceOrdinaryPartitionClosure {
+  uint64 members = 1;
+  bytes membership_sha256 = 2; // Canonical catalog object membership, never the object list.
 }
 message LanceBlobVersionAuditQuery {
   uint64 expected_head_version = 1;

@@ -59,7 +59,7 @@ fn indexed_pin_requires_original_version_member_revisions_and_observed_field() {
             manifest: manifest.clone(),
         })),
     };
-    let mut q = Owner { query: "read".into(), accepted: [2; 32], version: 0 };
+    let mut q = Owner { query: "read".into(), accepted: [2; 32], version: 0, partition_closure: false };
     let mut files = [object(&s, "data/one.lance"), object(&s, "_indices/segment/tree.lance")];
     let idx = Index::new(&s, &files, 7, 1).unwrap();
     let raw = selection(&q, "alice", 6, &d, &head, Some(&idx)).unwrap();
@@ -70,6 +70,9 @@ fn indexed_pin_requires_original_version_member_revisions_and_observed_field() {
     assert!(selection(&q, "alice", 6, &d, &head, Some(&idx)).is_err());
     q.version = 2;
     assert_eq!(selection(&q, "alice", 6, &d, &head, Some(&idx)).unwrap(), raw);
+    let closure = Owner { partition_closure: true, ..q.clone() };
+    assert!(closure.valid());
+    assert!(selection(&closure, "alice", 6, &d, &head, Some(&idx)).is_err());
     let different = Index::new(&s, &files, 0, 1).unwrap();
     assert_ne!(selection(&q, "alice", 6, &d, &head, Some(&different)).unwrap(), raw);
 
@@ -113,4 +116,19 @@ fn only_one_complete_segment_in_the_same_scope_is_eligible() {
     assert!(Index::new(&s, &files, 0, 1).is_none());
     files.swap(0, 1);
     assert!(Index::new(&s, &files[..2], 0, 1).is_none());
+}
+
+#[test]
+fn partition_closure_requires_an_explicit_supported_snapshot() {
+    let mut q = Owner { query: "read".into(), accepted: [2; 32], version: 0, partition_closure: true };
+    assert!(!q.valid());
+    q.version = 1;
+    assert!(q.valid());
+    q.version = 256;
+    assert!(q.valid());
+    q.version = 257;
+    assert!(!q.valid());
+    q.partition_closure = false;
+    q.version = 0;
+    assert!(q.valid());
 }
