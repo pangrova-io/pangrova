@@ -174,6 +174,7 @@ fn signed_oss_btree_publication_and_read_require_original_roles_inventory_and_di
         schema: [22; 32],
     };
     crate::source::lance::official_btree::schema::tests::sdk_contract(&row);
+    issuance_chain(&row);
     let mut raw = Vec::new();
     row.append(&mut raw).unwrap();
     let mut cur = Cursor::new(&raw);
@@ -238,4 +239,74 @@ fn signed_oss_btree_publication_and_read_require_original_roles_inventory_and_di
     wrong.signature[3] ^= 1;
     assert!(check(Role::SelectedRead, &wrong, &reader, published).is_err());
     assert!(producer.append(&mut Vec::new()).is_err()); // Not a generic Native/source-frame role.
+}
+
+/// Codec and ordering only. The SDK transcript and original object checks are
+/// required separately before a structurally linked ledger can be applied.
+fn issuance_chain(row: &crate::source::lance::official_btree::claim::Original) {
+    use crate::source::{
+        lance::official_btree::claim::{Command, Ledger},
+        publication::{SourceCell, MAX_SOURCE_CELL_BYTES},
+    };
+    use crate::storage::{Cursor, PersistedLogId};
+    let at = |index| PersistedLogId { index, ..row.at };
+    let decode = |tag: u8, revision: u64, receipt: [u8; 32], body: &[u8]| {
+        let mut raw = vec![tag];
+        crate::command::framed(&mut raw, &row.intent.source.canonical().unwrap()).unwrap();
+        raw.extend(revision.to_be_bytes());
+        raw.extend(receipt);
+        raw.extend(body);
+        let mut c = Cursor::new(&raw);
+        let action = Command::read(&mut c)?;
+        c.finish()?;
+        let mut encoded = vec![];
+        action.append(&mut encoded)?;
+        assert_eq!(encoded, raw);
+        Ok::<_, crate::storage::CodecError>(action)
+    };
+    let q = row.digest().unwrap();
+    let mut ledger = Ledger::new(row.clone());
+    let scan = decode(4, 5, q, &[0, 0, 0, 1, 9]).unwrap();
+    let substitute = decode(4, 5, q, &[0, 0, 0, 1, 8]).unwrap();
+    assert!(scan.dispatches());
+    assert_eq!(
+        scan.operation_id().unwrap(),
+        substitute.operation_id().unwrap()
+    );
+    assert_ne!(scan.digest().unwrap(), substitute.digest().unwrap());
+    assert!(decode(4, 5, q, &(16_385u32).to_be_bytes()).is_err());
+    assert!(ledger
+        .issue(
+            &decode(4, 5, [7; 32], &[0, 0, 0, 1, 9]).unwrap(),
+            at(6),
+            2,
+            8000
+        )
+        .is_err());
+    let issued = ledger.issue(&scan, at(6), 2, 8000).unwrap();
+    assert!(!ledger.next(&scan));
+    assert!(ledger.contains(&scan));
+    assert!(!ledger.contains(&substitute));
+    let mut body = vec![71; 32];
+    body.extend(6u64.to_be_bytes());
+    body.extend(issued);
+    body.extend(65536u32.to_be_bytes());
+    body.extend([1u8; 65536]);
+    body.extend([0, 0, 0, 1, 5]);
+    let build = decode(2, 5, q, &body).unwrap();
+    assert!(ledger.issue(&build, at(6), 2, 8000).is_err());
+    assert!(ledger.issue(&build, at(7), 3, 8000).is_err());
+    assert!(ledger.issue(&build, at(7), 2, 8001).is_err());
+    let ack = ledger.issue(&build, at(7), 2, 8000).unwrap();
+    assert!(!ledger.next(&decode(9, 7, ack, &[]).unwrap()));
+    let mut raw = SourceCell::LanceOfficialBtree(Box::new(ledger.clone()))
+        .encode(7)
+        .unwrap();
+    assert!(raw.len() > MAX_SOURCE_CELL_BYTES);
+    assert_eq!(
+        SourceCell::decode(&raw).unwrap(),
+        (7, SourceCell::LanceOfficialBtree(Box::new(ledger)))
+    );
+    raw.pop();
+    assert!(SourceCell::decode(&raw).is_err());
 }
