@@ -22,6 +22,7 @@ final class IndependentNativeQualification {
     private static final HexFormat HEX = HexFormat.of();
     private final KeyPair release;
     private boolean started;
+    private Installation installed;
 
     IndependentNativeQualification() throws GeneralSecurityException {
         release = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
@@ -42,16 +43,33 @@ final class IndependentNativeQualification {
         meta.nativeRelease().allocate(meta, processes, roles, catalog, writer, observer);
     }
 
-    private synchronized void allocate(ProcessMetaAuthority meta, IndependentLocalProcesses processes,
-            NativeProofRoles roles, String catalog, String writer, String observer) throws Exception {
-        if (started || !"minio".equals(roles.account()) || writer.equals(observer)) throw refused();
-        started = true;
+    static void renew(IndependentLocalProcesses processes, NativeProofRoles roles,
+            String catalog, String writer, String observer) throws Exception {
+        var meta = processes.stageAuthority().meta();
+        meta.nativeRelease().replaceWriter(meta, processes, roles, catalog, writer, observer);
+    }
+
+    private Input deployment(IndependentLocalProcesses processes, NativeProofRoles roles, String catalog)
+            throws Exception {
+        var binding = processes.catalogBinding(catalog);
         var args = processes.nativeSdkArguments().toArray(String[]::new);
         var artifact = processes.nativeCoordinatorArtifact();
         var iceberg = VerifiedSdkWriteDeployment.coordinator(OriginalSdkWriter.ICEBERG_112, args, artifact).orElseThrow();
         var paimon = VerifiedSdkWriteDeployment.coordinator(OriginalSdkWriter.PAIMON_211, args, artifact).orElseThrow();
-        var input = new Input(catalog, roles, publicKey(), HEX.parseHex(iceberg.acceptanceSha256()),
-                HEX.parseHex(paimon.acceptanceSha256()));
+        if (!iceberg.qualification().supports(binding, ProcessSecurityAuthority.TENANT)
+                || !iceberg.qualification().nativeInventorySha256().equals(paimon.qualification().nativeInventorySha256())) {
+            throw refused();
+        }
+        return new Input(catalog, binding.getCatalogIncarnationId(), binding.getCatalogRevision(),
+                binding.getConfigurationFingerprint().getDigest().toByteArray(), roles, publicKey(),
+                HEX.parseHex(iceberg.acceptanceSha256()), HEX.parseHex(paimon.acceptanceSha256()));
+    }
+
+    private synchronized void allocate(ProcessMetaAuthority meta, IndependentLocalProcesses processes,
+            NativeProofRoles roles, String catalog, String writer, String observer) throws Exception {
+        if (started || !"minio".equals(roles.account()) || writer.equals(observer)) throw refused();
+        started = true;
+        var input = deployment(processes, roles, catalog);
         byte[] issuer = certificate(processes.nativeCoordinatorIdentity(writer).certificateChain());
         byte[] witness = certificate(processes.nativeCoordinatorIdentity(observer).certificateChain());
         var plan = meta.nativeQualification(writer, observer, new Request(1, input, List.of(), List.of()));
@@ -88,9 +106,55 @@ final class IndependentNativeQualification {
         long observed = NativeQualificationWitness.observe(processes, HEX.formatHex(witness),
                 HEX.formatHex(reserved.admin), reserved.revision, policySha, HEX.formatHex(exclusive),
                 signedPolicy, signedOrigin, reserved.applied);
-        var installed = meta.nativeQualification(writer, observer, new Request(4, input, copies, signatures));
-        installed.requireNext(reserved);
-        if (installed.applied <= observed) throw refused();
+        var result = meta.nativeQualification(writer, observer, new Request(4, input, copies, signatures));
+        result.requireNext(reserved);
+        if (result.applied <= observed) throw refused();
+        installed = new Installation(input, result, List.copyOf(copies), issuer, witness, operator,
+                policyOperator, policy, exclusive);
+    }
+
+    private record Installation(Input input, Result receipt, List<Original> originals, byte[] writer,
+            byte[] observer, byte[] operator, byte[] grant, byte[] policy, byte[] exclusive) {}
+
+    private synchronized void replaceWriter(ProcessMetaAuthority meta, IndependentLocalProcesses processes,
+            NativeProofRoles roles, String catalog, String writer, String observer) throws Exception {
+        var previous = installed;
+        if (previous == null || previous.input.roles != roles || !previous.input.catalog.equals(catalog)) throw refused();
+        var input = deployment(processes, roles, catalog);
+        var issuer = certificate(processes.nativeCoordinatorIdentity(writer).certificateChain());
+        var witness = certificate(processes.nativeCoordinatorIdentity(observer).certificateChain());
+        if (!previous.input.incarnation.equals(input.incarnation) || previous.input.revision != input.revision
+                || !Arrays.equals(previous.input.fingerprint, input.fingerprint)
+                || !Arrays.equals(previous.input.iceberg, input.iceberg) || !Arrays.equals(previous.input.paimon, input.paimon)
+                || !Arrays.equals(previous.observer, witness) || Arrays.equals(issuer, previous.writer)
+                || Arrays.equals(issuer, witness) || Arrays.equals(issuer, previous.receipt.admin)) throw refused();
+        for (var original : previous.originals) roles.requireOriginal(original.revision, original.body);
+        // Command 95 is a one-shot sequence. A lost response cannot start another issuance.
+        installed = null;
+        var old = new Prior(previous.policy, previous.exclusive, previous.grant);
+        var approved = meta.nativeQualification(writer, observer,
+                new Request(5, input, List.of(), List.of(), old));
+        approved.requireNext(previous.receipt);
+        byte[] policy = approved.values.get(0), custody = approved.values.get(3);
+        if (!Arrays.equals(approved.values.get(1), previous.operator)
+                || !Arrays.equals(approved.values.get(2), previous.grant)
+                || custody.length != 32 || Arrays.equals(custody, new byte[32])) throw refused();
+        requireScope(policy, input, issuer, witness, previous.exclusive);
+        int actor = policy.length - 2 * 72;
+        if (previous.policy.length != policy.length || actor <= 0
+                || !Arrays.equals(previous.policy, 0, actor, policy, 0, actor)
+                || !Arrays.equals(previous.policy, actor + 72, policy.length, policy, actor + 72, policy.length)) {
+            throw refused();
+        }
+        byte[] ownership = body("NATIVE-PROOF-OWNERSHIP", policy);
+        byte[] signature = sign(ownership);
+        var replacement = publish(roles, "native-policy/" + Sha256Digests.sha256Hex(ownership) + ".bin",
+                body("ORIGINAL-SIGNED-NATIVE-PROOF-POLICY", policy, previous.operator, previous.grant,
+                        input.releaseKey, signature));
+        var result = meta.nativeQualification(writer, observer,
+                new Request(6, input, List.of(replacement), List.of(custody, signature), old));
+        result.requireNext(approved);
+        if (result.applied <= previous.receipt.applied) throw refused();
     }
 
     private static String relative(String kind, byte[] raw) {
@@ -153,11 +217,15 @@ final class IndependentNativeQualification {
 
     record Original(ExactObjectRevision revision, byte[] body) {}
 
-    private record Input(String catalog, NativeProofRoles roles, byte[] releaseKey, byte[] iceberg, byte[] paimon) {
+    private record Input(String catalog, String incarnation, long revision, byte[] fingerprint, NativeProofRoles roles,
+            byte[] releaseKey, byte[] iceberg, byte[] paimon) {
         void write(DataOutputStream out) throws IOException {
             out.writeUTF(ProcessSecurityAuthority.TENANT);
             out.writeUTF(ProcessSecurityAuthority.USER);
             out.writeUTF(catalog);
+            out.writeUTF(incarnation);
+            out.writeLong(revision);
+            out.write(fingerprint);
             out.write(releaseKey);
             out.write(iceberg);
             out.write(paimon);
@@ -171,10 +239,27 @@ final class IndependentNativeQualification {
         }
     }
 
-    record Request(int step, Input input, List<Original> originals, List<byte[]> signatures) {
+    private record Prior(byte[] policy, byte[] exclusive, byte[] grant) {}
+
+    record Request(int step, Input input, List<Original> originals, List<byte[]> signatures, Prior prior) {
+        Request(int step, Input input, List<Original> originals, List<byte[]> signatures) {
+            this(step, input, originals, signatures, null);
+        }
+
         void write(DataOutputStream out) throws IOException {
             out.writeByte(step);
             input.write(out);
+            if (step == 5 || step == 6) {
+                out.writeInt(prior.policy.length);
+                out.write(prior.policy);
+                out.write(prior.exclusive);
+                out.write(prior.grant);
+                if (step == 6) {
+                    for (var value : signatures) out.write(value);
+                    out.writeUTF(originals.get(0).revision.versionId());
+                }
+                return;
+            }
             if (step == 1) return;
             for (var o : originals.subList(0, 3)) out.writeUTF(o.revision.versionId());
             if (step == 2) return;
@@ -189,8 +274,8 @@ final class IndependentNativeQualification {
             byte[] admin = bytes(in, 32);
             long revision = in.readLong(), applied = in.readLong();
             int count = in.readUnsignedByte();
-            if (step < 1 || step > 4 || revision <= 0 || (step <= 2 ? applied != 0 : applied <= revision)
-                    || count != (step == 1 ? 3 : step == 2 ? 6 : 0)) throw refused();
+            if (step < 1 || step > 6 || revision <= 0 || (step <= 2 || step == 5 ? applied != 0 : applied <= revision)
+                    || count != (step == 1 ? 3 : step == 2 ? 6 : step == 5 ? 4 : 0)) throw refused();
             List<byte[]> values = new ArrayList<>();
             for (int i = 0; i < count; i++) values.add(bytes(in, in.readInt()));
             return new Result(step, admin, revision, applied, List.copyOf(values));

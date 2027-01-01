@@ -98,7 +98,59 @@ public final class NativeFreshQualificationMain {
         }
     }
 
+    enum RenewalStep {
+        REFRESH,
+        RESOLVE_REFRESH
+    }
+
+    /** A replacement can change only an already-qualified writer. There is no origin or observer input. */
+    record Renewal(
+            int version,
+            RenewalStep step,
+            String deadline,
+            String statusDeadline,
+            String localCertificateSha256,
+            String administratorCertificateSha256,
+            long administratorEnrollmentRevision,
+            String policySha256,
+            String exclusiveNamespaceSha256,
+            Artifact policy,
+            String expectedPolicySha256,
+            String expectedGlobalCustodySha256) {
+        Renewal {
+            if (version != 1 || step == null || policy == null
+                    || !Request.digest(administratorCertificateSha256)
+                    || !administratorCertificateSha256.equals(localCertificateSha256)
+                    || administratorEnrollmentRevision <= 0
+                    || !Request.digest(policySha256)
+                    || !Request.digest(exclusiveNamespaceSha256)
+                    || !Request.digest(expectedPolicySha256)
+                    || !Request.digest(expectedGlobalCustodySha256)
+                    || policySha256.equals(expectedPolicySha256)
+                    || Instant.parse(deadline).getNano() % 1000 != 0
+                    || Instant.parse(statusDeadline).getNano() % 1000 != 0
+                    || step == RenewalStep.REFRESH && !deadline.equals(statusDeadline)) {
+                throw badInput();
+            }
+        }
+
+        PolicyInstall original() throws IOException {
+            return new PolicyInstall(
+                    administratorCertificateSha256, administratorEnrollmentRevision, policy.read(8192),
+                    policySha256, exclusiveNamespaceSha256,
+                    new RefreshPolicy(expectedPolicySha256, expectedGlobalCustodySha256));
+        }
+    }
+
     static Request read(Path p) throws IOException {
+        return strict(p, Request.class);
+    }
+
+    static Renewal readRenewal(Path p) throws IOException {
+        return strict(p, Renewal.class);
+    }
+
+    private static <T> T strict(Path p, Class<T> type) throws IOException {
         return JsonMapperFactory.create()
                 .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                 .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -108,7 +160,7 @@ public final class NativeFreshQualificationMain {
                 .enable(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
                 .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
-                .readValue(bounded(p, 16 * 1024), Request.class);
+                .readValue(bounded(p, 16 * 1024), type);
     }
 
     private static byte[] bounded(Path p, int max) throws IOException {
@@ -124,8 +176,7 @@ public final class NativeFreshQualificationMain {
 
     private static IllegalArgumentException badInput() {
         return new IllegalArgumentException(
-                "Expected one bounded explicit fresh qualification stage and its original"
-                    + " artifacts");
+                "Expected one bounded qualification or refresh stage and its original artifacts");
     }
 
     public static void main(String[] args) throws Exception {
@@ -133,10 +184,15 @@ public final class NativeFreshQualificationMain {
         // administrator.
         VerifiedRoleDeployment.argument(args, "--config")
                 .orElseThrow(NativeFreshQualificationMain::badInput);
-        var request =
-                read(
-                        VerifiedRoleDeployment.argument(args, "--native-fresh-request")
-                                .orElseThrow(NativeFreshQualificationMain::badInput));
+        var fresh = VerifiedRoleDeployment.argument(args, "--native-fresh-request");
+        var renewal = VerifiedRoleDeployment.argument(args, "--native-refresh-request");
+        if (fresh.isPresent() == renewal.isPresent()) throw badInput();
+        if (renewal.isPresent()) {
+            if (args.length != 4) throw badInput();
+            renew(args, readRenewal(renewal.orElseThrow()));
+            return;
+        }
+        var request = read(fresh.orElseThrow());
         var config = ServerConfigurationLoader.load(args, "coordinator.yml");
         var end = Instant.parse(request.deadline());
         // One absolute operator-selected deadline for this exact original call, including any
@@ -214,6 +270,43 @@ public final class NativeFreshQualificationMain {
                         "Qualification operation was not confirmed. Keep its original identity; do"
                             + " not start a replacement.");
             System.out.println(request.step() + " revision=" + k.receipt().getAppliedRevision());
+        }
+    }
+
+    private static void renew(String[] args, Renewal request) throws Exception {
+        var end = Instant.parse(request.statusDeadline());
+        var flow = MetaCallDeadline.start(end, Duration.ofMinutes(5));
+        var original = request.original();
+        var operation = ManagedFormatIntentCodec.refreshOperation(original);
+        var config = ServerConfigurationLoader.load(args, "coordinator.yml");
+        try (var opened = new MetaClientDeployment(MetaDeploymentSettings.from(config))) {
+            opened.client().requireLocalLeafSha256(request.administratorCertificateSha256());
+            var client = opened.rootScope()
+                    .resolve(ByteString.copyFromUtf8("system/security-source-publication/v1"), end)
+                    .sourcePublicationAuthority();
+            var call = client.originalNativePolicy(original, operation, Instant.parse(request.deadline()));
+            flow.requireLive();
+            final Object outcome;
+            if (request.step() == RenewalStep.RESOLVE_REFRESH) {
+                // A successful mutation already changed the policy. Resolve its exact original intent
+                // without requiring that the previous authority still be current.
+                outcome = client.resolve(call, end, flow);
+            } else {
+                var custody = client.readNativeRenewal(request.expectedPolicySha256(), end, flow);
+                if (!request.expectedGlobalCustodySha256().equals(custody)) {
+                    throw new SecurityException("Native custody changed before writer refresh");
+                }
+                // MetaServer rechecks both digests and absence of active work at commit.
+                flow.requireLive();
+                outcome = MetaFreshNativeObserver.mutateOriginal(client, call, end, flow);
+            }
+            if (!(outcome instanceof SourcePublicationAuthorityClient.Known known)
+                    || !known.receipt().hasNativeProofPolicyQualified()
+                    || known.receipt().getAppliedRevision() <= 0) {
+                throw new IllegalStateException(
+                        "Unconfirmed writer refresh. Use RESOLVE_REFRESH with the original request.");
+            }
+            System.out.println(request.step() + " revision=" + known.receipt().getAppliedRevision());
         }
     }
 

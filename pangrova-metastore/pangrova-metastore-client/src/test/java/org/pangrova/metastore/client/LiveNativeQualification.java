@@ -35,11 +35,14 @@ final class LiveNativeQualification {
             DataInputStream requests, DataOutputStream replies) throws Exception {
         int step = current.ordinal();
         String tenant = requests.readUTF(), principal = requests.readUTF(), catalog = requests.readUTF();
+        String incarnation = requests.readUTF();
+        long revision = requests.readLong();
+        String fingerprint = HEX.formatHex(bytes(requests, 32));
         byte[] release = bytes(requests, 32);
         byte[] iceberg = bytes(requests, 32), paimon = bytes(requests, 32);
         var proof = Store.read(requests, "native-proof");
         var data = Store.read(requests, "warehouse");
-        if (step < 1 || step > 4 || !Arrays.equals(hash(release), policy.nativeReleaseSignerSha256())
+        if (step < 1 || step > 6 || !Arrays.equals(hash(release), policy.nativeReleaseSignerSha256())
                 || Arrays.equals(rawPublic(operator), release) || Arrays.equals(iceberg, paimon)
                 || writer.getCertificateSha256().equals(observer.getCertificateSha256())
                 || writer.getIdentity().getIncarnation().equals(observer.getIdentity().getIncarnation())
@@ -64,6 +67,8 @@ final class LiveNativeQualification {
                 || owner.state() != CatalogCellVerifier.CatalogState.ACTIVE
                 || owner.use() != CatalogCellVerifier.CatalogUse.SERVING
                 || !owner.tenants().equals(List.of(tenant))
+                || !incarnation.equals(owner.incarnation()) || revision != owner.descriptorRevision()
+                || !fingerprint.equals(owner.configurationFingerprintSha256())
                 || !owner.incarnation().equals(deployment.incarnation())
                 || owner.descriptorRevision() != deployment.revision()
                 || !owner.commitment().equals(ByteString.copyFrom(HEX.parseHex(deployment.descriptorSha256())))) throw refused();
@@ -73,6 +78,51 @@ final class LiveNativeQualification {
         appendRoute(binding, root);
         appendRoute(binding, source);
         binding.writeBytes(policy.commitment());
+        if (step >= 5) {
+            int length = requests.readInt();
+            if (length < 2 * 72 || length > 8192) throw refused();
+            byte[] previous = bytes(requests, length), exclusive = bytes(requests, 32);
+            byte[] operatorGrant = bytes(requests, 64);
+            var check = java.security.Signature.getInstance("Ed25519");
+            check.initVerify(operator.getPublic());
+            check.update(grant(proof, exclusive));
+            if (!check.verify(operatorGrant)) throw refused();
+            var next = ownership(binding, proof, exclusive, iceberg, paimon, writer, observer);
+            int start = length - 2 * 72;
+            // A writer handover changes exactly one NativeSlotActor, never the namespace
+            // grant, previously accepted SDKs, storage routes or independent observer.
+            if (next.length != length || !Arrays.equals(previous, 0, start, next, 0, start)
+                    || !Arrays.equals(previous, start + 72, length, next, start + 72, length)
+                    || Arrays.equals(previous, start, start + 32, next, start, start + 32)
+                    || Arrays.equals(previous, start + 32, start + 64, next, start + 32, start + 64)
+                    || java.nio.ByteBuffer.wrap(previous).getLong(start + 64) >= writer.getEnrollmentRevision()) {
+                throw refused();
+            }
+            String expected = Sha256Digests.sha256Hex(body("META-NATIVE-PROOF-OWNERSHIP", previous));
+            var client = admin.sourcePublicationAuthority(source);
+            String custody = client.readNativeRenewal(expected, end, flow);
+            baseline.requireLive();
+            authorized.requireLive();
+            flow.requireLive();
+            if (step == 5) {
+                respond(replies, step, adminLeaf, adminRev, 0, next, rawPublic(operator),
+                        operatorGrant, HEX.parseHex(custody));
+                return step;
+            }
+            if (!Arrays.equals(bytes(requests, 32), HEX.parseHex(custody))) throw refused();
+            byte[] signed = body("META-ORIGINAL-SIGNED-NATIVE-PROOF-POLICY", next,
+                    rawPublic(operator), operatorGrant, release, bytes(requests, 64));
+            String nextSha = Sha256Digests.sha256Hex(body("META-NATIVE-PROOF-OWNERSHIP", next));
+            var artifact = new SignedArtifact(ByteString.copyFrom(signed),
+                    proof.readVersion(requests, "native-policy/" + nextSha + ".bin", signed));
+            var input = new PolicyInstall(HEX.formatHex(adminLeaf), adminRev, artifact, nextSha,
+                    HEX.formatHex(exclusive), new RefreshPolicy(expected, custody));
+            var call = client.originalNativePolicy(input, ManagedFormatIntentCodec.refreshOperation(input), end);
+            baseline.requireLive();
+            authorized.requireLive();
+            respond(replies, step, adminLeaf, adminRev, submit(client, call, flow, adminRev));
+            return step;
+        }
         var roster = domain("NATIVE-FRESH-SOURCE-OWNERS");
         roster.writeBytes(binding.toByteArray());
         roster.write(1);
@@ -115,23 +165,13 @@ final class LiveNativeQualification {
         ImmutableRootRefCodec.writeObject(new DataOutputStream(origin),
                 proof.original(requests, "complete-names", names.toByteArray()));
         origin.write(1);
-        var ownership = new ByteArrayOutputStream();
-        ownership.writeBytes(binding.toByteArray());
-        proof.root(ownership);
-        ownership.writeBytes(exclusive);
-        ownership.writeBytes(iceberg);
-        ownership.writeBytes(paimon);
-        actor(ownership, writer);
-        actor(ownership, observer);
-        var grant = domain("META-NATIVE-EXCLUSIVE-NAMESPACE-ALLOCATION");
-        proof.root(grant);
-        grant.writeBytes(exclusive);
-        byte[] original = origin.toByteArray(), ownershipBytes = ownership.toByteArray();
+        byte[] original = origin.toByteArray();
+        byte[] ownershipBytes = ownership(binding, proof, exclusive, iceberg, paimon, writer, observer);
         if (step == 2) {
             flow.requireLive();
             respond(replies, step, adminLeaf, adminRev, 0, original, ownershipBytes, exclusive, rawPublic(operator),
                     sign(operator.getPrivate(), body("META-ORIGINAL-NATIVE-COMPLETE-NAMESPACE", original)),
-                    sign(operator.getPrivate(), grant.toByteArray()));
+                    sign(operator.getPrivate(), grant(proof, exclusive)));
             return step;
         }
         // The caller must return both complete originals. Do not regenerate signatures on install.
@@ -153,12 +193,36 @@ final class LiveNativeQualification {
         var call = client.originalNativePolicy(input, operation, end);
         baseline.requireLive();
         authorized.requireLive();
-        Object result = client.mutate(call, flow);
-        if (!(result instanceof SourcePublicationAuthorityClient.Known)) result = client.resolve(call, end, flow);
+        respond(replies, step, adminLeaf, adminRev, submit(client, call, flow, adminRev));
+        return step;
+    }
+
+    private static long submit(SourcePublicationAuthorityClient client,
+            SourcePublicationAuthorityClient.OriginalCall call, MetaCallDeadline flow, long adminRev) throws IOException {
+        var result = client.mutateOrResolve(call, flow);
         if (!(result instanceof SourcePublicationAuthorityClient.Known known)
                 || known.receipt().getAppliedRevision() <= adminRev) throw refused();
-        respond(replies, step, adminLeaf, adminRev, known.receipt().getAppliedRevision());
-        return step;
+        return known.receipt().getAppliedRevision();
+    }
+
+    private static byte[] grant(Store proof, byte[] exclusive) {
+        var grant = domain("META-NATIVE-EXCLUSIVE-NAMESPACE-ALLOCATION");
+        proof.root(grant);
+        grant.writeBytes(exclusive);
+        return grant.toByteArray();
+    }
+
+    private static byte[] ownership(ByteArrayOutputStream binding, Store proof, byte[] exclusive, byte[] iceberg,
+            byte[] paimon, CurrentCoordinatorEnrollment writer, CurrentCoordinatorEnrollment observer) throws IOException {
+        var out = new ByteArrayOutputStream();
+        out.writeBytes(binding.toByteArray());
+        proof.root(out);
+        out.writeBytes(exclusive);
+        out.writeBytes(iceberg);
+        out.writeBytes(paimon);
+        actor(out, writer);
+        actor(out, observer);
+        return out.toByteArray();
     }
 
     private static void actor(ByteArrayOutputStream out, CurrentCoordinatorEnrollment enrollment) throws IOException {

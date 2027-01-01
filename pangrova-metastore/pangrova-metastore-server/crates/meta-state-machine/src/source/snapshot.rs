@@ -13,6 +13,7 @@ mod iceberg;
 mod lineage;
 mod materialization;
 mod iceberg_seed;
+mod native_history;
 mod ordinary_native;
 mod private_materialization_native;
 mod paimon;
@@ -97,6 +98,7 @@ pub struct SourceSnapshotContext<'a, 'b> {
     remaining_records: usize,
     remaining_bytes: usize,
     catalog: Option<VerifiedCatalog>,
+    native_history: Option<native_history::NativeHistory>,
 }
 impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
     pub fn new(
@@ -123,6 +125,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             remaining_records: records,
             remaining_bytes: bytes,
             catalog: None,
+            native_history: None,
         })
     }
     /// Page projection is already canonical, strictly increasing and bounded.
@@ -1113,14 +1116,14 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 let h = self.managed_head(&i.identity, format)?;
                 i.require_head(h.identity(), h.format()).map_err(err)?;
             }
+            SourceRelativeValue::Source(SourceCell::NativePriorPolicy(row)) => {
+                self.check_native_predecessor(row, record.revision)?;
+            }
             SourceRelativeValue::Source(SourceCell::NativeNameCustody(c)) => {
                 use meta_protocol::source::publication as pubn;
                 let g=self.generation;
-                let (r,p)=meta_protocol::managed::policy::SignedNativeProofPolicy::decode(&self.raw(
-                    &meta_protocol::managed::policy::native_proof_policy_key(g).map_err(err)?)?).map_err(err)?;
-                let SourceCell::NativeFreshOrigin(f)=self.source(pubn::native_fresh_origin_key(g).map_err(err)?)? else{return Err(err("missing original fresh witness"));};
+                let (r,p)=self.native_policy_for_custody(c)?;
                 let SourceCell::NativeOriginInspection(o)=self.source(pubn::native_origin_inspection_key(g).map_err(err)?)? else{return Err(err("missing original physical witness"));};
-                f.require_install(&o,&p,r,c,self.applied_log).map_err(err)?;
                 if c.changed_at.index!=record.revision{return Err(err("invalid native name custody cut"));}
                 self.check_native_promotion(c)?;
                 if let Some(fold)=&c.active{
@@ -1560,6 +1563,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             }
             SourceRelativeValue::Source(SourceCell::LancePublication(row)) => {
                 use meta_protocol::source::ordinary::{key, Phase};
+                self.check_publication_binding(row, record.revision)?;
                 let original=&row.original;
                 let head = self.lance_history_head(&row.source, record.revision)?;
                 if row.source != head.source || head.head_revision < original.query.expected_head_revision
@@ -1594,7 +1598,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     };
                     if !matches!(&slot.phase, Phase::Verified(t) if t.content_sha256==winner.transaction)
                         || !original.source_matches(&slot.issue.allocation).map_err(err)?
-                        || row.source!=slot.issue.allocation.source || slot.issue.empty!=(winner.rows==0) {
+                        || row.logical_source()!=slot.issue.allocation.source || slot.issue.empty!=(winner.rows==0) {
                         return Err(err("changed ordinary winner"));
                     }
                 }

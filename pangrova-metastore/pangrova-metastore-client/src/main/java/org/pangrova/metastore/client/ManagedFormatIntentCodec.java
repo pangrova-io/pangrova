@@ -422,6 +422,7 @@ public final class ManagedFormatIntentCodec {
     public static EncodedIntent originalPolicy(PolicyInstall policy, ByteString operation, Instant deadline) {
         byte[] bytes = policyBody(policy);
         if (inspection(policy) && !inspectionOperation(policy).equals(operation)) throw invalid();
+        if (policy.action() instanceof RefreshPolicy && !refreshOperation(bytes).equals(operation)) throw invalid();
         return SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_QUALIFY_VALUE,
                 operation, encode(out -> { out.writeByte(QUALIFY_NATIVE_POLICY); out.write(bytes); }), deadline);
     }
@@ -440,6 +441,17 @@ public final class ManagedFormatIntentCodec {
     public static ByteString freshInstallOperation(PolicyInstall policy){
         if (!(policy.action() instanceof InitialPolicy)) throw invalid();
         return ByteString.copyFrom(SourceCatalogIntentCodec.hash(ascii("PANGROVA-NATIVE-FRESH-INITIAL-INSTALL-V17\0"),policyBody(policy)));
+    }
+
+    /** The original administrator, signed policy, object version and both preconditions identify this refresh. */
+    public static ByteString refreshOperation(PolicyInstall input) {
+        if (!(input.action() instanceof RefreshPolicy)) throw invalid();
+        return refreshOperation(policyBody(input));
+    }
+
+    private static ByteString refreshOperation(byte[] inspectionWire) {
+        return ByteString.copyFrom(SourceCatalogIntentCodec.hash(
+                ascii("PANGROVA-NATIVE-WRITER-REFRESH-V17\0"), inspectionWire));
     }
 
     static byte[] policyBody(PolicyInstall policy) {

@@ -431,6 +431,9 @@ impl Finish {
 /// remain the authority for every DATA member and winning task transaction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicationState {
+    /// Present only when the signed logical target resolved through a name
+    /// binding. The physical source remains the original immutable identity.
+    pub name_revision: Option<u64>,
     pub original: Publication,
     pub source: SourceIdentity,
     pub phases: [Phase; 2],
@@ -438,6 +441,15 @@ pub struct PublicationState {
     pub published: bool,
 }
 impl PublicationState {
+    pub fn logical_source(&self) -> SourceIdentity {
+        let mut current = self.source.clone();
+        current
+            .table
+            .table
+            .clone_from(&self.original.query.scope.target.table);
+        current
+    }
+
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         self.original.key(g)
     }
@@ -502,13 +514,17 @@ impl PublicationState {
             t.tenant == s.table.tenant
                 && t.catalog == s.table.catalog
                 && t.schema == s.table.schema
-                && t.table == s.table.table
+                && match self.name_revision {
+                    None => t.table == s.table.table,
+                    Some(at) => at > 0 && at <= i64::MAX as u64 && !t.table.is_empty(),
+                }
                 && t.catalog_incarnation == s.deployment_incarnation
                 && t.table_uuid == s.table_uuid()?
                 && v.query.scope.catalog_revision == s.deployment_revision,
         )?;
         v.append(p)?;
         s.append(p)?;
+        p.extend(self.name_revision.unwrap_or_default().to_be_bytes());
         check(
             (v.joined != [0; 32] || self.phases[0] == Phase::Reserved)
                 && (self.phases[1] == Phase::Reserved
@@ -539,6 +555,10 @@ impl PublicationState {
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let original = Publication::read(r)?;
         let source = SourceIdentity::read(r)?;
+        let name_revision = match r.u64()? {
+            0 => None,
+            at => Some(at),
+        };
         let mut phases = [Phase::Reserved, Phase::Reserved];
         for v in &mut phases {
             *v = match r.u8()? {
@@ -552,6 +572,7 @@ impl PublicationState {
         let v = Self {
             original,
             source,
+            name_revision,
             phases,
             sealed: flag(r)?,
             published: flag(r)?,

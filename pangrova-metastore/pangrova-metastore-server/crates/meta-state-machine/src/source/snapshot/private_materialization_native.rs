@@ -7,7 +7,7 @@ use super::*;
 use meta_protocol::{
     journal::{acceptance::{QueryJournalRecord,query_acceptance_key},provider::MAX_JOURNAL_EVENT_BYTES},
     managed::{format::{IcebergHead,ManagedFormatHead,ManagedFormatJournal,ManagedFormatJournalPhase,
-        PrivateNativeAdmission,private_native_declaration},policy::{SignedNativeProofPolicy,native_proof_policy_key}},
+        PrivateNativeAdmission,private_native_declaration}},
     source::{materialization::{MaterializationCell as Cell,RetainedRole,refresh_key,retained_source_prefix,
         capture_key,interval_preparation_key},query::{OriginalQueryAdmission,admission_key},
         subject::{SourceSubjectAttestation,source_subject_key}},
@@ -159,7 +159,7 @@ impl SourceSnapshotContext<'_, '_>{
             (None,None) if release_revision.is_some()=>true,
             _=>return Err(err("private native original terminal window preimages differ")),
         };
-        let (pr,policy)=SignedNativeProofPolicy::decode(&self.raw(&native_proof_policy_key(g).map_err(err)?)?).map_err(err)?;
+        let (pr,policy)=self.policy_for_original(j)?;
         let SourceCell::NativeFreshOrigin(fresh)=self.source(source::native_fresh_origin_key(g).map_err(err)?)?
             else{return Err(err("private native original proof namespace missing"))};
         if pr>=revision||!fresh.witness.sources.owners.iter().any(|owner|owner.permits(write))

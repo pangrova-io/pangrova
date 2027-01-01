@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.catalog.LanceDeclarationFormat;
 
 import java.util.Optional;
@@ -205,13 +206,26 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
     }
 
     @Override
-    public ConnectorMetadata insert(String catalog, SourceTableState head, Optional<AcceptedSourceSnapshot> parent,
+    public ConnectorMetadata insert(String catalog, SourceTableState head, Optional<NameBinding> binding,
+            Optional<AcceptedSourceSnapshot> parent,
             Optional<ExactObjectRevision> manifest, ConnectorSession session, Runnable revalidate) {
         var table = LanceCatalogStore.decode(head);
         if (!table.catalog().equals(catalog) || parent.isPresent() != manifest.isPresent()
                 || parent.filter(snapshot -> !catalog.equals(snapshot.deployment().catalog())).isPresent()
                 || (table.version() > 0) != parent.isPresent()) {
             throw new IllegalArgumentException("Missing original managed Lance parent");
+        }
+        if (binding.isPresent()) {
+            var name = binding.orElseThrow();
+            if (!name.originalTable().equals(table.table().table())
+                    || !name.originalPayloadSha256().equals(org.pangrova.common.crypto.Sha256Digests.sha256Hex(head.payload()))
+                    || !table.datasetUri().startsWith("s3://") || LanceManagedBlobDeclaration.declared(table.properties())) {
+                throw new SecurityException("Renamed INSERT does not match the selected ordinary Lance parent");
+            }
+            revalidate.run();
+            table = new LanceTableHandle(catalog, table.tenantId(),
+                    new SchemaTableName(table.table().schema(), name.currentTable()), table.tableId(), table.datasetUri(),
+                    table.columns(), table.properties(), table.schemaFence(), table.version(), table.revision(), table.rowCount());
         }
         return new LanceManagedInsert(table, session, parent, manifest, revalidate);
     }

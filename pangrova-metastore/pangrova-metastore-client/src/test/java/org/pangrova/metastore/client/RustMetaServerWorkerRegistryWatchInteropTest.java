@@ -928,8 +928,17 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         var reader = client(clients, authority, coordBId, userPort, userLeafHex);
                         var registry = reader.coordinatorMembership(coordRoute,
                                 coordinatorRegistration("coordinator-b", "inc-two"), Duration.ofSeconds(180));
-                        enrolledFleet.authority().nativeIssuer(registry,
-                                (writerClient, writer, observer, baseline, step, in, out) ->
+                        enrolledFleet.authority().nativeIssuer(registry, () -> {
+                            // A retired process cannot register again, even for a read-only baseline.
+                            var id = authority.issueForMappedEndpoint("native-baseline", "localhost", loopback);
+                            var digest = HexFormat.of().parseHex(leafSha256Hex(id.certificateChain()));
+                            var replacement = coordinatorRegistration("coordinator-b", "inc-baseline");
+                            enroll(enrolled, actor(digest, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                    replacement.getIdentity().getCoordinatorId(), replacement.getIdentity().getIncarnation(),
+                                    null, coordScopes), "enroll-native-baseline", deadline(10));
+                            return client(clients, authority, id, userPort, userLeafHex)
+                                    .coordinatorMembership(coordRoute, replacement, Duration.ofSeconds(180));
+                        }, (writerClient, writer, observer, baseline, step, in, out) ->
                                         LiveNativeQualification.issue(operatorKeys, sourcePolicy, issuer, adminLeaf,
                                                 adminRev, rootRoute, sourceRoute, writerClient, writer, observer,
                                                 baseline, step, in, out));
@@ -978,13 +987,17 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                                     Optional.empty(), processRole == LiveProcessAuthority.Role.COMBINED
                                             ? Optional.of(deployment.qualityProvider().orElseThrow()) : Optional.empty(),
                                     id -> {
-                                        enroll(enrolled, actor(leaf,
+                                        var coordinatorActor = enroll(enrolled, actor(leaf,
                                                 RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                                 name, id.getIncarnation(), null, coordScopes), suffix, deadline(10));
-                                        enroll(enrolled, actor(taskWindowLeaf,
+                                        var windowActor = enroll(enrolled, actor(taskWindowLeaf,
                                                 RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_TASK_WINDOW,
                                                 name, id.getIncarnation(), null, List.of(executionScope)),
                                                 suffix + "-task-window", deadline(10));
+                                        enrolledFleet.authority().nativeWriter(id, coordinatorActor, () -> {
+                                            revokeActor(enrolled, windowActor, "revoke-window-" + suffix);
+                                            revokeActor(enrolled, coordinatorActor, "revoke-writer-" + suffix);
+                                        });
                                     }));
                         }
                     });
@@ -2208,16 +2221,28 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             RootRecoveryAuthorityClient.ActorReceipt actor, String operationId) {
         var operation = operationId.getBytes(StandardCharsets.UTF_8);
         var deadline = deadline(10);
-        var result = admin.revoke(operation, actor.certificateSha256(), actor.appliedRevision(), deadline, call(deadline));
-        var revoked = assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class, result, result::toString);
-        assertFalse(revoked.active());
-        assertArrayEquals(actor.certificateSha256(), revoked.certificateSha256());
+        RootRecoveryAuthorityClient.MutationResult result;
+        try {
+            result = admin.revoke(operation, actor.certificateSha256(), actor.appliedRevision(), deadline, call(deadline));
+        } catch (StatusRuntimeException lost) {
+            // Only an original receipt may settle a lost acknowledgement. Never send the mutation again.
+            var code = lost.getStatus().getCode();
+            if (code != Status.Code.DEADLINE_EXCEEDED && code != Status.Code.UNAVAILABLE) throw lost;
+            result = null;
+        }
         var status = deadline(10);
         var original = admin.resolveRevoke(operation, actor.certificateSha256(), actor.appliedRevision(),
                 deadline, status, call(status));
         var saved = assertInstanceOf(RootRecoveryAuthorityClient.ActorReceipt.class, original, original::toString);
-        assertEquals(revoked.appliedRevision(), saved.appliedRevision());
-        assertArrayEquals(revoked.intentSha256(), saved.intentSha256());
+        assertFalse(saved.active());
+        assertArrayEquals(actor.certificateSha256(), saved.certificateSha256());
+        assertTrue(Long.compareUnsigned(saved.appliedRevision(), actor.appliedRevision()) > 0);
+        if (result instanceof RootRecoveryAuthorityClient.ActorReceipt revoked) {
+            assertFalse(revoked.active());
+            assertArrayEquals(actor.certificateSha256(), revoked.certificateSha256());
+            assertEquals(revoked.appliedRevision(), saved.appliedRevision());
+            assertArrayEquals(revoked.intentSha256(), saved.intentSha256());
+        }
     }
 
     private static RootRecoveryAuthorityClient.ActorReceipt enroll(RootRecoveryAuthorityClient admin,

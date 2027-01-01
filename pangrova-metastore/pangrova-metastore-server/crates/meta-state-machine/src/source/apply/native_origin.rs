@@ -44,8 +44,12 @@ fn verify_reserved(
     now: InstantValue,
     crypto: &rustls::crypto::CryptoProvider,
 ) -> io::Result<bool> {
-    let Some(origin) = original.read_original_plan() else {
-        return Ok(false);
+    let origin = match &original.action {
+        Action::Refresh { .. } => None,
+        _ => match original.read_original_plan() {
+            Some(origin) => Some(origin),
+            None => return Ok(false),
+        },
     };
     let policy = &original.qualification;
     let Some((root, _)) = selected.active_route(ROOT_DIRECTORY_SCOPE)? else {
@@ -111,15 +115,13 @@ fn verify_reserved(
         || policy
             .verify(crypto, marker.operator_signer_sha256, &scope, &root, target)
             .is_err()
-        || origin
-            .verify_signatures(
+        || origin.is_some_and(|origin| origin.verify_signatures(
                 policy,
                 scope.maximum_records,
                 crypto,
                 marker.operator_signer_sha256,
                 scope.native_release_signer_sha256,
-            )
-            .is_err()
+            ).is_err())
         || policy
             .body
             .require_actors(&root, &registry, target, (&w, &wp), (&o, &op))
@@ -186,7 +188,7 @@ pub(in crate::source) fn authorize(
             Some(SourceAuthorization{expires_at:Some(row.valid_through)})
         }
         Action::Initial{..} => fresh::authorize_install(s,i,target,now,crypto)?,
-        _ => None,
+        Action::Refresh { .. } => rotation::authorize(s, i, target, now, crypto)?,
     };
     Ok(grant)
 }
@@ -380,6 +382,8 @@ fn active_policy(
 }
 
 mod fresh;
+mod rotation;
+pub(in crate::source) mod historical;
 
 type NativePolicy=meta_protocol::managed::policy::SignedNativeProofPolicy;
 use meta_protocol::managed::{format::ManagedFormatIdentity,iceberg::ManagedIcebergTable};
@@ -400,8 +404,7 @@ fn scoped(s:&mut Selected<'_,'_>,route:&MetaScopeRoute,now:InstantValue,p:&rustl
     let g=s.generation;
     let Some((_,SourceCell::NativeFreshOrigin(f)))=s.table_cell::<SourceCell>(published::native_fresh_origin_key(g).map_err(err)?)? else{return Ok(None);};
     let Some((_,SourceCell::NativeNameCustody(c)))=s.table_cell::<SourceCell>(published::native_global_name_custody_key(g).map_err(err)?)? else{return Ok(None);};
-    let Some(original)=stored(s)? else{return Ok(None);};
-    if f.require_install(&original,&policy,installed_rev,&c,s.applied).is_err(){return Ok(None);}
+    if !rotation::current(s, &policy, installed_rev, &c, p)? {return Ok(None);}
     let Some(owner)=f.witness.sources.owners.iter().find(|o|o.tenant==tenant && o.catalog==catalog && o.incarnation==incarnation
         && o.revision==revision && native_namespace.is_none_or(|n|n==o.namespace)
         && o.permits_location(root,scope)) else{return Ok(None);};
@@ -431,4 +434,82 @@ pub(in crate::source) fn current_for_retained(s:&mut Selected<'_,'_>,route:&Meta
     // No lookup of today's head: previous snapshots remain authorized only by the caller's
     // exact original retained source + reverse hold + current read rights.
     scoped(s,route,now,p,&t.source.tenant,&t.source.catalog,&t.source.catalog_incarnation,t.catalog_revision,&t.root,t.metadata.scope_sha256,None)
+}
+
+/// Only disclose a current commitment, never the frozen inspection plan or a
+/// capability to use it. A dead or disconnected writer is not proof of retirement.
+pub fn read_native_renewal(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: PersistedLogId,
+    target: &MetaScopeRoute,
+    expected_policy: [u8; 32],
+    transport: &SourceTransportActor,
+    now: InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+    crypto: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<([u8; 32], InstantValue)>> {
+    use meta_protocol::managed::policy::{native_proof_policy_key, SignedNativeProofPolicy};
+    let mut s = Selected::at_prior(view, g, applied, membership, limits);
+    let Some((root, _)) = s.active_route(ROOT_DIRECTORY_SCOPE)? else {
+        return Ok(None);
+    };
+    let Some(origin) = stored(&mut s)? else {
+        return Ok(None);
+    };
+    let admin = origin.original.administrator_certificate_sha256;
+    if expected_policy == [0; 32]
+        || transport.certificate_sha256 != admin
+        || transport.enrollment_revision != origin.original.administrator_enrollment_revision
+    {
+        return Ok(None);
+    }
+    let Some((enrollment, process)) = raw_actor(&mut s, admin)? else {
+        return Ok(None);
+    };
+    let Ok(selected) = SourceTransportActor::from_selected(
+        &RootActorRole::Administrator, root.clone(), root.clone(), target, admin,
+        &enrollment, &process, applied,
+    ) else {
+        return Ok(None);
+    };
+    if &selected != transport {
+        return Ok(None);
+    }
+    let Some(until) = crate::source::read::selected_floor_deadline(&mut s, target, now, applied)? else {
+        return Ok(None);
+    };
+    let Some((scope, _)) = crate::source::selected_source_policy(&mut s, target, now, crypto)? else {
+        return Ok(None);
+    };
+    let Some(marker) = s.get_family(Family::HardState, ROOT_GENESIS_KEY.to_vec())? else {
+        return Ok(None);
+    };
+    let marker = RootGenesisCommitment::decode(&marker).map_err(err)?;
+    let Some(raw) = s.get(native_proof_policy_key(g).map_err(err)?)? else {
+        return Ok(None);
+    };
+    let (revision, policy) = SignedNativeProofPolicy::decode(&raw).map_err(err)?;
+    prior(revision, s.previous)?;
+    if marker.retention_released.as_ref().is_none_or(|r| !r.released_at.at_or_before(applied))
+        || policy.body.commitment().map_err(err)? != expected_policy
+        || policy.verify(crypto, marker.operator_signer_sha256, &scope, &root, target).is_err()
+    {
+        return Ok(None);
+    }
+    let Some((at, SourceCell::NativeNameCustody(custody))) =
+        s.table_cell::<SourceCell>(published::native_global_name_custody_key(g).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    if at != custody.changed_at.index || !custody.changed_at.at_or_before(applied)
+        || !rotation::drained(&mut s, &custody)?
+        || !rotation::retired(&mut s, &policy)?
+        || !rotation::current(&mut s, &policy, revision, &custody, crypto)?
+        || s.exhausted
+    {
+        return Ok(None);
+    }
+    Ok(Some((custody.commitment().map_err(err)?, until)))
 }

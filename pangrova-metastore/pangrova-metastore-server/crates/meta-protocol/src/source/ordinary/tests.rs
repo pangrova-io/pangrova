@@ -252,6 +252,7 @@ fn original_publication_must_retain_transaction_then_manifest_through_recovery()
         }
     });
     let mut state = PublicationState {
+        name_revision: None,
         source,
         original: v.issued(),
         phases: [Phase::Reserved, Phase::Reserved],
@@ -298,5 +299,23 @@ fn original_publication_must_retain_transaction_then_manifest_through_recovery()
     let done = sealed.advance(&v, 0, &commit).unwrap();
     assert_eq!(done.root().unwrap().manifest, objects[1]);
     assert_eq!(done.root().unwrap().transaction, objects[0]);
+    // A bound publication retains the original physical owner. Its elected
+    // slots must still match the actual logical name inside the accepted SQL.
+    let mut moved = done.clone();
+    moved.source.table.table = "birth_name".into();
+    let encode =
+        |row: &PublicationState| SourceCell::LancePublication(Box::new(row.clone())).encode(17);
+    assert!(encode(&moved).is_err());
+    moved.name_revision = Some(8);
+    let raw = encode(&moved).unwrap();
+    let (at, SourceCell::LancePublication(restored)) = SourceCell::decode(&raw).unwrap() else {
+        panic!("missing renamed publication");
+    };
+    assert_eq!(at, 17);
+    assert_eq!(*restored, moved);
+    assert_eq!(restored.logical_source(), done.source);
+    assert_eq!(restored.root().unwrap(), done.root().unwrap());
+    moved.source.table.tenant = "other".into();
+    assert!(encode(&moved).is_err());
     assert!(done.advance(&v, 0, &commit).is_err());
 }

@@ -11,6 +11,15 @@ pub fn current_key(generation: u64, uuid: [u8; 16]) -> Result<Vec<u8>, CodecErro
     Ok(key)
 }
 
+/// Closed interval of a previous logical name. The record revision is
+/// its exclusive upper bound. This never serves as a live lookup.
+pub fn previous_key(generation: u64, uuid: [u8; 16], bound_at: u64) -> Result<Vec<u8>, CodecError> {
+    revision(bound_at)?;
+    let mut key = current_key(generation, uuid)?;
+    key.extend(bound_at.to_be_bytes());
+    Ok(key)
+}
+
 /// A grant on a spelling has no physical incarnation. Keep the first
 /// departure even through DROP SCHEMA, subsequent reuses or moves back.
 pub fn vacated_key(generation: u64, table: &TableIdentity) -> Result<Vec<u8>, CodecError> {

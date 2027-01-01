@@ -85,6 +85,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private NativeProofRoles nativeAllocation;
     private IndependentLocalProcesses nativeObserver;
     private TestTlsAuthority.Identity publicationIdentity;
+    private String installedNativeCatalog;
     private boolean enrollingNativeWorkers;
     private final TestTlsAuthority.Identity clientIdentity;
     private final Map<String, TestTlsAuthority.Identity> workerIdentities = new LinkedHashMap<>();
@@ -1031,6 +1032,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                     COORDINATOR_HOST, nativeObserver.coordinatorPort);
             IndependentNativeQualification.install(this, nativeAllocation, catalog, coordinatorId(),
                     nativeObserver.coordinatorId());
+            installedNativeCatalog = catalog;
         }
     }
 
@@ -1694,7 +1696,20 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     private void launchQueryCoordinator() throws Exception {
+        launchQueryCoordinator(null);
+    }
+
+    private void launchQueryCoordinator(TestTlsAuthority.Identity retiredWriter) throws Exception {
         prepareCoordinatorIdentity();
+        if (retiredWriter != null) {
+            if (retiredWriter != publicationIdentity || coordinatorIdentity == retiredWriter
+                    || Files.isSameFile(retiredWriter.certificateChain(), coordinatorIdentity.certificateChain())
+                    || Files.isSameFile(retiredWriter.privateKey(), coordinatorIdentity.privateKey())) {
+                throw new IllegalStateException("Expected an independently enrolled successor writer");
+            }
+            // Deploy the SDK and physical route only. Meta still rejects the new actor until renewal.
+            publicationIdentity = coordinatorIdentity;
+        }
         if (nativeProofWriter != null && originalSdkWrites && !datasetSourceCoordinatorArguments.isEmpty()
                 && publicationIdentity == null) {
             publicationIdentity = coordinatorIdentity;
@@ -2153,9 +2168,68 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void restartQueryCoordinator() throws Exception {
+        if (materializationDefinitions && installedNativeCatalog != null) {
+            restartMaterializationWriter();
+            return;
+        }
         stopWorkers();
         stopCoordinator();
         startQueryControlPlane();
+    }
+
+    /**
+     * Restart only the Coordinator. Keep the independently enrolled observer and the exact
+     * SDK Worker cohort alive. Replacing either would require another allocation or roster.
+     */
+    private void restartMaterializationWriter() throws Exception {
+        requireNativePair();
+        if (!ownsSecurity || !originalSdkWrites || !security.meta().requiresApplicationIdentity()
+                || nativeAllocation == null || nativeProofWriter == null || workers.isEmpty()
+                || datasetSourceCoordinatorArguments.isEmpty() || datasetSourceWorkerArguments.isEmpty()) {
+            throw new IllegalStateException("Missing original publication deployment");
+        }
+        String catalog = installedNativeCatalog;
+        installedNativeCatalog = null;
+        var prior = publicationIdentity;
+        var cohort = Map.copyOf(acceptedWorkers);
+        if (!workers.keySet().equals(cohort.keySet())) {
+            throw new IllegalStateException("Original SDK Worker cohort changed");
+        }
+        reports.setMembershipUnavailable(true);
+        try {
+            var original = org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(
+                    workspace.resolve("coordinator-admission"));
+            stopCoordinator();
+            int status = coordinator.process().exitValue();
+            String retired = "event=coordinator_meta_membership_retired coordinatorId=" + coordinatorId()
+                    + " incarnation=" + original.incarnationId() + " revision=";
+            // A local shutdown record is diagnostic evidence only. The next step separately
+            // requires both Root revocations and the server checks them again at commit.
+            try (var records = Files.lines(coordinator.log())) {
+                if ((status != 0 && status != 143) || records.noneMatch(line -> line.contains(retired))) {
+                    throw new IllegalStateException("Missing the original writer membership retirement");
+                }
+            }
+            security.meta().retireNativeWriter(coordinatorId(), prior.certificateChain());
+            launchQueryCoordinator(prior);
+        } finally {
+            reports.setMembershipUnavailable(false);
+        }
+        long started = System.nanoTime();
+        for (var entry : workers.entrySet()) {
+            String id = entry.getKey();
+            var before = cohort.get(id).request();
+            var live = awaitRegistration(id, started, entry.getValue()).request();
+            if (!before.workerExecutionIdentity().equals(live.workerExecutionIdentity())
+                    || !CapabilityInventoryCodec.decode(before.capabilityInventory())
+                            .equals(CapabilityInventoryCodec.decode(live.capabilityInventory()))) {
+                throw new IllegalStateException("Unexpected SDK Worker replacement during writer succession");
+            }
+        }
+        requireNativePair();
+        IndependentNativeQualification.renew(this, nativeAllocation, catalog, coordinatorId(),
+                nativeObserver.coordinatorId());
+        installedNativeCatalog = catalog;
     }
 
     /** The original SDK write receipt is already published. Reopen only as ordinary retained readers. */

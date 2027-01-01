@@ -8,6 +8,8 @@
 pub mod physical;
 pub mod observation;
 pub mod fresh;
+mod rotation;
+pub use rotation::NativePriorPolicy;
 use crate::{
     command::{framed, read_frame},
     index::pages::{DomainLeaf, MAX_PAGE_BYTES},
@@ -441,9 +443,10 @@ impl InstallNativeProofPolicy {
         else {
             return Err(CodecError::Kind);
         };
+        rotation::require_writer_only(selected, &self.qualification)?;
         if expected_policy_sha256 != selected.body.commitment()?
             || expected_global_custody_sha256 != custody.commitment()?
-            || custody.active.is_some()
+            || custody.active.is_some() || custody.active_reservation.is_some()
             || custody.domain != NativeNameDomain::from_policy(&selected.body)?
             || custody.domain != NativeNameDomain::from_policy(&self.qualification.body)?
             || self.qualification.body.allocation_bytes()? != selected.body.allocation_bytes()?
@@ -642,6 +645,64 @@ mod tests {
         // merely authorizes an independent read of the frozen original set.
         use crate::source::publication::{SourceCell, SourceIntent, SourceOutcome};
         use observation::NativeOriginInspection;
+        // A real successor uses a fresh release signature and a new exact
+        // immutable object. Neither the allocation nor its observer changes.
+        {
+            use crate::{managed::names::{NativeNameCustody, NativeNameRoot}, storage::PersistedLogId};
+            let at = |index| PersistedLogId { term: 2, node_id: 1, index };
+            let custody = NativeNameCustody {
+                active_reservation: None, last_promotion: None, confirmed_scope: Vec::new(),
+                domain: NativeNameDomain::from_policy(&policy.body).unwrap(),
+                original_origin: origin.original.clone(), published: NativeNameRoot::empty(),
+                active: None, changed_at: at(5),
+            };
+            let mut next = policy.clone();
+            next.body.writer = actor(13);
+            next.original.object_key = format!("private/native-proof/native-policy/{}.bin",
+                crate::source::publication::hex(&next.body.commitment().unwrap()));
+            next.original.content_sha256 = sha(&next.original_wire().unwrap());
+            assert!(next.verify(&crypto, op_pin, &scope_policy, &root, &source).is_err());
+            next.release_signature = release.sign(&next.body.canonical_bytes().unwrap()).as_ref().try_into().unwrap();
+            next.original.content_sha256 = sha(&next.original_wire().unwrap());
+            next.verify(&crypto, op_pin, &scope_policy, &root, &source).unwrap();
+            let rotate = InstallNativeProofPolicy {
+                administrator_certificate_sha256: [20; 32], administrator_enrollment_revision: 1,
+                qualification: next.clone(),
+                action: NativeProofPolicyInstallAction::Refresh {
+                    expected_policy_sha256: policy.body.commitment().unwrap(),
+                    expected_global_custody_sha256: custody.commitment().unwrap(),
+                },
+            };
+            rotate.require_refresh(&policy, &custody).unwrap();
+            let mut canonical = b"PANGROVA-NATIVE-WRITER-REFRESH-V17\0".to_vec();
+            canonical.extend(rotate.inspection_wire().unwrap());
+            assert_eq!(rotate.install_operation().unwrap(), Some(sha(&canonical)));
+            let intent = SourceIntent::QualifyNativeProofPolicy(Box::new(rotate.clone()));
+            intent.require_ordinary_authority().unwrap();
+            assert_eq!(SourceIntent::decode_body(31, &intent.encode_body().unwrap()).unwrap(), intent);
+            let old = NativePriorPolicy {
+                policy: policy.clone(), installed_revision: 5, retired_at: at(9),
+                successor_sha256: next.body.commitment().unwrap(),
+                custody_sha256: custody.commitment().unwrap(), custody_changed_at: at(5),
+            };
+            old.require_successor(&next, 9).unwrap();
+            assert!(old.require_successor(&next, 10).is_err());
+            let cell = SourceCell::NativePriorPolicy(Box::new(old));
+            assert_eq!(SourceCell::decode(&cell.encode(9).unwrap()).unwrap(), (9, cell));
+            let mut moved = custody.clone();
+            moved.changed_at = at(6);
+            assert!(rotate.require_refresh(&policy, &moved).is_err());
+            assert!(rotate.require_refresh(&next, &custody).is_err());
+            let mut wrong = rotate.clone();
+            wrong.qualification.body.observer = actor(14);
+            assert!(wrong.require_refresh(&policy, &custody).is_err());
+            wrong = rotate.clone();
+            wrong.qualification.body.proof_root_uri.push_str("/other");
+            assert!(wrong.require_refresh(&policy, &custody).is_err());
+            wrong = rotate;
+            wrong.qualification.original = policy.original.clone();
+            assert!(wrong.require_refresh(&policy, &custody).is_err());
+        }
         let reserved=InstallNativeProofPolicy {
             administrator_certificate_sha256:[20;32],administrator_enrollment_revision:1,
             qualification:policy.clone(),action:NativeProofPolicyInstallAction::ReserveOriginalObservation {origin:origin.clone()},

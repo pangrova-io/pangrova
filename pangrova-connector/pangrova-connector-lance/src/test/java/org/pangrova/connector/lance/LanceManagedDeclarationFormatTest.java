@@ -13,6 +13,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.protocol.catalog.LanceDeclarationFormat.NameBinding;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.mapping.PangrovaTypeConverter;
 
@@ -112,7 +113,7 @@ final class LanceManagedDeclarationFormatTest {
         var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "catalog-id", 3), "tenant",
                 id, 1, head.datasetUri(), 2, key, schema, schema, 42, "V2", fingerprint, 3, revision.scopeSha256());
         var session = session();
-        var metadata = format.insert("lake", head, Optional.of(snapshot), Optional.of(revision), session, () -> {});
+        var metadata = format.insert("lake", head, Optional.empty(), Optional.of(snapshot), Optional.of(revision), session, () -> {});
         var handle = metadata.getTableHandle(session, name);
         var stats = metadata.getTableStatistics(session, handle);
         assertEquals(11, stats.rowCount());
@@ -123,7 +124,29 @@ final class LanceManagedDeclarationFormatTest {
         assertEquals(revision, output.ordinaryBaseManifestRevision());
         assertThrows(SecurityException.class, () -> metadata.beginInsert(session(), handle));
         assertThrows(IllegalArgumentException.class, () ->
-                format.insert("lake", head, Optional.of(snapshot), Optional.empty(), session, () -> {}));
+                format.insert("lake", head, Optional.empty(), Optional.of(snapshot), Optional.empty(), session, () -> {}));
+
+        var current = new SchemaTableName("sales", "renamed");
+        var payload = org.pangrova.common.crypto.Sha256Digests.sha256Hex(head.payload());
+        var binding = Optional.of(new NameBinding(name.table(), current.table(), 31, payload));
+        var live = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var renamed = format.insert("lake", head, binding, Optional.of(snapshot), Optional.of(revision), session,
+                () -> { if (!live.get()) throw new SecurityException("Name changed again"); });
+        assertThrows(SecurityException.class, () -> renamed.getTableHandle(session, name));
+        var selected = (LanceTableHandle) renamed.getTableHandle(session, current);
+        assertEquals(id, selected.tableId());
+        assertEquals(head.datasetUri(), selected.datasetUri());
+        var append = (LanceOutputHandle) renamed.beginInsert(session, selected);
+        assertEquals(revision, append.ordinaryBaseManifestRevision());
+        assertEquals(2, append.allocation().readVersion());
+        live.set(false);
+        assertThrows(SecurityException.class, () -> renamed.beginInsert(session, selected));
+        assertThrows(SecurityException.class, () -> format.insert("lake", head,
+                Optional.of(new NameBinding("unrelated", current.table(), 31, payload)),
+                Optional.of(snapshot), Optional.of(revision), session, () -> {}));
+        assertThrows(SecurityException.class, () -> format.insert("lake", head,
+                Optional.of(new NameBinding(name.table(), current.table(), 31, "aa".repeat(32))),
+                Optional.of(snapshot), Optional.of(revision), session, () -> {}));
     }
 
     private static ConnectorSession session() {

@@ -6,6 +6,7 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.metastore.client.MetaCallDeadline;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -68,6 +69,14 @@ record IcebergFirstReadProvisioning(CatalogDescriptor catalog, Map<String, List<
                     || local != null && !local.dataScope().equals(original.metadata().scopeSha256())
                     || !memberships.add(witness.originalMembershipDigest())) {
                 throw new IOException("Changed or shared original witness for Shuffle input " + table);
+            }
+            if (local != null) {
+                var workflow = MetaCallDeadline.start(original.expiresAt(), NativeProofRoles.SDK_TIMEOUT);
+                local.requireMetadata(original, workflow);
+                if (!head.equals(meta.iceberg(coordinator, catalog.name(), "default", table))) {
+                    throw new IOException("Published Iceberg head changed during first read of " + table);
+                }
+                workflow.requireLive();
             }
         }
     }

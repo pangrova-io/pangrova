@@ -283,8 +283,13 @@ impl Transition<'_> {
             SourceIntent::ManagedIcebergCatalog(i) => self.managed_iceberg_catalog(selected, i),
             SourceIntent::QualifyNativeProofPolicy(i) if i.inspection_operation().is_ok_and(|v|v.is_some()) =>
                 self.inspect_native_origin(selected,i),
-            SourceIntent::QualifyNativeProofPolicy(i) if i.fresh_install_operation().is_ok_and(|v|v.is_some()) =>
-                self.install_fresh_native(selected,i),
+            SourceIntent::QualifyNativeProofPolicy(i) if i.install_operation().is_ok_and(|v|v.is_some()) => {
+                if matches!(i.action, meta_protocol::managed::origin::NativeProofPolicyInstallAction::Refresh { .. }) {
+                    self.rotate_native_writer(selected, i)
+                } else {
+                    self.install_fresh_native(selected, i)
+                }
+            }
             SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::AdmitMaterialization(_))=>{
                 let meta_protocol::managed::format::ManagedFormatAction::AdmitMaterialization(o)=&i.action else{return Err(PlanError::Denied);};
                 self.admit_private_native(selected,i,o)

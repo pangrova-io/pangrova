@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.protocol.catalog.LanceDeclarationFormat.NameBinding;
 import java.util.Optional;
 import java.util.List;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -12,15 +13,6 @@ public final class LanceScalarRead {
     private LanceScalarRead() {}
     public sealed interface Decision permits ProtectedRequired,Ordinary {}
     public record ProtectedRequired(String policySha256) implements Decision {}
-    /** Only the format decoder uses the original table. SQL and authorization use the selected current name. */
-    public record NameBinding(String originalTable, long appliedRevision, String originalPayloadSha256) {
-        public NameBinding {
-            if (originalTable.isBlank() || appliedRevision <= 0) {
-                throw new IllegalArgumentException("Missing Lance source binding");
-            }
-            SourceCatalogIntentCodec.digestBytes(originalPayloadSha256);
-        }
-    }
     /** Original index members are scoped to this SQL owner and the same authorized published head. */
     public record Btree(int fieldId, LanceDeclarationClient.Source members) {
         public Btree {

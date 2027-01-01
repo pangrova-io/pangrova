@@ -28,11 +28,18 @@ impl InstallNativeProofPolicy {
             _ => Ok(None),
         }
     }
-    /// Stable id of the administrative install, different from both observer receipts.
-    pub fn fresh_install_operation(&self) -> Result<Option<Hash>,CodecError>{
-        let NativeProofPolicyInstallAction::Initial{origin}=&self.action else{return Ok(None);};
-        if !super::fresh::has_fresh_commitments(origin,&self.qualification.body)?{return Ok(None);}
-        let mut b=b"PANGROVA-NATIVE-FRESH-INITIAL-INSTALL-V17\0".to_vec();b.extend(self.inspection_wire()?);Ok(Some(sha(&b)))
+    /// Distinct operation domains for initial allocation and subsequent writer delegation.
+    pub fn install_operation(&self) -> Result<Option<Hash>, CodecError> {
+        let mut b = match &self.action {
+            NativeProofPolicyInstallAction::Initial { origin }
+                if super::fresh::has_fresh_commitments(origin, &self.qualification.body)? =>
+                    b"PANGROVA-NATIVE-FRESH-INITIAL-INSTALL-V17\0".to_vec(),
+            NativeProofPolicyInstallAction::Refresh { .. } =>
+                    b"PANGROVA-NATIVE-WRITER-REFRESH-V17\0".to_vec(),
+            _ => return Ok(None),
+        };
+        b.extend(self.inspection_wire()?);
+        Ok(Some(sha(&b)))
     }
     pub fn read_original_plan(&self) -> Option<&SignedNativeOriginalNamespaceProof> {
         match &self.action {

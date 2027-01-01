@@ -82,6 +82,13 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
             }
             var row = MetaNativeDatasetAuthorities.lanceHead(access, authority.projection(), descriptor,
                     table, session.getUser());
+            if (row.nameBinding().isPresent() && (query.sqlSessionAdmission().isEmpty()
+                    || query.stageImportWrite().isPresent() || query.retainedFileAuthority().isPresent()
+                    || row.blobParent().isPresent() || !row.uri().startsWith("s3://")
+                    || !row.nameBinding().orElseThrow().currentTable().equals(table.table())
+                    || !access.canSelectAllTables(table.catalog(), table.schema()))) {
+                throw new SecurityException("Renamed Lance INSERT requires current ordinary SQL authority");
+            }
             query.stageImportWrite().ifPresent(permit -> requireStage(permit, row));
             access.requireLive();
             return row;
@@ -126,7 +133,7 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
             throw new SecurityException("A FILE copy requires its original positive S3 Blob parent");
         }
         var key = new SourceTableKey(query.tenantId(), new SchemaTableName(table.schema(), table.table()));
-        var declaration = declaration(key, row);
+        var declaration = originalDeclaration(key, row);
         var factory = new PluginConnectorHandleFactory(MetaLanceInsert.class.getClassLoader(), authority.secrets(),
                 ignored -> Optional.empty(), ignored -> Optional.empty(), authority.pluginDirectory());
         try {
@@ -134,13 +141,18 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
             boolean isGenesis;
             SourceTableState source;
             try (var lease = factory.acquireService(descriptor.provider(), LanceDeclarationFormat.class).orElseThrow()) {
-                source = lease.call(format -> format.project(descriptor.name(), declaration, row.version(), row.rows()));
-                var blobParent=row.blobParent().map(ignored -> MetaBlobParent.from(descriptor,source,row));
-                if (blobParent.isEmpty() && !row.payloadSha256().equals(Sha256Digests.sha256Hex(source.payload()))) {
+                var physical = lease.call(format -> format.project(descriptor.name(), declaration, row.version(), row.rows()));
+                var blobParent=row.blobParent().map(ignored -> MetaBlobParent.from(descriptor,physical,row));
+                if (blobParent.isEmpty() && !row.payloadSha256().equals(Sha256Digests.sha256Hex(physical.payload()))) {
                     throw new SecurityException("Managed Lance head differs from the original format payload");
                 }
+                // Allocation names the authorized SQL target but hashes the exact immutable physical payload.
+                source = row.nameBinding().isEmpty() ? physical : new SourceTableState(key, physical.tableId(),
+                        physical.datasetUri(), physical.generation(), physical.revision(), physical.version(),
+                        physical.rows(), physical.schemaSha256(), physical.payload());
                 var declared = lease.call(format -> format.restore(descriptor.name(), declaration));
-                var genesis = row.version() == 0 && row.rows() == 0 && row.parent().isEmpty() && query.stageImportWrite().isEmpty()
+                var genesis = row.nameBinding().isEmpty() && row.version() == 0 && row.rows() == 0
+                        && row.parent().isEmpty() && query.stageImportWrite().isEmpty()
                         ? lease.call(format -> format.genesisInsert(descriptor.name(), declaration, session, () -> target.requireCurrent(row),
                                 () -> authority.blobGenesis().get().requireCurrent(descriptor, session,
                                         new org.pangrova.connector.api.metadata.OriginalBlobCreateScope(declaration,
@@ -164,7 +176,8 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
                                         descriptor,session,declared.typedColumns(),names,qualified.get().workers(),controls.client(),access.deadline());
                                 target.requireCurrent(row);qualified.get();return observed;
                             }));
-                } else metadata = genesis.orElseGet(() -> lease.call(format -> format.insert(descriptor.name(), source, snapshot(descriptor, source, row),
+                } else metadata = genesis.orElseGet(() -> lease.call(format -> format.insert(descriptor.name(), physical,
+                        row.nameBinding(), snapshot(descriptor, source, row),
                         row.parent().map(parent -> parent.manifest().revision()), session, () -> target.requireCurrent(row))));
             }
             var handle = (ConnectorCatalogHandle) factory.create(descriptor);
@@ -182,6 +195,12 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
     static SourceTableState declaration(SourceTableKey key, Observed row) {
         return new SourceTableState(key, row.physicalId(), row.uri(), row.generation(), 1, 0, 0,
                 row.schema().toByteArray(), row.document().toByteArray());
+    }
+
+    private static SourceTableState originalDeclaration(SourceTableKey current, Observed row) {
+        var key = row.nameBinding().map(binding -> new SourceTableKey(current.tenant(),
+                new SchemaTableName(current.table().schema(), binding.originalTable()))).orElse(current);
+        return declaration(key, row);
     }
 
     static Optional<AcceptedSourceSnapshot> snapshot(CatalogDescriptor descriptor, SourceTableState source,
@@ -205,7 +224,7 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
     String nextPayloadSha256(long rows) {
         var descriptor = target.descriptor();
         try (var lease = factory.acquireService(descriptor.provider(), LanceDeclarationFormat.class).orElseThrow()) {
-            var next = lease.call(format -> format.project(descriptor.name(), declaration(source.key(), parent),
+            var next = lease.call(format -> format.project(descriptor.name(), originalDeclaration(source.key(), parent),
                     Math.addExact(source.version(), 1), rows));
             return Sha256Digests.sha256Hex(next.payload());
         }

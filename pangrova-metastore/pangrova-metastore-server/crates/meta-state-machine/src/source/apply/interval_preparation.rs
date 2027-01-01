@@ -78,8 +78,10 @@ fn roles(selected:&mut Selected<'_, '_>,intent:&IntervalPreparationIntent,declar
     prepared.require_roles(&target,&before,&base).map_err(err)?;
     for row in [&target,&before,&base]{
         let Some(policy)=super::native_origin::current_for_retained(selected,route,now,provider,row)? else{return Err(PlanError::Denied);};
-        let expected=policy.body.namespace(policy.original.clone()).map_err(err)?;
-        if IntervalPreparation::require_role_namespace(row,&expected).is_err(){return Err(PlanError::Denied);}
+        let Ok(namespace) = IntervalPreparation::role_namespace(row) else { return Err(PlanError::Denied); };
+        if !super::native_origin::historical::matches(selected, &policy, &namespace)? {
+            return Err(PlanError::Denied);
+        }
     }
     Ok((prepared,target,before,base))
 }

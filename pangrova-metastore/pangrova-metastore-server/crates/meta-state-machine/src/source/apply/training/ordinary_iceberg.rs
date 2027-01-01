@@ -189,7 +189,7 @@ pub(in crate::source) fn worker(s:&mut Selected<'_, '_>, t:&ordinary::scan::Task
         route,now,provider,admitted.expires_at)? else{return Ok(None)};
     let IcebergInputProvenance::NativeMembershipEvidence{digest,namespace,..}=&i.provenance else{return Ok(None)};
     let Some(policy)=crate::source::apply::native_origin::current_for_table(s,route,now,provider,&i.table)? else{return Ok(None)};
-    if *digest!=t.membership || policy.body.namespace(policy.original.clone()).map_err(err)?!=**namespace
+    if *digest!=t.membership || !crate::source::apply::native_origin::historical::matches(s, &policy, namespace)?
         || s.exhausted {return Ok(None)}
     Ok(Some(i.valid_through))
 }

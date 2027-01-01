@@ -627,6 +627,7 @@ pub enum SourceCell {
     OrdinaryNativeAdmission(Box<crate::managed::format::OrdinaryNativeAdmission>),
     PrivateNativeAdmission(Box<crate::managed::format::PrivateNativeAdmission>),
     NativeFreshOrigin(Box<crate::managed::origin::fresh::FreshRecord>),
+    NativePriorPolicy(Box<crate::managed::origin::NativePriorPolicy>),
     OrdinaryIcebergAppendSlot(Box<crate::managed::iceberg::OrdinaryAppendSlot>),
     OrdinaryIcebergAppendClaim(Box<crate::managed::iceberg::OrdinaryAppendObject>),
     OrdinaryIcebergPositiveHistory(Box<crate::managed::iceberg::OrdinaryPositiveHistory>),
@@ -738,6 +739,7 @@ impl SourceCell {
             | Self::NativeOriginInspection(_)
             | Self::OrdinaryNativeAdmission(_)
             | Self::PrivateNativeAdmission(_)
+            | Self::NativePriorPolicy(_)
             | Self::NativeFreshOrigin(_)
             | Self::OrdinaryIcebergAppendSlot(_)
             | Self::OrdinaryIcebergAppendClaim(_)
@@ -843,6 +845,7 @@ impl SourceCell {
             Self::NativeOriginInspection(v) => { p.push(121); v.append(&mut p, revision)?; }
             Self::OrdinaryNativeAdmission(v)=>{p.push(134);v.append(&mut p,revision)?;}
             Self::PrivateNativeAdmission(v)=>{p.push(135);v.append(&mut p,revision)?;}
+            Self::NativePriorPolicy(v) => { p.push(140); v.append(&mut p, revision)?; }
             Self::NativeFreshOrigin(v) => {p.push(131); v.append(&mut p,revision)?;}
             Self::IcebergMembershipArchive(v) => { p.push(123); v.append(&mut p, revision)?; }
             Self::OrdinaryIcebergAppendSlot(v) => { p.push(103); v.append(&mut p, revision)?; }
@@ -1134,6 +1137,7 @@ impl SourceCell {
             123 => Self::IcebergMembershipArchive(read_large_native_owner(&mut r,crate::managed::format::IcebergMembershipArchive::read)?),
             134=>Self::OrdinaryNativeAdmission(read_large_native_owner(&mut r,crate::managed::format::OrdinaryNativeAdmission::read)?),
             135=>Self::PrivateNativeAdmission(read_large_native_owner(&mut r,crate::managed::format::PrivateNativeAdmission::read)?),
+            140 => Self::NativePriorPolicy(read_large_native_owner(&mut r, crate::managed::origin::NativePriorPolicy::read)?),
             131 => Self::NativeFreshOrigin(read_large_native_owner(&mut r,crate::managed::origin::fresh::FreshRecord::read)?),
             121 => Self::NativeOriginInspection(Box::new(crate::managed::origin::observation::NativeOriginInspection::read(&mut r)?)),
             103 => Self::OrdinaryIcebergAppendSlot(Box::new(crate::managed::iceberg::OrdinaryAppendSlot::read(&mut r)?)),
@@ -1310,6 +1314,12 @@ pub fn iceberg_membership_archive_key(generation: u64, write: &crate::managed::f
     id.extend(write.commitment()?);
     source_key(generation,32,&id)
 }
+pub fn native_prior_policy_key(generation: u64, digest: [u8; 32]) -> Result<Vec<u8>, CodecError> {
+    crate::source::session::require_hash(&digest)?;
+    let mut id = b"native-prior-policy/v1:".to_vec();
+    id.extend(digest);
+    source_key(generation, 32, &id)
+}
 pub fn native_fresh_origin_key(generation:u64)->Result<Vec<u8>,CodecError>{source_key(generation,32,b"native-origin-fresh-allocation/v1")}
 pub fn native_origin_inspection_key(generation: u64) -> Result<Vec<u8>, CodecError> { source_key(generation, 32, b"native-origin-inspection/v1") }
 pub fn native_global_name_custody_key(generation: u64) -> Result<Vec<u8>, CodecError> {
@@ -1479,6 +1489,7 @@ impl SourceCell {
             Self::NativeOriginInspection(_) => native_origin_inspection_key(generation),
             Self::OrdinaryNativeAdmission(v)=>ordinary_native_admission_key(generation,&v.request.owner.write.owner.execution_id),
             Self::PrivateNativeAdmission(v)=>materialization_native_admission_key(generation,&v.request.original.owner.execution_id),
+            Self::NativePriorPolicy(row) => native_prior_policy_key(generation, row.policy.body.commitment()?),
             Self::NativeFreshOrigin(_) => native_fresh_origin_key(generation),
             Self::OrdinaryIcebergAppendSlot(v) => v.slot.key(generation),
             Self::OrdinaryIcebergAppendClaim(v) => v.claim_key(generation),
@@ -1954,7 +1965,7 @@ impl SourceIntent {
     /// has a separate authenticated bootstrap entry.
     pub fn require_ordinary_authority(&self) -> Result<(), SourceAuthorityRejection> {
         match self {
-            Self::QualifyNativeProofPolicy(i) if i.inspection_operation().is_ok_and(|v|v.is_some()) || i.fresh_install_operation().is_ok_and(|v|v.is_some()) => Ok(()),
+            Self::QualifyNativeProofPolicy(i) if i.inspection_operation().is_ok_and(|v|v.is_some()) || i.install_operation().is_ok_and(|v|v.is_some()) => Ok(()),
             Self::ManagedFormat(i) if matches!(&i.action,crate::managed::format::ManagedFormatAction::AdmitOrdinary(_))=>Ok(()),
             Self::ManagedFormat(i) if matches!(&i.action,crate::managed::format::ManagedFormatAction::Control(_)|crate::managed::format::ManagedFormatAction::BoundEffect{..})=>Ok(()),
             Self::ManagedFormat(i) if matches!(&i.action,crate::managed::format::ManagedFormatAction::AdmitMaterialization(_))=>Ok(()),
@@ -2915,7 +2926,7 @@ impl SourceAuthorityCommand {
                 crate::managed::format::ManagedFormatAction::AdmitMaterialization(o)=>Some(o.operation(&i.write)?.to_vec()),
                 _=>None,
             },
-            SourceIntent::QualifyNativeProofPolicy(i) => i.inspection_operation()?.or(i.fresh_install_operation()?).map(|hash|hash.to_vec()),
+            SourceIntent::QualifyNativeProofPolicy(i) => i.inspection_operation()?.or(i.install_operation()?).map(|hash|hash.to_vec()),
             SourceIntent::OrdinaryIcebergAppend(i) => Some(i.operation_id()?.to_vec()),
             SourceIntent::LanceProtectedRead(i) => Some(i.operation_id()?),
             SourceIntent::LanceBlobReader(i) => Some(i.operation_id()?),

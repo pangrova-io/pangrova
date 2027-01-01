@@ -186,11 +186,19 @@ pub(in crate::source) fn current(
     {
         return Ok(false);
     }
-    let Some(SourceCell::Head(head)) =
-        selected.source(published::source_head_key(g, source).map_err(err)?)?
-    else {
-        return Ok(false);
-    };
+    let Some(lookup) = super::lance_namespace::binding::select(selected, name, &source.deployment_incarnation)?
+        else {return Ok(false)};
+    if lookup.logical_source() != *source { return Ok(false); }
+    if lookup.revision.is_some() {
+        let Some(attempt) = plan.original().map_err(err)?.attempt else {return Ok(false)};
+        let Some(AclCell::AuthorizationRevision(revision)) = selected.acl(AclIdentity::AuthorizationRevision)?
+            else {return Ok(false)};
+        if !lookup.admitted_writer(selected, &attempt.query_or_job_id, &plan.principal)?
+            || !lance_declaration::scalar_read::full_select(selected, &plan.principal, revision, source)? {
+            return Ok(false);
+        }
+    }
+    let head = lookup.current.head;
     if plan.base_version == 0 {
         use meta_protocol::source::lance::{declaration_key, Slot as DeclarationSlot};
         let key = declaration_key(g, source.table_uuid().map_err(err)?).map_err(err)?;
@@ -200,7 +208,7 @@ pub(in crate::source) fn current(
         let DeclarationSlot::Document(d) = *row else {
             return Ok(false);
         };
-        if d.event_table() || d.source != *source
+        if d.event_table() || d.source != head.source
             || d.schema_sha256 != plan.schema
             || d.declaration_sha256 != plan.source_digest
             || head != d.initial()
@@ -222,8 +230,7 @@ pub(in crate::source) fn current(
     // candidate even when a rule is active, so the elected write can measure the
     // committed version. All finalization effects except ACK of an already
     // existing custody claim independently require permits_quality_commit.
-    if head.source != *source
-        || head.head_revision != plan.revision
+    if head.head_revision != plan.revision
         || head.version != plan.base_version
         || head.schema_sha256 != plan.schema
         || head.ordinary.as_ref().map(|h| &h.manifest) != plan.manifest.as_ref()

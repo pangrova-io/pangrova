@@ -971,6 +971,19 @@ impl RunningGroup {
             .await
     }
 
+    /// Current allocation commitment for the original administrator. No observer material.
+    pub async fn read_native_renewal(
+        &self,
+        route: MetaScopeRoute,
+        expected_policy: [u8; 32],
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<authority::CoordinatorMetadataRead<[u8; 32]>, ReadFailure> {
+        authority::read_native_renewal(&self.raft, route, expected_policy, certificate, deadline, clock)
+            .await
+    }
+
     pub async fn read_native_origin_observation(
         &self,
         route: MetaScopeRoute,

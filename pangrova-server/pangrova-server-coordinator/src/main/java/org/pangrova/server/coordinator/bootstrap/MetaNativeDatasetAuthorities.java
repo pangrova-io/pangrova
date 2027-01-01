@@ -133,7 +133,7 @@ final class MetaNativeDatasetAuthorities {
         var name = new Name(tenant, principal, access.revision(), descriptor.name(),
                 descriptor.incarnationId(), descriptor.revision(), table.schema(), table.table());
         var deadline = access.deadline();
-        var row = runtime.sourcePublicationAuthority().lanceDeclarations().read(
+        var row = runtime.sourcePublicationAuthority().lanceDeclarations().readInsert(
                 runtime.sourceActor(deadline), name, deadline, access.workflow());
         if (!row.storageScope().equals(OrdinaryPublicationStorage.declarationScope(descriptor, row.uri()))) {
             throw new SecurityException("Lance requires the original storage deployment");

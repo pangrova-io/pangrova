@@ -1,6 +1,6 @@
 # Qualifying a fresh managed-native S3 allocation
 
-This command is for a **new, independently provisioned** allocation. It does not
+The fresh qualification stages are for a **new, independently provisioned** allocation. It does not
 sign a release, enroll a process, initialize a bucket, change IAM, repair an
 existing allocation, or grant a SQL write. Formal qualification applies only
 to fresh AWS allocations. The isolated MinIO procedure below supplies local
@@ -75,6 +75,12 @@ of the same name. The roster carries public names prefixed by `minio:user:`.
 | `pvnativedataread` | Read data objects and their versions |
 | `pvnativeobserve` | Read both roots, list versions and pending uploads, inspect bucket controls and read IAM bindings and policies |
 
+For local Shuffle, the data reader lists all versions under `warehouse/`
+before the first write. After publication it reads each authorized Iceberg
+metadata object by key and immutable version. It checks the length and SHA-256
+against the retained receipt and reselects the same table head before the
+original authorization expires.
+
 The provisioner computes `MinioQualificationGrants.guard(proofBucket,
 dataBucket, proof)` separately for each root before signing. The observer
 uses its own long-term credentials. It reads all six user bindings and
@@ -138,6 +144,40 @@ owner, path style, exact encryption settings, and the observer's own credentials
 **Do not copy the producer's credential into an observer route.** The observer
 checks the actual AWS controls and immutable versions before attesting; arbitrary
 prefixes or an S3-compatible server are not substitutes.
+
+## Refresh an installed writer
+
+Use the enrolled administrator's own mTLS configuration and the original
+dual-signed replacement policy for the same exclusive allocation. Stop admitting
+writer work and let all in-flight operations settle before requesting the
+refresh. Keep both currently authorized commitments in the change record.
+MetaServer rechecks the old policy, global custody and active work at commit.
+
+```sh
+java -cp "$COORDINATOR_CLASSPATH" org.pangrova.server.coordinator.bootstrap.NativeFreshQualificationMain \
+  --config "$ABSOLUTE_ADMIN_YAML" --native-refresh-request "$ABSOLUTE_REFRESH_JSON"
+```
+
+The refresh file uses the same strict JSON and signed-file limits. Supply only
+the following fields. Do not combine the two request flags or supply observer
+arguments.
+
+| Field | Value |
+|---|---|
+| `version`, `step` | `1`, `REFRESH` |
+| `deadline`, `statusDeadline` | The same absolute UTC instant at microsecond precision for the initial submission |
+| `localCertificateSha256`, `administratorCertificateSha256`, `administratorEnrollmentRevision` | Both leaf digests must equal the current enrolled administrator's certificate. Supply its exact enrollment revision. |
+| `policy`, `policySha256` | The replacement policy artifact with all six fields specified above, and its new signed policy commitment |
+| `exclusiveNamespaceSha256` | Existing exclusive namespace commitment |
+| `expectedPolicySha256`, `expectedGlobalCustodySha256` | Current policy commitment and the global custody digest from the same authorized MetaServer observation. A published object root cannot substitute for the global digest. |
+
+If the response is lost, keep the original inputs, exact policy file, object
+version and `deadline`. Change only `step` to `RESOLVE_REFRESH` and
+`statusDeadline` to a fresh bounded read deadline. Invoke the same command.
+This reads the original operation even after the previous policy has been
+superseded. Only a confirmed qualification receipt prints a revision. An
+unavailable or missing result remains unresolved. Never resubmit a refresh
+to discover its outcome.
 
 ## Runtime roles for Native SDK slot verification
 

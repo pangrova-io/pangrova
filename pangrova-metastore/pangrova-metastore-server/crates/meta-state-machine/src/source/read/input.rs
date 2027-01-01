@@ -156,7 +156,7 @@ fn retained_native_route(s:&mut Selected<'_,'_>, ctx:&IcebergInputContext<'_>,re
         let Some(current)=crate::source::apply::native_origin::current_for_table(s,ctx.source_route,ctx.now,ctx.provider,table)? else{return Ok(None)};
         // This new private physical route never substitutes a latest proof or ignores a
         // rotated/different allocation. Digest-only public/signed reads remain unchanged.
-        if current.body.namespace(current.original.clone()).map_err(err)?!=**namespace || s.exhausted {return Ok(None)}
+        if !crate::source::apply::native_origin::historical::matches(s, &current, namespace)? || s.exhausted {return Ok(None)}
     }
     Ok(result)
 }

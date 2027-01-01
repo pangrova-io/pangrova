@@ -337,7 +337,7 @@ pub(in crate::source) fn dependency_task_authority(selected:&mut Selected<'_, '_
         .ok().as_ref()!=Some(&generation) {return Ok(None)}
     let IcebergInputProvenance::NativeMembershipEvidence{digest,canonical,namespace}=IcebergInputProvenance::selected_native(&head,true).map_err(err)? else{return Ok(None)};
     let Some(policy)=super::native_origin::current_for_identity(selected,route,now,provider,&head.identity)? else{return Ok(None)};
-    if digest!=input.roster_sha256||policy.body.namespace(policy.original.clone()).map_err(err)?!=*namespace||selected.exhausted{return Ok(None)}
+    if digest!=input.roster_sha256||!crate::source::apply::native_origin::historical::matches(selected, &policy, &namespace)?||selected.exhausted{return Ok(None)}
     let evidence=dependency_native_evidence(&row,signed,&canonical,digest,&source.location).map_err(err)?;
     let output=Box::new(crate::source::worker::IcebergWriteHead{canonical_metadata_ref:refresh.metadata_reference().map_err(err)?,
         table_location:refresh.prepared.location.clone(),metadata_location:refresh.prepared.metadata_location.clone(),format_version:refresh.prepared.format_version});

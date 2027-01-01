@@ -949,7 +949,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                     if (retiredReceipt.getLifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED) {
                         throw new IllegalStateException("Coordinator Meta retirement not committed");
                     }
-                    retired = true;
+                    recordDrainProgress(retiredReceipt);
                 }
             }
         } catch (RuntimeException | Error membershipFailure) {
@@ -997,6 +997,8 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             drainCommitted = true;
         } else if (receipt.getLifecycle() == CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED) {
             retired = true;
+            LOG.info("event=coordinator_meta_membership_retired coordinatorId={} incarnation={} revision={}",
+                    coordinatorId, incarnation, receipt.getAppliedRevision());
         }
     }
 

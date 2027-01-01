@@ -7,7 +7,7 @@ use meta_protocol::{
     },
     managed::{
         format::{ManagedFormatJournal, OrdinaryNativeAdmission},
-        policy::{native_proof_policy_key, SignedNativeProofPolicy},
+        policy::SignedNativeProofPolicy,
     },
     source::{
         query::{admission_key, OriginalQueryAdmission},
@@ -37,8 +37,7 @@ impl SourceSnapshotContext<'_, '_> {
         let w = &j.write;
         let execution = &w.owner.execution_id;
         let (r, policy) =
-            SignedNativeProofPolicy::decode(&self.raw(&native_proof_policy_key(g).map_err(err)?)?)
-                .map_err(err)?;
+            self.policy_for_original(j)?;
         let SourceCell::NativeFreshOrigin(f) =
             self.source(source::native_fresh_origin_key(g).map_err(err)?)?
         else {
@@ -137,10 +136,7 @@ impl SourceSnapshotContext<'_, '_> {
         };
         if let Some(e) = j.window_witness.as_ref() {
             e.require(&j.write, &j.phase).map_err(err)?;
-            let (_, p) = SignedNativeProofPolicy::decode(
-                &self.raw(&native_proof_policy_key(g).map_err(err)?)?,
-            )
-            .map_err(err)?;
+            let (_, p) = self.policy_for_original(j)?;
             if let Some(seal) = &e.latest {
                 seal.require(&j.write, &window.checkpoint).map_err(err)?;
                 let [sdk] = seal.source.active.as_slice() else {
@@ -206,10 +202,7 @@ impl SourceSnapshotContext<'_, '_> {
             }
             seal.require(&c.domain, root, &j.write).map_err(err)?;
 
-            let (_, p) = SignedNativeProofPolicy::decode(
-                &self.raw(&native_proof_policy_key(g).map_err(err)?)?,
-            )
-            .map_err(err)?;
+            let (_, p) = self.policy_for_original(j)?;
             for pg in [&seal.fold.first_verified_slot, &seal.fold.pending_page] {
                 self.check_original_page_actor(
                     &j.write,
@@ -313,8 +306,7 @@ impl SourceSnapshotContext<'_, '_> {
             }
         }
         let (r, policy) =
-            SignedNativeProofPolicy::decode(&self.raw(&native_proof_policy_key(g).map_err(err)?)?)
-                .map_err(err)?;
+            self.policy_for_original(j)?;
         let SourceCell::NativeOriginInspection(origin) =
             self.source(source::native_origin_inspection_key(g).map_err(err)?)?
         else {
@@ -598,10 +590,7 @@ impl SourceSnapshotContext<'_, '_> {
         self.check_original_native_owner(&j, None)?;
         last.require(&c.domain, &c.published, &j.write)
             .map_err(err)?;
-        let (_, p) = SignedNativeProofPolicy::decode(
-            &self.raw(&native_proof_policy_key(self.generation).map_err(err)?)?,
-        )
-        .map_err(err)?;
+        let (_, p) = self.policy_for_original(&j)?;
         self.check_original_page_actor(
             &j.write,
             last.fold

@@ -7,6 +7,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceDeclarationFormat.NameBinding;
 import org.pangrova.protocol.meta.v1.LanceClosedDataFile;
 import org.pangrova.protocol.meta.v1.LanceDeclarationObservation;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Destination;
@@ -265,7 +266,7 @@ public final class LanceDeclarationClient {
             index = Optional.of(new LanceScalarRead.Btree(field, members));
         }
         var authorized = index;
-        var nameBinding = scalarBinding(row);
+        var nameBinding = nameBinding(row);
         var declaration = scalarDeclarationDigest(row, nameBinding);
         var raw=ByteString.copyFrom(encode(out->{
             out.writeInt(btree ? 0x4c425031 : 0x4c535031);SourcePublicationIntentCodec.writeSourceIdentity(out,physical);
@@ -291,7 +292,7 @@ public final class LanceDeclarationClient {
                 digest(row.getSchemaSha256()),row.getDeclaration(),manifest,raw,index,nameBinding);
     }
 
-    static Optional<LanceScalarRead.NameBinding> scalarBinding(LanceDeclarationObservation row) {
+    static Optional<NameBinding> nameBinding(LanceDeclarationObservation row) {
         if (!row.hasNameBinding()) return Optional.empty();
         var binding = row.getNameBinding();
         if (binding.getOriginalTable().isBlank() || binding.getCurrentTable().isBlank()
@@ -301,13 +302,13 @@ public final class LanceDeclarationClient {
                 || binding.getDeclarationSha256().size() != 32 || binding.getAppliedRevision() <= 0
                 || Long.compareUnsigned(binding.getAppliedRevision(), row.getApplied().getIndex()) > 0
                 || !binding.getUnknownFields().asMap().isEmpty()) throw invalid(ERROR);
-        return Optional.of(new LanceScalarRead.NameBinding(binding.getOriginalTable(),
+        return Optional.of(new NameBinding(binding.getOriginalTable(), binding.getCurrentTable(),
                 binding.getAppliedRevision(), digest(row.getHeadPayloadSha256())));
     }
 
     /** The pin must expire even when a subsequent rename restores the same spelling. */
     static ByteString scalarDeclarationDigest(LanceDeclarationObservation row,
-            Optional<LanceScalarRead.NameBinding> binding) {
+            Optional<NameBinding> binding) {
         if (binding.isEmpty()) return row.getDeclarationSha256();
         return ByteString.copyFrom(hash(NAME_BINDING, encode(out -> {
             row.getDeclarationSha256().writeTo(out);
@@ -368,7 +369,14 @@ public final class LanceDeclarationClient {
     /** The original declaration and the current head are observed in the same read view. */
     public record Observed(long generation, long revision, long version, long rows, ByteString schema,
                            ByteString document, UUID uuid, String physicalId, String uri, String storageScope,
-                           String payloadSha256, Optional<Parent> parent, Optional<BlobParent> blobParent) {
+                           String payloadSha256, Optional<Parent> parent, Optional<BlobParent> blobParent,
+                           Optional<NameBinding> nameBinding) {
+        public Observed(long generation, long revision, long version, long rows, ByteString schema,
+                ByteString document, UUID uuid, String physicalId, String uri, String storageScope,
+                String payloadSha256, Optional<Parent> parent, Optional<BlobParent> blobParent) {
+            this(generation, revision, version, rows, schema, document, uuid, physicalId, uri, storageScope,
+                    payloadSha256, parent, blobParent, Optional.empty());
+        }
         public Observed(long generation,long revision,long version,long rows,ByteString schema,ByteString document,
                 UUID uuid,String physicalId,String uri,String storageScope,String payloadSha256,Optional<Parent> parent) {
             this(generation,revision,version,rows,schema,document,uuid,physicalId,uri,storageScope,payloadSha256,parent,Optional.empty());
@@ -666,6 +674,11 @@ public final class LanceDeclarationClient {
     /** Resolve the originally authorized name before opening a statement-local metadata lease. */
     public Observed read(SourceCoordinatorActor actor, Name name, Instant deadline, MetaCallDeadline workflow) {
         return read(request(actor, name, deadline).build(), deadline, workflow);
+    }
+
+    /** Only foreground ordinary INSERT may project a renamed parent into a write handle. */
+    public Observed readInsert(SourceCoordinatorActor actor, Name name, Instant deadline, MetaCallDeadline workflow) {
+        return read(request(actor, name, deadline).build(), deadline, workflow, true);
     }
 
     ReadLanceDeclarationRequest.Builder request(SourceCoordinatorActor actor, Name target, Instant deadline) {
@@ -1140,23 +1153,33 @@ public final class LanceDeclarationClient {
     }
 
     private Observed read(ReadLanceDeclarationRequest request, Instant deadline, MetaCallDeadline workflow) {
+        return read(request, deadline, workflow, false);
+    }
+
+    private Observed read(ReadLanceDeclarationRequest request, Instant deadline, MetaCallDeadline workflow,
+            boolean insert) {
         var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),
                 ReadLanceDeclarationResponse.parser(), MAX_FRAME);
         workflow.limit(deadline);
         var response = MetaClient.unary(channel, method, request, MAX_FRAME, workflow);
         var row = response.getObservation();
         if (row.hasMaintenance() || row.getDataFilesCount() != 0) throw invalid(ERROR);
-        return decode(response, request, deadline, workflow);
+        return decode(response, request, deadline, workflow, insert);
     }
 
     private Observed decode(ReadLanceDeclarationResponse response, ReadLanceDeclarationRequest request,
             Instant deadline, MetaCallDeadline workflow) {
+        return decode(response, request, deadline, workflow, false);
+    }
+
+    private Observed decode(ReadLanceDeclarationResponse response, ReadLanceDeclarationRequest request,
+            Instant deadline, MetaCallDeadline workflow, boolean insert) {
         if (response.hasUnavailable()) {
             throw new IllegalStateException("Lance declaration refused "
                     + SourceAuthorityChecks.requireReason(response.getUnavailable()));
         }
         var row = response.getObservation();
-        if (!response.hasObservation() || !row.getSelection().equals(request) || row.hasNameBinding()
+        if (!response.hasObservation() || !row.getSelection().equals(request) || row.hasNameBinding() && (!insert || row.hasBlobHead() || row.hasMaintenance() || row.hasCompactionMembers())
                 || request.getCompactionCandidate() != row.hasCompactionMembers()
                 || request.hasCompactionCandidate() && !request.getCompactionCandidate()
                 || request.hasOriginalOssBtreeDdl() != (row.getOriginalOssBtreeDataSha256().size()==32)
@@ -1218,6 +1241,7 @@ public final class LanceDeclarationClient {
         if (row.getGeneration() != 1 || row.getHeadRevision() - 1 != row.getVersion()) throw invalid(ERROR);
         return new Observed(row.getGeneration(), row.getHeadRevision(), row.getVersion(), row.getRowCount(),
                 row.getSchemaSha256(), row.getDeclaration(), new UUID(uuid.getLong(), uuid.getLong()),
-                row.getPhysicalId(), row.getDatasetUri(), scope, HexFormat.of().formatHex(payload), parent(row, scope));
+                row.getPhysicalId(), row.getDatasetUri(), scope, HexFormat.of().formatHex(payload), parent(row, scope),
+                Optional.empty(), nameBinding(row));
     }
 }

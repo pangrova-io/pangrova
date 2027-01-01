@@ -63,7 +63,10 @@ pub(in crate::source) fn bound(
     let Slot::Bound(current) = *cell else {
         return Err(err("invalid reverse Lance name"));
     };
-    if current.name != *name || at != revision || current.published >= at {
+    if current.name != *name
+        || at != revision.max(current.published)
+        || current.published == revision
+    {
         return Err(err("Lance name and reverse identity differ"));
     }
     Ok(*current)
@@ -75,6 +78,64 @@ pub(in crate::source) struct SelectedHead {
 }
 
 impl SelectedHead {
+    pub(in crate::source) fn logical_source(&self) -> published::SourceIdentity {
+        let mut source = self.current.head.source.clone();
+        source.table.clone_from(&self.current.name.table);
+        source
+    }
+
+    /// The name must have existed before the original admission, including
+    /// after a move back. Later task registrations cannot refresh this cut.
+    pub(in crate::source) fn admitted_writer(
+        &self,
+        s: &mut Selected<'_, '_>,
+        execution: &str,
+        principal: &str,
+    ) -> io::Result<bool> {
+        let Some(bound_at) = self.revision else {
+            return Ok(true);
+        };
+        let Some((frozen, grant)) = s.admission_record(execution.as_bytes())? else {
+            return Ok(false);
+        };
+        let name = &self.current.name;
+        if !self.current.head.source.dataset_uri.starts_with("s3://")
+            || bound_at >= frozen
+            || grant.owner.tenant != name.table.tenant
+            || grant.owner.principal != principal
+            || !matches!(
+                grant.origin,
+                meta_protocol::source::query::QueryOrigin::Ordinary
+                    | meta_protocol::source::query::QueryOrigin::Session { .. }
+            )
+        {
+            return Ok(false);
+        }
+        if let Some(child) =
+            meta_protocol::source::file::import::possible_child(s.generation, execution)
+                .map_err(err)?
+        {
+            if s.source(child)?.is_some() {
+                return Ok(false);
+            }
+        }
+        if s.subject(execution.as_bytes())?
+            .is_some_and(|subject| subject.file_plan().is_some())
+        {
+            return Ok(false);
+        }
+        let Some(owned) = load_acl(s, &name.table.tenant, principal)? else {
+            return Ok(false);
+        };
+        let refs = owned.refs();
+        let acl = owned.view(&refs);
+        Ok(
+            allowed_after_reuse(&acl, &name.table, principal, &["SELECT", "ALTER", "INSERT"])
+                && acl.require_insert(principal, &name.table).is_ok()
+                && !s.exhausted,
+        )
+    }
+
     pub(super) fn declaration(&self, d: &lance::Declaration) -> io::Result<[u8; 32]> {
         match self.revision {
             Some(at) => self
@@ -100,7 +161,10 @@ impl SelectedHead {
             head,
         } = self.current;
         let old = name.key(g).map_err(err)?;
-        if applied <= self.revision.unwrap_or(published) || created > published || d.event_table() {
+        if applied <= self.revision.unwrap_or(0).max(published)
+            || created > published
+            || d.event_table()
+        {
             return Err(conflict());
         }
         let digest = if head.version == 0 {
@@ -203,6 +267,14 @@ impl SelectedHead {
             _ => return Err(conflict()),
         }
         if let Some(bound_at) = self.revision {
+            let previous = Slot::PreviousName {
+                name: Box::new(name.clone()),
+                bound_at,
+            };
+            if selected.source(previous.key(g).map_err(err)?)?.is_some() {
+                return Err(conflict());
+            }
+            changes.push(put(previous)?);
             if !matches!(action, Action::Rename { .. }) {
                 changes.push(put(Slot::RetiredName {
                     name: Box::new(name),

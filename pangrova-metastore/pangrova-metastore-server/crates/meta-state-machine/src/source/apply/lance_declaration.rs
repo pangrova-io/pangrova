@@ -474,10 +474,20 @@ pub(in crate::source::apply) fn read_selected(
     };
     let Some(lookup) = lance_namespace::binding::select(&mut selected, &q.table, &q.catalog_incarnation)?
         else {return Ok(None)};
-    // A moved name has a separate, revision-bound read authority. Ordinary
-    // writes, maintenance and protected reads cannot borrow a scalar permit.
+    // An ordinary INSERT planner may read its exact unprotected declaration.
+    // No history request, FILE, Blob, maintenance or Dataset grant is implied.
     if lookup.revision.is_some() && q.scalar.is_none() {
-        return Ok(None);
+        if !q.by_name() || !lookup.current.head.source.dataset_uri.starts_with("s3://")
+            || q.original.is_some() || q.append.is_some() || q.compaction_candidate
+            || q.dataset.is_some() || q.quality.is_some() || q.maintenance.is_some()
+            || q.official_btree.is_some() || q.protected.is_some() || q.reader.is_some()
+            || q.blob_audit.is_some() || q.custody_counts || lookup.current.head.accepted.is_some()
+            || !lance_namespace::binding::allowed_after_reuse(&acl, &q.table, &q.principal, &["SELECT","ALTER","INSERT"])
+            || !scalar_read::full_select(&mut selected, &q.principal, q.authorization_revision,
+                &lookup.logical_source())?
+        {
+            return Ok(None);
+        }
     }
     let head = lookup.current.head.clone();
     let s = &head.source;
@@ -672,7 +682,7 @@ pub(in crate::source::apply) fn read_selected(
         Vec::new()
     };
     Ok(Some(Observation {
-         name_revision: None, sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:None,
+         name_revision: lookup.revision, sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:None,
         positive_blob,
         data,
         valid_through,

@@ -678,7 +678,7 @@ pub(super) async fn read(
             _ => return Err(ReadFailure::Unavailable),
         }};
         let name_binding = if let Some(applied_revision) = v.value.name_revision {
-            if ordinary_scalar_plan.is_none() || protected {return Err(ReadFailure::Unavailable);}
+            if protected || blob_head.is_some() {return Err(ReadFailure::Unavailable);}
             Some(wire::lance_declaration_observation::NameBinding {
                 original_table: source.table.table.clone(),
                 current_table: request.table.clone(),

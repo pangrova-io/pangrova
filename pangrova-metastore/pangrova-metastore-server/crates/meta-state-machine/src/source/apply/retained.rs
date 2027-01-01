@@ -115,11 +115,7 @@ pub(super) fn input_request(
             else {
                 return Ok(None);
             };
-            if current
-                .body
-                .namespace(current.original.clone())
-                .map_err(err)?
-                != **namespace
+            if !crate::source::apply::native_origin::historical::matches(selected, &current, namespace)?
             {
                 return Ok(None);
             }
@@ -269,11 +265,7 @@ fn dependency_target(
     else {
         return Ok(None);
     };
-    if policy
-        .body
-        .namespace(policy.original.clone())
-        .map_err(err)?
-        != *namespace
+    if !crate::source::apply::native_origin::historical::matches(selected, &policy, &namespace)?
     {
         return Ok(None);
     }
@@ -552,11 +544,7 @@ pub(super) fn interval_roles(
     else {
         return Err(PlanError::Denied);
     };
-    if policy
-        .body
-        .namespace(policy.original.clone())
-        .map_err(err)?
-        != *namespace
+    if !crate::source::apply::native_origin::historical::matches(selected, &policy, &namespace)?
     {
         return Err(PlanError::Denied);
     }

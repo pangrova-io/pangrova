@@ -208,12 +208,8 @@ record MetaFreshNativeObserver(
             SourcePublicationAuthorityClient.OriginalCall call,
             Instant end,
             MetaCallDeadline flow) {
-        var result = client.mutate(call, flow);
-        if (result instanceof SourcePublicationAuthorityClient.Known) return result;
-        // A lost reply is never a fresh grant. Resolve the identical immutable
-        // operation once, under this original deadline, without a second mutation.
-        var resolved = client.resolve(call, end, flow);
-        return resolved instanceof SourcePublicationAuthorityClient.Known known ? known : result;
+        flow.limit(end);
+        return client.mutateOrResolve(call, flow);
     }
 
     private Store select(String root, String scope) {

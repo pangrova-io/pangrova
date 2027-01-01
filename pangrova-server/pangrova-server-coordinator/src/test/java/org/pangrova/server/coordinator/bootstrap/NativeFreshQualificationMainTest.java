@@ -100,6 +100,48 @@ class NativeFreshQualificationMainTest {
     }
 
     @Test
+    void refreshRequiresTheAdministratorAndBothOriginalPreconditions() throws IOException {
+        String original = """
+                {"version":1,"step":"REFRESH","deadline":"2030-01-01T00:00:00Z",
+                 "statusDeadline":"2030-01-01T00:00:00Z",
+                 "localCertificateSha256":"%1$s","administratorCertificateSha256":"%1$s",
+                 "administratorEnrollmentRevision":7,"policySha256":"%2$s",
+                 "exclusiveNamespaceSha256":"%3$s","expectedPolicySha256":"%4$s",
+                 "expectedGlobalCustodySha256":"%5$s",
+                 "policy":{"file":"/operator/new-policy.bin","scope":"%6$s",
+                           "key":"scope/native-policy/%2$s.bin","version":"provider-v2",
+                           "length":17,"sha256":"%7$s"}}
+                """.formatted(h('a'), h('b'), h('c'), h('d'), h('e'), h('f'), h('1'));
+        var path = dir.resolve("renewal.json");
+        var request = NativeFreshQualificationMain.readRenewal(Files.writeString(path, original));
+        assertEquals(NativeFreshQualificationMain.RenewalStep.REFRESH, request.step());
+        assertThrows(IOException.class, () -> NativeFreshQualificationMain.read(path));
+        String later = original.replace("statusDeadline\":\"2030", "statusDeadline\":\"2031");
+        var status = NativeFreshQualificationMain.readRenewal(
+                Files.writeString(path, later.replace("REFRESH", "RESOLVE_REFRESH")));
+        assertEquals(NativeFreshQualificationMain.RenewalStep.RESOLVE_REFRESH, status.step());
+        assertEquals(request.deadline(), status.deadline());
+        assertEquals(request.policy(), status.policy());
+        assertEquals(request.expectedPolicySha256(), status.expectedPolicySha256());
+        assertEquals(request.expectedGlobalCustodySha256(), status.expectedGlobalCustodySha256());
+        for (String invalid : java.util.List.of(
+                later,
+                original.replaceFirst(h('a'), h('9')),
+                original.replace(h('d'), h('b')),
+                original.replace(h('e'), h('0')),
+                original.replace("expectedPolicySha256", "previous"),
+                original.replace("expectedGlobalCustodySha256", "custody"),
+                original.replace("REFRESH", "WITNESS_ALLOCATION"),
+                original.replace("\"version\":1", "\"version\":1,\"origin\":{}"),
+                original.replace("\"version\":1", "\"version\":1,\"version\":1"))) {
+            Files.writeString(path, invalid);
+            assertThrows(IOException.class, () -> NativeFreshQualificationMain.readRenewal(path));
+        }
+        Files.writeString(path, json("INSTALL", false, 0, 0));
+        assertThrows(IOException.class, () -> NativeFreshQualificationMain.readRenewal(path));
+    }
+
+    @Test
     void signedArtifactMustMatchTheActualExactVersionAndPhysicalOriginal() throws IOException {
         var file = Files.writeString(dir.resolve("original.bin"), "original");
         var artifact =

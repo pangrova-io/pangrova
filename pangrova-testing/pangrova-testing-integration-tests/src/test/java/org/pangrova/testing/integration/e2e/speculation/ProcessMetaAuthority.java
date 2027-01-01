@@ -56,7 +56,10 @@ final class ProcessMetaAuthority implements AutoCloseable {
 
     private final Optional<ShuffleDeployment> shuffle;
     private static final String NATIVE_OBSERVER = "native-observer-process-coordinator";
+    private static final String NATIVE_WRITER = "local-process-coordinator";
     private final IndependentNativeQualification nativeRelease;
+    private Process nativeWriter;
+    private int nativeStep;
     private final boolean applicationIdentity;
     boolean requiresApplicationIdentity() { return applicationIdentity; }
 
@@ -201,7 +204,9 @@ final class ProcessMetaAuthority implements AutoCloseable {
 
     synchronized IndependentNativeQualification.Result nativeQualification(String writer, String observer,
             IndependentNativeQualification.Request body) throws IOException {
-        if (nativeRelease == null || !NATIVE_OBSERVER.equals(observer) || !"local-process-coordinator".equals(writer)) {
+        if (nativeRelease == null || !NATIVE_OBSERVER.equals(observer) || !NATIVE_WRITER.equals(writer)
+                || body.step() != nativeStep + 1 || body.step() > 6
+                || nativeWriter == null || !nativeWriter.isAlive()) {
             throw new IOException("Different original Native participants");
         }
         commands.write(95);
@@ -212,7 +217,30 @@ final class ProcessMetaAuthority implements AutoCloseable {
         response();
         var result = IndependentNativeQualification.Result.read(replies);
         if (result.step() != body.step()) throw new IOException("Unexpected Native qualification step");
+        nativeStep = result.step();
         return result;
+    }
+
+    synchronized void retireNativeWriter(String writer, Path previousCertificateChain) throws Exception {
+        if (nativeRelease == null || nativeStep != 4 || !NATIVE_WRITER.equals(writer)
+                || nativeWriter == null || nativeWriter.isAlive()) {
+            throw new IOException("Expected the original stopped Native writer");
+        }
+        byte[] leaf;
+        try (var input = Files.newInputStream(previousCertificateChain)) {
+            var cert = java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(input);
+            leaf = java.security.MessageDigest.getInstance("SHA-256").digest(cert.getEncoded());
+        }
+        // Consume the single transition before dispatch. Never resend a retirement after a lost IPC reply.
+        nativeWriter = null;
+        commands.write(96);
+        commands.writeUTF(writer);
+        commands.write(leaf);
+        commands.flush();
+        response();
+        if (!java.util.Arrays.equals(leaf, replies.readNBytes(32))) {
+            throw new IOException("Different retired Native writer");
+        }
     }
 
     private void response() throws IOException {
@@ -1349,6 +1377,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
             if (!replies.readBoolean()) throw new IOException("Enrollment denied");
             Files.createFile(ready.resolve(identity.ownershipDomainId() + "." + identity.incarnationId() + "."
                     + leaf + ".ready"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            if (nativeRelease != null && NATIVE_WRITER.equals(name)) nativeWriter = child;
             return child;
         } catch (RuntimeException | IOException | Error failed) {
             child.destroyForcibly();

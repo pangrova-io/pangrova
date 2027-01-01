@@ -137,10 +137,13 @@ impl IntervalPreparation{
         Ok(())
     }
     pub fn require_role_namespace(row:&RetainedSourceUse,expected:&crate::managed::format::NativeProofNamespace)->Result<(),CodecError>{
-        let OriginalSourceProof::Native{canonical,..}=&row.proof else{return Err(CodecError::Inconsistent)};
-        let mut reader=Cursor::new(canonical);
-        if crate::managed::format::NativeProofNamespace::read(&mut reader)?!=*expected {return Err(CodecError::Inconsistent)}
+        if Self::role_namespace(row)? != *expected {return Err(CodecError::Inconsistent)}
         Ok(())
+    }
+    /// Read the policy reference of this exact retained membership, never today's writer.
+    pub fn role_namespace(row:&RetainedSourceUse)->Result<crate::managed::format::NativeProofNamespace,CodecError>{
+        let OriginalSourceProof::Native{canonical,..}=&row.proof else{return Err(CodecError::Inconsistent)};
+        crate::managed::format::NativeProofNamespace::read(&mut Cursor::new(canonical))
     }
     pub fn require_roles(&self,target:&RetainedSourceUse,before:&RetainedSourceUse,base:&RetainedSourceUse)->Result<(),CodecError>{
         let r=&self.original.request;

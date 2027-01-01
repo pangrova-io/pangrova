@@ -61,8 +61,20 @@ public interface LanceDeclarationFormat {
         throw new UnsupportedOperationException("No managed FILE declaration");
     }
 
+    /** The name selected by Meta alongside its immutable original. This carries no writer permission. */
+    record NameBinding(String originalTable, String currentTable, long appliedRevision, String originalPayloadSha256) {
+        public NameBinding {
+            if (originalTable.isBlank() || currentTable.isBlank() || appliedRevision <= 0
+                    || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(originalPayloadSha256)
+                    || originalPayloadSha256.matches("0{64}")) {
+                throw new IllegalArgumentException("Invalid Lance name binding");
+            }
+        }
+    }
+
     /** Only a recorded manifest version can be supplied for an APPEND. */
-    ConnectorMetadata insert(String catalog, SourceTableState head, Optional<AcceptedSourceSnapshot> parent,
+    ConnectorMetadata insert(String catalog, SourceTableState head, Optional<NameBinding> binding,
+            Optional<AcceptedSourceSnapshot> parent,
             Optional<ExactObjectRevision> manifest, ConnectorSession session, Runnable revalidate);
 
     /** The explicitly declared format alone recognizes a managed Blob. No APPEND or retained-input fallback. */

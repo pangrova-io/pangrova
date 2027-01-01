@@ -1822,6 +1822,58 @@ pub(crate) async fn read_quality_rules(
     Ok(result)
 }
 
+/// Renewal belongs to the original Root administrator. It is deliberately
+/// independent of the observer's Coordinator role and NewQuery lease.
+pub(crate) async fn read_native_renewal(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    expected_policy: [u8; 32],
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<[u8; 32]>, ReadFailure> {
+    let cut = with_verified_view(
+        root,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, cluster, group, applied, observed| {
+            if route.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE {
+                return Ok(Err(ReadFailure::StaleRoute));
+            }
+            let actor = match select_enrolled_actor(
+                inner, view, selected, cluster, group, applied, observed,
+                ActorTarget::Expected(&route), &RootActorRole::Administrator, certificate, None,
+            )? {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            let Some((custody, until)) = meta_state_machine::source::read_native_renewal(
+                view,
+                selected.generation,
+                applied,
+                &actor.target,
+                expected_policy,
+                &actor.transport,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+                inner.crypto_provider()?,
+            )? else {
+                return Ok(Err(ReadFailure::PermissionDenied));
+            };
+            let Ok(limit) = deadline.shorten_to(observed, until) else {
+                return Ok(Err(ReadFailure::DeadlineExceeded));
+            };
+            Ok(Ok((actor.target, custody, limit)))
+        },
+    ).await?;
+    let (route, value, limit) = cut.value;
+    let publication = metadata_publication(limit, cut.observed, clock.as_ref())?;
+    Ok(CoordinatorMetadataRead {
+        route, applied: cut.applied, observed: cut.observed, expires_at: limit.absolute, publication, value,
+    })
+}
+
 pub(crate) async fn read_native_origin_observation(
     root: &ActualRaft,
     route: MetaScopeRoute,

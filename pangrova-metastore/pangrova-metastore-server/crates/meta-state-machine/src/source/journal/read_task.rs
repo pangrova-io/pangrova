@@ -982,7 +982,7 @@ pub fn read_accepted_task_authority(
         let Some(policy) = crate::source::apply::native_origin::current_for_identity(
             &mut selected, source_route, now, provider,&head.identity,
         )? else { return Ok(None); };
-        if policy.body.namespace(policy.original.clone()).map_err(err)? != *namespace {
+        if !crate::source::apply::native_origin::historical::matches(&mut selected, &policy, &namespace)? {
             return Ok(None);
         }
         if digest != reader.membership_sha256 || head.commitment().map_err(err)? != generation.native_head_sha256

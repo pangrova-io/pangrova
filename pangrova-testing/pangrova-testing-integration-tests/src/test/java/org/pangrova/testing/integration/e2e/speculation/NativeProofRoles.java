@@ -7,15 +7,19 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import javax.net.ssl.TrustManagerFactory;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.s3.object.MinioQualificationGrants;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.RetainedIcebergOriginalRead;
 import org.testcontainers.containers.GenericContainer;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -24,6 +28,7 @@ import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+import software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse;
 
 /** One disposable allocation. Only the parent installs IAM. Every data request uses an enrolled MinIO user. */
 final class NativeProofRoles implements AutoCloseable {
@@ -37,6 +42,7 @@ final class NativeProofRoles implements AutoCloseable {
     private static final String PAIMON_READER = "pvnativepaimonread";
     private static final String READER_PREFIX = "meta.native-proof-reader.storage.";
     private static final String REGION = "us-east-1";
+    static final Duration SDK_TIMEOUT = Duration.ofSeconds(30);
 
     private final URI endpoint;
     private final TrustManagerFactory trust;
@@ -155,10 +161,48 @@ final class NativeProofRoles implements AutoCloseable {
         return clients.computeIfAbsent(user, role -> S3Client.builder()
                 .region(Region.US_EAST_1).endpointOverride(endpoint).forcePathStyle(true)
                 .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(role, users.get(role))))
-                .overrideConfiguration(c -> c.apiCallTimeout(Duration.ofSeconds(30))
+                .overrideConfiguration(c -> c.apiCallTimeout(SDK_TIMEOUT)
                         .retryStrategy(software.amazon.awssdk.retries.StandardRetryStrategy.builder().maxAttempts(1).build()))
                 .httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(trust::getTrustManagers))
                 .build());
+    }
+
+    ListObjectVersionsResponse warehouseVersions() {
+        return client(DATA_READER).listObjectVersions(r -> r.bucket(dataBucket).prefix(data.baseKey() + "/"));
+    }
+
+    /** Read only the already authorized metadata version, through the same IAM role used by read processes. */
+    void requireMetadata(RetainedIcebergOriginalRead original, MetaCallDeadline workflow) throws IOException {
+        var ref = original.metadata();
+        data.requireRevisionPath(StorageType.S3, ref);
+        if (ref.sizeBytes() <= 0 || !ref.matchesLocation(original.metadataUri(), ref.sizeBytes())
+                || !original.tableRoot().startsWith(dataRoot() + "/")
+                || !original.metadataUri().startsWith(original.tableRoot() + "/metadata/")) {
+            throw new IOException("Original Iceberg metadata differs from its warehouse");
+        }
+        workflow.limit(original.expiresAt());
+        var digest = Sha256Digests.sha256();
+        try (var body = client(DATA_READER).getObject(r -> r.bucket(dataBucket)
+                .key(ref.objectKey()).versionId(ref.versionId()).overrideConfiguration(c ->
+                        c.apiCallTimeout(Duration.ofNanos(workflow.remainingNanos()))))) {
+            if (!ref.versionId().equals(body.response().versionId())
+                    || !Long.valueOf(ref.sizeBytes()).equals(body.response().contentLength())) {
+                throw new IOException("Iceberg metadata version or length changed");
+            }
+            long remaining = ref.sizeBytes();
+            var buffer = new byte[64 * 1024];
+            while (remaining > 0) {
+                workflow.requireLive();
+                int count = body.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+                if (count <= 0) throw new IOException("Truncated Iceberg metadata");
+                digest.update(buffer, 0, count);
+                remaining -= count;
+            }
+            if (body.read() != -1 || !HexFormat.of().formatHex(digest.digest()).equals(original.metadataSha256())) {
+                throw new IOException("Iceberg metadata does not match the retained digest");
+            }
+        }
+        workflow.requireLive();
     }
 
     /** The one original conditional request. Never infer success or submit a second PUT after an uncertain result. */

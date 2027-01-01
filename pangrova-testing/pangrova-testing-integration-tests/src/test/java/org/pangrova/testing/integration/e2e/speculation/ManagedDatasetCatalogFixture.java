@@ -80,7 +80,9 @@ final class ManagedDatasetCatalogFixture {
         if (local != null && !nativeProperties(local, catalog).equals(declaration.properties())) {
             throw new IllegalStateException("Enrolled native catalog differs from the authorized local warehouse");
         }
-        var roster = storage.objects().listObjectVersions(r -> r.bucket(bucket).prefix("warehouse/"));
+        var roster = local == null
+                ? storage.objects().listObjectVersions(r -> r.bucket(bucket).prefix("warehouse/"))
+                : local.warehouseVersions();
         if (!Boolean.FALSE.equals(roster.isTruncated()) || !roster.versions().isEmpty() || !roster.deleteMarkers().isEmpty()) {
             throw new IllegalStateException("Original source prefix is not independently proved empty");
         }

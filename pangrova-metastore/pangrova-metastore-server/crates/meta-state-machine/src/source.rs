@@ -53,7 +53,7 @@ pub use apply::ordinary_native::read_ordinary_native_original;
 pub use apply::native_slot::read_managed_native_slot;
 pub use apply::refresh::native_admit::{read_private_native_original,read_private_native_prepared};
 pub use apply::iceberg_append::{read_ordinary_iceberg_append,read_ordinary_iceberg_preparation};
-pub use apply::native_origin::read_native_origin_observation;
+pub use apply::native_origin::{read_native_origin_observation, read_native_renewal};
 pub use apply::feature::read_feature_catalog;
 pub use apply::stage_import::work::read_stage_work;
 pub use bootstrap::page::SourceImportView;
@@ -704,7 +704,7 @@ pub(crate) fn stage_source_authority(
         }
         // Native proof policy occupies an existing pre-reserved SourceScope slot, not a
         // SourceAuthority business row. Keep preimage/command byte checks above for this fixed key.
-        if matches!(&cmd.intent,SourceIntent::QualifyNativeProofPolicy(i) if i.fresh_install_operation().is_ok_and(|v|v.is_some()))
+        if matches!(&cmd.intent,SourceIntent::QualifyNativeProofPolicy(i) if i.install_operation().is_ok_and(|v|v.is_some()))
             && key==&meta_protocol::managed::policy::native_proof_policy_key(g).map_err(err)? {continue;}
         let size = |len: usize| -> io::Result<u64> {
             u64::try_from(

@@ -622,6 +622,8 @@ message ReadNativeOriginObservationRequest {
   AnchorInstant absolute_deadline = 4;
   // Recover the same observer's exact prior byte read; never a fresh permission or a lease extension.
   optional uint64 physical_witness_revision = 5;
+  // Administrator-only refresh read. Exclusive with the reservation and witness selectors.
+  bytes expected_policy_sha256 = 6;
 }
 message NativeOriginObservation {
   ReadRoute route = 1;
@@ -631,6 +633,9 @@ message NativeOriginObservation {
   bytes reserved_observation_sha256 = 5;
   uint64 reservation_revision = 6;
   bytes canonical_initial_qualification = 7;
+  // Both present only for the current unoccupied allocation. Never grants a new writer.
+  bytes global_custody_sha256 = 8;
+  bytes expected_policy_sha256 = 9;
 }
 message ReadNativeOriginObservationResponse {
   oneof result {

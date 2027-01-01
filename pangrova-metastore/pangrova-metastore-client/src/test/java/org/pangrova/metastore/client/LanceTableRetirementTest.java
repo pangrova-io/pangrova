@@ -86,20 +86,20 @@ final class LanceTableRetirementTest {
                 .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(20))
                 .setTableUuid(name.getTableUuid()).setDeclarationSha256(name.getDeclarationSha256())
                 .setHeadPayloadSha256(bytes("38", 32)).build();
-        var binding = LanceDeclarationClient.scalarBinding(row);
+        var binding = LanceDeclarationClient.nameBinding(row);
         assertEquals("events", binding.orElseThrow().originalTable());
         var pin = LanceDeclarationClient.scalarDeclarationDigest(row, binding);
         assertEquals("6cf00209146d0f76b8b649dd50ba23cf43a5bde51680320154192d5971e1050c",
                 HexFormat.of().formatHex(pin.toByteArray()));
         var again = row.toBuilder().setNameBinding(name.toBuilder().setAppliedRevision(20)).build();
-        assertNotEquals(pin, LanceDeclarationClient.scalarDeclarationDigest(again, LanceDeclarationClient.scalarBinding(again)));
-        assertThrows(StatusRuntimeException.class, () -> LanceDeclarationClient.scalarBinding(
+        assertNotEquals(pin, LanceDeclarationClient.scalarDeclarationDigest(again, LanceDeclarationClient.nameBinding(again)));
+        assertThrows(StatusRuntimeException.class, () -> LanceDeclarationClient.nameBinding(
                 row.toBuilder().setNameBinding(name.toBuilder().setAppliedRevision(21)).build()));
-        assertThrows(StatusRuntimeException.class, () -> LanceDeclarationClient.scalarBinding(
+        assertThrows(StatusRuntimeException.class, () -> LanceDeclarationClient.nameBinding(
                 row.toBuilder().setTableUuid(bytes("02", 16)).build()));
-        assertThrows(StatusRuntimeException.class, () -> LanceDeclarationClient.scalarBinding(
+        assertThrows(StatusRuntimeException.class, () -> LanceDeclarationClient.nameBinding(
                 row.toBuilder().setDeclarationSha256(bytes("39", 32)).build()));
-        assertThrows(StatusRuntimeException.class, () -> LanceDeclarationClient.scalarBinding(
+        assertThrows(StatusRuntimeException.class, () -> LanceDeclarationClient.nameBinding(
                 row.toBuilder().setNameBinding(name.toBuilder().setCurrentTable("unrelated")).build()));
     }
 }

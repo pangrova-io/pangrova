@@ -327,6 +327,16 @@ public final class SourcePublicationAuthorityClient {
             Instant absoluteDeadline) {
         var encoded = ManagedFormatIntentCodec.originalPolicy(policy, operation, absoluteDeadline);
         var request = request(encoded).setQualify(encoded.envelope()).build();
+        NativeReceipt expected;
+        if (ManagedFormatIntentCodec.inspection(policy)) {
+            expected = new NativeInspectionReceipt(operation);
+        } else if (policy.action() instanceof ManagedFormatIntentCodec.InitialPolicy
+                || policy.action() instanceof ManagedFormatIntentCodec.RefreshPolicy) {
+            // Refresh signs the prior global custody as a precondition. The receipt binds the new published root.
+            expected = new NativePolicyReceipt(policy.policySha256(), policy.exclusiveNamespaceSha256());
+        } else {
+            throw invalid("Unknown native policy action");
+        }
         return new OriginalCall(
                 this,
                 encoded,
@@ -337,8 +347,36 @@ public final class SourcePublicationAuthorityClient {
                 null,
                 null,
                 null,
-                ManagedFormatIntentCodec.inspection(policy) ? new NativeInspectionReceipt(operation)
-                        : new NativePolicyReceipt(policy.policySha256(), policy.exclusiveNamespaceSha256()));
+                expected);
+    }
+
+    /** Read the administrator's CAS precondition. This read never grants authority to a successor. */
+    public String readNativeRenewal(String expectedPolicySha256, Instant deadline, MetaCallDeadline workflow)
+            throws IOException {
+        var expected = ByteString.copyFrom(SourceCatalogIntentCodec.digestBytes(expectedPolicySha256));
+        var request = org.pangrova.protocol.meta.v1.ReadNativeOriginObservationRequest.newBuilder()
+                .setRoute(route).setExpectedPolicySha256(expected)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        workflow.limit(deadline);
+        var response = MetaClient.unary(channel, MetaWireCodec.boundedResponse(
+                SourceAuthorityServiceGrpc.getReadNativeOriginObservationMethod(),
+                org.pangrova.protocol.meta.v1.ReadNativeOriginObservationResponse.parser(), 64 * 1024),
+                request, 16 * 1024, workflow);
+        if (!response.hasObservation()) throw invalid("Native custody is unavailable for renewal");
+        var value = response.getObservation();
+        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt() || !value.hasValidThrough()
+                || !expected.equals(value.getExpectedPolicySha256()) || value.getGlobalCustodySha256().size() != 32
+                || !value.getReservedObservationSha256().isEmpty() || value.getReservationRevision() != 0
+                || !value.getCanonicalInitialQualification().isEmpty()) {
+            throw invalid("Wrong native policy or ambiguous custody observation");
+        }
+        var time = ReadObservationChecks.requireReadCut(route, value.getRoute(), value.getApplied(),
+                value.getObservedAt(), deadline);
+        workflow.limit(ReadObservationChecks.requireExpiry(time, value.getValidThrough(), deadline,
+                "Invalid native renewal deadline"));
+        var custody = HexFormat.of().formatHex(value.getGlobalCustodySha256().toByteArray());
+        SourceCatalogIntentCodec.digestBytes(custody);
+        return custody;
     }
 
     /** The service only reveals this original plan to its current, independently enrolled observer. */
@@ -366,6 +404,7 @@ public final class SourcePublicationAuthorityClient {
         if (!response.hasObservation()) throw invalid("Original native observation unavailable");
         var value = response.getObservation();
         if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt() || !value.hasValidThrough()
+                || !value.getGlobalCustodySha256().isEmpty() || !value.getExpectedPolicySha256().isEmpty()
                 || !key.equals(value.getReservedObservationSha256()) || value.getReservationRevision() != revision
                 || Long.compareUnsigned(value.getApplied().getIndex(), previouslyObserved.orElse(revision)) < 0
                 || !ByteString.copyFrom(ManagedFormatIntentCodec.policyBody(original)).equals(value.getCanonicalInitialQualification())) {

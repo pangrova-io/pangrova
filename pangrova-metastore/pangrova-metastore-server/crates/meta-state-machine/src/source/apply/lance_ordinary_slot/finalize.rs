@@ -2,6 +2,7 @@
 //! Select one original publication. Its verified files remain distinct from
 //! its SDK metadata receipt and the final atomic source head change.
 use super::*;
+use crate::source::apply::lance_namespace::binding::{self as names, SelectedHead};
 use ordinary::{Finish, Publication, PublicationState};
 
 fn retained(
@@ -85,7 +86,7 @@ pub(in crate::source) fn retained_winners(
     row: &PublicationState,
 ) -> io::Result<bool> {
     match winners(selected, &row.original, None) {
-        Ok((plan, _)) => Ok(plan.source == row.source && !selected.exhausted),
+        Ok((plan, _)) => Ok(plan.source == row.logical_source() && !selected.exhausted),
         Err(PlanError::Storage(e)) => Err(e),
         Err(_) => Ok(false),
     }
@@ -175,7 +176,7 @@ fn binding(
     route: &MetaScopeRoute,
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
-) -> Result<(published::SourceHead, u64), PlanError> {
+) -> Result<(SelectedHead, u64), PlanError> {
     let q = &v.query;
     let (plan, rows) = winners(selected, v, None)?;
     if !current(selected, &plan)?
@@ -185,13 +186,15 @@ fn binding(
         return Err(PlanError::Denied);
     }
     let g = selected.generation;
-    let Some(SourceCell::Head(head)) =
-        selected.source(published::source_head_key(g, &plan.source).map_err(err)?)?
-    else {
-        return Err(PlanError::Denied);
-    };
+    let lookup = names::select(
+        selected,
+        &plan.source.table,
+        &plan.source.deployment_incarnation,
+    )?
+    .ok_or(PlanError::Denied)?;
+    let head = &lookup.current.head;
     if head.rows.checked_add(rows) != Some(v.rows)
-        || head.source != plan.source
+        || lookup.logical_source() != plan.source
         || head.version != v.version
         || head.head_revision != q.expected_head_revision
         || head.accepted.is_some()
@@ -243,7 +246,7 @@ fn binding(
     if requires_stage_projection != v.stage_projection.is_some() || selected.exhausted {
         return Err(PlanError::Denied);
     }
-    Ok((head, rows))
+    Ok((lookup, rows))
 }
 
 impl Transition<'_> {
@@ -279,24 +282,28 @@ impl Transition<'_> {
         }
         let record = match (old, step) {
             (None, Finish::Issue) => {
-                let source = head.ok_or(PlanError::Denied)?.source;
+                let lookup = head.ok_or(PlanError::Denied)?;
                 PublicationState {
                     original: v.clone(),
-                    source,
+                    source: lookup.current.head.source,
+                    name_revision: lookup.revision,
                     phases: [Phase::Reserved, Phase::Reserved],
                     sealed: false,
                     published: false,
                 }
             }
             (Some(row), _) => {
-                if head.as_ref().is_some_and(|h| h.source != row.source) {
+                if head.as_ref().is_some_and(|h| {
+                    h.current.head.source != row.source || h.revision != row.name_revision
+                }) {
                     return Err(PlanError::Denied);
                 }
                 let next = (*row)
                     .advance(v, index, step)
                     .map_err(|_| PlanError::Rejected(SourceAuthorityRejection::Conflict))?;
                 if matches!(step, Finish::Publish(_)) {
-                    let mut h = head.ok_or(PlanError::Denied)?;
+                    let lookup = head.ok_or(PlanError::Denied)?;
+                    let mut h = lookup.current.head;
                     h.head_revision = h.head_revision.checked_add(1).ok_or(PlanError::Denied)?;
                     h.version = h.version.checked_add(1).ok_or(PlanError::Denied)?;
                     h.rows = v.rows;
@@ -309,7 +316,17 @@ impl Transition<'_> {
                         return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
                     }
                     cells.push(SourceCell::LanceVersion(version));
-                    cells.push(SourceCell::Head(h));
+                    if lookup.revision.is_some() {
+                        let current = meta_protocol::source::lance::binding::Current {
+                            name: lookup.current.name,
+                            published: revision,
+                            head: h,
+                        };
+                        let slot = meta_protocol::source::lance::Slot::Bound(Box::new(current));
+                        cells.push(SourceCell::LanceDeclaration(Box::new(slot)));
+                    } else {
+                        cells.push(SourceCell::Head(h));
+                    }
                 }
                 next
             }

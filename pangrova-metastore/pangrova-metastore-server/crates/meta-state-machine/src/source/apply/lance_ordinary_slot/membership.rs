@@ -153,7 +153,7 @@ fn accepted_chain(
             Err(PlanError::Storage(e)) => return Err(e),
             Err(_) => return Ok(None),
         };
-        if base.source != head.source
+        if base.source != row.logical_source() || row.source != head.source
             || base.schema != head.schema_sha256
             || rows.checked_add(added) != Some(row.original.rows)
             || previous

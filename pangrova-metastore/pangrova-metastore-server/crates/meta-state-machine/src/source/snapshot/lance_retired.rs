@@ -86,6 +86,67 @@ impl SourceSnapshotContext<'_, '_> {
         Ok((record.revision, slot))
     }
 
+    /// Validate the publication against the binding active at its original
+    /// SQL acceptance. A late custody ACK cannot retroactively publish a row.
+    pub(super) fn check_publication_binding(
+        &mut self,
+        row: &meta_protocol::source::ordinary::PublicationState,
+        at: u64,
+    ) -> io::Result<()> {
+        let Some(bound_at) = row.name_revision else {
+            return Ok(());
+        };
+        let source = row.logical_source();
+        let name = binding::Name {
+            uuid: source.table_uuid().map_err(err)?,
+            table: source.table,
+            incarnation: source.deployment_incarnation,
+        };
+        let key = binding::previous_key(self.generation, name.uuid, bound_at).map_err(err)?;
+        let last = self.optional_record(key)?;
+        let closed_at = last.as_ref().map(|v| v.revision);
+        if let Some(closed) = last {
+            if bound_at >= closed.revision
+                || row.published && at >= closed.revision
+                || !matches!(closed.value,SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot))
+                    if matches!(slot.as_ref(), Slot::PreviousName {name: n, bound_at: since}
+                        if **n == name && *since == bound_at))
+            {
+                return Err(err("Lance publication outside original name interval"));
+            }
+        } else {
+            let Some(current) = self.optional_record(name.key(self.generation).map_err(err)?)?
+            else {
+                return Err(err("missing Lance publication binding"));
+            };
+            if current.revision != bound_at
+                || !matches!(current.value,
+                SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot))
+                    if matches!(slot.as_ref(), Slot::Name(n) if **n == name))
+            {
+                return Err(err("changed Lance publication binding"));
+            }
+        }
+        let query = &row.original.query;
+        let key = meta_protocol::source::query::admission_key(
+            self.generation,
+            query.owner.execution_id.as_bytes(),
+        )
+        .map_err(err)?;
+        let (accepted, grant) =
+            meta_protocol::source::query::OriginalQueryAdmission::decode(&self.raw(&key)?)
+                .map_err(err)?;
+        if accepted <= bound_at
+            || accepted >= at
+            || closed_at.is_some_and(|end| accepted >= end)
+            || grant.owner.tenant != name.table.tenant
+            || grant.owner.principal != query.scope.principal
+        {
+            return Err(err("Lance publication admission predates its name"));
+        }
+        Ok(())
+    }
+
     pub(super) fn current_binding(&mut self, src: &SourceIdentity) -> io::Result<Option<Current>> {
         let key =
             binding::current_key(self.generation, src.table_uuid().map_err(err)?).map_err(err)?;
@@ -106,8 +167,8 @@ impl SourceSnapshotContext<'_, '_> {
             return Err(err("missing bound Lance name"));
         };
         if current.head.source != *src
-            || current.published >= reverse.revision
-            || name.revision != reverse.revision
+            || current.published == name.revision
+            || name.revision.max(current.published) != reverse.revision
             || !matches!(name.value,SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot))
                 if matches!(slot.as_ref(), Slot::Name(n) if n.as_ref()==&current.name))
         {
@@ -172,7 +233,45 @@ impl SourceSnapshotContext<'_, '_> {
                 }
                 return Ok(());
             }
+            Slot::PreviousName { name, bound_at } => {
+                self.require_vacated(&name.table, revision)?;
+                let (at, slot) = self.lance_slot(name.uuid)?;
+                let (d, created) = match slot.as_ref() {
+                    Slot::Document(d) => (d, at),
+                    Slot::RetiredPublished {
+                        original, created, ..
+                    }
+                    | Slot::RetiredEmpty { original, created }
+                        if revision <= at =>
+                    {
+                        (original, *created)
+                    }
+                    _ => return Err(err("previous Lance name has no declaration")),
+                };
+                if *bound_at <= created
+                    || *bound_at >= revision
+                    || d.source.table.tenant != name.table.tenant
+                    || d.source.table.catalog != name.table.catalog
+                    || d.source.table.schema != name.table.schema
+                    || d.source.deployment_incarnation != name.incarnation
+                {
+                    return Err(err("invalid Lance binding interval"));
+                }
+                return Ok(());
+            }
             Slot::RetiredName { name, bound_at } => {
+                let key =
+                    binding::previous_key(self.generation, name.uuid, *bound_at).map_err(err)?;
+                let Some(last) = self.optional_record(key)? else {
+                    return Err(err("missing last Lance binding"));
+                };
+                if last.revision != revision
+                    || !matches!(last.value,
+                    SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot))
+                        if matches!(slot.as_ref(),Slot::PreviousName {name: v, bound_at: at} if v == name && at == bound_at))
+                {
+                    return Err(err("retired Lance name does not match its interval"));
+                }
                 self.require_vacated(&name.table, revision)?;
                 let (dropped, slot) = self.lance_slot(name.uuid)?;
                 let (original, created) = match *slot {
@@ -202,9 +301,9 @@ impl SourceSnapshotContext<'_, '_> {
                 let Some(reverse) = self.optional_record(key)? else {
                     return Err(err("missing Lance reverse"));
                 };
-                if reverse.revision != revision
-                    || !matches!(reverse.value, SourceRelativeValue::Source(SourceCell::LanceDeclaration(row))
-                        if matches!(row.as_ref(),Slot::Bound(c) if c.name == **name))
+                if !matches!(reverse.value, SourceRelativeValue::Source(SourceCell::LanceDeclaration(row))
+                        if matches!(row.as_ref(),Slot::Bound(c) if c.name == **name
+                            && c.published != revision && reverse.revision == revision.max(c.published)))
                 {
                     return Err(err("Lance name bound to foreign source"));
                 }
@@ -218,7 +317,7 @@ impl SourceSnapshotContext<'_, '_> {
                             && (current.head.version > 0 || d.initial() == current.head))
                     || (created == current.published) != (current.head.version == 0)
                     || current.published < created
-                    || current.published >= revision
+                    || current.published > revision
                     || self.current_binding(&current.head.source)?.as_ref()
                         != Some(current.as_ref())
                 {
@@ -404,7 +503,8 @@ impl SourceSnapshotContext<'_, '_> {
                 return Ok(());
             }
             Slot::Document(d) => d,
-            Slot::Physical(_)
+            Slot::PreviousName { .. }
+            | Slot::Physical(_)
             | Slot::Name(_)
             | Slot::Bound(_)
             | Slot::Vacated(_)

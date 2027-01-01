@@ -71,7 +71,7 @@ pub(super) fn read(
     let Some(installed)=crate::source::apply::native_origin::current_for_table(s,route,now,crypto,&current)? else{return Ok(None)};
     if h.head_revision!=q.head_revision || a.snapshot_id!=q.snapshot as u64
         || a.sequence_number.checked_add(1)!=Some(h.head_revision)
-        || installed.body.namespace(installed.original.clone()).map_err(err)?!=a.membership.proof_namespace
+        || !crate::source::apply::native_origin::historical::matches(s, &installed, &a.membership.proof_namespace)?
         || ar!=archive.current_applied().index || !archive.current_applied().at_or_before(at)
         || archive.require_journal(&journal).is_err() || archive.slot.require_verified(&journal.write).is_err() {
         return Ok(None);

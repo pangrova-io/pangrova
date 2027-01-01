@@ -110,6 +110,7 @@ pub enum Slot {
     Name(Box<binding::Name>),
     Vacated(Box<binding::Name>),
     Bound(Box<binding::Current>),
+    PreviousName { name: Box<binding::Name>, bound_at: u64 },
     /// Exact logical name at retirement, independent of the original birth name.
     RetiredName { name: Box<binding::Name>, bound_at: u64 },
     Physical(SourceIdentity),
@@ -131,6 +132,7 @@ impl Slot {
             }
             Self::Name(v) => v.key(g),
             Self::Vacated(v) => binding::vacated_key(g, &v.table),
+            Self::PreviousName { name, bound_at } => binding::previous_key(g, name.uuid, *bound_at),
             Self::RetiredName { name, .. } => binding::current_key(g, name.uuid),
             Self::Bound(v) => binding::current_key(g, v.head.source.table_uuid()?),
             Self::Physical(s) => {
@@ -155,6 +157,12 @@ impl Slot {
             Self::Vacated(v) => {
                 p.push(8);
                 v.append(p)
+            }
+            Self::PreviousName { name, bound_at } => {
+                revision(*bound_at)?;
+                p.push(9);
+                p.extend(bound_at.to_be_bytes());
+                name.append(p)
             }
             Self::RetiredName { name, bound_at } => {
                 revision(*bound_at)?;
@@ -200,6 +208,10 @@ impl Slot {
         match r.u8()? {
             1 => Ok(Self::Document(Declaration::read(r)?)),
             2 => Ok(Self::Physical(SourceIdentity::read(r)?)),
+            9 => Ok(Self::PreviousName {
+                bound_at: r.u64()?,
+                name: Box::new(binding::Name::read(r)?),
+            }),
             8 => Ok(Self::Vacated(Box::new(binding::Name::read(r)?))),
             7 => Ok(Self::RetiredName {
                 bound_at: r.u64()?,

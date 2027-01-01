@@ -150,16 +150,27 @@ impl Selected<'_, '_> {
             return Ok(None);
         }
         let revision = if let Some(source) = &table.lance {
+            let name = meta_protocol::source::acl::TableIdentity {
+                tenant: t.tenant.clone(), catalog: t.catalog.clone(), schema: t.schema.clone(), table: t.table.clone(),
+            };
             let key = published::source_head_identity_key(
-                self.generation,
-                &source.table,
-                &source.deployment_incarnation,
-            )
-            .map_err(err)?;
+                self.generation, &name, &source.deployment_incarnation,
+            ).map_err(err)?;
             match self.source(key)? {
                 Some(SourceCell::Head(head)) if head.source == **source => head.head_revision,
                 Some(SourceCell::EventHead(head)) if head.source == **source
                     && self.cdc_writer_deadline(query, target, now)?.is_some() => head.version(),
+                Some(SourceCell::LanceDeclaration(_)) => {
+                    let Some(binding) = crate::source::apply::lance_namespace::binding::select(
+                        self, &name, &t.catalog_incarnation,
+                    )? else {return Ok(None)};
+                    if binding.current.head.source != **source || binding.revision.is_none()
+                        || !binding.admitted_writer(self, &owner.execution_id, &scope.principal)?
+                    {
+                        return Ok(None);
+                    }
+                    binding.current.head.head_revision
+                }
                 _ => return Ok(None),
             }
         } else if let Some(parent) = &table.paimon {

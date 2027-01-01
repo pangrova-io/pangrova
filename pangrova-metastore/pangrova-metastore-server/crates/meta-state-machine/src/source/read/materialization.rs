@@ -214,7 +214,7 @@ fn physical(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePri
         =IcebergInputProvenance::selected_native(&head,true).map_err(err)? else {return Ok(None);};
     let Some(policy)=crate::source::apply::native_origin::current_for_identity(selected,target,now,provider,&head.identity)?
         else {return Ok(None);};
-    if policy.body.namespace(policy.original.clone()).map_err(err)?!=*namespace {return Ok(None);}
+    if !crate::source::apply::native_origin::historical::matches(selected, &policy, &namespace)? {return Ok(None);}
     let attempt=Attempt::selected_origin(&capture.refresh,capture.accepted_at,Some(capture.published_at),
         capture.history_origin);
     if selected.table_cell::<Cell>(attempt.key(g).map_err(err)?)?!=Some((cut,Cell::Attempt(Box::new(attempt.clone())))) {

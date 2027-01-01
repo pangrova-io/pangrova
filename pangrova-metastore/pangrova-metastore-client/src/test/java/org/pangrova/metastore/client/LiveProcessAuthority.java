@@ -37,7 +37,14 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     private MetaRoute coordinatorRegistry;
     private final Optional<Path> applicationRoot;
     private final Optional<byte[]> nativeRelease;
+    private static final String NATIVE_WRITER = "local-process-coordinator";
+    private static final String NATIVE_OBSERVER = "native-observer-process-coordinator";
     private NativeIssuer nativeIssuer;
+    private java.util.concurrent.Callable<CoordinatorMembershipSession> replacementReader;
+    private Participant registeredWriter;
+    private Role writerRole;
+    private Runnable revokeNativeWriter;
+    private boolean writerRetired;
     private CoordinatorMembershipSession nativeReader;
     private int nativeStep;
     private NativeParticipants nativeParticipants;
@@ -119,10 +126,63 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 DataInputStream request, DataOutputStream reply) throws Exception;
     }
 
-    void nativeIssuer(CoordinatorMembershipSession reader, NativeIssuer issuer) {
+    void nativeIssuer(CoordinatorMembershipSession reader,
+            java.util.concurrent.Callable<CoordinatorMembershipSession> replacement, NativeIssuer issuer) {
         if (nativeIssuer != null || nativeRelease.isEmpty()) throw new IllegalStateException("No original Native release");
         nativeReader = java.util.Objects.requireNonNull(reader);
+        replacementReader = java.util.Objects.requireNonNull(replacement);
         nativeIssuer = java.util.Objects.requireNonNull(issuer);
+    }
+
+    void nativeWriter(CoordinatorProcessIdentity process, RootRecoveryAuthorityClient.ActorReceipt actor,
+            Runnable revoke) {
+        if (nativeRelease.isEmpty() || nativeStep == 6 || !NATIVE_WRITER.equals(process.getCoordinatorId())) return;
+        var participant = new Participant(process, actor.appliedRevision(),
+                com.google.protobuf.ByteString.copyFrom(actor.certificateSha256()));
+        if (!actor.active() || nativeStep != 0 && (!writerRetired || nativeStep != 4
+                || registeredWriter != null || !successor(participant))) {
+            throw new IllegalStateException("Unexpected Native writer enrollment");
+        }
+        registeredWriter = participant;
+        revokeNativeWriter = java.util.Objects.requireNonNull(revoke);
+    }
+
+    private boolean successor(Participant next) {
+        var original = nativeParticipants.writer();
+        return next.process().getCoordinatorId().equals(original.process().getCoordinatorId())
+                && !next.process().equals(original.process()) && !next.leaf().equals(original.leaf())
+                && Long.compareUnsigned(next.enrollment(), original.enrollment()) > 0;
+    }
+
+    private void retireNativeWriter() throws Exception {
+        String name = requests.readUTF();
+        var leaf = com.google.protobuf.ByteString.copyFrom(requests.readNBytes(32));
+        if (!NATIVE_WRITER.equals(name) || nativeStep != 4 || writerRetired || revokeNativeWriter == null
+                || !registeredWriter.equals(nativeParticipants.writer()) || !leaf.equals(registeredWriter.leaf())
+                || !registeredWriter.process().equals(coordinatorIds.get(name))
+                || !nativeParticipants.observer().process().equals(coordinatorIds.get(NATIVE_OBSERVER))) {
+            throw new IOException("Expected the exact original Native writer and observer");
+        }
+        var witness = nativeParticipants.observer();
+        try (var client = new MetaClient(coordinators.get(NATIVE_OBSERVER))) {
+            var registry = client.coordinatorMembershipClient(coordinatorRegistry, witness.process());
+            var limit = Duration.ofSeconds(10);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var budget = MetaCallDeadline.start(end, limit);
+            var member = registry.readEnrollment(end, budget).getEnrollment();
+            if (!member.hasMemberFence() || !member.getMemberFence().getIdentity().equals(witness.process())
+                    || !Participant.of(member).equals(witness)) {
+                throw new IOException("Original Native observer unavailable");
+            }
+            requirePeer(registry, member, member, end, budget);
+        }
+        var revoke = revokeNativeWriter;
+        revokeNativeWriter = null;
+        revoke.run();
+        writerRetired = true;
+        registeredWriter = null;
+        replies.write(leaf.toByteArray());
+        replies.flush();
     }
 
     private void retireNativeReader() {
@@ -135,13 +195,12 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
 
     private void qualifyNative() throws Exception {
         String writer = requests.readUTF(), observer = requests.readUTF();
-        if (nativeReader == null || nativeIssuer == null || !"local-process-coordinator".equals(writer)
-                || !"native-observer-process-coordinator".equals(observer)
+        if (nativeIssuer == null || !NATIVE_WRITER.equals(writer) || !NATIVE_OBSERVER.equals(observer)
                 || !coordinators.containsKey(writer) || !coordinators.containsKey(observer)) {
             throw new IOException("Missing original Native process deployment");
         }
         int step = requests.readUnsignedByte();
-        if (step != nativeStep + 1 || step > 4) throw new IOException("Out-of-order Native qualification");
+        if (step != nativeStep + 1 || step > 6) throw new IOException("Out-of-order Native qualification");
         var writerId = coordinatorIds.get(writer);
         var observerId = coordinatorIds.get(observer);
         if (writerId.getIncarnation().equals(observerId.getIncarnation())) throw new IOException("Shared Native incarnation");
@@ -164,7 +223,17 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             end = requirePeer(writerRegistry, producer, witness, end, budget);
             end = requirePeer(observerRegistry, witness, producer, end, budget);
             var participants = new NativeParticipants(Participant.of(producer), Participant.of(witness));
-            if (nativeStep == 0) {
+            if ((writerRole != Role.QUERY && writerRole != Role.COMBINED) || !participants.writer().equals(registeredWriter)) {
+                throw new IOException("Unrecognized Native writer enrollment");
+            }
+            if (step == 5) {
+                if (!writerRetired || nativeReader != null || !successor(participants.writer())
+                        || !participants.observer().equals(nativeParticipants.observer())) {
+                    throw new IOException("Native takeover requires a retired writer and the original observer");
+                }
+                nativeReader = replacementReader.call();
+            }
+            if (step == 1 || step == 5) {
                 nativeReader.register(end);
                 nativeParticipants = participants;
             }
@@ -180,7 +249,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 throw new IOException("Native qualification reply differed from request");
             }
             nativeStep = step;
-            if (step == 4) retireNativeReader();
+            if (step == 4 || step == 6) retireNativeReader();
         }
     }
 
@@ -372,6 +441,11 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 1 -> {
                     var name = requests.readUTF();
                     var role = Role.valueOf(requests.readUTF());
+                    if (nativeStep == 0 && NATIVE_WRITER.equals(name)) writerRole = role;
+                    if (nativeStep > 0 && nativeStep < 6 && (NATIVE_OBSERVER.equals(name) || NATIVE_WRITER.equals(name)
+                            && (!writerRetired || nativeStep != 4 || registeredWriter != null || role != writerRole))) {
+                        throw new IOException("Unexpected Native qualification process replacement");
+                    }
                     enrollment.issue(name, ++sequence, role, application(name, role));
                 }
                 case 3 -> usage();
@@ -435,6 +509,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 }
                 case 93, 94 -> paimonIndex(command == 94);
                 case 95 -> qualifyNative();
+                case 96 -> retireNativeWriter();
                 case 60 -> paimon();
                 case 61 -> {
                     var name = requests.readUTF();
