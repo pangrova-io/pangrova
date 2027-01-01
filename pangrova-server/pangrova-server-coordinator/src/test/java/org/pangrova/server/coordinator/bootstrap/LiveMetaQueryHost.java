@@ -238,7 +238,7 @@ public final class LiveMetaQueryHost {
             }
             var witnessed = storage.versions();
             int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
-                    : EMBEDDING || GENERATED_APPEND ? 16 : GENERATED_CREATE ? 12 : MATERIALIZATION_REFRESH ? 8 : INDEX || MATERIALIZATION ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
+                    : EMBEDDING || GENERATED_APPEND ? 16 : GENERATED_CREATE ? 12 : MATERIALIZATION_REFRESH ? 8 : INDEX ? 12 : MATERIALIZATION ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
             assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
