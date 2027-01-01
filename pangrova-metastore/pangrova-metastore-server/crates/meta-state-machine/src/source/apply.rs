@@ -265,7 +265,12 @@ impl Transition<'_> {
             SourceIntent::StageImport(i) => self.stage_import(selected, i),
             SourceIntent::Cdc(i) => self.cdc(selected, i),
             SourceIntent::Privilege(i) => self.privilege(selected, i),
-            SourceIntent::PaimonDropEmpty(i) => self.paimon_drop_empty(selected, i),
+            SourceIntent::PaimonDropEmpty(i) => self.paimon_retire(
+                selected, paimon::retirement::Retirement::Empty(i),
+            ),
+            SourceIntent::PaimonDropPublished(i) => self.paimon_retire(
+                selected, paimon::retirement::Retirement::Published(i),
+            ),
             SourceIntent::PaimonAddColumn(i) => self.paimon_add_column(selected, i),
             SourceIntent::PaimonCreate(i) => self.paimon_create(selected, i),
             SourceIntent::TenantMembership(i) => self.tenant_membership(selected, i),

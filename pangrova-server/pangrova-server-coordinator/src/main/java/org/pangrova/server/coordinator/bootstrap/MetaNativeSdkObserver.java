@@ -45,11 +45,12 @@ final class MetaNativeSdkObserver {
         var winners=IcebergAppendWinner.receipts(plan,IcebergIssuedWrite.originalOutputHandleSha256(body.binding().toByteArray()),
             body.fragments().stream().map(com.google.protobuf.ByteString::toByteArray).toList());
         IcebergAppendWinner.requireOriginals(winners,members);
-        for(var file:winners.values()) {var exact=object(plan,file);route(data,exact).original(exact,OutputStream.nullOutputStream(),flow,live,current::run);}
-        try(var registration=plugins.acquireService("iceberg",IcebergOriginalSdkWriteFormat.class).orElseThrow(()->denied())){
+        try(var table=MetaNativeTableRead.open(data,t);
+                var registration=plugins.acquireService("iceberg",IcebergOriginalSdkWriteFormat.class).orElseThrow(()->denied())){
+            for(var file:winners.values()) {var exact=object(plan,file);table.require(exact).original(exact,OutputStream.nullOutputStream(),flow,live,current::run);}
             IcebergCatalogPublication.Evidence reopened;
             try{reopened=registration.call(format->{try{return format.reopenOriginalSdk(input,(file,max)->{
-                        var exact=object(plan,file);return bytes(route(data,exact),exact,max,flow,current);},current);
+                        var exact=object(plan,file);return bytes(table.require(exact),exact,max,flow,current);},current);
                     }catch(IOException e){throw new UncheckedIOException(e);}});}
             catch(UncheckedIOException e){throw e.getCause();}
             long count=reopened.selected().size();String closure=IcebergSdkReopen.closure(cut.archiveSlot(),w.electedFragmentsSha256(),w.writeOutputBindingSha256(),
@@ -85,10 +86,6 @@ final class MetaNativeSdkObserver {
     private static TransferObject object(CatalogWriteObjectReservation.Plan p,CatalogObjectMembership.Receipt f){
         StorageObjectScope.object(p.provider().name().toLowerCase(Locale.ROOT),p.scope().tableRoot(),f.uri());return new TransferObject(new ExactObjectRevision(p.provider(),f.namespaceId(),
                 URI.create(f.uri()).getRawPath().substring(1),f.version(),f.bytes()),f.sha256());
-    }
-    private static MetaNativeOriginalSlots.Store route(List<MetaNativeOriginalSlots.Store> stores,TransferObject o){
-        var r=o.revision();var target=new TransferTarget(r.provider(),r.scopeSha256(),r.objectKey(),r.sizeBytes(),o.contentSha256());
-        var routes=stores.stream().filter(s->s.matches(target)).toList();if(routes.size()!=1)throw denied();return routes.get(0);
     }
     private static SecurityException denied(){return new SecurityException("Independent SDK source, registered role or selected original differs");}
 }

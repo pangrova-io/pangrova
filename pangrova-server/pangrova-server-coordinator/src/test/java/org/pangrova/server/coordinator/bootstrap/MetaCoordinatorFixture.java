@@ -88,6 +88,12 @@ public final class MetaCoordinatorFixture implements AutoCloseable {
         replies = new DataInputStream(child.getInputStream());
         commands = new DataOutputStream(child.getOutputStream());
         try {
+            // Query only, without streams, materializations, generated values or a Native application issuer.
+            commands.writeBoolean(false);
+            commands.writeBoolean(false);
+            commands.writeBoolean(false);
+            commands.writeBoolean(false);
+            commands.writeBoolean(false);
             commands.writeInt(8);
             commands.writeUTF("tenant");
             commands.writeUTF("alice");
@@ -108,8 +114,13 @@ public final class MetaCoordinatorFixture implements AutoCloseable {
 
     private Map<String, String> request(int role, String name) throws IOException, InterruptedException {
         if (pendingWorker != null) throw new IllegalStateException("Complete the original Worker enrollment before another request");
-        commands.write(role);
-        if (storage != null) commands.writeUTF(name);
+        if (storage == null) {
+            commands.write(role);
+        } else {
+            commands.write(1);
+            commands.writeUTF(name);
+            commands.writeUTF(role == 2 ? "WORKER" : "QUERY");
+        }
         commands.flush();
         response();
         var entries = new HashMap<String, String>();

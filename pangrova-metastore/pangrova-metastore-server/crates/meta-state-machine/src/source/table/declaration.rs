@@ -241,6 +241,42 @@ pub(in crate::source) fn unpublished(
     Ok(selected.source(key)?.is_none() && !selected.exhausted)
 }
 
+/// The current pointer and exact immutable accepted version must agree at one revision.
+/// A budget failure, malformed row or missing version is never an unpublished table.
+pub(in crate::source) fn drop_head(
+    selected: &mut Selected<'_, '_>,
+    schema: &ManagedPaimonSchemaRead,
+) -> io::Result<Option<meta_protocol::source::paimon::retirement::PublishedHead>> {
+    use meta_protocol::source::paimon::{publication, retirement::PublishedHead};
+    let g = selected.generation;
+    let uuid = schema.declaration.uuid;
+    let key = publication::head_key(g, &uuid).map_err(err)?;
+    let Some((applied, row)) = selected.table_cell::<SourceCell>(key)? else {
+        if selected.exhausted {
+            return Err(err("incomplete Paimon DROP observation"));
+        }
+        return Ok(None);
+    };
+    let SourceCell::PaimonPointer(pointer) = row else {
+        return Err(err("invalid Paimon DROP pointer"));
+    };
+    if pointer.uuid != uuid || applied <= schema.schema_revision {
+        return Err(err("Paimon DROP pointer differs from declaration"));
+    }
+    let (at, row) = selected.table_cell::<SourceCell>(pointer.version(g).map_err(err)?)?
+        .ok_or_else(|| err("missing Paimon DROP version"))?;
+    let accepted = publication::version(&row).map_err(err)?;
+    if at != applied || accepted.pointer != pointer || selected.exhausted {
+        return Err(err("Paimon DROP version differs from pointer"));
+    }
+    Ok(Some(PublishedHead {
+        applied,
+        snapshot: pointer.snapshot,
+        reference: pointer.reference,
+        digest: pointer.digest,
+    }))
+}
+
 /// After the caller verifies privileges in this cut, resolve the exact name
 /// and the original UUID and root indexes at one creation revision.
 pub(in crate::source) fn resolve(
@@ -333,6 +369,7 @@ fn resolve_at(
             ),
         };
     Ok(Some(ManagedPaimonSchemaRead {
+        drop_head: None,
         raw_read: false,
         read_policy: None,
         publication: None,

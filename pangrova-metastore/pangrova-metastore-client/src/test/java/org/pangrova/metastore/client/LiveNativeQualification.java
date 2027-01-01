@@ -12,7 +12,6 @@ import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
-import java.time.Duration;
 import java.util.*;
 
 import static org.pangrova.metastore.client.RustMetaServerWorkerRegistryWatchInteropTest.rawPublic;
@@ -32,9 +31,9 @@ final class LiveNativeQualification {
     static int issue(KeyPair operator, SourceBootstrapCodec.SourcePolicy policy, MetaClient admin,
             byte[] adminLeaf, long adminRev, MetaRoute root, MetaRoute source, MetaClient writerClient,
             CurrentCoordinatorEnrollment writer, CurrentCoordinatorEnrollment observer,
-            VerifiedCoordinatorCatalogBaseline baseline, DataInputStream requests,
-            DataOutputStream replies) throws Exception {
-        int step = requests.readUnsignedByte();
+            VerifiedCoordinatorCatalogBaseline baseline, LiveProcessAuthority.NativeStep current,
+            DataInputStream requests, DataOutputStream replies) throws Exception {
+        int step = current.ordinal();
         String tenant = requests.readUTF(), principal = requests.readUTF(), catalog = requests.readUTF();
         byte[] release = bytes(requests, 32);
         byte[] iceberg = bytes(requests, 32), paimon = bytes(requests, 32);
@@ -46,9 +45,10 @@ final class LiveNativeQualification {
                 || writer.getIdentity().getIncarnation().equals(observer.getIdentity().getIncarnation())
                 || !proof.observer.equals(data.observer) || proof.writer.equals(data.writer)
                 || Arrays.equals(proof.scope, data.scope) || proof.bucket().equals(data.bucket())) throw refused();
-        var limit = Duration.ofSeconds(20);
-        var end = MetaCallDeadline.absoluteAfter(limit);
-        var flow = MetaCallDeadline.start(end, limit);
+        // Preserve both authenticated Ready expiries and the original catalog cut.
+        var end = current.deadline();
+        var flow = current.budget();
+        flow.requireLive();
         var acl = writerClient.sourceCatalogAuthority(source).readCatalogAcl(tenant, principal,
                 Optional.of(new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, catalog, null, null)),
                 OptionalLong.empty(), end, flow);
@@ -96,6 +96,7 @@ final class LiveNativeQualification {
         names.write(1);
         writeU64(names, 0);
         if (step == 1) {
+            flow.requireLive();
             respond(replies, step, adminLeaf, adminRev, 0, roster.toByteArray(), control.toByteArray(), names.toByteArray());
             return step;
         }
@@ -127,6 +128,7 @@ final class LiveNativeQualification {
         grant.writeBytes(exclusive);
         byte[] original = origin.toByteArray(), ownershipBytes = ownership.toByteArray();
         if (step == 2) {
+            flow.requireLive();
             respond(replies, step, adminLeaf, adminRev, 0, original, ownershipBytes, exclusive, rawPublic(operator),
                     sign(operator.getPrivate(), body("META-ORIGINAL-NATIVE-COMPLETE-NAMESPACE", original)),
                     sign(operator.getPrivate(), grant.toByteArray()));

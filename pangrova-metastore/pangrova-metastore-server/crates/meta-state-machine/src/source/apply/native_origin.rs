@@ -403,8 +403,8 @@ fn scoped(s:&mut Selected<'_,'_>,route:&MetaScopeRoute,now:InstantValue,p:&rustl
     let Some(original)=stored(s)? else{return Ok(None);};
     if f.require_install(&original,&policy,installed_rev,&c,s.applied).is_err(){return Ok(None);}
     let Some(owner)=f.witness.sources.owners.iter().find(|o|o.tenant==tenant && o.catalog==catalog && o.incarnation==incarnation
-        && o.revision==revision && o.storage.scope==scope && native_namespace.is_none_or(|n|n==o.namespace)
-        && root.strip_prefix(&o.storage.root).is_some_and(|suffix|suffix.starts_with('/')&&suffix.len()>1)) else{return Ok(None);};
+        && o.revision==revision && native_namespace.is_none_or(|n|n==o.namespace)
+        && o.permits_location(root,scope)) else{return Ok(None);};
     let Some(cat::CatalogCell::Current(current))=s.catalog(cat::catalog_current_key(g,catalog).map_err(err)?)? else{return Ok(None);};
     if !owner.matches_catalog(&current) || s.catalog(cat::catalog_revision_key(g,catalog,incarnation,revision).map_err(err)?)?!=Some(cat::CatalogCell::Revision(current)) || s.exhausted {return Ok(None);}
     Ok(Some(policy))

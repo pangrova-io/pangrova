@@ -198,6 +198,7 @@ pub(super) enum TableIntent<'a> {
     Lance(&'a meta_protocol::source::lance::Command),
     Create(&'a meta_protocol::source::paimon::CreateIntent),
     DropEmpty(&'a meta_protocol::source::paimon::retirement::DropEmpty),
+    DropPublished(&'a meta_protocol::source::paimon::retirement::DropPublished),
     Add(&'a meta_protocol::source::paimon::AddColumnIntent),
 }
 
@@ -230,6 +231,14 @@ pub(super) fn admit_table(
             i.acceptance_sha256,
             i.statement_sha256().ok(),
             "CREATE_TABLE",
+        ),
+        TableIntent::DropPublished(i) => (
+            &i.target.table,
+            &i.target.owner,
+            &i.target.actor,
+            i.target.acceptance_sha256,
+            i.statement_sha256().ok(),
+            "DROP",
         ),
         TableIntent::DropEmpty(i) => (
             &i.table,

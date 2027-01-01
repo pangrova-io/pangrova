@@ -127,6 +127,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
 
     private static void verify(IndependentLocalProcesses processes, boolean adaptiveJoin) throws Exception {
         var selected = seedQuery(processes, adaptiveJoin);
+        processes.requireManagedShuffleSources();
         processes.startSecondWorker();
         var baseline = processes.query(selected.sql(), ResultProtocol.GRPC_TLS);
         assertThat(RemoteShuffleSqlCoalescingE2ETest.resultRows(baseline.output()))
@@ -208,6 +209,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
     private static void verifyUnissuedCompute(IndependentLocalProcesses processes, boolean temporal, boolean halo)
             throws Exception {
         var selected = temporal ? seedTemporalQuery(processes, halo) : seedQuery(processes, true);
+        processes.requireManagedShuffleSources();
         processes.startSecondWorker();
         var baseline = processes.query(selected.sql(), ResultProtocol.GRPC_TLS);
         assertThat(RemoteShuffleSqlCoalescingE2ETest.resultRows(baseline.output()))

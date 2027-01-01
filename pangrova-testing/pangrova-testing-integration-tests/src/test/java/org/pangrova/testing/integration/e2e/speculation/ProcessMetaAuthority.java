@@ -210,7 +210,9 @@ final class ProcessMetaAuthority implements AutoCloseable {
         body.write(commands);
         commands.flush();
         response();
-        return IndependentNativeQualification.Result.read(replies);
+        var result = IndependentNativeQualification.Result.read(replies);
+        if (result.step() != body.step()) throw new IOException("Unexpected Native qualification step");
+        return result;
     }
 
     private void response() throws IOException {

@@ -20,7 +20,7 @@ record MetaLanceNamespace(MetaCatalogDeploymentProjection projection) {
         change(context, access, catalog, schema, "", ifNotExists);
     }
 
-    void dropEmpty(StatementExecutionContext context, CoordinatorMetaCatalogAuthority.Access access,
+    void dropTable(StatementExecutionContext context, CoordinatorMetaCatalogAuthority.Access access,
             QualifiedTableName table, boolean ifExists) {
         change(context, access, table.catalog(), table.schema(), table.table(), ifExists);
     }
@@ -53,7 +53,7 @@ record MetaLanceNamespace(MetaCatalogDeploymentProjection projection) {
         var target = new Name(access.tenant(), access.principal(), access.revision(), catalogName,
                 catalog.incarnationId(), catalog.revision(), schema, table);
         var row = client.inspect(runtime.sourceActor(deadline), target,
-                create ? Purpose.CREATE_SCHEMA : Purpose.DROP_EMPTY_TABLE, deadline, workflow);
+                create ? Purpose.CREATE_SCHEMA : Purpose.DROP_TABLE, deadline, workflow);
         access.requireLive();
         if (create && row.live()) {
             if (conditional) return;
@@ -62,9 +62,6 @@ record MetaLanceNamespace(MetaCatalogDeploymentProjection projection) {
         if (!create && row.table().isEmpty()) {
             if (conditional) return;
             throw new CatalogBackendException("Managed Lance table does not exist");
-        }
-        if (!create && row.table().orElseThrow().version() != 0) {
-            throw new CatalogBackendException("Published Lance tables require retained version retirement");
         }
         var intent = new LanceNamespaceClient.Intent(binding.owner(), binding.acceptanceSha256(), row);
         CoordinatorMetaSqlSessionAdmission.attestLanceNamespace(session.sqlSessionAdmission().orElseThrow(),

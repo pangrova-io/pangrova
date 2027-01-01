@@ -280,7 +280,7 @@ async fn retire_and_recreate(
 ) {
     use meta_protocol::source::paimon::{
         evolution_key,
-        retirement::{retired_key, DropEmpty},
+        retirement::{retired_key, DropEmpty, DropPublished, PublishedHead},
     };
     let db = foreground.db;
     let d = &original.declaration;
@@ -372,6 +372,47 @@ async fn retire_and_recreate(
     let create = command(foreground, f, &next);
     let created = receipt(Box::pin(submit(sm, f, &create)).await);
     assert_eq!(receipt(Box::pin(submit(sm, f, &request)).await), accepted);
+
+    // A real DROP statement and the correct new incarnation still cannot turn
+    // an invented publication into an empty-table retirement.
+    let (owner, admission, acceptance_sha256) =
+        Box::pin(foreground.begin(sm, f, 48, "paimon-drop-published".into())).await;
+    let attempt = DropPublished {
+        target: DropEmpty {
+            owner,
+            acceptance_sha256,
+            actor: admission.owner.clone(),
+            uuid: next.declaration.uuid,
+            declaration_sha256: next.declaration.commitment().unwrap(),
+            schema_revision: created.applied_revision,
+            ..drop
+        },
+        head: PublishedHead {
+            applied: created.applied_revision + 1,
+            snapshot: 1,
+            reference: meta_protocol::managed::format::PaimonReferenceRevision::from_sequence(3)
+                .unwrap(),
+            digest: [0x38; 32],
+        },
+    };
+    Box::pin(attest(
+        db,
+        sm,
+        f,
+        foreground.route,
+        &admission,
+        foreground.issuer,
+        attempt.statement_sha256().unwrap(),
+    ))
+    .await;
+    Box::pin(work(db, sm, f, &attempt.target.owner)).await;
+    let mut invalid = command(foreground, f, &next);
+    invalid.operation_id = attempt.operation_id().unwrap();
+    invalid.intent = SourceIntent::PaimonDropPublished(Box::new(attempt));
+    invalid.intent_sha256 = invalid.digest().unwrap();
+    denied(Box::pin(submit(sm, f, &invalid)).await);
+    let new_marker = retired_key(generation(db), next.declaration.uuid).unwrap();
+    assert!(db.read(Family::State, &new_marker).unwrap().is_none());
     assert_eq!(
         SourceCell::decode(&value(db, Family::State, &name)).unwrap(),
         (

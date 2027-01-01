@@ -928,19 +928,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         var reader = client(clients, authority, coordBId, userPort, userLeafHex);
                         var registry = reader.coordinatorMembership(coordRoute,
                                 coordinatorRegistration("coordinator-b", "inc-two"), Duration.ofSeconds(180));
-                        enrolledFleet.authority().nativeIssuer((writerClient, writer, observer, in, out) -> {
-                            registry.register(deadline(10));
-                            VerifiedCoordinatorCatalogBaseline baseline;
-                            try {
-                                baseline = registry.readCatalogBaseline(
-                                        new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), deadline(10));
-                            } finally {
-                                registry.beginDrainForShutdown(deadline(10));
-                                registry.retireForShutdown(deadline(10));
-                            }
-                            LiveNativeQualification.issue(operatorKeys, sourcePolicy, issuer, adminLeaf, adminRev,
-                                    rootRoute, sourceRoute, writerClient, writer, observer, baseline, in, out);
-                        });
+                        enrolledFleet.authority().nativeIssuer(registry,
+                                (writerClient, writer, observer, baseline, step, in, out) ->
+                                        LiveNativeQualification.issue(operatorKeys, sourcePolicy, issuer, adminLeaf,
+                                                adminRev, rootRoute, sourceRoute, writerClient, writer, observer,
+                                                baseline, step, in, out));
                     }
                     enrolledFleet.authority().lanceRules((name,original,mask,fields)->{
                         if(!"lance_physical".equals(name.catalog()) || !"default".equals(name.schema()) || !"records".equals(name.table())

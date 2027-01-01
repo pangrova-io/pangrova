@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Exact SQL authority for removing only a never-published name. The original
+//! Exact SQL authority for unbinding an empty or an explicitly published incarnation. The original
 //! schema, native UUID and exclusive root remain reserved for retained evidence.
 use super::*;
 
@@ -102,6 +102,89 @@ impl DropEmpty {
     }
 }
 
+/// The final immutable publication observed by DROP. The declaration binds the UUID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishedHead {
+    pub applied: u64,
+    pub snapshot: u64,
+    pub reference: PaimonReferenceRevision,
+    pub digest: Hash,
+}
+
+impl PublishedHead {
+    pub fn matches(&self, applied: u64, pointer: &publication::Pointer) -> bool {
+        self.applied == applied
+            && self.snapshot == pointer.snapshot
+            && self.reference == pointer.reference
+            && self.digest == pointer.digest
+    }
+
+    pub fn validate(&self, schema_revision: u64) -> Result<(), CodecError> {
+        revision(self.applied)?;
+        revision(self.snapshot)?;
+        if self.applied <= schema_revision || self.reference.sequence()?.is_none() {
+            return Err(CodecError::Inconsistent);
+        }
+        require_hash(&self.digest)
+    }
+
+    pub(super) fn append(&self, p: &mut Vec<u8>, schema_revision: u64) -> Result<(), CodecError> {
+        self.validate(schema_revision)?;
+        p.extend(self.applied.to_be_bytes());
+        p.extend(self.snapshot.to_be_bytes());
+        p.extend(self.reference.0);
+        p.extend(self.digest);
+        Ok(())
+    }
+
+    pub(super) fn read(r: &mut Cursor<'_>, schema_revision: u64) -> Result<Self, CodecError> {
+        let head = Self {
+            applied: r.u64()?,
+            snapshot: r.u64()?,
+            reference: PaimonReferenceRevision(r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?),
+            digest: hash(r)?,
+        };
+        head.validate(schema_revision)?;
+        Ok(head)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DropPublished {
+    pub target: DropEmpty,
+    pub head: PublishedHead,
+}
+
+impl DropPublished {
+    pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {
+        let mut bytes = b"PANGROVA-META-ORIGINAL-PAIMON-DROP-PUBLISHED-OP-V17\0".to_vec();
+        opaque(self.target.owner.execution_id.as_bytes())?;
+        framed(&mut bytes, self.target.owner.execution_id.as_bytes())?;
+        Ok(Sha256::digest(bytes).to_vec())
+    }
+
+    pub fn statement_sha256(&self) -> Result<Hash, CodecError> {
+        let mut bytes = b"PANGROVA-META-ORIGINAL-PAIMON-DROP-PUBLISHED-DDL-V17\0".to_vec();
+        self.append(&mut bytes)?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    pub(crate) fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
+        self.target.transport_subject()
+    }
+
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.target.append(p)?;
+        self.head.append(p, self.target.schema_revision)
+    }
+
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let target = DropEmpty::read(r)?;
+        let head = PublishedHead::read(r, target.schema_revision)?;
+        Ok(Self { target, head })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +229,30 @@ mod tests {
             hex(&statement),
             "f3317376bb33288298ef7b7d9b510e3cf0149fca3aab13089f5293fe7544228e"
         );
+        let mut published = DropPublished {
+            target: drop.clone(),
+            head: PublishedHead {
+                applied: 17,
+                snapshot: 2,
+                reference: PaimonReferenceRevision::from_sequence(3).unwrap(),
+                digest: [0x38; 32],
+            },
+        };
+        let published_id = published.operation_id().unwrap();
+        let digest = published.statement_sha256().unwrap();
+        assert_eq!(meta_common::hex::encode_lower(&published_id),
+            "0b45e86c2f42eb0701f49e916ad0f34d64951945f437a04c76025510b914bb80");
+        assert_eq!(hex(&digest), "0dfed969de7842f7de39c7f727ba372b80bc9771f92191cd36a9752c96a66d4f");
+        let mut bytes = Vec::new();
+        published.append(&mut bytes).unwrap();
+        let mut reader = Cursor::new(&bytes);
+        assert_eq!(DropPublished::read(&mut reader).unwrap(), published);
+        reader.finish().unwrap();
+        published.head.snapshot += 1;
+        assert_eq!(published.operation_id().unwrap(), published_id);
+        assert_ne!(published.statement_sha256().unwrap(), digest);
+        published.head.applied = drop.schema_revision;
+        assert!(published.statement_sha256().is_err());
         drop.uuid = [2; 16];
         assert_eq!(drop.operation_id().unwrap(), id);
         assert_ne!(drop.statement_sha256().unwrap(), statement);

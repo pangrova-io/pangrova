@@ -372,17 +372,22 @@ final class MetaNativeOriginalSlots {
            ManagedNativeSlotClient reads,Store proofRead,List<Store> dataRead,String incomingWriter,boolean checkpoint,boolean archive,Instant end,MetaCallDeadline flow,Runnable current)throws IOException{
         current.run();var v=archive?reads.archive(w,admission,sdk,true,end,flow):reads.read(w,admission,sdk,true,checkpoint,(o,n)->proofRead.page(o,n,flow,current),end,flow);var slot=v.slot().orElseThrow();
         if(slot.phase()!=Phase.ACKNOWLEDGED||!v.peer().certificateSha256().equals(incomingWriter)||v.actor().certificateSha256().equals(w.owner().coordinatorCertificate()))throw denied();
-        var actual=slot.original().orElseThrow();var target=slot.target();Store route;
-        if(v.metadataObject()){
-            if(!sdk.equals(target))throw denied();var matching=dataRead.stream().filter(x->x.matches(target)).toList();
-            if(matching.size()!=1)throw denied();route=matching.get(0);
-        }else{if(!proofRead.matches(target))throw denied();route=proofRead;}
+        var actual=slot.original().orElseThrow();var target=slot.target();
         ExactObjectRangeTransfer.StreamCheckpoint selected=()->{
             var latest=archive?reads.archive(w,admission,sdk,true,end,flow):reads.read(w,admission,sdk,true,checkpoint,(o,n)->proofRead.page(o,n,flow,current),end,flow);
             if(!latest.journal().equals(v.journal())||!latest.custody().equals(v.custody())||!latest.actor().equals(v.actor())
                     ||!latest.peer().equals(v.peer())||!latest.slot().equals(v.slot()))throw denied();
         };
-        var digest=route.original(actual,OutputStream.nullOutputStream(),flow,current,selected);
+        String digest;
+        if(v.metadataObject()){
+            if(!sdk.equals(target))throw denied();
+            try(var table=MetaNativeTableRead.open(dataRead,w.identity())){
+                digest=table.require(target).original(actual,OutputStream.nullOutputStream(),flow,current,selected);
+            }
+        }else{
+            if(!proofRead.matches(target))throw denied();
+            digest=proofRead.original(actual,OutputStream.nullOutputStream(),flow,current,selected);
+        }
         current.run();flow.requireLive();
         persist(state,w,new NativeControl(v.journal(),v.custody(),v.actor(),new VerifySlot(slot.address(),slot.commitment(),actual,digest)),end,flow);
     }

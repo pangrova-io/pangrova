@@ -116,6 +116,7 @@ record MetaFreshNativeObserver(
                                         n -> flow.requireLive(),
                                         flow::requireLive);
                             });
+            String observerEndpoint = proof.location().profile().endpoint();
             var sources =
                     FreshNativeOrigin.originals(
                             plan,
@@ -123,13 +124,23 @@ record MetaFreshNativeObserver(
                             roster.toByteArray(),
                             policy.toByteArray(),
                             iceberg.acceptanceSha256(),
-                            paimon.acceptanceSha256());
+                            paimon.acceptanceSha256(),
+                            observerEndpoint);
             var inputs = new ArrayList<FreshNativeOrigin.Provider>();
             inputs.add(sources.proof());
             inputs.addAll(sources.data());
             if (inputs.size() != providers.size()) throw denied();
             for (var input : inputs) {
                 var store = select(input.root(), input.scope());
+                var profile = store.location().profile();
+                if (!observerEndpoint.equals(profile.endpoint())) throw denied();
+                if (!observerEndpoint.isEmpty()) {
+                    String role = input.equals(sources.proof()) ? "native-proof" : "iceberg-warehouse";
+                    if (!role.equals(profile.name())
+                            || !"us-east-1".equals(profile.region())
+                            || !profile.prefix().equals(store.location().baseKey())
+                            || !Map.of("path-style-access", "true").equals(profile.options())) throw denied();
+                }
                 var duration = Duration.ofNanos(flow.remainingNanos());
                 var bounds = new VersionedObjectNamespace.Timeouts(duration, duration);
                 try (var ns = store.provider().openVersionedNamespace(store.location(), bounds)) {

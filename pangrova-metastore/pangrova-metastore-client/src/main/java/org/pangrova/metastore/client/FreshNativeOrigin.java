@@ -40,7 +40,8 @@ public final class FreshNativeOrigin {
             byte[] roster,
             byte[] provider,
             String actualIcebergAcceptance,
-            String actualPaimonAcceptance)
+            String actualPaimonAcceptance,
+            String observerEndpoint)
             throws IOException {
         if (!(original.action() instanceof ManagedFormatIntentCodec.ReserveOriginalObservation)
                 || plan.exactObjects().size() != 5
@@ -109,6 +110,24 @@ public final class FreshNativeOrigin {
                     || s.scope.equals(proof.scope)) throw invalid();
             stores.add(s);
             put(o, s);
+        }
+        // Only the observer's local route can supply the endpoint hashed into the signed scopes.
+        if (local) {
+            if (observerEndpoint == null || observerEndpoint.length() > 32) throw invalid();
+            try {
+                var uri = java.net.URI.create(observerEndpoint);
+                if (!("127.0.0.1".equals(uri.getHost()) || "localhost".equals(uri.getHost()))
+                        || uri.getPort() < 1 || uri.getPort() > 65535
+                        || !observerEndpoint.equals("https://" + uri.getHost() + ":" + uri.getPort())) {
+                    throw invalid();
+                }
+            } catch (IllegalArgumentException badRoute) {
+                throw invalid();
+            }
+            o.writeByte(1);
+            put(o, observerEndpoint);
+        } else if (!"".equals(observerEndpoint)) {
+            throw invalid();
         }
         if (r.read() != -1 || v.read() != -1 || bytes.size() > 32768) throw invalid();
         return new Sources(proof, stores, ByteString.copyFrom(bytes.toByteArray()));

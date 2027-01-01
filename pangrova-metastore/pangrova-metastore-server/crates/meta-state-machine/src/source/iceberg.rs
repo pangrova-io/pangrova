@@ -1102,7 +1102,7 @@ pub(crate) fn read(
             read.paimon_schema = Some(schema);
             read.present = true;
         }
-        ManagedIcebergCatalogQuery::PaimonDrop { namespace, table, authorization_revision } => {
+        ManagedIcebergCatalogQuery::PaimonDrop { namespace, table, authorization_revision, include_published } => {
             use super::table::declaration;
             use meta_protocol::source::{acl::TableIdentity, publication::source_head_identity_key};
             if !declaration::drop_scope(&descriptor, tenant)
@@ -1117,10 +1117,12 @@ pub(crate) fn read(
                 schema: namespace.clone(), table: table.clone() };
             let key = source_head_identity_key(generation, &name, inc).map_err(err)?;
             if selected.source(key)?.is_some() {
-                let Some(original) = declaration::resolve(
+                let Some(mut original) = declaration::resolve(
                     &mut selected, &descriptor, &name, *authorization_revision,
                 )? else { return Ok(None) };
-                if !declaration::unpublished(&mut selected, &original.declaration.uuid)? {
+                if *include_published {
+                    original.drop_head = declaration::drop_head(&mut selected, &original)?;
+                } else if !declaration::unpublished(&mut selected, &original.declaration.uuid)? {
                     return Ok(None);
                 }
                 read.present = true;

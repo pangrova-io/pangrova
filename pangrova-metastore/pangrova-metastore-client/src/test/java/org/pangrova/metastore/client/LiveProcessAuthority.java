@@ -38,6 +38,17 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     private final Optional<Path> applicationRoot;
     private final Optional<byte[]> nativeRelease;
     private NativeIssuer nativeIssuer;
+    private CoordinatorMembershipSession nativeReader;
+    private int nativeStep;
+    private NativeParticipants nativeParticipants;
+
+    private record Participant(CoordinatorProcessIdentity process, long enrollment, com.google.protobuf.ByteString leaf) {
+        static Participant of(CurrentCoordinatorEnrollment actor) {
+            return new Participant(actor.getIdentity(), actor.getEnrollmentRevision(), actor.getCertificateSha256());
+        }
+    }
+
+    private record NativeParticipants(Participant writer, Participant observer) {}
     private final java.util.Set<java.security.PublicKey> processKeys = new java.util.HashSet<>();
     private MetaRoute source;
     private MetaRoute execution;
@@ -99,24 +110,38 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     Optional<LiveRetirementProvision> indexRetirement(){return indexProvision;}
     Optional<byte[]> nativeRelease() { return nativeRelease.map(byte[]::clone); }
 
+    record NativeStep(int ordinal, java.time.Instant deadline, MetaCallDeadline budget) {}
+
     @FunctionalInterface
     interface NativeIssuer {
-        void issue(MetaClient writerClient, CurrentCoordinatorEnrollment writer, CurrentCoordinatorEnrollment observer,
+        int issue(MetaClient writerClient, CurrentCoordinatorEnrollment writer, CurrentCoordinatorEnrollment observer,
+                VerifiedCoordinatorCatalogBaseline baseline, NativeStep step,
                 DataInputStream request, DataOutputStream reply) throws Exception;
     }
 
-    void nativeIssuer(NativeIssuer issuer) {
+    void nativeIssuer(CoordinatorMembershipSession reader, NativeIssuer issuer) {
         if (nativeIssuer != null || nativeRelease.isEmpty()) throw new IllegalStateException("No original Native release");
+        nativeReader = java.util.Objects.requireNonNull(reader);
         nativeIssuer = java.util.Objects.requireNonNull(issuer);
+    }
+
+    private void retireNativeReader() {
+        var reader = nativeReader;
+        nativeReader = null;
+        if (reader == null || !reader.registeredLeaseLive()) return;
+        reader.beginDrainForShutdown(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10)));
+        reader.retireForShutdown(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10)));
     }
 
     private void qualifyNative() throws Exception {
         String writer = requests.readUTF(), observer = requests.readUTF();
-        if (nativeIssuer == null || !"local-process-coordinator".equals(writer)
+        if (nativeReader == null || nativeIssuer == null || !"local-process-coordinator".equals(writer)
                 || !"native-observer-process-coordinator".equals(observer)
                 || !coordinators.containsKey(writer) || !coordinators.containsKey(observer)) {
             throw new IOException("Missing original Native process deployment");
         }
+        int step = requests.readUnsignedByte();
+        if (step != nativeStep + 1 || step > 4) throw new IOException("Out-of-order Native qualification");
         var writerId = coordinatorIds.get(writer);
         var observerId = coordinatorIds.get(observer);
         if (writerId.getIncarnation().equals(observerId.getIncarnation())) throw new IOException("Shared Native incarnation");
@@ -136,13 +161,30 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             }
             // Enrollment alone may name a drained or expired member. Require a current
             // Ready actor at each end under the other process's original fence.
-            requirePeer(writerRegistry, producer, witness, end, budget);
-            requirePeer(observerRegistry, witness, producer, end, budget);
-            nativeIssuer.issue(first, producer, witness, requests, replies);
+            end = requirePeer(writerRegistry, producer, witness, end, budget);
+            end = requirePeer(observerRegistry, witness, producer, end, budget);
+            var participants = new NativeParticipants(Participant.of(producer), Participant.of(witness));
+            if (nativeStep == 0) {
+                nativeReader.register(end);
+                nativeParticipants = participants;
+            }
+            if (!participants.equals(nativeParticipants) || !nativeReader.registeredLeaseLive()) {
+                throw new IOException("Native qualification lost its original participants or baseline reader");
+            }
+            var baseline = nativeReader.readCatalogBaseline(
+                    new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), end);
+            var expires = MetaWireCodec.decodeInstant(baseline.cut().getExpiresAt());
+            budget.limit(expires);
+            var current = new NativeStep(step, expires.isBefore(end) ? expires : end, budget);
+            if (nativeIssuer.issue(first, producer, witness, baseline, current, requests, replies) != step) {
+                throw new IOException("Native qualification reply differed from request");
+            }
+            nativeStep = step;
+            if (step == 4) retireNativeReader();
         }
     }
 
-    private static void requirePeer(CoordinatorMembershipClient client, CurrentCoordinatorEnrollment self,
+    private static java.time.Instant requirePeer(CoordinatorMembershipClient client, CurrentCoordinatorEnrollment self,
             CurrentCoordinatorEnrollment peer, java.time.Instant end, MetaCallDeadline budget) throws IOException {
         var target = peer.getIdentity();
         var actual = client.readEndpoint(self.getMemberFence(),
@@ -152,6 +194,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 || !actual.certificateSha256().equals(java.util.HexFormat.of().formatHex(peer.getCertificateSha256().toByteArray()))) {
             throw new IOException("Changed Native peer enrollment");
         }
+        return actual.expiresAt().isBefore(end) ? actual.expiresAt() : end;
     }
 
     public static void main(String[] args) throws Exception {
@@ -315,6 +358,12 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     }
 
     void serve(Enrollment enrollment) throws Exception {
+        try (AutoCloseable reader = this::retireNativeReader) {
+            serveCommands(enrollment);
+        }
+    }
+
+    private void serveCommands(Enrollment enrollment) throws Exception {
         int sequence = 0;
         while (true) {
             int command = requests.read();

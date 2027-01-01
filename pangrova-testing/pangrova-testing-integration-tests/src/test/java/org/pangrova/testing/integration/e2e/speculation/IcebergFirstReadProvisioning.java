@@ -9,6 +9,8 @@ import org.pangrova.metadata.api.enums.CatalogType;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,6 +42,34 @@ record IcebergFirstReadProvisioning(CatalogDescriptor catalog, Map<String, List<
                 properties, "", Set.of(ProcessSecurityAuthority.TENANT), UUID.randomUUID().toString(), 1,
                 CatalogDeploymentUse.SERVING, new IcebergConnectorFactory().storageContract());
         return new IcebergFirstReadProvisioning(descriptor, tables, local != null);
+    }
+
+    /** Reselect each signed name and then its exact original. Never reuse another input's witness. */
+    void requirePublished(ProcessMetaAuthority meta, String coordinator, NativeProofRoles local) throws IOException {
+        if (localProof != (local != null)) throw new IOException("Original archive allocation changed");
+        var deployment = catalog.sourceDeclaration().deployment();
+        var ids = new HashSet<UUID>();
+        var roots = new HashSet<String>();
+        var memberships = new HashSet<String>();
+        for (var table : tables.keySet()) {
+            var head = meta.iceberg(coordinator, catalog.name(), "default", table);
+            if (!head.deployment().equals(deployment) || head.snapshot() <= 0
+                    || !ids.add(head.table()) || !roots.add(head.root())
+                    || !head.root().startsWith(catalog.properties().get("warehouse") + "/")) {
+                throw new IOException("Foreign or repeated ordinary Shuffle input " + table);
+            }
+            var original = meta.retainedIcebergOriginal(coordinator, deployment, "default", table,
+                    head.table(), head.revision(), head.snapshot());
+            var witness = original.nativeEvidence().orElseThrow(() ->
+                    new IOException("Missing native membership of Shuffle input " + table));
+            if (!head.root().equals(original.tableRoot()) || !head.metadata().uri().equals(original.metadataUri())
+                    || !head.metadata().revision().equals(original.metadata())
+                    || !head.metadata().sha256().equals(original.metadataSha256())
+                    || local != null && !local.dataScope().equals(original.metadata().scopeSha256())
+                    || !memberships.add(witness.originalMembershipDigest())) {
+                throw new IOException("Changed or shared original witness for Shuffle input " + table);
+            }
+        }
     }
 
     void install(ObjectLocation config, IndependentStageStorage storage, DataInputStream in, DataOutputStream out,

@@ -169,7 +169,37 @@ pub struct FreshOwner {
     pub namespace: Vec<u8>,
     pub descriptor_receipt: Hash,
     pub storage: FreshProvider,
+    /// Encoded once per MinIO roster. Never included in the signed provider document.
+    pub minio_endpoint: Option<String>,
 }
+
+// ObjectLocation.revisionScopeSha256 encodes every field with an unsigned 32-bit
+// byte length. The table location is a new profile rooted at the exact table key.
+fn minio_scope(root: &str, name: &str, endpoint: &str) -> Result<Hash, CodecError> {
+    let (provider, bucket, key) = format::canonical_root(root)?;
+    let port = endpoint
+        .strip_prefix("https://127.0.0.1:")
+        .or_else(|| endpoint.strip_prefix("https://localhost:"))
+        .ok_or(CodecError::NonCanonical)?;
+    if !MINIO_QUALIFICATION
+        || provider != ObjectProvider::S3
+        || port.starts_with('0')
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u16>().is_err()
+    {
+        return Err(CodecError::NonCanonical);
+    }
+    let mut bytes = Vec::new();
+    for field in [
+        "pangrova-object-route-v1", name, "S3", bucket, key, endpoint, "us-east-1", key,
+        "true", "", "",
+    ] {
+        bytes.extend((field.len() as u32).to_be_bytes());
+        bytes.extend(field.as_bytes());
+    }
+    Ok(sha(&bytes))
+}
+
 impl FreshOwner {
     fn append_owner(&self, b: &mut Vec<u8>) -> Result<(), CodecError> {
         for v in [&self.tenant, &self.catalog, &self.incarnation] {
@@ -204,10 +234,26 @@ impl FreshOwner {
             && t.deployment_incarnation == self.incarnation
             && t.deployment_revision == self.revision
             && t.native_catalog_namespace_id == self.namespace
-            && t.storage_namespace_sha256 == self.storage.scope
-            && t.table_root
-                .strip_prefix(&self.storage.root)
-                .is_some_and(|n| n.starts_with('/') && n.len() > 1)
+            && self.permits_location(&t.table_root, t.storage_namespace_sha256)
+    }
+
+    /// Use the same route for initial writes, retained reads and recovery. A table
+    /// hash must be derived from a preimage of the original signed warehouse hash.
+    pub fn permits_location(&self, root: &str, scope: Hash) -> bool {
+        if !root.strip_prefix(&self.storage.root)
+            .is_some_and(|n| n.starts_with('/') && n.len() > 1)
+        {
+            return false;
+        }
+        match (self.storage.domain(), self.minio_endpoint.as_deref()) {
+            (Ok(ProviderDomain::Aws), None) => self.storage.scope == scope,
+            (Ok(ProviderDomain::Minio), Some(endpoint)) => {
+                minio_scope(&self.storage.root, "iceberg-warehouse", endpoint).ok()
+                    == Some(self.storage.scope)
+                    && minio_scope(root, "iceberg-warehouse", endpoint).ok() == Some(scope)
+            }
+            _ => false,
+        }
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,6 +267,13 @@ impl FreshOwners {
             return Err(CodecError::Bounds);
         }
         let domain = self.proof.domain()?;
+        let endpoint = self.owners[0].minio_endpoint.as_deref();
+        match (domain, endpoint) {
+            (ProviderDomain::Aws, None) => {}
+            (ProviderDomain::Minio, Some(route))
+                if minio_scope(&self.proof.root, "native-proof", route)? == self.proof.scope => {}
+            _ => return Err(CodecError::Inconsistent),
+        }
         let mut b = vec![domain as u8];
         self.proof.append(&mut b)?;
         b.push(self.owners.len() as u8);
@@ -229,6 +282,11 @@ impl FreshOwners {
         let mut prev = None;
         for x in &self.owners {
             if x.storage.domain()? != domain
+                || x.minio_endpoint.as_deref() != endpoint
+                || endpoint.is_some_and(|route| {
+                    minio_scope(&x.storage.root, "iceberg-warehouse", route).ok()
+                        != Some(x.storage.scope)
+                })
                 || prev.is_some_and(|q| q >= x.catalog.as_str())
                 || !buckets.insert(format::canonical_root(&x.storage.root)?.1)
                 || x.storage.scope == self.proof.scope
@@ -238,6 +296,10 @@ impl FreshOwners {
             prev = Some(x.catalog.as_str());
             x.append_owner(&mut b)?;
             x.storage.append(&mut b)?;
+        }
+        if let Some(route) = endpoint {
+            b.push(1);
+            text(&mut b, route, 32)?;
         }
         if b.len() > MAX_WIRE {
             return Err(CodecError::Bounds);
@@ -273,7 +335,17 @@ impl FreshOwners {
                 namespace: read_frame(&mut r, 128)?,
                 descriptor_receipt: hash(&mut r)?,
                 storage: FreshProvider::read(&mut r)?,
+                minio_endpoint: None,
             });
+        }
+        if tag == ProviderDomain::Minio as u8 {
+            if r.u8()? != 1 {
+                return Err(CodecError::Kind);
+            }
+            let endpoint = read_text(&mut r, 32)?;
+            for owner in &mut owners {
+                owner.minio_endpoint = Some(endpoint.clone());
+            }
         }
         r.finish()?;
         let o = Self { proof, owners };
@@ -471,11 +543,27 @@ mod tests {
                 namespace: b"native-source".to_vec(),
                 descriptor_receipt: [27; 32],
                 storage: provider("native-data", 2),
+                minio_endpoint: None,
             }],
         }
     }
+    const ENDPOINT: &str = "https://127.0.0.1:29000";
+    const PROOF: &str = "s3://proof-native/native-proof";
+    const DATA: &str = "s3://native-data/warehouse";
+    const PROOF_SCOPE: &str = "85200434f4822a38785397b4cfb0103f9fc6b1667def52766d23ac3555528685";
+    const DATA_SCOPE: &str = "889758f52c8f9b188dd1726cb50fbdaa03a645e804c297078917e88c6624585c";
+
+    fn vector(hex: &str) -> Hash {
+        std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+    }
+
     fn minio_sources() -> FreshOwners {
         let mut s = sources();
+        s.proof.root = PROOF.into();
+        s.proof.scope = vector(PROOF_SCOPE);
+        s.owners[0].storage.root = DATA.into();
+        s.owners[0].storage.scope = vector(DATA_SCOPE);
+        s.owners[0].minio_endpoint = Some(ENDPOINT.into());
         for provider in [&mut s.proof, &mut s.owners[0].storage] {
             provider.account = "minio".into();
             provider.writer_role = "minio:user:writer".into();
@@ -486,25 +574,30 @@ mod tests {
 
     // Construct an independent qualification wire, including in builds that must never emit it.
     fn minio_wire() -> Vec<u8> {
-        fn storage(b: &mut Vec<u8>, bucket: &str, scope: u8) {
-            framed(b, format!("s3://{bucket}/allocation").as_bytes()).unwrap();
-            b.extend([scope; 32]);
+        fn storage(b: &mut Vec<u8>, root: &str, scope: &str) {
+            framed(b, root.as_bytes()).unwrap();
+            b.extend(vector(scope));
             for value in ["minio", "minio:user:writer", "minio:user:observer"] {
                 framed(b, value.as_bytes()).unwrap();
             }
             b.extend([13; 32]);
         }
         let mut b = vec![2];
-        storage(&mut b, "proof-native", 1);
+        storage(&mut b, PROOF, PROOF_SCOPE);
         b.push(1);
         sources().owners[0].append_owner(&mut b).unwrap();
-        storage(&mut b, "native-data", 2);
+        storage(&mut b, DATA, DATA_SCOPE);
+        b.push(1);
+        framed(&mut b, ENDPOINT.as_bytes()).unwrap();
         b
     }
 
     #[test]
     fn aws_wire_is_stable_and_provider_tags_cannot_be_exchanged() {
         let aws = sources();
+        let owner = &aws.owners[0];
+        assert!(owner.permits_location("s3://native-data/allocation/table", owner.storage.scope));
+        assert!(!owner.permits_location("s3://native-data/allocation/table", [19; 32]));
         let mut wire = aws.canonical().unwrap();
         assert_eq!(wire[0], 1);
         assert_eq!(
@@ -544,6 +637,41 @@ mod tests {
         }
         .append_payload(&mut bytes);
         assert!(FreshRecord::read(&mut Cursor::new(&bytes)).is_err());
+    }
+
+    #[cfg(all(feature = "minio-qualification", debug_assertions))]
+    #[test]
+    fn minio_derives_only_table_scopes_on_the_original_route() {
+        let wire = minio_wire();
+        let mut owner = FreshOwners::decode(&wire).unwrap().owners.remove(0);
+        let table = "s3://native-data/warehouse/__pangrova_materializations/tenant/first";
+        let exact = vector("51bb7b5fa7bd9d9b534d979ae1d84b7aea9b29fc6935aef21029aee79498d582");
+        assert!(owner.permits_location(table, exact));
+        assert!(!owner.permits_location(table, owner.storage.scope));
+        assert!(!owner.permits_location(DATA, owner.storage.scope));
+        assert!(!owner.permits_location(&format!("{table}/other"), exact));
+        let sibling = "s3://native-data/warehouse2/table";
+        let sibling_scope = minio_scope(sibling, "iceberg-warehouse", ENDPOINT).unwrap();
+        assert!(!owner.permits_location(sibling, sibling_scope));
+        let changed = "https://localhost:29000";
+        let changed_scope = minio_scope(table, "iceberg-warehouse", changed).unwrap();
+        owner.minio_endpoint = Some(changed.into());
+        assert!(!owner.permits_location(table, changed_scope));
+        for invalid in [
+            "http://localhost:29000", "https://localhost", "https://localhost:0",
+            "https://localhost:002", "https://localhost:65536", "https://127.0.0.2:29000",
+            "https://127.0.0.1:29000/", "https://127.0.0.1:29000?x",
+        ] {
+            assert!(minio_scope(DATA, "iceberg-warehouse", invalid).is_err());
+        }
+        let suffix = wire.len() - ENDPOINT.len() - 3;
+        assert!(FreshOwners::decode(&wire[..suffix]).is_err());
+        let mut unknown = wire.clone();
+        unknown[suffix] = 2;
+        assert!(FreshOwners::decode(&unknown).is_err());
+        let mut other_port = wire;
+        *other_port.last_mut().unwrap() = b'1';
+        assert!(FreshOwners::decode(&other_port).is_err());
     }
 
     #[cfg(all(feature = "minio-qualification", debug_assertions))]

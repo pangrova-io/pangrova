@@ -291,6 +291,7 @@ pub(super) async fn read_managed_iceberg(
             Q::TableById { table_uuid }
         }
         Query::PaimonDrop(v) => Q::PaimonDrop {
+            include_published: v.include_published,
             namespace: namespace(v.namespace)?,
             table: namespace(v.table)?,
             authorization_revision: revision(Some(v.authorization_revision))?,
@@ -501,6 +502,12 @@ pub(super) async fn read_managed_iceberg(
                 paimon_drop: value.paimon_schema.as_ref().filter(|_| drop_projection).map(|schema| {
                     let d = &schema.declaration;
                     wire::ManagedPaimonDropObservation {
+                        published: schema.drop_head.as_ref().map(|head| wire::ManagedPaimonDropHead {
+                            applied_revision: head.applied,
+                            snapshot_id: head.snapshot,
+                            published_reference: head.reference.0.to_vec(),
+                            publication_sha256: head.digest.to_vec(),
+                        }),
                         namespace: d.table.schema.clone(),
                         table: d.table.table.clone(),
                         table_uuid: d.uuid.to_vec(),

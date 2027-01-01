@@ -26,7 +26,7 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 
-/** Schema changes and removal of a never-published declaration share the original DDL admission. */
+/** Schema and table retirement are bound to the original DDL admission and observed identity. */
 @Internal
 public final class LanceNamespaceClient {
     private static final int MAX_FRAME = 32 * 1024;
@@ -43,21 +43,25 @@ public final class LanceNamespaceClient {
         this.route = route;
     }
 
-    public record Binding(ByteString uuid, ByteString declaration, long version) {
+    public record Binding(ByteString uuid, ByteString declaration, long version, ByteString headSha256) {
         public Binding {
-            if (uuid.size() != 16 || uuid.equals(ByteString.copyFrom(new byte[16])) || version < 0) {
+            if (uuid.size() != 16 || uuid.equals(ByteString.copyFrom(new byte[16])) || version < 0
+                    || (version == 0) != headSha256.isEmpty()) {
                 throw invalid(ERROR);
             }
             SourceAuthorityChecks.copyDigest(declaration.toByteArray(), "Lance declaration");
+            if (version > 0) SourceAuthorityChecks.copyDigest(headSha256.toByteArray(), "Lance publication");
         }
     }
 
     public record Observed(Name name, Purpose purpose, long generation, boolean live, Optional<Binding> table) {
         public Observed {
+            boolean dropTable = purpose == Purpose.DROP_EMPTY_TABLE || purpose == Purpose.DROP_TABLE;
             if (purpose == Purpose.UNRECOGNIZED || purpose == Purpose.UNSPECIFIED || purpose == Purpose.DESCRIBE_TABLE
-                    || (purpose == Purpose.DROP_EMPTY_TABLE) == name.table().isEmpty()
+                    || dropTable == name.table().isEmpty()
                     || generation < 0 || live && generation == 0
-                    || table.isPresent() && (!live || purpose != Purpose.DROP_EMPTY_TABLE)) {
+                    || table.isPresent() && (!live || !dropTable)
+                    || purpose == Purpose.DROP_EMPTY_TABLE && table.filter(row -> row.version() > 0).isPresent()) {
                 throw invalid(ERROR);
             }
         }
@@ -67,8 +71,8 @@ public final class LanceNamespaceClient {
         public Intent {
             if (original.purpose() == Purpose.CREATE_TABLE
                     || (original.purpose() == Purpose.CREATE_SCHEMA) == original.live()
-                    || original.purpose() == Purpose.DROP_EMPTY_TABLE
-                    && (original.table().isEmpty() || original.table().orElseThrow().version() != 0)) {
+                    || (original.purpose() == Purpose.DROP_EMPTY_TABLE || original.purpose() == Purpose.DROP_TABLE)
+                    && original.table().isEmpty()) {
                 throw invalid(ERROR);
             }
         }
@@ -87,12 +91,19 @@ public final class LanceNamespaceClient {
                 text(out, name.schema(), MAX_NAME);
                 out.writeLong(name.catalogRevision());
                 out.writeLong(original.generation());
-                out.writeByte(original.purpose().getNumber());
-                if (original.table().isPresent()) {
-                    text(out, name.table(), MAX_NAME);
+                if (original.table().isEmpty()) {
+                    out.writeByte(original.purpose().getNumber());
+                } else {
                     var binding = original.table().orElseThrow();
+                    // A later first publication must still defeat the original empty-only command.
+                    out.writeByte((binding.version() == 0 ? Purpose.DROP_EMPTY_TABLE : Purpose.DROP_TABLE).getNumber());
+                    text(out, name.table(), MAX_NAME);
                     out.write(binding.uuid().toByteArray());
                     out.write(binding.declaration().toByteArray());
+                    if (binding.version() > 0) {
+                        out.writeLong(binding.version());
+                        binding.headSha256().writeTo(out);
+                    }
                 }
             });
         }
@@ -119,7 +130,7 @@ public final class LanceNamespaceClient {
         var table = row.getTable();
         return new Observed(name, purpose, row.getGeneration(), row.getLive(),
                 row.hasTable() ? Optional.of(new Binding(table.getUuid(), table.getDeclarationSha256(),
-                        table.getVersion())) : Optional.empty());
+                        table.getVersion(), table.getHeadSha256())) : Optional.empty());
     }
 
     /** This projection carries no physical declaration, object read proof or DDL precondition. */

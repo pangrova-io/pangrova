@@ -611,6 +611,7 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   |O::StageImport(_)
   |O::Cdc(_)
   |O::PaimonDropEmpty(_)
+  |O::PaimonDropPublished(_)
   |O::PaimonAddColumn(_)
   |O::PaimonCreate(_)
   |O::Privilege(_)

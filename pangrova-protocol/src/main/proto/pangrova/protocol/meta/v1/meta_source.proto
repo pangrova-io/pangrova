@@ -298,6 +298,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_PAIMON_CREATE = 55;
   SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN = 59;
   SOURCE_INTENT_KIND_PAIMON_DROP_EMPTY = 110;
+  SOURCE_INTENT_KIND_PAIMON_DROP_PUBLISHED = 111;
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
   SOURCE_INTENT_KIND_EMBEDDING = 58;
   SOURCE_INTENT_KIND_AI_MODEL = 108;
@@ -372,6 +373,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope paimon_create = 36;
     IntentEnvelope paimon_add_column = 40;
     IntentEnvelope paimon_drop_empty = 90;
+    IntentEnvelope paimon_drop_published = 91;
     IntentEnvelope privilege = 31;
     IntentEnvelope embedding = 39;
     IntentEnvelope ai_model = 88;
@@ -791,6 +793,7 @@ message SourceAuthorityMutationReceipt {
     SourcePaimonCreateOutcome paimon_create = 39;
     SourcePaimonAddColumnOutcome paimon_add_column = 43;
     bytes paimon_drop_empty_sha256 = 93;
+    bytes paimon_drop_published_sha256 = 94;
     SourcePrivilegeOutcome privilege = 34;
     SourceIndexOutcome index = 38;
     SourceEmbeddingOutcome embedding = 42;
@@ -1413,12 +1416,20 @@ message ManagedPaimonQueryReader {
   bytes pin_sha256 = 3;
 }
 
-// DROP selects only the original unpublished identity. No physical location,
+// DROP selects the current identity and optionally its exact published head. No physical location,
 // schema, file access, or snapshot permission is returned to a DROP holder.
 message ManagedPaimonDropQuery {
   string namespace = 1;
   string table = 2;
   uint64 authorization_revision = 3;
+  bool include_published = 4;
+}
+
+message ManagedPaimonDropHead {
+  uint64 applied_revision = 1;
+  uint64 snapshot_id = 2;
+  bytes published_reference = 3;
+  bytes publication_sha256 = 4;
 }
 
 message ManagedPaimonDropObservation {
@@ -1428,6 +1439,7 @@ message ManagedPaimonDropObservation {
   bytes declaration_sha256 = 4;
   uint64 schema_revision = 5;
   uint64 authorization_revision = 6;
+  ManagedPaimonDropHead published = 7;
 }
 
 message ManagedPaimonSchemaQuery {
@@ -3630,6 +3642,8 @@ message ReadLanceNamespaceRequest {
     DROP_EMPTY_TABLE = 3;
     CREATE_TABLE = 4;
     DESCRIBE_TABLE = 5;
+    // Resolve one exact DROP precondition, including an already published table.
+    DROP_TABLE = 6;
   }
   Purpose purpose = 2;
 }
@@ -3641,6 +3655,8 @@ message LanceNamespaceObservation {
     bytes uuid = 1;
     bytes declaration_sha256 = 2;
     uint64 version = 3;
+    // Only for DROP_TABLE when version is positive. Never expose a writable physical handle.
+    bytes head_sha256 = 4;
   }
   Table table = 4;
   RaftLogId applied = 5;

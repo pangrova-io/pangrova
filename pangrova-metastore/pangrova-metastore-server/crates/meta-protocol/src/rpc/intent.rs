@@ -97,6 +97,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::StageImport(v) => (Kind::StageImport, v),
             Action::Cdc(v) => (Kind::Cdc, v),
             Action::PaimonDropEmpty(v) => (Kind::PaimonDropEmpty, v),
+            Action::PaimonDropPublished(v) => (Kind::PaimonDropPublished, v),
             Action::PaimonAddColumn(v) => (Kind::PaimonAddColumn, v),
             Action::PaimonCreate(v) => (Kind::PaimonCreate, v),
             Action::Privilege(v) => (Kind::Privilege, v),

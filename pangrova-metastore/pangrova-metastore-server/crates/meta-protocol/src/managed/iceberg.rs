@@ -340,6 +340,7 @@ pub enum ManagedIcebergCatalogQuery {
         purpose: PaimonSchemaPurpose,
     },
     PaimonDrop {
+        include_published: bool,
         namespace: String,
         table: String,
         authorization_revision: u64,
@@ -414,6 +415,8 @@ impl ManagedPaimonReadPolicy {
 /// may include an immutable SDK request page. It does not grant external I/O.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedPaimonSchemaRead {
+    /// DROP-only compare target. No read permit, credentials or immutable object keys.
+    pub drop_head: Option<crate::source::paimon::retirement::PublishedHead>,
     pub raw_read: bool,
     pub read_policy: Option<ManagedPaimonReadPolicy>,
     pub publication: Option<crate::source::paimon::publication::Page>,
@@ -468,6 +471,12 @@ impl ManagedPaimonSchemaRead {
             || self.read_policy.is_some() && !self.raw_read
         {
             return Err(CodecError::Inconsistent);
+        }
+        if let Some(head) = &self.drop_head {
+            if self.raw_read || self.read_policy.is_some() || self.publication.is_some() {
+                return Err(CodecError::Inconsistent);
+            }
+            head.validate(self.schema_revision)?;
         }
         if let Some(policy) = &self.read_policy {
             policy.validate()?;
@@ -533,6 +542,16 @@ impl ManagedIcebergCatalogRead {
                 || !self.tables.is_empty()
             {
                 return Err(CodecError::Inconsistent);
+            }
+            if schema.drop_head.is_some() {
+                let name = &schema.declaration.table;
+                if !matches!(selected, Some((tenant, ManagedIcebergCatalogQuery::PaimonDrop {
+                    namespace, table, authorization_revision, include_published: true,
+                })) if tenant == name.tenant && namespace == &name.schema && table == &name.table
+                    && *authorization_revision == schema.authorization_revision)
+                {
+                    return Err(CodecError::Inconsistent);
+                }
             }
             if schema.raw_read && schema.publication.is_none() {
                 let name = &schema.declaration.table;

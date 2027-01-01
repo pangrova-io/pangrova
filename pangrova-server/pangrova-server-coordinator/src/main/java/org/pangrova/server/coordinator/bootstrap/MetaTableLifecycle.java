@@ -168,12 +168,16 @@ record MetaTableLifecycle(CoordinatorMetaCatalogAuthority authority, MetaCatalog
             }
             projection.requireCurrent(access.tenant(), List.of(catalog));
             access.requireLive();
-            client.dropEmpty(intent, access.workflow());
+            if (intent.published().isPresent()) {
+                client.dropPublished(intent, access.workflow());
+            } else {
+                client.dropEmpty(intent, access.workflow());
+            }
             return;
         }
         if (destination == null && "lance".equals(descriptor.provider()) && catalog.matches(descriptor)
                 && MetaCatalogDeploymentProjection.supportsNameListing(descriptor)) {
-            new MetaLanceNamespace(projection).dropEmpty(context, access, source, ifExists);
+            new MetaLanceNamespace(projection).dropTable(context, access, source, ifExists);
             return;
         }
         if (!catalog.matches(descriptor) || !MetaCatalogDeploymentProjection.managedIceberg(descriptor)) {

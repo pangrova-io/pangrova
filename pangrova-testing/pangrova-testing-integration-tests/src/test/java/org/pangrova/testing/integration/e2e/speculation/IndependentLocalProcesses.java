@@ -2597,7 +2597,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if (!ownsSecurity || coordinator != null || nativeProofReader != null || nativeObserver != null) {
             throw new IllegalStateException("Ordinary Iceberg grants require an independent first catalog");
         }
-        boolean nativePublication = materializationDefinitions || shuffleMode == ShuffleMode.REMOTE && tables.size() == 1;
+        // The allocation is per catalog. Every source still needs its own signed, first-UUID grants.
+        boolean nativePublication = materializationDefinitions || shuffleMode == ShuffleMode.REMOTE;
         if (nativePublication && !NativeProofReaderFixture.externalDeployment()) {
             nativeAllocation = storage.nativeProofRoles();
             nativeObserver = new IndependentLocalProcesses(functions, false, ShuffleMode.NATIVE, null, false,
@@ -2628,6 +2629,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startCoordinatorAndFirstWorker();
         ManagedDatasetCatalogFixture.requireEmptyNamespace(this, "spec_catalog", "default");
         enrollManagedDatasetSource(storage, "spec_catalog");
+    }
+
+    void requireManagedShuffleSources() throws IOException {
+        if (shuffleMode != ShuffleMode.REMOTE || !ownsSecurity || nativeProofReader == null) {
+            throw new IllegalStateException("Expected the original managed Remote Shuffle host");
+        }
+        var grants = security.icebergFirstRead().orElseThrow();
+        grants.requirePublished(security.meta(), coordinatorId(), nativeAllocation);
     }
 
     org.pangrova.filesystem.api.object.ObjectLocation materializationArchive() {

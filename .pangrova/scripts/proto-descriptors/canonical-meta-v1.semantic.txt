@@ -3096,6 +3096,7 @@ file {
     field { name: "paimon_create" number: 36 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonCreate" }
     field { name: "paimon_add_column" number: 40 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonAddColumn" }
     field { name: "paimon_drop_empty" number: 90 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonDropEmpty" }
+    field { name: "paimon_drop_published" number: 91 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonDropPublished" }
     field { name: "privilege" number: 31 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "privilege" }
     field { name: "embedding" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "embedding" }
     field { name: "ai_model" number: 88 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "aiModel" }
@@ -3551,6 +3552,7 @@ file {
     field { name: "paimon_create" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePaimonCreateOutcome" oneof_index: 0 json_name: "paimonCreate" }
     field { name: "paimon_add_column" number: 43 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePaimonAddColumnOutcome" oneof_index: 0 json_name: "paimonAddColumn" }
     field { name: "paimon_drop_empty_sha256" number: 93 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "paimonDropEmptySha256" }
+    field { name: "paimon_drop_published_sha256" number: 94 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "paimonDropPublishedSha256" }
     field { name: "privilege" number: 34 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePrivilegeOutcome" oneof_index: 0 json_name: "privilege" }
     field { name: "index" number: 38 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceIndexOutcome" oneof_index: 0 json_name: "index" }
     field { name: "embedding" number: 42 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceEmbeddingOutcome" oneof_index: 0 json_name: "embedding" }
@@ -4129,6 +4131,14 @@ file {
     field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
     field { name: "table" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
     field { name: "authorization_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "include_published" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includePublished" }
+  }
+  message_type {
+    name: "ManagedPaimonDropHead"
+    field { name: "applied_revision" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "appliedRevision" }
+    field { name: "snapshot_id" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "snapshotId" }
+    field { name: "published_reference" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publishedReference" }
+    field { name: "publication_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publicationSha256" }
   }
   message_type {
     name: "ManagedPaimonDropObservation"
@@ -4138,6 +4148,7 @@ file {
     field { name: "declaration_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "declarationSha256" }
     field { name: "schema_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "schemaRevision" }
     field { name: "authorization_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "published" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonDropHead" json_name: "published" }
   }
   message_type {
     name: "ManagedPaimonSchemaQuery"
@@ -6446,6 +6457,7 @@ file {
       value { name: "DROP_EMPTY_TABLE" number: 3 }
       value { name: "CREATE_TABLE" number: 4 }
       value { name: "DESCRIBE_TABLE" number: 5 }
+      value { name: "DROP_TABLE" number: 6 }
     }
   }
   message_type {
@@ -6463,6 +6475,7 @@ file {
       field { name: "uuid" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "uuid" }
       field { name: "declaration_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "declarationSha256" }
       field { name: "version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+      field { name: "head_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "headSha256" }
     }
     nested_type {
       name: "Description"
@@ -6651,6 +6664,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_PAIMON_CREATE" number: 55 }
     value { name: "SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN" number: 59 }
     value { name: "SOURCE_INTENT_KIND_PAIMON_DROP_EMPTY" number: 110 }
+    value { name: "SOURCE_INTENT_KIND_PAIMON_DROP_PUBLISHED" number: 111 }
     value { name: "SOURCE_INTENT_KIND_PRIVILEGE" number: 50 }
     value { name: "SOURCE_INTENT_KIND_EMBEDDING" number: 58 }
     value { name: "SOURCE_INTENT_KIND_AI_MODEL" number: 108 }
