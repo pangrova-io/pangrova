@@ -44,6 +44,7 @@ profile; they do not prescribe a production transport.
 | `GET` | `/v1/query-status/{queryId}` | Detailed status for your local query |
 | `GET` | `/v1/query-status/{queryId}/stages` | Stage breakdown for your local query |
 | `GET` | `/v1/query/{queryId}/receipt-recovery` | Recover the terminal outcome for a signed, keyed receipt |
+| `GET` | `/v1/query/{execution}/quality/{rule}` | Read a committed write measurement for a rule you own |
 | `POST` | `/v1/query/{queryId}/cancel` | Cancel a running query |
 | `GET` | `/v1/query/profile/{queryId}` | Get query flame graph (SVG) |
 | `GET` | `/v1/query/profile/{queryId}/json` | Get audit totals and retained Native task-attempt counters |
@@ -568,6 +569,15 @@ other Coordinator route (`REST_BAD_REQUEST`, `REST_SERVICE_UNAVAILABLE`,
 retains only `pageToken + pageSize` candidates while projecting a page, so a listing
 request never materializes the whole registry.
 
+### Write quality measurements
+
+To inspect one committed measurement, pass `catalog`, `schema`, `table` and
+the canonical table UUID as `table_id` to `GET /v1/query/{execution}/quality/{rule}`.
+The authenticated writer must own the rule and retain access to that table.
+The response contains `rule_id`, `committed_revision`, `total_rows`, `failed_rows`
+and `passed`. Missing and hidden measurements both return `404`. Loss of tenant
+membership returns `403`. A pending measurement returns `503`.
+
 ### Query lineage
 
 On a dedicated Meta query host, use `GET /v1/lineage/query?query_id=...`
@@ -575,10 +585,12 @@ for an exact terminal lookup. The host reads the verified journal object
 under the submitting principal and current tenant. It checks the stored
 namespace and returns the original dataset roles without the private SQL
 text. A query without a recorded terminal lineage fact returns `404`.
-The dataset routes return `501` when the host has no dataset index.
+Dataset lookups traverse the caller's terminal audit records under a fixed
+revision and recheck membership before returning the page. All three routes
+set `Cache-Control: private, no-store`.
 
 `GET /v1/lineage/query?query_id=...`, `/source?dataset=...`, and `/target?dataset=...`
-return facts on hosts with the durable lineage outbox only for queries submitted by the
+return facts only for queries submitted by the
 authenticated principal in its active tenant. Ownership comes from the durable query
 audit record even after the live query is evicted. Another principal or tenant
 receives `404` for a query lookup and cannot see that query in a dataset search.

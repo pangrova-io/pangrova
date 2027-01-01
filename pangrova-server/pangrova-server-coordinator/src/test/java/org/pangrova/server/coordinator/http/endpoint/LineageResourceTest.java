@@ -258,7 +258,16 @@ class LineageResourceTest {
                 }, (scope, access, dataset, limit, source) -> source
                         ? repository.findBySourceDataset(scope, dataset, limit)
                         : repository.findByTargetDataset(scope, dataset, limit), NAMESPACE);
-        assertThat(selected.findByQueryId(QUERY_ID, caller("alice")).getStatus()).isEqualTo(200);
+        var exact = selected.findByQueryId(QUERY_ID, caller("alice"));
+        assertThat(exact.getStatus()).isEqualTo(200);
+        assertThat(exact.getHeaderString("Cache-Control")).isEqualTo("private, no-store");
+        assertThat(((LineageResource.LineageResponse) exact.getEntity()).sql()).isNull();
+        for (var page : List.of(selected.findBySourceDataset("ds", 1, caller("alice")),
+                selected.findByTargetDataset("target", 1, caller("alice")))) {
+            assertThat(page.getHeaderString("Cache-Control")).isEqualTo("private, no-store");
+            assertThat(((LineageResource.LineageListResponse) page.getEntity()).results())
+                    .singleElement().satisfies(row -> assertThat(row.sql()).isNull());
+        }
         assertThatThrownBy(() -> selected.findByQueryId(QUERY_ID, caller("alice", java.util.Map.of("tenant_id", OTHER_TENANT))))
                 .isInstanceOf(ForbiddenException.class);
         assertThatThrownBy(() -> selected.findByQueryId(QUERY_ID, caller("bob"))).isInstanceOf(NotFoundException.class);

@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -45,6 +46,55 @@ final class MetaCatalogDeploymentProjectionTest {
                 selected.revision())).contains(descriptor);
         assertThatThrownBy(() -> projection.requireLancePublication(selected, "tenant-a"))
                 .isInstanceOf(CatalogBackendException.class);
+    }
+
+    @Test
+    void installationCanBuildASameNameReplacementWithoutGrantingItRuntimeAccess() {
+        var projection = new MetaCatalogDeploymentProjection();
+        var original = CatalogInstallationFixtures.descriptor();
+        var replacement = new CatalogDescriptor(original.name(), CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
+                original.properties(), "", original.allowedTenants(), "new-incarnation", original.revision(),
+                CatalogDeploymentUse.SERVING, original.storageContract());
+        var prior = new SourceCatalogDeployment(original.name(), original.incarnationId(), original.revision());
+        var next = new SourceCatalogDeployment(replacement.name(), replacement.incarnationId(), replacement.revision());
+        var initial = projection.prepare(entries(List.of(original)), 1, verified -> {
+            assertThat(projection.permitsLocalHandle(original)).isTrue();
+            assertThatThrownBy(() -> projection.requireManagedDeployment(prior))
+                    .isInstanceOf(CatalogBackendException.class);
+        });
+        assertThat(projection.permitsLocalHandle(original)).isFalse();
+        assertThat(initial.publish()).isTrue();
+        var change = projection.prepareChanges(entries(List.of(replacement)), 1, verified -> {
+            assertThat(verified).containsExactly(replacement);
+            assertThat(projection.permitsLocalHandle(original)).isFalse();
+            assertThat(projection.permitsLocalHandle(replacement)).isTrue();
+            assertThat(CompletableFuture.supplyAsync(() -> projection.permitsLocalHandle(replacement)).join())
+                    .isFalse();
+            assertThat(projection.requireManagedDeployment(prior)).isEqualTo(original);
+            assertThatThrownBy(() -> projection.requireManagedDeployment(next))
+                    .isInstanceOf(CatalogBackendException.class);
+        });
+        assertThat(projection.permitsLocalHandle(replacement)).isFalse();
+        assertThat(projection.permitsLocalHandle(original)).isTrue();
+        assertThat(change.publish()).isTrue();
+        assertThat(projection.permitsLocalHandle(original)).isFalse();
+        assertThatThrownBy(() -> projection.requireLancePublication(prior, "tenant-a"))
+                .isInstanceOf(CatalogBackendException.class);
+        assertThat(projection.requireLancePublication(next, "tenant-a")).isEqualTo(replacement);
+    }
+
+    @Test
+    void failedInstallationCannotGrantAHandleOrLeaveAStaleCandidate() {
+        var projection = new MetaCatalogDeploymentProjection();
+        var candidate = CatalogInstallationFixtures.descriptor();
+        assertThatThrownBy(() -> projection.prepare(entries(List.of(candidate)), 1, verified -> {
+            assertThat(projection.permitsLocalHandle(candidate)).isTrue();
+            throw new IllegalStateException("connector failed");
+        })).isInstanceOf(IllegalStateException.class).hasMessage("connector failed");
+        assertThat(projection.permitsLocalHandle(candidate)).isFalse();
+        assertThat(projection.getCatalogDescriptor(candidate.name())).isEmpty();
+        assertThat(projection.prepare(entries(List.of(candidate)), 1).publish()).isTrue();
+        assertThat(projection.permitsLocalHandle(candidate)).isTrue();
     }
 
     @Test

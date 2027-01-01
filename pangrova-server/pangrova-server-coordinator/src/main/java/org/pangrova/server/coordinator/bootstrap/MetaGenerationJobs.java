@@ -240,7 +240,8 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
             throw new IllegalArgumentException("Generation seal differs from the leased partition");
         }
         var active = runtime.get();
-        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var deadline = Instant.ofEpochMilli(Math.min(seal.getDeadlineEpochMs(),
+                MetaCallDeadline.absoluteAfter(BUDGET).toEpochMilli()));
         var workflow = MetaCallDeadline.start(deadline, BUDGET);
         active.requireConfirmedReady(workflow);
         var client = active.generationJobs();

@@ -102,8 +102,8 @@ public final class LineageResource {
                 .filter(fact -> queryId.equals(fact.queryId()))
                 .map(LineageResponse::from);
         access.requireCurrent();
-        return Response.ok(response.orElseThrow(
-                () -> new NotFoundException("No lineage found for query " + queryId))).build();
+        return privateResponse(response.orElseThrow(
+                () -> new NotFoundException("No lineage found for query " + queryId)));
     }
 
     /** Lists lineage facts that read from a dataset. */
@@ -143,7 +143,11 @@ public final class LineageResource {
                 .toList();
         var response = LineageListResponse.from(facts);
         access.requireCurrent();
-        return Response.ok(response).build();
+        return privateResponse(response);
+    }
+
+    private static Response privateResponse(Object result) {
+        return Response.ok(result).header("Cache-Control", "private, no-store").build();
     }
 
     private static boolean visible(OwnedFact selected, Scope caller) {
@@ -187,7 +191,8 @@ public final class LineageResource {
 
         static LineageResponse from(QueryLineageFact fact) {
             var lineage = fact.lineage();
-            return new LineageResponse(fact.queryId(), fact.phase().name(), fact.timestampMs(), fact.sql(),
+            // Retain the response shape without exposing SQL text from the private journal.
+            return new LineageResponse(fact.queryId(), fact.phase().name(), fact.timestampMs(), null,
                     lineage.inputs().stream().map(DatasetRef::from).toList(),
                     lineage.outputs().stream().map(DatasetRef::from).toList());
         }

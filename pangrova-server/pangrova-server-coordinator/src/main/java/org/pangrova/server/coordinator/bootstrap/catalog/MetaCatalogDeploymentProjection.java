@@ -182,17 +182,9 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
 
     /** Retained descriptors are recovery evidence and cannot authorize publication. */
     public CatalogDescriptor requireLancePublication(SourceCatalogDeployment deployment, String tenant) {
-        var selected = current.get();
-        var entry = selected.entries().get(deployment.catalog());
-        if (!selected.installed() || entry == null || tenant == null || tenant.isBlank()) {
-            throw new CatalogBackendException("Lance publication deployment unavailable");
-        }
-        var descriptor = entry.descriptor();
-        if (!descriptor.incarnationId().equals(deployment.incarnation())
-                || descriptor.revision() != deployment.revision()
-                || !"lance".equals(descriptor.provider()) || !supportsNameListing(descriptor)
-                || !descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)
-                || current.get() != selected) {
+        var descriptor = requireManagedDeployment(deployment);
+        if (!"lance".equals(descriptor.provider()) || tenant == null || tenant.isBlank()
+                || !descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)) {
             throw new CatalogBackendException("Lance publication deployment unavailable");
         }
         return descriptor;
