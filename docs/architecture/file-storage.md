@@ -631,6 +631,11 @@ publication evidence under the fenced Stage parent. A private exact
 deployment still requires its own qualified destination and release
 evidence. The governed provider cannot open the exact transfer channels.
 
+Stage preparation, cleanup and frozen FILE reads carry the authority epoch
+of the Meta execution route. A QUERY host can issue them without holding
+the DDL leadership lease. Meta checks that epoch and the parent execution
+fence before admitting the original task.
+
 A failed or cancelled child with no write intent can release its parent
 only after the original acceptance, matching idempotency entry, terminal
 receipt and retired execution ownership agree. Missing evidence or pending

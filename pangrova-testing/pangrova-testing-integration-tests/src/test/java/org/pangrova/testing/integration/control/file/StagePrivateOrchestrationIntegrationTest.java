@@ -144,6 +144,10 @@ class StagePrivateOrchestrationIntegrationTest {
                     @Override public ManagedFileRevision prepareExact(StageImportManifest m,
                             StageImportManifest.Source source, UserIdentity actor, ExecutionAnchor anchor) {
                         var issued = db.issue(m, anchor, source, contents.get(source.sha256()), 120_000, false);
+                        assertThat(issued.seal().getAttempt().getControlEpoch())
+                                .isEqualTo(db.meta.executionAuthorityEpoch());
+                        assertThat(issued.attempt().request().attempt().controlEpoch())
+                                .isEqualTo(issued.seal().getAttempt().getControlEpoch());
                         try {
                             StageExactJoinedTaskIntegrationTest.runActualJoinedSource(directory, db, http, incoming, issued,
                                     contents.get(source.sha256()), null);
@@ -349,8 +353,15 @@ class StagePrivateOrchestrationIntegrationTest {
                             List.of(), db.meta.epoch(), combinedBytes)).isInstanceOf(IllegalStateException.class);
                     assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
                             List.of(worker), db.meta.epoch(), combinedBytes - 1)).isInstanceOf(IllegalStateException.class);
+                    // A syntactically valid but different route epoch must fail before recording the event.
+                    long epoch = db.meta.executionAuthorityEpoch();
+                    assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
+                            List.of(worker), epoch + 1, combinedBytes)).isInstanceOf(AccessDeniedException.class);
+                    assertThat(store.observeFrozenRead(id, digest, USER, recovered))
+                            .isInstanceOf(StageImportStore.FrozenReadObservation.Absent.class);
                     var issued = issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                            List.of(worker), db.meta.epoch(), combinedBytes);
+                            List.of(worker), epoch, combinedBytes);
+                    assertThat(issued.assignment().seal().getAttempt().getControlEpoch()).isEqualTo(epoch);
                     var replay = issuer.issue(opened.manifest(), USER, recovered, role, installed,
                             List.of(worker), db.meta.epoch(), combinedBytes);
                     assertThat(replay.event().context()).isEqualTo(issued.event().context());

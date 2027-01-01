@@ -31,6 +31,11 @@ final class QueryFileServices {
         return new QueryFileServices(Objects.requireNonNull(meta, "Meta runtime"));
     }
 
+    /** Stage task seals use the execution route even on a QUERY host that never elects a DDL leader. */
+    long executionAuthorityEpoch() {
+        return runtime.executionAuthorityEpoch();
+    }
+
     FileSpaceRegistry spaces() {
         return spaces;
     }

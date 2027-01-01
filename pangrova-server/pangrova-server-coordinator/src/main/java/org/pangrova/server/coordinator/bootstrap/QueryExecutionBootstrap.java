@@ -335,11 +335,7 @@ final class QueryExecutionBootstrap {
         if (config.shuffleTlsConfig() != null) {
             rtd.configureCopyTaskTls(config.shuffleTlsConfig());
         }
-        if (metaControlEpoch != null) {
-            rtd.setControlEpochSupplier(metaControlEpoch);
-        } else if (coordinationService != null) {
-            rtd.setControlEpochSupplier(coordinationService::getCurrentEpoch);
-        }
+        rtd.setControlEpochSupplier(Objects.requireNonNull(metaControlEpoch, "Meta execution authority"));
         if (coordinationService != null) {
             rtd.setExecutionOwnerResolver(executionId -> {
                 var anchor = coordinationService.requireExecutionAnchor(executionId);
@@ -348,9 +344,7 @@ final class QueryExecutionBootstrap {
                         anchor.fencingToken());
             });
         }
-        if (metaTaskSelectionEmitter != null) {
-            rtd.setMetaTaskSelectionEmitter(metaTaskSelectionEmitter);
-        }
+        rtd.setMetaTaskSelectionEmitter(Objects.requireNonNull(metaTaskSelectionEmitter, "Meta task selection"));
         copySourceReads.ifPresent(admissions -> {
             if (accessControl == null || coordinationService == null) {
                 throw new IllegalStateException("COPY source reads require guarded execution ownership");

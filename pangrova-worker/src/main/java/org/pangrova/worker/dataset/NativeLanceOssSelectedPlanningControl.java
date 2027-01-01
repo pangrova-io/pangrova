@@ -102,6 +102,9 @@ public final class NativeLanceOssSelectedPlanningControl {
         return switch (command.getCommandType()) {
             case RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS -> {
                 var request = command.getPayload().unpack(DatasetScanPartitionsRequest.class);
+                if (request.getIncludeOriginalFields() && !command.equals(scalarCommand(request))) {
+                    throw new SecurityException("Noncanonical OSS B-tree observer command");
+                }
                 var snapshot = NativeRetainedManifestScan.requireQualifiedOssSelectedMode(request);
                 long memory = request.getMetadataBudgetBytes();
                 if (request.hasDeleteSelection()) {
@@ -169,11 +172,7 @@ public final class NativeLanceOssSelectedPlanningControl {
                     || role.mode() != LanceScalarIndexIdentityMode.RESERVED) {
                 throw new IllegalStateException("Scalar schema observation differs from its signed role");
             }
-            var command = RuntimeCommand.newBuilder().setProtocol(
-                    org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
-                    .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS)
-                    .setPayload(com.google.protobuf.Any.pack(scan)).build();
-            tasks.confirmScalarCommand(scalarProof.orElseThrow(), command, deadline, owner.getControlEpoch());
+            tasks.confirmScalarCommand(scalarProof.orElseThrow(), scalarCommand(scan), deadline, owner.getControlEpoch());
         } else if (!allowsScalarManifest(request)
                 && qualification.filter(role -> role.supports(snapshot, accepted.getCatalog(),
                 tasks.workerExecutionIdentity(), inventory)).isEmpty()) {
@@ -186,6 +185,13 @@ public final class NativeLanceOssSelectedPlanningControl {
             requireCurrent(owner, deadline);
             return result;
         }
+    }
+
+    private static RuntimeCommand scalarCommand(DatasetScanPartitionsRequest scan) {
+        return RuntimeCommand.newBuilder().setProtocol(
+                org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS)
+                .setPayload(com.google.protobuf.Any.pack(scan)).build();
     }
 
     private boolean allowsScalarManifest(Message request) {

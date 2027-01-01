@@ -313,7 +313,7 @@ final class StageImportRuntime implements AutoCloseable {
             RemoteTaskDispatcher dispatcher) {
         if (closed || service != null) throw new IllegalStateException("Stage runtime already started or closed");
         var prep = new org.pangrova.coordinator.file.importing.StageImportPreparationDispatcher(
-                imports, deps.workers(), dispatcher, deps.coordination()::getCurrentEpoch,
+                imports, deps.workers(), dispatcher, deps.files()::executionAuthorityEpoch,
                 exactQualification, tickets);
         StageImportChildWriter child = null;
         if (publicationMode == StagePublicationMode.GOVERNED_CONTENT || frozenNativeChild.isPresent()) {
@@ -396,7 +396,7 @@ final class StageImportRuntime implements AutoCloseable {
         var issuer = new org.pangrova.coordinator.file.importing.FrozenStageReadIssuer(
                 reads, java.time.Clock.systemUTC());
         var issued = issuer.issue(manifest, actor, anchor, accepted, deployment.worker(),
-                deps.workers().getActiveWorkers(), deps.coordination().getCurrentEpoch(), deployment.maxReadBytes());
+                deps.workers().getActiveWorkers(), deps.files().executionAuthorityEpoch(), deployment.maxReadBytes());
         var reader = new org.pangrova.coordinator.file.importing.FrozenStageReadCoordinator(reads,
                 (event, read) -> runs.dispatch(reads, event, read, actor, dispatcher::readFrozenStage));
         var observed = reader.executeRecorded(issued.event(), issued.assignment(), actor);

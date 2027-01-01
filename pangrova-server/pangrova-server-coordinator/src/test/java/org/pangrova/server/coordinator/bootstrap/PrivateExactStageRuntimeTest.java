@@ -72,6 +72,9 @@ class PrivateExactStageRuntimeTest {
                         access, config, new WorkerManager(meta.workerRegistry()), new AuditEventEmitter(e -> {}),
                         owner, files),
                         file, keys, new FileSecretProvider(directory))) {
+            // A pure QUERY process does not acquire the DDL leader term.
+            assertThat(owner.getCurrentEpoch()).isZero();
+            assertThat(files.executionAuthorityEpoch()).isPositive().isEqualTo(meta.executionAuthorityEpoch());
             assertThat(runtime.frozenReadRuns()).isEmpty();
             runtime.start(null, null, remote);
             assertThat(runtime.publicResource()).isNull();
