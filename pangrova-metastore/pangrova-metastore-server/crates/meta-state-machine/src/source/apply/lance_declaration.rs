@@ -616,7 +616,11 @@ pub(in crate::source::apply) fn read_selected(
     if q.protected.is_some() || restricted.is_some() {return Ok(None);}
     if let Some(a)=q.append.as_deref() {
         if q.by_name() || q.protected.is_some() || q.original.is_some() || q.dataset.is_some() || q.maintenance.is_some() ||
-             acl.require_insert(&q.principal,&q.table).is_err() || !selected.lance_rules_absent(s)? {return Ok(None);}
+             acl.require_insert(&q.principal,&q.table).is_err()
+             || !selected.permits_blob_preparation(&head, &a.execution, a.fingerprint, target, now, provider)?
+        {
+            return Ok(None);
+        }
         return append::read(&mut selected,q,a,head,declaration,valid_through,now,transport,target);
     }
     if let Some((held,r))=q.dataset.as_ref().and_then(|h|h.blob_read.as_deref().map(|r|(h,r))) {

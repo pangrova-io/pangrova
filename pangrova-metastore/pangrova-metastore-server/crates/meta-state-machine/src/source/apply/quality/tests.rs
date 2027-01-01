@@ -159,6 +159,15 @@ fn lance_owner_is_selected_from_the_current_head_and_cannot_follow_a_replacement
     use meta_protocol::source::{catalog::CatalogCell, publication::SourceCell};
     let (path, db, limits) = source_test_db("lance-quality-owner");
     let (catalog, head, acl) = lance_fixture();
+    let route = meta_protocol::command::MetaScopeRoute {
+        cluster_incarnation: b"cluster".to_vec(),
+        group_id: b"group".to_vec(),
+        scope_id: meta_protocol::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+        owner_epoch: 1,
+        directory_revision: 1,
+        authority_epoch: 2,
+    };
+    let crypto = rustls::crypto::aws_lc_rs::default_provider();
     let origin = &head.source;
     let incarnation = &origin.deployment_incarnation;
     let name = &origin.table;
@@ -222,6 +231,7 @@ fn lance_owner_is_selected_from_the_current_head_and_cannot_follow_a_replacement
             .unwrap()
             .unwrap();
         assert!(selected.lance_rules_absent(origin).unwrap());
+        assert!(selected.permits_blob_preparation(&head, "unmeasured", [3; 32], &route, now, &crypto).unwrap());
         let mut scheduled = create.clone();
         let QualityMutation::Create(definition) = &mut scheduled.mutation else {
             unreachable!()
@@ -252,6 +262,7 @@ fn lance_owner_is_selected_from_the_current_head_and_cannot_follow_a_replacement
         let view = db.read_view().unwrap();
         let mut selected = cut(&view, 4, 64);
         assert!(!selected.lance_rules_absent(origin).unwrap());
+        assert!(!selected.permits_blob_preparation(&head, "unmeasured", [3; 32], &route, now, &crypto).unwrap());
         let rule = selected.quality_rule(3).unwrap().unwrap();
         assert!(rule.owner.matches(&create.target));
         let retired = QualityCell::Retired(rule.owner.clone());

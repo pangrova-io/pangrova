@@ -1,5 +1,93 @@
 use super::*;
 
+/// Nonblocking rules may explicitly report the committed snapshot alone.
+/// An ERROR pass must account for every row elected for this append.
+fn measured_extent(base: u64, elected: u64, measured: u64, blocking: bool) -> bool {
+    elected > 0 && base.checked_add(elected).is_some_and(|total| {
+        measured == total || (!blocking && measured == base)
+    })
+}
+
+impl Selected<'_, '_> {
+    fn blob_counts_match(
+        &mut self,
+        event: &meta_protocol::source::quality::QualityEvent,
+        base: u64,
+        elected: u64,
+    ) -> io::Result<bool> {
+        use meta_protocol::source::quality::QualitySeverity;
+        let request = &event.request;
+        let Some(gate) = &request.write_gate else { return Ok(false) };
+        if gate.measurements.len() != request.rule_ids.len() { return Ok(false) }
+        for (id, row) in request.rule_ids.iter().zip(&gate.measurements) {
+            let Some(rule) = self.quality_rule(*id)? else { return Ok(false) };
+            if !measured_extent(base, elected, row.total_rows, rule.definition.severity == QualitySeverity::Error) {
+                return Ok(false);
+            }
+        }
+        Ok(!self.exhausted)
+    }
+
+    /// ALLOCATE, the exact parent read and SEAL precede the final SQL CAS. They
+    /// carry the elected journal identity, never a caller-supplied gate result.
+    /// Resolve its committed measurement in the same view. ACCEPT independently
+    /// compares the submitted proof and the live roster before publishing.
+    pub(super) fn permits_blob_preparation(
+        &mut self,
+        head: &published::SourceHead,
+        execution: &str,
+        fingerprint: [u8; 32],
+        route: &MetaScopeRoute,
+        now: meta_protocol::command::InstantValue,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> io::Result<bool> {
+        use meta_protocol::source::quality::{quality_execution_key, QualityCell, WriteQualityProof};
+        let key = quality_execution_key(self.generation, execution).map_err(err)?;
+        let Some((revision, cell)) = self.table_cell::<QualityCell>(key)? else {
+            return self.lance_rules_absent(&head.source);
+        };
+        let QualityCell::Execution { execution_id, event_sha256 } = cell else {
+            return Err(err("unexpected Blob quality execution index"));
+        };
+        let Some(event) = self.quality_event_at(&event_sha256)? else { return Ok(false) };
+        let request = &event.request;
+        let (Some(gate), Some((cut, _))) = (&request.write_gate, event.committed) else {
+            return Ok(false);
+        };
+        let query = gate.selection(request);
+        let source = &head.source;
+        let table = &source.table;
+        let target = &query.scope.target;
+        if execution_id != execution || query.owner.execution_id != execution
+            || query.commit_fingerprint != fingerprint || query.expected_head_revision != head.head_revision
+            || target.tenant != table.tenant || target.catalog != table.catalog
+            || target.schema != table.schema || target.table != table.table
+            || target.catalog_incarnation != source.deployment_incarnation
+            || target.table_uuid != source.table_uuid().map_err(err)?
+            || query.scope.catalog_revision != source.deployment_revision
+            || cut.index != revision || !cut.at_or_before(self.applied) || self.exhausted
+        {
+            return Ok(false);
+        }
+        let Some(subject) = self.subject(execution.as_bytes())? else { return Ok(false) };
+        if !self.blob_plan_quality(&query, &subject, now)? {
+            return Ok(false);
+        }
+        let key = published::original_journal_key(self.generation, execution).map_err(err)?;
+        let Some(SourceCell::Journal(journal)) = self.source(key)? else { return Ok(false) };
+        if !self.blob_counts_match(&event, head.rows, journal.elected_rows)? {
+            return Ok(false);
+        }
+        let proof = WriteQualityProof {
+            event_sha256,
+            applied_revision: revision,
+            content_sha256: event.draft.target.content_sha256,
+            source_sha256: event.draft.source_sha256,
+        };
+        self.permits_quality_commit(route, &query, request.rule_revision, Some(&proof), now, provider)
+    }
+}
+
 impl Transition<'_> {
     pub(super) fn accept(
         &mut self,
@@ -116,6 +204,14 @@ impl Transition<'_> {
             if replay.is_none() {
                 if let Some(sql) = &i.genesis_sql {
                     let q=i.genesis_query().map_err(err)?;
+                    if let Some(proof) = &sql.quality {
+                        let Some(event) = selected.quality_event_at(&proof.event_sha256)? else {
+                            return Err(PlanError::Denied);
+                        };
+                        if !selected.blob_counts_match(&event, head.rows, journal.elected_rows)? {
+                            return Err(PlanError::Denied);
+                        }
+                    }
                     if !selected.permits_quality_commit(route,&q,sql.rule_revision,sql.quality.as_ref(),clock,self.provider)?
                         || !(if head.version==0 {selected.elected_lance_genesis(&head,&journal,clock)?.is_some()}
                         else {selected.positive_sql_blob(&head,clock)? && selected.has_sql_blob_election(&head,&journal,clock)?}) {
@@ -271,7 +367,9 @@ impl Transition<'_> {
                 return Err(PlanError::Denied);
             }
             let replay = self.admit(selected)?;
-            if replay.is_none() && !selected.lance_rules_absent(&i.source)? {
+            if replay.is_none() && !selected.permits_blob_preparation(
+                &head, &i.execution_id, i.fingerprint, route, clock, self.provider,
+            )? {
                 return Err(PlanError::Denied);
             }
             let old = replay.as_ref();
@@ -696,4 +794,21 @@ fn track_blob_candidate(selected: &mut Selected<'_, '_>, head: &published::Sourc
         _ => return Err(PlanError::Denied),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::measured_extent;
+
+    #[test]
+    fn blob_gate_binds_the_elected_rows_even_when_the_parent_passed() {
+        assert!(measured_extent(0, 2, 2, true));
+        assert!(measured_extent(5, 2, 7, true));
+        assert!(!measured_extent(5, 2, 5, true));
+        assert!(!measured_extent(5, 2, 6, true));
+        assert!(measured_extent(5, 2, 5, false));
+        assert!(!measured_extent(5, 2, 8, false));
+        assert!(!measured_extent(5, 0, 5, true));
+        assert!(!measured_extent(u64::MAX, 1, 0, true));
+    }
 }
