@@ -465,18 +465,64 @@ final class QualityRuleAuthorityClientTlsTest {
             var command = MetadataWriteRequest.qualityRuleDefinition(schema, intent, end);
             assertEquals(schema, command.schema());
             assertEquals(end, command.originalDeadline());
-            var lost = assertThrows(StatusRuntimeException.class, () -> selected.write(command, workflow(end)));
-            assertEquals(Status.Code.UNAVAILABLE, lost.getStatus().getCode());
+            fixture.service.lostReply = Status.ABORTED;
+            var committed = assertInstanceOf(Committed.class, selected.write(command, workflow(end)));
+            assertEquals(9, committed.receipt().getQualityRule().getRuleId());
+            assertEquals(1, fixture.service.mutations.get());
+            assertEquals(1, fixture.service.resolutions.get());
+            assertEquals(fixture.service.original, fixture.service.lookup.getOriginal());
+            assertFalse(MetaWireCodec.decodeInstant(fixture.service.lookup.getStatusDeadline()).isAfter(end));
             var status = end.plusSeconds(1);
             var original = selected.resolveWrite(command, status, workflow(status));
             assertEquals(9, assertInstanceOf(Committed.class, original).receipt().getQualityRule().getRuleId());
             assertEquals(fixture.service.original, fixture.service.lookup.getOriginal());
             assertEquals(status, MetaWireCodec.decodeInstant(fixture.service.lookup.getStatusDeadline()));
             assertEquals(1, fixture.service.mutations.get());
+            assertEquals(2, fixture.service.resolutions.get());
             var drop = new Intent(intent.owner(), intent.acceptanceSha256(), SCOPE, new Drop("id", 9));
             var result = selected.write(MetadataWriteRequest.qualityRuleDefinition(schema, drop, end), workflow(end));
             assertEquals(10, assertInstanceOf(Committed.class, result).receipt().getAppliedRevision());
             assertEquals(2, fixture.service.mutations.get());
+            assertEquals(2, fixture.service.resolutions.get());
+        }
+    }
+
+    private static Intent createRule(Fixture fixture, String queryId, Instant end) {
+        var anchor = new ExecutionAnchor(queryId, "coord", "inc", 3, CREATED, end.plusSeconds(30));
+        var action = new Create("id", "id > 0", Severity.WARNING, Optional.empty(), Optional.empty());
+        return new Intent(new DdlOwner(anchor, fixture.local, 1), "21".repeat(32), SCOPE, action);
+    }
+
+    @Test
+    void deadlineResolvesOnceAndPermissionDenialIsFinal() throws Exception {
+        try (var fixture = new Fixture()) {
+            var selected = SelectedMetaScope.bind(fixture.client, MetaWireCodec.encodeRoute(ROUTE));
+            var schema = new MetadataWriteSchema("quality", "rule-definition", 1);
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
+            var source = fixture.service;
+            source.unavailable = SourceAuthorityUnavailable.Reason.DEADLINE;
+            var first = MetadataWriteRequest.qualityRuleDefinition(schema, createRule(fixture, "first", end), end);
+            var result = selected.write(first, workflow(end));
+            assertEquals(9, assertInstanceOf(Committed.class, result).receipt().getAppliedRevision());
+            assertEquals(source.original, source.lookup.getOriginal());
+            assertEquals(1, source.mutations.get());
+            assertEquals(1, source.resolutions.get());
+
+            source.unavailable = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+            var denied = MetadataWriteRequest.qualityRuleDefinition(schema, createRule(fixture, "denied", end), end);
+            var rejected = selected.write(denied, workflow(end));
+            assertEquals(source.unavailable, assertInstanceOf(QualityRuleAuthorityClient.Unavailable.class, rejected)
+                    .reason());
+            assertEquals(2, source.mutations.get());
+            assertEquals(1, source.resolutions.get());
+
+            source.unavailable = SourceAuthorityUnavailable.Reason.UNAVAILABLE;
+            source.lookupUnavailable = true;
+            var pending = MetadataWriteRequest.qualityRuleDefinition(schema, createRule(fixture, "pending", end), end);
+            assertThrows(IllegalStateException.class, () -> selected.write(pending, workflow(end)));
+            assertEquals(source.original, source.lookup.getOriginal());
+            assertEquals(3, source.mutations.get());
+            assertEquals(2, source.resolutions.get());
         }
     }
 
@@ -520,7 +566,10 @@ final class QualityRuleAuthorityClientTlsTest {
         volatile SourceAuthorityUnavailable.Reason unavailable;
         volatile SourceAuthorityMutationRequest original;
         volatile ResolveSourceAuthorityRequest lookup;
+        volatile boolean lookupUnavailable;
+        volatile Status lostReply = Status.UNAVAILABLE;
         final AtomicInteger mutations = new AtomicInteger();
+        final AtomicInteger resolutions = new AtomicInteger();
 
         volatile Consumer<ScheduledQualityRulesObservation.Builder> schedule = page -> {};
         volatile ReadScheduledQualityRulesRequest discovery;
@@ -604,9 +653,17 @@ final class QualityRuleAuthorityClientTlsTest {
         @Override
         public void mutateSourceAuthority(SourceAuthorityMutationRequest request,
                 StreamObserver<SourceAuthorityMutationResponse> out) {
-            if (mutations.incrementAndGet() == 1) {
+            int attempt = mutations.incrementAndGet();
+            if (unavailable != null) {
                 original = request;
-                out.onError(Status.UNAVAILABLE.asRuntimeException());
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder().setReason(unavailable)).build());
+                out.onCompleted();
+                return;
+            }
+            if (attempt == 1) {
+                original = request;
+                out.onError(lostReply.asRuntimeException());
                 return;
             }
             out.onNext(SourceAuthorityMutationResponse.newBuilder().setReceipt(receipt(request, 2, 10)).build());
@@ -616,7 +673,15 @@ final class QualityRuleAuthorityClientTlsTest {
         @Override
         public void resolveSourceAuthority(ResolveSourceAuthorityRequest request,
                 StreamObserver<ResolveSourceAuthorityResponse> out) {
+            resolutions.incrementAndGet();
             lookup = request;
+            if (lookupUnavailable) {
+                out.onNext(ResolveSourceAuthorityResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder().setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE))
+                        .build());
+                out.onCompleted();
+                return;
+            }
             var resolved = receipt(original, 1, 9);
             if (original.hasQualityAudit()) {
                 var at = CREATED.truncatedTo(ChronoUnit.SECONDS);

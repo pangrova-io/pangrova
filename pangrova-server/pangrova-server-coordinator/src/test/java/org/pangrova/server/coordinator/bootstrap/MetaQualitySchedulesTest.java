@@ -8,11 +8,14 @@ import org.pangrova.metastore.client.QualityRuleAuthorityClient.Page;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Rule;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Scope;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Severity;
+import org.pangrova.metastore.client.QualityScheduleAudit.Report;
 import org.pangrova.metastore.client.QualityScheduleReader.ScheduledRule;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
+import org.pangrova.security.api.exception.AccessDeniedException;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -44,9 +47,33 @@ class MetaQualitySchedulesTest {
         var changed = new Scope("tenant", "owner", 5, "lake", "inc", "sales", "orders", UUID.randomUUID());
         assertThat(MetaQualitySchedules.refreshed(MetaQualityRules.row(changed, OBSERVED.rule()), OBSERVED, exact))
                 .isEmpty();
-        var denied = new QualityRuleAuthorityClient.Unavailable(Reason.PERMISSION_DENIED);
-        assertThatThrownBy(() -> MetaQualitySchedules.refreshed(rule, OBSERVED, denied))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("PERMISSION_DENIED");
+    }
+
+    @Test
+    void revokedRuleAndUnavailableAuthorityHaveDistinctInterruptionReceipts() {
+        var rule = MetaQualityRules.row(SCOPE, OBSERVED.rule());
+        var reports = new ArrayList<Report>();
+        MetaQualitySchedules.Interruption audit = (selected, epoch, at, report) -> {
+            assertThat(selected).isSameAs(rule);
+            assertThat(epoch).isEqualTo(7);
+            assertThat(at).isEqualTo(Instant.EPOCH);
+            reports.add(report);
+        };
+        var denied = MetaQualitySchedules.audited((selected, epoch, at) -> {
+            MetaQualitySchedules.refreshed(selected, OBSERVED,
+                    new QualityRuleAuthorityClient.Unavailable(Reason.PERMISSION_DENIED));
+            throw new AssertionError("A revoked rule cannot run");
+        }, audit);
+        var unavailable = MetaQualitySchedules.audited((selected, epoch, at) -> {
+            MetaQualitySchedules.refreshed(selected, OBSERVED,
+                    new QualityRuleAuthorityClient.Unavailable(Reason.NO_QUORUM));
+            throw new AssertionError("An unconfirmed rule cannot run");
+        }, audit);
+        assertThatThrownBy(() -> denied.run(rule, 7, Instant.EPOCH)).isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> unavailable.run(rule, 7, Instant.EPOCH))
+                .isInstanceOf(CronScheduler.UnconfirmedException.class)
+                .hasRootCauseMessage("Quality schedule unavailable: NO_QUORUM");
+        assertThat(reports).containsExactly(Report.REJECTED, Report.UNCONFIRMED);
     }
 
     @Test

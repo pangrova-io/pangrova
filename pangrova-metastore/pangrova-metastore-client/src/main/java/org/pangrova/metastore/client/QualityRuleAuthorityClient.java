@@ -349,17 +349,15 @@ public final class QualityRuleAuthorityClient {
     }
 
     /** Submit once. Resolve any ambiguous result using the same original intent and deadline. */
-    MutationResult mutate(Intent intent, Instant originalDeadline, MetaCallDeadline workflow) {
+    MutationResult mutateOrResolve(Intent intent, Instant originalDeadline, MetaCallDeadline workflow) {
         requireChannel(intent);
-        workflow.limit(originalDeadline);
         var request = QualityRuleIntentCodec.request(route, intent, originalDeadline);
-        var reply = MetaClient.unary(channel, SourceAuthorityChecks.mutationMethod(MAX_FRAME),
-                request, MAX_FRAME, workflow);
-        return switch (reply.getResultCase()) {
-            case RECEIPT -> new Committed(QualityRuleIntentCodec.checked(request, intent, reply.getReceipt()));
-            case UNAVAILABLE -> new Unavailable(SourceAuthorityChecks.requireReason(reply.getUnavailable()));
-            default -> throw invalid("Unexpected quality rule mutation result");
-        };
+        try {
+            var receipt = SourceMutation.submit(channel, request, originalDeadline, workflow, MAX_FRAME);
+            return new Committed(QualityRuleIntentCodec.checked(request, intent, receipt));
+        } catch (SourceMutation.Declined declined) {
+            return new Unavailable(declined.reason());
+        }
     }
 
     /** Query the immutable original operation. A missing receipt cannot grant a second submission. */

@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.governance.runtime.quality.CronScheduler;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Create;
@@ -8,6 +10,7 @@ import org.pangrova.metastore.client.QualityRuleAuthorityClient.Rule;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Scope;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Severity;
 import org.pangrova.metastore.client.QualityScheduleAudit.Report;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -53,11 +56,24 @@ class MetaQualityScheduleAuditTest {
     }
 
     @Test
+    void domainFailuresKeepTheirCauseAndDoNotTriggerASecondAttempt() {
+        var rule = MetaQualityRules.row(SCOPE, new Rule(19, DEFINITION, Instant.EPOCH));
+        var unavailable = new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR, "result unavailable");
+        var reports = new ArrayList<Report>();
+        var handler = MetaQualitySchedules.audited((r, e, at) -> {
+            throw unavailable;
+        }, (r, e, at, report) -> reports.add(report));
+        assertThatThrownBy(() -> handler.run(rule, 7, AT))
+                .isInstanceOf(CronScheduler.UnconfirmedException.class).hasCause(unavailable);
+        assertThat(reports).containsExactly(Report.UNCONFIRMED);
+    }
+
+    @Test
     void failedObservationNeverExecutesTheHandlerAgainAndKeepsTheOriginalError() {
         var rule = MetaQualityRules.row(SCOPE, new Rule(19, DEFINITION, Instant.EPOCH));
         var calls = new AtomicInteger();
-        var rejected = new SecurityException("revoked");
-        var failed = new IllegalStateException("lost term");
+        var rejected = new AuthorizationDeniedException("revoked");
+        var failed = new AuthorizationDeniedException("lost audit authority");
         var handler = MetaQualitySchedules.audited((r, e, at) -> {
             calls.incrementAndGet();
             throw rejected;

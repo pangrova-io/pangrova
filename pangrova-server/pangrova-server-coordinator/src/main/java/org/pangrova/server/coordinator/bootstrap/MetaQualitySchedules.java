@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import io.grpc.StatusRuntimeException;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.governance.api.quality.QualityRuleStore.SchedulePage;
@@ -13,9 +14,11 @@ import org.pangrova.metastore.client.QualityScheduleAudit.Report;
 import org.pangrova.metastore.client.QualityScheduleReader;
 import org.pangrova.metastore.client.QualityScheduleReader.Page;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
+import org.pangrova.security.api.exception.AccessDeniedException;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -54,16 +57,17 @@ final class MetaQualitySchedules implements QualityScheduleDiscovery.Source {
             Optional<QualityCheckResult> result;
             try {
                 result = handler.run(rule, epoch, at);
-            } catch (QueryRejectedException | SecurityException | IllegalArgumentException rejected) {
+            } catch (QueryRejectedException | AccessDeniedException | SecurityException
+                    | IllegalArgumentException rejected) {
                 throw recordFailure(audit, rule, epoch, at, Report.REJECTED, rejected);
-            } catch (IllegalStateException | SqlSessionException | StatusRuntimeException pending) {
+            } catch (IllegalStateException | PangrovaException | SqlSessionException | StatusRuntimeException pending) {
                 throw recordFailure(audit, rule, epoch, at, Report.UNCONFIRMED, pending);
             }
             if (result.isEmpty()) {
                 try {
                     audit.record(rule, epoch, at, Report.SKIPPED);
                 } catch (IllegalArgumentException | IllegalStateException | SecurityException
-                        | SqlSessionException | StatusRuntimeException failed) {
+                        | PangrovaException | SqlSessionException | StatusRuntimeException failed) {
                     throw new CronScheduler.UnconfirmedException("Skipped timer audit unavailable", failed);
                 }
             }
@@ -76,7 +80,7 @@ final class MetaQualitySchedules implements QualityScheduleDiscovery.Source {
         try {
             audit.record(rule, epoch, at, report);
         } catch (IllegalArgumentException | IllegalStateException | SecurityException
-                | SqlSessionException | StatusRuntimeException failed) {
+                | PangrovaException | SqlSessionException | StatusRuntimeException failed) {
             original.addSuppressed(failed);
             return new CronScheduler.UnconfirmedException("Interrupted timer audit unavailable", original);
         }
@@ -128,7 +132,7 @@ final class MetaQualitySchedules implements QualityScheduleDiscovery.Source {
     static Optional<Current> refreshed(DataQualityRule rule, QualityScheduleReader.ScheduledRule row,
             QualityRuleAuthorityClient.ReadResult read) {
         if (read instanceof QualityRuleAuthorityClient.Unavailable failure) {
-            throw new IllegalStateException("Quality rule revision unavailable: " + failure.reason());
+            throw unavailable(failure.reason());
         }
         var page = (QualityRuleAuthorityClient.Page) read;
         if (page.rows().size() != 1 || !row.rule().equals(page.rows().get(0))
@@ -140,9 +144,16 @@ final class MetaQualitySchedules implements QualityScheduleDiscovery.Source {
 
     private static Page require(QualityScheduleReader.Result value) {
         if (value instanceof QualityScheduleReader.Unavailable failure) {
-            throw new IllegalStateException("Quality schedule unavailable: " + failure.reason());
+            throw unavailable(failure.reason());
         }
         return (Page) value;
+    }
+
+    private static RuntimeException unavailable(Reason reason) {
+        if (reason == Reason.PERMISSION_DENIED) {
+            return new AccessDeniedException("Quality schedule access denied");
+        }
+        return new IllegalStateException("Quality schedule unavailable: " + reason);
     }
 
     private record Cut(CoordinatorMetaRuntime runtime, ScheduledQualityTerm term, CoordinatorProcessFence holder,

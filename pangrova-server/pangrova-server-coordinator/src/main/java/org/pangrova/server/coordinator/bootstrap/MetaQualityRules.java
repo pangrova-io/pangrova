@@ -1,7 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
@@ -13,7 +11,6 @@ import org.pangrova.governance.api.quality.QualityMeasurementPayload;
 import org.pangrova.governance.runtime.quality.ManualQualityMeasurement;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
-import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.MetadataGetRequest;
 import org.pangrova.metastore.client.MetadataPageRequest;
 import org.pangrova.metastore.client.MetadataWriteRequest;
@@ -300,28 +297,12 @@ final class MetaQualityRules {
             if (!binding.equals(MetaScheduledQualityRun.binding(context))) {
                 throw new AccessDeniedException("Quality rule admission changed");
             }
-            var result = submitOnce(metadata, intent, until, workflow);
-            access.requireLive();
-            return result;
-        }
-    }
-
-    private static Committed submitOnce(SelectedMetaScope metadata, Intent intent,
-            Instant deadline, MetaCallDeadline workflow) {
-        var request = MetadataWriteRequest.qualityRuleDefinition(DataQualityRule.WRITE_SCHEMA, intent, deadline);
-        try {
+            var request = MetadataWriteRequest.qualityRuleDefinition(DataQualityRule.WRITE_SCHEMA, intent, until);
             var result = metadata.write(request, workflow);
-            if (result instanceof Committed committed) return committed;
-            var error = (Unavailable) result;
-            if (error.reason() != Reason.UNAVAILABLE) throw rejected(error.reason());
-        } catch (StatusRuntimeException failure) {
-            var code = failure.getStatus().getCode();
-            if (code != Status.Code.UNAVAILABLE && code != Status.Code.DEADLINE_EXCEEDED) throw failure;
+            if (result instanceof Unavailable error) throw rejected(error.reason());
+            access.requireLive();
+            return (Committed) result;
         }
-        workflow.requireLive();
-        var result = metadata.resolveWrite(request, deadline, workflow);
-        if (result instanceof Committed committed) return committed;
-        throw rejected(result instanceof Unavailable error ? error.reason() : Reason.UNAVAILABLE);
     }
 
     private static Instant earlier(Instant a, Instant b) {

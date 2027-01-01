@@ -26,7 +26,7 @@ public abstract sealed class MetadataWriteRequest<M, R, E extends Exception>
 
     abstract R resolve(MetaClient client, MetaRoute route, Instant statusDeadline, MetaCallDeadline workflow) throws E;
 
-    /** The original business quality rule definition command and its exact confirmation. */
+    /** Submit once and confirm a lost acknowledgement against the original rule command. */
     public static MetadataWriteRequest<QualityRuleAuthorityClient.MutationResult,
             QualityRuleAuthorityClient.ResolutionResult, RuntimeException> qualityRuleDefinition(
             MetadataWriteSchema schema, QualityRuleAuthorityClient.Intent intent, Instant originalDeadline) {
@@ -50,7 +50,7 @@ public abstract sealed class MetadataWriteRequest<M, R, E extends Exception>
         @Override
         QualityRuleAuthorityClient.MutationResult execute(
                 MetaClient client, MetaRoute route, MetaCallDeadline workflow) {
-            return client.qualityRuleAuthority(route).mutate(intent, originalDeadline(), workflow);
+            return client.qualityRuleAuthority(route).mutateOrResolve(intent, originalDeadline(), workflow);
         }
 
         @Override
