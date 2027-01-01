@@ -178,6 +178,39 @@ tests, provider-specific bounded failure and replacement/restart cases,
 independent origin-traffic comparisons and long-run capacity/drain checks.
 Do not enable a live remote mount merely because the local test passes.
 
+### SDK read-only mount replicas and authorized read hooks
+
+The Python SDK exposes the same read-only replica boundary as optional
+`pangrova.integrations.cache` providers for authorized FILE and Blob windows.
+`create_cache("JUICEFS")` and `create_cache("ALLUXIO")` remain unavailable
+unless the deployment injects a verified
+`pangrova.integrations.cache.MountQualification` (exact provider, pinned
+provider version, canonical private mount, kernel read-only flag, filesystem
+type and mount id) and a live `pangrova.integrations.cache.MountProbe`.
+Replica entries are pre-seeded externally by `ExactFileIdentity.cache_key`.
+Every replica read re-observes the mount, rejects symlinks and unstable or
+non-private POSIX identities, and verifies bounded exact length and SHA-256
+using only `O_RDONLY` opens. It never creates, writes, repairs or removes
+mount content. Any mount mismatch, unmount or tamper falls back to the
+original authorized loader.
+
+An explicit `pangrova.integrations.cache.VerifiedMediaRead` hook binds a cache
+provider to caller-owned exact identity coordinates (tenant, store
+incarnation, schema, ACL generation and retention generation) and a per-read
+authorization check. Misses, cache hits and every verified handle read
+recheck that authorization; a stale ACL generation uses a distinct exact key
+and is refused by the authorization check, never served from an obsolete
+entry. The hook is opt-in for `FileClient.iter_verified_ranges`, retained Blob
+REST/Flight windows and retained external media windows; calling the read APIs
+without it keeps the original NONE/authorization unchanged.
+
+The local unit tests use temporary directories with a simulated mount
+qualification and probe. They do not exercise real JuiceFS CE or Alluxio
+FUSE mounts, kernel mountinfo probes, Kubernetes deployments, provider
+metrics, cold/warm performance or cross-host behavior; those remain external
+validation. Enterprise JuiceFS import, Alluxio DORA/shared caches and
+server-side SPI decorators are not implemented.
+
 ## Qualification and performance boundaries
 
 The exact B5 baseline was inspected at PR #207 commit `2d6c3536`:
