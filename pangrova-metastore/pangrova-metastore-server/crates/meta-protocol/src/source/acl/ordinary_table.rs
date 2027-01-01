@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-//! An operator-signed first-append grant, not a row-read grant. A single UUID
-//! consumes the name even if its native schema is different. It never signs a
-//! positive snapshot, a generated declaration, a filtered row, or an SDK file.
+//! Independently signed declarations for the first occupant of a table name.
+//! A first append does not grant access to its result. A positive read still
+//! needs the current SELECT grant and a verified original native publication.
 use super::{
     boolean, read_string, read_texts, string,
     table_read::{append_columns, read_columns},
     texts, CodecError, Cursor, ReadColumn, TableIdentity, MAX_ROLE_ROSTER,
 };
 
+pub type OrdinaryFirstWritePolicy = OrdinaryTablePolicy<13>;
+pub type OrdinaryReadPolicy = OrdinaryTablePolicy<18>;
+
+/// The signed field shapes coincide. Distinct types prevent substituting
+/// a first-write policy for a read policy when encoding ACL records.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OrdinaryFirstWritePolicy {
+pub struct OrdinaryTablePolicy<const PURPOSE: u8> {
     pub table: TableIdentity,
     pub catalog_incarnation: String,
     pub catalog_revision: u64,
@@ -19,7 +24,7 @@ pub struct OrdinaryFirstWritePolicy {
     pub columns: Vec<ReadColumn>,
     pub claimed: Option<[u8; 16]>,
 }
-impl OrdinaryFirstWritePolicy {
+impl<const PURPOSE: u8> OrdinaryTablePolicy<PURPOSE> {
     pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.catalog_incarnation == "*"
             || self.principal == "*"
@@ -75,9 +80,8 @@ mod tests {
     use super::*;
     use crate::source::acl::{AclCell, AclIdentity};
     use sha2::{Digest, Sha256};
-    #[test]
-    fn ordinary_first_write_operator_record_matches_java_and_binds_all_native_ids() {
-        let mut p = OrdinaryFirstWritePolicy {
+    fn original<const PURPOSE: u8>() -> OrdinaryTablePolicy<PURPOSE> {
+        OrdinaryTablePolicy {
             table: TableIdentity {
                 tenant: "tenant".into(),
                 catalog: "lake".into(),
@@ -96,7 +100,12 @@ mod tests {
                 mask: None,
             }],
             claimed: None,
-        };
+        }
+    }
+
+    #[test]
+    fn ordinary_first_write_operator_record_matches_java_and_binds_all_native_ids() {
+        let mut p: OrdinaryFirstWritePolicy = original();
         let cell = AclCell::OrdinaryFirstWrite(Box::new(p.clone()));
         let raw = cell.encode(1).unwrap();
         assert_eq!(
@@ -115,5 +124,29 @@ mod tests {
         assert!(!p.covers(&[(2, "id".to_owned())].into()));
         p.columns[0].mask = Some("hide(id)".into());
         assert!(AclCell::OrdinaryFirstWrite(Box::new(p)).encode(1).is_err());
+    }
+
+    #[test]
+    fn ordinary_read_requires_its_own_signature_and_a_server_claim() {
+        use crate::source::bootstrap::import::SourceBootstrapCell;
+        let mut read: OrdinaryReadPolicy = original();
+        let cell = AclCell::OrdinaryRead(Box::new(read.clone()));
+        let raw = cell.encode(1).unwrap();
+        assert_eq!(
+            meta_common::hex::encode_lower(&Sha256::digest(&raw)),
+            "7031c48d2651abec1ac1e7fd7e8481ac6a123c3a7f81d4fbbc1696acbe7fcc81"
+        );
+        assert_eq!(AclCell::decode(&raw).unwrap(), (1, cell.clone()));
+        let write = AclCell::OrdinaryFirstWrite(Box::new(original()));
+        assert_ne!(cell.identity().key(1).unwrap(), write.identity().key(1).unwrap());
+        assert_ne!(raw, write.encode(1).unwrap());
+        assert!(SourceBootstrapCell::Acl(cell).encode_selected(1, 1).is_ok());
+
+        read.claimed = Some([7; 16]);
+        let claimed = AclCell::OrdinaryRead(Box::new(read.clone()));
+        assert_eq!(AclCell::decode(&claimed.encode(2).unwrap()).unwrap(), (2, claimed.clone()));
+        assert!(SourceBootstrapCell::Acl(claimed).encode_selected(1, 1).is_err());
+        read.columns[0].mask = Some("hide(id)".into());
+        assert!(AclCell::OrdinaryRead(Box::new(read)).encode(2).is_err());
     }
 }

@@ -68,7 +68,28 @@ fn put_at(db: &GroupDb, limits: BatchLimits, cell: SourceCell, revision: u64) {
 #[test]
 fn ordinary_create_requires_the_complete_exclusive_verified_original_and_consumes_all_claims() {
     with_db("ordinary-first-cas", |db, limits| {
+        use meta_protocol::source::acl::{AclCell, OrdinaryReadPolicy, ReadColumn};
         let original = create();
+        let mut read = OrdinaryReadPolicy {
+            table: original.table_identity("raw", "ordinary"),
+            catalog_incarnation: original.catalog_incarnation.clone(),
+            catalog_revision: original.catalog_revision,
+            principal: "separate_reader".into(),
+            authorization_revision: 3,
+            direct_roles: vec!["auditor".into()],
+            columns: vec![ReadColumn {
+                field_id: 1,
+                name: "id".into(),
+                readable: true,
+                mask: None,
+            }],
+            claimed: None,
+        };
+        let unclaimed = AclCell::OrdinaryRead(Box::new(read.clone()));
+        let read_key = unclaimed.identity().key(1).unwrap();
+        let mut batch = AtomicBatch::new(limits);
+        batch.put(Family::State, &read_key, &unclaimed.encode(1).unwrap()).unwrap();
+        assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
         let seed = OrdinaryCreateSeed::from_create(&original).unwrap();
         let cut = |index| PersistedLogId {
             term: 1,
@@ -174,6 +195,13 @@ fn ordinary_create_requires_the_complete_exclusive_verified_original_and_consume
             panic!("expected one verified CREATE")
         };
         assert_eq!(outcome.head_revision, 1);
+        read.claimed = Some(outcome.table_uuid);
+        let expected = AclCell::OrdinaryRead(Box::new(read)).encode(11).unwrap();
+        assert_eq!(
+            changes.iter().filter(|change| matches!(change, Change::Put(k, v)
+                if k == &read_key && v == &expected)).count(),
+            1
+        );
         let keys = seed.slots(1).unwrap();
         for key in [keys.execution, keys.name, keys.uuid, keys.root] {
             assert_eq!(

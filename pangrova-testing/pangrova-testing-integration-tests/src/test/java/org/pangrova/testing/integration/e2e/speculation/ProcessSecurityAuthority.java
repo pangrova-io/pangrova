@@ -40,6 +40,7 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     static final String PASSWORD = "spéc:process-password";
     static final String TENANT = "spec-process-tenant";
     private PaimonFirstReadProvisioning paimonFirst;
+    private IcebergFirstReadProvisioning icebergFirst;
     private ProcessMetaAuthority authority;
     private String externalCatalog;
     private final String queryPeerKey = newQueryPeerKey();
@@ -179,14 +180,26 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     }
     private IndexProvision indexProvision;
     void provisionIndexRetirement(java.nio.file.Path workspace,String coordinator,String root)throws Exception{
-        if(storageCreated||paimonFirst!=null||indexProvision!=null)throw new IllegalStateException("Retirement must precede isolated bootstrap");
+        if(storageCreated||paimonFirst!=null||icebergFirst!=null||indexProvision!=null)throw new IllegalStateException("Retirement must precede isolated bootstrap");
         var owner=java.nio.file.Files.createDirectory(workspace.resolve("retirement"));
         indexProvision=new IndexProvision(coordinator,root,LocalReleaseEvidence.NATIVE_INDEX_RETIREMENT.prepare(owner));
     }
     java.util.Optional<IndexProvision> indexRetirement(){return java.util.Optional.ofNullable(indexProvision);}
 
+    void provisionIceberg(IcebergFirstReadProvisioning seed) {
+        if (storageCreated || paimonFirst != null || icebergFirst != null || indexProvision != null
+                || !catalogs.contains(seed.catalog().name())) {
+            throw new IllegalStateException("Iceberg seed requires an expressly permitted first catalog");
+        }
+        icebergFirst = java.util.Objects.requireNonNull(seed);
+    }
+
+    java.util.Optional<IcebergFirstReadProvisioning> icebergFirstRead() {
+        return java.util.Optional.ofNullable(icebergFirst);
+    }
+
     void provisionPaimon(PaimonFirstReadProvisioning seed) {
-        if (storageCreated || paimonFirst != null) throw new IllegalStateException("Paimon seed must precede startup");
+        if (storageCreated || paimonFirst != null || icebergFirst != null || indexProvision != null) throw new IllegalStateException("Paimon seed must precede startup");
         paimonFirst = java.util.Objects.requireNonNull(seed);
     }
 

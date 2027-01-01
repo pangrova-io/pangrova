@@ -31,20 +31,23 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     private final Map<String, MetaClientConfig> coordinators = new HashMap<>();
     private final Map<String, WorkerProcessIdentity> workers = new HashMap<>();
     private final Map<String, CoordinatorProcessIdentity> coordinatorIds = new HashMap<>();
-    private Optional<LivePaimonFirstOccupant> paimonFirst = Optional.empty();
+    private Optional<LiveFirstCatalogInstallation> firstCatalog = Optional.empty();
     private MetaRoute registry;
     private MetaRoute source;
     private MetaRoute execution;
     private final Map<String, LiveQueryHostScenario.Deployment> deployments = new HashMap<>();
 
     private final boolean provisionPaimon;
+    private final boolean provisionIceberg;
 
     private final Optional<LiveRetirementProvision> indexProvision;
     private final boolean combined;
     private final Optional<LiveShuffleAuthority> shuffleService;
     private final int definitionPurposes;
 
-    private LiveProcessAuthority(boolean provisionPaimon, Optional<LiveRetirementProvision> provision, boolean withShuffle) throws IOException {
+    private LiveProcessAuthority(boolean provisionPaimon, boolean provisionIceberg,
+            Optional<LiveRetirementProvision> provision, boolean withShuffle) throws IOException {
+        this.provisionIceberg = provisionIceberg;
         this.provisionPaimon = provisionPaimon;
         this.indexProvision = provision;
         combined = requests.readBoolean();
@@ -63,12 +66,13 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     public static void main(String[] args) throws Exception {
         boolean withShuffle = args.length > 5 && "shuffle-fleet".equals(args[args.length - 1]);
         if (withShuffle) args = java.util.Arrays.copyOf(args, args.length - 1);
+        boolean iceberg = args.length == 6 && "iceberg-ordinary-first".equals(args[5]);
         boolean paimon=args.length==6&&"paimon-first-read".equals(args[5]);
         boolean index=args.length==10&&"index-retirement-v17".equals(args[5]);
-        if (args.length != 5 && !paimon&&!index) {
+        if (args.length != 5 && !paimon && !index && !iceberg) {
             throw new IllegalArgumentException("Unexpected authority fixture arguments");
         }
-        var authority = new LiveProcessAuthority(paimon,index?Optional.of(new LiveRetirementProvision(args[6],args[7],args[8],args[9])):Optional.empty(),withShuffle);
+        var authority = new LiveProcessAuthority(paimon,iceberg,index?Optional.of(new LiveRetirementProvision(args[6],args[7],args[8],args[9])):Optional.empty(),withShuffle);
         System.setOut(System.err);
         var scenario = new LiveQueryHostScenario<>(args[1], args[2], args[3], args[4],
                 false, true, authority.combined, Optional.of(authority), new LiveQueryHostScenario.Fleet<Void>(authority));
@@ -122,7 +126,11 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             var seed = LivePaimonFirstOccupant.read(requests, tenant, user);
             if (!catalogs.contains(seed.catalog())) throw new IOException("Paimon first source outside tenant");
             rows.addAll(seed.policies());
-            paimonFirst = Optional.of(seed);
+            firstCatalog = Optional.of(seed.installation());
+        } else if (provisionIceberg) {
+            var seed = LiveIcebergFirstOccupant.read(requests, tenant, user, catalogs, schemas);
+            rows.addAll(seed.policies());
+            firstCatalog = Optional.of(seed.installation());
         }
         return List.copyOf(rows);
     }
@@ -131,7 +139,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
 
     @Override public void create(CoordinatorMembershipSession session, MetaRoute source, MetaRoute execution,
             MetaClient coordinator, MetaClient issuer, MetaClient provider) throws IOException {
-        if (paimonFirst.isPresent()) paimonFirst.orElseThrow().install(session, source, execution, coordinator,
+        if (firstCatalog.isPresent()) firstCatalog.orElseThrow().install(session, source, execution, coordinator,
                 issuer, provider, requests, replies);
         this.source = source;
         this.execution = execution;
@@ -174,6 +182,10 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         String alias = chain.getFileName().toString();
         if (!alias.endsWith(".pem")) throw new IOException("Missing application identity");
         alias = alias.substring(0, alias.length() - 4);
+        String suffix = role == Role.WORKER ? "-worker-[1-9][0-9]*" : "-process-coordinator";
+        if (!name.matches("[a-z0-9][a-z0-9-]*" + suffix)) {
+            throw new IOException("Fleet process name is incompatible with the requested role");
+        }
         String owner = role == Role.WORKER ? name : name.replaceFirst("-process-coordinator$", "-coordinator");
         if (!applicationAlias(alias, owner) || !key.getFileName().toString().equals(alias + "-key.pem")
                 || !leaf.getSubjectX500Principal().equals(new javax.security.auth.x500.X500Principal("CN=" + alias))

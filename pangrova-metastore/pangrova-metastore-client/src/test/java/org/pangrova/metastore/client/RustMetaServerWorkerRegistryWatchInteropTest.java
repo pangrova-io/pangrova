@@ -739,6 +739,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             rootAdmin = adminFinal.rootRecoveryAuthority(rootRoute, adminRev);
             assertInstanceOf(ActiveScope.class, rootAdmin.readScopeStatus(executionScope, deadline(10), call(deadline(10))));
 
+            record ShuffleEnrollment(MetaRoute custody, long revision) {}
+            ShuffleEnrollment fleetShuffle = null;
             if (shuffle.isPresent()) {
                 var fixture = shuffle.orElseThrow();
                 var custodyId = RootSnapshotSlotChecks.SHUFFLE_SCOPE;
@@ -763,7 +765,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         List.of(custodyId)), "enroll-shuffle", deadline(10));
                 if (fleet) {
                     // Enroll the service alongside the real hosts. Only those hosts may create the query and anchors.
-                    fixture.writeDeployment(userPort, custody, execution, service.appliedRevision());
+                    fleetShuffle = new ShuffleEnrollment(custody, service.appliedRevision());
                 } else {
                     enroll(rootAdmin, actor(coordALeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                             "coordinator-a", "inc-one", null, List.of(COORD_SCOPE, executionScope, SOURCE_SCOPE, WORKER_SCOPE)),
@@ -927,6 +929,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         var signed=new LanceProtectedRead.Signed(policy,ByteString.copyFrom(sign(operatorKeys.getPrivate(),policy.signingBody())));
                         var until=deadline(10);return adminFinal.sourcePublicationAuthority(sourceRoute).lanceDeclarations().installProtected(signed,until,call(until));
                     });
+                    // Finish the original catalog provider handshake before sending the service deployment.
+                    if (fleetShuffle != null) {
+                        shuffle.orElseThrow().writeDeployment(userPort, fleetShuffle.custody(), execution, fleetShuffle.revision());
+                    }
                     enrolledFleet.authority().serve((name, sequence, processRole, application) -> {
                         String suffix = "fleet-" + sequence;
                         var certificate = application.isPresent() ? application.orElseThrow()

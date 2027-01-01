@@ -139,6 +139,26 @@ impl SourceSnapshotContext<'_, '_> {
         source: &SourceIdentity,
         at: u64,
     ) -> io::Result<source::SourceHead> {
+        self.lance_history(source, at, None)
+    }
+
+    /// Quality rule creation and retirement are synchronous authority decisions.
+    /// Unlike an external ACK neither can be accepted after the name was dropped.
+    pub(super) fn lance_rule_head(
+        &mut self,
+        source: &SourceIdentity,
+        rule_id: u64,
+        at: u64,
+    ) -> io::Result<source::SourceHead> {
+        self.lance_history(source, at, Some(rule_id))
+    }
+
+    fn lance_history(
+        &mut self,
+        source: &SourceIdentity,
+        at: u64,
+        rule_id: Option<u64>,
+    ) -> io::Result<source::SourceHead> {
         let name = source::source_head_key(self.generation, source).map_err(err)?;
         if let Some(SourceRelativeValue::Source(SourceCell::Head(head))) =
             self.optional_related(name)?
@@ -148,18 +168,81 @@ impl SourceSnapshotContext<'_, '_> {
             }
         }
         let (dropped, slot) = self.lance_slot(source.table_uuid().map_err(err)?)?;
-        let Slot::RetiredEmpty { original, created } = slot.as_ref() else {
-            return Err(err("original task lacks a matching Lance source"));
+        retired_head(slot.as_ref(), dropped, source, at, rule_id)
+    }
+}
+
+fn retired_head(
+    slot: &Slot,
+    dropped: u64,
+    source: &SourceIdentity,
+    at: u64,
+    rule_id: Option<u64>,
+) -> io::Result<source::SourceHead> {
+    let Slot::RetiredEmpty { original, created } = slot else {
+        return Err(err("history lacks a matching Lance source"));
+    };
+    // Terminal evidence can arrive after DROP. The immutable execution must
+    // still refer to the exact old identity and only its initial version.
+    if original.source != *source
+        || at < *created
+        || rule_id.is_some_and(|id| id <= *created || id > at || at >= dropped)
+        || *created >= dropped
+        || original.event_table()
+    {
+        return Err(err("history differs from retired Lance identity"));
+    }
+    Ok(original.initial())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meta_protocol::source::{acl::TableIdentity, lance::Declaration};
+
+    #[test]
+    fn quality_rules_must_belong_to_the_original_live_interval() {
+        let id = "01010101-0101-0101-0101-010101010101";
+        let mut source = SourceIdentity {
+            table: TableIdentity {
+                tenant: "tenant".into(),
+                catalog: "lake".into(),
+                schema: "raw".into(),
+                table: "items".into(),
+            },
+            table_id: id.into(),
+            dataset_uri: format!("s3://bucket/{id}.lance"),
+            generation: 1,
+            deployment_incarnation: "incarnation".into(),
+            deployment_revision: 2,
+            exact_storage_scope_sha256: [3; 32],
         };
-        // Terminal evidence can arrive after DROP. The immutable execution must
-        // still refer to the exact old identity and only its initial version.
-        if original.source != *source
-            || at < *created
-            || *created >= dropped
-            || original.event_table()
-        {
-            return Err(err("original task differs from retired Lance identity"));
+        let original = Declaration {
+            source: source.clone(),
+            schema_sha256: [4; 32],
+            declaration_sha256: meta_common::digest::sha256(b"original"),
+            document: b"original".to_vec(),
+        };
+        let head = original.initial();
+        let slot = Slot::RetiredEmpty {
+            original,
+            created: 9,
+        };
+        assert_eq!(
+            retired_head(&slot, 14, &source, 11, Some(11)).unwrap(),
+            head
+        );
+        assert_eq!(
+            retired_head(&slot, 14, &source, 13, Some(11)).unwrap(),
+            head
+        );
+        for (created, at) in [(9, 11), (13, 12), (11, 14), (15, 15)] {
+            assert!(retired_head(&slot, 14, &source, at, Some(created)).is_err());
         }
-        Ok(original.initial())
+        assert_eq!(retired_head(&slot, 14, &source, 15, None).unwrap(), head);
+        source.table_id = "02020202-0202-0202-0202-020202020202".into();
+        source.dataset_uri = format!("s3://bucket/{}.lance", source.table_id);
+        assert!(retired_head(&slot, 14, &source, 11, Some(11)).is_err());
+        assert!(retired_head(&slot, 14, &source, 15, None).is_err());
     }
 }

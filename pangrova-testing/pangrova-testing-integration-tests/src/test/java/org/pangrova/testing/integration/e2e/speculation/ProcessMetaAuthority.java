@@ -55,6 +55,8 @@ final class ProcessMetaAuthority implements AutoCloseable {
     record ShuffleDeployment(MetaShuffleAuthority.Deployment deployment, Path trust) {}
 
     private final Optional<ShuffleDeployment> shuffle;
+    boolean hasShuffle() { return shuffle.isPresent(); }
+
     ShuffleDeployment shuffle() {
         return shuffle.orElseThrow(() -> new IllegalStateException("No enrolled Shuffle service"));
     }
@@ -103,6 +105,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
                 var args = new java.util.ArrayList<>(List.of(frame.revisionScopeSha256(), catalog.revisionScopeSha256(),
                         journal.revisionScopeSha256(), journal.baseKey()));
                 if (principals.paimonFirstRead().isPresent()) args.add("paimon-first-read");
+                if (principals.icebergFirstRead().isPresent()) args.add("iceberg-ordinary-first");
                 principals.indexRetirement().ifPresent(p->args.addAll(p.publicStartup()));
                 if (features.shuffle().isPresent()) args.add("shuffle-fleet");
                 started = MetaFixtureProcess.start(work, MAIN, args.toArray(String[]::new));
@@ -114,14 +117,16 @@ final class ProcessMetaAuthority implements AutoCloseable {
             features.write(commands, shuffleTrust);
             principals.writeRoster(commands);
             commands.flush();
+            if (principals.paimonFirstRead().isPresent()) {
+                principals.paimonFirstRead().orElseThrow().install(config, objects, replies, commands, process);
+            } else if (principals.icebergFirstRead().isPresent()) {
+                principals.icebergFirstRead().orElseThrow().install(config, objects, replies, commands, process);
+            }
             if (features.shuffle().isPresent()) {
                 response();
                 shuffle = Optional.of(new ShuffleDeployment(MetaShuffleAuthority.Deployment.read(replies), shuffleTrust));
             } else {
                 shuffle = Optional.empty();
-            }
-            if (principals.paimonFirstRead().isPresent()) {
-                principals.paimonFirstRead().orElseThrow().install(config, objects, replies, commands, process);
             }
         } catch (Exception | Error failure) {
             if (started != null) started.destroyForcibly();

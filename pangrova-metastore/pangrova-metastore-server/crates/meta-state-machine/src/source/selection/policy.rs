@@ -135,6 +135,18 @@ impl Selected<'_, '_> {
         principal: &str,
         authorization_revision: u64,
     ) -> io::Result<Option<IcebergReadPolicy>> {
+        Ok(self
+            .table_policy_and_publication(table, owned, principal, authorization_revision)?
+            .map(|(policy, _)| policy))
+    }
+
+    fn table_policy_and_publication(
+        &mut self,
+        table: &ManagedIcebergTable,
+        owned: &OwnedAcl,
+        principal: &str,
+        authorization_revision: u64,
+    ) -> io::Result<Option<(IcebergReadPolicy, Option<ordinary_positive::Publication>)>> {
         let refs = owned.refs();
         let Ok(acl) = owned.view(&refs).scope_privileges(principal, &table.tenant) else {
             return Ok(None);
@@ -146,8 +158,19 @@ impl Selected<'_, '_> {
             return Ok(None);
         }
         let id = AclIdentity::IcebergRead(table.tenant.clone(), table.table_uuid, principal.into());
-        let Some(AclCell::IcebergRead(policy)) = self.acl(id)? else {
-            return Ok(None);
+        // An exact grant always wins. A stale, filtered or restricted exact
+        // decision must never fall through to a less restrictive declaration.
+        let (policy, publication) = match self.acl(id)? {
+            Some(AclCell::IcebergRead(value)) => (value, None),
+            None if !self.exhausted => {
+                let Some((policy, proof)) = self.ordinary_read_projection(
+                    table, owned, principal, authorization_revision,
+                )? else {
+                    return Ok(None);
+                };
+                (Box::new(policy), Some(proof))
+            }
+            _ => return Ok(None),
         };
         // An SDK REPLACE may move only the exact original principal's physical
         // projection. Re-read its signed grant on every selection, never cache
@@ -194,7 +217,7 @@ impl Selected<'_, '_> {
         {
             return Ok(None);
         }
-        Ok(Some(*policy))
+        Ok(Some((*policy, publication)))
     }
 }
 

@@ -79,6 +79,24 @@ class MaterializationInputCodecTest {
         assertThatThrownBy(() -> MaterializationEmptyEvidence.decode(wire)).isInstanceOf(IOException.class);
     }
 
+    @Test
+    void noSnapshotAndNoPhysicalFilesAreDistinctMetaWindowCommitments() {
+        var uuid = new UUID(0x0101010101010101L, 0x0101010101010101L);
+        String proof = "03".repeat(32);
+        var empty = new IcebergInputReader.Snapshot(1, -1, "02".repeat(32), java.util.Optional.empty(),
+                false, java.util.Optional.of(proof));
+        var source = ReadTaskWindow.Source.fullSource(true, uuid, empty, proof);
+        assertThat(java.util.HexFormat.of().formatHex(source.toByteArray()))
+                .isEqualTo("f16461f041b8551ab3f01b86f3f611a73868896f8eca204b6c1873649902ec0c");
+        assertThatThrownBy(() -> ReadTaskWindow.Source.fullSource(false, uuid, empty, proof))
+                .isInstanceOf(RuntimeException.class);
+        var writer = ReadTaskWindow.Source.dependencyBinding(true, "01".repeat(32), "02".repeat(32), proof, 8, 7);
+        assertThat(java.util.HexFormat.of().formatHex(writer.toByteArray()))
+                .isEqualTo("e64e57a74f23469874240dbf615ce33474a58ab382ca26bae8cc34ab70c2ccb3");
+        assertThat(ReadTaskWindow.Source.dependencyBinding(false, "01".repeat(32), "02".repeat(32), proof, 8, 7))
+                .isNotEqualTo(writer);
+    }
+
     private static byte[] digest(int repeated) {
         byte[] bytes = new byte[32];
         Arrays.fill(bytes, (byte) repeated);

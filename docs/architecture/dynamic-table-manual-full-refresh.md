@@ -143,7 +143,15 @@ INSERT. A first commit or table replacement that changes either selection
 rejects the refresh. Once the selected read is bound, later appends cannot
 enter that generation. The Worker commits an empty candidate with a real
 manifest, and subsequent rows become visible only after another refresh.
-An empty identity cannot serve as an incremental snapshot boundary.
+An empty declaration has no incremental snapshot boundary. For affected-key
+and snapshot CDC groups, a first direct append to the same table and original
+declaration supplies the first positive snapshot. MetaServer verifies the
+previous published generation, retained source, original append receipt,
+table identity and current head. The Worker computes the original typed
+aggregate over that single snapshot. History records this calculation as
+`FULL`. A second append before the first refresh, a different table or a
+missing original receipt fails this check. Subsequent changes require the
+normal signed interval and two positive endpoints.
 
 A downstream refresh can also pin a published upstream generation whose positive
 Iceberg snapshot has no data files. The Worker verifies the original reader pin,

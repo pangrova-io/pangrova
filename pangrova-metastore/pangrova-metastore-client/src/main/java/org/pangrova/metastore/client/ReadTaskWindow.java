@@ -249,18 +249,25 @@ public final class ReadTaskWindow {
             return new Source(fullIdentity(true,input,proof,intent.refreshOperationSha256(),output,authorization));
         }
 
+        static ByteString fullSource(boolean empty, java.util.UUID id, IcebergInputReader.Snapshot snapshot, String proof) {
+            require(empty ? snapshot.snapshotId() == -1 && snapshot.headRevision() == 1
+                    && snapshot.emptyDeclarationProof().filter(proof::equals).isPresent() : snapshot.snapshotId() > 0,
+                    "Original full source purpose differs from its snapshot");
+            return sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
+                out.writeBytes("PANGROVA-META-MATERIALIZATION-FULL-SOURCE-WINDOW-V17\0");
+                out.writeByte(empty ? 2 : 1);out.writeLong(id.getMostSignificantBits());out.writeLong(id.getLeastSignificantBits());
+                // The Java Iceberg API uses -1 for no snapshot. The Meta commitment uses unsigned zero.
+                out.writeLong(snapshot.headRevision());
+                out.writeLong(empty ? 0 : snapshot.snapshotId());
+                out.write(SourceCatalogIntentCodec.digestBytes(snapshot.headSha256()));
+                out.write(SourceCatalogIntentCodec.digestBytes(proof));
+            })));
+        }
+
         private static ByteString fullIdentity(boolean empty,IcebergInputReader.Input input,String proof,
                 String reservation,String output,String authorization) {
             int mode=empty?2:1;
-            var source=sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
-                out.writeBytes("PANGROVA-META-MATERIALIZATION-FULL-SOURCE-WINDOW-V17\0");
-                out.writeByte(mode);out.writeLong(input.uuid().getMostSignificantBits());out.writeLong(input.uuid().getLeastSignificantBits());
-                // The Java Iceberg API uses -1 for no snapshot. The Meta commitment uses unsigned zero.
-                out.writeLong(input.snapshot().headRevision());
-                out.writeLong(empty ? 0 : input.snapshot().snapshotId());
-                out.write(SourceCatalogIntentCodec.digestBytes(input.snapshot().headSha256()));
-                out.write(SourceCatalogIntentCodec.digestBytes(proof));
-            })));
+            var source = fullSource(empty, input.uuid(), input.snapshot(), proof);
             var binding=sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
                 out.writeBytes("PANGROVA-META-MATERIALIZATION-FULL-WRITER-BINDING-V17\0");
                 out.writeByte(mode);out.write(SourceCatalogIntentCodec.digestBytes(reservation));
@@ -277,7 +284,15 @@ public final class ReadTaskWindow {
             org.pangrova.protocol.catalog.MaterializationTaskContract.dependencyPrefix(task, snapshot);
             boolean empty = task.getSplitsCount() == 0;
             require(originalReaderDigest.length == 32 && cut > 0 && pin > cut, "Invalid original dependency reader");
-            var writerBinding = sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            var writerBinding = dependencyBinding(empty, reservation, output, authorization, pin, cut);
+            var id = (empty ? EMPTY_DEPENDENCY : DEPENDENCY).concat(ByteString.copyFrom(originalReaderDigest))
+                    .concat(writerBinding);
+            return empty ? new Source(id) : new Source(task.getSplitsList(), id, ByteString.EMPTY);
+        }
+
+        static ByteString dependencyBinding(boolean empty, String reservation, String output, String authorization,
+                long pin, long cut) {
+            return sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
                 out.writeBytes(empty ? "PANGROVA-META-DEPENDENCY-EMPTY-WRITER-BINDING-V17\0"
                         : "PANGROVA-META-DEPENDENCY-WRITER-BINDING-V17\0");
                 out.write(SourceCatalogIntentCodec.digestBytes(reservation));
@@ -285,9 +300,6 @@ public final class ReadTaskWindow {
                 out.write(SourceCatalogIntentCodec.digestBytes(authorization));
                 out.writeLong(pin); out.writeLong(cut);
             })));
-            var id = (empty ? EMPTY_DEPENDENCY : DEPENDENCY).concat(ByteString.copyFrom(originalReaderDigest))
-                    .concat(writerBinding);
-            return empty ? new Source(id) : new Source(task.getSplitsList(), id, ByteString.EMPTY);
         }
 
         public static Source intervalMaterialization(TaskRequest task,String preparation,String reservation,String output,

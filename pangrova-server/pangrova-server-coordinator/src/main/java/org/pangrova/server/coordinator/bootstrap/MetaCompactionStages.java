@@ -2,9 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
-
 import io.grpc.StatusRuntimeException;
-
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.coordinator.query.statement.CompactionIssuance;
 import org.pangrova.coordinator.query.statement.CompactionStageJournal;
@@ -528,6 +526,7 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
             throw new SecurityException("Compaction drain differs from the original run admission");
         }
         call.existing();
+        if (call.priorDrain(group, dispatch)) return Optional.empty();
         return Optional.of(new Drain(work, dispatch.revision(), issuance.event()));
     }
 
@@ -580,10 +579,44 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
         private void ready() { runtime.requireConfirmedReady(workflow); }
         private void existing() { runtime.requireExistingExecutionLease(workflow); }
 
+        private String custodyKey(CompactionWindow group, String phase) {
+            return "compaction/" + group.runId() + "/" + group.pageOrdinal() + "/" + group.groupOrdinal()
+                    + "/" + phase;
+        }
+
         private TaskWindowCustody custody(CompactionWindow group, String phase) throws IOException {
             return TaskWindowCustody.begin(admission, runtime.currentProcessFence().getIdentity().getIncarnation(),
-                    "compaction/" + group.runId() + "/" + group.pageOrdinal() + "/" + group.groupOrdinal()
-                            + "/" + phase);
+                    custodyKey(group, phase));
+        }
+
+        // A prior settlement owns this slot. Only its saved intent can be resolved, and only the
+        // authoritative window on a later poll can establish that the release is durable.
+        private boolean priorDrain(CompactionWindow group, CompactionWindow.Dispatch dispatch) {
+            try {
+                var prior = TaskWindowCustody.recover(admission, custodyKey(group, "drain"), ByteString.EMPTY);
+                if (prior.isEmpty()) return false;
+                var saved = prior.orElseThrow();
+                var complete = saved.originalBytes("complete", 64 * 1024);
+                var cancel = saved.originalBytes("cancel", 64 * 1024);
+                if (complete.isEmpty() && cancel.isEmpty()) return true;
+                var original = TaskWindowMutationRequest.parseFrom(complete.or(() -> cancel).orElseThrow());
+                if (original.hasComplete() != complete.isPresent() || original.hasCancel() != cancel.isPresent()
+                        || !original.getExecutionId().equals(group.runId().toString())
+                        || !original.getWindowId().equals(group.id()) || original.getWindowAttemptNumber() != 1
+                        || !dispatch.attemptId().equals(original.hasComplete() ? original.getComplete().getAttemptId()
+                                : original.getCancel().getAttemptId())
+                        || !dispatch.checksum().equals(original.hasComplete() ? original.getComplete().getRequestChecksum()
+                                : original.getCancel().getRequestChecksum())) {
+                    throw new IOException("Foreign compaction settlement");
+                }
+                if (original.getOwner().equals(runtime.currentProcessFence())) {
+                    existing();
+                    client.resolve(saved.original(original), deadline);
+                }
+                return true;
+            } catch (IOException failure) {
+                throw new IllegalStateException("Cannot verify original compaction settlement", failure);
+            }
         }
 
         private void commit(TaskWindowRecovery.Operation operation, TaskWindowCustody custody) throws IOException {

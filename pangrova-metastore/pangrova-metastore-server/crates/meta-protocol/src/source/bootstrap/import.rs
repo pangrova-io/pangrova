@@ -92,6 +92,7 @@ fn require_original_acl(row: &AclCell) -> Result<(), CodecError> {
         AclCell::PaimonRead(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
         AclCell::PaimonRestrictedRead(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
         AclCell::OrdinaryFirstWrite(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
+        AclCell::OrdinaryRead(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
         AclCell::GeneratedWrite(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
         AclCell::Delegations(_)
         | AclCell::GrantLocation { .. }

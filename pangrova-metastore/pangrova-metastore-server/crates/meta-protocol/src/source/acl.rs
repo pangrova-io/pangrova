@@ -16,8 +16,8 @@ mod scopes;
 pub(crate) mod table_read;
 mod lance_protected;
 pub use lance_protected::{BigintOperand, LanceProtectedPolicy};
-mod ordinary_write;
-pub use ordinary_write::OrdinaryFirstWritePolicy;
+mod ordinary_table;
+pub use ordinary_table::{OrdinaryFirstWritePolicy, OrdinaryReadPolicy};
 mod private_paimon;
 pub use private_paimon::{PrivatePaimonCatalog, PrivatePaimonDatasetGrant, PrivatePaimonEnrollment};
 pub use read_members::{IcebergReadMember, IcebergReadRole};
@@ -443,6 +443,7 @@ pub enum AclCell {
     GeneratedWrite(Box<GeneratedWritePolicy>),
     LanceProtectedRead(Box<LanceProtectedPolicy>),
     OrdinaryFirstWrite(Box<OrdinaryFirstWritePolicy>),
+    OrdinaryRead(Box<OrdinaryReadPolicy>),
     PrivatePaimon(Box<PrivatePaimonEnrollment>),
     PrivatePaimonCatalog(Box<PrivatePaimonCatalog>),
 }
@@ -477,6 +478,7 @@ impl AclCell {
             Self::PrivatePaimonCatalog(policy) => { p.push(15); policy.append(&mut p)?; }
             Self::PrivatePaimon(policy) => { p.push(14); policy.append(&mut p)?; }
             Self::OrdinaryFirstWrite(policy) => { p.push(13); policy.append(&mut p)?; }
+            Self::OrdinaryRead(policy) => { p.push(18); policy.append(&mut p)?; }
             Self::GeneratedWrite(policy) => {
                 p.push(11);
                 policy.append(&mut p)?;
@@ -615,6 +617,7 @@ impl AclCell {
             15 => Self::PrivatePaimonCatalog(Box::new(PrivatePaimonCatalog::read(&mut r)?)),
             14 => Self::PrivatePaimon(Box::new(PrivatePaimonEnrollment::read(&mut r)?)),
             13 => Self::OrdinaryFirstWrite(Box::new(OrdinaryFirstWritePolicy::read(&mut r)?)),
+            18 => Self::OrdinaryRead(Box::new(OrdinaryReadPolicy::read(&mut r)?)),
             12 => Self::PaimonRead(Box::new(PaimonReadPolicy::read(&mut r)?)),
             17 => Self::PaimonRestrictedRead(Box::new(PaimonRestrictedReadPolicy::read(&mut r)?)),
             11 => Self::GeneratedWrite(Box::new(GeneratedWritePolicy::read(&mut r)?)),
@@ -659,6 +662,7 @@ impl AclCell {
             Self::PrivatePaimonCatalog(p) => AclIdentity::PrivatePaimonCatalog(p.tenant.clone(),p.catalog.clone(),p.incarnation.clone()),
             Self::PrivatePaimon(policy) => AclIdentity::PrivatePaimon(policy.table.clone(), policy.incarnation.clone()),
             Self::OrdinaryFirstWrite(policy) => AclIdentity::OrdinaryFirstWrite(policy.table.clone(),policy.catalog_incarnation.clone()),
+            Self::OrdinaryRead(policy) => AclIdentity::OrdinaryRead(policy.table.clone(),policy.catalog_incarnation.clone()),
             Self::GeneratedWrite(policy) => AclIdentity::GeneratedWrite(
                 policy.table.clone(),
                 policy.catalog_incarnation.clone(),
@@ -698,6 +702,7 @@ pub enum AclIdentity {
     GeneratedWrite(TableIdentity, String),
     LanceProtectedRead(TableIdentity, String),
     OrdinaryFirstWrite(TableIdentity, String),
+    OrdinaryRead(TableIdentity, String),
     PrivatePaimon(TableIdentity, String),
     PrivatePaimonCatalog(String, String, String),
 }
@@ -883,6 +888,11 @@ impl AclIdentity {
             }
             Self::OrdinaryFirstWrite(table,incarnation) => {
                 identity.push(13);table.append(&mut identity)?;string(&mut identity,incarnation)?;
+            }
+            Self::OrdinaryRead(table, incarnation) => {
+                identity.push(18);
+                table.append(&mut identity)?;
+                string(&mut identity, incarnation)?;
             }
             Self::GeneratedWrite(table, incarnation) => {
                 identity.push(11);

@@ -89,6 +89,38 @@ class MaterializationRefreshIntentTest {
                 .isInstanceOf(StatusRuntimeException.class);
     }
 
+    @Test
+    void firstSnapshotIsSignedAndBoundToExactlyOneFirstAppend() {
+        var mode = org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY;
+        var original = seed(refresh(2, List.of(2L)));
+        var first = new MaterializationDefinitionClient.FirstSnapshot(mode, new UUID(7, 9),
+                "53".repeat(32), 73L, "54".repeat(32));
+        var selected = firstSnapshot(original, first);
+        String wire = HexFormat.of().formatHex(selected.seedBody());
+        assertThat(wire).isEqualTo(HexFormat.of().formatHex(original.seedBody())
+                + "740300000000000000070000000000000009" + "53".repeat(32)
+                + "0000000000000049" + "54".repeat(32));
+        var committed = selected.withMetadata(metadata());
+        assertThat(committed.firstSnapshot()).contains(first);
+        assertThat(committed.statementSha256()).isEqualTo(selected.statementSha256())
+                .isNotEqualTo(original.statementSha256());
+        assertThat(committed.refreshOperationSha256())
+                .isNotEqualTo(original.withMetadata(metadata()).refreshOperationSha256());
+        var changed = new MaterializationDefinitionClient.FirstSnapshot(mode, new UUID(7, 8),
+                first.beforeRetainedUseSha256(), first.targetSnapshot(), first.targetHeadSha256());
+        assertThat(firstSnapshot(original, changed).statementSha256()).isNotEqualTo(selected.statementSha256());
+        for (var invalid : List.of(refresh(1, List.of(2L)), refresh(2, List.of(1L)), refresh(2, List.of(3L)))) {
+            assertThatThrownBy(() -> firstSnapshot(invalid, first)).isInstanceOf(StatusRuntimeException.class);
+        }
+    }
+
+    private static Intent firstSnapshot(Intent seed, MaterializationDefinitionClient.FirstSnapshot first) {
+        return new Intent(seed.owner(), seed.acceptanceSha256(), seed.scope(), seed.name(), seed.catalogIncarnation(),
+                seed.catalogRevision(), seed.incarnation(), seed.dynamicTable(), seed.sources(), seed.epoch(),
+                seed.operation(), seed.initialLagMillis(), seed.bootstrapCreateSha256(), seed.interval(),
+                seed.dependency(), seed.modeChange(), Optional.of(first));
+    }
+
     private static Intent seed(Intent intent) {
         return new Intent(intent.owner(), intent.acceptanceSha256(), intent.scope(), intent.name(),
                 intent.catalogIncarnation(), intent.catalogRevision(), intent.incarnation(), intent.dynamicTable(),

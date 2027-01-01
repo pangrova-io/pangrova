@@ -24,7 +24,14 @@ import static org.awaitility.Awaitility.await;
 @org.junit.jupiter.api.parallel.ResourceLock("pangrova-shuffle-acceptance-aws-properties")
 class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.ContainerTestBase {
     private static final Duration WAIT = Duration.ofMinutes(2);
-    private static final String TABLE = "spec_catalog.default.original_result_recovery";
+    private static final String NAME = "original_result_recovery";
+    private static final String TABLE = "spec_catalog.default." + NAME;
+    private static final Map<String, List<String>> SINGLE = Map.of(NAME, List.of("payload"));
+    private static final Map<String, List<String>> JOIN = Map.of(NAME + "_left", List.of("id", "payload"),
+            NAME + "_right", List.of("id", "payload"));
+    private static final Map<String, List<String>> TEMPORAL = Map.of(
+            NAME + "_temporal_frames", List.of("episode", "event_ns", "id"),
+            NAME + "_temporal_observations", List.of("episode", "event_ns", "seq", "obs_id"));
 
     @Test
     void sameAuthenticatedRetryRunsOnlyTheUntouchedNativeResultAfterCoordinatorExit() throws Exception {
@@ -40,7 +47,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
     void sameAuthenticatedRetryStartsOnlyTheUntouchedAdaptiveComputeAndResult() throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
-                processes.startManagedShuffleSource(storage);
+                processes.startManagedShuffleSource(storage, JOIN);
                 verifyUnissuedCompute(processes, false, false);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -54,7 +61,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
     void sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2BucketsUnderSuccessorFence() throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
-                processes.startManagedShuffleSource(storage);
+                processes.startManagedShuffleSource(storage, TEMPORAL);
                 verifyUnissuedCompute(processes, true, false);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -68,7 +75,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
     void sameAuthenticatedRetryRecoversOnlyUntouchedTemporalV2HaloUnderSuccessorFence() throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
-                processes.startManagedShuffleSource(storage);
+                processes.startManagedShuffleSource(storage, TEMPORAL);
                 verifyUnissuedCompute(processes, true, true);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -81,7 +88,7 @@ class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.C
     private static void run(boolean adaptiveJoin) throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
-                processes.startManagedShuffleSource(storage);
+                processes.startManagedShuffleSource(storage, adaptiveJoin ? JOIN : SINGLE);
                 verify(processes, adaptiveJoin);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(

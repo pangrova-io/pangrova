@@ -71,6 +71,7 @@ final class SourceBootstrapRoster {
     private static final int ACL_ICEBERG_READ_TAG = 7;
     private static final int ACL_GENERATED_WRITE_TAG = 11;
     private static final int ACL_ORDINARY_FIRST_WRITE_TAG = 13;
+    private static final int ACL_ORDINARY_READ_TAG = 18;
     private static final int ACL_PAIMON_PRIVATE_CREATE_TAG = 14;
     private static final int ACL_PAIMON_PRIVATE_CATALOG_TAG = 15;
     private static final int MAX_READ_COLUMNS = 1024;
@@ -307,13 +308,25 @@ final class SourceBootstrapRoster {
 
     static Row aclOrdinaryFirstWrite(String tenant, String catalog, String schema, String table,
             String catalogIncarnation, long catalogRevision, ReadSubject subject, List<ReadColumn> columns) {
+        return ordinaryPolicy(ACL_ORDINARY_FIRST_WRITE_TAG, tenant, catalog, schema, table,
+                catalogIncarnation, catalogRevision, subject, columns);
+    }
+
+    static Row aclOrdinaryRead(String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, long catalogRevision, ReadSubject subject, List<ReadColumn> columns) {
+        return ordinaryPolicy(ACL_ORDINARY_READ_TAG, tenant, catalog, schema, table,
+                catalogIncarnation, catalogRevision, subject, columns);
+    }
+
+    private static Row ordinaryPolicy(int tag, String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, long catalogRevision, ReadSubject subject, List<ReadColumn> columns) {
         columns = List.copyOf(columns);
         if (catalogRevision <= 0 || columns.isEmpty() || columns.size() > MAX_READ_COLUMNS
                 || columns.stream().anyMatch(c -> !c.readable() || c.mask().isPresent())) {
-            throw new IllegalArgumentException("Incomplete unfiltered ordinary Iceberg first-write schema");
+            throw new IllegalArgumentException("Incomplete unfiltered ordinary Iceberg schema");
         }
         var payload = new ByteArrayOutputStream();
-        payload.write(ACL_ORDINARY_FIRST_WRITE_TAG);
+        payload.write(tag);
         for (String value : List.of(tenant, catalog, schema, table, catalogIncarnation)) {
             frame(payload, policyName(value));
         }
@@ -597,7 +610,8 @@ final class SourceBootstrapRoster {
             int tag = in.readUnsignedByte();
             if (tag == ACL_ICEBERG_READ_TAG || tag == ACL_GENERATED_WRITE_TAG || tag == ACL_PAIMON_READ_TAG
                     || tag == ACL_PAIMON_RESTRICTED_READ_TAG
-                    || tag == ACL_ORDINARY_FIRST_WRITE_TAG || tag == ACL_PAIMON_PRIVATE_CREATE_TAG) {
+                    || tag == ACL_ORDINARY_FIRST_WRITE_TAG || tag == ACL_ORDINARY_READ_TAG
+                    || tag == ACL_PAIMON_PRIVATE_CREATE_TAG) {
                 Row original = readTablePolicy(in, tag);
                 if (in.read() != -1 || !Arrays.equals(relative, original.relativeKey())
                         || !Arrays.equals(raw, original.value())) {
@@ -658,7 +672,7 @@ final class SourceBootstrapRoster {
 
     private static Row readTablePolicy(DataInputStream in, int tag) throws IOException {
         boolean write = tag == ACL_GENERATED_WRITE_TAG;
-        boolean ordinary = tag == ACL_ORDINARY_FIRST_WRITE_TAG;
+        boolean ordinary = tag == ACL_ORDINARY_FIRST_WRITE_TAG || tag == ACL_ORDINARY_READ_TAG;
         boolean privatePaimon = tag == ACL_PAIMON_PRIVATE_CREATE_TAG;
         boolean restrictedPaimon = tag == ACL_PAIMON_RESTRICTED_READ_TAG;
         boolean paimon = tag == ACL_PAIMON_READ_TAG || privatePaimon || restrictedPaimon;
@@ -733,8 +747,8 @@ final class SourceBootstrapRoster {
                     readExpression(in)));
         }
         if (ordinary) {
-            if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed ordinary first-write policy");
-            return aclOrdinaryFirstWrite(tenant, catalog, schema, table, incarnation, catalogRevision, subject, columns);
+            if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed ordinary Iceberg policy");
+            return ordinaryPolicy(tag, tenant, catalog, schema, table, incarnation, catalogRevision, subject, columns);
         }
         if (write) {
             if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed generated write policy");

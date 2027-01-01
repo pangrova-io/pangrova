@@ -151,6 +151,29 @@ class IcebergInputReaderTest {
     }
 
     @Test
+    void ordinaryReadGrantHasItsOwnOperatorKeyAndCannotBeDerivedFromTheFirstAppend() {
+        var subject = new SourceBootstrapCodec.ReadSubject("reader", 3, List.of("auditor"));
+        var id = new SourceBootstrapCodec.ReadColumn(1, "id", true, Optional.empty());
+        var read = SourceBootstrapCodec.aclOrdinaryRead("tenant", "lake", "raw", "events",
+                "d1", 1, subject, List.of(id));
+        var write = SourceBootstrapCodec.aclOrdinaryFirstWrite("tenant", "lake", "raw", "events",
+                "d1", 1, subject, List.of(id));
+        assertEquals("7031c48d2651abec1ac1e7fd7e8481ac6a123c3a7f81d4fbbc1696acbe7fcc81",
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(read.value()));
+        assertEquals(2, SourceBootstrapCodec.rosterSummary(List.of(write, read)).records());
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(List.of(
+                new SourceBootstrapCodec.Row(read.relativeKey(), write.value(), 1, false))));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(List.of(
+                new SourceBootstrapCodec.Row(write.relativeKey(), read.value(), 1, false))));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclOrdinaryRead(
+                "tenant", "lake", "raw", "events", "d1", 1, subject, List.of(
+                        new SourceBootstrapCodec.ReadColumn(1, "id", false, Optional.empty()))));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclOrdinaryRead(
+                "tenant", "lake", "raw", "events", "d1", 1, subject, List.of(
+                        new SourceBootstrapCodec.ReadColumn(1, "id", true, Optional.of("mask(id)")))));
+    }
+
+    @Test
     void generatedWritePolicyIsBoundToTheSubjectAndExactName() {
         var owner = new SourceBootstrapCodec.ReadSubject("reader", 3, List.of("auditor"));
         var column = new SourceBootstrapCodec.ReadColumn(1, "id", true, Optional.empty());

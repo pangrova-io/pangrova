@@ -138,6 +138,26 @@ Routing rule: relational writes, including DELETE ALL and VALUES, use Native tas
 ---
 
 
+### Ordinary Iceberg grants
+
+An operator can authorize the first append with
+`SourceBootstrapCodec.aclOrdinaryFirstWrite` (ACL tag 13). Reading a later
+native snapshot requires an independent grant. To authorize such reads for the
+first table created at a name, sign an `aclOrdinaryRead` row (tag 18) with the
+catalog incarnation and revision, exact principal, authorization revision,
+direct roles and complete ordered list of field IDs and names. Supply each
+required row explicitly in the signed bootstrap roster. The rows have separate
+keys. A bootstrap row may never specify a preclaimed UUID.
+
+CREATE binds each applicable grant to the first table UUID. A drop and
+same-name recreation cannot transfer that grant. At read time MetaServer
+checks current SELECT, identity, policy, schema and column tags, and verifies
+the accepted head against the native publication history and object membership.
+A grant carries no file list and confers no authority to publish. A missing
+archive, conflicting policy, required filter or mask, or revoked privilege
+prevents unrestricted access. Deployment of signed native origins and the
+independent proof reader remains necessary for operations that use them.
+
 ### TaskWindow recovery and UNKNOWN external writes
 
 The Rust MetaServer TaskWindow runtime records bounded execution-window roots,

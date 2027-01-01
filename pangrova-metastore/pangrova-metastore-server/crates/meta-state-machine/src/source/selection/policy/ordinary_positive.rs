@@ -12,12 +12,27 @@ use meta_protocol::{
         },
     },
     source::{
-        acl::{AclCell, IcebergReadPolicy},
+        acl::{AclCell, AclIdentity, IcebergReadPolicy, ReadColumn},
         publication::{self, SourceCell},
     },
 };
 use sha2::{Digest, Sha256};
 use std::io;
+
+pub(super) struct Publication {
+    head: Box<IcebergHead>,
+    snapshot: IcebergSnapshot,
+    journal: [u8; 32],
+}
+
+fn positive_table(t: &ManagedIcebergTable) -> bool {
+    t.head_revision >= 2
+        && t.ordinary.is_none()
+        && t.generated.is_none()
+        && t.format_version == 2
+        && !t.column_tags.requires_mask()
+        && !crate::source::apply::refresh::reserved(&t.namespace, &t.table)
+}
 
 pub(in crate::source) struct PositiveWriteParent {
     pub head: Box<IcebergHead>,
@@ -46,13 +61,7 @@ impl Selected<'_, '_> {
         principal: &str,
         revision: u64,
     ) -> io::Result<Option<PositiveWriteParent>> {
-        if t.head_revision < 2
-            || t.ordinary.is_some()
-            || t.generated.is_some()
-            || t.format_version != 2
-            || t.column_tags.requires_mask()
-            || crate::source::apply::refresh::reserved(&t.namespace, &t.table)
-        {
+        if !positive_table(t) {
             return Ok(None);
         }
         let refs = owned.refs();
@@ -65,7 +74,7 @@ impl Selected<'_, '_> {
         {
             return Ok(None);
         }
-        let Some(policy) = self.table_read_policy(t, owned, principal, revision)? else {
+        let Some((policy, publication)) = self.table_policy_and_publication(t, owned, principal, revision)? else {
             return Ok(None);
         };
         if policy.row_filter.is_some()
@@ -78,6 +87,100 @@ impl Selected<'_, '_> {
         {
             return Ok(None);
         }
+        let publication = match publication {
+            Some(value) => value,
+            None => {
+                let Some(value) = self.ordinary_publication(t, &policy.columns)? else {
+                    return Ok(None);
+                };
+                value
+            }
+        };
+        let Publication { head, snapshot, journal } = publication;
+        if head.metadata != policy.metadata || policy.snapshot_id != snapshot.snapshot_id {
+            return Ok(None);
+        }
+        let Some(a) = &head.accepted else { return Ok(None) };
+        let membership = a
+            .membership
+            .commitment(&head.identity, ManagedFormat::Iceberg, a.fingerprint)
+            .map_err(err)?;
+        let canonical = a
+            .membership
+            .observation(&head.identity, ManagedFormat::Iceberg, a.fingerprint)
+            .map_err(err)?;
+        let mut hash = Sha256::new();
+        hash.update(b"PANGROVA-ORDINARY-POSITIVE-APPEND-GRANT-V17\0");
+        hash.update(
+            AclCell::IcebergRead(Box::new(policy.clone()))
+                .encode(1)
+                .map_err(err)?,
+        );
+        hash.update(snapshot.head_sha256);
+        hash.update(membership);
+        hash.update(journal);
+        Ok(Some(PositiveWriteParent {
+            head,
+            policy,
+            proof: hash.finalize().into(),
+            membership,
+            canonical,
+        }))
+    }
+
+    /// Resolve a separately signed, one-UUID native read declaration. The
+    /// member proof is the accepted native archive, never a signed file list.
+    pub(super) fn ordinary_read_projection(
+        &mut self,
+        t: &ManagedIcebergTable,
+        owned: &OwnedAcl,
+        principal: &str,
+        revision: u64,
+    ) -> io::Result<Option<(IcebergReadPolicy, Publication)>> {
+        if !positive_table(t) {
+            return Ok(None);
+        }
+        let Some(AclCell::OrdinaryRead(grant)) = self.acl(AclIdentity::OrdinaryRead(
+            t.table_identity(), t.catalog_incarnation.clone(),
+        ))? else {
+            return Ok(None);
+        };
+        if grant.claimed != Some(t.table_uuid)
+            || grant.principal != principal
+            || grant.catalog_revision != t.catalog_revision
+            || grant.authorization_revision != revision
+            || grant.direct_roles != owned.direct_roles.roles
+            || grant.table != t.table_identity()
+            || grant.catalog_incarnation != t.catalog_incarnation
+        {
+            return Ok(None);
+        }
+        let Some(proof) = self.ordinary_publication(t, &grant.columns)? else {
+            return Ok(None);
+        };
+        let policy = IcebergReadPolicy {
+            table: grant.table,
+            catalog_incarnation: grant.catalog_incarnation,
+            table_uuid: t.table_uuid,
+            principal: grant.principal,
+            authorization_revision: revision,
+            direct_roles: grant.direct_roles,
+            head_revision: t.head_revision,
+            metadata_location: t.metadata_location.clone(),
+            snapshot_id: proof.snapshot.snapshot_id,
+            metadata: proof.head.metadata.clone(),
+            members: Vec::new(),
+            row_filter: None,
+            columns: grant.columns,
+        };
+        Ok(Some((policy, proof)))
+    }
+
+    fn ordinary_publication(
+        &mut self,
+        t: &ManagedIcebergTable,
+        columns: &[ReadColumn],
+    ) -> io::Result<Option<Publication>> {
         let Some(SourceCell::OrdinaryIcebergFirstHistory(first)) =
             self.source(OrdinaryFirstHistory::table_key(self.generation, t).map_err(err)?)?
         else {
@@ -90,9 +193,9 @@ impl Selected<'_, '_> {
             || first.empty.table_uuid != t.table_uuid
             || first.empty.catalog_revision != t.catalog_revision
             || first.empty.location != t.location
-            || policy.columns.len() != seed.fields.len()
-            || policy
-                .columns
+            || first.empty.catalog_incarnation != t.catalog_incarnation
+            || columns.len() != seed.fields.len()
+            || columns
                 .iter()
                 .any(|c| seed.fields.get(&c.field_id) != Some(&c.name))
         {
@@ -118,8 +221,6 @@ impl Selected<'_, '_> {
             snapshot_id: a.snapshot_id,
         };
         if snapshot.require_head(t, &head).is_err()
-            || head.metadata != policy.metadata
-            || policy.snapshot_id != a.snapshot_id
             || a.sequence_number.checked_add(1) != Some(t.head_revision)
         {
             return Ok(None);
@@ -165,7 +266,7 @@ impl Selected<'_, '_> {
                 )))
             || match predecessor {
                 Some(h) => h.project(&j, &sealed).as_ref() != Ok(head.as_ref()),
-                None => first.require_accepted(&j, &sealed).is_err(),
+                None => first.project(&j, &sealed).as_ref() != Ok(head.as_ref()),
             }
         {
             return Ok(None);
@@ -195,30 +296,10 @@ impl Selected<'_, '_> {
         if self.exhausted {
             return Ok(None);
         }
-        let membership = a
-            .membership
-            .commitment(&head.identity, ManagedFormat::Iceberg, a.fingerprint)
-            .map_err(err)?;
-        let canonical = a
-            .membership
-            .observation(&head.identity, ManagedFormat::Iceberg, a.fingerprint)
-            .map_err(err)?;
-        let mut hash = Sha256::new();
-        hash.update(b"PANGROVA-ORDINARY-POSITIVE-APPEND-GRANT-V17\0");
-        hash.update(
-            AclCell::IcebergRead(Box::new(policy.clone()))
-                .encode(1)
-                .map_err(err)?,
-        );
-        hash.update(snapshot.head_sha256);
-        hash.update(membership);
-        hash.update(j.commitment().map_err(err)?);
-        Ok(Some(PositiveWriteParent {
+        Ok(Some(Publication {
             head,
-            policy,
-            proof: hash.finalize().into(),
-            membership,
-            canonical,
+            snapshot,
+            journal: j.commitment().map_err(err)?,
         }))
     }
 }

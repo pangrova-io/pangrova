@@ -611,10 +611,11 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                         return Err(err("orphan tenant grant location"));
                     }
                 }
-                AclCell::GeneratedWrite(_) | AclCell::OrdinaryFirstWrite(_) => {
+                AclCell::GeneratedWrite(_) | AclCell::OrdinaryFirstWrite(_) | AclCell::OrdinaryRead(_) => {
                     let (table,incarnation,subject,revision,roles,claimed)=match cell{
                         AclCell::GeneratedWrite(p)=>(&p.table,&p.catalog_incarnation,&p.principal,p.authorization_revision,&p.direct_roles,p.claimed),
                         AclCell::OrdinaryFirstWrite(p)=>(&p.table,&p.catalog_incarnation,&p.principal,p.authorization_revision,&p.direct_roles,p.claimed),
+                        AclCell::OrdinaryRead(p)=>(&p.table,&p.catalog_incarnation,&p.principal,p.authorization_revision,&p.direct_roles,p.claimed),
                         _=>unreachable!(),
                     };
                     let AclCell::AuthorizationRevision(current) =
@@ -644,7 +645,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                         let SourceCell::IcebergUuid(binding) =
                             self.source(table_uuid_key(self.generation, uuid).map_err(err)?)?
                         else {
-                            return Err(err("missing claimed Iceberg write UUID"));
+                            return Err(err("missing claimed Iceberg policy UUID"));
                         };
                         if let IcebergIdentity::Current {
                             binding: address, ..

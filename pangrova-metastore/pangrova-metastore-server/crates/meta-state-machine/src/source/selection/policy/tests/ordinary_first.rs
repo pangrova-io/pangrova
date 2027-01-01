@@ -2,8 +2,60 @@
 use super::*;
 use meta_protocol::{
     managed::iceberg::{IcebergSnapshot, OrdinaryInitial},
-    source::acl::OrdinaryFirstWritePolicy,
+    source::acl::{OrdinaryFirstWritePolicy, OrdinaryReadPolicy},
 };
+
+#[test]
+fn positive_read_claim_needs_a_native_head_and_never_bypasses_an_exact_policy() {
+    let (path, db, limits) = source_test_db("ordinary-positive-read-policy");
+    initialize(&db, limits);
+    let t = table();
+    let mut columns = signed().columns;
+    columns[0].mask = None;
+    let mut declaration = OrdinaryReadPolicy {
+        table: t.table_identity(),
+        catalog_incarnation: t.catalog_incarnation.clone(),
+        catalog_revision: t.catalog_revision,
+        principal: PRINCIPAL.into(),
+        authorization_revision: 3,
+        direct_roles: vec!["auditor".into()],
+        columns,
+        claimed: None,
+    };
+    let check = |grant: &OrdinaryReadPolicy| {
+        let cell = AclCell::OrdinaryRead(Box::new(grant.clone()));
+        let record = validate_source_relative_record(
+            false,
+            &cell.identity().key(2).unwrap()[9..],
+            &cell.encode(1).unwrap(),
+        )
+        .unwrap();
+        let view = db.read_view().unwrap();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let mut recovery =
+            SourceSnapshotContext::new(&view, 2, CUT, NOW, &provider, 5, 65536).unwrap();
+        recovery.check(&record)
+    };
+    check(&declaration).unwrap();
+    let mut stranger = declaration.clone();
+    stranger.direct_roles = vec!["other".into()];
+    assert!(check(&stranger).is_err());
+    declaration.claimed = Some(t.table_uuid);
+    assert!(check(&declaration).is_err()); // Missing UUID index.
+    install(&db, limits, [AclCell::OrdinaryRead(Box::new(declaration))]);
+    assert!(read(&db.read_view().unwrap(), &t, 3, 32).is_none());
+    let mut replacement = t.clone();
+    replacement.table_uuid = [9; 16];
+    assert!(read(&db.read_view().unwrap(), &replacement, 3, 32).is_none());
+    install(&db, limits, [AclCell::IcebergRead(Box::new(signed()))]);
+    let original = read(&db.read_view().unwrap(), &t, 3, 32).unwrap();
+    assert_eq!(original.row_filter, signed().row_filter);
+    assert_eq!(original.columns, signed().columns);
+    install(&db, limits, [AclCell::AuthorizationRevision(4)]);
+    assert!(read(&db.read_view().unwrap(), &t, 4, 32).is_none());
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
 
 #[test]
 fn first_write_requires_current_grant_and_original_full_empty_schema_never_positive_read() {

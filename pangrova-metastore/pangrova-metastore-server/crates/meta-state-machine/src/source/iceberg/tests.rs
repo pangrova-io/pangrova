@@ -135,6 +135,11 @@ fn decide(db: &GroupDb, action: ManagedIcebergCatalogAction) -> io::Result<PlanD
         assert!(intent.matches_outcome(outcome));
         for change in changes {
             if let Change::Put(key, raw) = change {
+                if let Ok((revision, cell @ AclCell::OrdinaryRead(_))) = AclCell::decode(raw) {
+                    assert_eq!(revision, 11);
+                    assert_eq!(&cell.identity().key(1).unwrap(), key);
+                    continue;
+                }
                 let (revision, record) = SourceCell::decode(raw).unwrap();
                 assert_eq!(revision, 11);
                 assert_eq!(&record.key(1).unwrap(), key);

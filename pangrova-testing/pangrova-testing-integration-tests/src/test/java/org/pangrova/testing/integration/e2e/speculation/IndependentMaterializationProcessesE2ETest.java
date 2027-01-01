@@ -34,7 +34,7 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
     void incrementalRefreshAfterRestartPreservesTheDependentHeadUntilPublication() throws Exception {
         try (var storage=new IndependentStageStorage();var processes = new IndependentLocalProcesses()) {
             try {
-                IndependentMaterializationFixture.start(processes,storage);
+                IndependentMaterializationFixture.start(processes, storage, SOURCE, "id");
                 verifyRefresh(processes);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -48,14 +48,21 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
     void keyedViewAndSnapshotCdcUseTheSameOriginalSourceAndSurviveCoordinatorRestart() throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
             try {
-                IndependentMaterializationFixture.start(processes, storage);
+                IndependentMaterializationFixture.start(processes, storage, SOURCE, "id", "region", "amount");
                 processes.command("CREATE TABLE " + SOURCE
                         + " (id BIGINT, region VARCHAR, amount BIGINT, PRIMARY KEY (id) NOT ENFORCED)", GRPC_TLS);
-                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 'eu', 10), (2, 'us', 7)", GRPC_TLS);
                 var aggregate = " AS SELECT region, SUM(amount) AS total FROM " + SOURCE + " GROUP BY region";
                 processes.query("CREATE DYNAMIC TABLE " + DYNAMIC + " REFRESH_MODE = CDC" + aggregate, GRPC_TLS);
                 processes.query("CREATE MATERIALIZED VIEW " + VIEW
                         + " REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = AFFECTED_KEY" + aggregate, GRPC_TLS);
+                var emptyCdc = assertAggregatePublished(processes, DYNAMIC, "FULL", null, List.of());
+                var emptyKeyed = assertAggregatePublished(processes, VIEW, "FULL", null, List.of());
+                assertThat(processes.materializationRetained(DYNAMIC, emptyCdc).selection(1).snapshot()).isEmpty();
+                assertThat(processes.materializationRetained(VIEW, emptyKeyed).selection(1).snapshot()).isEmpty();
+                assertThat(processes.executeSql("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS).exitCode()).isNotZero();
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 'eu', 10), (2, 'us', 7)", GRPC_TLS);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
+                processes.query("REFRESH MATERIALIZED VIEW " + VIEW, GRPC_TLS);
                 var initial = List.of(new AggregateRow("eu", 10), new AggregateRow("us", 7));
                 var cdcBase = processes.materializationPhysical(DYNAMIC,
                         assertAggregatePublished(processes, DYNAMIC, "FULL", null, initial));
@@ -101,7 +108,7 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
             try {
                 processes.enableScheduledMaterializations();
-                IndependentMaterializationFixture.start(processes, storage);
+                IndependentMaterializationFixture.start(processes, storage, SOURCE, "id");
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
                 processes.query("CREATE MATERIALIZED VIEW " + VIEW + " AS SELECT id FROM " + SOURCE, GRPC_TLS);
                 var emptyUpstream = assertPublished(processes, VIEW, "FULL", null);
@@ -146,7 +153,7 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
             try {
                 processes.enableScheduledMaterializations();
-                IndependentMaterializationFixture.start(processes, storage);
+                IndependentMaterializationFixture.start(processes, storage, SOURCE, "id", "region", "amount");
                 processes.command("CREATE TABLE " + SOURCE
                         + " (id BIGINT, region VARCHAR, amount BIGINT, PRIMARY KEY (id) NOT ENFORCED)", GRPC_TLS);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (1, 'eu', 10), (2, 'us', 7)", GRPC_TLS);
@@ -181,7 +188,7 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
         try (var storage=new IndependentStageStorage();var processes = new IndependentLocalProcesses()) {
             try {
                 processes.enableScheduledMaterializations();
-                IndependentMaterializationFixture.start(processes,storage);
+                IndependentMaterializationFixture.start(processes, storage, SOURCE, "id");
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
                 processes.query("CREATE DYNAMIC TABLE " + DYNAMIC
                         + " REFRESH_MODE = SNAPSHOT AS SELECT id FROM " + SOURCE, GRPC_TLS);
@@ -218,10 +225,10 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
     void fullRefreshPreservesDecimalValuesAndPhysicalScaleAcrossGenerations() throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
             try {
-                IndependentMaterializationFixture.start(processes, storage);
                 String suffix = Long.toHexString(System.nanoTime());
                 String source = "spec_catalog.default.mv_amounts_" + suffix;
                 String logical = "spec_catalog.default.mv_exact_" + suffix;
+                IndependentMaterializationFixture.start(processes, storage, source, "id", "amount");
                 processes.command("CREATE TABLE " + source + " (id BIGINT, amount DECIMAL(30,8))", GRPC_TLS);
                 processes.command("INSERT INTO " + source + " VALUES (1, 12345678901234567890.12345678)", GRPC_TLS);
                 processes.query("CREATE MATERIALIZED VIEW " + logical + " AS SELECT id, amount FROM " + source,

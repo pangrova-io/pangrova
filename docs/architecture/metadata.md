@@ -1639,9 +1639,13 @@ A dedicated Meta QUERY host resolves a named table through the current
 tenant's installed catalog and `SourceAuthorityService.ReadIcebergInput`.
 The source group checks the principal, authorization revision, role roster,
 catalog incarnation, table UUID, name and root indexes, and head revision
-in one read view. A signed bootstrap policy binds an exact metadata object,
+in one read view. The exact-snapshot bootstrap policy binds a metadata object,
 snapshot and explicit field roster to that identity. The policy is invalid
 after a mismatched deployment, head change, revocation or name reuse.
+For ordinary native tables, an operator may instead sign a separate
+[positive snapshot read policy](./distributed-writes.md#ordinary-iceberg-grants).
+MetaServer checks an existing exact policy first. A stale or restricted
+decision cannot fall through to the native policy.
 
 For S3 Iceberg v2, the Coordinator reads the original version through the
 catalog's scoped storage credentials. It verifies the length and digest,

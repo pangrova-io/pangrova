@@ -31,7 +31,8 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
     void scheduledFullRefreshKeepsAndReleasesEachOriginalSnapshot() throws Exception {
         try (var storage=new IndependentStageStorage();var processes = new IndependentLocalProcesses()) {
             try {
-                IndependentMaterializationFixture.start(processes,storage);
+                processes.enableScheduledMaterializations();
+                IndependentMaterializationFixture.start(processes, storage, SOURCE, "id");
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", FLIGHT);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (17)", FLIGHT);
                 processes.query("CREATE CONTINUOUS QUERY " + LOGICAL
@@ -74,7 +75,7 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
         String logical = "spec_catalog.default.dt_original_interval";
         try (var storage=new IndependentStageStorage();var processes = new IndependentLocalProcesses()) {
             try {
-                IndependentMaterializationFixture.start(processes,storage);
+                IndependentMaterializationFixture.start(processes, storage, SOURCE, "id");
                 String partition = kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE ? " PARTITIONED BY (id)" : "";
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)" + partition, FLIGHT);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (17), (19)", FLIGHT);

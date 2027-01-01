@@ -574,6 +574,16 @@ fn plan_inner(selected:&mut Selected<'_,'_>,intent:&ManagedIcebergCatalogIntent,
             // A grant belongs to the first UUID occupying the reserved name. Even
             // a differently shaped first occupant must prevent subsequent reuse.
             use meta_protocol::source::acl::{AclCell, AclIdentity};
+            let read_id = AclIdentity::OrdinaryRead(record.table_identity(), record.catalog_incarnation.clone());
+            if let Some(AclCell::OrdinaryRead(mut grant)) = selected.acl(read_id.clone())? {
+                if grant.claimed.is_none() {
+                    grant.claimed = Some(*table_uuid);
+                    changes.push(Change::Put(
+                        read_id.key(g).map_err(err)?,
+                        AclCell::OrdinaryRead(grant).encode(revision).map_err(err)?,
+                    ));
+                }
+            }
             let ordinary_id = AclIdentity::OrdinaryFirstWrite(record.table_identity(),record.catalog_incarnation.clone());
             if let Some(AclCell::OrdinaryFirstWrite(mut grant))=selected.acl(ordinary_id.clone())?{
                 if grant.claimed.is_none(){

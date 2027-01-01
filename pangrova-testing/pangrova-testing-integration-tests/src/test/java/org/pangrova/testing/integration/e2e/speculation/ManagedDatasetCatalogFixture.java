@@ -4,6 +4,7 @@ import org.pangrova.common.client.enums.ResultProtocol;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 
 /** Managed business catalog for the original Dataset and model process cases, not an external JDBC catalog. */
 final class ManagedDatasetCatalogFixture {
@@ -11,19 +12,32 @@ final class ManagedDatasetCatalogFixture {
 
     static void declare(IndependentLocalProcesses processes, IndependentStageStorage storage, String catalog,
             String bucket, String prefix) throws Exception {
+        processes.command(createStatement(catalog, properties(storage, catalog, bucket, prefix)), ResultProtocol.GRPC_TLS);
+        requireEmptyNamespace(processes, catalog, "default");
+    }
+
+    static Map<String, String> properties(IndependentStageStorage storage, String catalog, String bucket, String prefix) {
         if (!catalog.matches("[a-z][a-z0-9_]*") || !prefix.matches("[a-z][a-z0-9-]*")
                 || !(bucket.equals(storage.sourceBucket()) || bucket.equals(storage.managedBucket()))
                 || !"https".equals(storage.directEndpoint().getScheme())) {
             throw new IllegalArgumentException("Expected this fixture's exact TLS storage and managed catalog");
         }
-        processes.command("CREATE CATALOG " + catalog + " WITH ('connector'='iceberg','type'='meta',"
-                + "'warehouse'='s3://" + bucket + "/" + prefix + "',"
-                + "'native.storage.s3.endpoint'='" + storage.directEndpoint() + "',"
-                + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
-                + "'native.storage.s3.tls-enabled'='true',"
-                + "'native.storage.s3.access-key'='${ENV:AWS_ACCESS_KEY_ID}',"
-                + "'native.storage.s3.secret-key'='${ENV:AWS_SECRET_ACCESS_KEY}')", ResultProtocol.GRPC_TLS);
-        requireEmptyNamespace(processes, catalog, "default");
+        var properties = new java.util.LinkedHashMap<String, String>();
+        properties.put("type", "meta");
+        properties.put("warehouse", "s3://" + bucket + "/" + prefix);
+        properties.put("native.storage.s3.endpoint", storage.directEndpoint().toString());
+        properties.put("native.storage.s3.region", "us-east-1");
+        properties.put("native.storage.s3.path-style-access", "true");
+        properties.put("native.storage.s3.tls-enabled", "true");
+        properties.put("native.storage.s3.access-key", "${ENV:AWS_ACCESS_KEY_ID}");
+        properties.put("native.storage.s3.secret-key", "${ENV:AWS_SECRET_ACCESS_KEY}");
+        return java.util.Collections.unmodifiableMap(properties);
+    }
+
+    static String createStatement(String catalog, Map<String, String> properties) {
+        return "CREATE CATALOG " + catalog + " WITH ('connector'='iceberg'," + properties.entrySet().stream()
+                .map(e -> "'" + e.getKey() + "'='" + e.getValue().replace("'", "''") + "'")
+                .collect(java.util.stream.Collectors.joining(",")) + ")";
     }
 
     static void requireEmptyNamespace(IndependentLocalProcesses processes, String catalog, String schema)

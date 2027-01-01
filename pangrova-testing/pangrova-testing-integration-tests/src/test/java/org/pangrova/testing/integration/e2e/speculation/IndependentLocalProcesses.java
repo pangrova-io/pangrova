@@ -374,6 +374,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                     null, false, security, tls, "catalog");
             catalogPublisher = writer;
             writer.stageStorage = stageStorage;
+            writer.nativeProofReader = nativeProofReader;
             writer.externalRegistrationEnvironment = externalRegistrationEnvironment;
             writer.externalRegistrationTrustStore = externalRegistrationTrustStore;
             writer.ordinaryWriteTrustStore = ordinaryWriteTrustStore;
@@ -1643,11 +1644,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
         query("SELECT 42", ResultProtocol.GRPC_TLS);
     }
 
-    private void launchQueryCoordinator() throws Exception {
-        if (shuffleMode == ShuffleMode.REMOTE && !launchedShuffleRoles.add(coordinatorId())) {
+    // The Root enrollment key is the transport leaf. Never enroll a successor under the previous leaf.
+    private void prepareCoordinatorIdentity() throws Exception {
+        if (security.meta().hasShuffle() && !launchedShuffleRoles.add(coordinatorId())) {
+            var dns = shuffleMode == ShuffleMode.REMOTE ? ProcessRemoteShuffle.COORDINATOR_IDENTITY : "localhost";
             coordinatorIdentity = tls.issueForMappedEndpoint(nodeName + "-coordinator-" + UUID.randomUUID(),
-                    ProcessRemoteShuffle.COORDINATOR_IDENTITY, InetAddress.getByName(COORDINATOR_HOST));
+                    dns, InetAddress.getByName(COORDINATOR_HOST));
         }
+    }
+
+    private void launchQueryCoordinator() throws Exception {
+        prepareCoordinatorIdentity();
         String classpath = artifacts.coordinatorClasspath();
         String main = "org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain";
         if (coordinatorQualification != null) {
@@ -2514,6 +2521,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void startMaintenanceOnly() throws Exception {
+        prepareCoordinatorIdentity();
         coordinator = launch("maintenance", artifacts.coordinatorClasspath(),
                 "org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain",
                 artifacts.coordinatorPlugins(), coordinatorSettings(Role.MAINTENANCE), "-Xms128m", "-Xmx512m", "-XX:MaxDirectMemorySize=128m");
@@ -2540,15 +2548,24 @@ final class IndependentLocalProcesses implements AutoCloseable {
         enforceExternalOwnership = true;
     }
 
-    void startManagedShuffleSource(IndependentStageStorage storage) throws Exception {
+    void provisionOrdinaryIceberg(IndependentStageStorage storage, String catalog, Map<String, List<String>> tables)
+            throws IOException {
+        if (!ownsSecurity || coordinator != null || nativeProofReader != null) {
+            throw new IllegalStateException("Ordinary Iceberg grants require an independent first catalog");
+        }
+        nativeProofReader = NativeProofReaderFixture.configured();
+        security.provisionIceberg(IcebergFirstReadProvisioning.of(storage, catalog, tables));
+    }
+
+    void startManagedShuffleSource(IndependentStageStorage storage, Map<String, List<String>> tables) throws Exception {
         if (shuffleMode != ShuffleMode.REMOTE || !ownsSecurity || coordinator != null || nativeProofReader != null) {
             throw new IllegalStateException("Expected a fresh managed Remote Shuffle host");
         }
-        nativeProofReader = NativeProofReaderFixture.configured();
+        provisionOrdinaryIceberg(storage, "spec_catalog", tables);
         configureStageStorage(storage);
         enableOrdinaryWriteReceipts();
         startCoordinatorAndFirstWorker();
-        ManagedDatasetCatalogFixture.declare(this, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
+        ManagedDatasetCatalogFixture.requireEmptyNamespace(this, "spec_catalog", "default");
         enrollManagedDatasetSource(storage, "spec_catalog");
     }
 
@@ -2573,7 +2590,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     private void startWorker(String id, AfterWorkerLaunch afterLaunch) throws Exception {
-        if (shuffleMode == ShuffleMode.REMOTE && !launchedShuffleRoles.add(id)) {
+        if (security.meta().hasShuffle() && !launchedShuffleRoles.add(id)) {
             workerIdentities.put(id, tls.issue(id + "-" + UUID.randomUUID(), advertisedAddress, false));
         }
         long after = System.nanoTime();
@@ -3582,7 +3599,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
         Path ledger = workspace.resolve(worker ? "admission-" + name : "coordinator-admission");
         var application = worker ? workerIdentities.get(name) : coordinatorIdentity;
-        var reader = nativeProofReader != null && (worker || host.role() == Role.QUERY)
+        var reader = nativeProofReader != null && (worker || host.role() == Role.QUERY
+                || host.role() == Role.COMBINED && materializationDefinitions)
                 ? nativeProofReader.deployment() : "";
         Process process = security.meta().start(host.role(), worker ? name : coordinatorId(), ledger, application, settings -> {
             Files.writeString(config, roleConfiguration(host.yaml() + settings + reader, plugins), StandardCharsets.UTF_8);

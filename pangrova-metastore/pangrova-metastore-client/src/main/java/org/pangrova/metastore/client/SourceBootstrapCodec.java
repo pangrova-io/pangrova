@@ -528,6 +528,16 @@ public final class SourceBootstrapCodec {
                 catalogRevision, subject, columns);
     }
 
+    /**
+     * Independent operator grant for positive snapshots of the first ordinary table UUID.
+     * No snapshot or membership is asserted here. Meta must prove the native chain on every read.
+     */
+    public static Row aclOrdinaryRead(String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, long catalogRevision, ReadSubject subject, List<ReadColumn> columns) {
+        return SourceBootstrapRoster.aclOrdinaryRead(tenant, catalog, schema, table, catalogIncarnation,
+                catalogRevision, subject, columns);
+    }
+
     /** Additional restrictions on current role grants bound to the exact Iceberg metadata file. */
     public static Row aclIcebergRead(String tenant, String catalog, String schema, String table,
             String catalogIncarnation, UUID tableUuid, ReadSubject subject, ReadSnapshot snapshot,

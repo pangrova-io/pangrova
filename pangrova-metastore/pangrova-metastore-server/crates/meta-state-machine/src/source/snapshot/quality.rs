@@ -22,10 +22,7 @@ impl SourceSnapshotContext<'_, '_> {
         let g = self.generation;
         if let Some(source) = &owner.lance {
             self.catalog_revision(source)?;
-            let key = source::source_head_key(g, source).map_err(err)?;
-            let SourceCell::Head(head) = self.source(key)? else {
-                return Err(err("missing Lance quality owner"));
-            };
+            let head = self.lance_rule_head(source, owner.rule_id, revision)?;
             if !same_source(source, &head.source)
                 || head.source.table_uuid().map_err(err)? != owner.table_uuid
                 || head.source.table_root_sha256().map_err(err)? != owner.root_sha256
