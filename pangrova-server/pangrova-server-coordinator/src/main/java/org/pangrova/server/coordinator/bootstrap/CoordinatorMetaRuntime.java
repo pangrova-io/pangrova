@@ -843,9 +843,16 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             requireConfirmedReady(workflow);
             return;
         }
-        if (!started || !drainCommitted || !registeredLeaseLive()) {
+        var selected = session;
+        if (selected == null || !started || closed || retired) {
             throw new IllegalStateException(
                     "Coordinator Meta existing execution requires a live Ready or Draining lease");
+        }
+        // The membership gate publishes the acknowledged lifecycle before drainMembership returns.
+        // Join its selected transition without waiting on the runtime monitor or resetting this step's budget.
+        selected.requireConfirmedDraining(workflow);
+        if (selected != session || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta authority changed");
         }
     }
 

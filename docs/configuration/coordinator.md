@@ -215,6 +215,11 @@ It rechecks readiness before using the observation. An unresolved outcome,
 interruption, shutdown or deadline expiry prevents admission. The wait does
 not initiate another renewal or tenant read.
 
+A write or terminal journal step for an existing execution can wait for
+the original member's in-flight drain or renewal. The wait uses the remaining
+request and lease budgets. Only confirmation of the same process in Draining
+allows that step to continue during shutdown. New admissions stay closed.
+
 On shutdown, the Coordinator drains and retires its exact member. If the
 lease task has already confirmed the original drain, shutdown proceeds to
 retirement. Once renewal has stopped, a lost final drain or retirement

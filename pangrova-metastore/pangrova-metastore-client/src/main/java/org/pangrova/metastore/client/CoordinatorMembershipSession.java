@@ -495,7 +495,15 @@ public final class CoordinatorMembershipSession {
         requireConfirmedAdmission(workflow, false);
     }
 
-    private void requireConfirmedAdmission(MetaCallDeadline workflow, boolean ready) {
+    /** Only already entered operations may join an acknowledged drain or its in-flight renewal. */
+    public void requireConfirmedDraining(MetaCallDeadline workflow) {
+        var member = requireConfirmedAdmission(workflow, false);
+        if (member.lifecycle() != CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING) {
+            throw new IllegalStateException("Coordinator drain has not been confirmed");
+        }
+    }
+
+    private Admission requireConfirmedAdmission(MetaCallDeadline workflow, boolean ready) {
         Admission admitted;
         MembershipTransition selected;
         synchronized (gate) {
@@ -504,6 +512,7 @@ public final class CoordinatorMembershipSession {
         }
         if (admitted == null && selected != null) admitted = selected.await(workflow);
         requireSourceAdmission(admitted, ready, workflow);
+        return admitted;
     }
 
     /**

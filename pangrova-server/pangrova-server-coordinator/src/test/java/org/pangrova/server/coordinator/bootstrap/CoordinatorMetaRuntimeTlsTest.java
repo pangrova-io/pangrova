@@ -3796,6 +3796,54 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void existingJournalStepJoinsConfirmedDrainAndRenewalWithoutReopeningAdmission() throws Exception {
+        try (var fixture = new Fixture()) {
+            var runtime = fixture.runtime;
+            runtime.start(18080);
+            var original = runtime.currentProcessFence();
+            var drainer = ManagedExecutorFactory.newSingleThreadExecutor("journal-drain");
+            var waiter = ManagedExecutorFactory.newSingleThreadExecutor("journal-lease");
+            var entered = new CountDownLatch(1);
+            var drainRelease = new CountDownLatch(1);
+            var renewRelease = new CountDownLatch(1);
+            try {
+                fixture.coordinator.beforeDrainReply.set(() -> {
+                    entered.countDown();
+                    await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(3))
+                            .until(() -> drainRelease.getCount() == 0);
+                });
+                var draining = drainer.submit(runtime::beginDrain);
+                assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+                var originalBudget = executionBudget();
+                var existing = waiter.submit(() -> runtime.requireExistingExecutionLease(originalBudget));
+                assertThatThrownBy(() -> existing.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                assertThatThrownBy(() -> runtime.requireConfirmedReady(executionBudget()))
+                        .isInstanceOf(IllegalStateException.class);
+                drainRelease.countDown();
+                draining.get(2, TimeUnit.SECONDS);
+                existing.get(2, TimeUnit.SECONDS);
+
+                holdNextRenewal(fixture, renewRelease);
+                var renewalBudget = executionBudget();
+                var renewed = waiter.submit(() -> runtime.requireExistingExecutionLease(renewalBudget));
+                assertThatThrownBy(() -> renewed.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                renewRelease.countDown();
+                renewed.get(2, TimeUnit.SECONDS);
+                assertThat(runtime.currentProcessFence()).isEqualTo(original);
+                assertThatThrownBy(() -> runtime.requireConfirmedReady(executionBudget()))
+                        .isInstanceOf(IllegalStateException.class);
+            } finally {
+                drainRelease.countDown();
+                renewRelease.countDown();
+                waiter.shutdownNow();
+                drainer.shutdownNow();
+                assertThat(waiter.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(drainer.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
     void existingExecutionClientsJoinRenewalWithoutTransientUnavailability() throws Exception {
         try (var fixture = new Fixture()) {
             var runtime = fixture.runtime;
@@ -3841,6 +3889,9 @@ final class CoordinatorMetaRuntimeTlsTest {
                 var limited = MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(shortBudget), shortBudget);
                 assertThatThrownBy(() -> runtime.executionAnchorAuthority(8, limited))
                         .isInstanceOf(IllegalStateException.class);
+                var journalBudget = MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(shortBudget), shortBudget);
+                assertThatThrownBy(() -> runtime.requireExistingExecutionLease(journalBudget))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("transition wait expired");
                 fixture.coordinator.withholdRenewal = true;
                 int renewals = fixture.coordinator.renews.get();
                 var budget = executionBudget();
@@ -3853,11 +3904,16 @@ final class CoordinatorMetaRuntimeTlsTest {
                 assertThat(fixture.coordinator.renews).hasValue(renewals);
                 assertThatThrownBy(() -> runtime.executionAnchorAuthority(8, executionBudget()))
                         .isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> runtime.requireExistingExecutionLease(executionBudget()))
+                        .isInstanceOf(IllegalStateException.class);
                 fixture.coordinator.withholdRenewal = false;
                 await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(2))
                         .until(runtime::registeredLeaseLive);
                 assertThat(runtime.executionAnchorAuthority(8, executionBudget()).fence()).isEqualTo(first.fence());
                 assertThatThrownBy(() -> runtime.executionAnchorAuthority(8, limited))
+                        .isInstanceOf(io.grpc.StatusRuntimeException.class);
+                runtime.requireExistingExecutionLease(executionBudget());
+                assertThatThrownBy(() -> runtime.requireExistingExecutionLease(journalBudget))
                         .isInstanceOf(io.grpc.StatusRuntimeException.class);
                 assertThat(runtime.readyLeaseLive()).isFalse();
             } finally {
