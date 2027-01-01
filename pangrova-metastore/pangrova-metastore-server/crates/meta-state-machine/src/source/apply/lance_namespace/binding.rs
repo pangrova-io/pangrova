@@ -3,9 +3,52 @@
 //! the immutable declaration nor the revision of the selected publication.
 use super::*;
 use meta_protocol::source::{
-    acl::TableIdentity,
+    acl::{CurrentAcl, TableIdentity},
     lance::binding::{current_key, Current, Name as Target},
 };
+
+pub(in crate::source) fn allowed_after_reuse(
+    acl: &CurrentAcl<'_>,
+    table: &TableIdentity,
+    principal: &str,
+    privileges: &[&str],
+) -> bool {
+    let Ok(grants) = acl.scope_privileges(principal, &table.tenant) else {
+        return false;
+    };
+    !privileges.is_empty()
+        && privileges.iter().all(|right| {
+            grants
+                .require(&table.catalog, Some(&table.schema), None, right)
+                .is_ok()
+        })
+}
+
+impl Selected<'_, '_> {
+    fn vacated(&mut self, table: &TableIdentity) -> io::Result<bool> {
+        let key = lance::binding::vacated_key(self.generation, table).map_err(err)?;
+        match self.source(key)? {
+            Some(SourceCell::LanceDeclaration(row)) if matches!(row.as_ref(), Slot::Vacated(name) if name.table == *table) => {
+                Ok(true)
+            }
+            None => Ok(false),
+            _ => Err(err("invalid or incomplete Lance name history")),
+        }
+    }
+
+    /// This is an additional restriction on grants bound only by name.
+    /// Do not replace the caller's exact ACL, policy or UUID checks.
+    pub(in crate::source) fn lance_scope(
+        &mut self,
+        acl: &CurrentAcl<'_>,
+        table: &TableIdentity,
+        principal: &str,
+        privileges: &[&str],
+    ) -> io::Result<bool> {
+        let reused = self.vacated(table)?;
+        Ok(!self.exhausted && (!reused || allowed_after_reuse(acl, table, principal, privileges)))
+    }
+}
 
 pub(in crate::source) fn bound(
     selected: &mut Selected<'_, '_>,
@@ -57,7 +100,6 @@ impl SelectedHead {
             head,
         } = self.current;
         let old = name.key(g).map_err(err)?;
-        let reverse = current_key(g, name.uuid).map_err(err)?;
         if applied <= self.revision.unwrap_or(published) || created > published || d.event_table() {
             return Err(conflict());
         }
@@ -85,6 +127,9 @@ impl SelectedHead {
                 cell.encode(applied).map_err(err)?,
             ))
         };
+        if !selected.vacated(&name.table)? {
+            changes.push(put(Slot::Vacated(Box::new(name.clone())))?);
+        }
         match action {
             Action::Rename {
                 version,
@@ -105,8 +150,8 @@ impl SelectedHead {
                 if selected.source(next.key(g).map_err(err)?)?.is_some()
                     || selected
                         .acl(AclIdentity::LanceProtectedRead(
-                            name.table,
-                            name.incarnation,
+                            name.table.clone(),
+                            name.incarnation.clone(),
                         ))?
                         .is_some()
                     || selected
@@ -157,8 +202,13 @@ impl SelectedHead {
             }
             _ => return Err(conflict()),
         }
-        if self.revision.is_some() && !matches!(action, Action::Rename { .. }) {
-            changes.push(Change::Delete(reverse));
+        if let Some(bound_at) = self.revision {
+            if !matches!(action, Action::Rename { .. }) {
+                changes.push(put(Slot::RetiredName {
+                    name: Box::new(name),
+                    bound_at,
+                })?);
+            }
         }
         if selected.exhausted {
             return Err(conflict());

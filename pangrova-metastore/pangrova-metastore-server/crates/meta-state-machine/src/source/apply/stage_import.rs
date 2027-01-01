@@ -177,6 +177,7 @@ fn current_scope(
         schema: None,
         name: Some(o.profile.clone()),
     }) || acl.require_insert(&o.principal, &o.table).is_err()
+        || !selected.lance_scope(&acl, &o.table, &o.principal, &["INSERT"])?
     {
         return Ok(None);
     }

@@ -66,12 +66,12 @@ final class MetaRealtimeMerge implements RealtimeMergeAuthority {
             if (generation != null || !original.preparation().equals(command)) throw refused();
             var selection = catalog.select(command.executionId(), command.principal(), original.selection(), call);
             var client = runtime.streamDefinitions().eventPublications().merges();
-            var held = client.read(call, selection.original());
-            if (!held.executionId().equals(selection.execution()) || !held.stage().stageSha256().equals(command.stageDigest())
+            var held = client.read(call, selection.original(), selection.execution(), Optional.empty());
+            if (!held.mergeStage().stageSha256().equals(command.stageDigest())
                     || held.head().hasMergedData() || held.head().getRows() != 0) throw refused();
             var tx = held.head().getTransaction();
             var path = tx.getObjectKey();
-            original.requireInput(held.stage(),
+            original.requireInput(held.mergeStage(),
                     MetaRealtimeEventPublication.exact(held.head(), tx,
                             "_transactions/" + path.substring(path.lastIndexOf('/') + 1)),
                     MetaRealtimeEventPublication.exact(held.head(), held.head().getManifest(),

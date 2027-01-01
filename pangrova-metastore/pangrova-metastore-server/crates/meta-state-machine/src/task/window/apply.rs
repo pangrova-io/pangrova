@@ -31,6 +31,87 @@ fn sum(a: u64, b: u64) -> io::Result<u64> {
         .ok_or_else(|| err("task window byte sum overflow"))
 }
 
+/// Window mutations and an unissued read withdrawal have identical occupancy
+/// and CAS rules. Only the enclosing authority publishes its own receipt.
+pub(crate) struct WindowWrite {
+    prepared: transition::Prepared,
+    root_value: Vec<u8>,
+    slot_value: Option<Vec<u8>>,
+    pub(crate) budget: ExecutionOwnerBudget,
+}
+
+impl WindowWrite {
+    pub(super) fn encode(
+        prepared: transition::Prepared,
+        revision: u64,
+        budget: ExecutionOwnerBudget,
+    ) -> io::Result<Option<Self>> {
+        let root_value = prepared.root_new.encode(revision).map_err(err)?;
+
+        let mut old_bytes = prepared
+            .root_old
+            .as_ref()
+            .map_or(Ok(0), |raw| byte_count(&prepared.root_key, raw))?;
+        let mut new_bytes = byte_count(&prepared.root_key, &root_value)?;
+        let slot_write = if let Some(transition::SlotWrite {
+            key,
+            old,
+            new: Some(new),
+        }) = &prepared.slot
+        {
+            let value = new.encode(revision).map_err(err)?;
+            if let Some(old) = old {
+                old_bytes = sum(old_bytes, byte_count(key, old)?)?;
+            }
+            new_bytes = sum(new_bytes, byte_count(key, &value)?)?;
+            Some(value)
+        } else {
+            None
+        };
+        let Some(next_budget) = budget
+            .apply_task_window_change(
+                old_bytes,
+                new_bytes,
+                prepared.windows_delta,
+                prepared.slots_delta,
+                prepared.credits_delta,
+                prepared.root_new.slots_reserved,
+            )
+            .map_err(err)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            prepared,
+            root_value,
+            slot_value: slot_write,
+            budget: next_budget,
+        }))
+    }
+
+    pub(crate) fn stage(self, batch: &mut AtomicBatch) -> io::Result<()> {
+        let prepared = self.prepared;
+        batch
+            .compare(
+                Family::State,
+                &prepared.root_key,
+                prepared.root_old.as_deref(),
+            )
+            .map_err(err)?;
+        if let Some(slot) = &prepared.slot {
+            batch
+                .compare(Family::State, &slot.key, slot.old.as_deref())
+                .map_err(err)?;
+            if let Some(value) = self.slot_value {
+                batch.put(Family::State, &slot.key, &value).map_err(err)?;
+            }
+        }
+        batch
+            .put(Family::State, &prepared.root_key, &self.root_value)
+            .map_err(err)
+    }
+}
+
 pub(crate) fn stage(
     view: &ReadView<'_>,
     g: u64,
@@ -187,41 +268,11 @@ pub(crate) fn stage(
     )? {
         return Ok(reject(reason));
     }
-    let root_value = prepared.root_new.encode(revision).map_err(err)?;
-
-    let mut old_bytes = prepared
-        .root_old
-        .as_ref()
-        .map_or(Ok(0), |raw| byte_count(&prepared.root_key, raw))?;
-    let mut new_bytes = byte_count(&prepared.root_key, &root_value)?;
-    let slot_write = if let Some(transition::SlotWrite {
-        key,
-        old,
-        new: Some(new),
-    }) = &prepared.slot
-    {
-        let value = new.encode(revision).map_err(err)?;
-        if let Some(old) = old {
-            old_bytes = sum(old_bytes, byte_count(key, old)?)?;
-        }
-        new_bytes = sum(new_bytes, byte_count(key, &value)?)?;
-        Some((key, value))
-    } else {
-        None
-    };
-    let Some(next_budget) = budget
-        .apply_task_window_change(
-            old_bytes,
-            new_bytes,
-            prepared.windows_delta,
-            prepared.slots_delta,
-            prepared.credits_delta,
-            prepared.root_new.slots_reserved,
-        )
-        .map_err(err)?
-    else {
+    let Some(write) = WindowWrite::encode(prepared, revision, budget)? else {
         return Ok(reject(TaskWindowRejection::Capacity));
     };
+    let next_budget = write.budget;
+    let prepared = &write.prepared;
     let receipt = TaskWindowReceipt {
         operation_id: op.clone(),
         intent_sha256: digest,
@@ -235,7 +286,7 @@ pub(crate) fn stage(
         released: prepared.root_new.released,
         credits_used: prepared.root_new.credits_used,
         slots_reserved: prepared.root_new.slots_reserved,
-        outcome: prepared.outcome,
+        outcome: prepared.outcome.clone(),
     };
     let receipt_value = OperationReceipt::TaskWindow(receipt.clone());
     let rb_key = state::receipt_budget_key(g, EXECUTION_OWNER_SCOPE).map_err(err)?;
@@ -262,27 +313,9 @@ pub(crate) fn stage(
         .compare(Family::State, &rb_key, Some(&rb_raw))
         .map_err(err)?;
     batch
-        .compare(
-            Family::State,
-            &prepared.root_key,
-            prepared.root_old.as_deref(),
-        )
-        .map_err(err)?;
-    batch
         .compare(Family::Auxiliary, &receipt_key, None)
         .map_err(err)?;
-
-    if let Some(slot) = &prepared.slot {
-        batch
-            .compare(Family::State, &slot.key, slot.old.as_deref())
-            .map_err(err)?;
-    }
-    batch
-        .put(Family::State, &prepared.root_key, &root_value)
-        .map_err(err)?;
-    if let Some((key, value)) = slot_write {
-        batch.put(Family::State, key, &value).map_err(err)?;
-    }
+    write.stage(batch)?;
     batch
         .put(
             Family::State,

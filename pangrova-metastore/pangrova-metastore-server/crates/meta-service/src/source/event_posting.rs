@@ -73,7 +73,8 @@ pub(super) async fn read(
     let resolve = request.resolve_authorization_revision != 0;
     let step = !request.original_event_step.is_empty();
     let history = resolve && step;
-    let retained = matches!(request.original_event_step.as_slice(), [0, 0, 4 | 7, ..]);
+    let retained = request.original_event_step.starts_with(&[0, 0, 4])
+        || request.original_event_step.starts_with(&[0, 0, 7]);
     if resolve && !request.table_id.is_empty()
         || (resolve || step) && (!request.membership.is_empty()
         || !request.manifest_sha256.is_empty() || request.claim.is_some()) {

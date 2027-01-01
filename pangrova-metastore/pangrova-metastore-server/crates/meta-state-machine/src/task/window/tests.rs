@@ -389,6 +389,134 @@ fn sparse_slot_preserves_lease_expiry_and_requires_drain_before_quota_release() 
 }
 
 #[test]
+fn retired_read_withdrawal_requires_a_single_never_dispatched_attempt() {
+    use meta_protocol::execution::owner::ExecutionOwnerBudget;
+    use meta_protocol::task::window::TaskWindowState;
+
+    fn budget() -> ExecutionOwnerBudget {
+        ExecutionOwnerBudget {
+            max_journal_records: 8,
+            max_journal_bytes: 262144,
+            max_journal_event_bytes: 1048576,
+            journal_records: 0,
+            journal_bytes: 0,
+            journal_reserved_bytes: 0,
+            max_task_windows: 8,
+            max_task_window_slots: 8,
+            max_task_window_credits: 8,
+            task_windows: 1,
+            task_window_slots: 1,
+            task_window_credits: 1,
+            released_task_records: 0,
+            table_terms: 0,
+            max_anchors: 8,
+            max_protections: 16,
+            max_windows: 32,
+            max_windows_per_execution: 4,
+            max_bytes: 1024 * 1024,
+            max_lease_millis: 10000,
+            anchors: 1,
+            protections: 1,
+            windows: 0,
+            bytes: 4096,
+        }
+    }
+
+    for suffix in ["empty", "reserved", "racing", "multiple", "external"] {
+        with_db(&format!("retire-{suffix}"), |db, limits| {
+            let (mut id, mut original) = execution();
+            original.query_tenant = Some("tenant".into());
+            id.window_id = b"table-free-output/v1".to_vec();
+            let owner = TaskWindowOwnerFence::from_anchor(&original).unwrap();
+            let open = Action::Open {
+                owner_fence: owner.clone(),
+                scope_fence: TaskWindowScopeFence::from_route(&route()).unwrap(),
+                reserved_credits: 1,
+                slot_count: 1,
+                expected_slots: 1,
+                plan_roster_sha256: [1; 32],
+                participant_set_sha256: [2; 32],
+                roster_manifest: ImmutableObjectRef {
+                    provider: ObjectProvider::S3,
+                    scope_sha256: [4; 32],
+                    object_key: "a/roster".into(),
+                    version_id: "v1".into(),
+                    size_bytes: 64,
+                    content_sha256: [1; 32],
+                },
+                expires_at: instant(20),
+            };
+            advance_window(db, limits, &id, 10, 10, &original, open.clone()).unwrap();
+            let withdraw = |anchor: &AnchorState, at| {
+                super::withdraw_unissued_read(
+                    &db.read_view().unwrap(), 1, at, crate::CommittedCapacity::protocol_defaults(),
+                    budget(), anchor, &route(), at + 1,
+                ).unwrap()
+            };
+            let mut foreign = original.clone();
+            foreign.anchor.fencing_token += 1;
+            assert!(withdraw(&foreign, 10).is_none());
+            if suffix == "multiple" {
+                let mut second = id.clone();
+                second.window_id = b"iceberg-read-output/v1".to_vec();
+                advance_window(db, limits, &second, 11, 11, &original, open).unwrap();
+                assert!(withdraw(&original, 11).is_none());
+                return;
+            }
+            if suffix != "empty" {
+                let reserve = Action::Reserve {
+                    owner_fence: owner.clone(),
+                    slot_index: 0,
+                    attempt_id: [3; 16],
+                    task_id: "task-0".into(),
+                    sink: if suffix == "external" {
+                        TaskWindowSinkContract::ExternalWrites
+                    } else {
+                        TaskWindowSinkContract::PureIdempotent
+                    },
+                    roster_entry_sha256: [3; 32],
+                    credit_cost: 1,
+                };
+                advance_window(db, limits, &id, 11, 11, &original, reserve).unwrap();
+            }
+            if suffix == "external" {
+                assert!(withdraw(&original, 11).is_none());
+                return;
+            }
+            let plan = withdraw(&original, 11).unwrap();
+            assert_eq!(plan.budget.task_window_credits, 0);
+            assert_eq!(plan.budget.task_window_slots, 0);
+            assert_eq!(plan.budget.task_windows, 0);
+            assert_eq!(plan.budget.released_task_records, if suffix == "empty" { 1 } else { 2 });
+            let mut batch = AtomicBatch::new(limits);
+            plan.stage(&mut batch).unwrap();
+            if suffix == "racing" {
+                let dispatch = Action::Dispatch {
+                    owner_fence: owner,
+                    slot_index: 0,
+                    attempt_number: 1,
+                    attempt_id: [3; 16],
+                    worker: None,
+                    worker_incarnation_sha256: [2; 32],
+                    task_id: "task-0".into(),
+                    plan_roster_sha256: [1; 32],
+                    request_checksum: [7; 32],
+                };
+                advance_window(db, limits, &id, 12, 12, &original, dispatch).unwrap();
+                assert_eq!(db.commit(batch).unwrap(), CommitOutcome::CompareFailed);
+                assert!(withdraw(&original, 12).is_none());
+                return;
+            }
+            assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+            let window = super::read_window(&db.read_view().unwrap(), 1, &id, 12, 8, 65536).unwrap().unwrap();
+            assert_eq!(window.root.state, TaskWindowState::Cancelled);
+            assert!(window.root.released);
+            assert!(withdraw(&original, 12).is_none());
+        });
+    }
+}
+
+#[test]
 fn compaction_takeover_only_settles_its_original_dispatched_slot() {
     with_db("compaction", |db, limits| {
         let id = meta_protocol::source::compaction::PageId {

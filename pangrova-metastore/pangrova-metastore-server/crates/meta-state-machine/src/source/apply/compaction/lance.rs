@@ -183,6 +183,9 @@ pub(super) fn authorize(
     }
     let roles = load_acl(s, &q.tenant, &q.principal)?.ok_or(PlanError::Denied)?;
     let refs = roles.refs();
+    if !s.lance_scope(&roles.view(&refs), &src.table, &q.principal, &["SELECT","ALTER"])? {
+        return Err(PlanError::Denied);
+    }
     roles
         .view(&refs)
         .require_scope_privilege(

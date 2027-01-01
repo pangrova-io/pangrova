@@ -241,26 +241,29 @@ pub(super) fn history(
     let Some(mut held) = inventory(selected, &request.selection, false)? else {
         return Ok(None);
     };
-    // Verify the committed digest in template order before sorting for the read API.
-    held.stages.sort_unstable_by_key(|t| t.stage);
-    if held.stages.windows(2).any(|w| w[0].stage == w[1].stage) {
+    let Some(range) = page_range(&mut held.stages, page) else {
         return Ok(None);
-    }
-    let start = match page.after {
-        None => 0,
-        Some(after) => match held.stages.binary_search_by_key(&after, |t| t.stage) {
-            Ok(i) => i + 1,
-            Err(_) => return Ok(None),
-        },
     };
-    let end = (start + usize::from(page.limit)).min(held.stages.len());
-    let mut frame = merge::stage_page_frame(end - start, end < held.stages.len()).map_err(err)?;
-    for terminal in &held.stages[start..end] {
+    let mut frame = merge::stage_page_frame(range.len(), range.end < held.stages.len()).map_err(err)?;
+    for terminal in &held.stages[range] {
         if !append_original(selected, &held, terminal, &mut frame)? {
             return Ok(None);
         }
     }
     Ok(Some((held.base, frame)))
+}
+
+// Verify the committed digest in template order before sorting for the read API.
+fn page_range(stages: &mut [Terminal], page: &merge::StagePage) -> Option<std::ops::Range<usize>> {
+    stages.sort_unstable_by_key(|t| t.stage);
+    if !(1..=1024).contains(&page.limit) || stages.windows(2).any(|w| w[0].stage == w[1].stage) {
+        return None;
+    }
+    let start = match page.after {
+        None => 0,
+        Some(after) => stages.binary_search_by_key(&after, |t| t.stage).ok()? + 1,
+    };
+    Some(start..(start + usize::from(page.limit)).min(stages.len()))
 }
 
 impl table::LogicalRow for merge::Record {
@@ -316,4 +319,36 @@ pub(super) fn plan(
         ));
     }
     Ok((changes, next.entered()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Terminal, merge::StagePage, page_range};
+
+    #[test]
+    fn history_pages_require_a_unique_member_of_the_original_commit_as_cursor() {
+        let stage = |n: u8| Terminal {
+            template: [n; 32],
+            stage: [n; 32],
+            request: [3; 32],
+            shard: [4; 16],
+            version: 1,
+            epoch: 1,
+            inserted: 1,
+            rows: 1,
+        };
+        let mut stages = [stage(7), stage(2), stage(4)];
+        let mut page = StagePage { after: None, limit: 2 };
+        assert_eq!(page_range(&mut stages, &page), Some(0..2));
+        assert_eq!(stages[0].stage, [2; 32]);
+        page.after = Some([4; 32]);
+        assert_eq!(page_range(&mut stages, &page), Some(2..3));
+        page.after = Some([7; 32]);
+        assert_eq!(page_range(&mut stages, &page), Some(3..3));
+        page.after = Some([5; 32]);
+        assert_eq!(page_range(&mut stages, &page), None);
+        page.after = None;
+        stages[2].stage = [2; 32];
+        assert_eq!(page_range(&mut stages, &page), None);
+    }
 }

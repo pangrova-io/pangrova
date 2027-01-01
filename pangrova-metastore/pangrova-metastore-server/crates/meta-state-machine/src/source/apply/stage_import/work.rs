@@ -623,6 +623,7 @@ pub(super) fn capture(
         .view(&refs)
         .require_insert(&c.principal, &c.target.table)
         .is_err()
+        || !selected.lance_scope(&owned.view(&refs), &c.target.table, &c.principal, &["INSERT"])?
     {
         return Ok(None);
     }

@@ -61,7 +61,8 @@ impl Selected<'_, '_> {
         let Some(acl) = load_acl(self, &subject.tenant, &subject.principal)? else {
             return Ok(false);
         };
-        if acl.view(&acl.refs()).require_insert(&subject.principal, &target.table).is_err() {
+        if acl.view(&acl.refs()).require_insert(&subject.principal, &target.table).is_err()
+            || !self.lance_scope(&acl.view(&acl.refs()), &target.table, &subject.principal, &["INSERT"])? {
             return Ok(false);
         }
         let key = catalog::catalog_current_key(self.generation, &target.table.catalog).map_err(err)?;

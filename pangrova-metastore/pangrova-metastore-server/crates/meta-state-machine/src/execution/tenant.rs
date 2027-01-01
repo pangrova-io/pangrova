@@ -18,10 +18,21 @@ use std::io;
 pub(super) enum SlotChange {
     Unchanged,
     Reserve { key: Vec<u8>, value: Vec<u8> },
-    Release { key: Vec<u8>, value: Vec<u8> },
+    Release {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        withdrawal: Option<Box<crate::task::window::WindowWrite>>,
+    },
 }
 
 impl SlotChange {
+    pub(super) fn window_budget(&self, original: ExecutionOwnerBudget) -> ExecutionOwnerBudget {
+        match self {
+            Self::Release { withdrawal: Some(write), .. } => write.budget,
+            _ => original,
+        }
+    }
+
     pub(super) fn occupancy(&self) -> io::Result<(u64, u64)> {
         let bytes = |k: &[u8], v: &[u8]| {
             k.len()
@@ -32,7 +43,7 @@ impl SlotChange {
         match self {
             Self::Unchanged => Ok((0, 0)),
             Self::Reserve { key, value } => Ok((0, bytes(key, value)?)),
-            Self::Release { key, value } => Ok((bytes(key, value)?, 0)),
+            Self::Release { key, value, .. } => Ok((bytes(key, value)?, 0)),
         }
     }
 
@@ -43,7 +54,10 @@ impl SlotChange {
                 batch.compare(Family::Auxiliary, &key, None).map_err(err)?;
                 batch.put(Family::Auxiliary, &key, &value).map_err(err)
             }
-            Self::Release { key, value } => {
+            Self::Release { key, value, withdrawal } => {
+                if let Some(write) = withdrawal {
+                    write.stage(batch)?;
+                }
                 batch
                     .compare(Family::Auxiliary, &key, Some(&value))
                     .map_err(err)?;
@@ -88,6 +102,7 @@ impl SelectedSlots<'_, '_> {
     pub(super) fn plan(
         &self,
         action: &ExecutionAction,
+        route: &meta_protocol::command::MetaScopeRoute,
         before: Option<&AnchorState>,
         after: &AnchorState,
         revision: u64,
@@ -190,9 +205,23 @@ impl SelectedSlots<'_, '_> {
                         });
                     }
                 }
-                if !self.execution_eligible(id, original, Some(batch))? {
+                if !self.retirement_gates(id, original, Some(batch))? {
                     return Ok(Err(Reject::Protected));
                 }
+                let withdrawal = if self.windows_drained(id, original)? {
+                    None
+                } else if let (ExecutionAction::RecoverCoordinatorWork { .. }, Some(prior)) = (action, before) {
+                    // Do not stage this write until the retired process and its exact
+                    // reservation receipt have passed the normal owner checks.
+                    let Some(write) = crate::task::window::withdraw_unissued_read(
+                        self.view, g, self.previous.index, self.capacity, self.budget, prior, route, revision,
+                    )? else {
+                        return Ok(Err(Reject::Protected));
+                    };
+                    Some(Box::new(write))
+                } else {
+                    return Ok(Err(Reject::Protected));
+                };
                 if matches!(action, ExecutionAction::ReplaceExpired { .. }) {
                     return Ok(Ok(SlotChange::Unchanged));
                 }
@@ -204,13 +233,13 @@ impl SelectedSlots<'_, '_> {
                     if child != current {
                         return Err(err("retiring child does not own its parent link"));
                     }
-                    return Ok(Ok(SlotChange::Release { key, value }));
+                    return Ok(Ok(SlotChange::Release { key, value, withdrawal: None }));
                 }
                 let Some(slot) = before.and_then(QuerySlot::for_anchor) else {
                     return Ok(Ok(SlotChange::Unchanged));
                 };
                 let (key, value) = self.selected_slot(&slot)?;
-                Ok(Ok(SlotChange::Release { key, value }))
+                Ok(Ok(SlotChange::Release { key, value, withdrawal }))
             }
             _ => Ok(Ok(SlotChange::Unchanged)),
         }
@@ -339,6 +368,15 @@ impl SelectedSlots<'_, '_> {
         &self,
         id: &str,
         original: Option<&AnchorState>,
+        batch: Option<&mut AtomicBatch>,
+    ) -> io::Result<bool> {
+        Ok(self.retirement_gates(id, original, batch)? && self.windows_drained(id, original)?)
+    }
+
+    fn retirement_gates(
+        &self,
+        id: &str,
+        original: Option<&AnchorState>,
         mut batch: Option<&mut AtomicBatch>,
     ) -> io::Result<bool> {
         if !self.no_quality_child(id, batch.as_deref_mut())? {
@@ -355,16 +393,17 @@ impl SelectedSlots<'_, '_> {
         {
             return Ok(false);
         }
-        if !crate::source::journal::permits_retirement(
+        crate::source::journal::permits_retirement(
             self.view,
             self.generation,
             self.previous,
             id,
             self.budget.max_journal_event_bytes,
             batch,
-        )? {
-            return Ok(false);
-        }
+        )
+    }
+
+    fn windows_drained(&self, id: &str, original: Option<&AnchorState>) -> io::Result<bool> {
         crate::task::window::execution_windows(
             self.view,
             self.generation,

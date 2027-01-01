@@ -160,6 +160,7 @@ pub(in crate::source) fn current(
     let view = acl.view(&refs);
     if view.require_active(&plan.principal, &name.tenant).is_err()
         || view.require_insert(&plan.principal, name).is_err()
+        || !selected.lance_scope(&view, name, &plan.principal, &["INSERT"])?
         || !read::semantic::visible_catalog(selected, &name.tenant, &name.catalog)?
     {
         return Ok(false);

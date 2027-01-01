@@ -95,6 +95,9 @@ impl SourceSnapshotContext<'_, '_> {
         let SourceRelativeValue::Source(SourceCell::LanceDeclaration(row)) = reverse.value else {
             return Err(err("foreign Lance name reverse"));
         };
+        if matches!(row.as_ref(), Slot::RetiredName { .. }) {
+            return Ok(None);
+        }
         let Slot::Bound(current) = *row else {
             return Err(err("invalid reverse Lance slot"));
         };
@@ -120,8 +123,80 @@ impl SourceSnapshotContext<'_, '_> {
         self.source(source::source_head_key(self.generation, src).map_err(err)?)
     }
 
+    fn require_vacated(
+        &mut self,
+        name: &meta_protocol::source::acl::TableIdentity,
+        before: u64,
+    ) -> io::Result<()> {
+        let key = binding::vacated_key(self.generation, name).map_err(err)?;
+        let Some(row) = self.optional_record(key)? else {
+            return Err(err("missing vacated Lance name"));
+        };
+        if row.revision > before
+            || !matches!(row.value,
+            SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot))
+                if matches!(slot.as_ref(),Slot::Vacated(v) if v.table == *name))
+        {
+            return Err(err("vacated Lance name differs from its original scope"));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_lance_declaration(&mut self, slot: &Slot, revision: u64) -> io::Result<()> {
         let d = match slot {
+            Slot::Vacated(name) => {
+                let (at, slot) = self.lance_slot(name.uuid)?;
+                let d = match slot.as_ref() {
+                    Slot::Document(d) if at < revision => {
+                        let Some(_) = self.current_binding(&d.source)? else {
+                            return Err(err("vacated Lance source was never moved"));
+                        };
+                        d
+                    }
+                    Slot::RetiredPublished {
+                        original, created, ..
+                    }
+                    | Slot::RetiredEmpty { original, created }
+                        if *created < revision && revision <= at =>
+                    {
+                        original
+                    }
+                    _ => return Err(err("vacated Lance name has no original owner")),
+                };
+                if name.table.schema != d.source.table.schema
+                    || name.table.tenant != d.source.table.tenant
+                    || name.table.catalog != d.source.table.catalog
+                    || name.incarnation != d.source.deployment_incarnation
+                {
+                    return Err(err("vacated Lance name crossed ownership"));
+                }
+                return Ok(());
+            }
+            Slot::RetiredName { name, bound_at } => {
+                self.require_vacated(&name.table, revision)?;
+                let (dropped, slot) = self.lance_slot(name.uuid)?;
+                let (original, created) = match *slot {
+                    Slot::RetiredEmpty { original, created }
+                    | Slot::RetiredPublished {
+                        original, created, ..
+                    } => (original, created),
+                    _ => return Err(err("retired Lance name without immutable retirement")),
+                };
+                let src = original.source;
+                if dropped != revision
+                    || *bound_at >= dropped
+                    || *bound_at <= created
+                    || name.table.tenant != src.table.tenant
+                    || name.table.catalog != src.table.catalog
+                    || name.table.schema != src.table.schema
+                    || name.incarnation != src.deployment_incarnation
+                {
+                    return Err(err(
+                        "retired Lance name does not belong to its original table",
+                    ));
+                }
+                return Ok(());
+            }
             Slot::Name(name) => {
                 let key = binding::current_key(self.generation, name.uuid).map_err(err)?;
                 let Some(reverse) = self.optional_record(key)? else {
@@ -136,6 +211,7 @@ impl SourceSnapshotContext<'_, '_> {
                 return Ok(());
             }
             Slot::Bound(current) => {
+                self.require_vacated(&current.head.source.table, revision)?;
                 let (created, declaration) = self.lance_slot(current.name.uuid)?;
                 if !matches!(declaration.as_ref(),Slot::Document(d)
                         if !d.event_table() && d.source == current.head.source && d.schema_sha256 == current.head.schema_sha256
@@ -241,14 +317,31 @@ impl SourceSnapshotContext<'_, '_> {
                     }
                 }
                 self.catalog_revision(s)?;
-                let name = source::source_head_key(self.generation, s).map_err(err)?;
+                self.require_vacated(&s.table, revision)?;
+                let key = binding::current_key(self.generation, s.table_uuid().map_err(err)?)
+                    .map_err(err)?;
+                let name = match self.optional_record(key)? {
+                    None => source::source_head_key(self.generation, s).map_err(err)?,
+                    Some(row) => {
+                        let SourceRelativeValue::Source(SourceCell::LanceDeclaration(reverse)) =
+                            row.value
+                        else {
+                            return Err(err("foreign retired Lance binding"));
+                        };
+                        let Slot::RetiredName { name, .. } = *reverse else {
+                            return Err(err("retired Lance table retains a live binding"));
+                        };
+                        if row.revision != revision {
+                            return Err(err("different retirement revisions"));
+                        }
+                        name.key(self.generation).map_err(err)?
+                    }
+                };
                 if let Some(row) = self.optional_record(name)? {
                     let SourceRelativeValue::Source(cell) = row.value else {
                         return Err(err("foreign replacement for retired Lance name"));
                     };
-                    // The birth name may already have been reused between a move
-                    // and DROP; only identity reuse is forbidden in that case.
-                    if row.revision <= *created
+                    if row.revision <= revision
                         || cell.lance_identity().is_some_and(|new| {
                             new.table_id == s.table_id || new.dataset_uri == s.dataset_uri
                         })
@@ -311,7 +404,11 @@ impl SourceSnapshotContext<'_, '_> {
                 return Ok(());
             }
             Slot::Document(d) => d,
-            Slot::Physical(_) | Slot::Name(_) | Slot::Bound(_) => {
+            Slot::Physical(_)
+            | Slot::Name(_)
+            | Slot::Bound(_)
+            | Slot::Vacated(_)
+            | Slot::RetiredName { .. } => {
                 return Err(err("foreign original Blob coverage declaration"))
             }
         };

@@ -108,7 +108,10 @@ pub fn declaration_key(g: u64, id: [u8; 16]) -> Result<Vec<u8>, CodecError> {
 pub enum Slot {
     Document(Declaration),
     Name(Box<binding::Name>),
+    Vacated(Box<binding::Name>),
     Bound(Box<binding::Current>),
+    /// Exact logical name at retirement, independent of the original birth name.
+    RetiredName { name: Box<binding::Name>, bound_at: u64 },
     Physical(SourceIdentity),
     /// Historical proof only. Live readers and writers require Document and the current name.
     RetiredEmpty { original: Declaration, created: u64 },
@@ -127,6 +130,8 @@ impl Slot {
                 declaration_key(g, d.source.table_uuid()?)
             }
             Self::Name(v) => v.key(g),
+            Self::Vacated(v) => binding::vacated_key(g, &v.table),
+            Self::RetiredName { name, .. } => binding::current_key(g, name.uuid),
             Self::Bound(v) => binding::current_key(g, v.head.source.table_uuid()?),
             Self::Physical(s) => {
                 let mut key = generation_prefix(g)?;
@@ -146,6 +151,16 @@ impl Slot {
             Self::Name(v) => {
                 p.push(5);
                 v.append(p)
+            }
+            Self::Vacated(v) => {
+                p.push(8);
+                v.append(p)
+            }
+            Self::RetiredName { name, bound_at } => {
+                revision(*bound_at)?;
+                p.push(7);
+                p.extend(bound_at.to_be_bytes());
+                name.append(p)
             }
             Self::Bound(v) => {
                 p.push(6);
@@ -185,6 +200,11 @@ impl Slot {
         match r.u8()? {
             1 => Ok(Self::Document(Declaration::read(r)?)),
             2 => Ok(Self::Physical(SourceIdentity::read(r)?)),
+            8 => Ok(Self::Vacated(Box::new(binding::Name::read(r)?))),
+            7 => Ok(Self::RetiredName {
+                bound_at: r.u64()?,
+                name: Box::new(binding::Name::read(r)?),
+            }),
             5 => Ok(Self::Name(Box::new(binding::Name::read(r)?))),
             6 => Ok(Self::Bound(Box::new(binding::Current::read(r)?))),
             4 => Ok(Self::RetiredPublished {
@@ -553,6 +573,13 @@ mod tests {
             uuid: d.source.table_uuid().unwrap(),
         };
         let old = name.key(1).unwrap();
+        let vacant = Slot::Vacated(Box::new(name.clone()));
+        assert_ne!(vacant.key(1).unwrap(), old);
+        let mut reused = name.clone();
+        reused.uuid = [9; 16];
+        assert_eq!(vacant.key(1), Slot::Vacated(Box::new(reused.clone())).key(1));
+        reused.table.tenant = "other".into();
+        assert_ne!(vacant.key(1), Slot::Vacated(Box::new(reused)).key(1));
         name.table.table = "new_name".into();
         let mut current = binding::Current { name, published: 7, head: d.initial() };
         let new = current.name.key(1).unwrap();
@@ -561,6 +588,7 @@ mod tests {
         assert_ne!(new, reverse);
         assert_ne!(Slot::Document(d.clone()).key(1).unwrap(), reverse);
         for slot in [
+            vacant,
             Slot::Name(Box::new(current.name.clone())),
             Slot::Bound(Box::new(current.clone())),
         ] {

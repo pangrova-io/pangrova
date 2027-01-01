@@ -88,6 +88,7 @@ pub(super) fn untransformed(
             )
             .is_err()
         || need_insert && acl.require_insert(principal, t).is_err()
+        || !selected.lance_scope(&acl, t, principal, if need_insert { &["SELECT","INSERT"] } else { &["SELECT"] })?
         || owned.grants.iter().flat_map(|r| &r.grants).any(|grant| {
             grant.column.as_deref().is_some_and(|c| c != "*")
                 && [&grant.catalog, &grant.schema, &grant.table]

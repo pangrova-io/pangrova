@@ -19,7 +19,7 @@ pub(in crate::source) fn select(s:&mut Selected<'_, '_>,t:&protected_task::Selec
         || p.original_is_blob!=(t.mode==2){return Ok(None);}
     let Some(a)=load_acl(s,&table.tenant,principal)? else{return Ok(None);};
     let refs=a.refs();let acl=a.view(&refs);let id=src.table_uuid().map_err(err)?;
-    if acl.require_active(principal,&table.tenant).is_err()
+    if !s.lance_scope(&acl, table,principal,&["SELECT"])? || acl.require_active(principal,&table.tenant).is_err()
         || !read::semantic::visible_catalog(s,&table.tenant,&table.catalog)?
         || acl.require_scope_privilege(principal,&table.tenant,&table.catalog,Some(&table.schema),Some(&table.table),"SELECT").is_err()
         || a.grants.iter().flat_map(|r|&r.grants).any(|g| g.column.as_deref().is_some_and(|c|c!="*")

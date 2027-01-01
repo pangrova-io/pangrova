@@ -314,6 +314,30 @@ mod tests {
                 digest: [0x38; 32],
             },
         };
+        let mut rename = Rename {
+            target: drop.clone(),
+            head: None,
+            destination: TableIdentity { table: "new_name".into(), ..drop.table.clone() },
+        };
+        let rename_id = rename.operation_id().unwrap();
+        assert_eq!(meta_common::hex::encode_lower(&rename_id),
+            "cab0ec75b82295fb7caed60a83bd3bea96302361d7357bfd950924d388b36828");
+        assert_eq!(hex(&rename.statement_sha256().unwrap()),
+            "be7ce55aaeb1bdc21cb8ff3d838ce59607ad1f2403ae487d4cc2579379b6db4f");
+        rename.head = Some(published.head.clone());
+        assert_eq!(rename.operation_id().unwrap(), rename_id);
+        assert_eq!(hex(&rename.statement_sha256().unwrap()),
+            "a03b0ba6ac50a94929ec527afb745033c60ea3368ecab5e1274ce534342418c2");
+        let mut payload = Vec::new();
+        rename.append(&mut payload).unwrap();
+        let mut reader = Cursor::new(&payload);
+        assert_eq!(Rename::read(&mut reader).unwrap(), rename);
+        reader.finish().unwrap();
+        rename.destination.tenant = "other".into();
+        assert!(rename.statement_sha256().is_err());
+        rename.destination = drop.table.clone();
+        assert!(rename.statement_sha256().is_err());
+
         let published_id = published.operation_id().unwrap();
         let digest = published.statement_sha256().unwrap();
         assert_eq!(meta_common::hex::encode_lower(&published_id),

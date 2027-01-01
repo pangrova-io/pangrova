@@ -6,10 +6,12 @@ mod apply;
 mod attempt;
 mod custody;
 mod quality;
+mod retirement;
 mod selection;
 mod transition;
 
-pub(crate) use apply::stage;
+pub(crate) use apply::{stage, WindowWrite};
+pub(crate) use retirement::withdraw_unissued_read;
 pub use selection::{compaction_successor, read_window};
 pub(crate) use selection::{execution_drained, execution_unissued, execution_windows};
 

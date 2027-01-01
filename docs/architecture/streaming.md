@@ -382,6 +382,13 @@ reading the original committed interval. A changed authorization revision,
 stream epoch, checkpoint, target or definition prevents disclosure. Offset
 progress alone cannot establish an event batch.
 
+For a multi-fragment commit, each history page verifies the complete
+publication digest in template order. The read cursor names a stage digest
+from that commit. Results follow ascending stage digest order, excluding the
+cursor. A missing cursor member or duplicate stage digest fails the read.
+The merge command checks the full original commit even when a read returned
+just one fragment.
+
 A retained Dataset compiles against the Lance declaration at its pinned
 version. A new enrollment selects the current initialized v2 or merged v3
 head. A v3 selection requires the adopted merge receipt and its exact data,

@@ -114,6 +114,7 @@ pub fn qualify_source_transport(
             .view(&refs)
             .require_insert(principal, &source.table)
             .is_err()
+            || !s.lance_scope(&acl.view(&refs), &source.table, principal, &["INSERT"])?
         {
             no!()
         }
@@ -1156,6 +1157,7 @@ pub fn prepare_original_task_selection(
     if current_acl
         .require_insert(&sec.principal, &source.table)
         .is_err()
+        || !selected.lance_scope(&current_acl, &source.table, &sec.principal, &["INSERT"])?
     {
         no!()
     }

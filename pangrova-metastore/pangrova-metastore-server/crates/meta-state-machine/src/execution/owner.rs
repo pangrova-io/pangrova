@@ -914,6 +914,7 @@ pub(crate) fn stage(
     }
     let charge = match slots.plan(
         &intent.action,
+        &cmd.route,
         anchor.as_ref().map(|(_, a)| a),
         &plan.anchor,
         revision,
@@ -994,7 +995,7 @@ pub(crate) fn stage(
     new = sum(new, new_slot)?;
     old = sum(old, expiry.old_bytes()?)?;
     new = sum(new, expiry.new_bytes()?)?;
-    let Some(next_budget) = budget
+    let Some(next_budget) = charge.window_budget(budget)
         .replace_occupancy(old, new, anchor.is_none(), protection.is_none())
         .map_err(err)?
     else {

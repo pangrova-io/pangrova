@@ -17,7 +17,7 @@ pub(in crate::source) fn full_select(s:&mut Selected<'_, '_>, principal:&str, re
         || !read::semantic::visible_catalog(s,&table.tenant,&table.catalog)? {return Ok(false);}
     let Some(acl)=load_acl(s,&table.tenant,principal)? else{return Ok(false);};
     let refs=acl.refs();
-    if acl.view(&refs).require_scope_privilege(principal,&table.tenant,&table.catalog,Some(&table.schema),
+    if !s.lance_scope(&acl.view(&refs), table, principal, &["SELECT"])? || acl.view(&refs).require_scope_privilege(principal,&table.tenant,&table.catalog,Some(&table.schema),
                 Some(&table.table),"SELECT").is_err() || acl.grants.iter().flat_map(|role|&role.grants).any(|grant|
             grant.column.as_deref().is_some_and(|col|col!="*") && [&grant.catalog,&grant.schema,&grant.table].into_iter()
                 .zip([&table.catalog,&table.schema,&table.table]).all(|(scope,name)|scope.as_ref().is_none_or(|v|v=="*"||v==name))) {return Ok(false);}

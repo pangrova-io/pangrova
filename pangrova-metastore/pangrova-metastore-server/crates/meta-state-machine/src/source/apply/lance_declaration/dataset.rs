@@ -43,7 +43,7 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
     let Some(owned) = load_acl(s, &table.tenant, principal)? else { return Ok(None); };
     let refs = owned.refs(); let acl = owned.view(&refs);
     let Ok(grants) = acl.scope_privileges(principal, &table.tenant) else { return Ok(None); };
-    if grants.require(&held.key.catalog,Some(&held.key.schema),Some(&held.key.dataset),"ALTER").is_err()
+    if !s.lance_scope(&acl, table, principal, &["SELECT"])? || grants.require(&held.key.catalog,Some(&held.key.schema),Some(&held.key.dataset),"ALTER").is_err()
         || grants.require(&table.catalog,Some(&table.schema),Some(&table.table),"SELECT").is_err()
         || owned.grants.iter().flat_map(|r| &r.grants).any(|g| {
               g.column.as_deref().is_some_and(|v| v != "*") && [&g.catalog,&g.schema,&g.table]

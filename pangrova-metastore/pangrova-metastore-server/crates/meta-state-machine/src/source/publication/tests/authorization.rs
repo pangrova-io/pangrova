@@ -207,3 +207,25 @@ fn actual_original_current_role_tenant_dependency_and_owner_negatives() {
     let bytes = cell.encode(11).unwrap();
     assert_eq!(AclCell::decode(&bytes).unwrap().1, cell);
 }
+
+#[test]
+fn vacated_lance_name_does_not_regrant_access_to_a_new_physical_table() {
+    use crate::source::apply::lance_namespace::binding::allowed_after_reuse;
+    let mut permissions = OriginalSecurity::new();
+    let t = table();
+    for right in ["SELECT", "INSERT", "ALTER"] {
+        permissions.writer_grants.grants[0] = grant(2, right, Some(1), "grant-owner");
+        {
+            let roles = [&permissions.writer_grants];
+            let acl = permissions.writer_acl(&roles);
+            assert!(acl.require_scope_privilege("writer", &t.tenant, &t.catalog, Some(&t.schema),
+                Some(&t.table), right).is_ok());
+            assert!(!allowed_after_reuse(&acl, &t, "writer", &[right]));
+        }
+        permissions.writer_grants.grants[0].table = Some("*".into());
+        let roles = [&permissions.writer_grants];
+        let acl = permissions.writer_acl(&roles);
+        assert!(allowed_after_reuse(&acl, &t, "writer", &[right]));
+        assert!(!allowed_after_reuse(&acl, &t, "writer", &["SELECT", "INSERT"]));
+    }
+}

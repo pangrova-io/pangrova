@@ -180,7 +180,8 @@ pub fn read_lance_blob_acceptance(
     {
         return Ok(None);
     }
-    if acl.require_scope_privilege(
+    if !selected.lance_scope(&acl, &q.table, &q.principal, &["SELECT"])?
+        || acl.require_scope_privilege(
         &q.principal,
         &q.table.tenant,
         &q.table.catalog,
@@ -425,6 +426,15 @@ pub(in crate::source::apply) fn read_selected(
     {
         return Ok(None);
     }
+    let needed: &[&str] = if q.maintenance.is_some() || q.compaction_candidate
+        || q.official_btree.is_some() || q.custody_counts || q.blob_audit.is_some() {
+        &["SELECT","ALTER"]
+    } else if q.dataset.is_some() || q.protected.is_some() || q.scalar.is_some() {
+        &["SELECT"]
+    } else if q.original.is_some() {
+        &["SELECT","INSERT"]
+    } else { &["INSERT"] };
+    if !selected.lance_scope(&acl, &q.table, &q.principal, needed)? {return Ok(None);}
     let valid_through = if let Some(claim) = q.maintenance.as_ref() {
         if q.by_name() || q.original.is_some() || q.dataset.is_some() || ["SELECT", "ALTER"].iter().any(|privilege| {
             acl.require_scope_privilege(

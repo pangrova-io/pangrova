@@ -11,6 +11,16 @@ pub fn current_key(generation: u64, uuid: [u8; 16]) -> Result<Vec<u8>, CodecErro
     Ok(key)
 }
 
+/// A grant on a spelling has no physical incarnation. Keep the first
+/// departure even through DROP SCHEMA, subsequent reuses or moves back.
+pub fn vacated_key(generation: u64, table: &TableIdentity) -> Result<Vec<u8>, CodecError> {
+    let mut key = generation_prefix(generation)?;
+    key.extend([TAG, 3]);
+    framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+    table.append(&mut key)?;
+    Ok(key)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Name {
     pub table: TableIdentity,

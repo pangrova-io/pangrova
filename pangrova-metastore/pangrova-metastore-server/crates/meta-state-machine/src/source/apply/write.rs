@@ -24,6 +24,7 @@ impl Transition<'_> {
             if current_acl
                 .require_insert(&i.principal, &i.source.table)
                 .is_err()
+                || !selected.lance_scope(&current_acl, &i.source.table, &i.principal, &["INSERT"])?
             {
                 return Err(PlanError::Denied);
             }
@@ -185,6 +186,7 @@ impl Transition<'_> {
             if current_acl
                 .require_insert(&i.principal, &i.source.table)
                 .is_err()
+                || !selected.lance_scope(&current_acl, &i.source.table, &i.principal, &["INSERT"])?
             {
                 return Err(PlanError::Denied);
             }
@@ -313,6 +315,7 @@ impl Transition<'_> {
             if current_acl
                 .require_insert(&w.principal, &w.source.table)
                 .is_err()
+                || !selected.lance_scope(&current_acl, &w.source.table, &w.principal, &["INSERT"])?
             {
                 return Err(PlanError::Denied);
             }

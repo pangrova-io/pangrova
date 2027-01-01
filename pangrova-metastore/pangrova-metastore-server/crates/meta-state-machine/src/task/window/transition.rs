@@ -245,7 +245,7 @@ pub(super) fn plan_action(
     }
 }
 
-fn plan_existing(g: u64, window: LoadedWindow, action: &TaskWindowAction) -> Plan<Prepared> {
+pub(super) fn plan_existing(g: u64, window: LoadedWindow, action: &TaskWindowAction) -> Plan<Prepared> {
     let LoadedWindow {
         root_key,
         root_raw,
