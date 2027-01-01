@@ -30,6 +30,7 @@ pub enum ReceiptAdmissionPurpose {
     SourceBootstrapMutation,
     SourceBootstrapResolve,
     SourceAuthorityHistoryRead,
+    SourceCdcStatus,
 }
 impl ReceiptAdmissionPurpose {
     pub fn kind(self) -> ReceiptKind {
@@ -41,6 +42,7 @@ impl ReceiptAdmissionPurpose {
             Self::SourceAuthorityMutation
             | Self::SourceAuthorityResolve
             | Self::SourceAuthorityHistoryRead
+            | Self::SourceCdcStatus
             | Self::SourceBootstrapMutation
             | Self::SourceBootstrapResolve => ReceiptKind::SourceAuthority,
         }
@@ -67,13 +69,14 @@ impl ReceiptAdmissionPurpose {
                 | Self::SourceBootstrapMutation
                 | Self::SourceBootstrapResolve
                 | Self::SourceAuthorityHistoryRead
+                | Self::SourceCdcStatus
         )
     }
     pub fn is_history_read(self) -> bool {
-        self == Self::SourceAuthorityHistoryRead
+        matches!(self, Self::SourceAuthorityHistoryRead | Self::SourceCdcStatus)
     }
     pub fn requires_original_deadline(self) -> bool {
-        !matches!(self, Self::WorkerResolve | Self::SourceAuthorityHistoryRead)
+        self != Self::WorkerResolve && !self.is_history_read()
     }
     pub fn maximum_body_bytes(self) -> usize {
         match self {
@@ -93,6 +96,8 @@ impl ReceiptAdmissionPurpose {
                 MAX_SOURCE_BOOTSTRAP_INTENT_BYTES
             }
             Self::SourceAuthorityHistoryRead => MAX_SQL_SESSION_RECEIPT_READ_BYTES,
+            // Five bounded UTF-8 fields, the CDC envelope and the request UUID.
+            Self::SourceCdcStatus => 8 * 1024,
         }
     }
     fn tag(self) -> u8 {
@@ -110,6 +115,7 @@ impl ReceiptAdmissionPurpose {
             Self::SourceBootstrapMutation => 11,
             Self::SourceBootstrapResolve => 12,
             Self::SourceAuthorityHistoryRead => 13,
+            Self::SourceCdcStatus => 14,
         }
     }
 }
@@ -144,6 +150,11 @@ pub enum ReceiptAdmissionIntent {
     SourceAuthorityHistory {
         read: SqlSessionReceiptRead,
     },
+    /// The current Coordinator supplies a typed read selector, not the old writer's deadline.
+    SourceCdcStatus {
+        request_id: [u8; 16],
+        preimage: Box<SourceIntentPreimage>,
+    },
 }
 impl ReceiptAdmissionIntent {
     pub fn purpose(&self) -> ReceiptAdmissionPurpose {
@@ -175,6 +186,7 @@ impl ReceiptAdmissionIntent {
             Self::SourceAuthorityHistory { .. } => {
                 ReceiptAdmissionPurpose::SourceAuthorityHistoryRead
             }
+            Self::SourceCdcStatus { .. } => ReceiptAdmissionPurpose::SourceCdcStatus,
         }
     }
     pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {
@@ -187,6 +199,26 @@ impl ReceiptAdmissionIntent {
             Self::SourceAuthority { preimage, .. } => preimage.operation_id.clone(),
             Self::SourceBootstrap { intent, .. } => intent.operation_id()?,
             Self::SourceAuthorityHistory { read } => read.operation_id()?,
+            Self::SourceCdcStatus { request_id, preimage } => {
+                use sha2::{Digest, Sha256};
+                let crate::source::publication::SourceIntent::Cdc(cdc) = &preimage.intent else {
+                    return Err(CodecError::Kind);
+                };
+                if *request_id == [0; 16]
+                    || preimage.scope_id != crate::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE
+                {
+                    return Err(CodecError::Inconsistent);
+                }
+                let mut key = b"PANGROVA-CDC-LEASE-V1\0".to_vec();
+                framed(&mut key, cdc.owner.tenant.as_bytes())?;
+                framed(&mut key, cdc.owner.principal.as_bytes())?;
+                key.extend_from_slice(request_id);
+                let operation = Sha256::digest(key).to_vec();
+                if operation != preimage.operation_id {
+                    return Err(CodecError::Inconsistent);
+                }
+                operation
+            }
         })
     }
     pub fn intent_sha256(&self) -> Result<[u8; 32], CodecError> {
@@ -209,6 +241,10 @@ impl ReceiptAdmissionIntent {
             Self::SourceAuthority { preimage, .. } => preimage.digest(),
             Self::SourceBootstrap { intent, .. } => intent.digest(),
             Self::SourceAuthorityHistory { read } => read.digest(),
+            Self::SourceCdcStatus { preimage, .. } => {
+                self.operation_id()?;
+                preimage.digest()
+            }
         }
     }
     pub fn absolute_deadline(&self) -> Option<InstantValue> {
@@ -222,7 +258,7 @@ impl ReceiptAdmissionIntent {
             Self::TaskWindow { intent, .. } => Some(intent.absolute_deadline),
             Self::SourceAuthority { preimage, .. } => Some(preimage.absolute_deadline),
             Self::SourceBootstrap { intent, .. } => Some(intent.absolute_deadline),
-            Self::SourceAuthorityHistory { .. } => None,
+            Self::SourceAuthorityHistory { .. } | Self::SourceCdcStatus { .. } => None,
         }
     }
     pub fn encode_body(&self) -> Result<Vec<u8>, CodecError> {
@@ -247,6 +283,12 @@ impl ReceiptAdmissionIntent {
             Self::SourceAuthority { preimage, .. } => preimage.encode()?,
             Self::SourceBootstrap { intent, .. } => intent.canonical_bytes()?,
             Self::SourceAuthorityHistory { read } => read.encode()?,
+            Self::SourceCdcStatus { request_id, preimage } => {
+                self.operation_id()?;
+                let mut raw = request_id.to_vec();
+                raw.extend(preimage.encode()?);
+                raw
+            }
         };
         if body.is_empty() || body.len() > self.purpose().maximum_body_bytes() {
             return Err(CodecError::Bounds);
@@ -317,6 +359,14 @@ impl ReceiptAdmissionIntent {
                     resolve: purpose == ReceiptAdmissionPurpose::SourceBootstrapResolve,
                 }
             }
+            ReceiptAdmissionPurpose::SourceCdcStatus => {
+                let mut r = Cursor::new(raw);
+                let request_id = r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?;
+                Self::SourceCdcStatus {
+                    request_id,
+                    preimage: Box::new(SourceIntentPreimage::decode(r.rest)?),
+                }
+            }
             ReceiptAdmissionPurpose::SourceAuthorityHistoryRead => {
                 if absolute_deadline.is_some() {
                     return Err(CodecError::Inconsistent);
@@ -339,6 +389,49 @@ impl ReceiptAdmissionIntent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cdc_history_binds_http_request_but_does_not_admit_its_mutation() {
+        use crate::source::{cdc, publication::SourceIntent};
+        use sha2::{Digest, Sha256};
+        let request_id = [5; 16];
+        let mut bytes = b"PANGROVA-CDC-LEASE-V1\0\x00\x01t\x00\x01p".to_vec();
+        bytes.extend(request_id);
+        let operation_id = Sha256::digest(bytes).to_vec();
+        let deadline = InstantValue { epoch_second: 100, nano: 1000 };
+        let status = ReceiptAdmissionIntent::SourceCdcStatus {
+            request_id,
+            preimage: Box::new(SourceIntentPreimage {
+                scope_id: crate::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+                operation_id: operation_id.clone(),
+                absolute_deadline: deadline,
+                intent: SourceIntent::Cdc(Box::new(cdc::Intent {
+                    certificate: [1; 32],
+                    enrollment: 2,
+                    coordinator: "one".into(),
+                    incarnation: "first".into(),
+                    owner: cdc::Consumer {
+                        tenant: "t".into(),
+                        principal: "p".into(),
+                        stream_id: [4; 16],
+                    },
+                    registration: None,
+                })),
+            }),
+        };
+        let purpose = status.purpose();
+        assert_eq!(purpose.tag(), 14);
+        assert!(purpose.is_history_read() && !purpose.is_mutation());
+        assert!(!purpose.requires_original_deadline());
+        assert_eq!(status.operation_id().unwrap(), operation_id);
+        let mut raw = status.encode_body().unwrap();
+        assert_eq!(ReceiptAdmissionIntent::decode_body(purpose, &raw, None).unwrap(), status);
+        assert!(ReceiptAdmissionIntent::decode_body(purpose, &raw, Some(deadline)).is_err());
+        raw[0] ^= 1;
+        assert!(ReceiptAdmissionIntent::decode_body(purpose, &raw, None).is_err());
+        raw[..16].fill(0);
+        assert!(ReceiptAdmissionIntent::decode_body(purpose, &raw, None).is_err());
+    }
+
     #[test]
     fn exact_original_cold_intent_purposes_and_small_worker_resolve() {
         use crate::{
@@ -494,6 +587,12 @@ mod tests {
             assert!(ReceiptAdmissionIntent::decode_body(v.purpose(), &raw, None).is_err());
             assert_eq!(v.intent_sha256().unwrap(), preimage.digest().unwrap())
         }
+        assert!(ReceiptAdmissionIntent::SourceCdcStatus {
+            request_id: [1; 16],
+            preimage: Box::new(preimage),
+        }
+        .operation_id()
+        .is_err());
         let read = crate::source::session::SqlSessionReceiptRead::Open(
             crate::source::session::SqlSessionOpenReadIntent {
                 owner: crate::source::session::SqlOwner {

@@ -423,6 +423,15 @@ Coordinator can renew the same stream after a restart before the lease
 expires. A heartbeat cannot revive an expired lease. Registration and renewal
 neither advance a source offset nor acknowledge an ingested range.
 
+The HTTP operation ID binds the tenant, principal and request UUID. Registration
+also derives the stream UUID from that identity. A repeated request reads
+the original receipt under the current Coordinator's authority and matches
+the recorded consumer, limits, action and stream. A later heartbeat cannot
+replace the original observation. An archived receipt requires a verified
+path under the selected root. An absent hot receipt alone cannot prove
+absence when that archive is nonempty. Only confirmed absence permits the
+first submission, which still goes through normal atomic admission.
+
 The range ingestion components use `CdcRangeIngestor` to stage admitted
 source ranges. The diagram illustrates Worker and local staging. These
 execution components still need production dispatch and recovery integration.

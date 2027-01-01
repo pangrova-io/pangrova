@@ -37,6 +37,25 @@ bucket policy is not evidence of a qualified AWS allocation. The current policy,
 original versions and independent role checks still apply. Other private Meta
 roles retain their existing explicit HTTPS endpoint requirement.
 
+## Independent process fixtures
+
+The single-table remote Shuffle and materialization fixtures accept separate
+role configuration files via `-Dpangrova.e2e.iceberg.native-proof-reader-config`
+and `-Dpangrova.e2e.iceberg.native-proof-writer-config`. Keep both files
+outside the source tree. The reader supplies `meta.native-proof-reader.storage`.
+The writer supplies `meta.native-proof-writer.storage`, sets
+`meta.native-slot-peer.role` to `writer`, and points
+`meta.native-slot-peer.observer-url` at the enrolled observer's HTTPS endpoint
+on its explicit private port at `/v1/task/managed-native-slot/verify`.
+Use separate credentials for the same signed proof archive. Only the
+issuing Coordinator receives the writer configuration.
+
+These inputs configure the archive roles. The observer must run independently
+with its own identity and access to the signed data allocation. The fixture's
+local stage bucket cannot serve as that allocation. Confirm the catalog data
+root, issuer identity, observer trust and signed receipts before treating a
+process run as qualification evidence.
+
 ## Request and role inputs
 
 The input is a strict JSON object (maximum 16 KiB, no extra/repeated fields):

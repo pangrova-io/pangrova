@@ -456,6 +456,9 @@ mod tests {
                         http_port: 4443,
                     },
                     attempt: attempt.encode_to_vec(),
+                    request_sha256: [1; 32],
+                    seal_sha256: [2; 32],
+                    deadline_ms: 11_000,
                 },
                 completed: Some((now, raw)),
             });

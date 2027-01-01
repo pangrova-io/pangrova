@@ -5,6 +5,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.metastore.client.CdcAuthorityClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
+import org.pangrova.query.api.exception.IdempotencyConflictException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.streaming.api.cdc.CdcLifecycleManager;
 import org.pangrova.streaming.api.watermark.CdcWatermarkManager;
@@ -42,18 +43,19 @@ final class MetaCdcRegistrations implements CdcLifecycleManager, CdcWatermarkMan
     public CdcRegistrationResult register(Caller caller, String consumerId, int maxConcurrentWrites,
                                           long maxPendingBytes) {
         var registration = new CdcAuthorityClient.Registration(consumerId, maxConcurrentWrites, maxPendingBytes);
-        var streamId = UUID.randomUUID();
-        submit(caller, streamId, Optional.of(registration));
+        var streamId = submit(caller, tenant -> CdcAuthorityClient.Command.register(
+                tenant, caller.principal(), caller.requestId(), registration));
         return new CdcRegistrationResult(streamId.toString(), maxConcurrentWrites, maxPendingBytes,
                 HEARTBEAT_INTERVAL_MS, LEASE_TTL_MS);
     }
 
     @Override
     public void heartbeat(Caller caller, UUID streamId) {
-        submit(caller, streamId, Optional.empty());
+        submit(caller, tenant -> new CdcAuthorityClient.Command(
+                tenant, caller.principal(), caller.requestId(), streamId, Optional.empty()));
     }
 
-    private void submit(Caller caller, UUID streamId, Optional<CdcAuthorityClient.Registration> registration) {
+    private UUID submit(Caller caller, java.util.function.Function<String, CdcAuthorityClient.Command> selected) {
         var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
         var workflow = MetaCallDeadline.start(deadline, BUDGET);
         var runtime = current.get();
@@ -64,13 +66,12 @@ final class MetaCdcRegistrations implements CdcLifecycleManager, CdcWatermarkMan
         String tenant = selection.active().tenant();
         if (caller.requestedTenant() != null && !tenant.equals(caller.requestedTenant())) throw denied();
         var actor = runtime.sourceActor(deadline);
-        selection.requireCurrent().run();
-        var command = new CdcAuthorityClient.Command(tenant, caller.principal(), caller.requestId(),
-                streamId, registration);
-        var result = runtime.cdcAuthority().submit(command, actor, deadline, workflow);
-        if (result instanceof CdcAuthorityClient.Confirmed) return;
+        var command = selected.apply(tenant);
+        var result = runtime.cdcAuthority().submitRequest(command, actor, deadline, workflow, selection.requireCurrent());
+        if (result instanceof CdcAuthorityClient.Confirmed) return command.streamId();
         if (result instanceof CdcAuthorityClient.Refused refusal) {
             if (refusal.reason() == Reason.PERMISSION_DENIED) throw denied();
+            if (refusal.reason() == Reason.CONFLICT) throw new IdempotencyConflictException();
             throw new PangrovaException(PangrovaErrorCode.STREAMING_CDC_PARSE_ERROR,
                     "CDC lease refused: " + refusal.reason());
         }

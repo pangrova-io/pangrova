@@ -841,6 +841,10 @@ message ResolveSourceAuthorityRequest {
   AnchorInstant status_deadline = 2;
   RegisterOriginalSourceTaskRequest registration = 3;
   FinishOriginalSourceTaskRequest finish = 4;
+  // Read-only CDC HTTP recovery. The authenticated probe binds the current actor
+  // and request UUID. A hit returns the persisted original receipt and deadline.
+  bool cdc_request_status = 5;
+  bytes cdc_request_id = 6;
 }
 
 message SourceAuthorityMissing {

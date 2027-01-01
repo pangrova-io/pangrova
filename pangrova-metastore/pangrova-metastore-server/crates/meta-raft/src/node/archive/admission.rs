@@ -172,7 +172,9 @@ impl RunningGroup {
         let decision = after
             .decide(Some(&evidence))
             .map_err(|_| ReadFailure::Unavailable)?;
-        if matches!(decision, AdmissionDecision::NotAdmittedUnavailable) {
+        if matches!(decision, AdmissionDecision::NotAdmittedUnavailable)
+            && !after.cdc_absence(&evidence).map_err(|_| ReadFailure::Unavailable)?
+        {
             return Err(ReadFailure::Unavailable);
         }
         Ok(ReceiptAdmissionResult {

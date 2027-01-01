@@ -608,14 +608,26 @@ impl RunningGroup {
         original: SourceAuthorityOriginal,
         certificate: [u8; 32],
         deadline: ReadDeadline,
-        mut clock: Arc<dyn TrustedReadClock>,
+        clock: Arc<dyn TrustedReadClock>,
     ) -> SourceResult<SourceAuthorityStatus> {
-        let (result, publication) = authority::resolve(
+        self.resolve_source_request(original, certificate, deadline, clock, None).await
+    }
+
+    pub async fn resolve_source_request(
+        &self,
+        original: SourceAuthorityOriginal,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        mut clock: Arc<dyn TrustedReadClock>,
+        cdc_id: Option<[u8; 16]>,
+    ) -> SourceResult<SourceAuthorityStatus> {
+        let (result, publication) = authority::resolve_request(
             &self.raft,
             original,
             SourceCaller::initial(certificate),
             deadline,
             clock.clone(),
+            cdc_id,
         )
         .await?;
         let (result, publication) = match result {
@@ -625,18 +637,22 @@ impl RunningGroup {
                 activation_version,
             } => {
                 let limit = publication.continuation(clock.as_ref())?;
-                let (bounded, accumulated, evidence) = match self
-                    .cold_source_authority_original(
-                        &cold,
-                        true,
+                let proof = if let Some(request_id) = cdc_id {
+                    self.cold_source_evidence(
+                        cold.route.clone(),
                         certificate,
+                        cold.cdc_status(request_id)?,
                         limit,
                         clock.clone(),
                         &actor,
                         activation_version,
-                    )
-                    .await
-                {
+                    ).await
+                } else {
+                    self.cold_source_authority_original(
+                        &cold, true, certificate, limit, clock.clone(), &actor, activation_version,
+                    ).await
+                };
+                let (bounded, accumulated, evidence) = match proof {
                     Ok(value) => value,
                     Err(ReadFailure::Unavailable | ReadFailure::NoQuorum) => {
                         return Ok((SourceAuthorityStatus::Unavailable, publication, clock));
@@ -645,12 +661,13 @@ impl RunningGroup {
                 };
                 cold.archive_evidence = evidence;
                 clock = accumulated;
-                authority::resolve(
+                authority::resolve_request(
                     &self.raft,
                     cold,
                     SourceCaller::resume(certificate, actor, activation_version),
                     bounded,
                     clock.clone(),
+                    cdc_id,
                 )
                 .await?
             }

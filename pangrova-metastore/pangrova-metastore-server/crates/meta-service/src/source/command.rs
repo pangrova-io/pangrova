@@ -154,6 +154,14 @@ pub(super) async fn resolve(
         return Err(Status::resource_exhausted("source authority status input bound"));
     }
     let absolute = time(required(request.status_deadline, "independent source status deadline")?)?;
+    let cdc_id = match (request.cdc_request_status, request.cdc_request_id.as_slice()) {
+        (false, []) => None,
+        (true, id) if id.len() == 16 && id != [0; 16]
+            && request.original.as_ref().is_some_and(|r| matches!(&r.action,
+                Some(wire::source_authority_mutation_request::Action::Cdc(_)))) =>
+            Some(<[u8; 16]>::try_from(id).map_err(|_| Status::invalid_argument("invalid CDC request UUID"))?),
+        _ => return Err(Status::invalid_argument("CDC status requires a CDC probe and request UUID")),
+    };
     let (ordinary, task) = match (request.original, request.registration, request.finish) {
         (Some(value), None, None) => (Some(decode(value)?), None),
         (None, Some(value), None) => {
@@ -176,8 +184,8 @@ pub(super) async fn resolve(
             }
             let id = original.operation_id.clone();
             let digest = original.intent_sha256;
-            let (status, publication, clock) = service.root.resolve_source_authority(
-                original, certificate, d, service.clock.clone(),
+            let (status, publication, clock) = service.root.resolve_source_request(
+                original, certificate, d, service.clock.clone(), cdc_id,
             ).await?;
             (status, publication, clock, id, digest.to_vec())
         } else {
@@ -197,6 +205,9 @@ pub(super) async fn resolve(
                     observed_at: Some(wire_time(observed)),
                 }))
             }
+            SourceAuthorityStatus::CdcConflict => Ok(R::Unavailable(source_authority_reason(
+                wire::source_authority_unavailable::Reason::Conflict,
+            ))),
             SourceAuthorityStatus::Unavailable => Ok(R::Unavailable(source_authority_reason(
                 wire::source_authority_unavailable::Reason::ArchiveUnavailable,
             ))),

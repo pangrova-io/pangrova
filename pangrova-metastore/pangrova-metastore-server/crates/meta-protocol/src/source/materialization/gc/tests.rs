@@ -127,7 +127,7 @@ fn recovery_preserves_original_issue_and_rejects_another_object_or_cut() {
     record.finished = Some((ack.clone(), at(86501)));
     let cell = MaterializationCell::Collection(Box::new(record.clone()));
     let bytes = cell.encode(9).unwrap();
-    assert_eq!(MaterializationCell::decode(&bytes).unwrap(), (9, cell));
+    assert_eq!(MaterializationCell::decode(&bytes).unwrap(), (9, cell.clone()));
     assert!(cell.encode(8).is_err());
     assert!(issued.plan.page(Some(&record)).is_err());
     ack.ack.as_mut().unwrap().revision += 1;

@@ -420,6 +420,9 @@ mod tests {
                             http_port: 2443,
                         },
                         attempt: attempt.encode_to_vec(),
+                        request_sha256: [1; 32],
+                        seal_sha256: [2; 32],
+                        deadline_ms: 21_000,
                     },
                     completed: Some((at, bytes.clone())),
                 }))

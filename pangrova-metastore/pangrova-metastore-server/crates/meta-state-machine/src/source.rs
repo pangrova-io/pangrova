@@ -45,6 +45,7 @@ pub use admission::{
     prepare_original_task_selection, qualify_source_transport, SourceAuthorization,
 };
 pub use apply::lance_ordinary_slot::read_lance_ordinary_slot;
+pub use apply::cdc::matches_cdc_receipt;
 pub use apply::lance_namespace::read_lance_namespace;
 pub use apply::lance_declaration::{read_lance_blob_acceptance, read_lance_declaration, read_lance_preplan};
 pub use apply::training::{read_training_dataset,read_original_dataset_ancestor};

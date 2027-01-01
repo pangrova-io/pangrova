@@ -5,7 +5,7 @@ use meta_protocol::receipt::{admission::ReceiptAdmissionPurpose as P, archive::R
 use meta_protocol::storage::CodecError;
 use wire::{MetaReceiptAdmissionKind as Kind, MetaReceiptAdmissionPurpose as Purpose};
 
-const PURPOSES: [(P, Purpose); 13] = [
+const PURPOSES: [(P, Purpose); 14] = [
     (P::WorkerMutation, Purpose::WorkerMutation),
     (P::WorkerResolve, Purpose::WorkerResolve),
     (P::ExecutionMutation, Purpose::ExecutionMutation),
@@ -22,6 +22,7 @@ const PURPOSES: [(P, Purpose); 13] = [
         P::SourceAuthorityHistoryRead,
         Purpose::SourceAuthorityHistoryRead,
     ),
+    (P::SourceCdcStatus, Purpose::SourceCdcStatus),
 ];
 
 pub(in crate::backup) fn wire_purpose(purpose: P) -> Result<(i32, i32), CodecError> {
@@ -186,6 +187,7 @@ mod tests {
                 P::SourceAuthorityHistoryRead,
                 ReceiptKind::SourceAuthority,
             ),
+            (14, P::SourceCdcStatus, ReceiptKind::SourceAuthority),
         ];
         for (wire_purpose, purpose, kind) in cases {
             let claim = source_claim(
@@ -194,7 +196,7 @@ mod tests {
                     ReceiptKind::SourceAuthority => 4,
                     _ => unreachable!(),
                 },
-                if wire_purpose == 13 {
+                if purpose.is_history_read() {
                     None
                 } else {
                     Some(deadline)
@@ -215,7 +217,7 @@ mod tests {
             );
             assert_eq!(
                 parsed.original_deadline,
-                if wire_purpose == 13 {
+                if purpose.is_history_read() {
                     None
                 } else {
                     Some(deadline)
@@ -237,7 +239,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            receipt_admission_claim(&source_claim(14, 4, None), 512, [8; 32], 64, [9; 32]).is_err()
+            receipt_admission_claim(&source_claim(15, 4, None), 512, [8; 32], 64, [9; 32]).is_err()
         );
         assert!(receipt_admission_claim(
             &source_claim(9, 5, Some(deadline)),
@@ -255,7 +257,7 @@ mod tests {
             epoch_second: 400,
             nano: 0,
         };
-        for (i, kind) in [2, 2, 10, 10, 13, 13, 14, 14, 4, 4, 4, 4, 4]
+        for (i, kind) in [2, 2, 10, 10, 13, 13, 14, 14, 4, 4, 4, 4, 4, 4]
             .into_iter()
             .enumerate()
         {
@@ -263,7 +265,7 @@ mod tests {
             let p = decode_purpose(raw, kind).unwrap();
             assert_eq!(wire_purpose(p).unwrap(), (raw, kind));
             assert!(decode_purpose(raw, 0).is_err());
-            let must_have = !matches!(raw, 2 | 13);
+            let must_have = !matches!(raw, 2 | 13 | 14);
             for has in [false, true] {
                 let result = receipt_admission_claim(
                     &source_claim(raw, kind, has.then_some(t)),
@@ -275,7 +277,7 @@ mod tests {
                 assert_eq!(result.is_ok(), has == must_have);
             }
         }
-        for bad in [-1, 0, 14, 257] {
+        for bad in [-1, 0, 15, 257] {
             assert!(decode_purpose(bad, 2).is_err())
         }
     }

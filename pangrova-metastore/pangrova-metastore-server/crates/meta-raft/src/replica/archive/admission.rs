@@ -193,10 +193,7 @@ impl ReceiptAdmissionSelection {
         let intent = &*self.request.intent;
         let operation = intent.operation_id().map_err(err)?;
         let digest = intent.intent_sha256().map_err(err)?;
-        let history = matches!(
-            intent,
-            ReceiptAdmissionIntent::SourceAuthorityHistory { .. }
-        );
+        let history = intent.purpose().is_history_read();
         if receipt.operation_id().map_err(err)? != operation
             || receipt.applied_revision().map_err(err)? > self.archive.applied.index
         {
@@ -265,6 +262,15 @@ impl ReceiptAdmissionSelection {
                 .require_replay(r, &digest, intent.absolute_deadline)
                 .is_ok(),
             (
+                ReceiptAdmissionIntent::SourceCdcStatus { preimage, .. },
+                OperationReceipt::SourceAuthority(r),
+            ) => {
+                // The original actor and deadline may differ from today's reader.
+                // The source owner checks the selected consumer and lease on the final view.
+                matches!(&r.outcome, meta_protocol::source::publication::SourceOutcome::Cdc(_))
+                    && preimage.intent.require_outcome(&r.outcome).is_ok()
+            }
+            (
                 ReceiptAdmissionIntent::SourceAuthorityHistory { read },
                 OperationReceipt::SourceAuthority(r),
             ) => {
@@ -297,6 +303,34 @@ impl ReceiptAdmissionSelection {
             _ => false,
         })
     }
+    /// Preserve a verified absence for the CDC read only. The admission decision remains
+    /// unavailable, so no consumer can interpret this as permission for a new mutation.
+    pub(crate) fn cdc_absence(&self, evidence: &ArchiveAdmissionEvidence) -> io::Result<bool> {
+        use meta_protocol::receipt::archive::{lookup_historical, LookupDecision};
+        if self.request.intent.purpose() != ReceiptAdmissionPurpose::SourceCdcStatus
+            || self.archive.hot_receipt.is_some()
+        {
+            return Ok(false);
+        }
+        let proof = evidence.decode_for_policy(self.archive.limits).map_err(err)?;
+        if proof.archived_receipt_bytes.is_some() || proof.membership.leaf.is_some() {
+            return Ok(false);
+        }
+        let operation = self.request.intent.operation_id().map_err(err)?;
+        Ok(matches!(
+            lookup_historical(
+                &self.archive.root,
+                &self.request.route.scope_id,
+                &operation,
+                ReceiptKind::SourceAuthority,
+                Some(&proof.membership),
+                self.archive.limits,
+            )
+            .map_err(err)?,
+            LookupDecision::ProvenNonmembership
+        ))
+    }
+
     pub fn decide(
         &self,
         evidence: Option<&ArchiveAdmissionEvidence>,
@@ -587,7 +621,8 @@ pub(crate) async fn select_receipt_admission(
                 }
                 ReceiptAdmissionIntent::SourceAuthority { .. }
                 | ReceiptAdmissionIntent::SourceBootstrap { .. }
-                | ReceiptAdmissionIntent::SourceAuthorityHistory { .. } => {
+                | ReceiptAdmissionIntent::SourceAuthorityHistory { .. }
+                | ReceiptAdmissionIntent::SourceCdcStatus { .. } => {
                     match crate::replica::source::authority::select_cold_source_actor(
                         inner,
                         view,
@@ -804,6 +839,9 @@ pub(crate) async fn preflight_receipt_admission(
   let (p,_,_)=match select_provider_peer(inner,view,selected,cluster,group,applied,now,&claim.root_route,provider,peer)?{Ok(v)=>v,Err(e)=>return Ok(Err(e))};
   let Some(raw)=view.read(Family::State,&directory::actor_enrollment_key(selected.generation,claim.user_certificate).map_err(err)?).map_err(err)?else{return Ok(Err(ReadFailure::PermissionDenied))};
   let(rev,a)=RootActorEnrollment::decode(&raw).map_err(err)?;
+  if claim.purpose==ReceiptAdmissionPurpose::SourceCdcStatus && a.role!=RootActorRole::Coordinator {
+   return Ok(Err(ReadFailure::PermissionDenied))
+  }
   let source=claim.purpose.is_source_authority();
   let role=if source{matches!(a.role,RootActorRole::Administrator|RootActorRole::Coordinator|RootActorRole::Worker|RootActorRole::AuthenticationIssuer|RootActorRole::CatalogConfigProvider | RootActorRole::SemanticDefinitionProvider | RootActorRole::QualityResultProvider)}else{match claim.purpose{ReceiptAdmissionPurpose::WorkerMutation|ReceiptAdmissionPurpose::WorkerResolve=>a.role==RootActorRole::Worker,ReceiptAdmissionPurpose::ExecutionMutation|ReceiptAdmissionPurpose::ExecutionResolve=>a.role==RootActorRole::Coordinator,ReceiptAdmissionPurpose::TaskWindowMutation|ReceiptAdmissionPurpose::TaskWindowResolve=>a.role==RootActorRole::TaskWindow,_=>matches!(a.role,RootActorRole::Coordinator|RootActorRole::QueryJournalProvider|RootActorRole::Administrator)}};
   if !role||!a.active||a.certificate_sha256!=claim.user_certificate||a.cluster_incarnation!=cluster||a.root_authority_epoch!=claim.root_route.authority_epoch||rev>applied.index||

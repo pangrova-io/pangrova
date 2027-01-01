@@ -2,6 +2,7 @@
 //! co-located root/registry/source read, and the same state-owner transport
 //! and original action qualification before any receipt disclosure.
 mod caller;
+mod cdc;
 mod mutation;
 pub(crate) mod worker;
 mod protected_preplan;
@@ -477,6 +478,26 @@ fn known_receipt(
     command: &SourceAuthorityCommand,
     limits: ArchiveLimits,
 ) -> io::Result<Result<Option<SourceAuthorityReceipt>, ReadFailure>> {
+    let result = selected_receipt(inner, view, selected, applied, command, limits)?;
+    if let Ok(Some(receipt)) = &result {
+        if receipt.intent_sha256 != command.intent_sha256
+            || receipt.absolute_deadline != command.absolute_deadline
+            || command.intent.require_outcome(&receipt.outcome).is_err()
+        {
+            return Ok(Err(ReadFailure::PermissionDenied));
+        }
+    }
+    Ok(result)
+}
+
+fn selected_receipt(
+    inner: &Inner,
+    view: &ReadView<'_>,
+    selected: &Selected,
+    applied: PersistedLogId,
+    command: &SourceAuthorityCommand,
+    limits: ArchiveLimits,
+) -> io::Result<Result<Option<SourceAuthorityReceipt>, ReadFailure>> {
     let key = state::receipt_key(
         selected.generation,
         SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -500,12 +521,6 @@ fn known_receipt(
     let OperationReceipt::SourceAuthority(receipt) = value else {
         return Ok(Err(ReadFailure::PermissionDenied));
     };
-    if receipt.intent_sha256 != command.intent_sha256
-        || receipt.absolute_deadline != command.absolute_deadline
-        || command.intent.require_outcome(&receipt.outcome).is_err()
-    {
-        return Ok(Err(ReadFailure::PermissionDenied));
-    }
     Ok(Ok(Some(receipt)))
 }
 pub(crate) enum SourceAuthorityResolved {
@@ -581,8 +596,13 @@ pub(in crate::replica) fn select_cold_source_actor(
 > {
     use meta_protocol::receipt::admission::ReceiptAdmissionIntent as I;
     match intent {
-        I::SourceAuthority { preimage, resolve } => {
-            if *resolve == mutation {
+        I::SourceAuthority { preimage, .. } | I::SourceCdcStatus { preimage, .. } => {
+            let resolve = match intent {
+                I::SourceAuthority { resolve, .. } => *resolve,
+                I::SourceCdcStatus { .. } if intent.operation_id().is_ok() => true,
+                _ => return Ok(Err(ReadFailure::PermissionDenied)),
+            };
+            if resolve == mutation {
                 return Ok(Err(ReadFailure::PermissionDenied));
             }
             if let meta_protocol::source::publication::SourceIntent::QualifyCatalogConfig(q) =
@@ -866,12 +886,14 @@ fn resolve_archive_admission(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SourceAuthorityStatus {
     Receipt(SourceAuthorityReceipt),
+    CdcConflict,
     KnownMissing {
         applied: PersistedLogId,
         observed: InstantValue,
     },
     Unavailable,
 }
+#[cfg(test)]
 pub(crate) async fn resolve(
     root: &ActualRaft,
     original: SourceAuthorityOriginal,
@@ -879,6 +901,23 @@ pub(crate) async fn resolve(
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
 ) -> Result<(SourceAuthorityResolved, ReadPublication), ReadFailure> {
+    resolve_request(root, original, caller, deadline, clock, None).await
+}
+
+pub(crate) async fn resolve_request(
+    root: &ActualRaft,
+    original: SourceAuthorityOriginal,
+    caller: SourceCaller,
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+    cdc_id: Option<[u8; 16]>,
+) -> Result<(SourceAuthorityResolved, ReadPublication), ReadFailure> {
+    let purpose = if let Some(id) = cdc_id {
+        original.cdc_status(id)?;
+        ReceiptAdmissionPurpose::SourceCdcStatus
+    } else {
+        ReceiptAdmissionPurpose::SourceAuthorityResolve
+    };
     let cut = with_verified_view(
         root,
         deadline,
@@ -899,11 +938,19 @@ pub(crate) async fn resolve(
                 Err(e) => return Ok(Err(e)),
             };
             if let Err(e) =
-                caller.require_command(ReceiptAdmissionPurpose::SourceAuthorityResolve, &command)
+                caller.require_command(purpose, &command)
             {
                 return Ok(Err(e));
             }
             let finish = |value| Ok(Ok((value, expires.unwrap_or(deadline.absolute))));
+            if cdc_id.is_some() {
+                return match cdc::read(
+                    inner, view, selected, applied, observed, original, &command, &archive, limits,
+                )? {
+                    Ok(result) => finish(result),
+                    Err(reason) => Ok(Err(reason)),
+                };
+            }
             match known_receipt(inner, view, selected, applied, &command, limits)? {
                 Ok(Some(r)) => finish(SourceAuthorityResolved::Status(
                     SourceAuthorityStatus::Receipt(r),

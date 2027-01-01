@@ -80,6 +80,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private TestTlsAuthority.Identity coordinatorIdentity;
     private final java.util.Set<String> launchedShuffleRoles = new java.util.HashSet<>();
     private NativeProofReaderFixture nativeProofReader;
+    private NativeProofReaderFixture.Writer nativeProofWriter;
     private final TestTlsAuthority.Identity clientIdentity;
     private final Map<String, TestTlsAuthority.Identity> workerIdentities = new LinkedHashMap<>();
     private final Map<String, OwnedProcess> workers = new LinkedHashMap<>();
@@ -2553,7 +2554,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if (!ownsSecurity || coordinator != null || nativeProofReader != null) {
             throw new IllegalStateException("Ordinary Iceberg grants require an independent first catalog");
         }
-        nativeProofReader = NativeProofReaderFixture.configured();
+        boolean nativePublication = materializationDefinitions || shuffleMode == ShuffleMode.REMOTE && tables.size() == 1;
+        nativeProofReader = nativePublication ? NativeProofReaderFixture.forPublication() : NativeProofReaderFixture.configured();
+        if (nativePublication) nativeProofWriter = nativeProofReader.publicationWriter();
         security.provisionIceberg(IcebergFirstReadProvisioning.of(storage, catalog, tables));
     }
 
@@ -3602,8 +3605,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var reader = nativeProofReader != null && (worker || host.role() == Role.QUERY
                 || host.role() == Role.COMBINED && materializationDefinitions)
                 ? nativeProofReader.deployment() : "";
+        // Neither Workers nor the optional catalog-only publisher owns the native publication.
+        var writer = nativeProofWriter != null && ownsSecurity && originalSdkWrites
+                && !datasetSourceCoordinatorArguments.isEmpty() && host.role() == queryRole() && "coordinator".equals(name)
+                ? nativeProofWriter.deployment() : "";
         Process process = security.meta().start(host.role(), worker ? name : coordinatorId(), ledger, application, settings -> {
-            Files.writeString(config, roleConfiguration(host.yaml() + settings + reader, plugins), StandardCharsets.UTF_8);
+            Files.writeString(config, roleConfiguration(host.yaml() + settings + reader + writer, plugins), StandardCharsets.UTF_8);
             return builder.start();
         });
         OwnedProcess owner = new OwnedProcess(name, process, config, log);

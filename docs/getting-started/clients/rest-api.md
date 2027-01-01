@@ -80,9 +80,13 @@ Register with `{"consumer_id":"live-feed"}`. Positive integer options
 HTTP 200 returns `streamId`, `maxConcurrentWrites`, `maxPendingBytes`,
 `heartbeatIntervalMs` and `leaseTtlMs`. Send the returned ID in
 `{"stream_id":"<streamId>"}` every 30 seconds. A heartbeat returns HTTP 204.
-After the 90-second lease expires, register a new stream. A missing
-acknowledgement leaves the original operation unresolved. Do not issue
-a replacement registration to infer its outcome.
+After the 90-second lease expires, register a new stream with a new key.
+If the HTTP response is lost, reuse the original key and unchanged body
+under the same tenant and principal. The Coordinator first checks the
+original MetaServer receipt. A match returns the original result without
+extending the lease. Reusing a key with different parameters conflicts
+with the original operation. An unavailable receipt leaves the outcome
+unresolved. Do not issue a replacement registration to infer its outcome.
 
 ### Query Profile
 
