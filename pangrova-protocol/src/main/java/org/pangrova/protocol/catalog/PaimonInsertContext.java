@@ -47,7 +47,7 @@ public final class PaimonInsertContext implements PaimonServingCatalog.InsertCon
 
     /** A matching query ID cannot substitute for the creation owner's actual authority. */
     @Override public void requireSession(ConnectorSession session) {
-        if (!actor.equals(session.getUser()) || session.getQueryAuthority().orElse(null) != authority
+        if (session == null || !actor.equals(session.getUser()) || session.getQueryAuthority().orElse(null) != authority
                 || authority.isClosed()) throw denied();
     }
 
@@ -55,22 +55,25 @@ public final class PaimonInsertContext implements PaimonServingCatalog.InsertCon
         return Optional.empty();
     }
 
-    private void check(SourceTableKey key) {
+    private void check(ConnectorSession session, SourceTableKey key) {
+        requireSession(session);
         var root = original.root();
-        if (!root.tenant().equals(key.tenant()) || !root.schema().equals(key.table().schema())
+        if (!root.tenant().equals(session.getProperties().get("tenant_id"))
+                || !session.getCatalog().equals(Optional.of(root.deployment().catalog()))
+                || !root.tenant().equals(key.tenant()) || !root.schema().equals(key.table().schema())
                 || !root.table().equals(key.table().table())) throw denied();
         requireCurrent.run();
     }
 
-    @Override public Optional<Selected> select(SourceTableKey key, OptionalLong snapshot) {
-        check(key);
+    @Override public Optional<Selected> select(ConnectorSession session, SourceTableKey key, OptionalLong snapshot) {
+        check(session, key);
         if (snapshot.isPresent() && (parent.isEmpty()
                 || snapshot.getAsLong() != parent.orElseThrow().publication().snapshot())) throw denied();
         return parent;
     }
 
-    @Override public Optional<Initial> initial(SourceTableKey key) {
-        check(key);
+    @Override public Optional<Initial> initial(ConnectorSession session, SourceTableKey key) {
+        check(session, key);
         return parent.isEmpty() ? Optional.of(original) : Optional.empty();
     }
 
@@ -78,17 +81,23 @@ public final class PaimonInsertContext implements PaimonServingCatalog.InsertCon
         return new SecurityException("Only the original Paimon INSERT target is available");
     }
 
-    @Override public List<SchemaTableName> tables(String tenant) { throw denied(); }
-    @Override public void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner) { throw denied(); }
-    @Override public void validate(PaimonRetainedPublication publication, SnapshotPinOwner owner) { throw denied(); }
-    @Override public void revoke(PaimonRetainedPublication publication, SnapshotPinOwner owner) { throw denied(); }
+    @Override public List<SchemaTableName> tables(ConnectorSession session, String tenant) { throw denied(); }
+    @Override public void pin(ConnectorSession session,
+            PaimonRetainedPublication publication, SnapshotPinOwner owner) { throw denied(); }
+    @Override public void validate(ConnectorSession session,
+            PaimonRetainedPublication publication, SnapshotPinOwner owner) { throw denied(); }
+    @Override public void revoke(ConnectorSession session,
+            PaimonRetainedPublication publication, SnapshotPinOwner owner) { throw denied(); }
 
-    @Override public PaimonAcceptedRequest acceptedRequest(PaimonRetainedPublication publication,
+    @Override public PaimonAcceptedRequest acceptedRequest(ConnectorSession session,
+            PaimonRetainedPublication publication,
             SnapshotPinOwner owner) { throw denied(); }
 
-    @Override public List<CatalogObjectMembership.Receipt> members(PaimonRetainedPublication publication,
+    @Override public List<CatalogObjectMembership.Receipt> members(ConnectorSession session,
+            PaimonRetainedPublication publication,
             SnapshotPinOwner owner, long start, int limit) { throw denied(); }
 
-    @Override public List<PaimonRetainedFileRead> requireFiles(PaimonRetainedPublication publication,
+    @Override public List<PaimonRetainedFileRead> requireFiles(ConnectorSession session,
+            PaimonRetainedPublication publication,
             SnapshotPinOwner owner, List<PaimonRetainedFileRead.Candidate> candidates) { throw denied(); }
 }

@@ -184,6 +184,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         private final Supplier<Optional<LanceBlobExtentQualification>> blobExtentQualification;
         private final java.util.function.Predicate<WorkerInfo> blobExtentReady;
         private final OriginalRetainedMediaHolds originalMediaHolds = new OriginalRetainedMediaHolds();
+        private final RealtimeHistoryDispatches history = new RealtimeHistoryDispatches();
+
+        /** An authenticated Worker may confirm only its own in-flight retained observation. */
+        public void confirmHistory(String workerId, org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+                ByteString digest) {
+            history.confirm(workerId, peer, digest);
+        }
 
         /** One shared process owner for controls obtained from separate catalog ports. */
         public Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
@@ -3864,15 +3871,35 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .setRetentionUntilEpochMs(retentionUntilEpochMs).build();
             NativeRealtimeHistoryReadCodec.requireObservation(request, false);
             requireOwner(context.fencer(), context.anchor(), query.queryId());
-            var response = client.call(workerEndpoint(worker), command(
-                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE, request),
-                    bounded.deadlineEpochMs());
+            var command = command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE, request);
+            var response = dependencies.history.send(command, request, () -> {
+                if (query.isClosed() || context.epoch() != dependencies.controlEpoch().getAsLong()) {
+                    throw new SecurityException("Retained history owner changed before observation");
+                }
+                requireRealtimeHistoryCurrent(session, selection, afterStageSha256, held, bounded, context, target, worker);
+            }, () -> client.call(workerEndpoint(worker), command, bounded.deadlineEpochMs()));
             var result = response.getPayload().unpack(org.pangrova.protocol.v2.LanceRealtimeHistoryObserveResult.class);
             var frozen = NativeRealtimeHistoryReadCodec.freeze(request, result, physicalProjection);
             requireRealtimeHistoryCurrent(session, selection, afterStageSha256, held, bounded, context, target, worker);
             return Optional.of(new RealtimeEventHistoryAuthority.FrozenStage(stage, frozen, page.nextStageSha256()));
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original event history observation is unconfirmed", malformed);
+        }
+    }
+
+    @Override
+    public org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeMergeTarget realtimeMergeTarget(
+            ConnectorSession session, RealtimeEventHistoryAuthority.Selection selection,
+            RealtimeEventHistoryAuthority.FrozenStage frozen, ReadPlanningLimits limits) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            limits.requireCurrent();
+            if (query.isClosed() || !security(session).getTenantId().equals(selection.base().tenant())
+                    || !(sourceCatalog instanceof RealtimeMergeAuthority.Provider provider)
+                    || realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified).isEmpty()) {
+                throw new SecurityException("Missing original event maintenance owner");
+            }
+            return provider.realtimeMergeTarget(session, selection, frozen, limits);
         }
     }
 

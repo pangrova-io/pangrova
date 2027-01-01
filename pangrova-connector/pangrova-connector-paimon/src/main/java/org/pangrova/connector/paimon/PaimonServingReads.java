@@ -140,7 +140,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public Optional<ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
         var tenant = tenant(session);
-        return host.scalarIndexPins(tenant).map(pins -> new PaimonRetainedScalarIndex(
+        return host.scalarIndexPins(session, tenant).map(pins -> new PaimonRetainedScalarIndex(
                 this, host, session, tenant, config, compactionProviders, pins));
     }
 

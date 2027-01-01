@@ -23,6 +23,7 @@ import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RetainedEventDataset;
 import org.pangrova.ai.control.feature.FeatureCatalogStore;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
@@ -743,7 +744,8 @@ public final class TrainingDatasetStatementService {
             }
             var selectedSession = sourceSession(session, requested);
             var pinOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
-            var context = retention.captureHistoryContext(selectedSession, requested.primary(), pinOwner);
+            var context = retention.captureHistoryContext(selectedSession, requested.primary(), pinOwner,
+                    historyDataset(key, Optional.empty()));
             // A caller-supplied execution ID must not probe the global journal before source authorization.
             // Compile the exact protected projection first. Enrollment adds only the private receipt selector.
             var compiled = compileHistory(requested, selectedSession, context);
@@ -2662,7 +2664,8 @@ public final class TrainingDatasetStatementService {
         }
         var session = sourceSession(caller, definition);
         var context = retention.restoreHistoryContext(session, definition.primary(), selected.selector(),
-                version.definition().pinOwner(), version.definition().sourceCatalogSha256());
+                version.definition().pinOwner(), version.definition().sourceCatalogSha256(),
+                historyDataset(key, version.readManifestSha256()));
         if (!context.hold().equals(members.get(0).hold())) {
             throw invalid("Retained event source differs from its immutable enrollment");
         }
@@ -3746,9 +3749,6 @@ public final class TrainingDatasetStatementService {
         return bindRetainedHistory(key, caller, manifestSha256).history();
     }
 
-    record HistoryMaintenance(RetainedHistoryRead history,
-            org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata metadata) {}
-
     /** Authorize even receipt replay, without resolving a Worker or issuing a connector call. */
     void preflightHistoryMerge(Key key, QuerySession caller, String manifestSha256) {
         var logical = requireOwner(key, caller);
@@ -3764,13 +3764,12 @@ public final class TrainingDatasetStatementService {
         requireMergeAccess(caller, definition.primary().name());
     }
 
-    HistoryMaintenance authorizeHistoryMerge(Key key, QuerySession caller, String manifestSha256) {
+    RetainedHistoryRead authorizeHistoryMerge(Key key, QuerySession caller, String manifestSha256) {
         var binding = bindRetainedHistory(key, caller, manifestSha256);
         var context = binding.source();
         requireMergeAccess(caller, context.selector().name());
-        var metadata = context.deployment().queryCatalog(context.connector()).metadata();
         context.deployment().verifyCurrent();
-        return new HistoryMaintenance(binding.history(), metadata);
+        return binding.history();
     }
 
     private void requireMergeAccess(QuerySession caller,
@@ -4102,9 +4101,9 @@ public final class TrainingDatasetStatementService {
         return new Key(id, version);
     }
 
-    private static RealtimeEventHistoryAuthority.Dataset historyDataset(Key key, Optional<String> manifest) {
+    private static RetainedEventDataset historyDataset(Key key, Optional<String> manifest) {
         var id = key.id();
-        return new RealtimeEventHistoryAuthority.Dataset(id.tenantId(), id.catalogName(), id.schemaName(),
+        return new RetainedEventDataset(id.tenantId(), id.catalogName(), id.schemaName(),
                 id.datasetName(), key.version(), manifest);
     }
 

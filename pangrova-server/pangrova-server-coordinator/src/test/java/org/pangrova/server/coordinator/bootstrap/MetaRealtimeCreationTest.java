@@ -2,7 +2,11 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.client.LanceDeclarationClient;
@@ -12,12 +16,17 @@ import org.pangrova.metastore.client.SourcePublicationIntentCodec.SourceIdentity
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.planner.metadata.TableDeclarationCompiler;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.NativeRealtimeEventInitializationCodec;
 import org.pangrova.protocol.catalog.NativeRealtimeGenesisCodec;
+import org.pangrova.protocol.catalog.RealtimeEventInitializationEvidence;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DatasetSchemaFingerprintRequest;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
 import org.pangrova.protocol.v2.LanceEventGenesisRequest;
+import org.pangrova.protocol.v2.LanceMutationIntent;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 
@@ -82,6 +91,47 @@ class MetaRealtimeCreationTest {
         assertThatThrownBy(() -> new Genesis(declaration, original.release(), changed.build()))
                 .isInstanceOf(io.grpc.StatusRuntimeException.class)
                 .hasMessageContaining("Realtime genesis differs from its original CREATE");
+    }
+
+    @Test
+    void emptySnapshotCarriesExactManifestAndOriginalTransactionButNoDataMembers() {
+        var declaration = declaration("q1");
+        var source = declaration.source();
+        var membership = Genesis.membership(declaration);
+        var manifest = receipt(source, "_pangrova/prepared/" + membership + ".manifest");
+        var transaction = receipt(source, "_transactions/0-00000000-0000-8000-8000-000000000005.txn");
+        var pair = new RealtimeEventInitializationEvidence.Verified(manifest, transaction);
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment(
+                source.catalog(), source.deploymentIncarnation(), source.deploymentRevision()), source.tenant(),
+                source.tableId(), source.generation(), source.datasetUri(), 1,
+                "_pangrova/prepared/" + membership + ".manifest", HexFormat.of().parseHex(manifest.sha256()),
+                declaration.schema().toByteArray(), manifest.revision().sizeBytes(), "V2", membership,
+                source.deploymentRevision(), source.exactStorageScopeSha256());
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(source.catalog())
+                .setCatalogRevision(source.deploymentRevision()).setCatalogIncarnationId(source.deploymentIncarnation())
+                .setConnectorProvider("lance").setConfigurationFingerprint(ProtocolChecksums.sha256(
+                        ByteString.copyFromUtf8("config"))).build();
+        var security = SecurityContext.newBuilder().setTenantId(source.tenant()).setPrincipal(declaration.actor()).build();
+        var intent = LanceMutationIntent.newBuilder().setPublicationIntentId("a".repeat(64))
+                .setTransactionUuid("00000000-0000-8000-8000-000000000006").setTimestampEpochNanos(1).build();
+        var owner = ExecutionOwnerIdentity.newBuilder().setOwnerId("owner").setOwnerIncarnation("instance")
+                .setFencingToken(1).build();
+        var worker = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId("domain")
+                .setIncarnationId("process").build();
+        var request = NativeRealtimeEventInitializationCodec.prepareEmpty(snapshot, catalog, security, pair,
+                intent, "q1", owner, 1, 100, "worker", worker);
+        assertThat(request.getSource().getExactReceipts().getCompleteDataObjects()).isZero();
+        assertThat(RealtimeEventInitializationEvidence.emptyCreate(request)).isEqualTo(pair);
+        var altered = request.toBuilder();
+        altered.getBaseTransactionBuilder().setRelativePath("_transactions/1-00000000-0000-8000-8000-000000000005.txn");
+        assertThatThrownBy(() -> NativeRealtimeEventInitializationCodec.requireRequest(altered.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static ExactReceipt receipt(SourceIdentity source, String path) {
+        var revision = new ExactObjectRevision(StorageType.S3, source.exactStorageScopeSha256(),
+                source.tableId() + ".lance/" + path, "exact-version", 128);
+        return new ExactReceipt(source.datasetUri() + "/" + path, revision, "4".repeat(64));
     }
 
     private static LanceDeclarationClient.Intent declaration(String execution) {

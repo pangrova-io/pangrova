@@ -28,7 +28,7 @@ public interface PaimonServingCatalog {
     }
 
     /** Managed scalar construction attempts retain the original publication independently of SDK tags. */
-    default Optional<SnapshotPinProvider> scalarIndexPins(String tenant) {
+    default Optional<SnapshotPinProvider> scalarIndexPins(ConnectorSession session, String tenant) {
         return Optional.empty();
     }
 
@@ -88,25 +88,15 @@ public interface PaimonServingCatalog {
         }
     }
 
-    Optional<Selected> select(SourceTableKey key, OptionalLong snapshot);
-
-    /** Session-bound selection for hosts whose authorization depends on the live query owner. */
-    default Optional<Selected> select(ConnectorSession session, SourceTableKey key, OptionalLong snapshot) {
-        return select(key, snapshot);
-    }
+    /** Selection requires the current session and its original query authority. */
+    Optional<Selected> select(ConnectorSession session, SourceTableKey key, OptionalLong snapshot);
 
     int MAX_HISTORY_PAGE = 64;
 
     /** A forward page bounded by one already selected committed publication, without granting a read hold. */
-    default List<PaimonRetainedPublication> historyPage(SourceTableKey key, PaimonRetainedPublication boundary,
-            long after, int limit) {
-        throw new UnsupportedOperationException("Paimon retained snapshot history is unsupported");
-    }
-
-    /** Session-bound history page for hosts that reauthorize the original query owner. */
     default List<PaimonRetainedPublication> historyPage(ConnectorSession session, SourceTableKey key,
             PaimonRetainedPublication boundary, long after, int limit) {
-        return historyPage(key, boundary, after, limit);
+        throw new UnsupportedOperationException("Paimon retained snapshot history is unsupported");
     }
 
     /** Exact publication qualification for the retained history lane. Ordinary reads do not qualify it. */
@@ -121,49 +111,30 @@ public interface PaimonServingCatalog {
     /** Independent registered Native role; original publication permissions continue to be checked separately. */
     default boolean supportsOssLogicalRead(PaimonOssLogicalReadSource source) { return false; }
 
-    /** Metadata-only empty observation; the same host must revalidate it before planning the first write. */
-    default Optional<Initial> initial(SourceTableKey key) { return Optional.empty(); }
-
-    /** Session-bound empty observation; the original query owner is still required before any write. */
+    /** Metadata-only empty observation. The host must revalidate it before planning the first write. */
     default Optional<Initial> initial(ConnectorSession session, SourceTableKey key) {
-        return initial(key);
+        return Optional.empty();
     }
 
     /** Reopen only the already observed original empty declaration, never a first-write permission. */
-    default Optional<Initial> initialForRead(SourceTableKey key, Initial observed) {
-        return initial(key).filter(observed::equals);
-    }
-
-    /** Session-bound read-only reopen of an already observed original empty declaration. */
     default Optional<Initial> initialForRead(ConnectorSession session, SourceTableKey key, Initial observed) {
         return initial(session, key).filter(observed::equals);
     }
-    /** Look up only an existing active generation hold, never acquire a new owner or use the current head. */
-    default Optional<PaimonRetainedPublication> retainedGenerationOutput(SourceTableKey key,
-            RetainedGenerationOutput.Receipt receipt) {
-        throw new UnsupportedOperationException("Paimon generation retention is unsupported");
-    }
 
-    /** Session-bound generation retention lookup. */
+    /** Look up only an existing active generation hold, never acquire a new owner or use the current head. */
     default Optional<PaimonRetainedPublication> retainedGenerationOutput(ConnectorSession session,
             SourceTableKey key, RetainedGenerationOutput.Receipt receipt) {
-        return retainedGenerationOutput(key, receipt);
+        throw new UnsupportedOperationException("Paimon generation retention is unsupported");
     }
 
     /**
      * Existing immutable publication of this independently retained generated owner, including its
      * terminal tombstone for idempotent release. This is never permission to acquire another root.
      */
-    default Optional<PaimonRetainedPublication> retainedGeneratedValuePublication(SourceTableKey key, long snapshot,
-            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity identity) {
-        throw new UnsupportedOperationException("Paimon generated snapshot retention is unsupported");
-    }
-
-    /** Session-bound generated snapshot retention lookup. */
     default Optional<PaimonRetainedPublication> retainedGeneratedValuePublication(ConnectorSession session,
             SourceTableKey key, long snapshot, SnapshotPinOwner owner,
             org.pangrova.connector.api.metadata.table.TableIdentity identity) {
-        return retainedGeneratedValuePublication(key, snapshot, owner, identity);
+        throw new UnsupportedOperationException("Paimon generated snapshot retention is unsupported");
     }
 
     /** Paimon journal publication records the original SDK request digest, not the membership digest. */
@@ -180,59 +151,23 @@ public interface PaimonServingCatalog {
         return publication;
     }
 
-    List<SchemaTableName> tables(String tenant);
+    List<SchemaTableName> tables(ConnectorSession session, String tenant);
 
-    /** Session-bound table listing under the caller's current catalog authority. */
-    default List<SchemaTableName> tables(ConnectorSession session, String tenant) {
-        return tables(tenant);
-    }
+    void pin(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner);
 
-    void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner);
+    void validate(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner);
 
-    /** Session-bound hold acquisition; the host still verifies the exact publication and owner. */
-    default void pin(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner) {
-        pin(publication, owner);
-    }
+    /** Release an existing hold under the original identity, including cleanup after query closure. */
+    void revoke(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner);
 
-    void validate(PaimonRetainedPublication publication, SnapshotPinOwner owner);
+    PaimonAcceptedRequest acceptedRequest(ConnectorSession session,
+            PaimonRetainedPublication publication, SnapshotPinOwner owner);
 
-    /** Session-bound revalidation of an existing hold. */
-    default void validate(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner) {
-        validate(publication, owner);
-    }
-
-    void revoke(PaimonRetainedPublication publication, SnapshotPinOwner owner);
-
-    /** Session-bound release of an existing hold. */
-    default void revoke(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner) {
-        revoke(publication, owner);
-    }
-
-    PaimonAcceptedRequest acceptedRequest(PaimonRetainedPublication publication, SnapshotPinOwner owner);
-
-    /** Session-bound original accepted request lookup. */
-    default PaimonAcceptedRequest acceptedRequest(ConnectorSession session,
-            PaimonRetainedPublication publication, SnapshotPinOwner owner) {
-        return acceptedRequest(publication, owner);
-    }
-
-    List<CatalogObjectMembership.Receipt> members(PaimonRetainedPublication publication, SnapshotPinOwner owner,
-            long start, int limit);
-
-    /** Session-bound original membership page. */
-    default List<CatalogObjectMembership.Receipt> members(ConnectorSession session,
-            PaimonRetainedPublication publication, SnapshotPinOwner owner, long start, int limit) {
-        return members(publication, owner, start, limit);
-    }
+    List<CatalogObjectMembership.Receipt> members(ConnectorSession session,
+            PaimonRetainedPublication publication, SnapshotPinOwner owner, long start, int limit);
 
     /** Resolve one bounded original SDK candidate cohort in its original order. */
-    List<PaimonRetainedFileRead> requireFiles(PaimonRetainedPublication publication, SnapshotPinOwner owner,
-            List<PaimonRetainedFileRead.Candidate> candidates);
-
-    /** Session-bound resolution of one bounded original SDK candidate cohort. */
-    default List<PaimonRetainedFileRead> requireFiles(ConnectorSession session,
+    List<PaimonRetainedFileRead> requireFiles(ConnectorSession session,
             PaimonRetainedPublication publication, SnapshotPinOwner owner,
-            List<PaimonRetainedFileRead.Candidate> candidates) {
-        return requireFiles(publication, owner, candidates);
-    }
+            List<PaimonRetainedFileRead.Candidate> candidates);
 }

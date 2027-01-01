@@ -412,7 +412,8 @@ public final class TrainingDatasetsResource {
             @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
         var session = session(context);
         var access = history();
-        publishHistory(catalog, schema, name, version, session, access, parseHistoryEnrollment(request))
+        publishHistory(catalog, schema, name, version, session, access, parseHistoryEnrollment(request),
+                historyRequest(context, session))
                 .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
     }
 
@@ -425,7 +426,8 @@ public final class TrainingDatasetsResource {
         var session = session(context);
         var access = history();
         var source = committedSource(session, stream);
-        publishHistory(catalog, schema, name, version, session, access, headEnrollment(request, source))
+        publishHistory(catalog, schema, name, version, session, access, headEnrollment(request, source),
+                historyRequest(context, session))
                 .thenApply(published -> Map.of("source", source, "history", published))
                 .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
     }
@@ -444,10 +446,11 @@ public final class TrainingDatasetsResource {
 
     private static java.util.concurrent.CompletionStage<HistoryPublication> publishHistory(
             String catalog, String schema, String name, long version, QuerySession session,
-            TrainingDatasetReadService.RetainedHistoryAccess access, HistoryEnrollment enrollment) {
+            TrainingDatasetReadService.RetainedHistoryAccess access, HistoryEnrollment enrollment,
+            TrainingDatasetReadService.HistoryRequest request) {
         var statement = new CreateTrainingDatasetStatement(Identifier.of(catalog, schema, name), version,
                 true, enrollment.definition());
-        return access.enroll(statement, session, enrollment.executionId()).thenApply(published -> {
+        return access.enroll(statement, session, enrollment.executionId(), request).thenApply(published -> {
             var definition = published.definition();
             return new HistoryPublication(catalog, schema, name, version, published.readManifestSha256().orElseThrow(),
                     definition.columns(), definition.outputSchemaSha256(), definition.retentionUntil().toEpochMilli());
@@ -481,11 +484,9 @@ public final class TrainingDatasetsResource {
         private static final byte MERGE_KEY_PREFIX = (byte) 0xfe;
 
         QueryAcceptanceRequest issue(String principal, String queryId, Key dataset, String manifest, String key) {
-            var id = dataset.id();
             var ticket = peers.issue(owner.get(), queryId, principal);
             String keyDigest = digest(List.of("retained-merge-key-v1", key));
-            String request = digest(List.of("retained-merge-v1", id.tenantId(), id.catalogName(), id.schemaName(),
-                    id.datasetName(), Long.toString(dataset.version()), manifest));
+            String request = TrainingDatasetReadService.mergeRequestFingerprint(dataset, manifest);
             return new QueryAcceptanceRequest(principal, keyDigest, request, ticket);
         }
 
@@ -496,6 +497,27 @@ public final class TrainingDatasetsResource {
             for (String field : fields) Sha256Digests.updateUtf8Frame(digest, field);
             return java.util.HexFormat.of().formatHex(digest.digest());
         }
+    }
+
+    private static org.pangrova.security.api.authentication.ForegroundAuthenticationProof historyProof(
+            ContainerRequestContext context, QuerySession session) {
+        if (!(context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY)
+                instanceof org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof)
+                || !session.userIdentity().equals(proof.identity())) {
+            throw new jakarta.ws.rs.ForbiddenException("History requires the original authenticated actor");
+        }
+        return proof;
+    }
+
+    private TrainingDatasetReadService.HistoryRequest historyRequest(ContainerRequestContext context,
+            QuerySession session) {
+        var proof = historyProof(context, session);
+        var route = mergeReceipts.orElseThrow(
+                () -> new jakarta.ws.rs.ServiceUnavailableException("Signed query receipts are unavailable"));
+        String principal = session.userIdentity().principal();
+        return new TrainingDatasetReadService.HistoryRequest(proof, (id, fingerprint) ->
+                new QueryAcceptanceRequest(principal, MergeReceipts.digest(List.of("retained-history-execution-v1", id)),
+                        fingerprint, route.peers().issue(route.owner().get(), id, principal), false));
     }
 
     /** Explicit private maintenance of the source already bound to the retained dataset. */
@@ -510,14 +532,14 @@ public final class TrainingDatasetsResource {
         var manifest = requestManifest(request);
         String idempotency = context.getHeaderString("Idempotency-Key");
         if (!asynchronousMerge(context.getHeaderString("Prefer"), idempotency)) {
-            history.mergeBase(dataset, manifest, session)
+            history.mergeBase(dataset, manifest, session, historyRequest(context, session))
                     .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
             return;
         }
         var receipts = mergeReceipts.orElseThrow(
                 () -> new jakarta.ws.rs.ServiceUnavailableException("Signed query receipts are unavailable"));
-        var acceptance = receipts.issue(session.userIdentity().principal(), session.queryId(), dataset,
-                manifest, idempotency);
+        var acceptance = new TrainingDatasetReadService.HistoryRequest(historyProof(context, session),
+                (id, fingerprint) -> receipts.issue(session.userIdentity().principal(), id, dataset, manifest, idempotency));
         history.submitMergeBase(dataset, manifest, session, acceptance).thenApply(QueryResponseMapper::submission)
                 .whenComplete((receipt, failure) -> {
                     if (failure == null) {
@@ -549,7 +571,7 @@ public final class TrainingDatasetsResource {
         var access = history();
         var scope = parseHistoryStage(request, false);
         access.openStage(key(session, catalog, schema, name, version), scope.manifestSha256(), scope.checkpoint(),
-                session).whenComplete((result, failure) -> {
+                session, historyRequest(context, session)).whenComplete((result, failure) -> {
                     if (failure != null) {
                         resumeFailure(response, failure);
                         return;
@@ -574,7 +596,7 @@ public final class TrainingDatasetsResource {
         var access = history();
         var scope = parseHistoryStage(request, true);
         access.nextStage(key(session, catalog, schema, name, version), scope.manifestSha256(),
-                scope.checkpoint().orElseThrow(), session)
+                scope.checkpoint().orElseThrow(), session, historyRequest(context, session))
                 .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
     }
 

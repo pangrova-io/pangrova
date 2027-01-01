@@ -340,6 +340,19 @@ stores the identity, state, epoch and reference. Each tenant has at most 64
 current names. A listing reads one bounded tenant prefix and returns only
 definitions still visible to their creators.
 
+A managed Lance table declared with `'cdc.target.kind'='EVENT_TABLE'` requires
+the ordered columns and nullability in `RealtimeCdcEventSchema` and
+`PRIMARY KEY (event_id)`. The Coordinator checks CREATE permission on the
+schema and reserves the table identity in MetaServer. An enrolled Worker
+prepares the empty Lance transaction (v1). A different Worker opens the exact
+v1 receipts to initialize MemWAL (v2). Each version writes the transaction
+before its manifest using conditional creation in the qualified S3 warehouse.
+MetaServer records each permission before the write and checks the exact
+provider version and digest. An observer independent of the v2 producer must
+reopen both objects before MetaServer can publish the event head. An unknown
+response requires resolution by original operation ID. Replaying an issued
+permission cannot authorize a second write.
+
 Retained event history requires a streaming query role, a dataset service
 and the original commit journal. The caller must own the
 stream and retain INSERT on its target. The Coordinator reads the protected
@@ -349,6 +362,14 @@ SELECT and unrestricted metadata access on the destination before and after
 reading the original committed interval. A changed authorization revision,
 stream epoch, checkpoint, target or definition prevents disclosure. Offset
 progress alone cannot establish an event batch.
+
+Before observing the first fragment, the registered Worker confirms the SHA-256
+of its complete observation command over the private mTLS endpoint
+`POST /v1/task/realtime-history/proof`. The Coordinator matches the certificate
+to the selected Worker and process incarnation, then rechecks the live execution,
+source pin, manifest, page and deadline. A digest can be confirmed once during
+that dispatch. Only a matching reply allows the Worker to observe the control
+epoch. Task admission and publication still require their own proofs.
 
 The [CDC consumer endpoints](../getting-started/clients/rest-api.md) resolve
 the current QUERY Coordinator and active tenant for each request. MetaServer

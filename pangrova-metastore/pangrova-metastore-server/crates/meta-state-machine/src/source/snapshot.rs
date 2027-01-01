@@ -2,6 +2,7 @@
 //! selected canonical records from the same inactive/pinned generation.
 //! No provider IO, current ACL replay override, or compatibility row parser.
 mod generation;
+mod event_merge;
 mod index_retirement;
 mod index_text_commit;
 mod compaction;
@@ -1357,6 +1358,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 use meta_protocol::source::event::publication::{creation_key, Row};
                 let g = self.generation;
                 match row {
+                    Row::Merge(m) => self.check_event_merge(m,record.revision)?,
                     Row::Genesis(input) => {
                         use meta_protocol::source::lance::{declaration_key,Slot};
                         let id=input.source.table_uuid().map_err(err)?;
@@ -1495,6 +1497,12 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 };
                 if i.original.source != h.source || i.head().map_err(err)?.is_none() {
                     return Err(err("event head precedes adoption"));
+                }
+                if h.version()==3 {
+                    let key=meta_protocol::source::event::merge::Command::key_for(self.generation,&h.source).map_err(err)?;
+                    if !matches!(self.optional_record(key)?,Some(v) if v.revision==record.revision &&
+                         matches!(v.value,SourceRelativeValue::Source(SourceCell::EventPublication(Row::Merge(ref m))) if m.command.adopted()))
+                    {return Err(err("missing atomic event merge receipt"))}
                 }
                 self.catalog_revision(&h.source)?;
             }

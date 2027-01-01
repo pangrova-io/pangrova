@@ -334,6 +334,13 @@ connector still rejects REST writes through that server.
 
 The Paimon connector supports filesystem (default), REST and catalog-managed S3 reads.
 
+Managed reads and INSERT planning require the original connector session, tenant
+and query owner. Table listing, publication selection and snapshot hold operations
+use this same session. A qualified `$snapshots` read fixes its upper publication
+at discovery. The Coordinator rechecks that boundary and the current authorization
+for each page of up to 64 snapshots. A missing publication, a different table
+identity or a revoked grant stops the read.
+
 #### Mode selection
 
 | Property | Type | Default | Description |

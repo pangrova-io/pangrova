@@ -153,6 +153,12 @@ final class MetaCdcHistory {
      * Every page is selected at the same progress revision. Nothing is written on acknowledgement.
      */
     CdcWriteCheckpoint committed(String fingerprint) throws IOException {
+        return originalCommit(fingerprint).checkpoint();
+    }
+
+    record OriginalCommit(long ordinal, CdcWriteCheckpoint checkpoint) {}
+
+    OriginalCommit originalCommit(String fingerprint) throws IOException {
         if (!fingerprint.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Invalid CDC fingerprint");
         var chain = new Chain(true);
         var first = pages.read(Optional.empty(), 0);
@@ -164,7 +170,7 @@ final class MetaCdcHistory {
             for (var row : page.getRowsList()) {
                 require(ordinal > 0 && row.getOrdinal() == ordinal);
                 var checkpoint = chain.original(row, ordinal == first.getTotal());
-                if (fingerprint.equals(checkpoint.commitFingerprint())) return checkpoint;
+                if (fingerprint.equals(checkpoint.commitFingerprint())) return new OriginalCommit(ordinal, checkpoint);
                 ordinal--;
             }
             if (ordinal > 0) page = pages.read(Optional.empty(), ordinal + 1);

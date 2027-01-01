@@ -330,7 +330,9 @@ public final class WorkerHttpBootstrap {
                 var stores = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover();
                 try {
                     history = new org.pangrova.worker.dataset.NativeRealtimeHistoryControl(config.workerId(),
-                            refs.taskManager(), catalogs, memory, stores, qualification::supports);
+                            refs.taskManager(), catalogs, memory, stores, qualification::supports,
+                            refs.realtimeEventProof().orElseThrow(() -> new IllegalStateException(
+                                    "Retained event history requires the registered Worker proof transport")));
                 } catch (RuntimeException | Error failure) {
                     closeAfterFailure(failure, stores);
                     throw failure;

@@ -35,11 +35,15 @@ import java.util.UUID;
 public interface RealtimeMergeAuthority {
     /** Catalog owner of the durable publication, issued requests and receipts. */
     interface Provider {
+        RealtimeMergeTarget realtimeMergeTarget(ConnectorSession session, RealtimeEventHistoryAuthority.Selection selection,
+                RealtimeEventHistoryAuthority.FrozenStage frozen, NativeDatasetReadReceiptPort.ReadPlanningLimits limits);
         RealtimeMergeAuthority realtimeMergeAuthority();
     }
 
     /** Held, independently observed source and its explicitly authorized successor. */
     interface Publisher {
+        RealtimeMergeTarget realtimeMergeTarget(ConnectorSession session, RealtimeEventHistoryAuthority.Selection selection,
+                RealtimeEventHistoryAuthority.FrozenStage frozen, NativeDatasetReadReceiptPort.ReadPlanningLimits limits);
         SourceSnapshot mergeRetainedBase(ConnectorSession session, RealtimeEventHistoryAuthority.Selection original,
                 RealtimeEventHistoryAuthority.FrozenStage frozen, RealtimeMergeTarget successor,
                 RealtimeEventHistoryAuthority.HistoryReadTarget writer,
@@ -302,6 +306,8 @@ public interface RealtimeMergeAuthority {
 
     Issued issueCommand(Generation generation, Command command, String endpoint);
     void joinCommand(Generation generation, Reply reply);
+    /** Disarm only the process-local callback. An unjoined command remains entered in Meta. */
+    void closeDispatch(Issued issued);
     void requireCommandProof(Command command);
     SourceSnapshot adoptMerge(Generation generation);
 

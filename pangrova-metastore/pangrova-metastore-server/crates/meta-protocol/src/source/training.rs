@@ -3,6 +3,7 @@
 //! and all physical holds have one revision and enter the snapshot together.
 pub mod media;
 pub mod ordinary;
+pub mod history;
 use crate::{
     command::{framed, read_frame, InstantValue},
     index::Hash,

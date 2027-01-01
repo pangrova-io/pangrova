@@ -45,6 +45,10 @@ public final class RealtimeEventPublicationClient {
         this.route = route;
     }
 
+    public RealtimeEventMergeClient merges() {
+        return new RealtimeEventMergeClient(this, new RealtimeEventPostingClient(channel, route));
+    }
+
     /** Identity signed by the statement issuer before any Worker dispatch. */
     public record Original(DdlOwner owner, String acceptance, long revision, String schema, String table,
             String release, PrepareRealtimeEventInitializationRequest preparation) {
@@ -295,7 +299,7 @@ public final class RealtimeEventPublicationClient {
         }
     }
 
-    private SourceMutationCall<Boolean> mutation(byte[] body, Instant deadline) {
+    SourceMutationCall<Boolean> mutation(byte[] body, Instant deadline) {
         var operation = ByteString.copyFrom(hash(OPERATION, body));
         var command = SourcePublicationIntentCodec.command(
                 SourceIntentKind.SOURCE_INTENT_KIND_EVENT_PUBLICATION_VALUE, operation, body, deadline);

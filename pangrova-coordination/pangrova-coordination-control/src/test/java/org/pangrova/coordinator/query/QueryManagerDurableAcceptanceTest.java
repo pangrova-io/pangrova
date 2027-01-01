@@ -92,6 +92,42 @@ class QueryManagerDurableAcceptanceTest {
     }
 
     @Test
+    void authenticatedHistoryReturnsItsCallbackResultOnlyAfterDurableAdmission() throws Exception {
+        var journal = new SessionJournal(Projection.NONE);
+        var manager = sessionManager(journal);
+        var caller = session("q-history", "alice").withTenantId("tenant");
+        var proof = new OrdinaryProof(caller.userIdentity());
+        var request = new QueryAcceptanceRequest("alice", KEY_DIGEST, FINGERPRINT,
+                routedWrite(FINGERPRINT).ownerEndpoint(), false);
+        var calls = new AtomicInteger();
+        org.pangrova.query.lifecycle.QueryExecutionPort.AdmittedWrite enroll = (state, owner) -> {
+            assertThat(journal.accepted).isNotNull();
+            assertThat(state.journalGrant().executionId()).isEqualTo(owner.queryId());
+            calls.incrementAndGet();
+            state.markNoResult();
+            state.toFinisher().run();
+            return CompletableFuture.completedFuture(org.pangrova.query.lifecycle.QueryDispatchOutcome.none());
+        };
+        var action = QueryManager.RetainedHistoryAction.ENROLL;
+        assertThatThrownBy(() -> manager.submitAuthenticatedHistory(action, caller,
+                routedWrite(FINGERPRINT), proof, enroll)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> manager.submitAuthenticatedHistory(QueryManager.RetainedHistoryAction.STAGE,
+                caller, request, proof, enroll)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> manager.submitAuthenticatedHistory(action, caller, request,
+                new OrdinaryProof(session("q-history", "eve").userIdentity()), enroll))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(journal.prepared).isEmpty();
+        var result = manager.submitAuthenticatedHistory(action, caller, request, proof, enroll)
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertThat(result.queryId()).isEqualTo("q-history");
+        assertThat(result.state()).isEqualTo(QueryState.FINISHED);
+        assertThat(journal.proof.orElseThrow()).isSameAs(proof);
+        assertThat(journal.accepted.acceptance().requestFingerprint()).isEqualTo(ORDINARY_SCOPE);
+        assertThat(calls).hasValue(1);
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
     void acceptedWriteExecutesOnlyTheOriginalClosureAndReplaysOnlyItsReceipt() throws Exception {
         var journal = new InMemoryQueryStateJournal();
         var first = manager(firstDispatcher, journal);

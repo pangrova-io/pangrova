@@ -30,9 +30,11 @@ import java.util.function.Supplier;
 /** The same Meta runtime owns the serving deployment, task custody and stage receipts. */
 final class MetaNativeDatasetAuthorities {
     private final CoordinatorMetaRuntime runtime;
+    private final Optional<java.nio.file.Path> plugins;
     private final MetaCatalogDeploymentProjection projection;
     private final MetaLanceOrdinarySlots files;
     private final MetaRealtimeEventStages events;
+    private final MetaRealtimeMerge.Dispatches mergeDispatches = new MetaRealtimeMerge.Dispatches();
     private final Supplier<OptionalLong> maintenance;
     private final Optional<CoordinatorMetaCatalogAuthority> authority;
     private final Supplier<MetaIcebergServingReads> iceberg;
@@ -41,12 +43,13 @@ final class MetaNativeDatasetAuthorities {
             Supplier<OptionalLong> maintenance) {
         this(runtime, catalogs, maintenance, null, () -> {
             throw new CatalogBackendException("The admitted Iceberg read owner is unavailable");
-        });
+        }, Optional.empty());
     }
 
     MetaNativeDatasetAuthorities(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentProjection catalogs,
             Supplier<OptionalLong> maintenance, CoordinatorMetaCatalogAuthority authority,
-            Supplier<MetaIcebergServingReads> iceberg) {
+            Supplier<MetaIcebergServingReads> iceberg, Optional<java.nio.file.Path> plugins) {
+        this.plugins = Objects.requireNonNull(plugins);
         this.iceberg = Objects.requireNonNull(iceberg);
         this.runtime = Objects.requireNonNull(runtime);
         this.projection = Objects.requireNonNull(catalogs);
@@ -91,7 +94,7 @@ final class MetaNativeDatasetAuthorities {
                     authority.orElseThrow(() -> new CatalogBackendException("Missing Paimon catalog authority")));
             return new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority(), host);
         }
-        return new MetaNativeSourceCatalog(descriptor, eligible, lanceFiles(descriptor));
+        return new MetaEventSourceCatalog(descriptor, eligible, lanceFiles(descriptor), runtime, mergeDispatches, plugins);
     }
 
     StageFileSnapshotAuthority stageFiles(SourceCatalogDeployment deployment) {

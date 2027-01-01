@@ -5,6 +5,8 @@ import io.grpc.Channel;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RetainedEventDataset;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.TerminalReceipt;
 import org.pangrova.protocol.catalog.RealtimeEventStageAuthority.Slot;
@@ -42,6 +44,52 @@ public final class RealtimeEventPostingClient {
 
     public record Call(SourceCoordinatorActor actor, Instant deadline, MetaCallDeadline workflow) {}
 
+    /** Check the event-table policy only. No data, membership or declaration is disclosed. */
+    public boolean permitsHistory(Call call, ReadRealtimeEventPublicationRequest selection, boolean merge) {
+        var request = historyRequest(selection, new byte[]{0, 0, 5, (byte) (merge ? 1 : 0)});
+        var result = selected(call, request, true);
+        if (result.isEmpty()) return false;
+        var empty = result.orElseThrow().toBuilder().clearSelection().clearApplied().clearObservedAt()
+                .clearObservationExpiresAt().build();
+        if (!empty.equals(RealtimeEventPublicationObservation.getDefaultInstance())) throw invalid(ERROR);
+        return true;
+    }
+
+    /** Reopen only the admitted Dataset's original initialized base and physical declaration. */
+    public RealtimeEventPublicationObservation historyBase(Call call, ReadRealtimeEventPublicationRequest selection,
+            DdlOwner owner, String acceptanceSha256, RetainedEventDataset dataset) {
+        if (!dataset.tenant().equals(selection.getTenant())) throw invalid(ERROR);
+        var body = encode(out -> {
+            out.writeShort(0);
+            out.writeByte(6);
+            SourceCatalogIntentCodec.writeOwner(out, owner);
+            out.write(SourceCatalogIntentCodec.digestBytes(acceptanceSha256));
+            text(out, dataset.tenant(), MAX_ID);
+            text(out, dataset.catalog(), MAX_ID);
+            text(out, dataset.schema(), MAX_ID);
+            text(out, dataset.name(), MAX_ID);
+            out.writeLong(dataset.version());
+            out.write(dataset.manifestSha256().map(SourceCatalogIntentCodec::digestBytes).orElseGet(() -> new byte[32]));
+        });
+        var row = selected(call, historyRequest(selection, body));
+        if (row.getCurrentEventStep().isEmpty() || row.getCurrentEventStep().size() > 48 * 1024
+                || row.getTableUuid().size() != 16 || row.getTableId().isBlank() || row.getGeneration() <= 0
+                || !row.getUri().startsWith("s3://") || row.getScopeSha256().size() != 32
+                || row.getMembership().size() != 32 || row.getSchemaSha256().size() != 32
+                || row.getStore().isBlank() || row.getRows() != 0 || row.hasMergedData()
+                || !row.hasManifest() || !row.hasTransaction() || row.getStagesCount() != 0
+                || !row.getSeal().isEmpty()) throw invalid(ERROR);
+        return row;
+    }
+
+    private static ReadRealtimeEventPublicationRequest historyRequest(
+            ReadRealtimeEventPublicationRequest selection, byte[] body) {
+        if (selection.getResolveAuthorizationRevision() <= 0 || !selection.getOriginalEventStep().isEmpty()
+                || !selection.getTableId().isEmpty() || !selection.getMembership().isEmpty()
+                || !selection.getManifestSha256().isEmpty() || selection.hasClaim()) throw invalid(ERROR);
+        return selection.toBuilder().setOriginalEventStep(ByteString.copyFrom(body)).build();
+    }
+
     public RealtimeEventPublicationObservation read(Call call, ReadRealtimeEventPublicationRequest selection) {
         if (!selection.getOriginalEventStep().isEmpty()) throw invalid(ERROR);
         var row = selected(call, selection);
@@ -62,7 +110,12 @@ public final class RealtimeEventPostingClient {
         }
     }
 
-    private RealtimeEventPublicationObservation selected(Call call, ReadRealtimeEventPublicationRequest selection) {
+    RealtimeEventPublicationObservation selected(Call call, ReadRealtimeEventPublicationRequest selection) {
+        return selected(call, selection, false).orElseThrow();
+    }
+
+    private Optional<RealtimeEventPublicationObservation> selected(Call call,
+            ReadRealtimeEventPublicationRequest selection, boolean privilegeCheck) {
         var request = selection.toBuilder().setRoute(route).setCoordinatorId(call.actor().coordinatorId())
                 .setIncarnation(call.actor().coordinatorIncarnation())
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(call.deadline())).build();
@@ -71,8 +124,11 @@ public final class RealtimeEventPostingClient {
         call.workflow().limit(call.deadline());
         var response = MetaClient.unary(channel, method, request, LIMIT, call.workflow());
         if (response.hasUnavailable()) {
-            throw new IllegalStateException("Event publication refused "
-                    + SourceAuthorityChecks.requireReason(response.getUnavailable()));
+            var reason = SourceAuthorityChecks.requireReason(response.getUnavailable());
+            if (privilegeCheck && reason == org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.PERMISSION_DENIED) {
+                return Optional.empty();
+            }
+            throw new IllegalStateException("Event publication refused " + reason);
         }
         var row = response.getObservation();
         if (!response.hasObservation() || !row.getSelection().equals(request)) {
@@ -82,7 +138,7 @@ public final class RealtimeEventPostingClient {
                 row.getApplied(), row.getObservedAt(), call.deadline());
         call.workflow().limit(ReadObservationChecks.requireExpiry(observed, row.getObservationExpiresAt(),
                 call.deadline(), ERROR));
-        return row;
+        return Optional.of(row);
     }
 
     public static ByteString template(RealtimeEventPublicationObservation row, PublicationStage stage) {

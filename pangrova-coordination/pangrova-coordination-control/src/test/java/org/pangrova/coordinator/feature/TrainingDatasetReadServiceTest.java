@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.feature;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.query.runtime.QueryManager.RetainedHistoryAction;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.coordinator.CanonicalTaskRequestTestFixture;
 import org.pangrova.coordinator.query.execution.dispatch.dag.handler.DispatchCanceller;
@@ -65,6 +66,24 @@ class TrainingDatasetReadServiceTest {
                     .setOwnerIncarnation("owner-incarnation").setFencingToken(43))
             .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
                     .setAdmissionDomainId("worker-domain").setIncarnationId("worker-incarnation")).build();
+
+    @Test
+    void historyFingerprintBindsTheExactPurposeAndPublishedManifest() {
+        var key = new TrainingDatasetLifecycleStore.Key(new TrainingDatasetId("tenant", "lake", "raw", "events"), 1);
+        String enrollment = "0".repeat(64);
+        assertThat(TrainingDatasetReadService.historyFingerprint(RetainedHistoryAction.ENROLL, key, enrollment))
+                .isEqualTo("9fe16b830296eafa9bb2cd674148fa7532278b00f40518caee2f9586d2b9ae1f");
+        assertThat(TrainingDatasetReadService.historyFingerprint(RetainedHistoryAction.MERGE, key, MANIFEST))
+                .isEqualTo("0414763b284603e134ea52368388f04e0a962a336611cf37a1ead4835d471f92");
+        assertThat(TrainingDatasetReadService.historyFingerprint(RetainedHistoryAction.STAGE, key, MANIFEST))
+                .isEqualTo("90666d5a75aeb03c2d9ab32760dd071e2d16c5a03ae7988bfc645cd074a1ea26");
+        assertThat(TrainingDatasetReadService.historyFingerprint(RetainedHistoryAction.SUCCESSOR, key, MANIFEST))
+                .isEqualTo("2608de18d92e84f782e89a6d01ac47b13524db3f883ddc1dd415f34ea94332df");
+        assertThatThrownBy(() -> TrainingDatasetReadService.historyFingerprint(
+                RetainedHistoryAction.MERGE, key, enrollment)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetReadService.historyFingerprint(
+                RetainedHistoryAction.ENROLL, key, MANIFEST)).isInstanceOf(IllegalArgumentException.class);
+    }
 
     @Test
     void successfulNativeCompletionBeforeHttpAckStillPublishesItsHeldFlightResult() {

@@ -24,7 +24,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final WorkerNativeDatasetControl.Dependencies dependencies;
     private final MetaNativeDatasetAuthorities meta;
     private final org.pangrova.security.api.secret.SecretResolver secrets;
-    private boolean closed;
+    private volatile boolean closed;
     private TrustedScalarIndexCoordinatorRelease scalarIndexRelease;
     private TrustedScalarIndexCoordinatorRelease.SelectedRead scalarIndexReadRelease;
     private EnrolledWorker scalarReadEnrollment;
@@ -71,6 +71,21 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
         return Optional.of(meta.controlPlane(catalog, dependencies, client, Optional.ofNullable(realtimeEvents)));
+    }
+
+    /** Resolve the live deployment on every use. History grants never become generic connector capabilities. */
+    synchronized Optional<org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.ReadPlanner>
+            realtimeHistory(CatalogDescriptor catalog) {
+        return sourceForCatalog(catalog)
+                .filter(org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.class::isInstance)
+                .map(selected -> new WorkerNativeDatasetControl(catalog, dependencies, client, selected, secrets,
+                        Optional.ofNullable(realtimeEvents)));
+    }
+
+    void confirmHistory(String id, org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            com.google.protobuf.ByteString digest) {
+        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
+        dependencies.confirmHistory(id, peer, digest);
     }
 
     synchronized void installBlobExtent(CoordinatorBlobExtentDeployment installed) {

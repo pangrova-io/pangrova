@@ -65,43 +65,30 @@ class MetaPaimonServingCatalogTest {
             "paimon", CatalogState.ACTIVE, PROPERTIES, "", Set.of("tenant"), "paimon-inc", 2);
 
     @Test
-    void sessionlessAndStubCallsStayFailedClosed() {
-        var catalog = catalog();
+    void noReadOrHoldMayUseAnAbsentSession() {
         var host = new MetaPaimonServingHost(DESCRIPTOR, eligible(), new FakeAuthority());
         var wired = new MetaNativeSourceCatalog(DESCRIPTOR, eligible(), new MetaStageFileAuthority(), host);
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "events"));
         var fixture = new Fixture();
-        for (var serving : List.of(catalog.paimonServingCatalog(), wired.paimonServingCatalog())) {
-            assertThatThrownBy(() -> serving.select(key, OptionalLong.empty()))
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("requires the original authenticated Meta owner");
-            assertThatThrownBy(() -> serving.tables("tenant"))
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("requires the original authenticated Meta owner");
-            assertThatThrownBy(() -> serving.pin(fixture.publication, datasetOwner()))
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("requires the original authenticated Meta owner");
-            assertThatThrownBy(() -> serving.validate(fixture.publication, datasetOwner()))
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("requires the original authenticated Meta owner");
-            assertThatThrownBy(() -> serving.revoke(fixture.publication, datasetOwner()))
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("requires the original authenticated Meta owner");
-            assertThatThrownBy(() -> serving.acceptedRequest(fixture.publication, datasetOwner()))
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("requires the original authenticated Meta owner");
-            assertThatThrownBy(() -> serving.members(fixture.publication, datasetOwner(), 0, 1))
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("requires the original authenticated Meta owner");
-            assertThatThrownBy(() -> serving.requireFiles(fixture.publication, datasetOwner(), List.of()))
-                    .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("requires the original authenticated Meta owner");
+        var serving = wired.paimonServingCatalog();
+        for (var absent : java.util.Arrays.asList(null, sessionWithoutAuthority())) {
+            assertThatThrownBy(() -> serving.select(absent, key, OptionalLong.empty()))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> serving.initial(absent, key)).isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> serving.tables(absent, "tenant")).isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> serving.pin(absent, fixture.publication, datasetOwner()))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> serving.validate(absent, fixture.publication, datasetOwner()))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> serving.revoke(absent, fixture.publication, datasetOwner()))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> serving.acceptedRequest(absent, fixture.publication, datasetOwner()))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> serving.members(absent, fixture.publication, datasetOwner(), 0, 1))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThatThrownBy(() -> serving.requireFiles(absent, fixture.publication, datasetOwner(), List.of()))
+                    .isInstanceOf(AccessDeniedException.class);
         }
-        assertThatThrownBy(() -> catalog.paimonServingCatalog().select(session(), key, OptionalLong.empty()))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("requires the original authenticated Meta owner");
-        assertThatThrownBy(() -> wired.paimonServingCatalog().select(null, key, OptionalLong.empty()))
-                .isInstanceOf(AccessDeniedException.class);
     }
 
     @Test
@@ -153,6 +140,37 @@ class MetaPaimonServingCatalogTest {
         assertThatThrownBy(() -> host.select(session(), key, OptionalLong.empty()))
                 .isInstanceOf(AccessDeniedException.class)
                 .hasMessageContaining("deployment or revision");
+    }
+
+    @Test
+    void historyRechecksTheOriginalBoundaryAndCurrentAuthorityOnEveryPage() {
+        var fixture = new Fixture();
+        var authority = new FakeAuthority();
+        var reads = new FakeReads(fixture);
+        authority.reads = reads;
+        var eligible = new MetaNativeDatasetAuthorities.EligibleReads(ignored -> false, ignored -> true,
+                ignored -> false, ignored -> false);
+        var host = new MetaPaimonServingHost(DESCRIPTOR, eligible, authority);
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "events"));
+        var caller = session();
+        var boundary = fixture.publication;
+        assertThat(host.historyPage(caller, key, boundary, 0, 64)).containsExactly(boundary);
+        assertThat(host.historyPage(caller, key, boundary, 1, 1)).isEmpty();
+        assertThatThrownBy(() -> host.historyPage(caller, key, boundary, 0, 65))
+                .isInstanceOf(IllegalArgumentException.class);
+        var renamed = new SourceTableKey("tenant", new SchemaTableName("db", "renamed"));
+        assertThatThrownBy(() -> host.historyPage(caller, renamed, boundary, 0, 1))
+                .isInstanceOf(AccessDeniedException.class);
+        var different = new PaimonRetainedPublication(boundary.root(), UUID.randomUUID(), boundary.snapshot(),
+                boundary.fingerprint(), boundary.requestSha256(), boundary.membershipSha256(), boundary.memberCount());
+        assertThatThrownBy(() -> host.historyPage(caller, key, different, 0, 1))
+                .isInstanceOf(AccessDeniedException.class);
+        var unqualified = new MetaPaimonServingHost(DESCRIPTOR, eligible(), authority);
+        assertThatThrownBy(() -> unqualified.historyPage(caller, key, boundary, 0, 1))
+                .isInstanceOf(AccessDeniedException.class);
+        authority.observation.principal = "revoked";
+        assertThatThrownBy(() -> host.historyPage(caller, key, boundary, 1, 1))
+                .isInstanceOf(AccessDeniedException.class);
     }
 
     @Test
@@ -293,10 +311,6 @@ class MetaPaimonServingCatalogTest {
         assertThatThrownBy(() -> MetaPaimonServingHost.resolveFiles(oversized.publication,
                 oversized.declaration, oversized.receipts, List.of(foreignOrdinal)))
                 .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    private static MetaNativeSourceCatalog catalog() {
-        return new MetaNativeSourceCatalog(DESCRIPTOR, eligible(), new MetaStageFileAuthority());
     }
 
     private static MetaNativeDatasetAuthorities.EligibleReads eligible() {

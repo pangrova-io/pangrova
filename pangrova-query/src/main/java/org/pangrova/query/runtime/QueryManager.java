@@ -314,6 +314,47 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 Optional.of(foreground)).receipt().minimalCompletionStage();
     }
 
+    /** Server-owned Dataset actions. Only MERGE can also be submitted with a replay key. */
+    public enum RetainedHistoryAction {
+        ENROLL("DATASET RETAINED HISTORY ENROLL", true),
+        MERGE("REALTIME MERGE RETAINED BASE", true),
+        STAGE("DATASET RETAINED HISTORY STAGE", false),
+        SUCCESSOR("DATASET RETAINED HISTORY SUCCESSOR", false);
+
+        private final String label;
+        private final boolean write;
+
+        RetainedHistoryAction(String label, boolean write) {
+            this.label = label;
+            this.write = write;
+        }
+
+        public String label() {
+            return label;
+        }
+    }
+
+    /** The signed actor, owner route and immutable selector enter the original ordinary journal together. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QuerySubmissionResult> submitAuthenticatedHistory(RetainedHistoryAction action,
+            QuerySession session, QueryAcceptanceRequest acceptance, ForegroundAuthenticationProof proof,
+            QueryExecutionPort.AdmittedOperation operation) {
+        if (action == null || proof == null || acceptance == null || acceptance.ownerEndpoint() == null
+                || acceptance.ownerEndpoint().routeTicket() == null || acceptance.ownerEndpoint().routeTicket().isBlank()
+                || session.tenantId() == null || session.tenantId().isBlank() || session.userIdentity() == null
+                || !session.userIdentity().equals(proof.identity()) || operation instanceof InternalQueryWrite
+                || action.write != (operation instanceof QueryExecutionPort.AdmittedWrite)
+                || action.write == (operation instanceof QueryExecutionPort.AdmittedRead)
+                || acceptance.explicitKey() && action != RetainedHistoryAction.MERGE) {
+            throw new IllegalArgumentException("History requires its original foreground actor, action and owner route");
+        }
+        if (acceptance.explicitKey() && asyncSubmission == null) {
+            throw new IllegalStateException("Asynchronous query admission is unavailable");
+        }
+        return startSubmission(session.queryId(), action.label, session, acceptance, operation, null, true, null, null,
+                Optional.of(proof)).receipt().minimalCompletionStage();
+    }
+
     /** Journal the original Dataset version/manifest before compiling its retained read. */
     @org.pangrova.common.api.annotation.Internal
     public CompletionStage<QuerySubmissionResult> submitAuthenticatedDatasetSnapshot(String queryId, QuerySession session,
@@ -388,6 +429,13 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         return startSubmission(queryId, diagnosticLabel, session, acceptance, write).receipt().minimalCompletionStage();
     }
 
+    // Dataset endpoints need a live result after durable acceptance. The receipt alone carries
+    // neither the stream endpoint nor the value captured by the metadata callback.
+    private static boolean requiresCallbackResult(boolean foreground, QueryAcceptanceRequest acceptance,
+            QueryExecutionPort.AdmittedOperation callback) {
+        return foreground && callback != null && acceptance != null && !acceptance.explicitKey();
+    }
+
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation) {
         return startSubmission(queryId, sql, session, acceptance, admittedOperation, null,
@@ -455,7 +503,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                         }
                     },
                     ResourceCloser.present(span, Span::end));
-            if (accepted) {
+            if (accepted && !requiresCallbackResult(authenticatedOrdinary, acceptance, admittedOperation)) {
                 return QueryAsyncSubmission.Pending.completed(
                         QueryAcceptance.pending(acceptance, queryId,
                                 QueryAcceptance.DEFAULT_RETENTION_MS).receipt());
@@ -731,7 +779,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             throw failure;
         }
         try {
-            if (acceptanceAdmission != null) {
+            if (acceptanceAdmission != null
+                    && !requiresCallbackResult(authenticatedOrdinary, acceptanceRequest, admittedOperation)) {
                 enqueueAcceptedQuery(queryId, sql, enriched, sm, operation, admittedOperation);
                 return new StartedSubmission(null, null, acceptanceAdmission.acceptance().receipt());
             }

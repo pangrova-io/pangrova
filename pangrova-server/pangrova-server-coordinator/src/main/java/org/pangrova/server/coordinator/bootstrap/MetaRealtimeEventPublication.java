@@ -112,7 +112,7 @@ final class MetaRealtimeEventPublication implements RealtimeEventPublicationAuth
         return row;
     }
 
-    private static ExactReceipt exact(RealtimeEventPublicationObservation row, LanceClosedDataFile file, String path) {
+    static ExactReceipt exact(RealtimeEventPublicationObservation row, LanceClosedDataFile file, String path) {
         var version = new ExactObjectRevision(StorageType.S3, HEX.formatHex(row.getScopeSha256().toByteArray()),
                 file.getObjectKey(), file.getVersionId(), file.getSizeBytes());
         var uri = row.getUri() + "/" + path;

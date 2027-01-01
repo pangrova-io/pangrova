@@ -29,6 +29,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ConnectorHostContextTest {
+    private static org.pangrova.connector.api.session.ConnectorSession session(
+            java.util.Map<String, String> properties) {
+        return new org.pangrova.connector.api.session.ConnectorSession() {
+            @Override public String getUser() { return "reader"; }
+            @Override public Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
+                return Optional.empty();
+            }
+            @Override public Optional<String> getCatalog() { return Optional.of("lake"); }
+            @Override public Optional<String> getSchema() { return Optional.of("db"); }
+            @Override public java.util.Map<String, String> getProperties() { return properties; }
+        };
+    }
+
     @Test
     void privatePaimonInsertRetainsOnlyTheScopedSessionCheck() throws Exception {
         var host = Thread.currentThread().getContextClassLoader();
@@ -137,15 +150,7 @@ class ConnectorHostContextTest {
         var host = Thread.currentThread().getContextClassLoader();
         var calls = new AtomicInteger();
         var table = new SchemaTableName("db", "events");
-        var session = new org.pangrova.connector.api.session.ConnectorSession() {
-            @Override public String getUser() { return "reader"; }
-            @Override public Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
-                return Optional.empty();
-            }
-            @Override public Optional<String> getCatalog() { return Optional.of("lake"); }
-            @Override public Optional<String> getSchema() { return Optional.of("db"); }
-            @Override public java.util.Map<String, String> getProperties() { return java.util.Map.of(); }
-        };
+        var session = session(java.util.Map.of());
         var port = new ExternalSourceRegistrationService() {
             @Override public void register(org.pangrova.connector.api.session.ConnectorSession session,
                     SchemaTableName actual, String location, long version) {
@@ -195,11 +200,14 @@ class ConnectorHostContextTest {
         var table = new SchemaTableName("db", "docs");
         byte[] fingerprint = new byte[32];
         var expectedFailure = new IllegalStateException("ordinary fixture cursor is closed");
+        var originalSession = session(java.util.Map.of("tenant_id", "fixture"));
         var serving = (PaimonServingCatalog) Proxy.newProxyInstance(host, new Class<?>[] {PaimonServingCatalog.class},
                 (proxy, method, arguments) -> {
                     assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
                     calls.incrementAndGet();
                     assertThat(method.getName()).isEqualTo("tables");
+                    assertThat(arguments[0]).isSameAs(originalSession);
+                    assertThat(arguments[1]).isEqualTo("fixture");
                     return List.of(table);
                 });
         var compaction = (PaimonCompactionAuthority) Proxy.newProxyInstance(host,
@@ -256,7 +264,7 @@ class ConnectorHostContextTest {
                 assertThat(sdkSource).isInstanceOf(PaimonServingCatalog.Provider.class)
                         .isInstanceOf(PaimonCompactionAuthority.Provider.class);
                 var selected = ((PaimonServingCatalog.Provider) sdkSource).paimonServingCatalog();
-                assertThat(selected.tables("fixture")).containsExactly(table);
+                assertThat(selected.tables(originalSession, "fixture")).containsExactly(table);
                 assertThat(((PaimonCompactionAuthority.Provider) sdkSource).paimonCompactionAuthority())
                         .isInstanceOf(PaimonCompactionAuthority.class);
                 assertThat(sdkSource.runOrdinaryIcebergMutation(table, () -> {

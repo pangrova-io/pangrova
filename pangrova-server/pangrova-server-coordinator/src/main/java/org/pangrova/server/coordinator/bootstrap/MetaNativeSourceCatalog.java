@@ -3,7 +3,6 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.DistributedWriteAbortReceipt;
-import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.IcebergInitialWriteSeed;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
@@ -17,22 +16,15 @@ import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.PaimonOssLogicalReadSource;
 import org.pangrova.protocol.catalog.OriginalRetainedFile;
-import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
-import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
-import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
 
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalLong;
 
 /**
  * Connector-boundary aggregate for a Meta-managed source deployment. The Meta owners retain
@@ -44,7 +36,7 @@ import java.util.OptionalLong;
  * silent empty authority.
  */
 sealed class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileSnapshotAuthority,
-        PaimonServingCatalog.Provider permits MetaSelectedIcebergCatalog, MetaObservedBtreeCatalog {
+        PaimonServingCatalog.Provider permits MetaSelectedIcebergCatalog, MetaObservedBtreeCatalog, MetaEventSourceCatalog {
     private final CatalogDescriptor descriptor;
     private final MetaNativeDatasetAuthorities.EligibleReads eligible;
     private final MetaStageFileAuthority stageFiles;
@@ -79,7 +71,7 @@ sealed class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileS
     }
 
     @Override public PaimonServingCatalog paimonServingCatalog() {
-        return new MetaPaimonServingCatalog();
+        return paimon.orElseThrow(() -> unsupported("Paimon serving"));
     }
 
     @Override public OriginalRetainedFile pinRetainedStageFile(Publication publication) {
@@ -136,86 +128,5 @@ sealed class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileS
     private UnsupportedOperationException unsupported(String operation) {
         return new UnsupportedOperationException(
                 "Meta source catalog " + operation + " requires the original authenticated Meta owner");
-    }
-
-    /**
-     * Session-less SPI calls stay failed closed: they carry no live tenant/principal/query owner.
-     * Session-bearing overloads delegate to the original Meta Paimon read and Dataset owners.
-     */
-    private final class MetaPaimonServingCatalog implements PaimonServingCatalog {
-        private MetaPaimonServingHost host(String operation) {
-            return paimon.orElseThrow(() -> unsupported("Paimon " + operation));
-        }
-        @Override public Optional<PaimonServingCatalog.Selected> select(SourceTableKey key, OptionalLong snapshot) {
-            throw unsupported("Paimon select");
-        }
-        @Override public List<SchemaTableName> tables(String tenant) { throw unsupported("Paimon tables"); }
-        @Override public void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
-            throw unsupported("Paimon pin");
-        }
-        @Override public void validate(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
-            throw unsupported("Paimon validate");
-        }
-        @Override public void revoke(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
-            throw unsupported("Paimon revoke");
-        }
-        @Override public PaimonAcceptedRequest acceptedRequest(PaimonRetainedPublication publication,
-                SnapshotPinOwner owner) { throw unsupported("Paimon acceptedRequest"); }
-        @Override public List<CatalogObjectMembership.Receipt> members(PaimonRetainedPublication publication,
-                SnapshotPinOwner owner, long start, int limit) { throw unsupported("Paimon members"); }
-        @Override public List<PaimonRetainedFileRead> requireFiles(PaimonRetainedPublication publication,
-                SnapshotPinOwner owner, List<PaimonRetainedFileRead.Candidate> candidates) {
-            throw unsupported("Paimon requireFiles");
-        }
-
-        @Override public Optional<PaimonServingCatalog.Selected> select(ConnectorSession session,
-                SourceTableKey key, OptionalLong snapshot) {
-            return host("select").select(session, key, snapshot);
-        }
-        @Override public Optional<PaimonServingCatalog.Initial> initial(ConnectorSession session,
-                SourceTableKey key) {
-            return host("initial").initial(session, key);
-        }
-        @Override public List<SchemaTableName> tables(ConnectorSession session, String tenant) {
-            return host("tables").tables(session, tenant);
-        }
-        @Override public void pin(ConnectorSession session, PaimonRetainedPublication publication,
-                SnapshotPinOwner owner) {
-            host("pin").pin(session, publication, owner);
-        }
-        @Override public void validate(ConnectorSession session, PaimonRetainedPublication publication,
-                SnapshotPinOwner owner) {
-            host("validate").validate(session, publication, owner);
-        }
-        @Override public void revoke(ConnectorSession session, PaimonRetainedPublication publication,
-                SnapshotPinOwner owner) {
-            host("revoke").revoke(session, publication, owner);
-        }
-        @Override public PaimonAcceptedRequest acceptedRequest(ConnectorSession session,
-                PaimonRetainedPublication publication, SnapshotPinOwner owner) {
-            return host("acceptedRequest").acceptedRequest(session, publication, owner);
-        }
-        @Override public List<CatalogObjectMembership.Receipt> members(ConnectorSession session,
-                PaimonRetainedPublication publication, SnapshotPinOwner owner, long start, int limit) {
-            return host("members").members(session, publication, owner, start, limit);
-        }
-        @Override public List<PaimonRetainedFileRead> requireFiles(ConnectorSession session,
-                PaimonRetainedPublication publication, SnapshotPinOwner owner,
-                List<PaimonRetainedFileRead.Candidate> candidates) {
-            return host("requireFiles").requireFiles(session, publication, owner, candidates);
-        }
-        @Override public boolean supportsSnapshotHistory(PaimonServingCatalog.Selected boundary) {
-            return paimon.map(value -> value.supportsSnapshotHistory(boundary)).orElse(false);
-        }
-        @Override public boolean supportsLookupMorRead(PaimonServingCatalog.Selected boundary) {
-            return paimon.map(value -> value.supportsLookupMorRead(boundary)).orElse(false);
-        }
-        @Override public boolean supportsManifestMetadata(PaimonServingCatalog.Selected boundary,
-                MetadataTableKind kind) {
-            return paimon.map(value -> value.supportsManifestMetadata(boundary, kind)).orElse(false);
-        }
-        @Override public boolean supportsOssLogicalRead(PaimonOssLogicalReadSource source) {
-            return paimon.map(value -> value.supportsOssLogicalRead(source)).orElse(false);
-        }
     }
 }

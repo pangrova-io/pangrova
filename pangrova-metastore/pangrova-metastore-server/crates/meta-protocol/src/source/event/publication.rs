@@ -154,6 +154,7 @@ use objects::{Pair,Genesis};
 pub enum Command {
     Initialize(Box<Intent>),
     Genesis(Box<Genesis>),
+    Merge(Box<merge::Command>),
     Objects(Box<Pair>),
 }
 
@@ -191,6 +192,11 @@ impl Command {
 
     pub fn authority(&self) -> Authority<'_> {
         match self {
+            Self::Merge(m) => {
+                let q=m.selection();
+                Authority{owner:&q.owner,acceptance:q.acceptance,revision:q.revision,principal:&q.principal,
+                    source:&q.source,schema:q.schema,issuer:m.issuer()}
+            }
             Self::Genesis(i) => Authority {
                 owner:&i.owner,acceptance:i.acceptance,revision:i.revision,principal:&i.principal,
                 source:&i.source,schema:i.schema,issuer:&i.producer,
@@ -212,6 +218,7 @@ impl Command {
     }
     pub fn key(&self, g:u64) -> Result<Vec<u8>,CodecError> {
         match self {
+            Self::Merge(i) => i.key(g),
             Self::Genesis(i) => i.key(g),
             Self::Initialize(i) => i.key(g),
             Self::Objects(v) => v.key(g),
@@ -224,6 +231,7 @@ impl Command {
     }
     pub fn contains(&self, original: &Self) -> bool {
         match (self,original) {
+            (Self::Merge(a),Self::Merge(b))=>a.contains(b),
             (Self::Genesis(a),Self::Genesis(b))=>a==b,
             (Self::Initialize(a),Self::Initialize(b))=>a.contains(b),
             (Self::Objects(a),Self::Objects(b))=>a.contains(b),
@@ -232,12 +240,17 @@ impl Command {
     }
     pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError> {
         match self {
+            Self::Merge(v)=>{p.extend([0,0,2]);v.append(p)}
             Self::Genesis(v)=>{p.extend([0,0,3]);v.append(p)}
             Self::Initialize(i)=>i.append(p),
             Self::Objects(v)=>{ p.extend([0,0,1]); v.append(p) }
         }
     }
     pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        if r.rest.starts_with(&[0,0,2]) {
+            r.take(3)?;
+            return Ok(Self::Merge(Box::new(merge::Command::read(r)?)))
+        }
         if r.rest.starts_with(&[0,0,3]) {
             r.take(3)?;
             return Ok(Self::Genesis(Box::new(Genesis::read(r)?)))
@@ -424,6 +437,7 @@ fn require_original_pair(
 pub enum Row {
     Creation(Box<Intent>),
     Genesis(Box<Genesis>),
+    Merge(merge::Record),
     Root(Box<SourceIdentity>),
     Table(Box<SourceIdentity>),
     Objects(Box<Pair>),
@@ -432,6 +446,7 @@ impl Row {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         let mut p = generation_prefix(g)?;
         let (index, digest) = match self {
+            Self::Merge(v) => return v.command.key(g),
             Self::Genesis(v) => return v.key(g),
             Self::Creation(intent) => return intent.key(g),
             Self::Objects(pair) => return pair.key(g),
@@ -445,6 +460,7 @@ impl Row {
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
+            Self::Merge(v) => {p.push(6);v.append(p)}
             Self::Genesis(v) => {p.push(5);v.append(p)}
             Self::Objects(v) => {p.push(4);v.append(p)}
             Self::Creation(v) => {
@@ -467,6 +483,7 @@ impl Row {
             2 => Ok(Self::Root(Box::new(SourceIdentity::read(r)?))),
             3 => Ok(Self::Table(Box::new(SourceIdentity::read(r)?))),
             4 => Ok(Self::Objects(Box::new(Pair::read(r)?))),
+            6 => Ok(Self::Merge(merge::Record::read(r)?)),
             5 => Ok(Self::Genesis(Box::new(Genesis::read(r)?))),
             _ => Err(CodecError::Kind),
         }

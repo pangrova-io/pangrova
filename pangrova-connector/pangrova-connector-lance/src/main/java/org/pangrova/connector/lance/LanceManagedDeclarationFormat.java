@@ -71,6 +71,13 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
     }
 
     @Override
+    public org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeMergeTarget realtimeSuccessor(
+            String catalog, SourceTableState declaration, AcceptedSourceSnapshot base, long rows) {
+        var current = LanceCatalogStore.decode(project(catalog, declaration, 2, 0));
+        return LanceMetadata.realtimeSuccessor(new LanceCatalogStore.Snapshot(current, base), base, rows);
+    }
+
+    @Override
     public SourceTableState project(String catalog, SourceTableState original, long version, long rows) {
         var base = initial(catalog, original);
         if (version < 0 || rows < 0 || version == 0 && rows != 0) {

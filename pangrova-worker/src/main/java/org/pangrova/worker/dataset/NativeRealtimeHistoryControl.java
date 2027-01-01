@@ -50,6 +50,7 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
 
     private final String workerId;
     private final NativeDatasetTaskAuthority taskAuthority;
+    private final NativeRealtimeEventControl.OriginalProof authority;
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private final ObjectStoreAccessorFactory readStores;
@@ -82,7 +83,7 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
     /** Only the actual independently qualified read-only release owner installs this role. */
     public NativeRealtimeHistoryControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
             AllocationListener allocation, ObjectStoreAccessorFactory readStores,
-            Predicate<AcceptedSourceSnapshot> qualified) {
+            Predicate<AcceptedSourceSnapshot> qualified, NativeRealtimeEventControl.OriginalProof authority) {
         if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Actual Worker ID required");
         this.workerId = workerId;
         this.taskAuthority = new NativeDatasetTaskAuthority(tasks);
@@ -90,6 +91,7 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
         this.allocation = Objects.requireNonNull(allocation);
         this.readStores = Objects.requireNonNull(readStores);
         this.qualified = Objects.requireNonNull(qualified);
+        this.authority = Objects.requireNonNull(authority);
         if (!CanonicalProtocolIdentity.current().equals(NativeCapabilityLoader.loadInventory().inventory()
                 .getProtocol())) {
             throw new IllegalStateException("Retained event history requires the actual matching Native inventory");
@@ -105,6 +107,12 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
         if (!qualified.test(source)) {
             throw new IllegalStateException("Original retained event read profile is not independently qualified");
         }
+        // An independently enrolled reader may have seen no ordinary task.
+        // Confirm the original command before learning its epoch or opening storage.
+        requireTarget(original);
+        long deadline = original.getDeadlineEpochMs();
+        long epoch = original.getControlEpoch();
+        taskAuthority.confirmOriginalCommand(() -> authority.requireOriginal(command, deadline), deadline, epoch);
         requireCurrent(original);
         var accepted = original.getStage().getAcceptedBase();
         var lease = catalogs.leaseControl(accepted.getCatalog(), original.getSecurity(), Optional.empty());
@@ -284,9 +292,7 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
             throw new IllegalArgumentException(
                     "Retained event observation requires the original private query envelope");
         }
-        var original = command.getPayload().unpack(LanceRealtimeHistoryObserveRequest.class);
-        NativeRealtimeHistoryReadCodec.requireObservation(original, false);
-        return original;
+        return command.getPayload().unpack(LanceRealtimeHistoryObserveRequest.class);
     }
 
     private void requireStorage(AcceptedSourceSnapshot source, LanceRealtimeHistoryObserveRequest original,
@@ -303,7 +309,7 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
                 .getRelativePath());
     }
 
-    private void requireCurrent(LanceRealtimeHistoryObserveRequest original) {
+    private void requireTarget(LanceRealtimeHistoryObserveRequest original) {
         if (!workerId.equals(original.getTargetWorkerId())
                 || !taskAuthority.workerExecutionIdentity().toProto().equals(original.getTargetWorker())) {
             throw new IllegalArgumentException("Retained event observation differs from the actual registered Worker");
@@ -311,6 +317,10 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
         if (original.getDeadlineEpochMs() <= System.currentTimeMillis()) {
             throw new ControlDeadlineExceededException();
         }
+    }
+
+    private void requireCurrent(LanceRealtimeHistoryObserveRequest original) {
+        requireTarget(original);
         taskAuthority.verifyControlEpochForAdmission(original.getControlEpoch());
         taskAuthority.verifyExecutionOwnerForControl(original.getExecutionId(), original.getExecutionOwner());
     }

@@ -9,6 +9,7 @@ use crate::{
 };
 
 pub mod dispatch;
+pub mod merge;
 pub mod publication;
 pub mod posting;
 pub mod slot;

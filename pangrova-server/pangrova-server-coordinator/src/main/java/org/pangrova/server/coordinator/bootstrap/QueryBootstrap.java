@@ -1680,16 +1680,17 @@ final class QueryBootstrap {
     }
 
     java.util.Optional<org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource.HistoryProof>
-            historyProof() {
+            historyProof(org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource.HistoryObservation observations) {
         if (retainedEventSource == null) return java.util.Optional.empty();
-        return java.util.Optional.of((peer, proof) -> {
+        return java.util.Optional.of(new org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource.HistoryProof(
+                (peer, proof) -> {
             metaRuntime.requireLive();
             var original = taskTracker.getTaskRequest(proof.getTaskId());
             if (original == null) throw new IllegalStateException("Original history task is unavailable");
             var result = trainingDatasetReads.proveOriginalHistoryRead(peer, proof, original.taskRequest());
             metaRuntime.requireLive();
             return result;
-        });
+        }, observations));
     }
 
     java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedHistoryAccess>

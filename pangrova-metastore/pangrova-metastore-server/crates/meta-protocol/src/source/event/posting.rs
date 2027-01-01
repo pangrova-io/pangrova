@@ -66,6 +66,45 @@ impl ResultVersion {
     }
 }
 
+/// A privilege check exposes no publication. Base metadata additionally requires
+/// one admitted operation on the authenticated Dataset.
+#[derive(Clone, Debug)]
+pub enum History {
+    Check { merge: bool },
+    Base {
+        owner: crate::source::publication::DdlExecutionOwner,
+        acceptance: Hash,
+        dataset: crate::source::training::Key,
+        manifest: Hash,
+    },
+}
+
+impl History {
+    pub fn decode(raw: &[u8]) -> Result<Self, CodecError> {
+        match raw {
+            [0, 0, 5, mode @ (0 | 1)] => Ok(Self::Check { merge: *mode == 1 }),
+            [0, 0, 6, body @ ..] => {
+                let mut r = Cursor::new(body);
+                let owner = crate::source::publication::DdlExecutionOwner::read(&mut r)?;
+                let acceptance = bytes(&mut r)?;
+                let dataset = crate::source::training::Key::read(&mut r)?;
+                let manifest = bytes(&mut r)?;
+                r.finish()?;
+                let mut canonical = Vec::new();
+                owner.append(&mut canonical)?;
+                canonical.extend(acceptance);
+                dataset.append(&mut canonical)?;
+                canonical.extend(manifest);
+                if canonical != body || acceptance == [0; 32] {
+                    return Err(CodecError::Inconsistent);
+                }
+                Ok(Self::Base { owner, acceptance, dataset, manifest })
+            }
+            _ => Err(CodecError::Kind),
+        }
+    }
+}
+
 #[derive(Clone,Debug)]
 pub struct Query {
     pub actor: String,
@@ -73,6 +112,8 @@ pub struct Query {
     pub principal: String,
     pub table: crate::source::acl::TableIdentity,
     pub resolve_revision: Option<u64>,
+    pub history: Option<Box<History>>,
+    pub retained:Option<Box<super::merge::Selection>>,
     pub original_step: Option<Box<publication::Command>>,
     pub table_id: String,
     pub catalog_incarnation: String,
@@ -93,7 +134,9 @@ pub struct Observation {
 /// Private CREATE progress never discloses a readable head or a publication assignment.
 #[derive(Clone, Debug)]
 pub enum Publication {
+    HistoryAllowed,
     Head(Box<Head>),
+    Retained(Box<Head>,Vec<u8>),
     Step(Box<publication::Command>),
 }
 

@@ -1066,10 +1066,13 @@ public final class CoordinatorBootstrap {
         var owners = new MetaNativeDatasetAuthorities(metaRuntime, metaCatalogProjection,
                 () -> maintenanceLeaderElection == null ? java.util.OptionalLong.empty()
                         : maintenanceLeaderElection.verifiedHeldEpoch(),
-                security.metaCatalogAuthority(), () -> query.icebergServingReads());
+                security.metaCatalogAuthority(), () -> query.icebergServingReads(), config.core().pluginDirectory());
         nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(), () -> query,
                 ha::haService, owners, secretResolver);
         releasePolicies.realtimeEvents().install(nativeDatasetControl);
+        if (releasePolicies.retainedRealtimeHistory().isPresent()) {
+            nativeReadReceiptPorts.bindRealtimeHistory(nativeDatasetControl::realtimeHistory);
+        }
         var extent = snapshotBlobExtent();
         if (extent != null) nativeDatasetControl.installBlobExtent(extent);
         if (icebergEqualityRead != null) {
@@ -1881,7 +1884,11 @@ public final class CoordinatorBootstrap {
 
     java.util.Optional<org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource.HistoryProof>
             historyProof() {
-        return query.historyProof();
+        return query.historyProof((id, peer, digest) -> {
+            metaRuntime.requireLive();
+            enrolledDatasetControl().confirmHistory(id, peer, digest);
+            metaRuntime.requireLive();
+        });
     }
 
     java.util.Optional<org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange> datasetFileExchange() {

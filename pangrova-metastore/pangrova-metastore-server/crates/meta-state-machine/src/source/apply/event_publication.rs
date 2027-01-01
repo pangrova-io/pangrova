@@ -46,6 +46,9 @@ pub(super) fn creator(
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
+    if let Command::Merge(m)=command {
+        return training::retained_event(selected,m.selection(),route,now,provider,true)
+    }
     let scope = command.authority();
     let source = scope.source;
     let g = selected.generation;
@@ -101,6 +104,14 @@ pub(in crate::source) fn authorize(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
     let Some(mut auth) = creator(selected,command,route,now,provider)? else {return Ok(None)};
+    if let Command::Merge(m)=command {
+        use meta_protocol::root::directory::EXECUTION_OWNER_SCOPE;
+        let Some((execution,_))=selected.active_route(EXECUTION_OWNER_SCOPE)? else {return Ok(None)};
+        if m.deadline()<=now || execution.group_id!=route.group_id || execution.authority_epoch!=m.epoch() {
+            return Ok(None)
+        }
+        auth.expires_at=Some(auth.expires_at.map_or(m.deadline(),|end| end.min(m.deadline())));
+    }
     let Some((workers, _)) = selected.active_route(WORKER_REGISTRY_SCOPE)? else {
         return Ok(None);
     };
@@ -124,6 +135,35 @@ pub(in crate::source) fn authorize(
             .map_or(member.expires_at, |prior| prior.min(member.expires_at)),
     );
     Ok(Some(auth))
+}
+
+/// A Worker callback proves the current issuance, never just an earlier creator.
+/// An already consumed request cannot regain authority from its private row.
+pub(super) fn proof(
+    selected:&mut Selected<'_, '_>,
+    command:&Command,
+    route:&MetaScopeRoute,
+    now:InstantValue,
+    provider:&rustls::crypto::CryptoProvider,
+)->io::Result<Option<SourceAuthorization>>{
+    let version=match command {
+        Command::Genesis(_)=>Some(1),
+        Command::Initialize(step) if matches!(step.action,Action::Prepare)=>Some(2),
+        Command::Initialize(step) if matches!(step.action,Action::Observe(_))=>None,
+        Command::Objects(pair) if pair.entered()=>None,
+        Command::Merge(m) if m.entered()=>None,
+        _=>return creator(selected,command,route,now,provider),
+    };
+    let Some(auth)=authorize(selected,command,route,now,provider)? else {return Ok(None)};
+    if let Some(version)=version {
+        let key=Pair::key_for(selected.generation,command.authority().source,version).map_err(err)?;
+        if selected.source(key)?.is_some() {return Ok(None)}
+    }
+    if let Command::Merge(m)=command {
+        let Some(current)=event_merge::retained(selected,m.selection(),true)? else {return Ok(None)};
+        if current.stage!=m.stage(){return Ok(None)}
+    }
+    Ok((!selected.exhausted).then_some(auth))
 }
 
 fn conflict() -> PlanError {
@@ -155,6 +195,32 @@ impl Transition<'_> {
         if let Some(replay) = self.admit_ddl(selected)? {
             return Ok(replay);
         }
+        let applied_revision = self.applied.index;
+        let (changes,entered_now)=match command {
+            Command::Merge(m)=>event_merge::plan(selected,m,applied_revision)?,
+            _=>initialize(selected,command,applied_revision)?,
+        };
+        if selected.exhausted {
+            return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+        }
+        Ok(Mutation {
+            changes,
+            entered_now,
+            receipt: SourceAuthorityReceipt {
+                operation_id: cmd.operation_id.clone(),
+                intent_sha256: cmd.intent_sha256,
+                absolute_deadline: cmd.absolute_deadline,
+                applied_revision,
+                outcome: SourceOutcome::EventPublication(
+                    command.operation_id().map_err(err)?.as_slice().try_into()
+                        .map_err(|_| err("invalid event operation"))?,
+                ),
+            },
+        })
+    }
+}
+
+fn initialize(selected:&mut Selected<'_, '_>,command:&Command,applied_revision:u64)->Result<(Vec<Change>,bool),PlanError>{
         let source = command.authority().source;
         let g = selected.generation;
         let key = meta_protocol::source::event::publication::creation_key(g,source).map_err(err)?;
@@ -170,8 +236,8 @@ impl Transition<'_> {
             || head.ordinary.is_some() || head.accepted.is_some() {
             return Err(conflict());
         }
-        let applied_revision = self.applied.index;
         let (changes,entered_now) = match command {
+            Command::Merge(_)=>return Err(conflict()),
             Command::Genesis(step)=>{
                 if prior.is_some(){return Err(conflict())}
                 let changes=selected.plan_row(None,Some(step.as_ref()),applied_revision)?.ok_or_else(conflict)?;
@@ -218,22 +284,5 @@ impl Transition<'_> {
                 (changes,matches!(intent.action,Action::Prepare | Action::Observe(_)))
             }
         };
-        if selected.exhausted {
-            return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
-        }
-        Ok(Mutation {
-            changes,
-            entered_now,
-            receipt: SourceAuthorityReceipt {
-                operation_id: cmd.operation_id.clone(),
-                intent_sha256: cmd.intent_sha256,
-                absolute_deadline: cmd.absolute_deadline,
-                applied_revision,
-                outcome: SourceOutcome::EventPublication(
-                    command.operation_id().map_err(err)?.as_slice().try_into()
-                        .map_err(|_| err("invalid event operation"))?,
-                ),
-            },
-        })
-    }
+        Ok((changes,entered_now))
 }

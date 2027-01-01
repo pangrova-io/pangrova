@@ -139,7 +139,7 @@ class PaimonInitialWriteAdmissionTest {
                 .isInstanceOf(SecurityException.class);
         assertThatThrownBy(() -> metadata.getTableHandle(caller, new SchemaTableName("db", "other")))
                 .isInstanceOf(SecurityException.class);
-        assertThatThrownBy(() -> context.select(new SourceTableKey("tenant", TABLE), OptionalLong.of(1)))
+        assertThatThrownBy(() -> context.select(caller, new SourceTableKey("tenant", TABLE), OptionalLong.of(1)))
                 .isInstanceOf(SecurityException.class);
         current.set(new PaimonServingCatalog.Initial(source.root(), UUID.randomUUID(), source.seed(),
                 source.declaration()));
@@ -164,6 +164,13 @@ class PaimonInitialWriteAdmissionTest {
         var table = metadata.getTableHandle(caller, TABLE);
         var otherUser = session("tenant", "reader", Optional.of(owner));
         var otherOwner = session("tenant", "writer", Optional.of(new QueryOwner()));
+        var key = new SourceTableKey("tenant", TABLE);
+        for (var wrong : java.util.Arrays.asList(otherUser, otherOwner, session(), null,
+                session("other", "writer", Optional.of(owner)))) {
+            assertThatThrownBy(() -> context.initial(wrong, key)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> context.select(wrong, key, OptionalLong.empty()))
+                    .isInstanceOf(SecurityException.class);
+        }
         for (var wrong : java.util.List.of(otherUser, otherOwner, session())) {
             assertThatThrownBy(() -> metadata.getTableHandle(wrong, TABLE)).isInstanceOf(SecurityException.class);
             assertThatThrownBy(() -> metadata.beginInsert(wrong, table)).isInstanceOf(SecurityException.class);

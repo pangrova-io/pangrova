@@ -38,7 +38,7 @@ import java.util.OptionalLong;
  * the original live query owner, Meta catalog authority and Meta Paimon read/dataset owners; this
  * class owns only process-local connector hold bookkeeping and never writes a Meta cell.
  */
-final class MetaPaimonServingHost {
+final class MetaPaimonServingHost implements PaimonServingCatalog {
     private final CatalogDescriptor descriptor;
     private final MetaNativeDatasetAuthorities.EligibleReads eligible;
     private final Authority authority;
@@ -198,31 +198,31 @@ final class MetaPaimonServingHost {
         return new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(), descriptor.revision());
     }
 
-    boolean supportsSnapshotHistory(PaimonServingCatalog.Selected boundary) {
+    @Override public boolean supportsSnapshotHistory(PaimonServingCatalog.Selected boundary) {
         var root = boundary.publication().root();
         return root.deployment().equals(deployment()) && s3(root.scope().tableRoot())
                 && eligible.history().test(PaimonSnapshotHistoryQualification.source(boundary));
     }
 
-    boolean supportsLookupMorRead(PaimonServingCatalog.Selected boundary) {
+    @Override public boolean supportsLookupMorRead(PaimonServingCatalog.Selected boundary) {
         var root = boundary.publication().root();
         return root.deployment().equals(deployment()) && "main".equals(root.branch())
                 && s3(root.scope().tableRoot())
                 && eligible.history().test(PaimonSnapshotHistoryQualification.lookupMorSource(boundary));
     }
 
-    boolean supportsManifestMetadata(PaimonServingCatalog.Selected boundary, MetadataTableKind kind) {
+    @Override public boolean supportsManifestMetadata(PaimonServingCatalog.Selected boundary, MetadataTableKind kind) {
         var root = boundary.publication().root();
         return (kind == MetadataTableKind.FILES || kind == MetadataTableKind.PARTITIONS)
                 && root.deployment().equals(deployment()) && s3(root.scope().tableRoot())
                 && eligible.history().test(PaimonSnapshotHistoryQualification.source(boundary, kind));
     }
 
-    boolean supportsOssLogicalRead(PaimonOssLogicalReadSource source) {
+    @Override public boolean supportsOssLogicalRead(PaimonOssLogicalReadSource source) {
         return source.matches(deployment()) && eligible.logicalRoot().test(source);
     }
 
-    Optional<PaimonServingCatalog.Selected> select(ConnectorSession session, SourceTableKey key,
+    @Override public Optional<PaimonServingCatalog.Selected> select(ConnectorSession session, SourceTableKey key,
             OptionalLong snapshot) {
         var authenticated = session(session, key == null ? null : key.tenant(), true);
         var observation = observe(authenticated);
@@ -233,7 +233,50 @@ final class MetaPaimonServingHost {
         }
     }
 
-    Optional<PaimonServingCatalog.Initial> initial(ConnectorSession session, SourceTableKey key) {
+    /** Reopen the elected upper publication on every page under this query's current authorization. */
+    @Override public List<PaimonRetainedPublication> historyPage(ConnectorSession session, SourceTableKey table,
+            PaimonRetainedPublication boundary, long after, int limit) {
+        var caller = session(session, table.tenant(), true);
+        requirePublication(caller, boundary);
+        if (!table.table().schema().equals(boundary.root().schema())
+                || !table.table().table().equals(boundary.root().table())) {
+            throw denied("Paimon history belongs to another table");
+        }
+        if (after < 0 || after > boundary.snapshot() || limit <= 0 || limit > MAX_HISTORY_PAGE) {
+            throw new IllegalArgumentException("Invalid Paimon snapshot history interval");
+        }
+        var observation = observe(caller);
+        var selector = reads();
+        var name = key(boundary);
+        try (var operation = caller.owner().enterOperation()) {
+            var upper = selector.select(observation, name, OptionalLong.of(boundary.snapshot()), caller.owner(), session)
+                    .orElseThrow(() -> denied("Paimon history boundary is unavailable"));
+            if (!boundary.equals(upper.selected().publication()) || !boundary.equals(upper.parent().accepted().accepted())
+                    || !supportsSnapshotHistory(upper.selected())) {
+                throw denied("Paimon history boundary or placement changed");
+            }
+            int width = (int) Math.min(limit, boundary.snapshot() - after);
+            var page = new ArrayList<PaimonRetainedPublication>(width);
+            for (int i = 0; i < width; i++) {
+                long version = after + i + 1;
+                var row = version == boundary.snapshot() ? upper
+                        : selector.select(observation, name, OptionalLong.of(version), caller.owner(), session)
+                            .orElseThrow(() -> denied("Paimon history publication is unavailable"));
+                var publication = row.selected().publication();
+                if (publication.snapshot() != version || !row.parent().accepted().accepted().equals(publication)
+                        || !(boundary.root().equals(publication.root())
+                                || boundary.root().followsOriginal(publication.root()))) {
+                    throw denied("Paimon history differs from the original table or publication");
+                }
+                page.add(publication);
+            }
+            if (caller.owner().isClosed()) throw denied("Paimon history lost its query owner");
+            observation.requireLive();
+            return List.copyOf(page);
+        }
+    }
+
+    @Override public Optional<PaimonServingCatalog.Initial> initial(ConnectorSession session, SourceTableKey key) {
         var authenticated = session(session, key == null ? null : key.tenant(), true);
         var observation = observe(authenticated);
         var target = new QualifiedTableName(descriptor.name(), key.table().schema(), key.table().table());
@@ -242,7 +285,7 @@ final class MetaPaimonServingHost {
         }
     }
 
-    List<SchemaTableName> tables(ConnectorSession session, String tenant) {
+    @Override public List<SchemaTableName> tables(ConnectorSession session, String tenant) {
         var authenticated = session(session, tenant, true);
         var observation = observe(authenticated);
         var snapshot = observation.catalog(descriptor.name()).filter(candidate -> candidate.matches(descriptor))
@@ -267,7 +310,7 @@ final class MetaPaimonServingHost {
         }
     }
 
-    void pin(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner) {
+    @Override public void pin(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner) {
         Objects.requireNonNull(publication, "publication");
         Objects.requireNonNull(owner, "owner");
         requirePublicationDeployment(publication);
@@ -292,7 +335,7 @@ final class MetaPaimonServingHost {
         remember(authenticated, owner, publication);
     }
 
-    void validate(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner) {
+    @Override public void validate(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner) {
         Objects.requireNonNull(publication, "publication");
         Objects.requireNonNull(owner, "owner");
         requirePublicationDeployment(publication);
@@ -314,7 +357,7 @@ final class MetaPaimonServingHost {
         }
     }
 
-    void revoke(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner) {
+    @Override public void revoke(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner) {
         Objects.requireNonNull(publication, "publication");
         Objects.requireNonNull(owner, "owner");
         requirePublicationDeployment(publication);
@@ -329,17 +372,17 @@ final class MetaPaimonServingHost {
         forget(authenticated, owner);
     }
 
-    PaimonAcceptedRequest acceptedRequest(ConnectorSession session, PaimonRetainedPublication publication,
+    @Override public PaimonAcceptedRequest acceptedRequest(ConnectorSession session, PaimonRetainedPublication publication,
             SnapshotPinOwner owner) {
         return requireServingHold(session, publication, owner).parent().accepted();
     }
 
-    List<CatalogObjectMembership.Receipt> members(ConnectorSession session, PaimonRetainedPublication publication,
+    @Override public List<CatalogObjectMembership.Receipt> members(ConnectorSession session, PaimonRetainedPublication publication,
             SnapshotPinOwner owner, long start, int limit) {
         return requireServingHold(session, publication, owner).parent().page(start, limit);
     }
 
-    List<PaimonRetainedFileRead> requireFiles(ConnectorSession session, PaimonRetainedPublication publication,
+    @Override public List<PaimonRetainedFileRead> requireFiles(ConnectorSession session, PaimonRetainedPublication publication,
             SnapshotPinOwner owner, List<PaimonRetainedFileRead.Candidate> candidates) {
         var serving = requireServingHold(session, publication, owner);
         return resolveFiles(publication, serving.selected().declaration(),

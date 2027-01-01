@@ -54,8 +54,20 @@ public final class CoordinatorTaskResource {
 
     /** Only the live owner of the original entered task may attest a retained history read. */
     @FunctionalInterface
-    public interface HistoryProof {
+    public interface HistoryTaskProof {
         TaskFileCustodyReply prove(WorkerExecutionIdentity worker, TaskFileCustodyRequest proof);
+    }
+
+    @FunctionalInterface
+    public interface HistoryObservation {
+        void confirm(String workerId, WorkerExecutionIdentity peer, com.google.protobuf.ByteString commandSha256);
+    }
+
+    public record HistoryProof(HistoryTaskProof tasks, HistoryObservation observations) {
+        public HistoryProof {
+            Objects.requireNonNull(tasks);
+            Objects.requireNonNull(observations);
+        }
     }
 
     /**
@@ -204,7 +216,7 @@ public final class CoordinatorTaskResource {
             if (request.getRole() == TaskFileCustodyRequest.Role.HISTORY_READ) {
                 var reader = history.orElseThrow(jakarta.ws.rs.ServiceUnavailableException::new);
                 var proof = org.pangrova.protocol.rest.task.RealtimeHistoryTaskProofWire.require(request);
-                return reader.prove(worker, proof);
+                return reader.tasks().prove(worker, proof);
             }
             return requireFiles().apply(worker, request);
         }
@@ -263,6 +275,22 @@ public final class CoordinatorTaskResource {
             var selected = new LanceOfficialIndexEvidence.Worker(identity.workerId(),
                     identity.admissionDomainId(), identity.incarnationId());
             return exchange.proveOfficialIndex(selected, original).toByteArray();
+        }
+
+        /** The digest resolves the exact retained command in memory, without forwarding an object roster. */
+        byte[] confirmHistory(X509Certificate peer, InputStream body) throws IOException {
+            var proof = history.orElseThrow(jakarta.ws.rs.ServiceUnavailableException::new);
+            if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
+                throw new jakarta.ws.rs.ForbiddenException();
+            }
+            var identity = registered.registration(Objects.requireNonNull(peer))
+                    .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
+            var digest = body.readNBytes(33);
+            if (digest.length != 32) throw new IllegalArgumentException("Expected one history command SHA-256");
+            proof.observations().confirm(identity.workerId(),
+                    new WorkerExecutionIdentity(identity.admissionDomainId(), identity.incarnationId()),
+                    com.google.protobuf.ByteString.copyFrom(digest));
+            return digest;
         }
 
         /** The same trusted registered private mTLS port confirms only original event control. */
@@ -487,13 +515,26 @@ public final class CoordinatorTaskResource {
         }
     }
 
+    /** Confirmation for a single read-only observation, independent of EVENT_TABLE publishing. */
+    @POST
+    @Path("/realtime-history/proof")
+    public Response realtimeHistoryProof(InputStream body, @Context ContainerRequestContext context,
+            @Context HttpServletRequest transport) throws IOException {
+        return originalEventProof(body, context, transport, true);
+    }
+
     /** Independent original event proof on the existing registered private mTLS listener. */
     @POST
     @Path("/realtime-event/proof")
     public Response realtimeEventProof(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
+        return originalEventProof(body, context, transport, false);
+    }
+
+    private Response originalEventProof(InputStream body, ContainerRequestContext context,
+            HttpServletRequest transport, boolean historyRead) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.flatMap(FileCustody::files).isEmpty()) {
+        if (historyRead ? custody.flatMap(FileCustody::history).isEmpty() : custody.flatMap(FileCustody::files).isEmpty()) {
             return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
         }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
@@ -501,7 +542,8 @@ public final class CoordinatorTaskResource {
             return Response.status(Response.Status.FORBIDDEN).build();
         }
         try {
-            var reply = custody.orElseThrow().proveRealtimeEvent(chain[0], body);
+            var reply = historyRead ? custody.orElseThrow().confirmHistory(chain[0], body)
+                    : custody.orElseThrow().proveRealtimeEvent(chain[0], body);
             return Response.ok(reply, TaskStatusWire.MEDIA_TYPE).build();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             return Response.status(Response.Status.BAD_REQUEST).build();

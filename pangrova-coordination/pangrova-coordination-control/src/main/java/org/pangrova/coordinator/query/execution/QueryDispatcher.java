@@ -644,6 +644,12 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         pipelineExecutor.authorizeRetainedStageFile(session, source, selected, file);
     }
 
+    /** Independent private read role. Enrollment cannot authorize ordinary dataset reads. */
+    public Optional<org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.ReadPlanner> realtimeHistory(
+            org.pangrova.metadata.api.catalog.CatalogDescriptor catalog) {
+        return nativeReadReceipts == null ? Optional.empty() : nativeReadReceipts.realtimeHistoryForCatalog(catalog);
+    }
+
     /** Borrows the same exact Native receipt authority as ordinary dispatched reads. */
     public Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> nativeReadReceipts(
             org.pangrova.metadata.api.catalog.CatalogDescriptor catalog) {

@@ -72,14 +72,23 @@ pub(super) async fn read(
     }
     let resolve = request.resolve_authorization_revision != 0;
     let step = !request.original_event_step.is_empty();
-    if resolve && (!request.table_id.is_empty() || step)
+    let history = resolve && step;
+    if resolve && !request.table_id.is_empty()
         || (resolve || step) && (!request.membership.is_empty()
         || !request.manifest_sha256.is_empty() || request.claim.is_some()) {
         return Err(invalid("event lookup cannot select a publication claim"));
     }
     let query = Query {
+        history: if history {
+            Some(Box::new(meta_protocol::source::event::posting::History::decode(&request.original_event_step)
+                .map_err(|_|invalid("invalid event history purpose"))?))
+        } else {None},
         resolve_revision:resolve.then_some(request.resolve_authorization_revision),
-        original_step: if step {
+        retained: if request.original_event_step.starts_with(&[0,0,4]) {
+            Some(Box::new(meta_protocol::source::event::merge::Selection::decode(&request.original_event_step)
+                .map_err(|_|invalid("retained event selection"))?))
+        } else {None},
+        original_step: if step && !history && !request.original_event_step.starts_with(&[0,0,4]) {
             Some(Box::new(meta_protocol::source::event::publication::Command::decode(
                 &request.original_event_step,
             ).map_err(|_|invalid("original event step"))?))
@@ -102,8 +111,20 @@ pub(super) async fn read(
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(),absolute)?;
         let v = service.root.read_realtime_event_publication(target,query,certificate,d,service.clock.clone()).await?;
-        let head = match v.value.state {
-            Publication::Head(head) => head,
+        let (head,current_event_step) = match v.value.state {
+            Publication::HistoryAllowed => {
+                let observation = wire::RealtimeEventPublicationObservation {
+                    selection: Some(request),
+                    applied: Some(wire_log(v.applied)),
+                    observed_at: Some(wire_time(v.observed)),
+                    observation_expires_at: Some(wire_time(v.expires_at)),
+                    ..Default::default()
+                };
+                v.publication.check(service.clock.as_ref())?;
+                return Ok(R::Observation(observation));
+            }
+            Publication::Head(head) => (head,Vec::new()),
+            Publication::Retained(head,frame) => (head,frame),
             Publication::Step(current) => {
                 let observation = wire::RealtimeEventPublicationObservation {
                     selection: Some(request),
@@ -126,7 +147,7 @@ pub(super) async fn read(
             applied:Some(wire_log(v.applied)),
             observed_at:Some(wire_time(v.observed)),
             observation_expires_at:Some(wire_time(v.expires_at)),
-            current_event_step: Vec::new(),
+            current_event_step,
             table_uuid:head.source.table_uuid().map_err(|_|ReadFailure::Unavailable)?.to_vec(),
             table_id:head.source.table_id,
             rows:head.rows,

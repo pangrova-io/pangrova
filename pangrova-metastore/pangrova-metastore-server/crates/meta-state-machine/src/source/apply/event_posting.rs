@@ -80,6 +80,27 @@ pub fn read_realtime_event_publication(
         transport.certificate_sha256, transport.enrollment_revision, &query.actor,
         &query.incarnation, target, now, CoordinatorPurpose::NewQuery,
     )? else {return Ok(None)};
+    if query.history.is_some() {
+        return training::history_metadata(&mut selected, query, target, transport, now, valid_through, provider);
+    }
+    if let Some(q)=&query.retained {
+        if query.original_step.is_some() || query.commit.is_some() || query.resolve_revision.is_some()
+            || query.membership!=[0;32] || query.manifest!=[0;32] || query.table!=q.source.table
+            || query.table_id!=q.source.table_id || query.catalog_revision!=q.source.deployment_revision
+            || query.catalog_incarnation!=q.source.deployment_incarnation || query.principal!=q.principal
+            || query.actor!=q.owner.owner_id || query.incarnation!=q.owner.owner_incarnation
+            || q.owner.coordinator_certificate_sha256!=transport.certificate_sha256
+            || q.owner.coordinator_enrollment_revision!=transport.enrollment_revision
+        {return Ok(None)}
+        let Some(auth)=training::retained_event(&mut selected,q,target,now,provider,false)?
+            else {return Ok(None)};
+        let Some(evidence)=event_merge::retained(&mut selected,q,false)? else {return Ok(None)};
+        let until=auth.expires_at.map_or(valid_through,|cut| valid_through.min(cut));
+        return Ok((!selected.exhausted && now<until).then_some(Observation{
+            valid_through:until,state:Publication::Retained(evidence.base,evidence.frame),
+            assignment:None,slots:Vec::new(),
+        }));
+    }
     if let Some(original) = &query.original_step {
         let scope = original.authority();
         let source = scope.source;
@@ -97,18 +118,31 @@ pub fn read_realtime_event_publication(
         }
         use meta_protocol::source::event::publication::{Command,Row};
         let row = match selected.source(original.key(generation).map_err(err)?)? {
+            Some(SourceCell::EventPublication(Row::Merge(step)))=> Command::Merge(step.command),
             Some(SourceCell::EventPublication(Row::Genesis(step)))=> Command::Genesis(step),
             Some(SourceCell::EventPublication(Row::Creation(step)))=> Command::Initialize(step),
             Some(SourceCell::EventPublication(Row::Objects(step)))=> Command::Objects(step),
             _=>return Ok(None),
         };
         if !row.contains(original) || selected.exhausted { return Ok(None); }
-        let Some(auth) = event_publication::creator(&mut selected, &row, target, now, provider)? else {
+        let Some(auth) = event_publication::proof(&mut selected, &row, target, now, provider)? else {
             return Ok(None);
         };
         let until = auth.expires_at.map_or(valid_through, |until| valid_through.min(until));
+        let state=match &row {
+            Command::Merge(m) if m.adopted()=>{
+                let Some(proof)=event_merge::retained(&mut selected,m.selection(),false)? else {return Ok(None)};
+                let head=m.head(&proof.base,proof.rows).map_err(err)?;
+                let current=selected.source(published::source_head_key(generation,source).map_err(err)?)?;
+                if !matches!(current,Some(SourceCell::EventHead(h)) if *h==head) || m.stage()!=proof.stage {
+                    return Ok(None)
+                }
+                Publication::Retained(Box::new(head),row.canonical().map_err(err)?)
+            }
+            _=>Publication::Step(Box::new(row)),
+        };
         return Ok((!selected.exhausted && now < until).then_some(Observation {
-            valid_through: until, state: Publication::Step(Box::new(row)), assignment: None, slots: Vec::new(),
+            valid_through: until, state, assignment: None, slots: Vec::new(),
         }));
     }
     let t = &query.table;
@@ -257,7 +291,6 @@ fn published_slots(
     fingerprint: [u8; 32],
 ) -> io::Result<Option<PublishedSlots>> {
     use meta_protocol::source::stream::history::Terminal;
-    use sha2::{Digest, Sha256};
     let Ok(proof) = commit.selection(fingerprint) else { return Ok(None) };
     let [range] = proof.ranges.as_slice() else { return Ok(None) };
     if proof.stream != plan.stream || proof.checkpoint != plan.checkpoint || proof.provider != plan.provider
@@ -301,11 +334,22 @@ fn published_slots(
     if !ready || !complete || selected.exhausted || range.decoded != rows {
         return Ok(None);
     }
+    Ok(Some(PublishedSlots {
+        rows, bytes, digest:terminal_digest(seal,fingerprint,records.values()),
+        terminals: records.into_values().collect(),
+    }))
+}
+
+pub(in crate::source) fn terminal_digest<'a>(
+    seal:[u8;32],fingerprint:[u8;32],
+    records:impl IntoIterator<Item=&'a meta_protocol::source::stream::history::Terminal>
+)->[u8;32]{
+    use sha2::{Digest,Sha256};
     let mut digest = Sha256::new();
     digest.update(b"PANGROVA-META-EVENT-TERMINALS-V17\0");
     digest.update(seal);
     digest.update(fingerprint);
-    for receipt in records.values() {
+    for receipt in records {
         digest.update(receipt.template);
         digest.update(receipt.stage);
         digest.update(receipt.request);
@@ -313,10 +357,7 @@ fn published_slots(
         digest.update(receipt.epoch.to_be_bytes());
         digest.update(receipt.inserted.to_be_bytes());
     }
-    Ok(Some(PublishedSlots {
-        rows, bytes, digest: digest.finalize().into(),
-        terminals: records.into_values().collect(),
-    }))
+    digest.finalize().into()
 }
 
 // Caller already checked the live stream owner, target UUID and read/write

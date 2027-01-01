@@ -240,6 +240,7 @@ public final class CoordinatorHttpServer {
                             || "/v1/task/scalar-index/proof".equals(http.getRequestURI())
                             || "/v1/task/official-index/proof".equals(http.getRequestURI())
                             || "/v1/task/realtime-event/proof".equals(http.getRequestURI())
+                            || "/v1/task/realtime-history/proof".equals(http.getRequestURI())
                             || "/v1/task/paimon-original-read".equals(http.getRequestURI())
                             || "/v1/task/iceberg-original-read".equals(http.getRequestURI())
                             || (nativeSlotObserver.isPresent() && org.pangrova.metastore.client.ManagedNativeSlotLocator.PATH.equals(http.getRequestURI()))

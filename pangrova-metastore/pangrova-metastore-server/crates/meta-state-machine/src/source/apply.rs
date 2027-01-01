@@ -14,6 +14,7 @@ mod maintenance;
 pub(super) mod ai_model;
 pub(super) mod embedding;
 pub(super) mod event_dispatch;
+mod event_merge;
 pub(super) mod event_publication;
 pub(super) mod event_posting;
 pub(super) mod event_slot;

@@ -32,6 +32,10 @@ public interface LanceDeclarationFormat {
     /** Read-only native capability; source statistics and a writable handle are never implied. */
     boolean stableTakeEligible(String catalog, SourceTableState original, long selectedVersion);
 
+    /** Only the held original event declaration may be projected to its first nonempty generation. */
+    org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeMergeTarget realtimeSuccessor(
+            String catalog, SourceTableState declaration, AcceptedSourceSnapshot base, long rows);
+
     /** Project an exact committed head from its original immutable declaration. */
     SourceTableState project(String catalog, SourceTableState declaration, long version, long rows);
 

@@ -389,10 +389,18 @@ public final class NativeReadReceiptPorts {
                         && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
     }
 
-    /** Private metadata capability only; no public Native read qualification follows from its existence. */
-    Optional<RealtimeEventHistoryAuthority.ReadPlanner> realtimeHistoryForCatalog(CatalogDescriptor catalog) {
-        return forCatalog(catalog).filter(RealtimeEventHistoryAuthority.ReadPlanner.class::isInstance)
-                .map(RealtimeEventHistoryAuthority.ReadPlanner.class::cast);
+    private volatile Function<CatalogDescriptor, Optional<RealtimeEventHistoryAuthority.ReadPlanner>> history;
+
+    /** Only the enrolled retained-history release may install this private reader. */
+    public synchronized void bindRealtimeHistory(
+            Function<CatalogDescriptor, Optional<RealtimeEventHistoryAuthority.ReadPlanner>> authority) {
+        if (history != null) throw new IllegalStateException("Retained event history owner already installed");
+        history = Objects.requireNonNull(authority);
+    }
+
+    public Optional<RealtimeEventHistoryAuthority.ReadPlanner> realtimeHistoryForCatalog(CatalogDescriptor catalog) {
+        var installed = history;
+        return installed == null ? Optional.empty() : installed.apply(catalog);
     }
 
     public void bind(Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authority) {

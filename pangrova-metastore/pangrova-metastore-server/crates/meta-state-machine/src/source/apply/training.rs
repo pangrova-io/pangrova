@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Dataset declaration, publication intent and each hold share one revision.
 mod lineage;
+mod history;
+pub(in crate::source) use history::{history_metadata, retained_event};
 pub(in crate::source) mod ordinary_iceberg;
 pub(in crate::source) mod generated;
 mod retention;

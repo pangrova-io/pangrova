@@ -358,6 +358,13 @@ with the single JSON field `manifestSha256` from the retained history response.
 The dataset version in the path identifies the freeze. The server resolves the
 source table, commit, storage versions and Workers. Extra fields are rejected.
 
+Enrollment, opening a stage, finding its successor and merging the base each
+require a separate authenticated request. The Coordinator records the action,
+tenant, dataset and version in the query journal through a request fingerprint.
+After publication the fingerprint also binds the exact manifest. A stage read
+cannot authorize a merge. The merge requires access to every event column and
+permission to alter the source table.
+
 On success the response includes `executionId`, `baseVersion` (2),
 `publishedVersion` (3) and `rows`. Keep the execution ID for reconciliation.
 Do not repeat the request after a timeout. Verify the original publication
