@@ -12,11 +12,16 @@ pub(in crate::source) fn current(
     with_candidate(selected, input, now, None)
 }
 
+pub(in crate::source) struct Candidate<'a> {
+    pub request: &'a meta_protocol::source::generation::dataset::LanceInput,
+    pub response: Option<Vec<u8>>,
+}
+
 pub(super) fn with_candidate(
     selected: &mut Selected<'_, '_>,
     input: &Submission,
     now: InstantValue,
-    candidate: Option<&meta_protocol::source::generation::dataset::LanceInput>,
+    mut candidate: Option<&mut Candidate<'_>>,
 ) -> io::Result<Option<Grant>> {
     let Some(AclCell::AuthorizationRevision(revision)) =
         selected.acl(AclIdentity::AuthorizationRevision)?
@@ -27,7 +32,6 @@ pub(super) fn with_candidate(
         return Ok(None);
     };
     let mut hashes = Vec::new();
-    let mut matched = false;
     let mut dataset = None;
     for read in input
         .permissions
@@ -51,11 +55,10 @@ pub(super) fn with_candidate(
                 dataset = Some(row);
             }
             let Some(row) = dataset.as_ref() else { return Ok(None) };
-            let attested = candidate.filter(|v| v.source == format!("{}.{}.{}", read.catalog, read.schema, read.table));
+            let attested = candidate.as_deref_mut().filter(|v| v.request.source == format!("{}.{}.{}", read.catalog, read.schema, read.table));
             let Some(proof) = super::super::lance_declaration::dataset_export_grant(
                 selected,input,read,&c,revision,now,row,attested,
             )? else { return Ok(None); };
-            matched |= attested.is_some();
             hashes.push(proof);
             continue;
         }
@@ -95,7 +98,7 @@ pub(super) fn with_candidate(
                 .map_err(err)?,
         ));
     }
-    if hashes.is_empty() || selected.exhausted || candidate.is_some() && !matched {
+    if hashes.is_empty() || selected.exhausted || candidate.is_some_and(|v| v.response.is_none()) {
         return Ok(None);
     }
     Ok(Some(Grant {

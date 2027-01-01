@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.feature.DatasetSelectedSourceEvidence;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation.ReadCandidate;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
@@ -23,10 +24,12 @@ import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.TrainingDatasetClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.DataSplit;
-import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.OperatorBindingSet;
 
 import java.io.IOException;
@@ -52,17 +55,51 @@ final class MetaDatasetExportDispatch {
         this.objects = Objects.requireNonNull(objects);
     }
 
-    static boolean ordinaryS3(DataSplit split) {
-        return split.getOpaqueLocation().startsWith("s3://")
-                && split.getFileDetail().getFileFormat() == FileFormat.FILE_FORMAT_LANCE
-                && split.getFileDetail().getScanPartition().hasAcceptedSnapshot();
+    private record Input(int position, long fence, TrainingDatasetClient.Hold hold,
+            CatalogObjectMembership.Scope scope) {}
+
+    record Inputs(GenerationClient jobs, GenerationClient.Work work, DdlOwner owner,
+            Map<DataSplit, Input> pages, Instant deadline, MetaCallDeadline workflow) {
+        private Input require(DataSplit split) {
+            workflow.requireLive();
+            var page = pages.get(split);
+            if (page == null) throw denied();
+            return page;
+        }
+
+        List<ExactReceipt> originals(DataSplit split) {
+            var input = require(split);
+            var snapshot = split.getFileDetail().getScanPartition().getAcceptedSnapshot();
+            var accepted = SourceSnapshotCodec.decode(snapshot, snapshot.getCatalog());
+            var originals = jobs.datasetInputOriginals(work, owner, input.position(), input.fence(), input.hold(),
+                    input.scope(), deadline, workflow);
+            var manifest = originals.get(0);
+            if (!manifest.uri().equals(accepted.datasetUri() + "/" + accepted.manifestRelativePath())
+                    || manifest.revision().sizeBytes() != accepted.manifestSize()
+                    || !manifest.sha256().equals(HexFormat.of().formatHex(accepted.manifestSha256()))) throw denied();
+            workflow.requireLive();
+            return originals;
+        }
+
+        void verify(ReadCandidate candidate, DataSplit hydrated) {
+            var split = candidate.split();
+            var input = require(split);
+            var file = hydrated.getFileDetail();
+            var partition = file.getScanPartition();
+            if (!split.equals(hydrated.toBuilder().setFileDetail(file.toBuilder()
+                    .setScanPartition(partition.toBuilder().clearExactReadReceipts())).build())
+                    || !candidate.projection().requireSplit(split)
+                            .equals(partition.getExactReadReceipts().getPhysicalProjectionList())) throw denied();
+            var receipts = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
+            jobs.verifyDatasetInput(work, owner, input.position(), input.fence(), input.hold(), receipts,
+                    deadline, workflow);
+            workflow.requireLive();
+        }
     }
 
-    /** The SDK supplies the projected members. Only the grant for this unissued
-     * page can confirm those exact versions against each held source. */
-    static void verifyOrdinary(CoordinatorMetaRuntime runtime, GenerationClient.Work work, DdlOwner owner,
-            GenerationJob job, List<ReadCandidate> candidates, List<DataSplit> selected,
-            Instant deadline, MetaCallDeadline workflow) {
+    /** Both the original lookup and the independent SDK result must bind to a leased, unissued page. */
+    static Inputs inputs(CoordinatorMetaRuntime runtime, GenerationClient.Work work, DdlOwner owner,
+            GenerationJob job, List<ReadCandidate> candidates, Instant deadline, MetaCallDeadline workflow) {
         var version = runtime.sourcePublicationAuthority().trainingDatasets()
                 .findJob(job.tenantId(), job.jobId(), deadline, workflow).orElseThrow(MetaDatasetExportDispatch::denied);
         var row = version.row();
@@ -88,11 +125,15 @@ final class MetaDatasetExportDispatch {
         for (int i = 0; i < row.holds().size(); i++) {
             if (inputs.put(row.holds().get(i).source(), i) != null) throw denied();
         }
-        var jobs = runtime.generationJobs();
-        for (int i = 0; i < candidates.size(); i++) {
-            var candidate = candidates.get(i);
+        Map<DataSplit, Input> authorized = new HashMap<>();
+        var positions = new HashMap<String, Integer>();
+        var initial = work.initial();
+        for (int i = 0; i < initial.size(); i++) {
+            if (positions.put(initial.get(i).id(), i) != null) throw denied();
+        }
+        for (var candidate : candidates) {
             var split = candidate.split();
-            if (!ordinaryS3(split)) continue;
+            if (!DurableSourceReadPreparation.ordinaryS3Lance(split)) continue;
             var lease = candidate.page().orElseThrow(MetaDatasetExportDispatch::denied);
             var page = pages.get(lease.workUnitId());
             if (page == null || !ledger.pages.contains(page.pageId())) throw denied();
@@ -100,7 +141,7 @@ final class MetaDatasetExportDispatch {
                 var stage = original.dispatch().stageGraph().requireStage(page.stageId());
                 if (!stage.publicationOutput()) throw denied();
                 return GenerationDispatchProtocolValidator.parseSplits(export, page.splits(), stage.sourceKeys()).stream()
-                        .filter(MetaDatasetExportDispatch::ordinaryS3)
+                        .filter(DurableSourceReadPreparation::ordinaryS3Lance)
                         .collect(Collectors.toCollection(java.util.HashSet::new));
             });
             if (!remaining.remove(split)) throw denied();
@@ -108,20 +149,16 @@ final class MetaDatasetExportDispatch {
             if (index == null) throw denied();
             var source = document.holds().get(index);
             DatasetSelectedSourceEvidence.requireSplit(source, split);
-            var hydrated = selected.get(i);
-            var file = hydrated.getFileDetail();
-            var partition = file.getScanPartition();
-            if (!split.equals(hydrated.toBuilder().setFileDetail(file.toBuilder()
-                    .setScanPartition(partition.toBuilder().clearExactReadReceipts())).build())
-                    || !candidate.projection().requireSplit(split)
-                            .equals(partition.getExactReadReceipts().getPhysicalProjectionList())) throw denied();
-            var receipts = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
-            DatasetPhysicalLocator.requireHeldPartition(job.tenantId(), source,
-                    receipts.manifest().revision().scopeSha256(), split);
-            jobs.verifyDatasetInput(work, owner, MetaGenerationJobs.position(work, page.pageId()),
-                    lease.fence(), row.holds().get(index), receipts, deadline, workflow);
+            var snapshot = split.getFileDetail().getScanPartition().getAcceptedSnapshot();
+            var scope = new CatalogObjectMembership.Scope(
+                    HexFormat.of().formatHex(snapshot.getExactRevisionScopeSha256().toByteArray()), snapshot.getDatasetUri());
+            DatasetPhysicalLocator.requireHeldPartition(job.tenantId(), source, scope.namespaceId(), split);
+            var position = positions.get(page.pageId());
+            if (position == null || authorized.put(split, new Input(position, lease.fence(),
+                    row.holds().get(index), scope)) != null) throw denied();
         }
         if (frozen.values().stream().anyMatch(v -> !v.isEmpty())) throw denied();
+        return new Inputs(runtime.generationJobs(), work, owner, Map.copyOf(authorized), deadline, workflow);
     }
 
     Map<PublicationRead, PublishedInput> prepare(

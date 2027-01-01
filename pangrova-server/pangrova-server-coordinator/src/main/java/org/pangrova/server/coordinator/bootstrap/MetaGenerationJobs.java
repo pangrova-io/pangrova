@@ -2,7 +2,9 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation.ReadCandidate;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
@@ -218,9 +220,28 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         return restore(work.original()).dispatch();
     }
 
+    java.util.function.Function<DataSplit, List<ExactReceipt>> exportReadOriginals(
+            GenerationJob job, List<ReadCandidate> candidates) {
+        if (candidates.stream().noneMatch(c -> DurableSourceReadPreparation.ordinaryS3Lance(c.split()))) {
+            return ignored -> { throw new IllegalArgumentException("No S3 export inputs in this request"); };
+        }
+        return exportInputs(job, candidates)::originals;
+    }
+
     List<DataSplit> verifyExportReadReceipts(GenerationJob job, List<ReadCandidate> candidates, List<DataSplit> selected) {
         if (selected.size() != candidates.size()) throw new IllegalArgumentException("Changed export scan roster");
-        if (candidates.stream().noneMatch(c -> MetaDatasetExportDispatch.ordinaryS3(c.split()))) return selected;
+        if (candidates.stream().noneMatch(c -> DurableSourceReadPreparation.ordinaryS3Lance(c.split()))) return selected;
+        var inputs = exportInputs(job, candidates);
+        for (int i = 0; i < candidates.size(); i++) {
+            var candidate = candidates.get(i);
+            if (DurableSourceReadPreparation.ordinaryS3Lance(candidate.split())) {
+                inputs.verify(candidate, selected.get(i));
+            }
+        }
+        return List.copyOf(selected);
+    }
+
+    private MetaDatasetExportDispatch.Inputs exportInputs(GenerationJob job, List<ReadCandidate> candidates) {
         var firstExpiry = candidates.stream().mapToLong(ReadCandidate::deadline).min().orElseThrow();
         var deadline = Instant.ofEpochMilli(Math.min(firstExpiry, MetaCallDeadline.absoluteAfter(BUDGET).toEpochMilli()));
         var workflow = MetaCallDeadline.start(deadline, BUDGET);
@@ -231,9 +252,7 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         var execution = new GenerationJobKey(job.tenantId(), job.jobId()).executionId();
         var anchor = active.currentReadOwner(execution, deadline, workflow);
         var owner = MetaQueryOwner.from(active).requireOwner(anchor, execution, deadline);
-        MetaDatasetExportDispatch.verifyOrdinary(active, work, owner, job, candidates, selected, deadline, workflow);
-        workflow.requireLive();
-        return List.copyOf(selected);
+        return MetaDatasetExportDispatch.inputs(active, work, owner, job, candidates, deadline, workflow);
     }
 
     static int position(GenerationClient.Work work, String pageId) {

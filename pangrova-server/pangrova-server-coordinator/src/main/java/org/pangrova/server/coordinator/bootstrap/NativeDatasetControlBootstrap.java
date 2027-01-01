@@ -73,6 +73,29 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return Optional.of(meta.controlPlane(catalog, dependencies, client, Optional.ofNullable(realtimeEvents)));
     }
 
+    /** A receipt planner belongs to a single leased export, never the general catalog resolver. */
+    org.pangrova.coordinator.feature.TrainingDatasetStatementService.OrdinaryExportPlanner exportPlanner(
+            java.util.function.Function<org.pangrova.protocol.v2.DataSplit, java.util.List<
+                    org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>> originals) {
+        return (descriptor, session, candidate, limits) -> {
+            limits.requireCurrent();
+            if (!"lance".equals(descriptor.provider()) || candidate.page().isEmpty()) {
+                throw new SecurityException("Expected the original managed Lance export page");
+            }
+            var input = originals.apply(candidate.split());
+            limits.requireCurrent();
+            var planner = exportWorker(descriptor);
+            return planner.planHeldExport(session, candidate.split(), candidate.projection(), limits, input);
+        };
+    }
+
+    private synchronized WorkerNativeDatasetControl exportWorker(CatalogDescriptor descriptor) {
+        var selected = sourceForCatalog(descriptor).orElseThrow(
+                () -> new SecurityException("No current managed Lance deployment for export"));
+        return new WorkerNativeDatasetControl(descriptor, dependencies, client, selected, secrets,
+                Optional.ofNullable(realtimeEvents));
+    }
+
     /** Resolve the live deployment on every use. History grants never become generic connector capabilities. */
     synchronized Optional<org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.ReadPlanner>
             realtimeHistory(CatalogDescriptor catalog) {

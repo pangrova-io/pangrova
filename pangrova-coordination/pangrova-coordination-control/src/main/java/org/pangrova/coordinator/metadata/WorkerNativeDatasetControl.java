@@ -1447,11 +1447,35 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     planOriginalOssSelectedPartition(session, execution, context, worker, partition,
                             snapshot, physicalProjection, limits));
         }
+        return planOrdinaryPartition(this, session, partition, snapshot, physicalProjection, limits);
+    }
+
+    /** Scoped to one authorized export page. Never register the held members on a catalog handle. */
+    public DataSplit planHeldExport(ConnectorSession session, DataSplit split,
+            NativeDatasetReadPlanCodec.PhysicalProjection projection, ReadPlanningLimits limits,
+            List<ExactReceipt> originals) {
+        limits.requireCurrent();
+        if (!split.getCatalog().equals(catalogBinding()) || !split.getOpaqueLocation().startsWith("s3://")
+                || split.getFileDetail().getFileFormat() != org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_LANCE) {
+            throw new SecurityException("Export split differs from its original Lance deployment");
+        }
+        var snapshot = org.pangrova.protocol.source.SourceSnapshotCodec.decode(
+                split.getFileDetail().getScanPartition().getAcceptedSnapshot(), split.getCatalog());
+        if (!snapshot.datasetUri().startsWith("s3://") || !snapshot.tenant().equals(security(session).getTenantId())) {
+            throw new SecurityException("Foreign retained Lance export");
+        }
+        return new HeldLanceExportRead(this, snapshot, originals).planReadSplit(session, split, projection, limits);
+    }
+
+    ScanPartitionDetail planOrdinaryPartition(NativeDatasetReadReceiptPort receipts, ConnectorSession session,
+            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection,
+            ReadPlanningLimits limits) {
+        limits.requireCurrent();
         long deadline = Math.min(deadline(), limits.deadlineEpochMs());
         var bounded = new ReadPlanningLimits(deadline, limits.metadataBytes());
         var manifestOnly = new Requirements(SourceRetentionIdentity.from(snapshot), partition.getPartitionId(),
                 partition.getPhysicalRows(), List.of());
-        var original = hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
+        var original = receipts.hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
         bounded.requireCurrent();
         var request = DatasetPlanPartitionReadRequest.newBuilder().setCatalog(catalogBinding())
                 .setSecurity(security(session)).setManifestPartition(original)
@@ -1462,7 +1486,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request), deadline);
         var selected = NativeDatasetReadPlanCodec.decode(request, planned);
         bounded.requireCurrent();
-        var hydrated = hydratePartitionReadReceipts(session, partition, snapshot, selected);
+        var hydrated = receipts.hydratePartitionReadReceipts(session, partition, snapshot, selected);
         bounded.requireCurrent();
         NativeDatasetReadPlanCodec.requireSameCompleteSeal(original, hydrated);
         return NativeDatasetReadPlanCodec.freezeProjection(hydrated, request.getPhysicalProjectionList());

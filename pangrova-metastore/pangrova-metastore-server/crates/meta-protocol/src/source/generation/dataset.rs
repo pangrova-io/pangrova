@@ -6,53 +6,75 @@ use crate::{
     source::training::Key,
 };
 
-/// A sealed, unissued generation page may attest an original subset. Neither
-/// the response nor a Dataset declaration read discloses storage capabilities.
+/// Both selectors require the same unissued page. An ordinary Dataset
+/// declaration or a generation job identifier cannot disclose the roster.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LanceInput {
     pub page: reader::IndexInput,
     pub source: String,
     pub hold: Hash,
-    pub manifest: Hash,
-    pub complete: u64,
-    pub membership: Hash,
-    pub data: Vec<Hash>,
+    pub selection: LanceSelection,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LanceSelection {
+    Originals { after: u32 },
+    Verify { manifest: Hash, complete: u64, membership: Hash, data: Vec<Hash> },
 }
 
 impl LanceInput {
-    pub const TAG: u8 = 0xfe;
+    pub const ORIGINALS: u8 = 0xfd;
+    pub const VERIFY: u8 = 0xfe;
     const MAX_SELECTED: usize = 4096;
+    // Same receipt bounds as SourceExactClosureAck. One reply stays below
+    // 40 KiB even with maximum-length exact keys and versions.
+    const MAX_DATA: u64 = 4096 * 512;
+    const PAGE_SIZE: u32 = 16;
 
     pub fn canonical(&self) -> Result<Vec<u8>> {
         if self.page.rank.is_some() || self.source.split('.').count() != 3
             || self.source.split('.').any(|s| s.trim().is_empty() || s == "*")
-            || [self.hold, self.manifest, self.membership].contains(&[0; 32])
-            || self.complete > i64::MAX as u64 || self.data.len() as u64 > self.complete
-            || self.data.is_empty() != (self.complete == 0)
-            || self.data.len() > Self::MAX_SELECTED || self.data.contains(&[0; 32])
-            || self.data.iter().collect::<BTreeSet<_>>().len() != self.data.len()
+            || self.hold == [0; 32]
         {
             return Err(CodecError::Inconsistent);
         }
-        let mut out = vec![Self::TAG];
+        let mut out = vec![0];
         framed(&mut out, &self.page.canonical()?)?;
         text(&mut out, &self.source)?;
         out.extend(self.hold);
-        out.extend(self.manifest);
-        out.extend(self.complete.to_be_bytes());
-        out.extend(self.membership);
-        out.extend((self.data.len() as u16).to_be_bytes());
-        for digest in &self.data {
-            out.extend(digest);
+        match &self.selection {
+            LanceSelection::Originals { after } => {
+                if !after.is_multiple_of(Self::PAGE_SIZE) || u64::from(*after) >= Self::MAX_DATA {
+                    return Err(CodecError::Bounds);
+                }
+                out[0] = Self::ORIGINALS;
+                out.extend(after.to_be_bytes());
+            }
+            LanceSelection::Verify { manifest, complete, membership, data } => {
+                if [*manifest, *membership].contains(&[0; 32])
+                    || *complete > Self::MAX_DATA || data.len() as u64 > *complete
+                    || data.is_empty() != (*complete == 0)
+                    || data.len() > Self::MAX_SELECTED || data.contains(&[0; 32])
+                    || data.iter().collect::<BTreeSet<_>>().len() != data.len()
+                {
+                    return Err(CodecError::Inconsistent);
+                }
+                out[0] = Self::VERIFY;
+                out.extend(manifest);
+                out.extend(complete.to_be_bytes());
+                out.extend(membership);
+                out.extend((data.len() as u16).to_be_bytes());
+                for digest in data {
+                    out.extend(digest);
+                }
+            }
         }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Cursor::new(bytes);
-        if r.u8()? != Self::TAG {
-            return Err(CodecError::Kind);
-        }
+        let tag = r.u8()?;
         let page = read_frame(&mut r, u16::MAX as usize)?;
         if page.first() != Some(&5) {
             return Err(CodecError::Kind);
@@ -62,20 +84,56 @@ impl LanceInput {
         };
         let source = string(&mut r)?;
         let hold = digest(&mut r)?;
-        let manifest = digest(&mut r)?;
-        let complete = r.u64()?;
-        let membership = digest(&mut r)?;
-        let count = usize::from(r.u16()?);
-        if count > Self::MAX_SELECTED {
-            return Err(CodecError::Bounds);
-        }
-        let data = (0..count).map(|_| digest(&mut r)).collect::<Result<Vec<_>>>()?;
+        let selection = match tag {
+            Self::ORIGINALS => LanceSelection::Originals { after: r.u32()? },
+            Self::VERIFY => {
+                let manifest = digest(&mut r)?;
+                let complete = r.u64()?;
+                let membership = digest(&mut r)?;
+                let count = usize::from(r.u16()?);
+                if count > Self::MAX_SELECTED {
+                    return Err(CodecError::Bounds);
+                }
+                let data = (0..count).map(|_| digest(&mut r)).collect::<Result<Vec<_>>>()?;
+                LanceSelection::Verify { manifest, complete, membership, data }
+            }
+            _ => return Err(CodecError::Kind),
+        };
         r.finish()?;
-        let value = Self { page, source, hold, manifest, complete, membership, data };
+        let value = Self { page, source, hold, selection };
         if value.canonical()? != bytes {
             return Err(CodecError::Inconsistent);
         }
         Ok(value)
+    }
+
+    /// Use only the complete, sorted roster selected under the original grant.
+    pub fn originals(&self, manifest: &ImmutableObjectRef, membership: Hash,
+        files: &[ImmutableObjectRef]) -> Result<Option<Vec<u8>>> {
+        use crate::object::ObjectProvider;
+        let LanceSelection::Originals { after } = &self.selection else { return Err(CodecError::Kind) };
+        let start = *after as usize;
+        if files.len() as u64 > Self::MAX_DATA || start > 0 && start >= files.len()
+            || membership == [0; 32] || manifest.provider != ObjectProvider::S3
+            || manifest.scope_sha256 == [0; 32]
+        {
+            return Ok(None);
+        }
+        let page = &files[start..files.len().min(start + Self::PAGE_SIZE as usize)];
+        let mut out = vec![Self::ORIGINALS];
+        out.extend(sha256(&self.canonical()?));
+        out.extend((files.len() as u64).to_be_bytes());
+        out.extend(membership);
+        manifest.append(&mut out, i64::MAX as u64)?;
+        out.extend(after.to_be_bytes());
+        out.extend((page.len() as u16).to_be_bytes());
+        for file in page {
+            if file.provider != manifest.provider || file.scope_sha256 != manifest.scope_sha256 {
+                return Ok(None);
+            }
+            file.append(&mut out, i64::MAX as u64)?;
+        }
+        Ok(Some(out))
     }
 }
 

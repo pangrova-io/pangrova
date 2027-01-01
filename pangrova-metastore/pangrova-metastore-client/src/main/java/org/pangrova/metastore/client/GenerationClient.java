@@ -4,6 +4,10 @@ import com.google.protobuf.ByteString;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.SourceExactClosureAck;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
@@ -287,24 +291,13 @@ public final class GenerationClient {
     /** Prove an SDK-selected subset under the original page lease, without a directory or member listing. */
     public void verifyDatasetInput(Work work, DdlOwner owner, int position, long fence,
             TrainingDatasetClient.Hold hold, SelectedReadReceipts selected, Instant end, MetaCallDeadline workflow) {
-        var job = work.original();
-        if (!"EXPORT".equals(job.executionKind()) || !"TABULAR_EXPORT".equals(job.artifactType())
-                || !job.artifact().startsWith("training-dataset/")
-                || !SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
-                || !job.executionId().equals(owner.anchor().executionId())
-                || position < 0 || position >= work.initial().size() || fence <= 0
-                || work.publication().isPresent() || work.cancelled().isPresent() || work.failed().isPresent()
-                || hold.phase() != TrainingDatasetClient.Phase.PINNED
-                || hold.lance().filter(TrainingDatasetClient.LanceHold::coLocated).isEmpty()
-                || selected.objects().size() > 4096 || selected.objects().size() > selected.completeDataObjects()
+        byte[] prefix = datasetInputPrefix(0xfe, work, owner, position, fence, hold);
+        if (selected.objects().size() > 4096 || selected.objects().size() > selected.completeDataObjects()
                 || selected.objects().isEmpty() != (selected.completeDataObjects() == 0)) {
             throw invalid("Expected a live ordinary Lance export page");
         }
         var selector = encode(out -> {
-            out.writeByte(0xfe);
-            SourceCatalogIntentCodec.frame(out, inputLease(work, owner, position, fence, -1));
-            field(out, hold.source());
-            hold.identity().writeTo(out);
+            out.write(prefix);
             out.write(memberDigest(selected.manifest()));
             out.writeLong(selected.completeDataObjects());
             out.write(digestBytes(selected.completeMembershipSha256()));
@@ -319,9 +312,110 @@ public final class GenerationClient {
         }
     }
 
+    private byte[] datasetInputPrefix(int tag, Work work, DdlOwner owner, int position, long fence,
+            TrainingDatasetClient.Hold hold) {
+        var job = work.original();
+        if (!"EXPORT".equals(job.executionKind()) || !"TABULAR_EXPORT".equals(job.artifactType())
+                || !job.artifact().startsWith("training-dataset/")
+                || !SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
+                || !job.executionId().equals(owner.anchor().executionId())
+                || position < 0 || position >= work.initial().size() || fence <= 0
+                || work.publication().isPresent() || work.cancelled().isPresent() || work.failed().isPresent()
+                || hold.phase() != TrainingDatasetClient.Phase.PINNED
+                || hold.lance().filter(TrainingDatasetClient.LanceHold::coLocated).isEmpty()) {
+            throw invalid("Expected a live ordinary Lance export page");
+        }
+        return encode(out -> {
+            out.writeByte(tag);
+            SourceCatalogIntentCodec.frame(out, inputLease(work, owner, position, fence, -1));
+            field(out, hold.source());
+            hold.identity().writeTo(out);
+        });
+    }
+
+    /** Only the named held input on this still-unissued page can be reopened. No ambient catalog listing. */
+    public List<ExactReceipt> datasetInputOriginals(Work work, DdlOwner owner, int position, long fence,
+            TrainingDatasetClient.Hold hold, CatalogObjectMembership.Scope scope,
+            Instant end, MetaCallDeadline workflow) {
+        byte[] prefix = datasetInputPrefix(0xfd, work, owner, position, fence, hold);
+        var ordered = new ArrayList<ExactReceipt>();
+        long complete = -1;
+        String membership = null;
+        do {
+            int after = ordered.isEmpty() ? 0 : ordered.size() - 1;
+            byte[] selector = encode(out -> {
+                out.write(prefix);
+                out.writeInt(after);
+            });
+            var page = read(ReadGenerationRequest.newBuilder().setDatasetReader(ByteString.copyFrom(selector)),
+                    end, workflow);
+            if (page.hasOriginal() || page.hasNext() || page.hasNextPage() || page.hasCompletion()
+                    || page.getCandidatesCount() != 0 || page.getApplied().getIndex() < fence) {
+                throw invalid("Unexpected Dataset original page");
+            }
+            try (var in = new DataInputStream(page.getDatasetPublication().newInput())) {
+                if (in.readUnsignedByte() != 0xfd || !Arrays.equals(in.readNBytes(32), hash(new byte[0], selector))) {
+                    throw invalid("Changed Dataset original selection");
+                }
+                long total = in.readLong();
+                String digest = inputDigest(in);
+                var manifest = inputObject(in, scope);
+                if (total < 0 || total > SourceExactClosureAck.MAX_DATA_OBJECTS || in.readInt() != after) {
+                    throw invalid("Invalid Dataset original cursor");
+                }
+                if (ordered.isEmpty()) {
+                    ordered.add(manifest);
+                    complete = total;
+                    membership = digest;
+                } else if (complete != total || !membership.equals(digest) || !ordered.get(0).equals(manifest)) {
+                    throw invalid("Dataset originals changed across pages");
+                }
+                int count = in.readUnsignedShort();
+                if (count != Math.min(16, complete - after)) throw invalid("Incomplete Dataset original page");
+                for (int i = 0; i < count; i++) {
+                    var data = inputObject(in, scope);
+                    if (data.uri().equals(manifest.uri())) throw invalid("Manifest reused as DATA");
+                    ordered.add(data);
+                }
+                if (in.read() != -1) throw invalid("Trailing Dataset original bytes");
+            } catch (IOException e) {
+                throw new IllegalArgumentException("Malformed Dataset originals", e);
+            }
+        } while (ordered.size() - 1 < complete);
+        var actual = CatalogObjectMembership.retained(scope,
+                ordered.stream().skip(1).map(entry -> entry.toMembershipReceipt(scope)).iterator());
+        if (actual.objectCount(scope) != complete || !actual.digest(scope).equals(membership)) {
+            throw invalid("Dataset original membership differs from its hold");
+        }
+        return List.copyOf(ordered);
+    }
+
+    private static ExactReceipt inputObject(DataInputStream in, CatalogObjectMembership.Scope scope) throws IOException {
+        if (in.readUnsignedByte() != 1) throw invalid("Only S3 Dataset originals are supported");
+        String namespace = inputDigest(in);
+        String key = inputText(in);
+        var revision = new ExactObjectRevision(StorageType.S3, namespace, key, inputText(in), in.readLong());
+        var root = java.net.URI.create(scope.tableRoot());
+        var receipt = new ExactReceipt("s3://" + root.getRawAuthority() + "/" + key, revision, inputDigest(in));
+        receipt.toMembershipReceipt(scope);
+        return receipt;
+    }
+
+    private static String inputDigest(DataInputStream in) throws IOException {
+        byte[] bytes = in.readNBytes(32);
+        SourceAuthorityChecks.requireNonzeroDigest(bytes, "Dataset original");
+        return HexFormat.of().formatHex(bytes);
+    }
+
+    private static String inputText(DataInputStream in) throws IOException {
+        int size = in.readUnsignedShort();
+        if (size == 0 || size > 8192 || size > in.available()) throw invalid("Malformed Dataset object text");
+        return UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(in.readNBytes(size))).toString();
+    }
+
     private static byte[] memberDigest(ExactReceipt receipt) {
         var revision = receipt.revision();
-        if (revision.provider() != org.pangrova.common.enums.StorageType.S3) {
+        if (revision.provider() != StorageType.S3) {
             throw invalid("Expected S3 receipts for an ordinary Lance export");
         }
         return hash(new byte[0], encode(out -> {

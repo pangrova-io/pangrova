@@ -77,6 +77,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation.ReadCandidate;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ReadPlanningLimits;
+import org.pangrova.protocol.v2.DataSplit;
+
 import java.util.Optional;
 import java.util.Set;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
@@ -3209,12 +3216,29 @@ public final class TrainingDatasetStatementService {
                 && !definition.publicSourceVector() && !definition.privateSingletonQualification();
     }
 
-    /** Recheck the original retained cohort after the durable claim, before selecting exact receipts. */
+    /** Scoped to the original Generation job and its terminal page claims. */
+    @FunctionalInterface
     @org.pangrova.common.api.annotation.Internal
-    public List<org.pangrova.protocol.v2.DataSplit> prepareExportReadReceiptCandidates(GenerationJob job,
-            List<org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
-                    .ReadCandidate> candidates,
-            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts authorities) {
+    public interface OrdinaryExportPlanner {
+        DataSplit plan(CatalogDescriptor descriptor, ConnectorSession session, ReadCandidate candidate,
+                ReadPlanningLimits limits);
+    }
+
+    @org.pangrova.common.api.annotation.Internal
+    public List<DataSplit> prepareExportReadReceiptCandidates(GenerationJob job, List<ReadCandidate> candidates,
+            NativeReadReceiptPorts authorities) {
+        return prepareExportReadReceiptCandidates(job, candidates, authorities, Optional.empty());
+    }
+
+    @org.pangrova.common.api.annotation.Internal
+    public List<DataSplit> prepareExportReadReceiptCandidates(GenerationJob job, List<ReadCandidate> candidates,
+            NativeReadReceiptPorts authorities, OrdinaryExportPlanner ordinary) {
+        return prepareExportReadReceiptCandidates(job, candidates, authorities, Optional.of(ordinary));
+    }
+
+    /** Recheck the original retained cohort after the durable claim, before selecting exact receipts. */
+    private List<DataSplit> prepareExportReadReceiptCandidates(GenerationJob job, List<ReadCandidate> candidates,
+            NativeReadReceiptPorts authorities, Optional<OrdinaryExportPlanner> ordinary) {
         var version = requireExportVersion(job);
         var key = version.definition().key();
         var stored = lifecycle.sourceHolds(key);
@@ -3230,7 +3254,7 @@ public final class TrainingDatasetStatementService {
         if (!snapshots.equals(logical.sourceSnapshots())) {
             throw invalid("Retained export job differs from its original source version vector");
         }
-        var selected = RetainedExportReadReceiptPlanner.prepare(version, members, candidates, authorities, retention);
+        var selected = RetainedExportReadReceiptPlanner.prepare(version, members, candidates, authorities, retention, ordinary);
         // The existing current source and authority gates still own this job.
         requireExportVersion(job);
         return selected;

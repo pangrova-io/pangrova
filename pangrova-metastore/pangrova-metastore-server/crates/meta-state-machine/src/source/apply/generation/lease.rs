@@ -43,7 +43,7 @@ fn check_input(
     lease: &meta_protocol::source::generation::lease::Lease,
     route: &MetaScopeRoute,
     now: InstantValue,
-    candidate: Option<&LanceInput>,
+    candidate: Option<&mut grant::Candidate<'_>>,
 ) -> io::Result<Option<Checked>> {
     if lease.until <= now || !selected.current_scope_clock(EXECUTION_OWNER_SCOPE, now)? {
         return Ok(None);
@@ -148,14 +148,15 @@ pub(in crate::source) fn dataset_input(
     {
         return Ok(None);
     }
+    let mut candidate = grant::Candidate { request, response: None };
     let Some((_, input, binding, _, _)) = check_input(
-        selected, &page.tenant, &page.job, page.original, lease, route, now, Some(request),
+        selected, &page.tenant, &page.job, page.original, lease, route, now, Some(&mut candidate),
     )? else { return Ok(None) };
-    if selected.exhausted || binding != row.binding || input.execution_kind != "EXPORT" {
+    if selected.exhausted || binding != row.binding || input.execution_kind != "EXPORT" || candidate.response.is_none() {
         return Ok(None);
     }
     Ok(Some(Observation {
-        dataset_publication: Some(meta_common::digest::sha256(&request.canonical().map_err(err)?).to_vec()),
+        dataset_publication: candidate.response,
         ..Default::default()
     }))
 }

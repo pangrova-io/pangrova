@@ -3,12 +3,13 @@
 use super::*;
 use meta_protocol::source::{acl::TableIdentity, generation::{Access,Submission}, lance::DatasetOriginal, training::Selection};
 use meta_protocol::object::{ImmutableObjectRef, ObjectProvider};
-use meta_protocol::source::{generation::dataset::LanceInput, training::Row};
+use meta_protocol::source::{generation::dataset::{LanceInput, LanceSelection}, training::Row};
+use super::super::generation::grant::Candidate;
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::source) fn grant(s:&mut Selected<'_, '_>,input:&Submission,read:&Access,
     catalog:&meta_protocol::source::catalog::CatalogDescriptor,revision:u64,now:InstantValue,
-    row:&Row, candidate:Option<&LanceInput>)
+    row:&Row, candidate:Option<&mut Candidate<'_>>)
     ->io::Result<Option<[u8;32]>> {
     if input.execution_kind!="EXPORT" || input.artifact_type!="TABULAR_EXPORT"
         || !input.artifact.starts_with("training-dataset/") || read.privilege!="SELECT" || catalog.provider!="lance"
@@ -38,12 +39,16 @@ pub(in crate::source) fn grant(s:&mut Selected<'_, '_>,input:&Submission,read:&A
         membership:physical.membership,manifest:physical.manifest,include_members:true,blob_read:None};
     let Some(mut original)=super::dataset::exact(s,&table,table_uuid,&input.principal,revision,row,&held,head,decl,row.expires,now,super::dataset::Projection::ExportMembers)?
         else{return Ok(None)};
-    if let Some(selection) = candidate {
-        if !physical.co_located || selection.source != hold.source || selection.hold != hold.identity
-            || !matches_selection(selection, &mut original)?
-        {
+    if let Some(candidate) = candidate {
+        let selection = candidate.request;
+        if !physical.co_located || selection.source != hold.source || selection.hold != hold.identity {
             return Ok(None);
         }
+        let Some(response) = selected_page(selection, &mut original)? else { return Ok(None) };
+        if candidate.response.as_ref().is_some_and(|prior| prior != &response) {
+            return Ok(None);
+        }
+        candidate.response = Some(response);
     }
     // Exact SDK object records (including a legitimate zero-object snapshot) were read and checked above.
     // Hash only canonical bounded identities; never insert object data or a current replacement into the lease.
@@ -58,21 +63,31 @@ pub(in crate::source) fn grant(s:&mut Selected<'_, '_>,input:&Submission,read:&A
 /// The subset is identified by ordered immutable SDK receipts. Bind its complete
 /// roster independently so that a selected object cannot stand for a different
 /// snapshot that also contains it.
-fn matches_selection(selection: &LanceInput, original: &mut Observation) -> io::Result<bool> {
+fn selected_page(request: &LanceInput, original: &mut Observation) -> io::Result<Option<Vec<u8>>> {
     use super::super::compaction::lance::membership;
     let source = &original.head.source;
-    let Some(root) = &original.head.ordinary else { return Ok(false) };
+    let Some(root) = &original.head.ordinary else { return Ok(None) };
     if root.manifest.scope_sha256 != source.exact_storage_scope_sha256
-        || object_digest(&root.manifest) != Some(selection.manifest)
-        || original.data.len() as u64 != selection.complete
+        || root.manifest.provider != ObjectProvider::S3
     {
-        return Ok(false);
+        return Ok(None);
     }
     original.data.sort_unstable_by(|a,b| a.object_key.cmp(&b.object_key));
-    if membership::digest(source, &original.data)? != selection.membership {
-        return Ok(false);
+    let roster = membership::digest(source, &original.data)?;
+    match &request.selection {
+        LanceSelection::Originals { .. } => {
+            request.originals(&root.manifest, roster, &original.data).map_err(err)
+        }
+        LanceSelection::Verify { manifest, complete, membership, data } => {
+            if object_digest(&root.manifest) != Some(*manifest)
+                || original.data.len() as u64 != *complete || roster != *membership
+                || !ordered_subset(&original.data, data)
+            {
+                return Ok(None);
+            }
+            Ok(Some(meta_common::digest::sha256(&request.canonical().map_err(err)?).to_vec()))
+        }
     }
-    Ok(ordered_subset(&original.data, &selection.data))
 }
 
 fn ordered_subset(data: &[ImmutableObjectRef], selected: &[[u8; 32]]) -> bool {

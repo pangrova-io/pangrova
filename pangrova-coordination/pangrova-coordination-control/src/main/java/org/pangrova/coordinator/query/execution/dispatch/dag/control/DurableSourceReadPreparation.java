@@ -42,6 +42,13 @@ public final class DurableSourceReadPreparation {
         List<DataSplit> plan(GenerationJob job, List<ReadCandidate> candidates);
     }
 
+    /** Only an ordinary S3 Lance export may request the page-bound evidence. */
+    public static boolean ordinaryS3Lance(DataSplit split) {
+        return split.getOpaqueLocation().startsWith("s3://")
+                && split.getFileDetail().getFileFormat() == org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_LANCE
+                && split.getFileDetail().getScanPartition().hasAcceptedSnapshot();
+    }
+
     /** Present only for a terminal Generation page. A compute stage cannot borrow its reader. */
     public record ExportPage(String workUnitId, long fence) {
         public ExportPage {
@@ -280,6 +287,7 @@ public final class DurableSourceReadPreparation {
                     ? NativeDatasetReadPlanCodec.physicalExportProjection(plan, task.getOperatorBindingsList())
                     : NativeDatasetReadPlanCodec.physicalProjection(plan);
             var page = task.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                    && retained.stream().anyMatch(DurableSourceReadPreparation::ordinaryS3Lance)
                     ? Optional.of(new ExportPage(org.pangrova.protocol.catalog.GenerationTaskContract.output(task)
                             .getWorkUnitId(), task.getAttempt().getFencingToken()))
                     : Optional.<ExportPage>empty();

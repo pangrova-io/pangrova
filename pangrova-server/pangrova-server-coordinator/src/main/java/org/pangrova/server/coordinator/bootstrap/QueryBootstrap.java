@@ -361,6 +361,7 @@ final class QueryBootstrap {
     MetaPaimonPrivateCreation paimonPrivateCreation() { return paimonPrivateCreation; }
     private java.util.function.Supplier<MetaBlobGenesis> blobGenesis;
     private MetaIndexDeclarations.LanceInput lanceInput;
+    private NativeDatasetControlBootstrap exportControls;
 
     synchronized void bindNativeCatalogs(NativeDatasetControlBootstrap controls,
             org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess inventory,
@@ -371,6 +372,7 @@ final class QueryBootstrap {
         java.util.Objects.requireNonNull(sourceFrames);
         lanceInput = new MetaIndexDeclarations.LanceInput(
                 java.util.Objects.requireNonNull(controls), java.util.Objects.requireNonNull(inventory));
+        exportControls = controls;
         blobGenesis = () -> controls.metaBlobGenesis(sourceFrames);
         if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source) {
             source.paimon().ifPresent(reader -> reader.bindLogicalQualification(controls::supportsPaimonOssLogicalRoot));
@@ -1357,7 +1359,9 @@ final class QueryBootstrap {
         if (training == null) {
             throw new IllegalStateException("Retained materialization has no existing Dataset lifecycle");
         }
-        var selected = training.prepareExportReadReceiptCandidates(job, candidates, nativeReadReceiptPorts);
+        var originals = generationJobs.exportReadOriginals(job, candidates);
+        var selected = training.prepareExportReadReceiptCandidates(job, candidates, nativeReadReceiptPorts,
+                exportControls.exportPlanner(originals));
         return generationJobs.verifyExportReadReceipts(job, candidates, selected);
     }
 

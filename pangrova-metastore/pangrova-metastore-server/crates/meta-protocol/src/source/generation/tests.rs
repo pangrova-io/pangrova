@@ -775,6 +775,57 @@ fn generated_vector_needs_both_originals_same_source_and_current_model_signature
 }
 
 #[test]
+fn original_lance_pages_bind_the_exact_request_and_never_append_an_empty_tail() {
+    use crate::object::{ImmutableObjectRef, ObjectProvider};
+    let mut request = dataset::LanceInput {
+        page: reader::IndexInput {
+            owner: DdlExecutionOwner {
+                execution_id: format!("artifact:{}", hex(&execution_digest("tenant", "job"))),
+                owner_id: "coordinator".into(), owner_incarnation: "current".into(),
+                fence: 1, coordinator_certificate_sha256: [2; 32], coordinator_enrollment_revision: 3,
+            },
+            tenant: "tenant".into(), job: "job".into(), original: [1; 32], grant: [2; 32],
+            position: 2, fence: 10, rank: None,
+        },
+        source: "lake.db.records".into(), hold: [3; 32],
+        selection: dataset::LanceSelection::Originals { after: 0 },
+    };
+    let manifest = ImmutableObjectRef {
+        provider: ObjectProvider::S3, scope_sha256: [4; 32],
+        object_key: "db/records/_versions/1.manifest".into(),
+        version_id: "initial".into(), size_bytes: 123, content_sha256: [5; 32],
+    };
+    let mut files: Vec<_> = (0..17).map(|i| ImmutableObjectRef {
+        object_key: format!("db/records/data/{i:02}.lance"), ..manifest.clone()
+    }).collect();
+    for (after, count) in [(0, 16), (16, 1)] {
+        request.selection = dataset::LanceSelection::Originals { after };
+        let selector = request.canonical().unwrap();
+        assert_eq!(dataset::LanceInput::decode(&selector).unwrap(), request);
+        let page = request.originals(&manifest, [6; 32], &files).unwrap().unwrap();
+        let mut reader = Cursor::new(&page);
+        assert_eq!(reader.u8().unwrap(), 0xfd);
+        assert_eq!(digest(&mut reader).unwrap(), sha256(&selector));
+        assert_eq!(reader.u64().unwrap(), 17);
+        assert_eq!(digest(&mut reader).unwrap(), [6; 32]);
+        assert_eq!(ImmutableObjectRef::read(&mut reader, 123).unwrap(), manifest);
+        assert_eq!(reader.u32().unwrap(), after);
+        assert_eq!(reader.u16().unwrap(), count);
+        for expected in files.iter().skip(after as usize).take(count as usize) {
+            assert_eq!(&ImmutableObjectRef::read(&mut reader, 123).unwrap(), expected);
+        }
+        reader.finish().unwrap();
+    }
+    assert!(request.originals(&manifest, [6; 32], &files[..16]).unwrap().is_none());
+    request.selection = dataset::LanceSelection::Originals { after: 15 };
+    assert!(request.canonical().is_err());
+    request.selection = dataset::LanceSelection::Originals { after: 0 };
+    assert!(request.originals(&manifest, [6; 32], &[]).unwrap().is_some());
+    files[0].scope_sha256 = [7; 32];
+    assert!(request.originals(&manifest, [6; 32], &files).unwrap().is_none());
+}
+
+#[test]
 fn lance_export_selection_requires_the_original_lease_and_bounded_subset() {
     let mut proof = dataset::LanceInput {
         page: reader::IndexInput {
@@ -786,8 +837,10 @@ fn lance_export_selection_requires_the_original_lease_and_bounded_subset() {
             tenant: "tenant".into(), job: "job".into(), original: [1; 32], grant: [2; 32],
             position: 2, fence: 10, rank: None,
         },
-        source: "lake.db.records".into(), hold: [3; 32], manifest: [4; 32],
-        complete: 3, membership: [5; 32], data: vec![[6; 32], [7; 32]],
+        source: "lake.db.records".into(), hold: [3; 32],
+        selection: dataset::LanceSelection::Verify {
+            manifest: [4; 32], complete: 3, membership: [5; 32], data: vec![[6; 32], [7; 32]],
+        },
     };
     let mut wire = proof.canonical().unwrap();
     assert_eq!(dataset::LanceInput::decode(&wire).unwrap(), proof);
@@ -795,11 +848,11 @@ fn lance_export_selection_requires_the_original_lease_and_bounded_subset() {
     assert!(dataset::LanceInput::decode(&wire[..wire.len()-1]).is_err());
     wire.push(0);
     assert!(dataset::LanceInput::decode(&wire).is_err());
-    proof.data[0] = [7; 32];
+    if let dataset::LanceSelection::Verify { data, .. } = &mut proof.selection { data[0] = [7; 32]; }
     assert!(proof.canonical().is_err());
-    proof.data.clear();
+    if let dataset::LanceSelection::Verify { data, .. } = &mut proof.selection { data.clear(); }
     assert!(proof.canonical().is_err());
-    proof.complete = 0;
+    if let dataset::LanceSelection::Verify { complete, .. } = &mut proof.selection { *complete = 0; }
     assert_eq!(dataset::LanceInput::decode(&proof.canonical().unwrap()).unwrap(), proof);
     proof.page.rank = Some(0);
     assert!(proof.canonical().is_err());
