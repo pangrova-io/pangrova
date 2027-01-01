@@ -30,6 +30,26 @@ class MetaDatasetLanceHoldTest {
     }
 
     @Test
+    void onlyTheClosedOriginalIntentProvesNoExternalPermitWasIssued() {
+        var planned = member("planned");
+        var issued = member("issued");
+        var members = List.of(planned, issued);
+        var holds = List.of(intended(planned), intended(issued).at(TrainingDatasetClient.Phase.ENTERED));
+        var ledger = new DatasetLedger();
+        for (var member : members) {
+            ledger.claims.put(member.owner(), new SourceReleaseClaim(KEY, member, UUID.randomUUID(),
+                    TrainingDatasetReleaseAction.REVOKE_UNCERTAIN, Instant.EPOCH));
+        }
+        assertThatThrownBy(() -> MetaDatasetLifecycle.completeLocalClaims(KEY, holds, members, ledger))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(ledger.released).isEmpty();
+        ledger.phase = DatasetLedger.Phase.RELEASING;
+        assertThat(MetaDatasetLifecycle.completeLocalClaims(KEY, holds, members, ledger)).isTrue();
+        assertThat(ledger.released).containsExactly(planned.owner());
+        assertThat(MetaDatasetLifecycle.completeLocalClaims(KEY, holds, members, ledger)).isFalse();
+    }
+
+    @Test
     void onlyExactCoLocatedMembersCanSkipExternalUnpin() {
         var first = member("first");
         var second = member("second");
@@ -40,6 +60,7 @@ class MetaDatasetLanceHoldTest {
                 intended(external).at(TrainingDatasetClient.Phase.PINNED),
                 intended(unknown).at(TrainingDatasetClient.Phase.ENTERED));
         var ledger = new DatasetLedger();
+        ledger.phase = DatasetLedger.Phase.RELEASING;
         for (var member : members) {
             ledger.claims.put(member.owner(), new SourceReleaseClaim(KEY, member, UUID.randomUUID(),
                     member.equals(unknown) ? TrainingDatasetReleaseAction.REVOKE_UNCERTAIN

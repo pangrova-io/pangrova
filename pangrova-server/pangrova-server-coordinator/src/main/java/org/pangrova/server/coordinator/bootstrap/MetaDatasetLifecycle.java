@@ -809,16 +809,23 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
     /** The original index remains held until the final Stage 6 transaction. */
     static boolean completeLocalClaims(Key key, List<TrainingDatasetClient.Hold> originals,
             List<DatasetSourceHold> members, DatasetLedger ledger) {
-        require(originals.size() == members.size());
+        require(ledger.phase == Phase.RELEASING && originals.size() == members.size());
         boolean changed = false;
         for (int index = 0; index < originals.size(); index++) {
             var original = originals.get(index);
-            if (!coLocated(original)) continue;
             var member = members.get(index);
+            // A committed RELEASING row forbids a later INTENDED -> ENTERED transition.
+            // Only that transition issues the permit for an external pin. The original
+            // ENTERED state must still be revoked by its owner, even when no ACK arrived.
+            boolean neverIssued = original.phase() == TrainingDatasetClient.Phase.INTENDED
+                    && original.lance().isPresent() && member.source().location().startsWith("s3://");
+            if (!coLocated(original) && !neverIssued) continue;
+            var action = neverIssued ? TrainingDatasetReleaseAction.REVOKE_UNCERTAIN
+                    : TrainingDatasetReleaseAction.UNPIN_CONFIRMED;
             var claim = ledger.claims.get(member.owner());
             require(original.at(TrainingDatasetClient.Phase.ABSENT).equals(Document.originalHold(member))
                     && claim != null && claim.key().equals(key) && claim.hold().equals(member)
-                    && claim.action() == TrainingDatasetReleaseAction.UNPIN_CONFIRMED);
+                    && claim.action() == action);
             changed |= ledger.released.add(member.owner());
         }
         return changed;

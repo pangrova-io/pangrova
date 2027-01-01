@@ -694,6 +694,10 @@ checks the authorized original version, schema, membership and manifest and
 installs its reverse hold in the same commit as the member pin. Only that
 confirmed member skips the external unpin. Its reverse hold remains until the
 final retirement transaction after all members and any export have drained.
+For an S3 Lance intent that never entered, the committed RELEASING phase
+fences future permits. That original INTENDED state alone proves that no
+external pin could have started. An ENTERED member without an ACK still
+requires terminal revocation from its original owner.
 An earlier external pin attempt, managed Blob, event history and OSS each
 keep their own admission and release rules.
 
