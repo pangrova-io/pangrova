@@ -360,12 +360,18 @@ final class QueryBootstrap {
 
     MetaPaimonPrivateCreation paimonPrivateCreation() { return paimonPrivateCreation; }
     private java.util.function.Supplier<MetaBlobGenesis> blobGenesis;
-    synchronized void bindMetaBlobGenesis(NativeDatasetControlBootstrap controls, java.util.function.Supplier<MetaSourceObjects> sourceFrames) {
-        if (blobGenesis != null || managedInserts != null) throw new IllegalStateException("Blob GENESIS already bound");
-        java.util.Objects.requireNonNull(controls);java.util.Objects.requireNonNull(sourceFrames);
+    private MetaIndexDeclarations.LanceInput lanceInput;
+
+    synchronized void bindNativeCatalogs(NativeDatasetControlBootstrap controls,
+            org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess inventory,
+            java.util.function.Supplier<MetaSourceObjects> sourceFrames) {
+        if (blobGenesis != null || managedInserts != null || queryExecutionBootstrap != null) {
+            throw new IllegalStateException("Native catalog access must be installed once before dispatch");
+        }
+        java.util.Objects.requireNonNull(sourceFrames);
+        lanceInput = new MetaIndexDeclarations.LanceInput(
+                java.util.Objects.requireNonNull(controls), java.util.Objects.requireNonNull(inventory));
         blobGenesis = () -> controls.metaBlobGenesis(sourceFrames);
-    }
-    void bindPaimonLogicalQualification(NativeDatasetControlBootstrap controls) {
         if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source) {
             source.paimon().ifPresent(reader -> reader.bindLogicalQualification(controls::supportsPaimonOssLogicalRoot));
         }
@@ -518,11 +524,12 @@ final class QueryBootstrap {
         if (retainedStageFileRuns != null || remoteTaskDispatcher == null) {
             throw new IllegalStateException("Retained FILE query owner already installed or unavailable");
         }
-        var runs = new RetainedStageFileRuns(deployment.maxConcurrent());
+        var journal = new MetaStageReaderJournal(java.util.Objects.requireNonNull(metaRuntime));
+        var runs = new RetainedStageFileRuns(deployment.maxConcurrent(), journal);
         var issuer = new org.pangrova.coordinator.file.importing.RetainedStageFileIssuer(
-                event -> stateJournal.appendTaskIssuancesSync(java.util.List.of(event)), java.time.Clock.systemUTC());
+                journal, java.time.Clock.systemUTC());
         retainedStageFileQueryRead = new RetainedStageFileQueryRead(issuer, deployment.worker(), runs,
-                workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
+                workerManager::getActiveWorkers, metaRuntime::executionAuthorityEpoch,
                 queryDispatcher, remoteTaskDispatcher);
         nativeReadReceiptPorts.bindRetainedFileWriter(deployment.worker(),
                 coordinationService::requireExecutionAnchor, catalogs::stageFiles);
@@ -1037,7 +1044,8 @@ final class QueryBootstrap {
                 durableRecovery::resolveShuffleOwner, auditEmitter,
                 sqlSessions, fileServices, copySourceReads());
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
-        if (blobGenesis!=null) queryExecutionBootstrap.configureOriginalSqlBlob(blobGenesis);
+        if (blobGenesis != null) queryExecutionBootstrap.configureOriginalSqlBlob(blobGenesis);
+        if (lanceInput != null) queryExecutionBootstrap.configureLanceIndex(lanceInput);
         if (paimonPrivateCreation != null) queryExecutionBootstrap.configurePaimonPrivateCreation(paimonPrivateCreation);
         queryExecutionBootstrap.configureMaterializationDependencyReader(materializationReaderOwners::dependency);
         queryExecutionBootstrap.configureMaterializationIntervalRegistrar(materializationReaderOwners::registerInterval);
@@ -1271,7 +1279,8 @@ final class QueryBootstrap {
                 }
             }, 0, config.workerHealthCheckIntervalMs(), java.util.concurrent.TimeUnit.MILLISECONDS);
         }
-        java.util.function.LongSupplier activeControlTerm = service::getCurrentEpoch;
+        // Generation attempts carry the Meta route epoch. Dedicated QUERY processes do not elect a leader.
+        var activeControlTerm = java.util.Objects.requireNonNull(metaControlEpoch, "Meta execution authority");
         if (artifactBuildDispatcher != null) {
             return;
         }
@@ -1369,6 +1378,16 @@ final class QueryBootstrap {
                 throw new IllegalStateException("Training Dataset artifact has no durable snapshot lifecycle");
             }
             training.validateExportSnapshot(job);
+            return;
+        }
+        if (metaRuntime != null && generation == null && nativeIndexOutput != null
+                && (GenerationOutputTypeIds.VECTOR_INDEX.equals(job.artifactType())
+                || GenerationOutputTypeIds.TEXT_INDEX.equals(job.artifactType()))) {
+            if (job.dependencySet().nativeGeneratedVectorIdentity(job.sourceId(), job.sourceSnapshot()).isPresent()
+                    && annModel == null) {
+                throw new IllegalStateException("Generated ANN requires a qualified model measurement");
+            }
+            generationJobs.validateNativeIndex(job, nativeIndexOutput);
             return;
         }
         var indexing = moduleBootstrap.getIndexingBootstrap();

@@ -9,6 +9,7 @@ import io.substrait.proto.Plan;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.v2.RetrievalSourceDetail;
@@ -21,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Extract the actual emitted vector, metric and visible K, not planner attributes or SQL
@@ -29,16 +31,18 @@ import java.util.List;
 final class NativeAnnTaskPlan {
     private NativeAnnTaskPlan() {}
 
-    static ByteString query(TaskRequest task, OperatorBinding op) {
+    static ByteString query(TaskRequest task, OperatorBinding op, Optional<OperatorBinding> overlay) {
         var list = new ArrayList<RetrievalSourceDetail>();
+        var inputs = new ArrayList<org.pangrova.protocol.v2.TableFunctionDetail>();
         try {
             var plan = Plan.parseFrom(task.getSubstraitPlan());
             if (plan.getRelationsCount() != 1) throw denied();
-            collect(plan, list, 0);
+            collect(plan, list, inputs, 0);
         } catch (InvalidProtocolBufferException e) {
             throw new IllegalArgumentException("Invalid original ANN Substrait", e);
         }
-        if (list.size() != 1) throw denied();
+        if (list.size() != 1 || inputs.size() != (overlay.isPresent() ? 1 : 0)) throw denied();
+        if (overlay.isPresent()) requireGeneratedOverlay(inputs.get(0), overlay.orElseThrow(), op);
         var d = list.get(0);
         var contract = d.getOutputContract();
         var policy = op.getExecutionPolicy();
@@ -99,21 +103,49 @@ final class NativeAnnTaskPlan {
         return ByteString.copyFrom(md.digest());
     }
 
-    private static void collect(Message m, List<RetrievalSourceDetail> out, int depth)
+    static void requireGeneratedOverlay(org.pangrova.protocol.v2.TableFunctionDetail detail,
+            OperatorBinding overlay, OperatorBinding op) {
+        var invoke = detail.getInvocation();
+        var names = SubstraitRelationLayout.topLevelNames(detail.getOutputSchema());
+        var fields = detail.getOutputSchema().getStruct().getTypesList();
+        var targets = op.getArtifacts(0).getDependenciesList().stream()
+                .filter(d -> d.getKind().equals("GENERATED_VECTOR_TARGET")).toList();
+        if (targets.size() != 1 || names.size() < 3
+                || fields.size() != names.size() || !fields.get(fields.size() - 3).hasString()
+                || !fields.get(fields.size() - 2).hasI64()
+                || !fields.get(fields.size() - 1).getList().getType().hasFp32()
+                || !names.get(names.size() - 1).equals(targets.get(0).getVersion())
+                || !names.get(names.size() - 3).equals("$pangrova$source_object_id")
+                || !names.get(names.size() - 2).equals("$pangrova$row_position")
+                || !overlay.getPlanNodeId().equals(detail.getPlanNodeId())
+                || !invoke.getCapability().equals(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef())
+                || !invoke.getCapability().equals(overlay.getCapability())
+                || invoke.getOptionsCount() != 0 || invoke.getArgumentsCount() != 2
+                || !invoke.getArguments(0).getName().equals("source_object_id")
+                || !invoke.getArguments(1).getName().equals("row_position")
+                || !invoke.getArguments(0).getExpression().equals(SubstraitRelationLayout.rootFieldReference(names.size() - 3))
+                || !invoke.getArguments(1).getExpression().equals(SubstraitRelationLayout.rootFieldReference(names.size() - 2))) {
+            throw denied();
+        }
+    }
+
+    private static void collect(Message m, List<RetrievalSourceDetail> out,
+            List<org.pangrova.protocol.v2.TableFunctionDetail> inputs, int depth)
             throws InvalidProtocolBufferException {
-        if (depth > 96 || out.size() > 1) throw denied();
+        if (depth > 96 || out.size() > 1 || inputs.size() > 1) throw denied();
         if (m instanceof ExtensionSingleRel x) {
             if (!x.getDetail().is(RelationDetailEnvelope.class)) throw denied();
             var e = x.getDetail().unpack(RelationDetailEnvelope.class);
-            if (!e.hasRetrievalSource()) throw denied();
-            out.add(e.getRetrievalSource());
+            if (e.hasRetrievalSource()) out.add(e.getRetrievalSource());
+            else if (e.getSchemaVersion() == 1 && e.hasTableFunction()) inputs.add(e.getTableFunction());
+            else throw denied();
         }
         for (var f : m.getAllFields().entrySet()) {
             if (f.getKey().getJavaType()
                     != com.google.protobuf.Descriptors.FieldDescriptor.JavaType.MESSAGE) continue;
             if (f.getKey().isRepeated()) {
-                for (Object x : (List<?>) f.getValue()) collect((Message) x, out, depth + 1);
-            } else collect((Message) f.getValue(), out, depth + 1);
+                for (Object x : (List<?>) f.getValue()) collect((Message) x, out, inputs, depth + 1);
+            } else collect((Message) f.getValue(), out, inputs, depth + 1);
         }
     }
 

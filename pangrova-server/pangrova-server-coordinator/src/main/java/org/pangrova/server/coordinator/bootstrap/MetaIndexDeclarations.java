@@ -50,14 +50,21 @@ import java.util.stream.Stream;
 record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         SecretResolver secrets, java.util.function.Supplier<Optional<MetaScalarBuildService>> builders,
         Optional<CoordinatorNativeIndexOutputDeployment> nativeOutput, Optional<MetaIcebergNativeMembership> nativeProofReader,
-        Optional<GeneratedInput> generatedInput) {
+        Optional<GeneratedInput> generatedInput, Optional<LanceInput> lanceInput) {
+    record LanceInput(NativeDatasetControlBootstrap controls,
+            org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess inventory) {
+        LanceInput {
+            java.util.Objects.requireNonNull(controls);
+            java.util.Objects.requireNonNull(inventory);
+        }
+    }
     record GeneratedInput(MetaGeneratedOverlayReads overlay,
             GeneratedAnnIndexInputResolver.MeasurementAuthority measurements,
             Optional<Enrollment> readers, Optional<IcebergOssGeneratedSourceQualification> oss) {}
 
     MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection, SecretResolver secrets,
             java.util.function.Supplier<Optional<MetaScalarBuildService>> builders) {
-        this(catalogs,projection,secrets,builders,Optional.empty(),Optional.empty(),Optional.empty());
+        this(catalogs,projection,secrets,builders,Optional.empty(),Optional.empty(),Optional.empty(),Optional.empty());
     }
     void register(MetadataExecutionFactory factory) {
         factory.registerTask(CreateIndexStatement.class, this::create);
@@ -67,6 +74,10 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
     }
 
     private StatementResult create(CreateIndexStatement statement, StatementExecutionContext context) {
+        if ("format".equals(statement.properties().get("storage")) && "BTREE".equalsIgnoreCase(statement.indexType())) {
+            var input = lanceInput.orElseThrow(() -> new CatalogBackendException("No qualified B-tree deployment"));
+            return MetaOfficialOssBtreePublication.create(statement, context, catalogs, projection, input, secrets);
+        }
         var selected = select(statement.tableName().parts(), context, true);
         var source = source(selected);
         var shape = ManagedIndexDeclarations.create(statement, selected.table(), source.metadata());

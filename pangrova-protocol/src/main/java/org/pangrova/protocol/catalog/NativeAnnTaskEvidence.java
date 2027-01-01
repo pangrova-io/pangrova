@@ -10,6 +10,7 @@ import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactObjectScope;
 import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 
@@ -18,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -36,7 +38,9 @@ public final class NativeAnnTaskEvidence {
             ByteString sourceObject,
             ByteString outputs,
             ByteString manifest,
-            ByteString query) {}
+            ByteString query,
+            OperatorBinding retrieval,
+            Optional<OperatorBinding> overlay) {}
 
     public static boolean candidate(TaskRequest task) {
         return task.getOperatorBindingsList().stream()
@@ -56,7 +60,7 @@ public final class NativeAnnTaskEvidence {
         if (task.getTaskKind() != TaskKind.TASK_KIND_READ
                 || task.getExecutionOptions().hasWrite()
                 || task.getSplitsCount() != 1
-                || task.getOperatorBindingsCount() != 1
+                || task.getOperatorBindingsCount() < 1 || task.getOperatorBindingsCount() > 2
                 || task.getExchangeInputsCount() != 0
                 || task.hasWorkerLocalCopyInput()
                 || task.getWorkerLocalStorageBindingsCount() != 0
@@ -67,7 +71,11 @@ public final class NativeAnnTaskEvidence {
                 || ExactSourceReadContract.require(source).sizeBytes() != source.getLength()
                 || source.getDataObjectId().isBlank()
                 || source.getFileDetail().getIndexEvalHintsCount() != 0) throw denied();
-        var op = task.getOperatorBindings(0);
+        var overlays = task.getOperatorBindingsList().stream().filter(b -> b.getCapability()
+                .equals(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef())).toList();
+        if (overlays.size() != task.getOperatorBindingsCount() - 1) throw denied();
+        var op = task.getOperatorBindingsList().stream().filter(b -> !overlays.contains(b)).findFirst().orElseThrow();
+        var overlay = overlays.stream().findFirst();
         if (op.getArtifactsCount() != 1
                 || op.hasModel()
                 || op.hasOutputArtifact()
@@ -93,6 +101,7 @@ public final class NativeAnnTaskEvidence {
                 || source.getCatalog().equals(storage.getCatalog())
                 || !a.getGeneration().matches("0|[1-9][0-9]{0,9}")) throw denied();
         PublishedGenerationBindingChecksum.verify(a);
+        overlay.ifPresent(input -> requireOverlay(op, input));
         var uuid = UUID.fromString(a.getArtifactId());
         int generation = Integer.parseInt(a.getGeneration());
         if (!uuid.toString().equals(a.getArtifactId())
@@ -110,7 +119,36 @@ public final class NativeAnnTaskEvidence {
                 digest(ByteString.copyFromUtf8(source.getDataObjectId())),
                 originalOutputs(source.getDataObjectId(), a.getSplitObjectsList()),
                 a.getManifestChecksum().getDigest(),
-                NativeAnnTaskPlan.query(task, op));
+                NativeAnnTaskPlan.query(task, op, overlay), op, overlay);
+    }
+
+    /** Permit only the immutable generated-value input named by this retrieval index. */
+    static void requireOverlay(OperatorBinding retrieval, OperatorBinding input) {
+        if (!input.getCapability().equals(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef())
+                || input.hasModel() || input.hasOutputArtifact() || input.getArtifactsCount() != 1
+                || input.getResources().getObjectStoreWriteBytes() != 0
+                || input.getExecutionPolicy().getFallbackPolicy() != org.pangrova.protocol.v2.FallbackPolicy.FALLBACK_POLICY_FORBID
+                || input.getExecutionPolicy().getCoveragePolicy() != org.pangrova.protocol.v2.CoveragePolicy.COVERAGE_POLICY_REQUIRE_COMPLETE) {
+            throw denied();
+        }
+        var read = input.getArtifacts(0);
+        var index = retrieval.getArtifacts(0);
+        var dependencies = new java.util.HashMap<String, org.pangrova.protocol.v2.ArtifactDependency>();
+        for (var role : index.getDependenciesList()) {
+            if (dependencies.put(role.getKind(), role) != null) throw denied();
+        }
+        var original = dependencies.get("GENERATED_VECTOR_ARTIFACT");
+        var manifest = dependencies.get("GENERATED_VECTOR_MANIFEST");
+        if (original == null || manifest == null || !read.getArtifactType().equals("GENERATED_COLUMN_VALUES")
+                || !read.getArtifactId().equals(original.getId()) || !read.getGeneration().equals(original.getVersion())
+                || !read.getSourceId().equals(index.getSourceId()) || !read.getSourceSnapshot().equals(index.getSourceSnapshot())
+                || !manifest.getId().equals(original.getId()) || !manifest.getVersion().equals(read.getReadEpoch())
+                || read.hasOriginalIndexStorage() || !read.hasOriginalGeneratedValuesStorage()
+                || !read.getFormat().equals(BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                || !read.getRowLocator().equals(BuiltInCapabilityCatalog.physicalRowLocatorContract())) throw denied();
+        PublishedGenerationBindingChecksum.verify(read);
+        org.pangrova.protocol.storage.GeneratedValueOutputStorageContract.requirePublishedPair(
+                read.getOriginalGeneratedValuesStorage(), read.getSplitObjectsList());
     }
 
     private static ByteString projected(Selected v) {

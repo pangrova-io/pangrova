@@ -936,6 +936,19 @@ hold. Only fenced retirement compares the terminal journal and removes the
 hold in the execution batch. Snapshot recovery checks the owner, journal,
 accepted version, physical winner and frozen locator together.
 
+A private retained FILE window uses the Stage journal independently of SQL
+output tasks. The issuance contains the original task seal, Worker process,
+registration fence, endpoint, inventory digest, range and checksum. Before
+handing out the locator, Meta compares the hold, execution epoch, Worker
+registration and deadline and records a single claim. The Worker and final
+result checks repeat those comparisons. A claimed window blocks replacement
+and retirement until the original Worker closes it. Only the original
+Coordinator may record cancellation before handing out a grant. It uses a
+separate transition from a Worker close. After transport loss
+the authenticated close can match that durable issuance on a restarted
+Coordinator. It cannot grant another read. The audit record survives
+retirement of the live hold.
+
 The Stage authority resolves the selected revision from the actual successful
 joined task, exact retained winner and current owner/target identity. A single
 source lookup retains the same transaction/manifest validation and restricts

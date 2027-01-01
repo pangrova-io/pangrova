@@ -23,6 +23,14 @@ import org.pangrova.common.crypto.Sha256Digests;
 public final class NativeIndexSubmissionPlanner {
     private NativeIndexSubmissionPlanner() {}
 
+    /** Check the deployment against every frozen output operator before scheduling or recovering a build. */
+    public static void requireStoredOutput(
+            GenerationDispatchSpec dispatch, DurableIndexBuildService.AdmittedIndexOutput admitted) {
+        DurableIndexBuildSubmission.requireStoredOutput(dispatch,
+                new DurableIndexBuildSubmission.VersionedOutput(
+                        admitted.authority(), admitted.readBytes(), admitted.writeBytes()));
+    }
+
     public record Prepared(
             GenerationJob job, GenerationDispatchSpec dispatch, List<GenerationPage> pages) {
         public Prepared {

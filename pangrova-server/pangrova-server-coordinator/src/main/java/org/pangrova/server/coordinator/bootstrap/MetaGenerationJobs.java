@@ -17,6 +17,8 @@ import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.generation.codec.execution.GenerationStageGraphCodec;
+import org.pangrova.metastore.client.GeneratedAppendAdmission;
+import org.pangrova.metastore.client.GeneratedSourceHold;
 import org.pangrova.metastore.client.GenerationClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.persistence.generation.api.job.GenerationPublicationRecovery;
@@ -185,17 +187,22 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
             var state = proof.isPresent() ? GenerationJobState.PUBLISHED : work.failed().isPresent() ? GenerationJobState.FAILED : work.cancelled().isPresent()
                     ? GenerationJobState.CANCELLED : reported.orElseThrow().completed() == original.expectedPages()
                     ? GenerationJobState.READY_TO_PUBLISH : GenerationJobState.RUNNING;
-            return new GenerationJob(original.tenantId(), original.jobId(), original.artifactId(), original.artifactType(),
-                    original.stagingGeneration(), original.sourceId(), original.sourceSnapshot(), original.executionKind(),
-                    original.dependencySet(), original.emptyPartitionPolicy(), original.stagingUri(), original.formatId(),
-                    original.formatMajor(), original.formatMinor(), original.schemaSha256(), original.writerBuildId(),
-                    original.encryptionKeyRef(), original.idempotencyKey(), original.expectedPages(),
+            return withProgress(original,
                     receipt.map(v -> v.reports().size()).orElseGet(() -> reported.map(GenerationClient.ReportedProgress::completed).orElseGet(()->work.failed().map(GenerationClient.FailedPage::reported).orElse(0))),
                     state,
-                    proof.map(GenerationClient.Publication::revision).orElse(0L), original.publicationExpectedUpdatedAt(),
-                    original.createdAt(), proof.map(GenerationClient.Publication::publishedAt)
+                    proof.map(GenerationClient.Publication::revision).orElse(0L), proof.map(GenerationClient.Publication::publishedAt)
                             .orElseGet(() -> work.cancelled().orElseGet(() -> work.failed().map(GenerationClient.FailedPage::at).orElseGet(()->reported.orElseThrow().lastCompletedAt()))));
         });
+    }
+
+    private static GenerationJob withProgress(GenerationJob original, int completed, GenerationJobState state,
+            long fence, Instant updatedAt) {
+        return new GenerationJob(original.tenantId(), original.jobId(), original.artifactId(), original.artifactType(),
+                original.stagingGeneration(), original.sourceId(), original.sourceSnapshot(), original.executionKind(),
+                original.dependencySet(), original.emptyPartitionPolicy(), original.stagingUri(), original.formatId(),
+                original.formatMajor(), original.formatMinor(), original.schemaSha256(), original.writerBuildId(),
+                original.encryptionKeyRef(), original.idempotencyKey(), original.expectedPages(),
+                completed, state, fence, original.publicationExpectedUpdatedAt(), original.createdAt(), updatedAt);
     }
 
     @Override
@@ -255,10 +262,7 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         MetaGenerationMultipart.requireVerified(client, work, index, original, page, receipt, deadline, workflow);
         client.complete(work, owner, receipt.ownerEpoch(), index, receipt.fencingToken(), receipt.reportBytes(),
                 deadline, workflow);
-        if (work.nextPage().isEmpty() && (original.job().executionKind() == GenerationExecutionKind.EXPORT
-                || original.job().executionKind() == GenerationExecutionKind.BUILD
-                && org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES
-                        .equals(original.job().artifactType()))) {
+        if (readyToPublish(work, original.job())) {
             // Meta compares every accepted receipt again in the publication transaction.
             var cohort = MetaGenerationReceipts.read(client, work, Instant.EPOCH, deadline, workflow);
             if (cohort.isPresent()) {
@@ -268,6 +272,18 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
             }
         }
         return true;
+    }
+
+    private static boolean readyToPublish(GenerationClient.Work work, GenerationJob job) {
+        if (work.publication().isPresent() || work.cancelled().isPresent() || work.failed().isPresent()
+                || work.grant().isEmpty() || work.nextPage().isPresent()
+                || !GenerationPublicationRecovery.supports(job)) return false;
+        if (!GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(job.artifactType())) {
+            return work.generatedHold().isEmpty();
+        }
+        return work.generatedHold().filter(pin -> pin.phase() == GeneratedSourceHold.Phase.PINNED
+                && job.idempotencyKey().equals(GeneratedAppendAdmission.slot(pin.query(), pin.proposal(), pin.target()))
+                && job.sourceSnapshot().equals(Long.toString(pin.snapshot()))).isPresent();
     }
 
     @Override
@@ -281,11 +297,7 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         var selected = client.work(key.tenantId(), key.jobId(), deadline, workflow);
         if (selected.isEmpty()) return;
         var work = selected.orElseThrow();
-        if (work.publication().isPresent() || work.cancelled().isPresent() || work.grant().isEmpty()
-                || work.nextPage().isPresent() || !("EXPORT".equals(work.original().executionKind()) || work.generatedHold()
-                        .filter(hold -> hold.phase()==org.pangrova.metastore.client.GeneratedSourceHold.Phase.PINNED).isPresent()
-                        && "BUILD".equals(work.original().executionKind())
-                        && org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(work.original().artifactType()))) return;
+        if (!readyToPublish(work, restore(work.original()).job())) return;
         var cohort = MetaGenerationReceipts.read(client, work, Instant.EPOCH, deadline, workflow).orElseThrow();
         var report = cohort.selected().reports().get(0);
         client.publish(work, owner, report.ownerEpoch(), 0, report.fencingToken(),
@@ -395,21 +407,54 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         return proposed.isBefore(anchor.expiresAt()) ? proposed : anchor.expiresAt();
     }
 
+    /** Execution lookup revalidates the declaration, table identity, source roster and current ACL.
+     * Meta checks them again with the protection horizon and grant in the lease transaction. */
+    void validateNativeIndex(GenerationJob job, CoordinatorNativeIndexOutputDeployment writer) {
+        if (!GenerationPublicationRecovery.supports(job)
+                || !(GenerationOutputTypeIds.VECTOR_INDEX.equals(job.artifactType())
+                || GenerationOutputTypeIds.TEXT_INDEX.equals(job.artifactType()))
+                || !writer.geometry().tenant().equals(job.tenantId())) {
+            throw new IllegalStateException("Unqualified Native index execution");
+        }
+        var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        var active = runtime.get();
+        active.requireConfirmedReady(workflow);
+        var original = executionOriginal(active.generationJobs(),
+                new GenerationJobKey(job.tenantId(), job.jobId()).executionId(), deadline, workflow)
+                .orElseThrow(() -> new IllegalStateException("Native index declaration or source no longer eligible"));
+        if (!job.equals(withProgress(original.job(), job.completedPages(), job.state(),
+                job.publicationFencingToken(), job.updatedAt()))) {
+            throw new IllegalStateException("Native index execution differs from the observed submission");
+        }
+        var geometry = writer.geometry();
+        writer.proof().requireNativeIndexOutput(geometry.sha256());
+        org.pangrova.coordinator.indexing.ddl.NativeIndexSubmissionPlanner.requireStoredOutput(original.dispatch(),
+                new org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService.AdmittedIndexOutput(
+                        geometry.authorityFor(job.stagingUri()), geometry.readBytes(), geometry.writeBytes()));
+    }
+
+    private static Optional<Original> executionOriginal(GenerationClient client, String executionId,
+            Instant deadline, MetaCallDeadline workflow) {
+        return client.execution(executionId.substring("artifact:".length()), deadline, workflow).map(row -> {
+            var original = restore(row);
+            var key = new GenerationJobKey(original.job().tenantId(), original.job().jobId());
+            if (!key.executionId().equals(executionId)) {
+                throw new IllegalStateException("Foreign generation execution mapping");
+            }
+            return original;
+        });
+    }
+
     @Override
     public Optional<GenerationJobKey> findExecutionJob(String executionId) {
         if (!executionId.matches("artifact:[a-f0-9]{64}")) {
             return Optional.empty();
         }
         var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
-        return runtime.get().generationJobs().execution(executionId.substring("artifact:".length()), deadline,
-                MetaCallDeadline.start(deadline, BUDGET)).map(row -> {
-                    var original = restore(row);
-                    var key = new GenerationJobKey(original.job().tenantId(), original.job().jobId());
-                    if (!key.executionId().equals(executionId)) {
-                        throw new IllegalStateException("Foreign generation execution mapping");
-                    }
-                    return key;
-                });
+        return executionOriginal(runtime.get().generationJobs(), executionId, deadline,
+                MetaCallDeadline.start(deadline, BUDGET))
+                .map(original -> new GenerationJobKey(original.job().tenantId(), original.job().jobId()));
     }
 
     @Override

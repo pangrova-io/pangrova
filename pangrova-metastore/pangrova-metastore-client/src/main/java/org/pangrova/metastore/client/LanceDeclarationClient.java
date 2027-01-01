@@ -41,6 +41,7 @@ public final class LanceDeclarationClient {
     private static final int MAX_FRAME = 96 * 1024;
     private static final int MAX_MAINTENANCE_FRAME = 4 * 1024 * 1024;
     private static final int MAX_MEMBERS = 256;
+    private static final int MAX_BTREE_MEMBERS = 8;
     private static final long MAX_DATA_BYTES = 64L * 1024 * 1024;
     private static final int MAX_DOCUMENT = 48 * 1024;
     private static final String ERROR = "Invalid Lance declaration";
@@ -139,6 +140,12 @@ public final class LanceDeclarationClient {
 
     /** One authoritative mode decision. Never turn an unavailable policy or missing head into unrestricted access. */
     /** A distinct source mutation binds this borrowed quality child to its original native version. */
+    /** Resolve schema discovery against the original SQL and its independently qualified observer. */
+    public LanceOfficialBtreeIssuance issueOriginalOssBtreeSchema(LanceOfficialBtreeClaim.Receipt qualification,
+            org.pangrova.protocol.v2.DatasetScanPartitionsRequest scan, Instant deadline, MetaCallDeadline workflow) {
+        return LanceOfficialBtreeIssuance.schema(channel, route, qualification, scan, deadline, workflow);
+    }
+
     /** Acquire the original immutable qualification only; no Native or provider side effect. */
     public LanceOfficialBtreeClaim.Receipt qualifyOriginalOssBtree(LanceOfficialBtreeClaim.Request original,
             Instant deadline, MetaCallDeadline workflow) {
@@ -752,9 +759,16 @@ public final class LanceDeclarationClient {
         }
     }
 
-    public record Source(Observed head, List<ExactReceipt> data) {
+    /** Exact DATA members and INDEX objects are disjoint. An index is never a DATA read grant. */
+    public record Source(Observed head, List<ExactReceipt> data, List<ExactReceipt> indexes) {
+        public Source(Observed head, List<ExactReceipt> data) {
+            this(head, data, List.of());
+        }
+
         public Source {
             data = List.copyOf(data);
+            indexes = List.copyOf(indexes);
+            if (indexes.size() > MAX_BTREE_MEMBERS || !indexes.isEmpty() && data.isEmpty()) throw invalid(ERROR);
             if (head.parent().isEmpty() || head.version() <= 0 || head.rows() < 0
                     || data.isEmpty() && head.rows() != 0 || data.size() > MAX_MEMBERS) throw invalid(ERROR);
         }
@@ -853,8 +867,8 @@ public final class LanceDeclarationClient {
         // after the server checked the elected zero-row sidecars, original publication and SQL journal.
         if (!head.equals(expected) || row.hasMaintenance()
                 || row.getDataFilesCount() == 0 && head.rows() != 0
-                || row.getDataFilesCount() > MAX_MEMBERS) throw invalid(ERROR);
-        var result = new Source(head, members(head, row));
+                || row.getDataFilesCount() > MAX_MEMBERS + MAX_BTREE_MEMBERS) throw invalid(ERROR);
+        var result = exactMembers(head, row);
         workflow.requireLive();
         return result;
     }
@@ -946,9 +960,9 @@ public final class LanceDeclarationClient {
         var original = decode(response, request, deadline, workflow);
         requireDatasetOrigin(original, current, request);
         var row = response.getObservation();
-        if (row.hasMaintenance() || row.getDataFilesCount() > MAX_MEMBERS
+        if (row.hasMaintenance() || row.getDataFilesCount() > MAX_MEMBERS + MAX_BTREE_MEMBERS
                 || row.getDataFilesCount() == 0 && original.rows() != 0) throw invalid(ERROR);
-        var source = new Source(original, members(original, row));
+        var source = exactMembers(original, row);
         workflow.requireLive();
         return source;
     }
@@ -988,6 +1002,39 @@ public final class LanceDeclarationClient {
                 || !parent.fingerprint().equals(HexFormat.of().formatHex(held.getMembershipSha256().toByteArray()))
                 || !parent.manifest().sha256().equals(HexFormat.of().formatHex(held.getManifestSha256().toByteArray())))
             throw invalid(ERROR);
+    }
+
+    /** Only the original-member and held-dataset reads can include a signed OSS B-tree. */
+    static Source exactMembers(Observed head, LanceDeclarationObservation row) {
+        var base = java.net.URI.create(head.uri()).getRawPath().substring(1);
+        var segment = org.pangrova.protocol.catalog.LanceScalarIndexProposal
+                .originalIndexId(head.parent().orElseThrow().fingerprint());
+        var prefix = "_indices/" + segment + "/";
+        var data = row.toBuilder().clearDataFiles();
+        var indexes = new java.util.TreeMap<String, ExactReceipt>();
+        long bytes = 0;
+        for (var file : row.getDataFilesList()) {
+            var key = file.getObjectKey();
+            if (!key.startsWith(base + "/" + prefix)) {
+                data.addDataFiles(file);
+                continue;
+            }
+            var relative = key.substring(base.length() + 1);
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.requireRelativePath(relative);
+            var provider = StorageObjectScope.requireRemoteProvider(head.uri());
+            if (provider != org.pangrova.common.enums.StorageType.OSS || head.version() <= 1
+                    || relative.substring(prefix.length()).contains("/") || file.getSizeBytes() <= 0
+                    || file.getSizeBytes() > (8L << 20) - bytes || indexes.size() >= MAX_BTREE_MEMBERS) {
+                throw invalid(ERROR);
+            }
+            bytes += file.getSizeBytes();
+            var uri = head.uri() + "/" + relative;
+            var revision = new ExactObjectRevision(provider, head.storageScope(), key, file.getVersionId(),
+                    file.getSizeBytes());
+            if (!revision.matchesLocation(uri, file.getSizeBytes()) || indexes.putIfAbsent(uri,
+                    new ExactReceipt(uri, revision, digest(file.getSha256()))) != null) throw invalid(ERROR);
+        }
+        return new Source(head, members(head, data.build()), List.copyOf(indexes.values()));
     }
 
     private static List<ExactReceipt> members(Observed head, LanceDeclarationObservation row) {

@@ -161,7 +161,7 @@ public final class NativeLanceOssSelectedPlanningControl {
             SecurityContext security, LanceOssSelectedPartitionPlanOwner owner, long memory, long deadline,
             WorkerCatalogRuntime catalogs, JoinedExecution joined)
             throws InvalidProtocolBufferException {
-        requireCurrent(owner, deadline);
+        requireTarget(owner, deadline);
         if (request instanceof DatasetScanPartitionsRequest scan && scan.getIncludeOriginalFields()) {
             var role = scalar.orElseThrow(() -> new IllegalStateException("No signed scalar schema observer"));
             if (role.provider() != org.pangrova.common.enums.StorageType.OSS || role.segments() != 1
@@ -173,12 +173,13 @@ public final class NativeLanceOssSelectedPlanningControl {
                     org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
                     .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS)
                     .setPayload(com.google.protobuf.Any.pack(scan)).build();
-            scalarProof.orElseThrow().requireOriginal(command, deadline);
+            tasks.confirmScalarCommand(scalarProof.orElseThrow(), command, deadline, owner.getControlEpoch());
         } else if (!allowsScalarManifest(request)
                 && qualification.filter(role -> role.supports(snapshot, accepted.getCatalog(),
                 tasks.workerExecutionIdentity(), inventory)).isEmpty()) {
             throw new IllegalStateException("Worker lacks the exact OSS Dataset metadata cohort");
         }
+        requireCurrent(owner, deadline);
         var digest = ByteString.copyFrom(Sha256Digests.sha256().digest(request.toByteArray()));
         try (var lease = catalogs.leaseQualifiedOssSelectedMetadata(accepted, security, digest)) {
             var result = joined.execute(lease, memory, deadline);
@@ -194,12 +195,16 @@ public final class NativeLanceOssSelectedPlanningControl {
                 && !scan.hasDeleteSelection() && !scan.hasOriginalOssBlobLocation() && !scan.hasOriginalOssBlobOwner();
     }
 
-    private void requireCurrent(LanceOssSelectedPartitionPlanOwner owner, long deadline) {
+    private void requireTarget(LanceOssSelectedPartitionPlanOwner owner, long deadline) {
         if (!workerId.equals(owner.getWorkerId())
                 || !tasks.workerExecutionIdentity().toProto().equals(owner.getWorker())
                 || System.currentTimeMillis() >= deadline) {
             throw new IllegalArgumentException("Original OSS Dataset metadata owner is no longer current");
         }
+    }
+
+    private void requireCurrent(LanceOssSelectedPartitionPlanOwner owner, long deadline) {
+        requireTarget(owner, deadline);
         tasks.verifyControlEpochForAdmission(owner.getControlEpoch());
         tasks.verifyExecutionOwnerForControl(owner.getExecutionId(), owner.getExecutionOwner());
     }

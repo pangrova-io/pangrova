@@ -818,7 +818,8 @@ pub(crate) fn stage_source_authority(
     if mutation.entered_now {
         if matches!(cmd.intent, SourceIntent::IcebergCreateSeed(_)) {
             Ok(TypedResponse::IcebergCreateSeedEntered {receipt: mutation.receipt})
-        } else if matches!(&cmd.intent, SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::BoundEffect{effect,..} if effect.tag()==6)){
+        } else if matches!(&cmd.intent,SourceIntent::LanceOfficialBtree(i) if i.dispatches())
+            || matches!(&cmd.intent, SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::BoundEffect{effect,..} if effect.tag()==6)){
             Ok(TypedResponse::NativeProviderEntered {receipt:mutation.receipt})
         } else if matches!(cmd.intent, SourceIntent::OrdinaryIcebergAppend(_)) {
             Ok(TypedResponse::OrdinaryIcebergAppendEntered {receipt: mutation.receipt})

@@ -2,6 +2,7 @@
 //! A declared table, its physical root and its ordered name must be reserved
 //! together. The published head starts empty. No manifest is synthesized.
 mod dataset;
+pub(super) mod version;
 mod official_btree;
 pub(in crate::source) mod scalar_read;
 mod physical_audit;
@@ -573,22 +574,8 @@ pub(in crate::source::apply) fn read_selected(
         if q.original.is_some() || q.dataset.is_some() || q.maintenance.is_some() {return Ok(None);}
         let Some(original)=positive_blob::select(&mut selected,&head,now)? else{return Ok(None);};
         positive_blob=Some(original);
-    } else {
-        let Some(root) = &head.ordinary else {
-            return Ok(None);
-        };
-        let Some(link) = journal::write::committed(&mut selected, &root.execution)? else {
-            return Ok(None);
-        };
-        let Some(accepted) = link.lance_publication() else {
-            return Ok(None);
-        };
-        if !lance_ordinary_slot::accepted_head(&mut selected, &head)?
-            || accepted.next_payload_sha256 != root.payload_sha256
-            || selected.exhausted
-        {
-            return Ok(None);
-        }
+    } else if version::committed(&mut selected, &head, head.version)?.is_none() {
+        return Ok(None);
     }
     if let Some(held) = &q.dataset {
         return dataset::read(&mut selected, q, held, head, declaration, valid_through, now);

@@ -383,7 +383,7 @@ pub fn read_stage_work(
             let Some(held) = retained::select(&mut selected, q, target, now, provider)? else {
                 return Ok(None);
             };
-            if held.changed {
+            if held.changed || !reader::current(&mut selected, target, now, &held)? {
                 return Ok(None);
             }
             let digest = import::Request::Retain(q.clone()).digest().map_err(err)?;

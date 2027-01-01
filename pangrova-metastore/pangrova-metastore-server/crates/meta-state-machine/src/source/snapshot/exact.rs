@@ -47,6 +47,52 @@ impl SourceSnapshotContext<'_, '_> {
         }
         Ok(())
     }
+    fn pinned_stage_file(
+        &mut self,
+        pin: &import::retained::Pin,
+    ) -> io::Result<import::retained::Root> {
+        let g = self.generation;
+        let job = self.exact_job(pin.job)?;
+        let q = &pin.selection;
+        let SourceCell::StageExact(f) = self.source(x::frozen(g, pin.job).map_err(err)?)? else {
+            return Err(err("missing pinned freeze"));
+        };
+        let Cell::Frozen(f) = *f else {
+            return Err(err("foreign pinned freeze"));
+        };
+        let slot = self.exact_slot(pin.job, pin.ordinal)?;
+        let candidate = Winner::from_slot(&job, &slot).map_err(err)?;
+        let SourceCell::StageExact(c) = self.source(x::winner(g, candidate.scope).map_err(err)?)?
+        else {
+            return Err(err("missing pinned winner"));
+        };
+        let Cell::Winner(w) = *c else {
+            return Err(err("foreign pinned winner"));
+        };
+        let k = meta_protocol::source::ordinary::version_key(g, job.original.table_id, q.version)
+            .map_err(err)?;
+        let SourceCell::LanceVersion(version) = self.source(k)? else {
+            return Err(err("missing pinned version"));
+        };
+        let key =
+            meta_protocol::source::ordinary::publication_key(g, &version.execution).map_err(err)?;
+        let SourceCell::LancePublication(published) = self.source(key)? else {
+            return Err(err("missing pinned publication"));
+        };
+        if published.source != q.source
+            || meta_protocol::source::ordinary::Version::accepted(&published).map_err(err)?
+                != version
+            || published.original.manifest_bytes != q.manifest_bytes
+            || published.original.stage_projection.is_none()
+            || version.execution != f.binding.child
+            || w.physical(job.original.backend).map_err(err)? != pin.physical
+            || !w.matches(&candidate)
+        {
+            return Err(err("changed retained Stage member"));
+        }
+        q.resolve(&job, &f, pin.ordinal, w)
+            .ok_or_else(|| err("changed retained FILE locator"))
+    }
     pub(super) fn require_exact(&mut self, row: &Cell) -> io::Result<()> {
         let g = self.generation;
         match row {
@@ -86,51 +132,29 @@ impl SourceSnapshotContext<'_, '_> {
                 {
                     return Err(err("Stage FILE hold belongs to another execution"));
                 }
-                let job = self.exact_job(pin.job)?;
-                let q = &pin.selection;
-                let SourceCell::StageExact(f) = self.source(x::frozen(g, pin.job).map_err(err)?)?
-                else {
-                    return Err(err("missing pinned freeze"));
-                };
-                let Cell::Frozen(f) = *f else {
-                    return Err(err("foreign pinned freeze"));
-                };
-                let slot = self.exact_slot(pin.job, pin.ordinal)?;
-                let candidate = Winner::from_slot(&job, &slot).map_err(err)?;
-                let SourceCell::StageExact(c) =
-                    self.source(x::winner(g, candidate.scope).map_err(err)?)?
-                else {
-                    return Err(err("missing pinned winner"));
-                };
-                let Cell::Winner(w) = *c else {
-                    return Err(err("foreign pinned winner"));
-                };
-                let k = meta_protocol::source::ordinary::version_key(
-                    g,
-                    job.original.table_id,
-                    q.version,
-                )
-                .map_err(err)?;
-                let SourceCell::LanceVersion(version) = self.source(k)? else {
-                    return Err(err("missing pinned version"));
-                };
-                let key = meta_protocol::source::ordinary::publication_key(g, &version.execution)
-                    .map_err(err)?;
-                let SourceCell::LancePublication(published) = self.source(key)? else {
-                    return Err(err("missing pinned publication"));
-                };
-                if published.source != q.source
-                    || meta_protocol::source::ordinary::Version::accepted(&published)
-                        .map_err(err)?
-                        != version
-                    || published.original.manifest_bytes != q.manifest_bytes
-                    || published.original.stage_projection.is_none()
-                    || version.execution != f.binding.child
-                    || w.physical(job.original.backend).map_err(err)? != pin.physical
-                    || !w.matches(&candidate)
-                    || q.resolve(&job, &f, pin.ordinal, w).is_none()
-                {
-                    return Err(err("changed retained Stage member"));
+                if let Some(event) = pin.read {
+                    let SourceCell::StageExact(record) =
+                        self.source(x::audit(g, event).map_err(err)?)?
+                    else {
+                        return Err(err("missing Stage FILE issuance"));
+                    };
+                    if !matches!(*record,Cell::Audit(a) if a.pin==**pin && a.window.event==event) {
+                        return Err(err("Stage FILE hold differs from issuance"));
+                    }
+                }
+                self.pinned_stage_file(pin)?;
+            }
+            Cell::Audit(a) => {
+                let root = self.pinned_stage_file(&a.pin)?;
+                a.validate(&root).map_err(err)?;
+                if a.outstanding() {
+                    let key = x::pin(g, &a.pin.selection.owner.execution_id).map_err(err)?;
+                    let SourceCell::StageExact(record) = self.source(key)? else {
+                        return Err(err("detached Stage FILE read"));
+                    };
+                    if !matches!(*record,Cell::Pin(pin) if *pin==a.pin) {
+                        return Err(err("changed live Stage reader"));
+                    }
                 }
             }
             Cell::Retirement(id, digest) => {

@@ -41,6 +41,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -48,10 +50,30 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RetainedStageFileRunsTest {
+    private static final class ReadJournal implements RetainedStageFileRuns.Journal {
+        private final Map<RetainedStageFileWindow, IssuedCompactionStages.Peer> claims =
+                new java.util.concurrent.ConcurrentHashMap<>();
+
+        @Override
+        public void claim(IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
+            if (claims.putIfAbsent(window, peer) != null) throw new IllegalStateException("Claim exists");
+        }
+
+        @Override
+        public void stopBeforeGrant(IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
+            throw new AssertionError("No pre-grant stop was expected");
+        }
+
+        @Override
+        public void close(IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
+            if (!claims.remove(window, peer)) throw new IllegalStateException("Unknown claim");
+        }
+    }
+
     @Test
     void qualifiedListenerIncludesBothIndependentFileRolesWithoutDuplicateRoutes() {
         var frozen = new FrozenStageReadRuns(1);
-        var retained = new RetainedStageFileRuns(1);
+        var retained = new RetainedStageFileRuns(1, new ReadJournal());
         var services = new CoordinatorStageServices(Map.of(
                 FrozenStageReadRuns.class, () -> frozen, RetainedStageFileRuns.class, () -> retained));
         var paths = services.withFrozenStageRead(List.of()).stream().map(endpoint -> endpoint.path()).toList();
@@ -63,7 +85,7 @@ class RetainedStageFileRunsTest {
 
     @Test
     void capacityPrecedesPinAndJournalAndIsReturnedOnIssuanceFailure() {
-        var reader = new RetainedStageFileRuns(1);
+        var reader = new RetainedStageFileRuns(1, new ReadJournal());
         var pointer = new ExactManagedFileReference(UUID.randomUUID(), UUID.randomUUID(),
                 new BlobObjectId("b".repeat(64), "c".repeat(64), 4), "application/octet-stream", "d".repeat(64));
         var denied = new IllegalStateException("Current SELECT is no longer available");
@@ -108,7 +130,8 @@ class RetainedStageFileRunsTest {
                 "SCHEDULED", 0, 0, new TaskIssuance("localhost", 8080, "process", 7, seal.toByteArray()));
         var issued = new RetainedStageFileIssuer.Issued(event, assignment);
         var window = assignment.window(id);
-        var reader = new RetainedStageFileRuns(1);
+        var journal = new ReadJournal();
+        var reader = new RetainedStageFileRuns(1, journal);
         assertThat(new CoordinatorStageServices(Map.of()).withFrozenStageRead(List.of())).isEmpty();
         var endpoints = new CoordinatorStageServices(Map.of(RetainedStageFileRuns.class, () -> reader))
                 .withFrozenStageRead(List.of());
@@ -155,6 +178,22 @@ class RetainedStageFileRunsTest {
             }
         });
         assertThat(result.content()).containsExactly(3, 5);
+        // The peers must still match after the originating process lost the transport response.
+        assertThatThrownBy(() -> reader.dispatch(() -> issued, pointer, authorize, admitted -> {
+            try {
+                claim.calls().execute(peer, window);
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+            throw new IllegalStateException("Lost response");
+        })).isInstanceOf(IllegalStateException.class).hasMessage("Lost response");
+        var recovered = new RetainedStageFileRuns(1, journal).endpoints();
+        var recoveredClose = endpoint(recovered, RetainedStageFileExchange.CLOSE);
+        assertThatThrownBy(() -> recoveredClose.calls().execute(other, window)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> endpoint(recovered, RetainedStageFileExchange.CLAIM).calls().execute(peer, window))
+                .isInstanceOf(IllegalArgumentException.class);
+        recoveredClose.calls().execute(peer, window).read(RetainedStageFileExchange.Acknowledged.class).require(window);
+        cancellationBeforeGrantIsNotAWorkerClose(issued, pointer, peer, window);
         // Exercise the real HTTPS listener and strictly bounded frame, with test-enrolled peers only.
         try (var ca = new TestTlsAuthority(directory)) {
             var tls = TestHttpsEndpoint.serverContext(ca.root(), ca.issue("coordinator", "localhost", false));
@@ -190,6 +229,51 @@ class RetainedStageFileRunsTest {
             }
         }
 
+    }
+
+    private static void cancellationBeforeGrantIsNotAWorkerClose(RetainedStageFileIssuer.Issued issued,
+            ExactManagedFileReference reference, IssuedCompactionStages.Peer peer,
+            RetainedStageFileWindow window) {
+        var sent = new CompletableFuture<Void>();
+        var persisted = new CompletableFuture<Void>();
+        var removed = new CompletableFuture<Void>();
+        var stopped = new AtomicBoolean();
+        var runs = new RetainedStageFileRuns(1, new RetainedStageFileRuns.Journal() {
+            @Override
+            public void claim(IssuedCompactionStages.Peer caller, RetainedStageFileWindow requested) {
+                persisted.complete(null);
+                removed.orTimeout(5, TimeUnit.SECONDS).join();
+            }
+
+            @Override
+            public void stopBeforeGrant(IssuedCompactionStages.Peer caller, RetainedStageFileWindow requested) {
+                assertThat(caller).isEqualTo(peer);
+                assertThat(requested).isEqualTo(window);
+                assertThat(stopped.compareAndSet(false, true)).isTrue();
+            }
+
+            @Override
+            public void close(IssuedCompactionStages.Peer caller, RetainedStageFileWindow requested) {
+                throw new AssertionError("No Worker received this grant");
+            }
+        });
+        var dispatch = CompletableFuture.runAsync(() -> {
+            try {
+                runs.dispatch(() -> issued, reference, ignored -> {}, ignored -> {
+                    sent.complete(null);
+                    persisted.orTimeout(5, TimeUnit.SECONDS).join();
+                    throw new IllegalStateException("Cancelled dispatch");
+                });
+            } finally {
+                removed.complete(null);
+            }
+        });
+        sent.orTimeout(5, TimeUnit.SECONDS).join();
+        var claim = endpoint(runs.endpoints(), RetainedStageFileExchange.CLAIM);
+        assertThatThrownBy(() -> claim.calls().execute(peer, window))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exited before claim");
+        assertThatThrownBy(dispatch::join).hasRootCauseMessage("Cancelled dispatch");
+        assertThat(stopped).isTrue();
     }
 
     private static HttpResponse<byte[]> exchange(HttpClient client, int port, String path, String token,

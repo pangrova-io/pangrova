@@ -105,6 +105,7 @@ pub struct Pin {
     pub job: [u8; 16],
     pub ordinal: u16,
     pub physical: Hash,
+    pub read: Option<[u8; 16]>,
 }
 impl Pin {
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -120,6 +121,11 @@ impl Pin {
         p.extend(self.job);
         p.extend(self.ordinal.to_be_bytes());
         p.extend(self.physical);
+        p.push(self.read.is_some().into());
+        if let Some(event) = self.read {
+            exact::audit(1, event)?;
+            p.extend(event);
+        }
         Ok(())
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -133,6 +139,7 @@ impl Pin {
             job: id(r)?,
             ordinal: r.u16()?,
             physical: hash(r)?,
+            read: flag(r)?.then(|| id(r)).transpose()?,
         })
     }
 }
@@ -289,6 +296,7 @@ mod tests {
             job: [14; 16],
             ordinal: 0,
             physical: [15; 32],
+            read: None,
         }));
         let mut bytes = vec![];
         pin.append(&mut bytes).unwrap();

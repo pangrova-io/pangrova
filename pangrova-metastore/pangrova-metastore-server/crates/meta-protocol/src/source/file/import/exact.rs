@@ -465,6 +465,7 @@ impl Winner {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Cell {
+    Audit(Box<reader::Audit>),
     Pin(Box<retained::Pin>),
     Slot(Slot),
     Frozen(Box<Frozen>),
@@ -506,6 +507,12 @@ pub fn parts(g: u64, id: Id, index: u16) -> Result<Vec<u8>, CodecError> {
     p.extend(index.to_be_bytes());
     Ok(p)
 }
+pub fn audit(g: u64, event: Id) -> Result<Vec<u8>, CodecError> {
+    check(event != [0; 16])?;
+    let mut p = prefix(g, 8)?;
+    p.extend(event);
+    Ok(p)
+}
 pub fn pin(g: u64, execution: &str) -> Result<Vec<u8>, CodecError> {
     let mut p = prefix(g, 7)?;
     put(&mut p, execution, 1024)?;
@@ -514,6 +521,7 @@ pub fn pin(g: u64, execution: &str) -> Result<Vec<u8>, CodecError> {
 impl Cell {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         match self {
+            Self::Audit(a) => audit(g, a.window.event),
             Self::Pin(v) => pin(g, &v.selection.owner.execution_id),
             Self::Frozen(f) => f.key(g),
             Self::Retirement(_, digest) => crate::source::training::reservation_key(g, digest),
@@ -529,6 +537,10 @@ impl Cell {
             Self::Slot(s) => {
                 p.push(1);
                 s.append(p)?;
+            }
+            Self::Audit(a) => {
+                p.push(8);
+                a.append(p)?;
             }
             Self::Pin(v) => {
                 p.push(7);
@@ -573,6 +585,7 @@ impl Cell {
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         match r.u8()? {
+            8 => Ok(Self::Audit(Box::new(reader::Audit::read(r)?))),
             7 => Ok(Self::Pin(Box::new(retained::Pin::read(r)?))),
             6 => Ok(Self::Retirement(id(r)?, hash(r)?)),
             5 => Ok(Self::Frozen(Box::new(Frozen::read(r)?))),

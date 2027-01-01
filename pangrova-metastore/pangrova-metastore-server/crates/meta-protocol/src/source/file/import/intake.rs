@@ -136,6 +136,7 @@ impl Job {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
+    Reader(Box<reader::Command>),
     Retain(Box<retained::Selection>),
     Directory(Box<directory::Command>),
     Copy(Box<CopyRequest>),
@@ -151,6 +152,7 @@ pub enum Request {
 impl Request {
     pub fn issuer(&self) -> (Hash, u64) {
         match self {
+            Self::Reader(c) => (c.certificate, c.enrollment),
             Self::Retain(c) => (
                 c.owner.coordinator_certificate_sha256,
                 c.owner.coordinator_enrollment_revision,
@@ -170,6 +172,7 @@ impl Request {
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
+            Self::Reader(c) => c.append(p),
             Self::Retain(c) => c.append(p),
             Self::Directory(c) => c.append(p),
             Self::Copy(c) => c.append(p),
@@ -206,6 +209,17 @@ impl Request {
         let incarnation = text(&mut peek, 4096)?;
         if peek.u64()? == u64::MAX {
             let tag = peek.u16()?;
+            if tag == 4 {
+                let c = reader::Command::read(
+                    &mut peek,
+                    certificate,
+                    enrollment,
+                    coordinator,
+                    incarnation,
+                )?;
+                r.rest = peek.rest;
+                return Ok(Self::Reader(Box::new(c)));
+            }
             if tag == 3 {
                 let c = retained::Selection::read(
                     &mut peek,

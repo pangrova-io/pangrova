@@ -391,6 +391,55 @@ public final class StageImportAuthorityClient {
         });
     }
 
+    /** Only the registered Worker callback supplies the identity for CLAIM and CLOSE. */
+    public record Reader(UUID event, String admissionSha256, long offset, int size,
+            String worker, String domain, String incarnation) {}
+
+    public record Issuance(long timestamp, String host, int http, int tls, String inventorySha256, ByteString seal) {}
+
+    public enum ReadAction { ISSUE, CLAIM, CLOSE, STOP_BEFORE_GRANT }
+
+    /** Append independent FILE control evidence using the original Stage receipt route. */
+    public MutationOutcome<Long> reader(SourceCoordinatorActor actor, Reader reader, ReadAction action,
+            Issuance issuance, Instant deadline, MetaCallDeadline workflow) {
+        if ((action == ReadAction.ISSUE) != (issuance != null) || reader.size() < 1 || reader.size() > 1024 * 1024
+                || reader.offset() < 0 || reader.offset() > Long.MAX_VALUE - reader.size()) {
+            throw invalid("Invalid retained Stage window");
+        }
+        var body = encode(out -> {
+            actor.write(out);
+            out.writeLong(-1L);
+            out.writeShort(4);
+            out.writeLong(reader.event().getMostSignificantBits());
+            out.writeLong(reader.event().getLeastSignificantBits());
+            out.write(digestBytes(reader.admissionSha256()));
+            out.writeLong(reader.offset());
+            out.writeInt(reader.size());
+            text(out, reader.worker(), 512);
+            text(out, reader.domain(), 36);
+            text(out, reader.incarnation(), 36);
+            out.writeByte(switch (action) {
+                case ISSUE -> 1;
+                case CLAIM -> 2;
+                case CLOSE -> 3;
+                case STOP_BEFORE_GRANT -> 4;
+            });
+            if (issuance != null) {
+                if (issuance.timestamp() <= 0 || issuance.http() <= 0 || issuance.http() > 65535
+                        || issuance.tls() <= 0 || issuance.tls() > 65535 || issuance.seal().isEmpty()
+                        || issuance.seal().size() > 65536) throw invalid("Invalid retained Stage issuance");
+                out.writeLong(issuance.timestamp());
+                text(out, issuance.host(), 1024);
+                out.writeShort(issuance.http());
+                out.writeShort(issuance.tls());
+                out.write(digestBytes(issuance.inventorySha256()));
+                out.writeInt(issuance.seal().size());
+                issuance.seal().writeTo(out);
+            }
+        });
+        return commit(body, 0, deadline, workflow);
+    }
+
     /** Row witness is optional only when SQL names the original publication without a physical route. */
     public record Member(String locatorSha256, String contentSha256, long bytes, String mimeType) {
         private byte[] digest() {

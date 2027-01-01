@@ -25,16 +25,20 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.function.Consumer;
 
 /** Persists an exact retained FILE source root before dispatch, using the original fenced query owner. */
 @Internal
 public final class RetainedStageFileIssuer {
     private static final Duration WINDOW_LIMIT = Duration.ofMinutes(2);
-    private final Consumer<TaskStateEvent> appendIssuance;
+    @FunctionalInterface
+    public interface Journal {
+        void issue(Issued issued, int copyTlsPort, String inventorySha256);
+    }
+
+    private final Journal appendIssuance;
     private final Clock clock;
 
-    public RetainedStageFileIssuer(Consumer<TaskStateEvent> appendIssuance, Clock clock) {
+    public RetainedStageFileIssuer(Journal appendIssuance, Clock clock) {
         this.appendIssuance = Objects.requireNonNull(appendIssuance);
         this.clock = Objects.requireNonNull(clock);
     }
@@ -97,7 +101,8 @@ public final class RetainedStageFileIssuer {
                         seal.toByteArray(), null, root,
                         new TaskIssuance.DrainIdentity(window.admissionSha256(), false)));
         requireUntransformedRead.run();
-        appendIssuance.accept(event);
-        return new Issued(event, assignment);
+        var issued = new Issued(event, assignment);
+        appendIssuance.issue(issued, worker.copyTaskTlsPort(), installed.role().nativeInventorySha256());
+        return issued;
     }
 }

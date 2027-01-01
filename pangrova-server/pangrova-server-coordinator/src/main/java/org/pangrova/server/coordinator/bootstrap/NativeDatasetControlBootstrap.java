@@ -424,6 +424,30 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 java.util.UUID.fromString(identity.incarnationId()));
     }
 
+    private final MetaBtreeWorkerCommands btreeCommands = new MetaBtreeWorkerCommands();
+
+    void requireScalarProof(org.pangrova.protocol.catalog.LanceScalarIndexEvidence.Worker worker,
+            org.pangrova.protocol.v2.RuntimeCommand command) {
+        btreeCommands.require(worker, command);
+    }
+
+    synchronized MetaBtreeWorkerCommands.Pair scalarWorkers(CoordinatorMetaRuntime runtime) {
+        if (!scalarIndexPublicationInstalled() || scalarIndexRelease.provider() != StorageType.OSS
+                || scalarIndexRelease.segmentCount() != 1) {
+            throw new IllegalStateException("Original OSS B-tree Worker roles are not qualified");
+        }
+        var selected = scalarIndexRelease;
+        long epoch = runtime.executionAuthorityEpoch();
+        return new MetaBtreeWorkerCommands.Pair(btreeCommands, client, selected, epoch, () -> {
+            var live = dependencies.workers().get();
+            if (!scalarIndexPublicationInstalled() || runtime.executionAuthorityEpoch() != epoch
+                    || live.stream().filter(selected.producer()::matches).noneMatch(readyForPrivateControl)
+                    || live.stream().filter(selected.observer()::matches).noneMatch(readyForPrivateControl)) {
+                throw new SecurityException("Original OSS B-tree epoch or Worker process changed");
+            }
+        });
+    }
+
     private record ScalarEnrollment(EnrolledWorker build, EnrolledWorker observe) {
         TrustedScalarIndexCoordinatorRelease resolve(java.util.List<org.pangrova.coordinator.worker.WorkerInfo> live) {
             return new TrustedScalarIndexCoordinatorRelease(resolve(build, live), resolve(observe, live));

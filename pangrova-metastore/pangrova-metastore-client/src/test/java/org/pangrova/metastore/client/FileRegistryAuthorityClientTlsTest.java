@@ -160,6 +160,27 @@ final class FileRegistryAuthorityClientTlsTest {
     }
 
     @Test
+    void lostFileReadClaimResolvesOnlyItsOriginalPeerAndWindow() throws Exception {
+        var read = new StageImportAuthorityClient.Reader(PROFILE_INCARNATION, "21".repeat(32), 9, 12,
+                "worker", SPACE_ID.toString(), PROFILE_INCARNATION.toString());
+        try (var f = new Fixture()) {
+            var deadline = Instant.now().plusSeconds(30);
+            f.service.transportFailure = Status.UNAVAILABLE;
+            var stages = f.client.fileRegistryAuthority(ROUTE).stageImports();
+            assertEquals(new Applied<>(2L, true), stages.reader(ACTOR, read,
+                    StageImportAuthorityClient.ReadAction.CLAIM, null, deadline, workflow(deadline)));
+            assertEquals("3db0cf93787d89bdb6d0e0e818a3eb975ac6385ae72514f003061d640238c487",
+                    HexFormat.of().formatHex(f.service.recorded.getStageImportSha256().toByteArray()));
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+            assertEquals(f.service.lastMutation.getOperationId(), f.service.lastResolve.getOriginal().getOperationId());
+            assertThrows(IllegalArgumentException.class, () -> stages.reader(ACTOR, read,
+                    StageImportAuthorityClient.ReadAction.ISSUE, null, deadline, workflow(deadline)));
+            assertEquals(1, f.service.mutations.get());
+        }
+    }
+
+    @Test
     void expiredMutationCannotBorrowALaterTransportDeadline() throws Exception {
         try (var f = new Fixture()) {
             var client = f.client.fileRegistryAuthority(ROUTE);

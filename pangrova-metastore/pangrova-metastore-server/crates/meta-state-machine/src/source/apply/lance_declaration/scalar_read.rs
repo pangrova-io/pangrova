@@ -35,17 +35,7 @@ pub(in crate::source) fn committed(s:&mut Selected<'_, '_>, current:&published::
     if current.ordinary.is_none() || current.accepted.is_some() || !src.dataset_uri.starts_with("s3://")
         || !(1..=256).contains(&version) || version>current.version || declaration.source!=*src
         || declaration.schema_sha256!=current.schema_sha256 {return Ok(None);}
-    use meta_protocol::source::ordinary;
-    let id=src.table_uuid().map_err(err)?;
-    let Some(SourceCell::LanceVersion(idx))=s.source(ordinary::version_key(s.generation,id,version).map_err(err)?)? else{return Ok(None);};
-    let Some(SourceCell::LancePublication(v))=s.source(ordinary::publication_key(s.generation,&idx.execution).map_err(err)?)? else{return Ok(None);};
-    let Some(link)=journal::write::committed(s,&idx.execution)? else{return Ok(None);};
-    if v.source!=*src || idx.table!=id || idx.version!=version || ordinary::Version::accepted(&v).map_err(err)?!=idx
-        || link.require_lance_pair(&v).is_err() || v.original.query.expected_head_revision!=version {return Ok(None);}
-    let selected=published::SourceHead{source:src.clone(),schema_sha256:declaration.schema_sha256,head_revision:version+1,version,
-        rows:v.original.rows,ordinary:Some(Box::new(v.root().map_err(err)?)),accepted:None};
-    if current.version==version && current!=&selected || s.exhausted {return Ok(None);}
-    Ok(Some(selected))
+    super::version::committed(s, current, version)
 }
 
 #[allow(clippy::too_many_arguments)]

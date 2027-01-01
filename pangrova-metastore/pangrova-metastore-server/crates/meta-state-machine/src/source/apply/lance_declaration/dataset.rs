@@ -2,7 +2,7 @@
 //! A Dataset can reopen its *own* admitted ordinary Lance selector after a newer append.
 //! Never expose a current object for an old selector, or infer an empty physical roster from a missing row.
 use super::*;
-use meta_protocol::source::{lance::DatasetOriginal, ordinary};
+use meta_protocol::source::lance::DatasetOriginal;
 
 pub(super) fn read(
     s: &mut Selected<'_, '_>, q: &Query, held: &DatasetOriginal,
@@ -55,23 +55,15 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
         || s.acl(AclIdentity::IcebergRead(table.tenant.clone(),table_uuid,principal.to_owned()))?.is_some()
         || (held.include_members && !export && !super::super::training::physical_read(s, dataset, now)?)
     { return Ok(None); }
-    let key = ordinary::version_key(s.generation, table_uuid, held.version).map_err(err)?;
-    let Some(SourceCell::LanceVersion(idx)) = s.source(key)? else { return Ok(None); };
-    let Some(SourceCell::LancePublication(original)) = s.source(
-        ordinary::publication_key(s.generation, &idx.execution).map_err(err)?)? else { return Ok(None); };
-    let Some(link) = journal::write::committed(s, &idx.execution)? else { return Ok(None); };
-    let root = original.root().map_err(err)?;
-    if idx.version != held.version || idx.table != table_uuid || original.source != current.source
-        || ordinary::Version::accepted(&original).map_err(err)? != idx
-        || link.require_lance_pair(&original).is_err() || root.fingerprint != held.membership
-        || root.manifest.content_sha256 != held.manifest || original.original.query.scope.principal != principal
-        || original.original.query.scope.authorization_revision != authorization_revision
-        || original.original.query.expected_head_revision != idx.version
-    { return Ok(None); }
-    // All fields are resolved from the accepted version, its sealed original, and the stable declaration.
-    let head = published::SourceHead { source: original.source.clone(), head_revision: idx.version + 1,
-        version: idx.version, rows: original.original.rows, schema_sha256: declaration.schema_sha256,
-        accepted: None, ordinary: Some(Box::new(root)) };
+    let Some(head) = super::version::committed(s, &current, held.version)? else {
+        return Ok(None);
+    };
+    if head.ordinary.as_ref().is_none_or(|root| {
+        root.fingerprint != held.membership || root.manifest.content_sha256 != held.manifest
+    }) {
+        return Ok(None);
+    }
+    // The full chain below checks every writer, including the original indexed DDL.
     let Some(data) = lance_ordinary_slot::accepted_members(s, &head, Some((principal,authorization_revision)))?
         else { return Ok(None); };
     if s.exhausted { return Ok(None); }

@@ -19,12 +19,14 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.generation.api.execution.GenerationMultipartControl;
+import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime.PreparedTask;
 import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.persistence.generation.api.job.GenerationPageControl;
+import org.pangrova.persistence.generation.api.job.GenerationPublicationRecovery;
 import org.pangrova.persistence.generation.api.execution.GenerationPartitionPreparation;
 import org.pangrova.coordinator.generation.runtime.DurableGenerationGraphs;
 import org.slf4j.Logger;
@@ -380,25 +382,25 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
     }
 
     private void recoverPublications(Instant now) {
-        if (!(store instanceof org.pangrova.persistence.generation.api.job.GenerationPublicationRecovery exports)) {
+        if (!(store instanceof GenerationPublicationRecovery recovery)) {
             return;
         }
-        for (var key : exports.listReadyForPublication(maxInFlight, now)) {
+        for (var key : recovery.listReadyForPublication(maxInFlight, now)) {
             if (active.values().stream().anyMatch(a -> a.lease.tenantId().equals(key.tenantId())
                     && a.lease.jobId().equals(key.jobId()))) continue;
-            var observed = exports.findJob(key.tenantId(), key.jobId());
+            var observed = recovery.findJob(key.tenantId(), key.jobId());
             if (observed.isEmpty()) continue;
             var admitted = observed.orElseThrow();
-            if (admitted.executionKind() != org.pangrova.generation.api.enums.GenerationExecutionKind.EXPORT
-                    && !(admitted.executionKind() == org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD
-                    && org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(admitted.artifactType())
-                    && admitted.idempotencyKey().startsWith("generated-append-v17:"))) continue;
+            // A ready-list candidate can finish or be revoked before its exact lookup.
+            if (admitted.state() != GenerationJobState.READY_TO_PUBLISH
+                    || admitted.completedPages() != admitted.expectedPages()
+                    || !GenerationPublicationRecovery.supports(admitted)) continue;
             var acquired = executionOwnership.acquire(key);
             if (acquired.isEmpty()) continue;
             var anchor = acquired.orElseThrow();
             ownedJobs.put(key, anchor);
-            snapshotValidator.accept(observed.orElseThrow());
-            exports.publishAccepted(key, anchor);
+            snapshotValidator.accept(admitted);
+            recovery.publishAccepted(key, anchor);
             settleOwnedJob(key, anchor);
         }
     }

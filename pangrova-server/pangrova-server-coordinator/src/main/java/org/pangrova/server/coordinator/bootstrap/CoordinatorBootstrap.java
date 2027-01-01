@@ -724,8 +724,7 @@ public final class CoordinatorBootstrap {
                 releasePolicies, metaRuntime);
         result.configurePaimonPrivateCreation(privatePaimonCreation);
         result.configureIcebergCompactionObservation(icebergCompactionObservation);
-        result.bindPaimonLogicalQualification(nativeDatasetControl);
-        result.bindMetaBlobGenesis(nativeDatasetControl, () -> new MetaSourceObjects(
+        result.bindNativeCatalogs(nativeDatasetControl, connectorHandleFactory, () -> new MetaSourceObjects(
                 java.util.Objects.requireNonNull(metaSourceFrameLocation,"Missing registered source frame policy"),
                 java.util.Objects.requireNonNull(metaSourceFrameAccessor,"Missing registered source frame reader")));
         var blobRoles = snapshotBlobReadRoles();
@@ -1924,7 +1923,7 @@ public final class CoordinatorBootstrap {
                     new org.pangrova.coordinator.metadata.OrdinaryPublicationStorage(secretResolver)
                             .transfer(catalog, owner, candidate);
                 });
-        return new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange(
+        var exchange = new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange(
                 query.taskTracker()::getTaskRequest, query.writeCommitTracker(),
                 deployment -> enrolledDatasetControl().ordinaryFiles(deployment), files, events,
                 config.realtimeEventIoBudget().enabled()
@@ -1935,6 +1934,8 @@ public final class CoordinatorBootstrap {
                                 ? null : query::proveOriginalRetainedBlobResult,
                         snapshotGeneratedInputWitnessRole() == null ? null : query::proveGeneratedInputWitness),
                 proof -> enrolledDatasetControl().requireJointOfficialIndexReceipt(proof));
+        exchange.installScalarProof(enrolledDatasetControl()::requireScalarProof);
+        return exchange;
     }
 
     java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange>

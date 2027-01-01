@@ -6,6 +6,7 @@ mod directory;
 mod exact;
 mod intake;
 mod publication;
+mod reader;
 pub(super) mod retained;
 pub(super) use publication::{require_ordinary_parent, require_parent};
 pub mod work;
@@ -285,7 +286,10 @@ pub(in crate::source) fn authorize(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<InstantValue>> {
     match request {
-        import::Request::Retain(q) => Ok(retained::select(selected, q, target, now, provider)?.map(|v| v.expiry)),
+        import::Request::Reader(q) => reader::authorize(selected, q, target, now, provider),
+        import::Request::Retain(q) => {
+            Ok(retained::select(selected, q, target, now, provider)?.map(|v| v.expiry))
+        }
         import::Request::Directory(q) => directory::authorize(selected, q, target, now),
         import::Request::Copy(q) => Ok(copy::select(selected, q, target, now)?.map(|v| v.expiry)),
         import::Request::Mutation(intent) => {
@@ -406,6 +410,7 @@ impl Transition<'_> {
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let change = match request {
+            import::Request::Reader(q) => return self.stage_reader(selected, q, request),
             import::Request::Retain(q) => return self.retain_stage(selected, q, request),
             import::Request::Directory(q) => return self.directory(selected, q, request),
             import::Request::Copy(q) => return self.copy_source(selected, q, request),
@@ -418,8 +423,14 @@ impl Transition<'_> {
                 Some((i, scope, version))
             }
             import::Request::Expire { .. } => {
-                authorize(selected, request, &cmd.route, cmd.observed_at, self.provider)?
-                    .ok_or(PlanError::Denied)?;
+                authorize(
+                    selected,
+                    request,
+                    &cmd.route,
+                    cmd.observed_at,
+                    self.provider,
+                )?
+                .ok_or(PlanError::Denied)?;
                 None
             }
         };

@@ -11,7 +11,11 @@ use meta_protocol::{
     source::{
         lance::{
             self,
-            official_btree::{claim::Original, input::originals, logical::Seed},
+            official_btree::{
+                claim::{Ledger, SourceCut},
+                input::originals,
+                logical::Seed,
+            },
         },
         ordinary,
         policy::{source_scope_policy_key, SourceScopePolicy},
@@ -21,6 +25,28 @@ use meta_protocol::{
     },
 };
 impl SourceSnapshotContext<'_, '_> {
+    pub(super) fn btree_projection(
+        &mut self,
+        table: [u8; 16],
+        execution: &str,
+        revision: u64,
+    ) -> io::Result<(ordinary::Version, source::SourceHead)> {
+        let key = Ledger::lookup_key(self.generation, table, execution).map_err(err)?;
+        let SourceCell::LanceOfficialBtree(ledger) = self.source(key)? else {
+            return Err(err("missing B-tree original publication"));
+        };
+        if ledger.published_at().map(|at| at.index) != Some(revision) {
+            return Err(err("different B-tree publication revision"));
+        }
+        Ok((
+            ledger
+                .version()
+                .ok_or_else(|| err("absent B-tree version"))?,
+            ledger
+                .published_head()
+                .ok_or_else(|| err("absent B-tree projection"))?,
+        ))
+    }
     fn original_btree_slot(
         &mut self,
         seal: &[u8; 32],
@@ -38,16 +64,21 @@ impl SourceSnapshotContext<'_, '_> {
     }
     pub(super) fn check_lance_official_btree(
         &mut self,
-        revision: u64,
-        row: &Original,
+        latest: u64,
+        ledger: &Ledger,
     ) -> io::Result<()> {
+        if ledger.latest().index != latest || !ledger.latest().at_or_before(self.applied_log) {
+            return Err(err("invalid B-tree issuance cut"));
+        }
+        let row = &ledger.original;
+        let revision = row.at.index;
         let i = &row.intent;
         let c = &i.source;
         let src = &c.source;
         let owner = &c.owner;
         let g = self.generation;
         let id = src.table_uuid().map_err(err)?;
-        if row.at.index != revision || !row.at.at_or_before(self.applied_log) {
+        if !row.at.at_or_before(self.applied_log) {
             return Err(err("invalid B-tree acceptance cut"));
         }
         let (pr, policy) =
@@ -120,6 +151,18 @@ impl SourceSnapshotContext<'_, '_> {
             return Err(err("changed B-tree original signed CREATE"));
         }
         self.catalog_revision(src)?;
+        let SourceRelativeValue::Catalog(CatalogCell::Revision(catalog)) = self.related(
+            catalog::catalog_revision_key(
+                g,
+                &src.table.catalog,
+                &src.deployment_incarnation,
+                src.deployment_revision,
+            )
+            .map_err(err)?,
+        )?
+        else {
+            return Err(err("B-tree issuance requires its immutable catalog"));
+        };
         let Some(decl) = self.optional_record(lance::declaration_key(g, id).map_err(err)?)? else {
             return Err(err("missing original B-tree declaration"));
         };
@@ -232,6 +275,48 @@ impl SourceSnapshotContext<'_, '_> {
         {
             return Err(err("changed original B-tree immutable source roster"));
         }
-        Ok(())
+        if let Some(published) = ledger.published_at() {
+            let expected = ledger
+                .version()
+                .ok_or_else(|| err("missing B-tree published version"))?;
+            let index = self
+                .optional_record(expected.key(g).map_err(err)?)?
+                .ok_or_else(|| err("missing B-tree version index"))?;
+            if index.revision != published.index
+                || !matches!(index.value,SourceRelativeValue::Source(SourceCell::LanceVersion(v)) if v==expected)
+                || self
+                    .optional_record(
+                        ordinary::publication_key(g, &owner.execution_id).map_err(err)?,
+                    )?
+                    .is_some()
+            {
+                return Err(err("detached or ambiguous B-tree version index"));
+            }
+            let expected = ledger
+                .published_head()
+                .ok_or_else(|| err("missing B-tree published source"))?;
+            let current = self
+                .optional_record(source::source_head_key(g, src).map_err(err)?)?
+                .ok_or_else(|| err("missing B-tree current head"))?;
+            let SourceRelativeValue::Source(SourceCell::Head(h)) = current.value else {
+                return Err(err("wrong B-tree parent type"));
+            };
+            if h.source != expected.source
+                || h.version < expected.version
+                || current.revision < published.index
+                || (h.version == expected.version
+                    && (current.revision != published.index || h != expected))
+            {
+                return Err(err("B-tree publication not linked to original table"));
+            }
+        }
+        ledger
+            .validate(SourceCut {
+                parent: &root,
+                data: &members,
+                rows: total_rows,
+                catalog_fingerprint: catalog.configuration_fingerprint_sha256,
+            })
+            .ok_or_else(|| err("invalid B-tree issuance or provider transcript"))
     }
 }

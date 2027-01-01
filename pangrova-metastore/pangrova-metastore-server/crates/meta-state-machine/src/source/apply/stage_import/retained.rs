@@ -10,6 +10,8 @@ use rustls::crypto::CryptoProvider;
 
 pub(super) struct Held {
     pub expiry: InstantValue,
+    pub control_epoch: u64,
+    pub anchor_expiry: InstantValue,
     pub pin: Pin,
     pub root: Root,
     pub changed: bool,
@@ -155,23 +157,33 @@ pub(super) fn select(
     // verified witness, regardless of which form acquired it.
     let mut selection = q.clone();
     selection.expected = Some(root.digest().map_err(err)?);
-    let pin = Pin {
+    let mut pin = Pin {
         selection,
         policy,
         acceptance,
         job: edge.import_id,
         ordinal,
         physical,
+        read: None,
     };
     let changed = match s.source(x::pin(g, id).map_err(err)?)? {
         None => true,
-        Some(SourceCell::StageExact(old)) if matches!(old.as_ref(),x::Cell::Pin(v) if **v==pin) => {
+        Some(SourceCell::StageExact(old)) => {
+            let x::Cell::Pin(v) = *old else {
+                return Ok(None);
+            };
+            pin.read = v.read;
+            if *v != pin {
+                return Ok(None);
+            }
             false
         }
         _ => return Ok(None),
     };
     Ok((!s.exhausted).then_some(Held {
         expiry,
+        control_epoch: work.execution_route.authority_epoch,
+        anchor_expiry: work.anchor.anchor.expires_at,
         pin,
         root,
         changed,
@@ -244,6 +256,54 @@ pub(in crate::source::apply) fn retire(
     {
         return Err(err("Stage FILE retirement owner changed"));
     }
+    if !joined(view, generation, applied, &pin)? {
+        return Err(err("attempted to retire outstanding Stage FILE read"));
+    }
     rows.push((key, raw));
     Ok(Some(*pin))
+}
+
+pub(in crate::source::apply) fn drained(
+    view: &ReadView<'_>,
+    g: u64,
+    applied: u64,
+    id: &str,
+) -> io::Result<bool> {
+    let Some(raw) = view
+        .read(Family::State, &x::pin(g, id).map_err(err)?)
+        .map_err(err)?
+    else {
+        return Ok(true);
+    };
+    let (at, SourceCell::StageExact(row)) = SourceCell::decode(&raw).map_err(err)? else {
+        return Err(err("wrong Stage FILE execution pin"));
+    };
+    let x::Cell::Pin(pin) = *row else {
+        return Err(err("wrong Stage FILE pin"));
+    };
+    if at > applied || pin.selection.owner.execution_id != id {
+        return Err(err("changed Stage FILE drain owner"));
+    }
+    joined(view, g, applied, &pin)
+}
+
+fn joined(view: &ReadView<'_>, generation: u64, applied: u64, pin: &Pin) -> io::Result<bool> {
+    let Some(event) = pin.read else {
+        return Ok(true);
+    };
+    let audit = view
+        .read(Family::State, &x::audit(generation, event).map_err(err)?)
+        .map_err(err)?
+        .ok_or_else(|| err("Stage FILE issuance absent"))?;
+    let (at, SourceCell::StageExact(record)) = SourceCell::decode(&audit).map_err(err)? else {
+        return Err(err("foreign Stage FILE issuance"));
+    };
+    let x::Cell::Audit(a) = *record else {
+        return Err(err("invalid Stage FILE issuance"));
+    };
+    if at > applied || a.pin != *pin || a.window.event != event {
+        return Err(err("changed Stage FILE issuance"));
+    }
+    // An unclaimed window has never returned a locator. Its claim must compare the live pin again.
+    Ok(!a.outstanding())
 }

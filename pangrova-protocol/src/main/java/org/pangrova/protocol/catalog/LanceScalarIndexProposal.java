@@ -289,7 +289,13 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
     }
 
     /** The official index and its transaction use separate deterministic IDs of the same original proposal. */
-    public UUID indexId() { return uuid("pangrova-lance-scalar-index-uuid-v1"); }
+    public UUID indexId() { return originalIndexId(fingerprint()); }
+
+    /** The SDK segment directory of an independently authenticated single-segment publication. */
+    public static UUID originalIndexId(String fingerprint) {
+        if (!Sha256Digests.isSha256Hex(fingerprint)) throw new IllegalArgumentException("Invalid index fingerprint");
+        return uuid("pangrova-lance-scalar-index-uuid-v1", fingerprint);
+    }
 
     /** Canonical byte order is hexadecimal UUID spelling, not Java's signed UUID comparison. */
     public List<UUID> segmentIds() {
@@ -307,10 +313,12 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
 
     public UUID transactionId() { return uuid("pangrova-lance-scalar-index-transaction-v1"); }
 
-    private UUID uuid(String domain) {
+    private UUID uuid(String domain) { return uuid(domain, fingerprint()); }
+
+    private static UUID uuid(String domain, String fingerprint) {
         var digest = Sha256Digests.sha256();
         Sha256Digests.updateUtf8Frame(digest, domain);
-        Sha256Digests.updateUtf8Frame(digest, fingerprint());
+        Sha256Digests.updateUtf8Frame(digest, fingerprint);
         var bytes = ByteBuffer.wrap(digest.digest());
         return new UUID((bytes.getLong() & UUID_VERSION_MASK) | UUID_VERSION,
                 (bytes.getLong() & UUID_VARIANT_MASK) | UUID_VARIANT);

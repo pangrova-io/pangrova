@@ -15,7 +15,6 @@ import org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation;
 import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
 import org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof;
 import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
-import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.protocol.catalog.LanceScalarIndexCommandProof;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.v2.RuntimeCommand;
@@ -173,23 +172,30 @@ public final class OrdinaryFileCustodyExchange {
         return eventProof.require(workerId, peer, command);
     }
 
-    /** The existing original source authority confirms, but never creates, this command. */
+    @FunctionalInterface
+    public interface ScalarProof {
+        void require(LanceScalarIndexEvidence.Worker authenticated, RuntimeCommand command);
+    }
+
+    private volatile ScalarProof scalarProof;
+
+    public synchronized void installScalarProof(ScalarProof proof) {
+        if (scalarProof != null) throw new IllegalStateException("Scalar proof owner already installed");
+        scalarProof = java.util.Objects.requireNonNull(proof);
+    }
+
+    /** The registered Worker may confirm only an already issued command against its original owner. */
     public RuntimeCommand proveScalarIndex(LanceScalarIndexEvidence.Worker authenticated, RuntimeCommand command)
             throws InvalidProtocolBufferException {
         if (command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
                 .RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS) {
-            var schema = LanceScalarIndexCommandProof.schema(command, authenticated);
-            if (!(authorities.apply(schema.source().deployment()) instanceof LanceScalarIndexAuthority original)) {
-                throw new IllegalStateException("Original scalar schema authority is not installed");
-            }
-            original.requireIndexSchemaProof(schema);
-            return command;
+            LanceScalarIndexCommandProof.schema(command, authenticated);
+        } else {
+            LanceScalarIndexCommandProof.from(command, authenticated);
         }
-        var proof = LanceScalarIndexCommandProof.from(command, authenticated);
-        if (!(authorities.apply(proof.source().deployment()) instanceof LanceScalarIndexAuthority original)) {
-            throw new IllegalStateException("Original scalar index authority is not installed");
-        }
-        original.requireIndexCommandProof(proof);
+        var owner = scalarProof;
+        if (owner == null) throw new IllegalStateException("Original scalar index authority is not installed");
+        owner.require(authenticated, command);
         return command;
     }
 

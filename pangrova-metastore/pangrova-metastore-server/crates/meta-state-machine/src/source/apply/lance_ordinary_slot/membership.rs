@@ -1,56 +1,100 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The manifest of an append can reference files from any preceding publication.
 //! Walk only that physical table's accepted versions in the original read view.
+use super::super::lance_declaration::version::{self, Record};
 use super::*;
 use meta_protocol::object::ImmutableObjectRef;
+use meta_protocol::source::lance::official_btree::claim::SourceCut;
 
 pub(in crate::source::apply) fn accepted_members(
     selected: &mut Selected<'_, '_>,
     head: &published::SourceHead,
     writer: Option<(&str, u64)>,
 ) -> io::Result<Option<Vec<ImmutableObjectRef>>> {
-    if !(1..=256).contains(&head.version) || !selected.lance_rules_absent(&head.source)? {return Ok(None);}
-    accepted_chain(selected,head,writer,writer.is_some())
+    if !(1..=256).contains(&head.version) || !selected.lance_rules_absent(&head.source)? {
+        return Ok(None);
+    }
+    accepted_chain(selected, head, writer, writer.is_some())
 }
 
-pub(in crate::source::apply) fn accepted_scalar_members(selected:&mut Selected<'_, '_>,
-    proof:&super::super::lance_declaration::scalar_read::ScalarCut<'_>) -> io::Result<Option<Vec<ImmutableObjectRef>>> {
+pub(in crate::source::apply) fn accepted_scalar_members(
+    selected: &mut Selected<'_, '_>,
+    proof: &super::super::lance_declaration::scalar_read::ScalarCut<'_>,
+) -> io::Result<Option<Vec<ImmutableObjectRef>>> {
     // Quality publication rules govern WRITE. They do not erase an earlier accepted DATA roster.
     // This opaque token can only be made by the same-cut current ACL and original SQL/task verifier.
-    accepted_chain(selected,proof.head(),None,true)
+    accepted_chain(selected, proof.head(), None, true)
 }
 
-fn accepted_chain(selected:&mut Selected<'_, '_>, head:&published::SourceHead, writer:Option<(&str,u64)>,
-    exact_empty:bool) -> io::Result<Option<Vec<ImmutableObjectRef>>> {
-    if !(1..=256).contains(&head.version) {return Ok(None);}
-    let table = head.source.table_uuid().map_err(err)?;
+fn accepted_chain(
+    selected: &mut Selected<'_, '_>,
+    head: &published::SourceHead,
+    writer: Option<(&str, u64)>,
+    exact_empty: bool,
+) -> io::Result<Option<Vec<ImmutableObjectRef>>> {
+    if !(1..=256).contains(&head.version) {
+        return Ok(None);
+    }
     let mut members = Vec::new();
     let mut previous = None;
     let mut rows = 0_u64;
     for version in 1..=head.version {
-        let key = ordinary::version_key(selected.generation, table, version).map_err(err)?;
-        let Some(SourceCell::LanceVersion(index)) = selected.source(key)? else {
-            return Ok(None);
-        };
-        let key = ordinary::publication_key(selected.generation, &index.execution).map_err(err)?;
-        let Some(SourceCell::LancePublication(row)) = selected.source(key)? else {
-            return Ok(None);
+        let row = match version::lookup(selected, &head.source, version)? {
+            Some(Record::Data(row)) => row,
+            Some(Record::Index(ledger)) => {
+                // Only an authorized full-roster read can include INDEX objects. A
+                // compaction planner or a new index builder needs ordinary DATA only.
+                let (Some((principal, revision)), Some(parent)) = (writer, previous.as_ref())
+                else {
+                    return Ok(None);
+                };
+                let capture = &ledger.original.intent.source;
+                if version != head.version
+                    || capture.actor.principal != principal
+                    || capture.authorization_revision != revision
+                    || ledger.original.count as usize != members.len()
+                    || version::indexed_head(&ledger, parent, rows, head.schema_sha256).as_ref()
+                        != Some(head)
+                {
+                    return Ok(None);
+                }
+                // Replay the original joined build/observe evidence against these
+                // DATA files. The output paths alone do not establish membership.
+                let key =
+                    catalog::catalog_current_key(selected.generation, &head.source.table.catalog)
+                        .map_err(err)?;
+                let Some(CatalogCell::Current(catalog)) = selected.catalog(key)? else {
+                    return Ok(None);
+                };
+                if catalog.incarnation != head.source.deployment_incarnation
+                    || catalog.revision != head.source.deployment_revision
+                    || ledger
+                        .validate(SourceCut {
+                            parent,
+                            data: &members,
+                            rows,
+                            catalog_fingerprint: catalog.configuration_fingerprint_sha256,
+                        })
+                        .is_none()
+                {
+                    return Ok(None);
+                }
+                let Some(indexes) = ledger.index_members() else {
+                    return Ok(None);
+                };
+                if !(1..=8).contains(&indexes.len()) {
+                    return Ok(None);
+                }
+                members.extend(indexes);
+                previous = head.ordinary.as_deref().cloned();
+                break;
+            }
+            None => return Ok(None),
         };
         let scope = &row.original.query.scope;
         if writer.is_some_and(|(principal, revision)| {
             scope.principal != principal || scope.authorization_revision != revision
-        }) || row.source != head.source
-            || index.table != table
-            || index.version != version
-            || ordinary::Version::accepted(&row).map_err(err)? != index
-            || row.original.query.expected_head_revision != version
-        {
-            return Ok(None);
-        }
-        let Some(link) = journal::write::committed(selected, &index.execution)? else {
-            return Ok(None);
-        };
-        if link.require_lance_pair(&row).is_err() {
+        }) {
             return Ok(None);
         }
         let (base, added) = match finalize::winners(selected, &row.original, Some(&mut members)) {
@@ -61,8 +105,13 @@ fn accepted_chain(selected:&mut Selected<'_, '_>, head:&published::SourceHead, w
         if base.source != head.source
             || base.schema != head.schema_sha256
             || rows.checked_add(added) != Some(row.original.rows)
-            || previous.as_ref().map(|p: &ordinary::OrdinaryRoot| &p.manifest) != base.manifest.as_ref()
-            || previous.as_ref().is_some_and(|p| p.payload_sha256 != base.source_digest)
+            || previous
+                .as_ref()
+                .map(|p: &ordinary::OrdinaryRoot| &p.manifest)
+                != base.manifest.as_ref()
+            || previous
+                .as_ref()
+                .is_some_and(|p| p.payload_sha256 != base.source_digest)
         {
             return Ok(None);
         }
@@ -78,5 +127,5 @@ fn accepted_chain(selected:&mut Selected<'_, '_>, head:&published::SourceHead, w
         && rows == head.rows
         && previous.as_ref() == head.ordinary.as_deref()
         && members.iter().all(|file| seen.insert(file.object_key.clone())))
-        .then_some(members))
+    .then_some(members))
 }

@@ -20,7 +20,7 @@ final class SourceEffectPermit {
         try {
             var response = MetaClient.unary(mutation.channel(), SourceAuthorityChecks.mutationMethod(MAX_FRAME),
                     mutation.request(),
-                    MAX_FRAME, workflow);
+                    mutation.maxRequestBytes(), workflow);
             if (response.hasEntered()) {
                 var permit = response.getEntered();
                 if (permit.getKind() != kind || !permit.hasReceipt()) {

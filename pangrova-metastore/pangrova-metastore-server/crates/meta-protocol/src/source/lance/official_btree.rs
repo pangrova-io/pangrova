@@ -15,9 +15,9 @@ use meta_capability::original_v2::pangrova::protocol::v2::{
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+pub mod claim;
 pub mod input;
 pub mod logical;
-pub mod claim;
 pub mod schema;
 const MAX_META: usize = 8 * 1024 * 1024;
 const MAX_WIRE: usize = 16 * 1024 * 1024;
@@ -322,26 +322,8 @@ fn membership(s: &SourceIdentity, objects: &BTreeMap<String, ImmutableObjectRef>
     Some(h.finalize().into())
 }
 impl Issuance<'_> {
-    /// `verified` is reconstructed from original distinct START/ACK/verified slots by the caller.
-    /// `observer` and its enrolled identity must likewise be selected independently, never inferred
-    /// from a request supplied by the builder. The transcript does not adopt the output.
-    pub fn joined(
-        &self,
-        request: &[u8],
-        prepared: &[u8],
-        observation: &[u8],
-        observed: &[u8],
-        observer: &str,
-        identity: &WorkerExecutionIdentity,
-        observer_epoch: u64,
-        observer_deadline: u64,
-        read_budget: u64,
-        verified: &BTreeMap<String, ImmutableObjectRef>,
-    ) -> Option<Transcript> {
-        let x = self.prepare(request)?;
+    fn prepared(&self, request: &[u8], x: &Prepare, prepared: &[u8]) -> Option<Prepared> {
         let b: Prepared = canonical(prepared)?;
-        let o: Observe = canonical(observation)?;
-        let y: Observed = canonical(observed)?;
         if !b.sdk_joined
             || b.proposal_fingerprint != x.proposal_fingerprint
             || hash(&b.prepare_request_sha256) != Some(digest(request))
@@ -360,7 +342,48 @@ impl Issuance<'_> {
             || !b.sdk_segments.is_empty()
             || b.index_members.is_empty()
             || b.index_members.len() > self.max_members as usize
-            || o.original.as_ref() != Some(&x)
+        {
+            return None;
+        }
+        let directory = format!("_indices/{}/", x.index_uuid);
+        let mut last = "";
+        let mut bytes = 0u64;
+        for member in &b.index_members {
+            let path = member.relative_path.as_str();
+            if path <= last
+                || !path
+                    .strip_prefix(&directory)
+                    .is_some_and(|n| !n.is_empty() && !n.contains('/'))
+                || member.size_bytes == 0
+                || hash(&member.content_sha256).is_none()
+                || self.source.source_object_key(path).is_err()
+            {
+                return None;
+            }
+            bytes = bytes.checked_add(member.size_bytes)?;
+            last = path;
+        }
+        (bytes <= self.index_bytes).then_some(b)
+    }
+    /// `verified` is reconstructed from original distinct START/ACK/verified slots by the caller.
+    /// `observer` and its enrolled identity must likewise be selected independently, never inferred
+    /// from a request supplied by the builder. The transcript does not adopt the output.
+    fn observation(
+        &self,
+        request: &[u8],
+        prepared: &[u8],
+        observation: &[u8],
+        observer: &str,
+        identity: &WorkerExecutionIdentity,
+        observer_epoch: u64,
+        observer_deadline: u64,
+        read_budget: u64,
+        verified: &BTreeMap<String, ImmutableObjectRef>,
+    ) -> Option<CheckedObservation> {
+        let x = self.prepare(request)?;
+        let b = self.prepared(request, &x, prepared)?;
+        let o: Observe = canonical(observation)?;
+        if o.original.as_ref() != Some(&x)
             || hash(&o.prepare_response_sha256) != Some(digest(prepared))
             || o.observer_worker_id != observer
             || observer == self.builder
@@ -424,7 +447,6 @@ impl Issuance<'_> {
             last = path;
             objects.push((path.to_string(), data.clone()));
         }
-        let src = x.exact_receipts.as_ref()?;
         // Match the original Java observation budget: the observer reopens the complete prior
         // manifest + data + every exact new physical output, not only this one index file.
         let required = self
@@ -438,9 +460,52 @@ impl Issuance<'_> {
             .source_bytes
             .checked_add(self.index_bytes)?
             .checked_add(self.metadata_bytes)?;
-        if !(required..=maximum).contains(&read_budget)
-            || total > self.index_bytes
-            || !y.sdk_joined
+        if !(required..=maximum).contains(&read_budget) || total > self.index_bytes {
+            return None;
+        }
+        Some(CheckedObservation {
+            request: x,
+            observation: o,
+            membership: membership(self.source, &all)?,
+            members: objects,
+            manifest: mr.clone(),
+            transaction: tr.clone(),
+        })
+    }
+    /// `verified` is reconstructed from original distinct START/ACK/verified slots by the caller.
+    /// `observer` and its enrolled identity must likewise be selected independently, never inferred
+    /// from a request supplied by the builder. The transcript does not adopt the output.
+    pub fn joined(
+        &self,
+        request: &[u8],
+        prepared: &[u8],
+        observation: &[u8],
+        observed: &[u8],
+        observer: &str,
+        identity: &WorkerExecutionIdentity,
+        observer_epoch: u64,
+        observer_deadline: u64,
+        read_budget: u64,
+        verified: &BTreeMap<String, ImmutableObjectRef>,
+    ) -> Option<Transcript> {
+        let verified = self.observation(
+            request,
+            prepared,
+            observation,
+            observer,
+            identity,
+            observer_epoch,
+            observer_deadline,
+            read_budget,
+            verified,
+        )?;
+        let x = verified.request;
+        let o = verified.observation;
+        let man = o.manifest.as_ref()?;
+        let txn = o.transaction.as_ref()?;
+        let src = x.exact_receipts.as_ref()?;
+        let y: Observed = canonical(observed)?;
+        if !y.sdk_joined
             || !y.complete_coverage
             || y.proposal_fingerprint != x.proposal_fingerprint
             || hash(&y.observe_request_sha256) != Some(digest(observation))
@@ -458,7 +523,7 @@ impl Issuance<'_> {
             || y.index_members != o.index_members
             || y.sdk_roster_sha256.is_some()
             || y.residual_coverage_sha256.is_some()
-            || hash(&y.complete_membership_sha256) != Some(membership(self.source, &all)?)
+            || hash(&y.complete_membership_sha256) != Some(verified.membership)
         {
             return None;
         }
@@ -469,11 +534,20 @@ impl Issuance<'_> {
             observed: digest(observed),
             builder: x.target_worker_id,
             observer: observer.into(),
-            manifest: mr.clone(),
-            transaction: tr.clone(),
-            segment_members: objects,
+            manifest: verified.manifest,
+            transaction: verified.transaction,
+            segment_members: verified.members,
         })
     }
+}
+
+struct CheckedObservation {
+    request: Prepare,
+    observation: Observe,
+    membership: Hash,
+    members: Vec<(String, ImmutableObjectRef)>,
+    manifest: ImmutableObjectRef,
+    transaction: ImmutableObjectRef,
 }
 
 #[cfg(test)]

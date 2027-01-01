@@ -1533,10 +1533,12 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(SourceCell::LanceVersion(version)) => {
                 use meta_protocol::source::ordinary::{publication_key, Version};
                 let key = publication_key(self.generation, &version.execution).map_err(err)?;
-                let SourceCell::LancePublication(row) = self.source(key)? else {
-                    return Err(err("missing Lance version publication"));
+                let accepted = match self.optional_related(key)? {
+                    Some(SourceRelativeValue::Source(SourceCell::LancePublication(row))) => Version::accepted(&row).map_err(err)?,
+                    None => self.btree_projection(version.table, &version.execution, record.revision)?.0,
+                    _ => return Err(err("wrong Lance version publication")),
                 };
-                if Version::accepted(&row).map_err(err)? != *version {
+                if accepted != *version {
                     return Err(err("misbound Lance version"));
                 }
             }
@@ -1588,14 +1590,15 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 self.catalog_revision(&h.source)?;
                 if let Some(root) = &h.ordinary {
                     let key=meta_protocol::source::ordinary::publication_key(self.generation,&root.execution).map_err(err)?;
-                    let SourceCell::LancePublication(row)=self.source(key)? else {
-                        return Err(err("missing ordinary accepted publication"));
+                    let matches = match self.optional_related(key)? {
+                        Some(SourceRelativeValue::Source(SourceCell::LancePublication(row))) =>
+                            row.source==h.source && row.root().map_err(err)?==**root
+                            && row.original.version+1==h.version && row.original.rows==h.rows
+                            && row.original.query.expected_head_revision.checked_add(1)==Some(h.head_revision),
+                        None => self.btree_projection(h.source.table_uuid().map_err(err)?, &root.execution, record.revision)?.1 == *h,
+                        _ => false,
                     };
-                    if row.source!=h.source || row.root().map_err(err)?!=**root
-                        || row.original.version+1!=h.version || row.original.rows!=h.rows
-                        || row.original.query.expected_head_revision.checked_add(1)!=Some(h.head_revision) {
-                        return Err(err("ordinary publication differs from selected head"));
-                    }
+                    if !matches { return Err(err("Lance publication differs from selected head")); }
                 }
                 if let Some(root) = &h.accepted {
                     let SourceCell::Reservation(r) = self.source(

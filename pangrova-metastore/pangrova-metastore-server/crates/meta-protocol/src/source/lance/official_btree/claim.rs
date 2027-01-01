@@ -2,6 +2,7 @@
 //! Before any external effect: the original CREATE selects its positive DATA parent,
 //! independently qualified processes, and complete immutable roster. This is not a
 //! lease to write objects or permission to publish a new source head.
+mod issuance;
 use super::{digest, input::Capture, Hash};
 use crate::{
     command::{framed, read_frame},
@@ -14,6 +15,7 @@ use crate::{
     state::generation_prefix,
     storage::{CodecError, Cursor},
 };
+pub use issuance::{Command, Ledger, SourceCut};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Named {
     pub worker: String,
@@ -86,11 +88,19 @@ impl Intent {
         )
     }
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
+        claim_key(&self.source, g)
+    }
+}
+fn claim_key(source: &Capture, g: u64) -> Result<Vec<u8>, CodecError> {
+    Ledger::lookup_key(g, source.source.table_uuid()?, &source.owner.execution_id)
+}
+impl Ledger {
+    pub fn lookup_key(g: u64, table: [u8; 16], execution: &str) -> Result<Vec<u8>, CodecError> {
         let mut b = generation_prefix(g)?;
         b.extend([crate::source::lance::retention::TAG, 12]);
         framed(&mut b, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
-        b.extend(self.source.source.table_uuid()?);
-        framed(&mut b, self.source.owner.execution_id.as_bytes())?;
+        b.extend(table);
+        framed(&mut b, execution.as_bytes())?;
         Ok(b)
     }
 }

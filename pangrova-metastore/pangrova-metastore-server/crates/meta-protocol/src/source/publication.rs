@@ -676,7 +676,7 @@ pub enum SourceCell {
     SnapshotRegistration(Box<crate::source::file::declaration::SnapshotRegistration>),
     PaimonEvolution(Box<crate::source::paimon::Evolution>),
     LanceBlobReader(Box<crate::source::lance::reader::Cell>),
-    LanceOfficialBtree(Box<crate::source::lance::official_btree::claim::Original>),
+    LanceOfficialBtree(Box<crate::source::lance::official_btree::claim::Ledger>),
     LanceBlobReadControl(Box<crate::source::lance::read_control::Cell>),
     PaimonReader(Box<crate::source::paimon::reader::Cell>),
     PaimonQualityReader(Box<crate::source::paimon::quality_reader::Cell>),
@@ -712,7 +712,7 @@ fn new_native_variants_do_not_expand_shared_consensus_and_snapshot_owners() {
 }
 impl SourceCell {
     fn max_payload(&self) -> usize {
-        if matches!(self, Self::ManagedFormatJournal(_)) {
+        if matches!(self, Self::ManagedFormatJournal(_) | Self::LanceOfficialBtree(_)) {
             crate::managed::format::MAX_NATIVE_JOURNAL_BYTES
         } else {
             MAX_SOURCE_CELL_BYTES
@@ -1081,7 +1081,7 @@ impl SourceCell {
             crate::managed::format::MANAGED_SOURCE_FEATURES,
             crate::managed::format::MAX_NATIVE_JOURNAL_BYTES,
         )?;
-        if p.first() != Some(&18) && p.len() > MAX_SOURCE_CELL_BYTES {
+        if !matches!(p.first(),Some(18 | 137)) && p.len() > MAX_SOURCE_CELL_BYTES {
             return Err(CodecError::Bounds);
         }
         let mut r = Cursor::new(p);
@@ -1230,7 +1230,7 @@ impl SourceCell {
             57 => Self::TableMaintenance(Box::new(crate::source::maintenance::Cell::read(&mut r)?)),
             36 => Self::PaimonEvolution(Box::new(crate::source::paimon::Evolution::read(&mut r)?)),
             125 => Self::LanceBlobReader(Box::new(crate::source::lance::reader::Cell::read(&mut r)?)),
-            137 => Self::LanceOfficialBtree(Box::new(crate::source::lance::official_btree::claim::Original::read(&mut r)?)),
+            137 => Self::LanceOfficialBtree(Box::new(crate::source::lance::official_btree::claim::Ledger::read(&mut r)?)),
             127 => Self::LanceBlobReadControl(Box::new(crate::source::lance::read_control::Cell::read(&mut r)?)),
             106 => Self::PaimonReader(Box::new(crate::source::paimon::reader::Cell::read(&mut r)?)),
             132 => Self::PaimonQualityReader(Box::new(crate::source::paimon::quality_reader::Cell::read(&mut r)?)),
@@ -1908,7 +1908,7 @@ pub enum SourceIntent {
     OrdinaryIcebergAppend(Box<crate::managed::iceberg::OrdinaryAppendTransfer>),
     LanceProtectedRead(Box<crate::source::acl::LanceProtectedPolicy>),
     LanceBlobReader(Box<crate::source::lance::reader::Intent>),
-    LanceOfficialBtree(Box<crate::source::lance::official_btree::claim::Intent>),
+    LanceOfficialBtree(Box<crate::source::lance::official_btree::claim::Command>),
     LanceBlobReadControl(Box<crate::source::lance::read_control::Intent>),
     PaimonReader(Box<crate::source::paimon::reader::ReaderIntent>),
     PaimonQualityReader(Box<crate::source::paimon::quality_reader::Intent>),
@@ -2261,7 +2261,7 @@ impl SourceIntent {
             98 if r.u8()? == 1 => SourceIntent::OrdinaryIcebergAppend(Box::new(crate::managed::iceberg::OrdinaryAppendTransfer::read(r)?)),
             100 => SourceIntent::LanceProtectedRead(Box::new(crate::source::acl::LanceProtectedPolicy::read(r)?)),
             101 => SourceIntent::LanceBlobReader(Box::new(crate::source::lance::reader::Intent::read(r)?)),
-            107 => SourceIntent::LanceOfficialBtree(Box::new(crate::source::lance::official_btree::claim::Intent::read(r)?)),
+            107 => SourceIntent::LanceOfficialBtree(Box::new(crate::source::lance::official_btree::claim::Command::read(r)?)),
             102 => SourceIntent::LanceBlobReadControl(Box::new(crate::source::lance::read_control::Intent::read(r)?)),
             99 => SourceIntent::PaimonReader(Box::new(crate::source::paimon::reader::ReaderIntent::read(r)?)),
             105 => SourceIntent::PaimonQualityReader(Box::new(crate::source::paimon::quality_reader::Intent::read(r)?)),

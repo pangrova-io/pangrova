@@ -18,6 +18,15 @@ record SourceMutationCall<R>(Channel channel, SourceAuthorityMutationRequest req
         Function<SourceAuthorityMutationReceipt, R> confirmed, Function<Reason, R> rejected, R unconfirmed) {
     private static final int MAX_FRAME = 64 * 1024;
 
+    /** A B-tree build alone carries the observer roster (64 KiB), prepare (12 KiB) and capture (2 KiB). */
+    int maxRequestBytes() {
+        if (request.hasLanceOfficialBtree()) {
+            var body = request.getLanceOfficialBtree().getCanonicalOriginalBody();
+            if (!body.isEmpty() && body.byteAt(0) == 2) return 80 * 1024;
+        }
+        return MAX_FRAME;
+    }
+
     /** Submit once. Resolve a lost acknowledgment only within the original workflow. */
     R mutate(Instant deadline, MetaCallDeadline workflow) {
         workflow.limit(deadline);
@@ -45,7 +54,7 @@ record SourceMutationCall<R>(Channel channel, SourceAuthorityMutationRequest req
         workflow.limit(statusDeadline);
         var response = MetaClient.unary(channel, SourceAuthorityChecks.resolutionMethod(MAX_FRAME),
                 ResolveSourceAuthorityRequest.newBuilder().setOriginal(request)
-                        .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, workflow);
+                        .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), maxRequestBytes(), workflow);
         return switch (response.getResultCase()) {
             case RECEIPT -> confirmed.apply(response.getReceipt());
             case MISSING -> {

@@ -110,6 +110,9 @@ pub fn prepare_original_blob_read_control(view:&ReadView<'_>,g:u64,applied:meta_
 }
 /// No task count or timeout is evidence that a direct Native call has stopped.
 pub(crate) fn original_read_control_drained(view:&ReadView<'_>,g:u64,applied:u64,id:&str)->io::Result<bool>{
+    if !super::stage_import::retained::drained(view, g, applied, id)? {
+        return Ok(false);
+    }
     let k=read_control::owner_key(g,id).map_err(err)?;
     let Some(bytes)=view.read(Family::State,&k).map_err(err)? else{return Ok(true)};
     let (at,row)=SourceCell::decode(&bytes).map_err(err)?;

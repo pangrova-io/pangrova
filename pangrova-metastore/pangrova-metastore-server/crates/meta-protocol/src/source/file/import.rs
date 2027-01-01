@@ -5,6 +5,7 @@ mod copies;
 mod copy;
 pub mod directory;
 pub mod exact;
+pub mod reader;
 pub mod retained;
 pub use copy::*;
 mod intake;
