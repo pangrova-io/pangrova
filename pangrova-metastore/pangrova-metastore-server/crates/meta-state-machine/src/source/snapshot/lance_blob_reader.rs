@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{SourceCell, SourceRelativeValue, SourceSnapshotContext, err};
+use super::{err, SourceCell, SourceRelativeValue, SourceSnapshotContext};
 use std::io;
 impl SourceSnapshotContext<'_, '_> {
     pub(super) fn check_lance_blob_reader(
@@ -9,11 +9,11 @@ impl SourceSnapshotContext<'_, '_> {
     ) -> io::Result<()> {
         use meta_protocol::{
             journal::{
-                acceptance::{QueryJournalRecord, query_acceptance_key},
+                acceptance::{query_acceptance_key, QueryJournalRecord},
                 provider::MAX_JOURNAL_EVENT_BYTES,
             },
             source::lance::{self, reader::Cell},
-            state::{AnchorState, authoritative_anchor_key},
+            state::{authoritative_anchor_key, AnchorState},
         };
         let (pin, peer) = match cell {
             Cell::Owner(pin) => (pin, Cell::Version(pin.clone())),

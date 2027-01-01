@@ -40,6 +40,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceStageProgressOutcome;
 import org.pangrova.protocol.meta.v1.SourceTaskProgressOutcome;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -84,6 +85,50 @@ final class SourcePublicationAuthorityClientTlsTest {
             var status = assertInstanceOf(SourcePublicationAuthorityClient.Known.class,
                     api.resolve(original, deadline, workflow(deadline)));
             assertEquals(receipt, status.receipt());
+            assertEquals(2, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void lostStageGrantOnlyResolvesTheFrozenOperation() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(30);
+            var api = f.client.sourcePublicationAuthority(ROUTE);
+            var original = original(api, f.certificate, deadline);
+            f.service.mode = 2;
+            var known = assertInstanceOf(SourcePublicationAuthorityClient.Known.class,
+                    api.mutateOrResolve(original, workflow(deadline)));
+            assertEquals(f.service.lastMutation, f.service.status.getOriginal());
+            assertEquals(f.service.lastMutation.getAbsoluteDeadline(), f.service.status.getStatusDeadline());
+            assertEquals(original.operationId(), known.receipt().getOperationId());
+            assertEquals(original.originalIntentSha256(), known.receipt().getIntentSha256());
+            f.service.mode = 0;
+            assertEquals(known, api.mutateOrResolve(original, workflow(deadline)));
+            assertThrows(IllegalStateException.class, () -> api.mutate(original, workflow(deadline)));
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(2, f.service.resolutions.get());
+        }
+    }
+
+    @Test
+    void onlyTheFirstDirectGrantPermitsIoAndRefusalsDoNotTriggerLookup() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(30);
+            var api = f.client.sourcePublicationAuthority(ROUTE);
+            var original = original(api, f.certificate, deadline);
+            var workflow = workflow(deadline);
+            var fresh = assertInstanceOf(SourcePublicationAuthorityClient.Entered.class,
+                    api.mutateOrResolve(original, workflow));
+            var receipt = fresh.claim(original, workflow);
+            var replay = assertInstanceOf(SourcePublicationAuthorityClient.Known.class,
+                    api.mutateOrResolve(original, workflow));
+            assertEquals(receipt, replay.receipt());
+            assertThrows(StatusRuntimeException.class, () -> fresh.claim(original, workflow));
+            f.service.refusal = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+            var denied = assertInstanceOf(SourcePublicationAuthorityClient.Unavailable.class,
+                    api.mutateOrResolve(original(api, f.certificate, deadline), workflow));
+            assertEquals(f.service.refusal, denied.reason());
             assertEquals(2, f.service.mutations.get());
             assertEquals(1, f.service.resolutions.get());
         }
@@ -674,6 +719,8 @@ final class SourcePublicationAuthorityClientTlsTest {
         volatile SourceAuthorityMutationRequest lastMutation;
         volatile SourceAcceptedOutcome accepted;
         volatile int mode;
+        volatile ResolveSourceAuthorityRequest status;
+        volatile SourceAuthorityUnavailable.Reason refusal;
 
         @Override
         public void registerOriginalSourceTask(RegisterOriginalSourceTaskRequest request,
@@ -753,6 +800,12 @@ final class SourcePublicationAuthorityClientTlsTest {
                 StreamObserver<SourceAuthorityMutationResponse> out) {
             lastMutation = request;
             int count = mutations.incrementAndGet();
+            if (refusal != null) {
+                out.onNext(SourceAuthorityMutationResponse.newBuilder().setUnavailable(
+                        SourceAuthorityUnavailable.newBuilder().setReason(refusal)).build());
+                out.onCompleted();
+                return;
+            }
             if (mode == 2) {
                 out.onError(Status.UNAVAILABLE.asRuntimeException());
                 return;
@@ -869,6 +922,7 @@ final class SourcePublicationAuthorityClientTlsTest {
         @Override
         public void resolveSourceAuthority(ResolveSourceAuthorityRequest request,
                 StreamObserver<ResolveSourceAuthorityResponse> out) {
+            status = request;
             resolutions.incrementAndGet();
             if (request.hasRegistration() || request.hasFinish()) {
                 boolean registration = request.hasRegistration();

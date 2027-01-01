@@ -2,51 +2,75 @@
 //! DROP unbinds an exact name. Historical task evidence remains tied to the
 //! original declaration and physical root even when that name has been reused.
 use super::*;
-use meta_protocol::source::lance::{binding::{self, Current}, declaration_key, namespace::Name, retention::Coverage, Slot};
+use meta_protocol::source::lance::{
+    binding::{self, Current},
+    declaration_key,
+    namespace::Name,
+    retention::Coverage,
+    Slot,
+};
 
 impl SourceSnapshotContext<'_, '_> {
     pub(super) fn check_lance_head(&mut self, h: &source::SourceHead, at: u64) -> io::Result<()> {
-                self.catalog_revision(&h.source)?;
-                if let Some(root) = &h.ordinary {
-                    let key=meta_protocol::source::ordinary::publication_key(self.generation,&root.execution).map_err(err)?;
-                    let matches = match self.optional_related(key)? {
-                        Some(SourceRelativeValue::Source(SourceCell::LancePublication(row))) =>
-                            row.source==h.source && row.root().map_err(err)?==**root
-                            && row.original.version+1==h.version && row.original.rows==h.rows
-                            && row.original.query.expected_head_revision.checked_add(1)==Some(h.head_revision),
-                        None => self.native_projection(h.source.table_uuid().map_err(err)?, &root.execution, at)?.1 == *h,
-                        _ => false,
-                    };
-                    if !matches { return Err(err("Lance publication differs from selected head")); }
+        self.catalog_revision(&h.source)?;
+        if let Some(root) = &h.ordinary {
+            let key =
+                meta_protocol::source::ordinary::publication_key(self.generation, &root.execution)
+                    .map_err(err)?;
+            let matches = match self.optional_related(key)? {
+                Some(SourceRelativeValue::Source(SourceCell::LancePublication(row))) => {
+                    row.source == h.source
+                        && row.root().map_err(err)? == **root
+                        && row.original.version + 1 == h.version
+                        && row.original.rows == h.rows
+                        && row.original.query.expected_head_revision.checked_add(1)
+                            == Some(h.head_revision)
                 }
-                if let Some(root) = &h.accepted {
-                    let SourceCell::Reservation(r) = self.source(
-                        source::original_reservation_key(self.generation, &root.membership_id)
-                            .map_err(err)?,
+                None => {
+                    self.native_projection(
+                        h.source.table_uuid().map_err(err)?,
+                        &root.execution,
+                        at,
                     )?
-                    else {
-                        return Err(err("source head missing original accepted reservation"));
-                    };
-                    if r.state != WriteState::Accepted
-                        || !same_source(&r.source, &h.source)
-                        || &r.candidate != root
-                    {
-                        return Err(err("source head differs from original accepted root"));
-                    }
+                    .1 == *h
                 }
+                _ => false,
+            };
+            if !matches {
+                return Err(err("Lance publication differs from selected head"));
+            }
+        }
+        if let Some(root) = &h.accepted {
+            let SourceCell::Reservation(r) = self.source(
+                source::original_reservation_key(self.generation, &root.membership_id)
+                    .map_err(err)?,
+            )?
+            else {
+                return Err(err("source head missing original accepted reservation"));
+            };
+            if r.state != WriteState::Accepted
+                || !same_source(&r.source, &h.source)
+                || &r.candidate != root
+            {
+                return Err(err("source head differs from original accepted root"));
+            }
+        }
         Ok(())
     }
 
     /// Snapshot checks use the declaration at its original UUID, never a new
     /// table under the same name. The initial grant must precede retirement.
     pub(super) fn historical_declaration(
-        &mut self, table: [u8; 16], at: u64,
+        &mut self,
+        table: [u8; 16],
+        at: u64,
     ) -> io::Result<(u64, meta_protocol::source::lance::Declaration)> {
         let (revision, slot) = self.lance_slot(table)?;
         match *slot {
             Slot::Document(d) if revision <= at => Ok((revision, d)),
-            Slot::RetiredPublished { original, created, .. } if created <= at && at < revision =>
-                Ok((created, original)),
+            Slot::RetiredPublished {
+                original, created, ..
+            } if created <= at && at < revision => Ok((created, original)),
             _ => Err(err("Lance grant outside the original declaration lifetime")),
         }
     }
@@ -63,18 +87,27 @@ impl SourceSnapshotContext<'_, '_> {
     }
 
     pub(super) fn current_binding(&mut self, src: &SourceIdentity) -> io::Result<Option<Current>> {
-        let key = binding::current_key(self.generation, src.table_uuid().map_err(err)?).map_err(err)?;
-        let Some(reverse) = self.optional_record(key)? else {return Ok(None)};
+        let key =
+            binding::current_key(self.generation, src.table_uuid().map_err(err)?).map_err(err)?;
+        let Some(reverse) = self.optional_record(key)? else {
+            return Ok(None);
+        };
         let SourceRelativeValue::Source(SourceCell::LanceDeclaration(row)) = reverse.value else {
             return Err(err("foreign Lance name reverse"));
         };
-        let Slot::Bound(current) = *row else {return Err(err("invalid reverse Lance slot"))};
+        let Slot::Bound(current) = *row else {
+            return Err(err("invalid reverse Lance slot"));
+        };
         let Some(name) = self.optional_record(current.name.key(self.generation).map_err(err)?)?
-            else {return Err(err("missing bound Lance name"))};
-        if current.head.source != *src || current.published >= reverse.revision
+        else {
+            return Err(err("missing bound Lance name"));
+        };
+        if current.head.source != *src
+            || current.published >= reverse.revision
             || name.revision != reverse.revision
             || !matches!(name.value,SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot))
-                if matches!(slot.as_ref(), Slot::Name(n) if n.as_ref()==&current.name)) {
+                if matches!(slot.as_ref(), Slot::Name(n) if n.as_ref()==&current.name))
+        {
             return Err(err("detached Lance name or foreign reverse"));
         }
         Ok(Some(*current))
@@ -84,17 +117,20 @@ impl SourceSnapshotContext<'_, '_> {
         if let Some(current) = self.current_binding(src)? {
             return Ok(SourceCell::Head(current.head));
         }
-        self.source(source::source_head_key(self.generation,src).map_err(err)?)
+        self.source(source::source_head_key(self.generation, src).map_err(err)?)
     }
 
     pub(super) fn check_lance_declaration(&mut self, slot: &Slot, revision: u64) -> io::Result<()> {
         let d = match slot {
             Slot::Name(name) => {
                 let key = binding::current_key(self.generation, name.uuid).map_err(err)?;
-                let Some(reverse) = self.optional_record(key)? else {return Err(err("missing Lance reverse"))};
+                let Some(reverse) = self.optional_record(key)? else {
+                    return Err(err("missing Lance reverse"));
+                };
                 if reverse.revision != revision
                     || !matches!(reverse.value, SourceRelativeValue::Source(SourceCell::LanceDeclaration(row))
-                        if matches!(row.as_ref(),Slot::Bound(c) if c.name == **name)) {
+                        if matches!(row.as_ref(),Slot::Bound(c) if c.name == **name))
+                {
                     return Err(err("Lance name bound to foreign source"));
                 }
                 return Ok(());
@@ -105,16 +141,21 @@ impl SourceSnapshotContext<'_, '_> {
                         if !d.event_table() && d.source == current.head.source && d.schema_sha256 == current.head.schema_sha256
                             && (current.head.version > 0 || d.initial() == current.head))
                     || (created == current.published) != (current.head.version == 0)
-                    || current.published < created || current.published >= revision
-                    || self.current_binding(&current.head.source)?.as_ref() != Some(current.as_ref())
+                    || current.published < created
+                    || current.published >= revision
+                    || self.current_binding(&current.head.source)?.as_ref()
+                        != Some(current.as_ref())
                 {
-                    return Err(err("Lance name missing original publication or declaration"));
+                    return Err(err(
+                        "Lance name missing original publication or declaration",
+                    ));
                 }
                 return self.check_lance_head(&current.head, current.published);
             }
             Slot::Physical(s) => {
                 let (at, original) = self.lance_slot(s.table_uuid().map_err(err)?)?;
-                if !(at == revision && matches!(original.as_ref(),
+                if !(at == revision
+                    && matches!(original.as_ref(),
                     Slot::Document(d) | Slot::RetiredEmpty { original: d, .. } if d.source == *s))
                     && !matches!(original.as_ref(), Slot::RetiredPublished { original: d, created, .. }
                         if d.source == *s && *created == revision)
@@ -145,34 +186,58 @@ impl SourceSnapshotContext<'_, '_> {
                 d
             }
             Slot::RetiredEmpty { original, created }
-            | Slot::RetiredPublished { original, created, .. } => {
+            | Slot::RetiredPublished {
+                original, created, ..
+            } => {
                 let s = &original.source;
                 if *created >= revision || s.generation != 1 || original.event_table() {
                     return Err(err("invalid Lance retirement"));
                 }
-                if let Slot::RetiredPublished { published, head, .. } = slot {
-                    if *published <= *created || *published >= revision
-                        || head.source != *s || head.schema_sha256 != original.schema_sha256
+                if let Slot::RetiredPublished {
+                    published, head, ..
+                } = slot
+                {
+                    if *published <= *created
+                        || *published >= revision
+                        || head.source != *s
+                        || head.schema_sha256 != original.schema_sha256
                     {
                         return Err(err("invalid Lance retired head chronology"));
                     }
                     self.check_lance_head(head, *published)?;
                     let uuid = s.table_uuid().map_err(err)?;
                     let key = if head.ordinary.is_some() {
-                        meta_protocol::source::ordinary::version_key(self.generation, uuid, head.version)
+                        meta_protocol::source::ordinary::version_key(
+                            self.generation,
+                            uuid,
+                            head.version,
+                        )
                     } else {
-                        meta_protocol::source::lance::retention::Origin::key_for(self.generation, uuid, head.version)
-                    }.map_err(err)?;
-                    let row = self.optional_record(key)?.ok_or_else(||err("missing retired Lance version"))?;
+                        meta_protocol::source::lance::retention::Origin::key_for(
+                            self.generation,
+                            uuid,
+                            head.version,
+                        )
+                    }
+                    .map_err(err)?;
+                    let row = self
+                        .optional_record(key)?
+                        .ok_or_else(|| err("missing retired Lance version"))?;
                     let exact = match row.value {
-                        SourceRelativeValue::Source(SourceCell::LanceVersion(v)) =>
-                            head.ordinary.as_ref().is_some_and(|r| v.execution == r.execution),
-                        SourceRelativeValue::Source(SourceCell::BlobRetentionOrigin(o)) =>
-                            head.accepted.as_ref().is_some_and(|r| o.fingerprint == r.membership_id),
+                        SourceRelativeValue::Source(SourceCell::LanceVersion(v)) => head
+                            .ordinary
+                            .as_ref()
+                            .is_some_and(|r| v.execution == r.execution),
+                        SourceRelativeValue::Source(SourceCell::BlobRetentionOrigin(o)) => head
+                            .accepted
+                            .as_ref()
+                            .is_some_and(|r| o.fingerprint == r.membership_id),
                         _ => false,
                     };
                     if !exact || row.revision != *published {
-                        return Err(err("retired Lance version differs from original publication"));
+                        return Err(err(
+                            "retired Lance version differs from original publication",
+                        ));
                     }
                 }
                 self.catalog_revision(s)?;
@@ -223,37 +288,49 @@ impl SourceSnapshotContext<'_, '_> {
                 }
                 return Ok(());
             }
-            Slot::RetiredPublished { original, created, published, head } => {
-                if *created != c.declared_revision || c.declaration != original.declaration_sha256
-                    || original.source.table_uuid() != Ok(c.table) || c.allocated != c.accepted
+            Slot::RetiredPublished {
+                original,
+                created,
+                published,
+                head,
+            } => {
+                if *created != c.declared_revision
+                    || c.declaration != original.declaration_sha256
+                    || original.source.table_uuid() != Ok(c.table)
+                    || c.allocated != c.accepted
                     || if head.accepted.is_some() {
                         c.accepted != head.version || revision != *published
-                    } else { c.accepted != 0 || revision != *created }
+                    } else {
+                        c.accepted != 0 || revision != *created
+                    }
                 {
-                    return Err(err("retired Lance coverage differs from original publication"));
+                    return Err(err(
+                        "retired Lance coverage differs from original publication",
+                    ));
                 }
                 return Ok(());
             }
             Slot::Document(d) => d,
-            Slot::Physical(_) | Slot::Name(_) | Slot::Bound(_) => return Err(err("foreign original Blob coverage declaration")),
+            Slot::Physical(_) | Slot::Name(_) | Slot::Bound(_) => {
+                return Err(err("foreign original Blob coverage declaration"))
+            }
         };
-        let matches_source =
-            match self.named_head(&v.source)? {
-                SourceCell::Head(h) => {
-                    h.source == v.source
-                        && (h.accepted.is_none() || c.accepted == h.version)
-                        && (h.version != 0 || c.accepted == 0)
-                        && (!v.event_table() || h == v.initial() && c.allocated == 0)
-                }
-                SourceCell::EventHead(h) => {
-                    h.source == v.source
-                        && h.schema == v.schema_sha256
-                        && v.event_table()
-                        && c.allocated == 0
-                        && c.accepted == 0
-                }
-                _ => false,
-            };
+        let matches_source = match self.named_head(&v.source)? {
+            SourceCell::Head(h) => {
+                h.source == v.source
+                    && (h.accepted.is_none() || c.accepted == h.version)
+                    && (h.version != 0 || c.accepted == 0)
+                    && (!v.event_table() || h == v.initial() && c.allocated == 0)
+            }
+            SourceCell::EventHead(h) => {
+                h.source == v.source
+                    && h.schema == v.schema_sha256
+                    && v.event_table()
+                    && c.allocated == 0
+                    && c.accepted == 0
+            }
+            _ => false,
+        };
         if at != c.declared_revision
             || v.declaration_sha256 != c.declaration
             || v.source.table_uuid() != Ok(c.table)
@@ -317,7 +394,12 @@ fn retired_head(
 ) -> io::Result<source::SourceHead> {
     let (original, created, head) = match slot {
         Slot::RetiredEmpty { original, created } => (original, created, original.initial()),
-        Slot::RetiredPublished { original, created, head, .. } => (original, created, (**head).clone()),
+        Slot::RetiredPublished {
+            original,
+            created,
+            head,
+            ..
+        } => (original, created, (**head).clone()),
         _ => return Err(err("history lacks a matching Lance source")),
     };
     // Terminal evidence can arrive after DROP. The immutable execution must

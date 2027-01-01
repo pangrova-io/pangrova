@@ -9,7 +9,7 @@ use meta_protocol::source::{
         publication, slot,
     },
     lance,
-    stream::{self as log, Cell},
+    stream::{self as log, Cell, history::Terminal},
 };
 
 pub(super) struct Evidence {
@@ -72,11 +72,18 @@ pub(in crate::source) fn history_base(
     Ok(Some(current.clone()))
 }
 
-pub(super) fn retained(
+struct Inventory {
+    base: Box<Head>,
+    declaration: Vec<u8>,
+    seal: [u8; 32],
+    stages: Vec<Terminal>,
+}
+
+fn inventory(
     selected: &mut Selected<'_, '_>,
     q: &Selection,
     advancing: bool,
-) -> io::Result<Option<Evidence>> {
+) -> io::Result<Option<Inventory>> {
     let g = selected.generation;
     let t = &q.source.table;
     let id = q.source.table_uuid().map_err(err)?;
@@ -130,16 +137,9 @@ pub(super) fn retained(
     let Some(terminals) = event_posting::committed_terminals(selected, &enrollment, &row)? else {
         return Ok(None);
     };
-    let [terminal] = terminals.as_slice() else {
-        return Ok(None);
-    };
     let Some(SourceCell::EventDispatch(plan)) =
         selected.source(dispatch::key(g, &row.position.query_id).map_err(err)?)?
     else {
-        return Ok(None);
-    };
-    let key = slot::key(g, &plan.seal_hash(), &terminal.template).map_err(err)?;
-    let Some(SourceCell::EventSlot(slot)) = selected.source(key)? else {
         return Ok(None);
     };
     let Some(SourceCell::LanceDeclaration(d)) =
@@ -167,24 +167,100 @@ pub(super) fn retained(
         || base.membership != q.membership
         || base.schema != q.schema
         || base.manifest.content_sha256 != q.manifest
-        || terminal.rows == 0
-        || slot.issue.table_id != q.source.table_id
-        || slot.issue.membership != q.membership
-        || slot.issue.manifest != q.manifest
-        || slot.issue.store != base.store_incarnation
-        || slot.issue.catalog_revision != q.source.deployment_revision
+        || terminals.is_empty()
+        || terminals.iter().any(|t| t.rows == 0 || t.stage == [0; 32])
         || selected.exhausted
     {
         return Ok(None);
     }
-    let frame = merge::retained_frame(&declaration.document, &slot, terminal).map_err(err)?;
-    Ok(Some(Evidence {
+    Ok(Some(Inventory {
         base: Box::new(base),
+        declaration: declaration.document,
+        seal: plan.seal_hash(),
+        stages: terminals,
+    }))
+}
+
+fn append_original(
+    selected: &mut Selected<'_, '_>,
+    held: &Inventory,
+    terminal: &Terminal,
+    frame: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let key = slot::key(selected.generation, &held.seal, &terminal.template).map_err(err)?;
+    let Some(SourceCell::EventSlot(slot)) = selected.source(key)? else {
+        return Ok(false);
+    };
+    let base = &held.base;
+    if slot.issue.table_id != base.source.table_id
+        || slot.issue.membership != base.membership
+        || slot.issue.manifest != base.manifest.content_sha256
+        || slot.issue.store != base.store_incarnation
+        || slot.issue.catalog_revision != base.source.deployment_revision
+        || selected.exhausted
+    {
+        return Ok(false);
+    }
+    merge::append_stage(frame, &slot, terminal).map_err(err)?;
+    Ok(true)
+}
+
+/// A merge must consume the complete, single-stage commit. A one-item page
+/// is insufficient even when it happens to be the final page.
+pub(super) fn retained(
+    selected: &mut Selected<'_, '_>,
+    q: &Selection,
+    advancing: bool,
+) -> io::Result<Option<Evidence>> {
+    let Some(held) = inventory(selected, q, advancing)? else {
+        return Ok(None);
+    };
+    let [terminal] = held.stages.as_slice() else {
+        return Ok(None);
+    };
+    let mut frame = merge::retained_frame(&held.declaration).map_err(err)?;
+    if !append_original(selected, &held, terminal, &mut frame)? {
+        return Ok(None);
+    }
+    Ok(Some(Evidence {
+        base: held.base,
         frame,
         template: terminal.template,
         stage: terminal.stage,
         rows: terminal.rows,
     }))
+}
+
+pub(super) fn history(
+    selected: &mut Selected<'_, '_>,
+    request: &merge::RetainedRead,
+) -> io::Result<Option<(Box<Head>, Vec<u8>)>> {
+    let Some(page) = &request.page else {
+        return Ok(retained(selected, &request.selection, false)?.map(|e| (e.base, e.frame)));
+    };
+    let Some(mut held) = inventory(selected, &request.selection, false)? else {
+        return Ok(None);
+    };
+    // Verify the committed digest in template order before sorting for the read API.
+    held.stages.sort_unstable_by_key(|t| t.stage);
+    if held.stages.windows(2).any(|w| w[0].stage == w[1].stage) {
+        return Ok(None);
+    }
+    let start = match page.after {
+        None => 0,
+        Some(after) => match held.stages.binary_search_by_key(&after, |t| t.stage) {
+            Ok(i) => i + 1,
+            Err(_) => return Ok(None),
+        },
+    };
+    let end = (start + usize::from(page.limit)).min(held.stages.len());
+    let mut frame = merge::stage_page_frame(end - start, end < held.stages.len()).map_err(err)?;
+    for terminal in &held.stages[start..end] {
+        if !append_original(selected, &held, terminal, &mut frame)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((held.base, frame)))
 }
 
 impl table::LogicalRow for merge::Record {

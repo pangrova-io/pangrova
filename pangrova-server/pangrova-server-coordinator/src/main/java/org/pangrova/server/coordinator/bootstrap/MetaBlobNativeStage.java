@@ -248,7 +248,7 @@ final class MetaBlobNativeStage {
         org.pangrova.protocol.catalog.LanceBlobCandidateCodec.requireResult(actual,witness);
         var seal=authority.originalPreparation(allocated.write(),new SourcePublicationIntentCodec.SealGenesisObservation(witness),allocated.deadline());
         live.run();
-        if (!(authority.mutate(seal,workflow) instanceof SourcePublicationAuthorityClient.Known known)
+        if (!(authority.mutateOrResolve(seal, workflow) instanceof SourcePublicationAuthorityClient.Known known)
                 || !known.receipt().hasPrepared() || !hex(allocated.allocationSha256()).equals(known.receipt().getPrepared().getAllocationSha256())) {
             throw new IOException("Actual elected allocation did not seal");
         }
@@ -260,18 +260,9 @@ final class MetaBlobNativeStage {
         var proposal=SourcePublicationIntentCodec.accept(allocated.write(),candidate,journal.permit(),op,allocated.deadline());
         var accept=authority.originalAcceptance(allocated.write(),candidate,manifest,journal.permit(),op,allocated.deadline());
         live.run();journal.genesisCandidate(genesis,proposal,allocated.deadline(),workflow);
-        boolean committed;
-        try {
-            committed=authority.mutate(accept,workflow) instanceof SourcePublicationAuthorityClient.Known;
-        } catch (io.grpc.StatusRuntimeException uncertain) {
-            var code=uncertain.getStatus().getCode();
-            if (code!=io.grpc.Status.Code.UNAVAILABLE && code!=io.grpc.Status.Code.DEADLINE_EXCEEDED
-                    && code!=io.grpc.Status.Code.UNKNOWN) throw uncertain;
-            committed=false;
-        }
-        // Resolve only the original canonical proposal; never mutate twice after an uncertain response.
-        if (!committed && !(authority.resolve(accept,allocated.deadline(),workflow) instanceof SourcePublicationAuthorityClient.Known))
+        if (!(authority.mutateOrResolve(accept, workflow) instanceof SourcePublicationAuthorityClient.Known)) {
             throw new IOException("Original SQL source final CAS remains unknown");
+        }
         journal.confirmExtent(genesis,proposal,allocated.write().fingerprint(),allocated.write().baseHeadRevision(),allocated.deadline(),workflow);
         OriginalBlobConfirmationObservation.confirmed(reservation.executionId(), () ->
                 new OriginalBlobConfirmationObservation.Confirmed(reservation.fingerprint(),producer.endpoint().toString(),
@@ -306,14 +297,14 @@ final class MetaBlobNativeStage {
     }
     private boolean enter(SourcePublicationAuthorityClient.OriginalCall call) throws IOException {
         live.run();
-        var outcome=authority.mutate(call,workflow);
+        var outcome=authority.mutateOrResolve(call, workflow);
         if (outcome instanceof SourcePublicationAuthorityClient.Entered entered) {entered.claim(call,workflow);return true;}
         if (outcome instanceof SourcePublicationAuthorityClient.Known) return false;
         throw new IOException("Original stage IO entry uncertain; never repeat physical PUT");
     }
     private void confirmed(SourcePublicationIntentCodec.StageAction action) throws IOException {
         live.run();
-        if (!(authority.mutate(command(action),workflow) instanceof SourcePublicationAuthorityClient.Known known)
+        if (!(authority.mutateOrResolve(command(action), workflow) instanceof SourcePublicationAuthorityClient.Known known)
                 || known.receipt().getStageProgress().getAction()!=action.tag()) throw new IOException("Original stage transition unavailable");
     }
     LanceBlobStageControlResult call(RuntimeCommandType type,LanceBlobStageControlRequest request) throws IOException {

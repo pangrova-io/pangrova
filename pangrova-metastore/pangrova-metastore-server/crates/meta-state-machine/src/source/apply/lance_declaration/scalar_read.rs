@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A planner sees exact metadata only. The independent Worker must repeat the same ACL cut and task authorization before DATA.
 use super::*;
+use super::super::lance_namespace::binding::{self, SelectedHead};
 use meta_protocol::source::lance::scalar_read::{self, Decision, Index, Owner};
 use meta_protocol::source::transport::SourceTransportActor;
 
@@ -38,6 +39,48 @@ pub(in crate::source) fn committed(s:&mut Selected<'_, '_>, current:&published::
     super::version::committed(s, current, version)
 }
 
+impl SelectedHead {
+    fn logical_head(&self, physical: &published::SourceHead) -> published::SourceHead {
+        let mut logical = physical.clone();
+        logical.source.table.clone_from(&self.current.name.table);
+        logical
+    }
+
+    fn pin(&self, owner: &Owner, principal: &str, revision: u64, declaration: &Declaration,
+        head: &published::SourceHead, index: Option<&Index>) -> io::Result<Vec<u8>> {
+        if let Some(at) = self.revision {
+            // Project the name only into the SQL proof. Never rewrite a signed
+            // publication, a declaration document, or a physical object key.
+            let mut projected = declaration.clone();
+            projected.source.table.clone_from(&self.current.name.table);
+            projected.declaration_sha256 = self.current.commitment(declaration.declaration_sha256, at).map_err(err)?;
+            scalar_read::selection(owner, principal, revision, &projected, &self.logical_head(head), index).map_err(err)
+        } else {
+            scalar_read::selection(owner, principal, revision, declaration, head, index).map_err(err)
+        }
+    }
+
+    fn may_read(&self, s: &mut Selected<'_, '_>, principal: &str, revision: u64,
+        owner: &Owner) -> io::Result<bool> {
+        let source = &self.current.head.source;
+        if let Some(at) = self.revision {
+            let Some((frozen,_)) = s.admission_record(owner.query.as_bytes())? else {return Ok(false)};
+            if at > frozen { return Ok(false); }
+            // A former grant for this spelling is not a grant for a rebound
+            // identity. Require schema-wide SELECT in addition to exact checks.
+            let t = &self.current.name.table;
+            let Some(acl) = load_acl(s,&t.tenant,principal)? else {return Ok(false)};
+            let refs = acl.refs();
+            if acl.view(&refs).require_scope_privilege(principal,&t.tenant,&t.catalog,
+                Some(&t.schema),None,"SELECT").is_err() {return Ok(false);}
+            if !full_select(s,principal,revision,&self.logical_head(&self.current.head).source)? {
+                return Ok(false);
+            }
+        }
+        full_select(s,principal,revision,source)
+    }
+}
+
 /// The OSS reader borrows the live SQL anchor. No persistent grant survives its terminal
 /// transition. The request may neither follow a later index nor reopen a prior version.
 struct Indexed {
@@ -51,9 +94,10 @@ fn indexed(
     owner: &Owner,
     principal: &str,
     revision: u64,
-    head: &published::SourceHead,
+    lookup: &SelectedHead,
     declaration: &Declaration,
 ) -> io::Result<Option<Indexed>> {
+    let head = &lookup.current.head;
     if !head.source.dataset_uri.starts_with("oss://")
         || !(2..=256).contains(&head.version)
         || (owner.version != 0 && owner.version != head.version)
@@ -65,11 +109,7 @@ fn indexed(
     let Some((frozen, admission)) = s.admission_record(owner.query.as_bytes())? else {
         return Ok(None);
     };
-    let key = published::source_head_key(s.generation, &head.source).map_err(err)?;
-    let Some((published, SourceCell::Head(current))) = s.table_cell::<SourceCell>(key)? else {
-        return Ok(None);
-    };
-    if current != *head || published > frozen || admission.owner.principal != principal
+    if lookup.current.published > frozen || admission.owner.principal != principal
         || admission.owner.tenant != head.source.table.tenant
     {
         return Ok(None);
@@ -77,15 +117,16 @@ fn indexed(
     let Some((index, files)) = lance_ordinary_slot::accepted_btree_members(
         s, &ScalarCut(head), principal, revision,
     )? else { return Ok(None); };
-    let pin = scalar_read::selection(owner, principal, revision, declaration, head, Some(&index))
-        .map_err(err)?;
+    let pin = lookup.pin(owner, principal, revision, declaration, head, Some(&index))?;
     Ok((!s.exhausted).then_some(Indexed { pin, files, index }))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn planning(s:&mut Selected<'_, '_>,q:&Query,owner:&Owner,head:published::SourceHead,decl:Declaration,
+pub(super) fn planning(s:&mut Selected<'_, '_>,q:&Query,owner:&Owner,lookup:SelectedHead,decl:Declaration,
     policy:Option<AclCell>,until:InstantValue,now:InstantValue,target:&MetaScopeRoute,transport:&SourceTransportActor,
     provider:&rustls::crypto::CryptoProvider)->io::Result<Option<Observation>> {
+    if lookup.revision.is_some() && policy.is_some() { return Ok(None); }
+    let head = lookup.current.head.clone();
     if !owner.valid() || q.scalar.as_ref()!=Some(owner) {return Ok(None);}
     let Some(admitted)=s.admission(owner.query.as_bytes())? else{return Ok(None);};
     if admitted.owner.tenant!=q.table.tenant || admitted.owner.principal!=q.principal || admitted.expires_at<=now
@@ -107,23 +148,23 @@ pub(super) fn planning(s:&mut Selected<'_, '_>,q:&Query,owner:&Owner,head:publis
                 && head.version>0 && owner.version<=head.version =>(Decision::Protected(p.digest().map_err(err)?),head),
         Some(_)=>return Ok(None),
         None if head.source.dataset_uri.starts_with("oss://") => {
-            if !full_select(s, &q.principal, q.authorization_revision, &head.source)? {
+            if !lookup.may_read(s, &q.principal, q.authorization_revision, owner)? {
                 return Ok(None);
             }
-            let Some(evidence) = indexed(s, owner, &q.principal, q.authorization_revision, &head, &decl)?
+            let Some(evidence) = indexed(s, owner, &q.principal, q.authorization_revision, &lookup, &decl)?
             else { return Ok(None); };
             data = evidence.files;
             (Decision::Indexed(evidence.pin), head)
         }
         None=>{
-            if !full_select(s,&q.principal,q.authorization_revision,&head.source)? {return Ok(None);}
+            if !lookup.may_read(s,&q.principal,q.authorization_revision,owner)? {return Ok(None);}
             let Some(pinned)=committed(s,&head,&decl,owner.version)? else{return Ok(None);};
-            let pin=meta_protocol::source::lance::scalar_read::pin(owner,&q.principal,q.authorization_revision,&decl,&pinned).map_err(err)?;
+            let pin=lookup.pin(owner,&q.principal,q.authorization_revision,&decl,&pinned,None)?;
             (Decision::Ordinary(pin),pinned)
         }
     };
     if s.exhausted{return Ok(None);}
-    Ok(Some(Observation{scalar:Some(decision),quality:None,sql_release:None,blob_audit:None,custody_counts:None,protected_policy:None,
+    Ok(Some(Observation{scalar:Some(decision),quality:None,name_revision: lookup.revision, sql_release:None,blob_audit:None,custody_counts:None,protected_policy:None,
         positive_blob:None,data,declaration:decl,head:selected,valid_through:expiry}))
 }
 
@@ -138,25 +179,27 @@ pub(in crate::source) fn worker(s:&mut Selected<'_, '_>, task:&meta_protocol::so
         || admitted.owner.principal!=principal || admitted.owner.tenant!=t.tenant || admitted.expires_at<=now
         || !matches!(admitted.origin,meta_protocol::source::query::QueryOrigin::Ordinary|meta_protocol::source::query::QueryOrigin::Session{..})
         || s.subject(owner.execution_id.as_bytes())?.is_some() || !journal::permits_ddl_statement(s,owner,accepted,admitted,now,crypto)?
-        || !full_select(s,principal,task.revision,src)?{return Ok(None);}
+        {return Ok(None);}
     let Some(CatalogCell::Current(cat))=s.catalog(catalog::catalog_current_key(s.generation,&t.catalog).map_err(err)?)? else{return Ok(None);};
-    let Some(SourceCell::Head(current))=s.source(published::source_head_identity_key(s.generation,t,&src.deployment_incarnation).map_err(err)?)? else{return Ok(None);};
+    let Some(lookup)=binding::select(s,t,&src.deployment_incarnation)? else{return Ok(None);};
+    let current=&lookup.current.head;
     let Some(SourceCell::LanceDeclaration(row))=s.source(lance::declaration_key(s.generation,id).map_err(err)?)? else{return Ok(None);};
-    let Slot::Document(decl)=*row else{return Ok(None);};let physical=Slot::Physical(src.clone());
-    if current.source!=*src || cat.require_lance_source(t,&src.deployment_incarnation,src.deployment_revision,&src.dataset_uri).is_err()
+    let Slot::Document(decl)=*row else{return Ok(None);};let physical=Slot::Physical(current.source.clone());
+    if lookup.logical_head(current).source!=*src || current.source!=decl.source || cat.require_lance_source(t,&src.deployment_incarnation,src.deployment_revision,&src.dataset_uri).is_err()
         || s.source(physical.key(s.generation).map_err(err)?)?!=Some(SourceCell::LanceDeclaration(Box::new(physical))) {return Ok(None);}
     let q=Owner{query:owner.execution_id.clone(),accepted,version:task.version};
+    if !lookup.may_read(s,principal,task.revision,&q)? {return Ok(None);}
     if task.indexed() {
-        let Some(evidence) = indexed(s, &q, principal, task.revision, &current, &decl)?
+        let Some(evidence) = indexed(s, &q, principal, task.revision, &lookup, &decl)?
         else { return Ok(None); };
         if meta_common::digest::sha256(&evidence.pin) != task.pin { return Ok(None); }
-        return Ok(task.worker_selection(&current, &evidence.files, Some(&evidence.index)).ok());
+        return Ok(task.worker_selection(&lookup.logical_head(current), &evidence.files, Some(&evidence.index)).ok());
     }
-    let Some(h)=committed(s,&current,&decl,task.version)? else{return Ok(None);};
-    let raw=meta_protocol::source::lance::scalar_read::pin(&q,principal,task.revision,&decl,&h).map_err(err)?;
+    let Some(h)=committed(s,current,&decl,task.version)? else{return Ok(None);};
+    let raw=lookup.pin(&q,principal,task.revision,&decl,&h,None)?;
     if meta_common::digest::sha256(&raw)!=task.pin {return Ok(None);}
     let Some(files)=lance_ordinary_slot::accepted_scalar_members(s,&ScalarCut(&h))? else{return Ok(None);};
-    if s.exhausted {return Ok(None);}Ok(task.worker(&h,&files).ok())
+    if s.exhausted {return Ok(None);}Ok(task.worker(&lookup.logical_head(&h),&files).ok())
 }
 
 

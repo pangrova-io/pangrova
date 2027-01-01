@@ -29,11 +29,20 @@ pub(in crate::source) fn observed_parent(selected: &mut Selected<'_, '_>, tenant
     if catalog.name != name || catalog.incarnation != incarnation || catalog.revision != catalog_revision
         || catalog.provider != "paimon" { return Ok(None); }
     if catalog.deployment_use != DeploymentUse::PrivateRetainedMetadata {
-        return match evidence {
-            Issuer::Coordinator(_) => Ok(None),
-            Issuer::Accepted(_, _) => super::append_parent(selected, tenant, principal, name, incarnation,
-                    catalog_revision, schema, table),
-        };
+        let Issuer::Accepted(owner, _) = evidence else { return Ok(None); };
+        if owner.execution_id != query { return Ok(None); }
+        let Some(row) = super::append_parent(selected, tenant, principal, name, incarnation,
+                catalog_revision, schema, table)? else { return Ok(None); };
+        // A -> B -> A preserves both UUID and head. The original SQL admission,
+        // not a later Worker dispatch or commit attempt, must postdate the binding.
+        if let Some(bound_at) = row.binding_revision {
+            let Some((admitted_at, admission)) = selected.admission_record(query.as_bytes())?
+                else { return Ok(None); };
+            if admitted_at <= bound_at || admission.owner.tenant != tenant
+                || admission.owner.principal != principal || admission.expires_at <= now
+                || selected.exhausted { return Ok(None); }
+        }
+        return Ok(Some(row));
     }
     let id = TableIdentity { tenant: tenant.into(), catalog: name.into(), schema: schema.into(), table: table.into() };
     let Some(AclCell::PrivatePaimon(slot)) = selected.acl(AclIdentity::PrivatePaimon(id.clone(), incarnation.into()))?

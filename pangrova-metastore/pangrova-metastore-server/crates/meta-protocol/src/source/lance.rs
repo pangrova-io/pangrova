@@ -294,6 +294,8 @@ pub struct BlobVersionAudit {
     pub versions: Vec<(u64, u64, u64)>,
 }
 pub struct Observation {
+    /// Selected revision of an explicit logical binding. The declaration is always original.
+    pub name_revision: Option<u64>,
     pub blob_audit: Option<BlobVersionAudit>,
     pub custody_counts: Option<[u64;3]>,
     pub sql_release: Option<[u64;3]>,
@@ -540,6 +542,43 @@ mod tests {
         cmd.acceptance_sha256[0] ^= 1;
         cmd.declaration.document.push(0);
         assert!(cmd.statement_sha256().is_err());
+    }
+
+    #[test]
+    fn renamed_binding_preserves_the_birth_head_and_invalidates_prior_name_pins() {
+        let d = command().declaration;
+        let mut name = binding::Name {
+            table: d.source.table.clone(),
+            incarnation: d.source.deployment_incarnation.clone(),
+            uuid: d.source.table_uuid().unwrap(),
+        };
+        let old = name.key(1).unwrap();
+        name.table.table = "new_name".into();
+        let mut current = binding::Current { name, published: 7, head: d.initial() };
+        let new = current.name.key(1).unwrap();
+        assert_ne!(old, new);
+        let reverse = binding::current_key(1, current.name.uuid).unwrap();
+        assert_ne!(new, reverse);
+        assert_ne!(Slot::Document(d.clone()).key(1).unwrap(), reverse);
+        for slot in [
+            Slot::Name(Box::new(current.name.clone())),
+            Slot::Bound(Box::new(current.clone())),
+        ] {
+            let cell = SourceCell::LanceDeclaration(Box::new(slot));
+            let bytes = cell.encode(19).unwrap();
+            assert_eq!(SourceCell::decode(&bytes).unwrap(), (19, cell));
+            assert!(SourceCell::decode(&bytes[..bytes.len()-1]).is_err());
+        }
+        let pin = current.commitment([0x37; 32], 19).unwrap();
+        assert_eq!(hex(&pin), "6cf00209146d0f76b8b649dd50ba23cf43a5bde51680320154192d5971e1050c");
+        assert_ne!(current.commitment([0x37; 32], 21).unwrap(), pin);
+        current.name.table.table.clone_from(&d.source.table.table);
+        assert_eq!(current.name.key(1).unwrap(), old);
+        assert_eq!(current.head, d.initial());
+        assert_ne!(current.commitment(d.declaration_sha256, 20).unwrap(), d.declaration_sha256);
+        current.name.table.tenant = "other".into();
+        let cell = SourceCell::LanceDeclaration(Box::new(Slot::Bound(Box::new(current))));
+        assert!(cell.encode(21).is_err());
     }
 
     #[test]

@@ -73,6 +73,7 @@ pub(super) async fn read(
     let resolve = request.resolve_authorization_revision != 0;
     let step = !request.original_event_step.is_empty();
     let history = resolve && step;
+    let retained = matches!(request.original_event_step.as_slice(), [0, 0, 4 | 7, ..]);
     if resolve && !request.table_id.is_empty()
         || (resolve || step) && (!request.membership.is_empty()
         || !request.manifest_sha256.is_empty() || request.claim.is_some()) {
@@ -84,11 +85,11 @@ pub(super) async fn read(
                 .map_err(|_|invalid("invalid event history purpose"))?))
         } else {None},
         resolve_revision:resolve.then_some(request.resolve_authorization_revision),
-        retained: if request.original_event_step.starts_with(&[0,0,4]) {
-            Some(Box::new(meta_protocol::source::event::merge::Selection::decode(&request.original_event_step)
+        retained: if retained {
+            Some(Box::new(meta_protocol::source::event::merge::RetainedRead::decode(&request.original_event_step)
                 .map_err(|_|invalid("retained event selection"))?))
         } else {None},
-        original_step: if step && !history && !request.original_event_step.starts_with(&[0,0,4]) {
+        original_step: if step && !history && !retained {
             Some(Box::new(meta_protocol::source::event::publication::Command::decode(
                 &request.original_event_step,
             ).map_err(|_|invalid("original event step"))?))

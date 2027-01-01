@@ -235,6 +235,33 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
                 require_empty_foreground(&empty);
                 assert_eq!(empty.reference_revision, append.reference_revision);
                 assert_eq!(empty.declaration.uuid, declaration.uuid);
+                // A -> B -> A: UUID, schema and name agree again, but the first
+                // signed read slot did not bind this return to the old spelling.
+                let mut rebound = AtomicBatch::new(limits);
+                let mut alias = declaration.table.clone();
+                alias.table = "moved".into();
+                put(&mut rebound, SourceCell::Paimon(Box::new(
+                    PaimonCell::HistoricalName(declaration.clone(), alias.clone()))), 3);
+                for row in [
+                    PaimonCell::Binding(declaration.clone(), declaration.table.clone()),
+                    PaimonCell::CurrentName(declaration.clone(), declaration.table.clone()),
+                ] {
+                    put(&mut rebound, SourceCell::Paimon(Box::new(row)), 4);
+                }
+                assert_eq!(db.commit(rebound).unwrap(), CommitOutcome::Applied);
+                let restored = db.read_view().unwrap();
+                let current = read(&restored, &catalog, Describe, 32).unwrap().unwrap();
+                assert_eq!(current.binding_revision, Some(4));
+                assert_eq!(current.schema_revision, empty.schema_revision);
+                assert_ne!(current.ddl_digest().unwrap(), empty.ddl_digest().unwrap());
+                assert!(read(&restored, &catalog, PaimonSchemaPurpose::Read, 32).unwrap().is_none());
+                let mut reset = AtomicBatch::new(limits);
+                put(&mut reset, SourceCell::Paimon(Box::new(
+                    PaimonCell::Declaration(declaration.clone()))), 2);
+                reset.delete(Family::State, &retirement::current_name_key(2, declaration.uuid).unwrap()).unwrap();
+                reset.delete(Family::State,
+                    &retirement::historical_name_key(2, declaration.uuid, &alias).unwrap()).unwrap();
+                assert_eq!(db.commit(reset).unwrap(), CommitOutcome::Applied);
             }
             assert!(read(&checked, &catalog, PaimonSchemaPurpose::Dataset(1), 32).unwrap().is_none());
         }

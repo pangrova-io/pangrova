@@ -163,7 +163,7 @@ pub(in crate::source) fn read(
     let Some((head,positive_blob))=quality_head(selected,&current,&d,i.version,now)? else{return Ok(None)};
     if Original::selected(i,&d,&head).map_err(err)?!=pin.original || selected.exhausted{return Ok(None);}
     let Some(until)=auth.expires_at else{return Ok(None)};
-    Ok(Some(lance::Observation{quality:Some(*digest),scalar:None,blob_audit:None,custody_counts:None,sql_release:None,
+    Ok(Some(lance::Observation{quality:Some(*digest),scalar:None,blob_audit:None,custody_counts:None,name_revision: None, sql_release:None,
         protected_policy:None,positive_blob,data:Vec::new(),valid_through:valid_through.min(until),declaration:d,head}))
 }
 
@@ -192,7 +192,7 @@ fn preflight(selected:&mut Selected<'_, '_>,q:&lance::Query,seed:&quality_read::
     let Some((head,positive_blob))=quality_head(selected,&current,&d,version,now)? else{return Ok(None)};
     let Some(until)=auth.expires_at else{return Ok(None)};
     if selected.exhausted{return Ok(None);}
-    Ok(Some(lance::Observation{quality:None,scalar:None,blob_audit:None,custody_counts:None,sql_release:None,
+    Ok(Some(lance::Observation{quality:None,scalar:None,blob_audit:None,custody_counts:None,name_revision: None, sql_release:None,
         protected_policy:None,positive_blob,data:Vec::new(),valid_through:valid_through.min(until),declaration:d,head}))
 }
 

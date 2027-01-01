@@ -27,13 +27,46 @@ pub struct Selection {
     pub source_incarnation: String,
 }
 
-impl Selection {
+/// Paging only selects evidence for reading. It is never a merge selection.
+#[derive(Clone, Debug)]
+pub struct RetainedRead {
+    pub selection: Selection,
+    pub page: Option<StagePage>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StagePage {
+    pub after: Option<Hash>,
+    pub limit: u16,
+}
+
+impl RetainedRead {
     pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
-        let mut r = Cursor::new(body.strip_prefix(&[0, 0, 4]).ok_or(CodecError::Kind)?);
-        let result = Self::read(&mut r)?;
+        let mut r = Cursor::new(body.strip_prefix(&[0, 0]).ok_or(CodecError::Kind)?);
+        let tag = r.u8()?;
+        let selection = Selection::read(&mut r)?;
+        let page = match tag {
+            4 => None,
+            7 => {
+                let limit = u16::from_be_bytes(bytes(&mut r)?);
+                if !(1..=1024).contains(&limit) {
+                    return Err(CodecError::Bounds);
+                }
+                let after = match r.u8()? {
+                    0 => None,
+                    1 => Some(digest(&mut r)?),
+                    _ => return Err(CodecError::Kind),
+                };
+                Some(StagePage { after, limit })
+            }
+            _ => return Err(CodecError::Kind),
+        };
         r.finish()?;
-        Ok(result)
+        Ok(Self { selection, page })
     }
+}
+
+impl Selection {
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.dataset.tenant != self.source.table.tenant
             || self.source.provider() != ObjectProvider::S3
@@ -94,21 +127,18 @@ impl Selection {
     }
 }
 
-/// One exact committed fragment. Its catalog declaration and receipt are
-/// returned under the same read fence as the original accepted base.
-pub fn retained_frame(
-    declaration: &[u8],
+/// Append one exact original to a single-stage proof or a bounded history page.
+pub fn append_stage(
+    p: &mut Vec<u8>,
     slot: &slot::Slot,
     terminal: &crate::source::stream::history::Terminal,
-) -> Result<Vec<u8>, CodecError> {
+) -> Result<(), CodecError> {
     let slot::Phase::Published(original, _) = &slot.phase else {
         return Err(CodecError::Inconsistent);
     };
-    let mut p = vec![0, 0, 4];
-    framed(&mut p, declaration)?;
-    framed(&mut p, &slot.issue.fragment)?;
-    framed(&mut p, original.object_key.as_bytes())?;
-    framed(&mut p, original.version_id.as_bytes())?;
+    framed(p, &slot.issue.fragment)?;
+    framed(p, original.object_key.as_bytes())?;
+    framed(p, original.version_id.as_bytes())?;
     p.extend(original.size_bytes.to_be_bytes());
     p.extend(slot.issue.max_bytes.to_be_bytes());
     p.extend(terminal.shard);
@@ -116,6 +146,23 @@ pub fn retained_frame(
     p.extend(terminal.epoch.to_be_bytes());
     p.extend(terminal.stage);
     p.extend(terminal.rows.to_be_bytes());
+    if p.len() > 1024 * 1024 {
+        return Err(CodecError::Bounds);
+    }
+    Ok(())
+}
+
+pub fn retained_frame(declaration: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let mut p = vec![0, 0, 4];
+    framed(&mut p, declaration)?;
+    Ok(p)
+}
+
+pub fn stage_page_frame(count: usize, more: bool) -> Result<Vec<u8>, CodecError> {
+    let count = u16::try_from(count).map_err(|_| CodecError::Bounds)?;
+    let mut p = vec![0, 0, 7];
+    p.extend(count.to_be_bytes());
+    p.push(u8::from(more));
     Ok(p)
 }
 

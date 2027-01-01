@@ -677,7 +677,18 @@ pub(super) async fn read(
             ),
             _ => return Err(ReadFailure::Unavailable),
         }};
+        let name_binding = if let Some(applied_revision) = v.value.name_revision {
+            if ordinary_scalar_plan.is_none() || protected {return Err(ReadFailure::Unavailable);}
+            Some(wire::lance_declaration_observation::NameBinding {
+                original_table: source.table.table.clone(),
+                current_table: request.table.clone(),
+                table_uuid: source.table_uuid().map_err(|_| ReadFailure::Unavailable)?.to_vec(),
+                declaration_sha256: v.value.declaration.declaration_sha256.to_vec(),
+                applied_revision,
+            })
+        } else {None};
         let observation = wire::LanceDeclarationObservation {
+            name_binding,
             compaction_members: None, original_oss_btree_data_sha256, maintenance,
             data_files: v.value.data.into_iter().map(|file| wire::LanceClosedDataFile {
                 object_key: file.object_key,

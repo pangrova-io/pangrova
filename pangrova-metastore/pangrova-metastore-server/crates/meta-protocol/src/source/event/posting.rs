@@ -113,7 +113,7 @@ pub struct Query {
     pub table: crate::source::acl::TableIdentity,
     pub resolve_revision: Option<u64>,
     pub history: Option<Box<History>>,
-    pub retained:Option<Box<super::merge::Selection>>,
+    pub retained:Option<Box<super::merge::RetainedRead>>,
     pub original_step: Option<Box<publication::Command>>,
     pub table_id: String,
     pub catalog_incarnation: String,

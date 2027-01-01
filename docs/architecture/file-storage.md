@@ -967,6 +967,13 @@ segment retains its version and checksum. An uncertain delete is followed
 only by observation of that exact version. Neither the source FILE nor
 the previous Blob snapshot belongs to this cleanup.
 
+Blob election, allocation, staging and final publication retain the exact
+operation, intent and deadline for each transition. The client reserves part
+of the same deadline to check an uncertain reply. Only a direct, newly
+entered receipt can grant I/O. A recovered issue or member start permits
+observation of the original result, never a second prepare or PUT. An
+unconfirmed frame start or observer invocation stops publication.
+
 For a published managed Blob table, quality counts and samples may read
 only declared scalar columns. The borrowed query pins the S3 manifest and
 the complete accepted root. The Worker verifies the original frame chain

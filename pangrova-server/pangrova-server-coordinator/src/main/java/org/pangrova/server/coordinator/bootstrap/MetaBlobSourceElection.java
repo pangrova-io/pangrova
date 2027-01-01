@@ -81,7 +81,7 @@ final class MetaBlobSourceElection {
         if (plan == null || registrations.size() != plan.partitions().size()
                 || !registrations.keySet().containsAll(plan.partitions())
                 || selected == null || !selected.worker().equals(worker) || !selected.task().equals(task)
-                || !selected.deadline().isAfter(Instant.now()) || election != null) {
+                || !selected.deadline().isAfter(Instant.now()) || voteStarted) {
             throw new SecurityException("Incomplete or replaced Meta Blob task registration");
         }
     }
@@ -136,7 +136,7 @@ final class MetaBlobSourceElection {
             }
             voteStarted = true;
         }
-        if (!(client.mutate(elect, workflow) instanceof SourcePublicationAuthorityClient.Known voted)
+        if (!(client.mutateOrResolve(elect, workflow) instanceof SourcePublicationAuthorityClient.Known voted)
                 || voted.receipt().getTaskProgress().getAction() != 4) throw new IllegalStateException("Original election not confirmed");
         requireCurrent.run();
         var actual = new Elected(write,elected.cohortSha256(),elected.fragmentsSha256(),elected.authorizationSha256(),
@@ -192,7 +192,7 @@ final class MetaBlobSourceElection {
         var write=actual.write();var deadline=actual.deadline();
         var client=runtime.sourcePublicationAuthority();var workflow=MetaCallDeadline.start(deadline,Duration.ofSeconds(30));
         var allocate = client.originalPreparation(write, new SourcePublicationIntentCodec.Allocate(), deadline);
-        if (!(client.mutate(allocate, workflow) instanceof SourcePublicationAuthorityClient.Known result)
+        if (!(client.mutateOrResolve(allocate, workflow) instanceof SourcePublicationAuthorityClient.Known result)
                 || !result.receipt().hasAllocated()) throw new IllegalStateException("Original allocation not confirmed");
         requireCurrent.run();
         return new Allocated(write, HexFormat.of().formatHex(result.receipt().getAllocated().getAllocationSha256().toByteArray()),

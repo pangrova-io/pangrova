@@ -83,7 +83,8 @@ pub fn read_realtime_event_publication(
     if query.history.is_some() {
         return training::history_metadata(&mut selected, query, target, transport, now, valid_through, provider);
     }
-    if let Some(q)=&query.retained {
+    if let Some(request)=&query.retained {
+        let q=&request.selection;
         if query.original_step.is_some() || query.commit.is_some() || query.resolve_revision.is_some()
             || query.membership!=[0;32] || query.manifest!=[0;32] || query.table!=q.source.table
             || query.table_id!=q.source.table_id || query.catalog_revision!=q.source.deployment_revision
@@ -94,10 +95,10 @@ pub fn read_realtime_event_publication(
         {return Ok(None)}
         let Some(auth)=training::retained_event(&mut selected,q,target,now,provider,false)?
             else {return Ok(None)};
-        let Some(evidence)=event_merge::retained(&mut selected,q,false)? else {return Ok(None)};
+        let Some((base,frame))=event_merge::history(&mut selected,request)? else {return Ok(None)};
         let until=auth.expires_at.map_or(valid_through,|cut| valid_through.min(cut));
         return Ok((!selected.exhausted && now<until).then_some(Observation{
-            valid_through:until,state:Publication::Retained(evidence.base,evidence.frame),
+            valid_through:until,state:Publication::Retained(base,frame),
             assignment:None,slots:Vec::new(),
         }));
     }

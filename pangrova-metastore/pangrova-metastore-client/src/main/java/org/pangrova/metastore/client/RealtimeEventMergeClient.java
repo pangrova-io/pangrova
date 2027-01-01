@@ -9,6 +9,7 @@ import org.pangrova.metastore.client.RealtimeEventPostingClient.Call;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.SourceIdentity;
 import org.pangrova.protocol.catalog.NativeRealtimeMergeCodec;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.Selection;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.Stage;
 import org.pangrova.protocol.catalog.RealtimeEventStageReceipts;
@@ -26,7 +27,9 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -99,17 +102,57 @@ public final class RealtimeEventMergeClient {
         }
     }
 
-    public record Held(RealtimeEventPublicationObservation head, Stage stage, String executionId, ByteString declaration) {}
+    public record Cursor(String after, int limit) {
+        public Cursor {
+            if (limit <= 0 || limit > RealtimeEventHistoryAuthority.MAX_PAGE || after == null
+                    || !after.isEmpty() && (!after.matches("[0-9a-f]{64}") || after.equals("0".repeat(64)))) {
+                throw invalid(ERROR);
+            }
+        }
+    }
 
-    public Held read(Call call, Original original) {
+    public record Held(RealtimeEventPublicationObservation head, List<Stage> stages, String next, ByteString declaration) {
+        public Stage mergeStage() {
+            if (declaration.isEmpty() || stages.size() != 1 || !next.isEmpty()) throw invalid(ERROR);
+            return stages.get(0);
+        }
+    }
+
+    public Held read(Call call, Original original, String execution, Optional<Cursor> cursor) {
+        int mode = cursor.isPresent() ? 7 : 4;
         var selected = posting.selected(call, original.request(encode(out -> {
             out.writeShort(0);
-            out.writeByte(4);
+            out.writeByte(mode);
             original.write(out);
+            if (cursor.isPresent()) {
+                var page = cursor.get();
+                out.writeShort(page.limit());
+                out.writeBoolean(!page.after().isEmpty());
+                if (!page.after().isEmpty()) out.write(digestBytes(page.after()));
+            }
         })));
         var input = selected.getCurrentEventStep().asReadOnlyByteBuffer();
-        if (input.getShort() != 0 || input.get() != 4) throw invalid(ERROR);
-        var declaration = ByteString.copyFrom(frame(input));
+        if (input.getShort() != 0 || input.get() != mode) throw invalid(ERROR);
+        var declaration = cursor.isEmpty() ? ByteString.copyFrom(frame(input)) : ByteString.EMPTY;
+        int count = cursor.isPresent() ? Short.toUnsignedInt(input.getShort()) : 1;
+        int more = cursor.isPresent() ? Byte.toUnsignedInt(input.get()) : 0;
+        String previous = cursor.map(Cursor::after).orElse("");
+        int limit = cursor.map(Cursor::limit).orElse(1);
+        if (count > limit || count == 0 && previous.isEmpty() || more > 1 || more == 1 && count != limit) {
+            throw invalid(ERROR);
+        }
+        var stages = new ArrayList<Stage>(count);
+        for (int i = 0; i < count; i++) {
+            var stage = originalStage(input, original, execution, selected.getStore());
+            if (stage.stageSha256().compareTo(previous) <= 0) throw invalid(ERROR);
+            previous = stage.stageSha256();
+            stages.add(stage);
+        }
+        if (input.hasRemaining()) throw invalid(ERROR);
+        return new Held(selected, List.copyOf(stages), more == 1 ? previous : "", declaration);
+    }
+
+    private static Stage originalStage(ByteBuffer input, Original original, String execution, String store) {
         var wire = RealtimeEventStageReceipts.decode(frame(input));
         var fragment = RealtimeEventStageReceipts.fragment(wire);
         var base = original.selection().base();
@@ -122,15 +165,14 @@ public final class RealtimeEventMergeClient {
         long epoch = input.getLong();
         var digest = new byte[32];
         input.get(digest);
-        if (input.getLong() != fragment.rows() || input.hasRemaining()
+        if (input.getLong() != fragment.rows() || !fragment.executionId().equals(execution)
                 || !storage.matchesLocation(base.datasetUri() + "/" + fragment.relativePath(), storage.sizeBytes())
                 || !fragment.sourceProvider().equals(original.selection().source().provider())
                 || !fragment.sourceIncarnation().equals(original.selection().source().incarnation())
                 || !HEX.formatHex(shard).equals(fragment.shardHex())) throw invalid(ERROR);
-        var stage = new Stage(HEX.formatHex(digest), fragment.contentSha256(), selected.getStore(),
+        return new Stage(HEX.formatHex(digest), fragment.contentSha256(), store,
                 fragment.shardHex(), version, epoch, fragment.topic(), fragment.partition(), fragment.firstOffset(),
                 fragment.lastOffsetExclusive(), fragment.rows(), storage, budget);
-        return new Held(selected, stage, fragment.executionId(), declaration);
     }
 
     private static byte[] frame(ByteBuffer input) {

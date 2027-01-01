@@ -462,15 +462,16 @@ pub(in crate::source::apply) fn read_selected(
     else {
         return Ok(None);
     };
-    let Some(SourceCell::Head(head)) = selected.source(
-        published::source_head_identity_key(generation, &q.table, &q.catalog_incarnation)
-            .map_err(err)?,
-    )?
-    else {
+    let Some(lookup) = lance_namespace::binding::select(&mut selected, &q.table, &q.catalog_incarnation)?
+        else {return Ok(None)};
+    // A moved name has a separate, revision-bound read authority. Ordinary
+    // writes, maintenance and protected reads cannot borrow a scalar permit.
+    if lookup.revision.is_some() && q.scalar.is_none() {
         return Ok(None);
-    };
+    }
+    let head = lookup.current.head.clone();
     let s = &head.source;
-    if s.table != q.table
+    if lookup.current.name.table != q.table
         || s.deployment_revision != q.catalog_revision
         || s.deployment_incarnation != q.catalog_incarnation
         || c.require_lance_source(
@@ -518,7 +519,7 @@ pub(in crate::source::apply) fn read_selected(
             return Ok(None);
         }
         return Ok(Some(Observation {
-            sql_release: None, blob_audit: None, custody_counts: None, scalar: None, quality: None,
+            name_revision: None, sql_release: None, blob_audit: None, custody_counts: None, scalar: None, quality: None,
             protected_policy: None, positive_blob: None, data, valid_through, declaration, head,
         }));
     }
@@ -541,15 +542,15 @@ pub(in crate::source::apply) fn read_selected(
         if let Some(request)=&q.blob_audit {
             if c.allocated!=c.accepted {return Ok(None);}
             let Some(audit)=physical_audit::select(&mut selected,&head,&declaration,request,&q.principal,target,now)? else {return Ok(None);};
-            return Ok(Some(Observation{ sql_release:None, blob_audit:Some(audit),custody_counts:None,scalar:None,quality:None, protected_policy:None,positive_blob:None,
+            return Ok(Some(Observation{ name_revision: None, sql_release:None, blob_audit:Some(audit),custody_counts:None,scalar:None,quality:None, protected_policy:None,positive_blob:None,
                 data:Vec::new(),head,declaration,valid_through}));
         }
-        return Ok(Some(Observation{ sql_release:None, blob_audit:None,custody_counts:Some([born,c.allocated,c.accepted]),scalar:None,quality:None, protected_policy:None,
+        return Ok(Some(Observation{ name_revision: None, sql_release:None, blob_audit:None,custody_counts:Some([born,c.allocated,c.accepted]),scalar:None,quality:None, protected_policy:None,
             positive_blob:None,data:Vec::new(),head,declaration,valid_through}));
     }
     let restricted=selected.acl(AclIdentity::LanceProtectedRead(q.table.clone(),q.catalog_incarnation.clone()))?;
     if let Some(owner)=&q.scalar {
-        return scalar_read::planning(&mut selected,q,owner,head,declaration,restricted,valid_through,now,target,transport,provider);
+        return scalar_read::planning(&mut selected,q,owner,lookup,declaration,restricted,valid_through,now,target,transport,provider);
     }
     if let Some(AclCell::LanceProtectedRead(policy))=restricted {
         let Some((query,acceptance,requested))=&q.protected else{return Ok(None);};
@@ -588,7 +589,7 @@ pub(in crate::source::apply) fn read_selected(
         let sealed=policy.canonical().map_err(err)?;
         evidence.extend(u16::try_from(sealed.len()).map_err(err)?.to_be_bytes());evidence.extend(sealed);
         evidence.extend(fingerprint);evidence.extend(native_manifest);
-        return Ok(Some(Observation{ sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
+        return Ok(Some(Observation{ name_revision: None, sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
             declaration,valid_through:valid_through.min(admitted.expires_at).min(lease.member_expires_at).min(lease.anchor.anchor.expires_at)}));
     }
     if q.protected.is_some() || restricted.is_some() {return Ok(None);}
@@ -661,7 +662,7 @@ pub(in crate::source::apply) fn read_selected(
         Vec::new()
     };
     Ok(Some(Observation {
-         sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:None,
+         name_revision: None, sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:None,
         positive_blob,
         data,
         valid_through,

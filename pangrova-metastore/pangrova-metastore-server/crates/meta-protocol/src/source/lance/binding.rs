@@ -24,7 +24,11 @@ impl Name {
     }
 
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        if self.uuid == [0; 16] || crate::managed::iceberg::VisibleNames::reserved_table(&self.table.table) {
+        if self.incarnation.len() > 512
+            || self.table.table.len() > 512
+            || self.uuid == [0; 16]
+            || crate::managed::iceberg::VisibleNames::reserved_table(&self.table.table)
+        {
             return Err(CodecError::Inconsistent);
         }
         self.table.append(p)?;
@@ -63,8 +67,10 @@ impl Current {
 
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         let src = &self.head.source;
-        if src.table.tenant != self.name.table.tenant || src.table.catalog != self.name.table.catalog
-            || src.table.schema != self.name.table.schema || src.table_uuid()? != self.name.uuid
+        if src.table.tenant != self.name.table.tenant
+            || src.table.catalog != self.name.table.catalog
+            || src.table.schema != self.name.table.schema
+            || src.table_uuid()? != self.name.uuid
             || src.deployment_incarnation != self.name.incarnation
         {
             return Err(CodecError::Inconsistent);
@@ -76,6 +82,10 @@ impl Current {
     }
 
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        Ok(Self { name: Name::read(r)?, published: r.u64()?, head: SourceHead::read(r)? })
+        Ok(Self {
+            name: Name::read(r)?,
+            published: r.u64()?,
+            head: SourceHead::read(r)?,
+        })
     }
 }

@@ -169,7 +169,25 @@ fn reject_self_observation_rewritten_receipt_and_rebound_pin() {
     assert!(publication::Command::decode(&bytes_for(&enrolling, 1, 2, "data-version")).is_err());
     let mut read = vec![0, 0, 4];
     enrolling.append(&mut read).unwrap();
-    assert_eq!(Selection::decode(&read).unwrap(), enrolling);
+    assert_eq!(RetainedRead::decode(&read).unwrap().selection, enrolling);
     read.push(0);
-    assert!(Selection::decode(&read).is_err());
+    assert!(RetainedRead::decode(&read).is_err());
+    read.pop();
+    read[2] = 7;
+    for limit in [0_u16, 1025] {
+        let mut invalid = read.clone();
+        invalid.extend(limit.to_be_bytes());
+        invalid.push(0);
+        assert!(RetainedRead::decode(&invalid).is_err());
+    }
+    read.extend(1_u16.to_be_bytes());
+    read.push(1);
+    assert!(RetainedRead::decode(&read).is_err());
+    read.extend([9; 32]);
+    let page = RetainedRead::decode(&read).unwrap().page.unwrap();
+    assert_eq!(page.limit, 1);
+    assert_eq!(page.after, Some([9; 32]));
+    assert!(publication::Command::decode(&read).is_err());
+    read.push(1);
+    assert!(RetainedRead::decode(&read).is_err());
 }

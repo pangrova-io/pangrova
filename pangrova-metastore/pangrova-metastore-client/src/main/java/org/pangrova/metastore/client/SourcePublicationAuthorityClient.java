@@ -124,6 +124,7 @@ public final class SourcePublicationAuthorityClient {
     /** Caller retains the exact original operation before its one actual submission. */
     public static final class OriginalCall {
         private final SourcePublicationAuthorityClient owner;
+        private final SourceMutationDispatch dispatch = new SourceMutationDispatch();
         private final EncodedIntent intent;
         private final SourceAuthorityMutationRequest request;
         private final Write write;
@@ -511,7 +512,7 @@ public final class SourcePublicationAuthorityClient {
         private final ResolveSourceAuthorityRequest original;
         private final ByteString operation;
         private final Instant deadline;
-        private boolean submitted;
+        private final SourceMutationDispatch dispatch = new SourceMutationDispatch();
 
         private OriginalTaskCall(ResolveSourceAuthorityRequest original, ByteString operation, Instant deadline) {
             this.original = original;
@@ -521,38 +522,18 @@ public final class SourcePublicationAuthorityClient {
 
         public synchronized TaskRegistration confirm(MetaCallDeadline workflow) {
             workflow.limit(deadline);
-            if (submitted) return lookup(workflow);
-            submitted = true;
-            SourceAuthorityMutationResponse response;
-            try {
-                response = original.hasRegistration()
-                        ? MetaUnaryInvoker.submitBeforeLookup(channel, REGISTER_ORIGINAL_TASK,
-                                original.getRegistration(), MAX_REGISTER_REQUEST, workflow)
-                        : MetaUnaryInvoker.submitBeforeLookup(channel, FINISH_ORIGINAL_TASK,
-                                original.getFinish(), MAX_REGISTER_REQUEST, workflow);
-            } catch (StatusRuntimeException failure) {
-                return switch (failure.getStatus().getCode()) {
-                    case UNKNOWN, DEADLINE_EXCEEDED, UNAVAILABLE, CANCELLED -> {
-                        try {
-                            yield lookup(workflow);
-                        } catch (RuntimeException unresolved) {
-                            if (unresolved != failure) unresolved.addSuppressed(failure);
-                            throw unresolved;
-                        }
-                    }
-                    default -> throw failure;
-                };
-            }
+            return dispatch.confirm(() -> submit(workflow), () -> lookup(workflow));
+        }
+
+        private TaskRegistration submit(MetaCallDeadline workflow) {
+            var response = original.hasRegistration()
+                    ? MetaUnaryInvoker.submitBeforeLookup(channel, REGISTER_ORIGINAL_TASK,
+                            original.getRegistration(), MAX_REGISTER_REQUEST, workflow)
+                    : MetaUnaryInvoker.submitBeforeLookup(channel, FINISH_ORIGINAL_TASK,
+                            original.getFinish(), MAX_REGISTER_REQUEST, workflow);
             return switch (response.getResultCase()) {
                 case RECEIPT -> registered(response.getReceipt());
-                case UNAVAILABLE -> {
-                    // Publication can become unavailable after the log entry commits.
-                    var refused = unavailable(response.getUnavailable());
-                    yield switch (refused.reason()) {
-                        case UNAVAILABLE, DEADLINE -> lookup(workflow);
-                        default -> refused;
-                    };
-                }
+                case UNAVAILABLE -> unavailable(response.getUnavailable());
                 default -> throw invalid("Absent original source task result");
             };
         }
@@ -779,7 +760,31 @@ public final class SourcePublicationAuthorityClient {
     Mutation mutate(OriginalCall original, MetaCallDeadline workflow, Runnable onDispatch) {
         requireOriginal(original);
         workflow.limit(original.originalDeadline());
-        var result = MetaUnaryInvoker.invoke(channel, MUTATE, original.request, MAX_REQUEST, workflow, onDispatch);
+        original.dispatch.direct();
+        return mutation(original, workflow,
+                MetaUnaryInvoker.invoke(channel, MUTATE, original.request, MAX_REQUEST, workflow, onDispatch));
+    }
+
+    /**
+     * Dispatch once, reserving time in the same workflow to read the exact original receipt.
+     * Only a direct reply can enter I/O. A repeat call reads status and cannot issue another grant.
+     */
+    public Mutation mutateOrResolve(OriginalCall original, MetaCallDeadline workflow) {
+        requireOriginal(original);
+        workflow.limit(original.originalDeadline());
+        return original.dispatch.confirm(
+                () -> mutation(original, workflow, MetaUnaryInvoker.submitBeforeLookup(
+                        channel, MUTATE, original.request, MAX_REQUEST, workflow)),
+                () -> {
+                    var resolved = resolve(original, original.originalDeadline(), workflow);
+                    if (resolved instanceof Known known) return known;
+                    if (resolved instanceof Unavailable unavailable) return unavailable;
+                    throw new IllegalStateException("No confirmed original source mutation receipt");
+                });
+    }
+
+    private static Mutation mutation(OriginalCall original, MetaCallDeadline workflow,
+            SourceAuthorityMutationResponse result) {
         return switch (result.getResultCase()) {
             case RECEIPT -> new Known(requireReceipt(original, result.getReceipt()));
             case ENTERED -> {

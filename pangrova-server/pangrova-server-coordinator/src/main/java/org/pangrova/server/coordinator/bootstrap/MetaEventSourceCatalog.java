@@ -243,17 +243,17 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
             ConnectorSession session, RealtimeEventHistoryAuthority.Selection selection, FrozenStage frozen, ReadPlanningLimits limits) {
         if (selection.base().version() != 2 || selection.dataset().orElseThrow().manifestSha256().isEmpty()
                 || !frozen.nextStageSha256().isEmpty()) throw denied();
-        var held = retained(session, selection, limits);
-        if (!held.stage().equals(frozen.original()) || held.head().getRows() != 0) throw denied();
+        var held = retained(session, selection, Optional.empty(), limits);
+        if (!held.mergeStage().equals(frozen.original()) || held.head().getRows() != 0) throw denied();
         var base = selection.base();
         var original = new org.pangrova.connector.api.metadata.SourceTableState(selection.key(), base.tableId(),
                 base.datasetUri(), base.generation(), 1, 0, 0, base.schemaSha256(), held.declaration().toByteArray());
         return MetaLanceCreation.installed(plugins, format ->
-                format.realtimeSuccessor(deployment().catalog(), original, base, held.stage().rows()));
+                format.realtimeSuccessor(deployment().catalog(), original, base, held.mergeStage().rows()));
     }
 
     private RealtimeEventMergeClient.Held retained(ConnectorSession session, RealtimeEventHistoryAuthority.Selection selection,
-            ReadPlanningLimits limits) {
+            Optional<RealtimeEventMergeClient.Cursor> cursor, ReadPlanningLimits limits) {
         limits.requireCurrent();
         var query = session.getQueryAuthority().orElseThrow();
         var base = selection.base();
@@ -261,10 +261,11 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
                 || !base.tenant().equals(session.getProperties().get("tenant_id"))) throw denied();
         var call = call(limits.deadlineEpochMs());
         var selected = select(query.queryId(), session.getUser(), selection, call);
-        var held = runtime.streamDefinitions().eventPublications().merges().read(call, selected.original());
+        var held = runtime.streamDefinitions().eventPublications().merges()
+                .read(call, selected.original(), selected.execution(), cursor);
         var row = held.head();
         var hex = HexFormat.of();
-        if (!held.executionId().equals(selected.execution()) || !row.getTableId().equals(base.tableId())
+        if (!row.getTableId().equals(base.tableId())
                 || !row.getUri().equals(base.datasetUri()) || row.getGeneration() != base.generation()
                 || !row.getScopeSha256().equals(ByteString.copyFrom(hex.parseHex(base.exactRevisionScopeSha256())))
                 || !row.getMembership().equals(ByteString.copyFrom(hex.parseHex(base.membershipId())))
@@ -280,16 +281,14 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
     @Override
     public RealtimeEventHistoryAuthority.HeldPage readRetainedEventStagePage(ConnectorSession session, RealtimeEventHistoryAuthority.Selection selection, String after, int limit,
             ReadPlanningLimits limits) {
-        var held = retained(session, selection, limits);
+        var held = retained(session, selection, Optional.of(new RealtimeEventMergeClient.Cursor(after, limit)), limits);
         var base = selection.base();
         var row = held.head();
         var manifest = MetaRealtimeEventPublication.exact(row, row.getManifest(), base.manifestRelativePath());
         var transaction = member(row, row.getTransaction(), "_transactions/");
         List<ExactReceipt> data = row.hasMergedData() ? List.of(member(row, row.getMergedData(), "data/")) : List.of();
-        if (!after.isEmpty() && !after.equals(held.stage().stageSha256())) throw denied();
         var page = new RealtimeEventHistoryAuthority.Page(selection.commitFingerprint(), SourceRetentionIdentity.from(base), selection.source(),
-                selection.stream(), selection.checkpoint(), after.isEmpty() ? List.of(held.stage()) : List.of(),
-                "", transaction, data);
+                selection.stream(), selection.checkpoint(), held.stages(), held.next(), transaction, data);
         page.requireSelection(selection, after, limit, limits);
         return new HeldPage(base, manifest, page);
     }

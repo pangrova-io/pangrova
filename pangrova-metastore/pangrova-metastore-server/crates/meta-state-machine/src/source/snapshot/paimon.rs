@@ -169,6 +169,38 @@ impl SourceSnapshotContext<'_, '_> {
         Ok(())
     }
 
+    /// A read policy remains durable after a rename or retirement. Its claim
+    /// must date from this name's first occupation, never a subsequent binding.
+    pub(super) fn check_paimon_read_claim(
+        &mut self, at: u64, name: &TableIdentity, incarnation: &str, uuid: [u8; 16], digest: [u8; 32],
+    ) -> io::Result<()> {
+        let g = self.generation;
+        let schema = self.optional_record(paimon::schema_key(g, uuid).map_err(err)?)?
+            .ok_or_else(|| err("missing original Paimon read claim"))?;
+        let SourceRelativeValue::Source(SourceCell::Paimon(peer)) = schema.value else {
+            return Err(err("wrong Paimon read claim record"));
+        };
+        let PaimonCell::Schema(d, _, _) = *peer else {
+            return Err(err("missing claimed Paimon declaration"));
+        };
+        if d.uuid != uuid || d.schema_sha256 != digest || d.incarnation != incarnation
+            || d.table.tenant != name.tenant || d.table.catalog != name.catalog
+        {
+            return Err(err("Paimon read claim differs from the first occupant"));
+        }
+        if d.table == *name {
+            if at != schema.revision { return Err(err("Paimon claim postdates original CREATE")); }
+        } else {
+            let key = retirement::historical_name_key(g, uuid, name).map_err(err)?;
+            if at <= schema.revision || !matches!(self.paimon_peer(at, key)?.as_ref(),
+                PaimonCell::HistoricalName(original, n) if original == &d && n == name)
+            {
+                return Err(err("Paimon claim differs from its first rename"));
+            }
+        }
+        Ok(())
+    }
+
     fn check_active_paimon_name(&mut self, d: &PaimonDeclaration, created: u64) -> io::Result<()> {
         let g = self.generation;
         let reverse = retirement::current_name_key(g, d.uuid).map_err(err)?;

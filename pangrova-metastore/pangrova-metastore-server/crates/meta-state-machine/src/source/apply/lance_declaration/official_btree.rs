@@ -137,7 +137,7 @@ pub(super) fn original(
         quality: None,
         blob_audit: None,
         custody_counts: None,
-        sql_release: None,
+        name_revision: None, sql_release: None,
         protected_policy: None,
         positive_blob: None,
     }))

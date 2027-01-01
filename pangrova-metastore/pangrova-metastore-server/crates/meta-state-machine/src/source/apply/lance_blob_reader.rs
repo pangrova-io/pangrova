@@ -316,7 +316,7 @@ pub(in crate::source) fn read(
             || receipt.outcome!=SourceOutcome::LanceBlobReader((i.digest().map_err(err)?,who.pin)) || receipt.applied_revision<=pin.accepted_at
             || receipt.applied_revision>=retired {return Ok(None);}
         for entry in [Cell::Owner(pin.clone()),Cell::Version(pin)] {if s.source(entry.key(s.generation).map_err(err)?)?.is_some() || s.exhausted{return Ok(None);}}
-        return Ok(Some(lance::Observation{sql_release:Some([receipt.applied_revision,retired,terminal]),custody_counts:None,blob_audit:None,scalar:None,quality:None, protected_policy:None,
+        return Ok(Some(lance::Observation{name_revision: None, sql_release:Some([receipt.applied_revision,retired,terminal]),custody_counts:None,blob_audit:None,scalar:None,quality:None, protected_policy:None,
             positive_blob:None,data:Vec::new(),declaration,head:held,valid_through:cap}));
     }
     if let Some(name)=&who.logical_field {
@@ -341,7 +341,7 @@ pub(in crate::source) fn read(
         let Some(expiry)=authorize(s,&intent,route,now,provider)?.and_then(|a|a.expires_at)else{return Ok(None);};
         let Some((declaration,held,origin))=raw_source(s,&intent,now)? else{return Ok(None);};
         if held!=h || !lance::dataset_blob::unique_blob(&declaration.document,name) || s.exhausted{return Ok(None);}
-        return Ok(Some(lance::Observation{sql_release:None, custody_counts:None,blob_audit:None,scalar:None,quality:None, protected_policy:None,positive_blob:Some(origin),
+        return Ok(Some(lance::Observation{name_revision: None, sql_release:None, custody_counts:None,blob_audit:None,scalar:None,quality:None, protected_policy:None,positive_blob:Some(origin),
             data:Vec::new(),declaration,head:held,valid_through:cap.min(expiry)}));
     }
     if q.by_name()
@@ -443,7 +443,7 @@ pub(in crate::source) fn read(
         );
     }
     Ok(Some(lance::Observation {
-        sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy: None,
+        name_revision: None, sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy: None,
         positive_blob: Some(origin),
         data: Vec::new(),
         head: held,

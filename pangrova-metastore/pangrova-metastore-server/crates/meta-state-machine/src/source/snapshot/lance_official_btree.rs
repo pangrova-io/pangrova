@@ -290,21 +290,31 @@ impl SourceSnapshotContext<'_, '_> {
                 .ok_or_else(|| err("missing B-tree published source"))?;
             let key = lance::declaration_key(g, id).map_err(err)?;
             let (at, h) = match self.source(key)? {
-                SourceCell::LanceDeclaration(slot) if matches!(*slot, lance::Slot::RetiredPublished { .. }) => {
-                    let lance::Slot::RetiredPublished { published: at, head, .. } = *slot else {
+                SourceCell::LanceDeclaration(slot)
+                    if matches!(*slot, lance::Slot::RetiredPublished { .. }) =>
+                {
+                    let lance::Slot::RetiredPublished {
+                        published: at,
+                        head,
+                        ..
+                    } = *slot
+                    else {
                         return Err(err("wrong retired B-tree head"));
                     };
                     (at, *head)
                 }
-                _ => if let Some(bound) = self.current_binding(src)? {
-                    (bound.published, bound.head)
-                } else {
-                    let current = self.optional_record(source::source_head_key(g, src).map_err(err)?)?
-                        .ok_or_else(|| err("missing B-tree current head"))?;
-                    let SourceRelativeValue::Source(SourceCell::Head(h)) = current.value else {
-                        return Err(err("wrong B-tree parent type"));
-                    };
-                    (current.revision, h)
+                _ => {
+                    if let Some(bound) = self.current_binding(src)? {
+                        (bound.published, bound.head)
+                    } else {
+                        let current = self
+                            .optional_record(source::source_head_key(g, src).map_err(err)?)?
+                            .ok_or_else(|| err("missing B-tree current head"))?;
+                        let SourceRelativeValue::Source(SourceCell::Head(h)) = current.value else {
+                            return Err(err("wrong B-tree parent type"));
+                        };
+                        (current.revision, h)
+                    }
                 }
             };
             if h.source != expected.source
