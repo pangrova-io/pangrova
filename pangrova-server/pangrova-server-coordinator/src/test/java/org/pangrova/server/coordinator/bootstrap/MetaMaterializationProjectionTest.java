@@ -14,6 +14,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -106,13 +108,68 @@ class MetaMaterializationProjectionTest {
         }
     }
 
+    @Test
+    void groupedDefinitionUsesRealPlannerAndExposesDirectGroupingKeys() {
+        var parser = new AntlrSqlParser();
+        var query = (Query) parser.parse(
+                "SELECT region, COUNT(*) AS n, SUM(amount) AS total FROM lake.sales.orders GROUP BY region");
+        var grouped = MetaMaterializationProjection.grouped(query, groupedSchema(), groupedGrants());
+        assertEquals(List.of("region"), grouped.grouping());
+        assertEquals(List.of("region", "n", "total"), grouped.output());
+        assertEquals(List.of("VARCHAR", "BIGINT", "BIGINT"), grouped.types());
+    }
+
+    @Test
+    void groupedDefinitionRefusesInvalidGroupingProjectionAndDerivedSources() {
+        var parser = new AntlrSqlParser();
+        for (var sql : List.of(
+                "SELECT region AS r, COUNT(*) AS n FROM lake.sales.orders GROUP BY region",
+                "SELECT region, COUNT(*) FROM lake.sales.orders GROUP BY region",
+                "SELECT amount, COUNT(*) AS n FROM lake.sales.orders GROUP BY region",
+                "SELECT region, COUNT(*) AS n FROM lake.sales.orders GROUP BY region, amount",
+                "SELECT region, COUNT(*) AS n FROM lake.sales.orders GROUP BY rollup(region)",
+                "SELECT region, COUNT(*) AS n FROM lake.sales.orders GROUP BY region HAVING COUNT(*) > 1",
+                "SELECT DISTINCT region, COUNT(*) AS n FROM lake.sales.orders GROUP BY region",
+                "SELECT region, COUNT(*) AS n FROM lake.sales.orders GROUP BY region ORDER BY region",
+                "SELECT region, amount + 1 AS total FROM lake.sales.orders GROUP BY region",
+                "SELECT region, COUNT(*) AS n, SUM(amount) AS total FROM "
+                        + "(SELECT region, amount FROM lake.sales.orders) AS derived GROUP BY region",
+                "SELECT region, COUNT(*) AS n FROM lake.sales.orders GROUP BY city",
+                "SELECT region, COUNT(*) AS n, COUNT(*) AS n FROM lake.sales.orders GROUP BY region")) {
+            assertThrows(PangrovaException.class,
+                    () -> MetaMaterializationProjection.grouped((Query) parser.parse(sql),
+                            groupedSchema(), groupedGrants()), sql);
+        }
+        var masked = new IcebergInputReader.Column(3, "amount", true, Optional.of("mask"), Map.of());
+        assertThrows(AccessDeniedException.class, () -> MetaMaterializationProjection.grouped(
+                (Query) parser.parse("SELECT region, SUM(amount) AS total FROM lake.sales.orders GROUP BY region"),
+                groupedSchema(), List.of(groupedGrants().get(0), masked)));
+        var query = (Query) parser.parse(
+                "SELECT region, SUM(amount) AS total FROM lake.sales.orders GROUP BY region");
+        assertThat(MetaMaterializationProjection.grouped(query, groupedSchema(), groupedGrants()).grouping())
+                .containsExactly("region");
+    }
+
+    private static List<Column> groupedSchema() {
+        return List.of(column(2, "region", PangrovaType.VARCHAR), column(3, "amount", PangrovaType.BIGINT));
+    }
+
+    private static List<IcebergInputReader.Column> groupedGrants() {
+        return List.of(new IcebergInputReader.Column(2, "region", true, Optional.empty(), Map.of()),
+                new IcebergInputReader.Column(3, "amount", true, Optional.empty(), Map.of()));
+    }
+
     private static List<String> select(String projection, List<IcebergInputReader.Column> fields) {
         var query = (Query) new AntlrSqlParser().parse("SELECT " + projection + " FROM lake.sales.orders");
         return MetaMaterializationProjection.select(query, SCHEMA, fields);
     }
 
     private static Column column(int id, String name) {
-        return new Column(name, PangrovaType.BIGINT, OptionalInt.of(id));
+        return column(id, name, PangrovaType.BIGINT);
+    }
+
+    private static Column column(int id, String name, PangrovaType type) {
+        return new Column(name, type, OptionalInt.of(id));
     }
 
     private static IcebergInputReader.Column grant(int id, String name) {

@@ -479,13 +479,26 @@ replacement records keep their original bytes, and a keyed interval whose
 membership is absent, unsorted, non-canonical, bound to other endpoints or
 relabelled under the other grouped kind is rejected by Meta. The private
 interval planner derives the grouping field selection from the original
-grouped definition. Its preparation is signed before the three retained
-endpoints exist, so a keyed refresh also needs a grouped membership owner it
-can present at preparation time; without one it is refused with
-`MATERIALIZATION_CAPABILITY_UNAVAILABLE`, and a connector that cannot prove
-the exact membership of the two held endpoints is refused at the interval
-planner. An append-shaped interval can therefore never stand in for a keyed
-refresh.
+grouped definition. Grouped definition validation now runs through the real
+SQL planner and derives the output schema from the original query. Meta's
+retained original endpoint observation supplies the exact grouped membership
+at preparation time, and the connector independently re-proves it over the two
+held endpoints; a connector that cannot prove that membership is refused at
+the interval planner. The Coordinator also constructs the canonical keyed
+refresh query as the base-copy complement plus the grouped derived target with
+the exact membership predicate. SQL keyed/CDC refresh and grouped definition
+admission remain fail-closed with `MATERIALIZATION_CAPABILITY_UNAVAILABLE`
+until the protocol and connector owners can represent the grouped derived
+target:
+`MaterializationFullPlan` and `MaterializationTaskContract` reject the
+initial-generation aggregate plan, `MaterializationIntervalTaskContract.roles`
+requires the target branch to be a filtered direct read and
+`MaterializationAffectedKeyPredicate` rejects the aggregate extension functions
+the planner emits, the Worker keyed branch requires target source columns to
+equal the materialized output, and
+`ManagedIcebergDeclaration.prepareRefresh` only projects source columns into
+the candidate target schema. An append-shaped interval can therefore never
+stand in for a keyed refresh.
 
 V228 extends the original retained execution to single-source Iceberg
 `APPEND_ONLY`. Source TARGET

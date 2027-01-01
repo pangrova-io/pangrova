@@ -121,6 +121,17 @@ final class MetaMaterializationSession {
                 "Materialization declaration not found");
     }
 
+    private static PangrovaException groupedUnavailable() {
+        return new PangrovaException(PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
+                "Grouped materialization target requires protocol/connector derived-plan and output-schema support");
+    }
+
+    private void requireInstallableGrouped(Query query) {
+        if (!MetaMaterializationProjection.groupedShape(query)) return;
+        source(query);
+        throw groupedUnavailable();
+    }
+
     private static PangrovaException failure(IOException cause) {
         return new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
                 "Materialization operation could not be confirmed", cause);
@@ -325,7 +336,7 @@ final class MetaMaterializationSession {
 
     private org.pangrova.connector.api.metadata.table.QualifiedTableName sourceName(Query query) {
         if (query.from().size() != 1 || query.selectItems().isEmpty() || query.distinct() || !query.joins().isEmpty()
-                || !query.groupBy().isEmpty() || query.having().isPresent()
+                || query.having().isPresent()
                 || query.qualify().isPresent() || !query.windowDefinitions().isEmpty() || !query.orderBy().isEmpty()
                 || query.rerankBy().isPresent() || query.limit().isPresent() || query.offset().isPresent()) {
             throw unavailable();
@@ -347,7 +358,9 @@ final class MetaMaterializationSession {
             if(!(evidence.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context original)
                     ||!original.request.equals(request)||!original.pin.capture().logical().equals(table))throw denied();
             var schema=selected.binding().declaration().requireExactDeclaration().typedColumns();
-            var projection=MetaMaterializationProjection.select(query,schema,original.input.columns());
+            var projection=MetaMaterializationProjection.groupedShape(query)
+                    ?MetaMaterializationProjection.grouped(query,schema,original.input.columns()).output()
+                    :MetaMaterializationProjection.select(query,schema,original.input.columns());
             var source=Source.logical(request.logical(),original.pin.capture().catalogIncarnation(),original.pin.capture().incarnation());
             return new Input(source,original.pin.capture().generationRevision(),new MetaIcebergPlanningRead.Declaration(selected.binding(),original.metadata),projection,original.input);
         }
@@ -372,7 +385,9 @@ final class MetaMaterializationSession {
         var declaration = new MetaIcebergPlanningRead(config.projection(), config.secrets())
                 .declaration(table, catalog, access, input);
         var columns = declaration.selection().declaration().requireExactDeclaration().typedColumns();
-        var projection = MetaMaterializationProjection.select(query, columns, input.columns());
+        var projection = MetaMaterializationProjection.groupedShape(query)
+                ?MetaMaterializationProjection.grouped(query, columns, input.columns()).output()
+                :MetaMaterializationProjection.select(query, columns, input.columns());
         requireCurrent();
         var source = new Source(new Name(table.catalog(), table.schema(), table.table()), catalog.incarnationId(),
                 input.uuid());
@@ -421,6 +436,7 @@ final class MetaMaterializationSession {
         var definition = original(row);
         if (!definition.groups().equals(context.session().userIdentity().groups().stream().sorted().toList())
                 || !(new AntlrSqlParser().parse(definition.sql()) instanceof Query query)) throw denied();
+        requireInstallableGrouped(query);
         if(definition.mode()==RefreshMode.AUTO||definition.mode()==RefreshMode.INCREMENTAL){
             if(row.active().isPresent())prepareInterval(row,definition,query);
         }else if(definition.mode()!=null&&definition.mode()!=RefreshMode.FULL&&definition.mode()!=RefreshMode.SNAPSHOT){
@@ -499,10 +515,17 @@ final class MetaMaterializationSession {
             var plan=admitted.plan();
             if(plan.mode()!=mode)throw unavailable();
             if(keyed){
-                // The original SQL definition is still bounded to direct
-                // projection/where shapes. Keyed derived target query planning is
-                // not installed, so SQL keyed/CDC stays fail-closed even though
-                // the exact membership and role contract are qualified.
+                // Grouped membership, dual predicates and this SQL builder are
+                // qualified, but the current protocol/connector owners cannot
+                // represent a derived grouped target: MaterializationFullPlan
+                // rejects AggregateRel for the initial generation,
+                // MaterializationIntervalTaskContract.roles requires a direct
+                // filtered Read target, MaterializationAffectedKeyPredicate.functions
+                // rejects aggregate extension functions, the Worker keyed branch
+                // requires target source columns to equal the output, and
+                // ManagedIcebergDeclaration.prepareRefresh only projects source
+                // columns into the candidate target schema. Keep SQL keyed/CDC
+                // fail-closed until those owners accept the grouped derived target.
                 throw unavailable();
             }
             if(mode==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY){
@@ -596,6 +619,11 @@ final class MetaMaterializationSession {
                     +" WHERE "+intervalBaseComplement) instanceof Query unchanged))throw unavailable();
             return new SetQuery(List.of(unchanged,query));
         }
+        if(intervalRequest.mode()==org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
+                ||intervalRequest.mode()==org.pangrova.connector.api.enums.ChangeSetMode.CDC) {
+            if(intervalBaseComplement!=null)throw unavailable();
+            return MetaMaterializationKeyedQuery.refresh(intervalRequest.mode(),query,logical,intervalRequest.grouped());
+        }
         if(intervalBaseComplement!=null||intervalRequest.mode()!=org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY)throw unavailable();
         return new SetQuery(List.of(base,query));
     }
@@ -616,6 +644,7 @@ final class MetaMaterializationSession {
         config.projection().requireCurrent(scope.tenant(), List.of(target));
         var bound = MetaMaterializationProjection.bind(query, SessionTableNames.defaultCatalog(context.session()),
                 SessionTableNames.defaultSchema(context.session()));
+        requireInstallableGrouped(bound);
         var uuid = ByteBuffer.wrap(HexFormat.of().parseHex(Sha256Digests.sha256Hex(context.queryId())));
         var identity = new Identity(scope.tenant(), scope.principal(), name, target.incarnationId(), target.revision(),
                 new UUID(uuid.getLong(), uuid.getLong()), dynamic, List.of(sourceIdentity(bound)));
@@ -652,6 +681,7 @@ final class MetaMaterializationSession {
         // needs the independent reverse-edge/schedule replacement proof.
         var bound=MetaMaterializationProjection.bind(query,SessionTableNames.defaultCatalog(context.session()),
                 SessionTableNames.defaultSchema(context.session()));
+        requireInstallableGrouped(bound);
         if(!row.sources().equals(List.of(sourceIdentity(bound)))||!Duration.ofMillis(previous.lagMillis()).equals(lag))
             throw unavailable();
         var active=row.active().orElseThrow();
@@ -680,6 +710,7 @@ final class MetaMaterializationSession {
         var original=original(row);
         if(!original.groups().equals(context.session().userIdentity().groups().stream().sorted().toList())
                 ||!(new AntlrSqlParser().parse(original.sql()) instanceof Query query))throw denied();
+        requireInstallableGrouped(query);
         var active=row.active().orElseThrow();
         var retained=access.runtime().materializationAuthority().retained(scope,name,active.id(),deadline,access.workflow());
         if(!retained.incarnation().equals(row.incarnation())||!retained.generation().equals(active.id()))throw denied();
