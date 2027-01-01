@@ -444,8 +444,7 @@ impl ManagedPaimonSchemaRead {
         let original = &self.declaration;
         require_name(&original.table.schema)?;
         require_name(&original.table.table)?;
-        if self.raw_read && self.publication.is_none()
-            || self.reference_revision.sequence()?.is_none()
+        if self.reference_revision.sequence()?.is_none()
             || original.table.catalog != read.catalog
             || original.incarnation != read.catalog_incarnation
             || original.catalog_revision != read.catalog_revision
@@ -488,23 +487,56 @@ pub struct ManagedIcebergCatalogRead {
 
 impl ManagedIcebergCatalogRead {
     pub fn require_bounds(&self) -> Result<(), CodecError> {
+        self.validate_projection(None)
+    }
+
+    /// Only an exact foreground schema query can observe a proven empty Paimon table.
+    /// Retained versions, Dataset inputs and pinned readers always require a publication.
+    pub fn require_query_bounds(
+        &self,
+        tenant: &str,
+        query: &ManagedIcebergCatalogQuery,
+    ) -> Result<(), CodecError> {
+        self.validate_projection(Some((tenant, query)))
+    }
+
+    fn validate_projection(
+        &self,
+        selected: Option<(&str, &ManagedIcebergCatalogQuery)>,
+    ) -> Result<(), CodecError> {
         require_name(&self.catalog)?;
         require_name(&self.catalog_incarnation)?;
         revision(self.catalog_revision)?;
+        if let Some(origin) = &self.retained_original {
+            if !self.present
+                || self.visible_names.is_some()
+                || self.paimon_schema.is_some()
+                || !self.namespaces.is_empty()
+                || !self.tables.is_empty()
+                || origin.table.catalog != self.catalog
+                || origin.query.catalog_incarnation != self.catalog_incarnation
+                || origin.query.catalog_revision != self.catalog_revision
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            return origin.validate();
+        }
         if let Some(schema) = &self.paimon_schema {
             if !self.present
                 || self.visible_names.is_some()
                 || !self.namespaces.is_empty()
                 || !self.tables.is_empty()
             {
-        if let Some(origin) = &self.retained_original {
-            if !self.present || self.visible_names.is_some() || self.paimon_schema.is_some()
-                || !self.namespaces.is_empty() || !self.tables.is_empty()
-                || origin.table.catalog != self.catalog || origin.query.catalog_incarnation != self.catalog_incarnation
-                || origin.query.catalog_revision != self.catalog_revision { return Err(CodecError::Inconsistent); }
-            return origin.validate();
-        }
                 return Err(CodecError::Inconsistent);
+            }
+            if schema.raw_read && schema.publication.is_none() {
+                let name = &schema.declaration.table;
+                if !matches!(selected, Some((tenant, ManagedIcebergCatalogQuery::PaimonSchema {
+                    namespace, table, purpose: PaimonSchemaPurpose::Read,
+                })) if tenant == name.tenant && namespace == &name.schema && table == &name.table)
+                {
+                    return Err(CodecError::Inconsistent);
+                }
             }
             return schema.validate(self);
         }

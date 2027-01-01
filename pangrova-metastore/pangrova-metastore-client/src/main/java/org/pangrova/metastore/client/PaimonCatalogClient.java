@@ -220,7 +220,6 @@ public final class PaimonCatalogClient {
                     || published.get().reference().equals(reference))) {
                 throw invalid("Paimon publication must follow its original parent");
             }
-            if (readPolicy.isPresent() && published.isEmpty()) throw invalid("Restricted Paimon read requires its publication");
             digestBytes(fingerprint);
             digestBytes(declarationSha256);
             digestBytes(storageNamespaceSha256);
@@ -449,6 +448,12 @@ public final class PaimonCatalogClient {
         }
         if (row.getRawRead() != (purpose == SchemaPurpose.READ)) {
             throw invalid("Missing or unexpected Paimon row authorization");
+        }
+        // Only a current foreground cut may prove that the original schema is still unpublished.
+        // A pin or retained read must always identify a real publication, even with a full ACL.
+        if (row.getRawRead() && !row.hasPublication() && (snapshot != 0 || pin != null || qualityPin != null
+                || privateOwner != null || writer != null || creator != null)) {
+            throw invalid("Missing Paimon publication for retained or issued read");
         }
         java.util.Optional<ReadPolicy> readPolicy = readPolicy(row, purpose);
         if (row.hasPublication() && (purpose == SchemaPurpose.ALTER

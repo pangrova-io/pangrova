@@ -5,6 +5,7 @@ use meta_common::digest::sha256;
 use meta_protocol::{
     command::InstantValue,
     managed::format::ManagedNativeAuthority,
+    managed::iceberg::{ManagedIcebergCatalogQuery, ManagedIcebergCatalogRead},
     source::paimon::{Evolution, PaimonDeclaration},
     source::quality::{QualityScope, QualityTarget},
     storage::{PersistedLogId, PersistedMembership, PersistedStoredMembership},
@@ -88,6 +89,35 @@ fn set_acl(batch: &mut AtomicBatch, grant: &str, revision: u64) {
             )
             .unwrap();
     }
+}
+
+fn require_empty_foreground(schema: &ManagedPaimonSchemaRead) {
+    let mut view = ManagedIcebergCatalogRead {
+        catalog: schema.declaration.table.catalog.clone(),
+        catalog_incarnation: schema.declaration.incarnation.clone(),
+        catalog_revision: schema.declaration.catalog_revision,
+        present: true,
+        paimon_schema: Some(schema.clone()),
+        visible_names: None,
+        retained_original: None,
+        namespaces: vec![],
+        tables: vec![],
+    };
+    let query = |table: &str, purpose| ManagedIcebergCatalogQuery::PaimonSchema {
+        namespace: "raw".into(),
+        table: table.into(),
+        purpose,
+    };
+    let exact = query("events", PaimonSchemaPurpose::Read);
+    view.require_query_bounds("tenant", &exact).unwrap();
+    assert!(view.require_bounds().is_err());
+    assert!(view.require_query_bounds("other", &exact).is_err());
+    assert!(view.require_query_bounds("tenant", &query("other", PaimonSchemaPurpose::Read)).is_err());
+    for purpose in [Describe, Append, Alter, PaimonSchemaPurpose::Dataset(1)] {
+        assert!(view.require_query_bounds("tenant", &query("events", purpose)).is_err());
+    }
+    view.paimon_schema.as_mut().unwrap().declaration_sha256 = [0; 32];
+    assert!(view.require_query_bounds("tenant", &exact).is_err());
 }
 
 #[test]
@@ -202,6 +232,7 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
             assert_eq!(value.is_some(), matches);
             if let Some(empty) = value {
                 assert!(empty.raw_read && empty.publication.is_none());
+                require_empty_foreground(&empty);
                 assert_eq!(empty.reference_revision, append.reference_revision);
                 assert_eq!(empty.declaration.uuid, declaration.uuid);
             }
@@ -240,7 +271,8 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
         replace(&restricted);
         let checked = db.read_view().unwrap();
         let value = read(&checked, &catalog, PaimonSchemaPurpose::Read, 64).unwrap().unwrap();
-        assert!(value.raw_read);
+        assert!(value.raw_read && value.publication.is_none());
+        require_empty_foreground(&value);
         let policy = value.read_policy.as_ref().unwrap();
         assert_eq!(policy.row_filter.as_deref(), Some("id>0"));
         assert_eq!(policy.columns.len(), 2);

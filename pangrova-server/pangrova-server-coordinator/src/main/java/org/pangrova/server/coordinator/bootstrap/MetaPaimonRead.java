@@ -482,6 +482,9 @@ final class MetaPaimonRead {
             var cut = target.foreground();
             var row = cut.schema();
             if (row.published().isPresent()) return java.util.Optional.empty();
+            // The connector Initial value carries no row or column policy. Restricted SQL reads
+            // use the original MetaPaimonEmptyRead proof from select(), never this metadata SPI.
+            if (row.readPolicy().isPresent()) throw metadataDenied();
             var properties = new MetaPaimonTables(catalogs, projection, secrets, plugins).resolved(target);
             var descriptor = target.descriptor();
             var initial = PaimonSchema.installed(plugins, format -> {

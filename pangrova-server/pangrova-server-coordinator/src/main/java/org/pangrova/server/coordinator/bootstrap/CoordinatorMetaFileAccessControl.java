@@ -9,6 +9,7 @@ import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.mask.TableColumnMasks;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogMetadataReadAuthority;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -37,6 +38,11 @@ final class CoordinatorMetaFileAccessControl implements AccessControl, CatalogMe
     public void requireMetadataRead(UserIdentity user, String tenant, CatalogDescriptor catalog,
             String schema, String table, TableIdentity identity) {
         metadata().requireMetadataRead(user, tenant, catalog, schema, table, identity);
+    }
+
+    @Override
+    public Optional<List<String>> visibleSchemas(UserIdentity user, String tenant, CatalogDescriptor catalog) {
+        return metadata().visibleSchemas(user, tenant, catalog);
     }
 
     @Override

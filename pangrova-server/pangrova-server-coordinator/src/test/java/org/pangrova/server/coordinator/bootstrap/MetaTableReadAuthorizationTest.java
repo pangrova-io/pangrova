@@ -284,10 +284,14 @@ class MetaTableReadAuthorizationTest {
         PaimonCatalogClient.Schema schema() {
             var head = new PaimonPublicationReader.Head(parent, reference, snapshot, headRevision,
                     "11".repeat(32), requestDigest, "33".repeat(32), 1, 1, false);
+            return schema(Optional.of(head));
+        }
+
+        PaimonCatalogClient.Schema schema(Optional<PaimonPublicationReader.Head> head) {
             return new PaimonCatalogClient.Schema(sTenant, sActor, sCatalog, oIncarnation, sCatalogRev,
                     sSchema, sTable, sUuid, sRoot, "66".repeat(32), ByteString.copyFromUtf8("ns"), 0,
                     sFingerprint, sSha, schemaJson, "88".repeat(32), sAuth, reference, 5,
-                    Optional.of(head), Optional.of(policy));
+                    head, Optional.of(policy));
         }
 
         SelectedTableRead read() {
@@ -377,6 +381,24 @@ class MetaTableReadAuthorizationTest {
                 List.of(new PaimonCatalogClient.ReadColumn(0, "id", false, Optional.empty()),
                         new PaimonCatalogClient.ReadColumn(1, "email", true, Optional.empty())));
         assertThatThrownBy(p::validate).isInstanceOf(AuthorizationDeniedException.class);
+    }
+
+    @Test
+    void unpublishedPaimonPoliciesRetainTheExactColumnsWithoutBecomingPublishedReadGrants() {
+        var table = new Paimon();
+        var empty = table.schema(Optional.empty());
+        assertThat(empty.parentSnapshot()).isZero();
+        var policy = empty.readPolicy().orElseThrow();
+        var columns = MetaTableReadAuthorization.Policy.paimonColumns(policy, table.fields());
+        assertThat(policy.rowFilter()).contains("id > 0");
+        assertThat(columns.get("email").mask()).contains("NULL");
+        assertThat(columns.get("id").mask()).isEmpty();
+        assertThatThrownBy(() -> MetaTableReadAuthorization.Policy.paimonColumns(
+                policy, table.fields().subList(0, 1))).isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> MetaTableReadAuthorization.Policy.paimonRestricted(
+                table.read(), empty, table.fields())).isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> MetaPaimonRead.requireSameDeclaration(empty, empty))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
     }
 
     @Test

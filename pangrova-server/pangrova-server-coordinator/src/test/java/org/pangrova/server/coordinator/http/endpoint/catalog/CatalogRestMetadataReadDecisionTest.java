@@ -37,6 +37,9 @@ class CatalogRestMetadataReadDecisionTest {
             Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
     private static final CatalogDescriptor CATALOG = new CatalogDescriptor("lake", CatalogType.CONNECTOR,
             "iceberg", CatalogState.ACTIVE, Map.of("type", "hadoop"), "", java.util.Set.of("tenant-a"));
+    private static final CatalogDescriptor PAIMON = new CatalogDescriptor("lake", CatalogType.CONNECTOR,
+            "paimon", CatalogState.ACTIVE, Map.of("type", "meta", "warehouse", "s3://bucket/warehouse"),
+            "", java.util.Set.of("tenant-a"), "inc", 2);
     private static final TableIdentity IDENTITY = new TableIdentity("ICEBERG",
             UUID.randomUUID().toString(), "s3://bucket/orders", "fingerprint");
 
@@ -62,6 +65,10 @@ class CatalogRestMetadataReadDecisionTest {
         });
         var operation = operations("masked", "orders", "masked");
         String namespace = "lake\u001fraw";
+        assertThat(operation.listNamespaces(actor(), "lake")).containsExactly(List.of("lake", "raw"));
+        assertThat(operation.namespaceExists(actor(), namespace)).isTrue();
+        assertThat(operation.namespaceExists(actor(), "lake\u001fhidden")).isFalse();
+        assertThat(operation.getNamespace(actor(), namespace).properties()).isNull();
         assertThat(operation.listTables(actor(), namespace)).extracting(table -> table.name()).containsExactly("orders");
         var response = operation.loadTable(actor(), namespace, "orders");
         assertThat(response.metadata()).isNull();
@@ -142,10 +149,13 @@ class CatalogRestMetadataReadDecisionTest {
         }
         var metadata = (MetadataService) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[]{MetadataService.class}, (proxy, method, args) -> switch (method.getName()) {
-                    case "getCatalogDescriptor" -> Optional.of(CATALOG);
+                    case "getCatalogDescriptor" -> Optional.of(declarations.isPresent() ? PAIMON : CATALOG);
                     case "listDurableCatalogs" -> List.of("lake");
-                    case "listSchemas" -> List.of("raw");
-                    case "schemaProperties" -> Optional.of(Map.of("owner", "analytics"));
+                    case "listSchemas", "schemaProperties" -> {
+                        if (declarations.isPresent()) throw new AssertionError("Metadata cannot issue a data session");
+                        if ("listSchemas".equals(method.getName())) yield List.of("raw");
+                        yield Optional.of(Map.of("owner", "analytics"));
+                    }
                     case "listTables" -> tables.keySet().stream()
                             .map(name -> new SchemaTableName("raw", name)).toList();
                     case "resolveTable" -> {
@@ -169,6 +179,13 @@ class CatalogRestMetadataReadDecisionTest {
                 new Class<?>[]{AccessControl.class, CatalogMetadataReadAuthority.class},
                 (proxy, method, args) -> {
                     switch (method.getName()) {
+                        case "visibleSchemas" -> {
+                            if (declarations.isEmpty()) return Optional.empty();
+                            assertThat(args[0]).isSameAs(USER);
+                            assertThat(args[1]).isEqualTo("tenant-a");
+                            assertThat(args[2]).isSameAs(PAIMON);
+                            return Optional.of(List.of("raw"));
+                        }
                         case "declarations" -> {
                             assertThat(args[0]).isSameAs(USER);
                             assertThat(args[1]).isEqualTo("tenant-a");

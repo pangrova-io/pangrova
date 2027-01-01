@@ -158,6 +158,10 @@ public final class CatalogRestOperations {
         String catalog = levels.get(0);
         var descriptor = requireCatalogAccess(actor, catalog);
         accessControl.checkCanShowSchemas(actor.user(), catalog);
+        var schemas = visibleSchemas(actor, descriptor);
+        if (schemas.isPresent()) {
+            return schemas.get().stream().map(schema -> List.of(catalog, schema)).toList();
+        }
         requireCatalogMetadataRead(actor, descriptor);
         return metadataService.listSchemas(session(actor, catalog, null), catalog).stream()
                 .map(schema -> List.of(catalog, schema))
@@ -228,6 +232,10 @@ public final class CatalogRestOperations {
         }
         var descriptor = requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanAccessSchema(actor.user(), ref.catalog(), ref.schema());
+        var schemas = visibleSchemas(actor, descriptor);
+        if (schemas.isPresent()) {
+            return schemas.get().contains(ref.schema()) ? new GetNamespaceResponse(ref.levels(), null) : null;
+        }
         requireSchemaMetadataRead(actor, descriptor, ref.schema());
         try {
             return new GetNamespaceResponse(ref.levels(), schemaProperties(actor, ref.catalog(), ref.schema()));
@@ -488,6 +496,11 @@ public final class CatalogRestOperations {
             throw new IllegalArgumentException("Catalog tenant policy is fixed at creation and cannot be changed "
                     + "through namespace properties: " + catalog);
         }
+    }
+
+    private Optional<List<String>> visibleSchemas(Actor actor, CatalogDescriptor descriptor) {
+        if (metadataReads == null) return Optional.empty();
+        return metadataReads.visibleSchemas(actor.user(), actor.tenantId(), descriptor);
     }
 
     private Optional<Declarations> declarations(Actor actor, CatalogDescriptor descriptor, String schema) {

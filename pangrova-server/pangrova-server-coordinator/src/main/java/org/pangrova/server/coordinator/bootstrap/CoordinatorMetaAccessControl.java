@@ -4,6 +4,7 @@ import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.coordinator.query.statement.ShowDescribeExecutor;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metastore.client.SourceCatalogAclView.Check;
 import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
@@ -202,6 +203,19 @@ final class CoordinatorMetaAccessControl implements AccessControl, CatalogMetada
 
     private MetaPaimonRead paimon() {
         return catalogs.paimon().orElseThrow(() -> unsupported("Paimon metadata"));
+    }
+
+    @Override
+    public Optional<List<String>> visibleSchemas(UserIdentity user, String tenant, CatalogDescriptor catalog) {
+        if (!MetaCatalogDeploymentProjection.managedPaimon(catalog)) return Optional.empty();
+        var access = metadataAccess(user, tenant, catalog, null, null, null);
+        require(access.canShowSchemas(catalog.name()), "SHOW_SCHEMAS");
+        var snapshot = access.catalog(catalog.name()).orElseThrow(() -> unsupported("Paimon metadata"));
+        var names = ShowDescribeExecutor.schemaNames(access.visibleNames(snapshot, Optional.empty()),
+                schema -> access.canAccessSchema(catalog.name(), schema));
+        paimon().projection().requireCurrent(tenant, List.of(snapshot));
+        access.requireLive();
+        return Optional.of(names);
     }
 
     @Override

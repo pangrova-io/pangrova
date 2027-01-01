@@ -1254,7 +1254,7 @@ pub(crate) fn read(
     if selected.exhausted {
         return Ok(None);
     }
-    read.require_bounds().map_err(err)?;
+    read.require_query_bounds(tenant, query).map_err(err)?;
     Ok(Some(read))
 }
 

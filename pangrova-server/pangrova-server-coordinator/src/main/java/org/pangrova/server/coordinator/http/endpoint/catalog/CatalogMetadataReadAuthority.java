@@ -26,6 +26,9 @@ public interface CatalogMetadataReadAuthority {
     void requireMetadataRead(UserIdentity user, String tenant, CatalogDescriptor catalog,
             String schema, String table, TableIdentity identity);
 
+    /** Visible names for a Meta deployment whose namespaces have no connector properties. */
+    Optional<List<String>> visibleSchemas(UserIdentity user, String tenant, CatalogDescriptor catalog);
+
     /** A schema-scoped reader for formats whose data connector requires a live SQL owner. */
     Optional<Declarations> declarations(UserIdentity user, String tenant, CatalogDescriptor catalog, String schema);
 
