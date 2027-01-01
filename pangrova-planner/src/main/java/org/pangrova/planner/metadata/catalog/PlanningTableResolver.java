@@ -81,9 +81,16 @@ final class PlanningTableResolver {
         return result.map(observed -> {
             var selected = observed.binding();
             var declaration = selected.declaration().requireExactDeclaration();
+            var history = PlanningSnapshotSelectors.history(session);
+            boolean admitted = history.filter(base -> base.selection() == selected && selected == expected
+                    && observed.snapshotEvidence().orElse(null) == base.requireAdmission()
+                    && base.requireAdmission().name().equals(key)).isPresent();
+            if (history.isPresent() && !admitted) {
+                throw new SecurityException("Changed retained event history selection");
+            }
             if (!declaration.table().equals(new SchemaTableName(key.schema(), key.table()))
                     || selected.handle().incrementalRange().isPresent()
-                    || (selected.physicalOwner().isEmpty() && observed.emptyEvidence().isEmpty())
+                    || (selected.physicalOwner().isEmpty() && observed.emptyEvidence().isEmpty() && !admitted)
                     || requested.isPresent() && !requested.equals(selected.snapshotId())
                     || observed.emptyEvidence().isPresent() && (requested.isPresent() || expected != null)) {
                 throw new IllegalStateException("Selected source differs from the requested physical read");

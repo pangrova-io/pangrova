@@ -287,6 +287,13 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 : compileSelectedAuthorizedRelation(sql, session, selections, metadataOnlyDeployments);
     }
 
+    /** Read-only compilation for one authenticated retained event Dataset declaration. */
+    public org.pangrova.planner.analysis.AuthorizedRelation compileAuthorizedEventHistory(
+            String sql, QuerySession actor, org.pangrova.connector.api.metadata.table.QualifiedTableName name,
+            org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeHistoryBase base) {
+        return pipelineExecutor.compileEventHistory(sql, actor, name, base);
+    }
+
     /**
      * Compiles one export source with the exact retrieval intents frozen by the same planner.
      * Plain/exact sources carry no retrieval intent and remain unchanged.

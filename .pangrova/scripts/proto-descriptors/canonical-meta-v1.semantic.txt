@@ -6420,6 +6420,7 @@ file {
       value { name: "DROP_SCHEMA" number: 2 }
       value { name: "DROP_EMPTY_TABLE" number: 3 }
       value { name: "CREATE_TABLE" number: 4 }
+      value { name: "DESCRIBE_TABLE" number: 5 }
     }
   }
   message_type {
@@ -6431,11 +6432,17 @@ file {
     field { name: "applied" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
     field { name: "observed_at" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
     field { name: "observation_expires_at" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "description" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceNamespaceObservation.Description" json_name: "description" }
     nested_type {
       name: "Table"
       field { name: "uuid" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "uuid" }
       field { name: "declaration_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "declarationSha256" }
       field { name: "version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    }
+    nested_type {
+      name: "Description"
+      field { name: "columns_json" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "columnsJson" }
+      field { name: "columns_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "columnsSha256" }
     }
   }
   message_type {

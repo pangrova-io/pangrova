@@ -55,10 +55,11 @@ final class MetaQueryStateJournal extends MetaReadCheckpoints implements QuerySt
                 && cohort.stream().allMatch(i -> i.issuance().drainIdentity() != null
                         && !i.issuance().drainIdentity().remoteShuffle() && i.issuance().physicalWrite() != null
                         && "paimon".equals(i.issuance().physicalWrite().provider()));
-        if (cohort.size() != 1 && !remote && !paimon) {
-            throw new IllegalArgumentException("SQL TaskWindow requires one original output or a Shuffle cohort");
-        }
         var event = cohort.get(0);
+        boolean blob = !remote && !paimon && tasks.blob(event);
+        if (cohort.size() != 1 && !remote && !paimon && !blob) {
+            throw new IllegalArgumentException("Unsupported SQL task cohort");
+        }
         if (!coordinator.equals(event.context().coordinatorId())
                 || !incarnation.equals(event.issuance().ownerIncarnation())) {
             throw new IllegalStateException("SQL issuance requires the current Coordinator process");
@@ -69,7 +70,8 @@ final class MetaQueryStateJournal extends MetaReadCheckpoints implements QuerySt
                 if (!appendOriginalCohort(grant, cohort)) throw unbound();
                 return;
             }
-            if (paimon) tasks.reservePaimon(cohort, workers);
+            if (blob) tasks.reserveBlob(cohort, workers);
+            else if (paimon) tasks.reservePaimon(cohort, workers);
             else reserve(cohort);
         });
     }

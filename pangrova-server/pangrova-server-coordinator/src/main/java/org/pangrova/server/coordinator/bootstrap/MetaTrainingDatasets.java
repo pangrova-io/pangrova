@@ -319,7 +319,7 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
         return version(desired, document);
     }
 
-    private static Row transition(Row row, int index, Phase next) {
+    static Row transition(Row row, int index, Phase next) {
         var holds = new ArrayList<>(row.holds());
         holds.set(index, holds.get(index).at(next));
         return new Row(row.key(), row.principal(), row.expires(), row.document(), holds, row.intent(), row.control());
@@ -336,6 +336,9 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
             throw new IllegalStateException("Missing live Training Dataset intent");
         }
         checkIntent(document, row, intent);
+        if (org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector.fromDefinition(document.logical()).isPresent()) {
+            throw new SecurityException("Event history must acquire its original Meta hold");
+        }
         int index = document.holds().indexOf(hold);
         if (index < 0) throw new SecurityException("Foreign Training Dataset source");
         var phase = row.holds().get(index).phase();

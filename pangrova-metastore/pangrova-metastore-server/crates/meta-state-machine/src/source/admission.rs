@@ -1078,7 +1078,21 @@ pub fn prepare_original_task_selection(
             OriginalTaskSource::LanceGenesis(source.clone()),
         (2, Some(base), Some(_)) if base.exact_revision_scope_sha256 == source.exact_storage_scope_sha256
             && base.table_id == source.table_id && base.dataset_uri == source.dataset_uri
-            && base.table_generation == source.generation => OriginalTaskSource::Lance(source.clone()),
+            && base.table_generation == source.generation => {
+            use meta_protocol::source::task::retained;
+            match (&allocation.retained_media, &allocation.retained_file) {
+                (None, None) => OriginalTaskSource::Lance(source.clone()),
+                (Some(_), None) => {
+                    let Ok(media) = retained::Media::from_original(&head, original, &request.execution_id) else { no!() };
+                    OriginalTaskSource::LanceRetainedMedia(Box::new(media))
+                }
+                (None, Some(_)) => {
+                    let Ok(input) = retained::file_digest(&head, allocation, &request.execution_id) else { no!() };
+                    OriginalTaskSource::LanceRetainedFile { input, target: Box::new(source.clone()) }
+                }
+                _ => no!(),
+            }
+        }
         _ => no!(),
     };
     let Some((execution_route, _)) =
@@ -1248,7 +1262,9 @@ pub fn prepare_original_task_selection(
         base_version: head.version,
         base_schema_sha256: head.schema_sha256,
     };
-    if !selected.original_retained_task(&authority,&head,now)?{no!();}
+    if let Some(file) = allocation.retained_file.as_ref() {
+        if !super::apply::stage_import::retained::require_file(&mut selected, &authority, &head, now, Some(file))? { no!() }
+    } else if !selected.original_retained_task(&authority,&head,now)? { no!() }
     qualification
         .frame_provider
         .require_task_target(&authority, &request_role, &request_target)

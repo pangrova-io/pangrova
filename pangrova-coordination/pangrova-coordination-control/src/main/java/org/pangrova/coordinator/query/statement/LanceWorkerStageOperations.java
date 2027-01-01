@@ -4,8 +4,6 @@ import org.pangrova.connector.api.enums.ConnectorFormat;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.CompactionStageLocator;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
@@ -18,7 +16,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
-import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /** Coordinator-owned original Lance stage exchange. No Worker receives the catalog or publication authority. */
 @Internal
@@ -30,16 +28,16 @@ public final class LanceWorkerStageOperations implements AutoCloseable {
     private record Opened(LanceCompactionAuthority.Stage stage, int bytes) {}
 
     private final IssuedCompactionStages issued;
-    private final BiFunction<SourceCatalogDeployment, String, ManagedSourceCatalog> catalogs;
+    private final Function<CompactionStageRequest, LanceCompactionAuthority.Stage> stages;
     private final Cache<Key, Opened> open = Caffeine.newBuilder().maximumWeight(16L * 1024 * 1024)
             .weigher((Key key, Opened value) -> value.bytes()).expireAfterAccess(Duration.ofMinutes(1)).build();
     private final ReentrantReadWriteLock lifetime = new ReentrantReadWriteLock(true);
     private boolean closed;
 
     public LanceWorkerStageOperations(IssuedCompactionStages issued,
-            BiFunction<SourceCatalogDeployment, String, ManagedSourceCatalog> catalogs) {
+            Function<CompactionStageRequest, LanceCompactionAuthority.Stage> stages) {
         this.issued = Objects.requireNonNull(issued);
-        this.catalogs = Objects.requireNonNull(catalogs);
+        this.stages = Objects.requireNonNull(stages);
     }
 
     /** Revalidates the authenticated Worker and durable task issuance before any stage operation. */
@@ -71,18 +69,7 @@ public final class LanceWorkerStageOperations implements AutoCloseable {
     }
 
     private Opened stage(CompactionStageRequest original, int requestBytes) {
-        var catalog = catalogs.apply(original.deployment(), original.key().tenant());
-        if (!(catalog instanceof LanceCompactionAuthority.Provider provider)) {
-            throw new IllegalStateException("The original Lance stage catalog is not installed");
-        }
-        var authority = provider.lanceCompactionAuthority();
-        var plan = original.attempt().plan();
-        var source = LanceCompactionAuthority.usesOss(plan.table())
-                ? authority.reopenOriginalOssMaintenanceSource(new LanceCompactionAuthority.OssMaintenanceSource(
-                        original.key(), plan.table(), plan.source().token())).snapshot()
-                : catalog.snapshot(catalog.load(original.key()).orElseThrow());
-        var admission = new LanceCompactionAuthority.Admission(original.principal(), original.attempt().plan(), source);
-        var stage = Objects.requireNonNull(authority.openStage(admission, original));
+        var stage = Objects.requireNonNull(stages.apply(original));
         int bytes = Math.addExact(ENTRY_OVERHEAD_BYTES, Math.addExact(requestBytes, stage.source().accepted()
                 .getSerializedSize()));
         for (var receipt : stage.source().orderedReceipts()) {

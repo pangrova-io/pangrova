@@ -10,7 +10,7 @@ fn ledger(selected:&mut Selected<'_,'_>, id:&PageId)
         ->Result<Option<Box<meta_protocol::source::compaction::objects::Ledger>>,PlanError> {
     let key=first(id).objects_key(selected.generation,None).map_err(err)?;
     match selected.compaction_cell(key)? {
-        Some(Cell::Objects(row,_)) if row.phase != Phase::Iceberg => Ok(Some(row)),
+        Some(Cell::Objects(row,_)) if row.phase != Phase::Iceberg && !row.phase.lance() => Ok(Some(row)),
         Some(Cell::Objects(..)) => Ok(None),
         None if !selected.exhausted => {
             let run=selected.open_compaction(id)?.ok_or(PlanError::Denied)?;

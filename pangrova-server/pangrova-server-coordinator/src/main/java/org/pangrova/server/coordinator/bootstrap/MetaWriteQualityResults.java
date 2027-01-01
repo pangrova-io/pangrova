@@ -48,7 +48,7 @@ record MetaWriteQualityResults(WriteQualityRules.Original original, WriteQuality
     private record Body(String format, String execution, String statementSha256, String commitFingerprint,
             String sourceSha256, long ruleRevision, List<Row> measurements, byte[] rejectedWorkerReceipt) {}
 
-    WriteQualityRules.Proof evaluate(Issuer issuer, SqlSessionAdmission session, Supplier<List<TypedRow>> input,
+    WriteQualityRules.Proof evaluate(Issuer issuer, org.pangrova.query.api.session.StatementAuthorityBinding session, Supplier<List<TypedRow>> input,
             CoordinatorQualityQueryRunner.Manual runner, byte[] workerReceipt, boolean requireMeasuredAppend,
             java.util.function.Consumer<WriteQualityRules.Proof> rejected) throws IOException {
         var execution = original.owner().anchor().executionId();
@@ -61,7 +61,9 @@ record MetaWriteQualityResults(WriteQualityRules.Original original, WriteQuality
         int remaining = QualityMeasurementPayload.MAX_BYTES;
         for (var rule : rules) {
             var committed = ManualQualityMeasurement.execute(execution, rule.executionIdentity(), roster.revision(),
-                    List.of(rule), selected -> runner.forWrite(original.owner().anchor(), session, selected,
+                    List.of(rule), selected -> runner.forWrite(original.owner().anchor(), session,
+                            session instanceof MetaRetainedFileAdmission file ? file.foregroundProof()
+                                    : ((SqlSessionAdmission) session).foregroundProof().orElseThrow(), selected,
                             roster.revision(), request -> current.get(), original.commitFingerprint()));
             var bytes = committed.bytes();
             if (bytes.length > remaining) throw new IOException("Write quality measurements exceed byte budget");

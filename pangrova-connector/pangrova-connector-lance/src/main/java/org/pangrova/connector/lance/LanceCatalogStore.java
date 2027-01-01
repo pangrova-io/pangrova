@@ -17,6 +17,7 @@ import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
 
 import java.io.IOException;
 import java.util.List;
@@ -52,6 +53,25 @@ final class LanceCatalogStore {
         requireCatalog(catalog);
         requireSchema(schema);
         authority.dropSchema(tenant, schema);
+    }
+
+    List<String> listSchemas(String catalog, String tenant, ConnectorSession session) {
+        requireCatalog(catalog);
+        return authority instanceof ManagedSourceCatalog.SelectedNames selected
+                ? selected.selectedSchemaNames(session) : listSchemas(catalog, tenant);
+    }
+
+    boolean schemaExists(String catalog, String tenant, String schema, ConnectorSession session) {
+        requireCatalog(catalog);
+        requireSchema(schema);
+        return authority instanceof ManagedSourceCatalog.SelectedNames selected
+                ? selected.selectedSchemaNames(session).contains(schema) : schemaExists(catalog, tenant, schema);
+    }
+
+    List<SchemaTableName> list(String catalog, String tenant, Optional<String> schema, ConnectorSession session) {
+        requireCatalog(catalog);
+        return authority instanceof ManagedSourceCatalog.SelectedNames selected
+                ? selected.selectedTables(session, schema) : list(catalog, tenant, schema);
     }
 
     /** Reads every schema page without ever holding more than one bounded page per authority read. */
@@ -186,63 +206,27 @@ final class LanceCatalogStore {
 
     ManagedSourceCatalog retentionAuthority() { return authority; }
 
-    Optional<LanceTableHandle> findOriginalOssMaintenanceHead(String catalog, String tenant, SchemaTableName table,
-            String registeredTableId, String registeredLocation) {
+    /** Pre-run metadata never substitutes for the exact data closure reopened by the recorded planner. */
+    Optional<LanceTableHandle> compactionCandidate(org.pangrova.connector.api.session.ConnectorSession session,
+            String catalog, SchemaTableName table, String registeredTableId, String registeredLocation) {
         requireCatalog(catalog);
-        if (!(authority instanceof LanceCompactionAuthority.Provider provider)) return Optional.empty();
-        return provider.lanceCompactionAuthority().findOriginalOssMaintenanceHead(
-                new SourceTableKey(tenant, table), registeredTableId, registeredLocation)
-                .map(head -> decode(head.table()));
-    }
-
-    // A candidate only: the recorded owner independently rechecks the original run and source
-    // before it opens the official Native planner. This method grants no Worker or catalog access.
-    Optional<LanceTableHandle> ordinaryCompactionSource(LanceTableHandle selected) {
-        requireCatalog(selected.catalog());
-        if (!(authority instanceof LanceCompactionAuthority.Provider provider)
-                || !(authority instanceof AcceptedSourceClosure.Lookup exact)) {
-            return Optional.empty();
+        if (!(authority instanceof LanceCompactionAuthority.Candidates candidates)) return Optional.empty();
+        var key = new SourceTableKey(LanceSessionIdentity.tenant(session), table);
+        if (!session.getCatalog().equals(Optional.of(catalog)) || !session.getSchema().equals(Optional.of(table.schema()))) {
+            throw new SecurityException("Compaction selection differs from its bound catalog and schema");
         }
-        boolean oss = selected.datasetUri().startsWith("oss://");
-        var current = oss ? selected : load(selected.catalog(), selected.tenantId(), selected.table());
-        if (!selected.equals(current)) return Optional.empty();
-        var retained = oss ? reopenOrdinaryOssCompactionSource(provider, current) : null;
-        var snapshot = retained == null ? loadSnapshot(current) : decodeMaintenanceSnapshot(retained);
-        var reference = snapshot.reference();
-        if (!current.equals(snapshot.table()) || !authority.deployment().equals(reference.deployment())
-                || !current.tableId().equals(reference.tableId()) || !current.tenantId().equals(reference.tenant())
-                || !current.datasetUri().equals(reference.datasetUri()) || current.version() != reference.version()
-                || !java.security.MessageDigest.isEqual(current.schemaFence(), reference.schemaSha256())
-                || reference.exactRevisionScopeSha256().isEmpty() || !"V2".equals(reference.namingScheme())) {
-            return Optional.empty();
-        }
-        var sealed = retained == null ? exact.acceptedExactClosure(reference) : Optional.of(retained.closure());
-        return sealed.filter(closure ->
-                closure.profile() == AcceptedSourceClosure.Profile.LEGACY
-                        && SourceRetentionIdentity.from(reference).equals(closure.publication())
-                        && closure.dataObjects() > 0
-                        && closure.dataObjects() <= AcceptedSourceClosure.Lookup.MAX_SELECTED_MEMBERS)
-                .map(ignored -> snapshot.table());
-    }
-
-    Optional<LanceTableHandle> originalOssCompactionTarget(LanceTableHandle selected) {
-        requireCatalog(selected.catalog());
-        if (!(authority instanceof LanceCompactionAuthority.Provider provider)) return Optional.empty();
-        var verified = decodeMaintenanceSnapshot(reopenOrdinaryOssCompactionSource(provider, selected));
-        return selected.equals(verified.table()) && authority.deployment().equals(verified.reference().deployment())
-                ? Optional.of(verified.table()) : Optional.empty();
-    }
-
-    private static LanceCompactionAuthority.SealedOssMaintenanceSource reopenOrdinaryOssCompactionSource(
-            LanceCompactionAuthority.Provider provider, LanceTableHandle selected) {
-        return provider.lanceCompactionAuthority().reopenOriginalOssMaintenanceSource(
-                new LanceCompactionAuthority.OssMaintenanceSource(new SourceTableKey(selected.tenantId(),
-                        selected.table()), selected.tableIdentity().orElseThrow(),
-                        LanceReadSelection.version(selected).token()));
-    }
-
-    private static Snapshot decodeMaintenanceSnapshot(LanceCompactionAuthority.SealedOssMaintenanceSource source) {
-        return new Snapshot(decode(source.snapshot().table()), source.snapshot().reference());
+        return candidates.compactionCandidate(session, key, registeredTableId, registeredLocation)
+                .filter(value -> value.members() > 0 && value.members() <= AcceptedSourceClosure.Lookup.MAX_SELECTED_MEMBERS)
+                .map(value -> {
+                    var state = value.head();
+                    if (!state.key().equals(key) || !state.tableId().equals(registeredTableId)
+                            || !state.datasetUri().equals(registeredLocation)) {
+                        throw new SecurityException("Compaction candidate differs from the registered table");
+                    }
+                    var current = decode(state);
+                    requireCatalog(current.catalog());
+                    return current;
+                });
     }
 
     org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata.InvalidatedBtree invalidatedBtree(
@@ -253,6 +237,25 @@ final class LanceCatalogStore {
         }
         var selected = state(table);
         return indices.requireInvalidatedBtree(authority.snapshot(selected), name);
+    }
+
+    record HistorySnapshot(Snapshot snapshot,
+            org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.AdmittedBase admission) { }
+
+    HistorySnapshot historyBase(org.pangrova.connector.api.session.ConnectorSession session, SourceTableKey key,
+            org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RetainedEventDataset dataset) {
+        if (!(authority instanceof org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority events)) {
+            throw new IllegalStateException("No serving authority for the retained event Dataset");
+        }
+        var admission = events.historyBase(session, key, dataset);
+        var observed = admission.source();
+        var table = decode(observed.table());
+        if (!observed.table().key().equals(key) || !authority.deployment().equals(observed.reference().deployment())
+                || !LanceRealtimeTableDeclaration.initialized(table)
+                || !LanceRealtimeTableDeclaration.identifies(table, observed.reference())) {
+            throw new SecurityException("Event initialization differs from its signed Dataset source");
+        }
+        return new HistorySnapshot(new Snapshot(table, observed.reference()), admission);
     }
 
     Snapshot loadSnapshot(LanceTableHandle selector) {

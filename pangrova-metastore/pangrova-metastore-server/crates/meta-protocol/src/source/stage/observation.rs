@@ -323,7 +323,7 @@ pub fn verify_original_candidate_selection(
     a: &OriginalPublicationAllocation,
     head: &crate::source::publication::SourceHead,
     selected_catalog: &crate::source::catalog::CatalogDescriptor,
-    original_media: Option<&crate::source::task::retained::Media>,
+    original_input: Option<&crate::source::task::OriginalTaskSource>,
     issue: &OriginalStageIssue,
     initial: &VerifiedInitial,
     terminal: &OriginalStageTerminal,
@@ -336,18 +336,22 @@ pub fn verify_original_candidate_selection(
     if raw.is_empty() || raw.len() > 400 * 1024 {
         return Err(CodecError::Bounds);
     }
+    use crate::source::task::OriginalTaskSource;
     let v = LanceBlobCandidateSelection::decode(raw).map_err(|_| CodecError::NonCanonical)?;
     let raw_digest: Hash = Sha256::digest(raw).into();
     if v.encode_to_vec() != raw
         || raw_digest != observer.selection_sha256
         || v.closure_profile != 2
-        || match (original_media, v.retained_media.as_ref()) {
-            (None,None) => false,
-            (Some(expected),Some(actual)) => crate::source::task::retained::Media::from_selection(
-                head,actual,&a.execution_id).as_ref()!=Ok(expected),
+        || match (original_input, v.retained_media.as_ref(), v.retained_file.as_ref()) {
+            (Some(OriginalTaskSource::LanceRetainedMedia(expected)), Some(actual), None) =>
+                crate::source::task::retained::Media::from_selection(
+                    head, actual, &a.execution_id).as_ref() != Ok(expected.as_ref()),
+            (Some(OriginalTaskSource::LanceRetainedFile { input, target }), None, Some(actual)) =>
+                target.as_ref() != &head.source || actual.execution_id != a.execution_id
+                    || crate::source::task::retained::file_hash(actual) != *input,
+            (None | Some(OriginalTaskSource::Lance(_)), None, None) => false,
             _ => true,
         }
-        || v.retained_file.is_some()
         || v.segment_manifest.is_some()
         || v.retirement_response_sha256 != retirement.response_sha256
         || v.metadata_budget_bytes != issue.metadata_bytes

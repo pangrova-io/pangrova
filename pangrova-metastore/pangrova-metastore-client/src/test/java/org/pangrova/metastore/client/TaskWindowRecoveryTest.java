@@ -572,7 +572,19 @@ final class TaskWindowRecoveryTest {
                             + "000000000000000700000000000000000000000000000000")));
             assertEquals(planningBytes, planning.id());
             org.junit.jupiter.api.Assertions.assertNotEquals(planning.id(), new CompactionWindow(table, run, 7, 0, 0).id());
-            assertThrows(IllegalArgumentException.class, () -> new CompactionWindow(table, run, 7, 0, 1, true));
+            assertThrows(IllegalArgumentException.class,
+                    () -> new CompactionWindow(table, run, 7, 0, 1, CompactionWindow.Kind.PLANNING));
+            var producer = CompactionWindow.finalization(table, run, 7, 1);
+            var observer = CompactionWindow.finalization(table, run, 7, 2);
+            var producerTask = "lance-finalization-" + run + "-1-" + "a".repeat(32);
+            assertEquals(true, producer.matchesControl(producerTask));
+            assertEquals(false, observer.matchesControl(producerTask));
+            assertEquals(false, planning.matchesControl(producerTask));
+            assertEquals(false, producer.matchesControl("lance-recorded-planning-" + run));
+            assertThrows(IllegalArgumentException.class, () -> CompactionWindow.finalization(table, run, 7, 0));
+            assertThrows(IllegalArgumentException.class, () -> CompactionWindow.finalization(table, run, 7, 3));
+            assertEquals(4, java.util.Set.of(planning.id(), producer.id(), observer.id(),
+                    new CompactionWindow(table, run, 7, 0, 1).id()).size());
             assertThrows(IllegalArgumentException.class, () -> new CompactionWindow(table, run, 7, 3, 2));
             var encoded = ByteString.copyFromUtf8("table-compaction/v1\0").concat(ByteString.copyFrom(
                     java.util.HexFormat.of().parseHex("01".repeat(16) + "02".repeat(16)

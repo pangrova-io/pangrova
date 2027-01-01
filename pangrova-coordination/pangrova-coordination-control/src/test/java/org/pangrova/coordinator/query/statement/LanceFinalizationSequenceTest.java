@@ -9,7 +9,6 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
@@ -364,7 +363,7 @@ class LanceFinalizationSequenceTest {
         var readOnly = new LanceQualifiedFinalization(new LanceFinalizationPeerEnrollments(List.of(), () -> {
             throw new AssertionError("Original durable roles must not select or contact a live Worker");
         }), HttpClient.newHttpClient(), "test-auth", Clock.systemUTC(),
-                port(QueryStateJournal.class, (ignored, method, args) -> { throw new AssertionError(method); }),
+                port(LanceQualifiedFinalization.Journal.class, (ignored, method, args) -> { throw new AssertionError(method); }),
                 port(TaskDispatcher.class, (ignored, method, args) -> { throw new AssertionError(method); }),
                 Duration.ofSeconds(1), 1);
         var grants = new LanceQualifiedFinalization.Grants(original.producer().owner(),
@@ -534,6 +533,8 @@ class LanceFinalizationSequenceTest {
                 }
                 case "joinFinalization" -> {
                     var role = ((FinalizationDispatch) args[0]).lease().role();
+                    var drain = (LanceCompactionAuthority.FinalizationDrain) args[4];
+                    drain.requireOriginal(invocation(role), ((FinalizationDispatch) args[0]).lease());
                     events.add("join:" + role);
                     yield new FinalizationIssued(invocation(role), Optional.of(INTENT));
                 }
@@ -565,7 +566,6 @@ class LanceFinalizationSequenceTest {
                 var joined = new LanceCompactionFinalJoin(issued.invocationId(), REQUEST, assigned,
                         new LanceCompactionFinalJoin.PhysicalReads(10, 10, 1, 0, 0), outcome(role));
                 var reply = new LanceFinalizationSequence.AuthenticatedReply(peer.workerId(), peer.identity(), joined);
-                if (role != LanceFinalizationRole.OBSERVER) return reply;
                 var lease = binding.lease();
                 var ownerIdentity = lease.owner();
                 var locator = LanceCompactionFinalCommand.from(role, issued);
@@ -582,8 +582,8 @@ class LanceFinalizationSequenceTest {
                         .setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_CANCELLED)
                                 .setCode(LanceCompactionFinalCommand.JOINED_CODE)
                                 .setFailedComponent("lance-finalization")
-                                .setMessage("Original observer released")).build();
-                return reply.withObserverDrain(new LanceCompactionAuthority.FinalObserverDrain(seal, release));
+                                .setMessage("Original finalization owner released")).build();
+                return reply.withDrain(new LanceCompactionAuthority.FinalizationDrain(seal, release));
             });
         }
 

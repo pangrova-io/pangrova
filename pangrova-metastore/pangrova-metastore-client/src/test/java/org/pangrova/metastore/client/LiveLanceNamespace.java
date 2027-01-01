@@ -16,11 +16,13 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Independent signed DDL admissions against the same authoritative namespace revision. */
-record LiveLanceNamespace(LanceNamespaceClient client, Admission admission) {
+record LiveLanceNamespace(LanceNamespaceClient client, ManagedIcebergCatalogAuthorityClient names,
+        Admission admission) {
     private static final String CREATE = "CREATE SCHEMA lake.Exact";
     private static final String DROP = "DROP SCHEMA lake.Exact";
 
@@ -82,6 +84,26 @@ record LiveLanceNamespace(LanceNamespaceClient client, Admission admission) {
         }
     }
 
+    private void visible(Pending call, boolean live) {
+        var tenant = "tenant";
+        var principal = "lake-owner";
+        var end = call.deadline();
+        var budget = call.workflow();
+        var schemas = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.VisibleNamespaces.class,
+                names.visibleNamespaces(tenant, principal, "lake", "catalog-inc", 2, 1, end, budget));
+        assertEquals(live, schemas.names().contains("Exact"));
+        assertFalse(schemas.names().contains("exact"));
+        var empty = names.visibleTables(tenant, principal, "lake", "Exact", "catalog-inc", 2, 1, end, budget);
+        if (live) {
+            assertTrue(assertInstanceOf(ManagedIcebergCatalogAuthorityClient.VisibleTables.class, empty)
+                    .names().isEmpty());
+        } else {
+            assertInstanceOf(ManagedIcebergCatalogAuthorityClient.ReadUnavailable.class, empty);
+        }
+        assertInstanceOf(ManagedIcebergCatalogAuthorityClient.ReadUnavailable.class,
+                names.visibleNamespaces(tenant, "observer", "lake", "catalog-inc", 2, 1, end, budget));
+    }
+
     void verify() throws IOException {
         var first = admission.issue(CREATE, Purpose.CREATE_SCHEMA);
         var second = admission.issue(CREATE, Purpose.CREATE_SCHEMA);
@@ -89,6 +111,7 @@ record LiveLanceNamespace(LanceNamespaceClient client, Admission admission) {
         assertFalse(first.command().original().live());
         long created = compete(first, second);
         var remove = admission.issue(DROP, Purpose.DROP_SCHEMA);
+        visible(remove, true);
         assertTrue(remove.command().original().live());
         assertEquals(created, remove.command().original().generation());
         var owner = remove.command().owner();
@@ -105,10 +128,12 @@ record LiveLanceNamespace(LanceNamespaceClient client, Admission admission) {
         long removed = submit(remove);
         assertTrue(removed > created);
         var replacement = admission.issue(CREATE, Purpose.CREATE_SCHEMA);
+        visible(replacement, false);
         assertFalse(replacement.command().original().live());
         assertEquals(removed, replacement.command().original().generation());
         long recreated = submit(replacement);
         assertTrue(recreated > removed);
+        visible(replacement, true);
         assertEquals(Reason.CONFLICT, assertThrows(SourceMutation.Declined.class, () -> submit(delayed)).reason());
         assertEquals(removed, submit(remove));
         var fresh = select(client, replacement.command().owner(), "Exact", Purpose.DROP_SCHEMA,

@@ -1807,9 +1807,10 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException("Retained FILE INSERT requires its separate target and original owner");
             }
             config.requireAuthenticatedTenancy();
-            var result = security.authenticationManager().authenticate(authentication);
+            var authenticated = security.authenticationManager().authenticateForeground(authentication);
+            var result = authenticated.result();
             var identity = result.userIdentity();
-            if (!result.success() || identity == null
+            if (!result.success() || identity == null || authenticated.proof().isEmpty()
                     || identity.principal() == null || identity.principal().isBlank()) {
                 throw new AuthenticationRequiredException("Retained FILE requires an authenticated principal");
             }
@@ -1828,8 +1829,9 @@ public final class CoordinatorBootstrap {
                     java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var selected = new TrustedRetainedFileInsertSource(
                     source, version, membershipId, field, file, destinationColumn);
-            return query.submitRetainedStageFileInsert(
-                    queryId, sql, caller, target, limits, selected, nativeDatasetControl);
+            var proof = authenticated.proof().orElseThrow();
+            return query.submitRetainedStageFileInsert(queryId, sql, caller, target, limits, selected,
+                    nativeDatasetControl, queryOwnerEndpoint(getHttpPort()), proof);
         }
     }
 

@@ -113,6 +113,18 @@ final class CoordinatorMetaFileAccessControl implements AccessControl, CatalogMe
     }
 
     @Override
+    public void checkCanReferenceSource(UserIdentity user, String tenant, String catalog, String schema,
+            String table) {
+        delegate.checkCanReferenceSource(user, tenant, catalog, schema, table);
+    }
+
+    @Override
+    public void checkRetainedEventHistory(UserIdentity user, String tenant, String catalog, String schema,
+            String table, boolean merge) {
+        delegate.checkRetainedEventHistory(user, tenant, catalog, schema, table, merge);
+    }
+
+    @Override
     public void checkQualityRun(UserIdentity user, String tenant, String catalog, String schema,
             String table) {
         delegate.checkQualityRun(user, tenant, catalog, schema, table);

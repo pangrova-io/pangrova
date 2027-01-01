@@ -88,6 +88,8 @@ impl SourceSnapshotContext<'_, '_> {
             || row.applied >= revision
             || row.table_uuid != s.table_uuid().map_err(err)?
             || !plan.enrolled(&checkpoint)
+            || checkpoint.identity.subject.principal != q.principal
+            || checkpoint.identity.table != s.table
             || plan.version != 2
             || plan.stream != q.stream
             || plan.provider != q.source_provider

@@ -3,7 +3,7 @@
 //! never a coordinator/raw/member read. Physical relations are reselected at
 //! the dispatch's Raft cut, including the assertion behind an older snapshot.
 use super::*;
-use meta_protocol::{command::InstantValue,source::{lance::{self, protected_task,Slot},ordinary,query::OriginalQueryAdmission}};
+use meta_protocol::{command::InstantValue,source::{lance::{self, protected_task,Slot},query::OriginalQueryAdmission}};
 pub(in crate::source) fn select(s:&mut Selected<'_, '_>,t:&protected_task::Selection,
     owner:&published::DdlExecutionOwner,admitted:&OriginalQueryAdmission,principal:&str,acceptance:[u8;32],route:&MetaScopeRoute,now:InstantValue,
     crypto:&rustls::crypto::CryptoProvider)->io::Result<Option<Vec<u8>>>{
@@ -39,15 +39,10 @@ pub(in crate::source) fn select(s:&mut Selected<'_, '_>,t:&protected_task::Selec
         || s.source(physical.key(g).map_err(err)?)?!=Some(SourceCell::LanceDeclaration(Box::new(physical)))
     {return Ok(None);}
     let result=if t.mode==1 && head.ordinary.is_some() && head.accepted.is_none(){
-        let Some(SourceCell::LanceVersion(index))=s.source(ordinary::version_key(g,id,t.version).map_err(err)?)? else{return Ok(None);};
-        let Some(SourceCell::LancePublication(original))=s.source(ordinary::publication_key(g,&index.execution).map_err(err)?)? else{return Ok(None);};
-        let Some(link)=journal::write::committed(s,&index.execution)? else{return Ok(None);};let root=original.root().map_err(err)?;
-        if index.table!=id || index.version!=t.version || t.head_revision!=index.version+1 || original.source!=*src
-            || ordinary::Version::accepted(&original).map_err(err)?!=index || link.require_lance_pair(&original).is_err()
-            || original.original.query.expected_head_revision!=index.version || root.fingerprint!=t.fingerprint
-            || root.manifest.content_sha256!=t.manifest {return Ok(None);}
-        let hist=published::SourceHead{source:src.clone(),head_revision:t.head_revision,version:t.version,rows:original.original.rows,
-            schema_sha256:d.schema_sha256,ordinary:Some(Box::new(root.clone())),accepted:None};
+        let Some(hist)=super::lance_declaration::version::committed_data(s,&head,t.version)? else{return Ok(None);};
+        let Some(root)=hist.ordinary.as_ref() else{return Ok(None);};
+        if hist.source!=*src || hist.schema_sha256!=d.schema_sha256 || hist.head_revision!=t.head_revision
+            || root.fingerprint!=t.fingerprint || root.manifest.content_sha256!=t.manifest {return Ok(None);}
         let Some(files)=super::lance_ordinary_slot::accepted_members(s,&hist,None)? else{return Ok(None);};
         t.worker_input(&p,&root.manifest,&files)
     } else if t.mode==2 && head.version==t.version && head.head_revision==t.head_revision && head.ordinary.is_none() {

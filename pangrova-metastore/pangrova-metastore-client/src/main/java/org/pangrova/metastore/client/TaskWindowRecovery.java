@@ -153,13 +153,13 @@ public final class TaskWindowRecovery {
                 Instant.ofEpochMilli(request.getDeadlineEpochMs()), this::operation);
     }
 
-    /** Physical exit is a cancellation of the planner's one credit, never a staged write or a plan result. */
-    public Operation releaseLancePlanner(CompactionWindow group,
+    /** Physical exit only releases the exact planner, producer or observer credit. */
+    public Operation releaseLanceControl(CompactionWindow group,
             org.pangrova.protocol.v2.TaskAdmissionSealRequest seal, byte[] drain,
             ByteString operationId, Instant deadline) {
         var attempt = seal.getAttempt();
-        require(group.planning() && group.runId().toString().equals(attempt.getQueryOrJobId())
-                && ("lance-recorded-planning-" + group.runId()).equals(attempt.getTaskId()), "Foreign planner exit");
+        require(group.runId().toString().equals(attempt.getQueryOrJobId()) && group.matchesControl(attempt.getTaskId()),
+                "Foreign Lance control exit");
         var draft = TaskWindowMutationRequest.newBuilder().setRoute(route).setOwner(owner)
                 .setExecutionId(group.runId().toString()).setWindowId(group.id()).setWindowAttemptNumber(1)
                 .setOperationId(operationId).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));

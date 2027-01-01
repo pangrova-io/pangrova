@@ -115,4 +115,41 @@ class CompactionPageCodecTest {
         assertThatThrownBy(() -> foreign.decode(raw)).isInstanceOf(io.grpc.StatusRuntimeException.class);
         assertThatThrownBy(() -> owner.decode(raw)).isInstanceOf(io.grpc.StatusRuntimeException.class);
     }
+
+    @Test
+    void lanceStageBindsEveryVersionAndRejectsAReplayUnderAnotherFormat() {
+        var input = new CompactionObjectLedger.Input("one", "alice", "lake", "c1", "db", "docs",
+                4, 5, 10, 9, "08".repeat(32));
+        var parent = new CompactionObjectLedger(FIRST, Optional.empty(), input, "09".repeat(32), "0a".repeat(32),
+                "s3://bucket/docs.lance", CompactionObjectLedger.Phase.LANCE_ADMITTED, Optional.empty(), List.of());
+        var group = new CompactionObjectLedger.Group(1, ATTEMPT, "07".repeat(32));
+        var issued = parent.stage(0, group).begin();
+        var result = new CompactionObjectLedger.ObjectSlot(TABLE,
+                parent.root() + "/_pangrova/maintenance/" + ATTEMPT + ".rewrite", 52, "0c".repeat(32),
+                3, Optional.of("result"), 0);
+        var data = new CompactionObjectLedger.ObjectSlot(RUN, parent.root() + "/data/b.lance", 65,
+                "0d".repeat(32), 3, Optional.of("data"), 1);
+        var unresolved = new CompactionObjectLedger.ObjectSlot(RUN, data.uri(), data.bytes(), data.sha256(),
+                1, Optional.empty(), 1);
+        assertThatThrownBy(() -> issued.withSlots(List.of(result, unresolved)).sealLance())
+                .isInstanceOf(io.grpc.StatusRuntimeException.class);
+        var writing = issued.withSlots(List.of(result, data));
+        var sealed = writing.sealLance();
+        assertThat(sealed.proof()).contains(Sha256Digests.sha256Hex(encode(writing::write)));
+        var raw = ByteString.copyFrom(encode(out -> {
+            out.writeByte(6);
+            sealed.write(out);
+            out.writeLong(123);
+            out.writeInt(456000);
+        }));
+        assertThat(issued.decode(raw).ledger()).isEqualTo(sealed);
+        var foreign = new CompactionObjectLedger(FIRST, Optional.of(group), input, parent.fingerprint(),
+                parent.scope(), parent.root(), CompactionObjectLedger.Phase.WRITING, Optional.empty(), List.of());
+        assertThatThrownBy(() -> foreign.decode(raw)).isInstanceOf(io.grpc.StatusRuntimeException.class);
+        var changed = raw.toByteArray();
+        changed[changed.length - 13] ^= 1;
+        assertThatThrownBy(() -> issued.decode(ByteString.copyFrom(changed)))
+                .isInstanceOf(io.grpc.StatusRuntimeException.class);
+    }
+
 }

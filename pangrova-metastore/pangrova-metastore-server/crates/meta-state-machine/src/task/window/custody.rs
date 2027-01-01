@@ -236,7 +236,15 @@ pub(super) fn finish(
                     winning_attempt_number: None,
                     coverage: TaskWindowCoverage::EMPTY,
                     output_manifest: None,
-                    report_sha256: [0; 32],
+                    // The finalization record must join this exact physical exit before
+                    // an observer can run. This remains a cancellation, never a success.
+                    report_sha256: if attempt.dispatch.is_some()
+                        && meta_protocol::source::compaction::PageId::is_finalization(&root.identity)
+                    {
+                        drain_proof_sha256.ok_or_else(|| err("missing finalization drain digest"))?
+                    } else {
+                        [0; 32]
+                    },
                     native_fragment_sha256: None,
                 });
             }

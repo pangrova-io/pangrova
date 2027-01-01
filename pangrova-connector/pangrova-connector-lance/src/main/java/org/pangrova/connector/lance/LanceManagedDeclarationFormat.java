@@ -73,6 +73,9 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
     @Override
     public org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeMergeTarget realtimeSuccessor(
             String catalog, SourceTableState declaration, AcceptedSourceSnapshot base, long rows) {
+        if (!declaration.key().tenant().equals(base.tenant()) || !catalog.equals(base.deployment().catalog())) {
+            throw new SecurityException("Event merge requires the original tenant and deployment");
+        }
         var current = LanceCatalogStore.decode(project(catalog, declaration, 2, 0));
         return LanceMetadata.realtimeSuccessor(new LanceCatalogStore.Snapshot(current, base), base, rows);
     }
@@ -105,6 +108,28 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
                 org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT,java.util.OptionalLong.of(table.version()),
                 "lance-v1:"+snapshot.membershipId()+":"+java.util.HexFormat.of().formatHex(snapshot.manifestSha256()),
                 Optional.empty(),Optional.of(LanceReadSelection.version(table)),Optional.empty());
+    }
+
+    @Override
+    public org.pangrova.connector.api.metadata.table.ConnectorReadSelection originalFileSelection(
+            String catalog, SourceTableState head, AcceptedSourceSnapshot snapshot, String field) {
+        var table = LanceCatalogStore.decode(head);
+        if (!catalog.equals(table.catalog()) || !catalog.equals(snapshot.deployment().catalog())
+                || !head.key().tenant().equals(snapshot.tenant()) || !head.datasetUri().equals(snapshot.datasetUri())
+                || !head.tableId().equals(snapshot.tableId()) || head.generation() != snapshot.generation()
+                || head.version() != snapshot.version() || head.rows() <= 0
+                || !java.util.Arrays.equals(head.schemaSha256(), snapshot.schemaSha256())
+                || snapshot.exactRevisionScopeSha256().isEmpty() || !head.datasetUri().startsWith("s3://")
+                || !"V2".equals(snapshot.namingScheme())) {
+            throw new SecurityException("Changed original FILE declaration");
+        }
+        var selected = LanceReadSelection.capture(new LanceSnapshotResolver.Selection(table, Optional.of(snapshot)));
+        if (selected.declaration().metadata().fileColumns().stream().noneMatch(column ->
+                column.columnName().equals(field)
+                        && column.storage() == org.pangrova.connector.api.enums.FileColumnStorageMode.MANAGED)) {
+            throw new SecurityException("Expected the selected managed FILE column");
+        }
+        return selected;
     }
 
     @Override

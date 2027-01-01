@@ -95,6 +95,8 @@ public final class OriginalRetainedFile {
     public AcceptedSourceSnapshot snapshot() { return snapshot; }
     public ExactObjectRevision revision() { return revision; }
     public String executionId() { return wire.getExecutionId(); }
+    /** Bind the full selected witness to the task owner without exporting the signed locator. */
+    public String inputSha256() { return Sha256Digests.sha256Hex(wire.toByteArray()); }
     public String holdId() { return wire.getSourceHoldId(); }
     public String column() { return wire.getSourceColumn(); }
     public String destination() { return wire.getDestinationColumn(); }

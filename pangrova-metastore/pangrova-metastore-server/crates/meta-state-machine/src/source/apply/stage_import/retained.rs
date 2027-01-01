@@ -54,6 +54,22 @@ pub(super) fn select(
     {
         return Ok(None);
     }
+    let Some((pin, root, changed)) = resolve_pin(s, q, &admission.owner.principal, acceptance, now)?
+    else { return Ok(None) };
+    Ok(Some(Held {
+        expiry,
+        control_epoch: work.execution_route.authority_epoch,
+        anchor_expiry: work.anchor.anchor.expires_at,
+        pin, root, changed,
+    }))
+}
+
+fn resolve_pin(
+    s: &mut Selected<'_, '_>, q: &Selection, principal: &str,
+    acceptance: [u8; 32], now: InstantValue,
+) -> io::Result<Option<(Pin, Root, bool)>> {
+    let id = &q.owner.execution_id;
+    let t = &q.source.table;
     let Some(AclCell::AuthorizationRevision(policy)) = s.acl(AclIdentity::AuthorizationRevision)?
     else {
         return Ok(None);
@@ -63,7 +79,7 @@ pub(super) fn select(
     if !super::super::lance_blob_reader::untransformed(
         s,
         t,
-        &admission.owner.principal,
+        principal,
         uuid,
         &q.source.deployment_incarnation,
         false,
@@ -180,14 +196,59 @@ pub(super) fn select(
         }
         _ => return Ok(None),
     };
-    Ok((!s.exhausted).then_some(Held {
-        expiry,
-        control_epoch: work.execution_route.authority_epoch,
-        anchor_expiry: work.anchor.anchor.expires_at,
-        pin,
-        root,
-        changed,
-    }))
+    Ok((!s.exhausted).then_some((pin, root, changed)))
+}
+
+/// Registration verifies the canonical FILE witness against the selected native
+/// publication. Every subsequent task transition reopens that same durable pin.
+pub(in crate::source) fn require_file(
+    s: &mut Selected<'_, '_>,
+    task: &meta_protocol::source::task::OriginalTaskOwner,
+    head: &published::SourceHead,
+    now: InstantValue,
+    actual: Option<&meta_capability::original_v2::pangrova::protocol::v2::OriginalArrowRetainedFileInput>,
+) -> io::Result<bool> {
+    use meta_protocol::source::{query::QueryOrigin, task::OriginalTaskSource};
+    let OriginalTaskSource::LanceRetainedFile { input, target } = &task.source else { return Ok(false) };
+    let id = &task.execution;
+    let Some(SourceCell::StageExact(cell)) = s.source(x::pin(s.generation, id).map_err(err)?)?
+    else { return Ok(false) };
+    let x::Cell::Pin(pin) = *cell else { return Ok(false) };
+    let q = &pin.selection;
+    let owner = &q.owner;
+    if pin.read.is_some() || owner.execution_id != *id || owner.owner_id != task.owner
+        || owner.owner_incarnation != task.owner_incarnation || owner.fence != task.fence
+        || owner.coordinator_certificate_sha256 != task.coordinator_certificate_sha256
+        || owner.coordinator_enrollment_revision != task.coordinator_enrollment_revision
+        || target.as_ref() != &head.source || task.require_head(head).is_err()
+        || q.source.table.tenant != target.table.tenant || q.source.table == target.table
+        || q.source.table_id == target.table_id || q.source.dataset_uri == target.dataset_uri
+        || !q.source.dataset_uri.starts_with("s3://") || !target.dataset_uri.starts_with("s3://")
+        || !s.positive_sql_blob(head, now)?
+    { return Ok(false); }
+    let Some(admission) = s.admission(id.as_bytes())? else { return Ok(false) };
+    if !matches!(admission.origin, QueryOrigin::Ordinary | QueryOrigin::Session { .. }) || admission.expires_at <= now
+        || admission.owner.principal != task.principal || admission.owner.tenant != target.table.tenant
+        || admission.commitment().map_err(err)? != task.query_admission_sha256
+        || journal::accepted_foreground_original(s, id, &admission)? != Some((owner.clone(), pin.acceptance))
+    { return Ok(false); }
+    let Some((current, root, false)) = resolve_pin(s, q, &task.principal, pin.acceptance, now)?
+    else { return Ok(false) };
+    if current != *pin || root.winner.target.provider != 1 { return Ok(false); }
+    let Some(file) = actual else { return Ok(!s.exhausted) };
+    let target_key = lance::declaration_key(s.generation, target.table_uuid().map_err(err)?).map_err(err)?;
+    let Some(SourceCell::LanceDeclaration(cell)) = s.source(target_key)? else { return Ok(false) };
+    let lance::Slot::Document(declaration) = *cell else { return Ok(false) };
+    if declaration.source != head.source || declaration.schema_sha256 != head.schema_sha256
+        || !lance::dataset_blob::unique_blob(&declaration.document, &file.destination_column) {
+        return Ok(false);
+    }
+    use meta_protocol::source::catalog::{catalog_current_key, CatalogCell};
+    let key = catalog_current_key(s.generation, &q.source.table.catalog).map_err(err)?;
+    let Some(CatalogCell::Current(catalog)) = s.catalog(key)? else { return Ok(false) };
+    Ok(!s.exhausted && meta_protocol::source::task::retained::matches_file(
+        file, input, q, &root, &catalog.configuration_fingerprint_sha256,
+    ))
 }
 
 impl Transition<'_> {

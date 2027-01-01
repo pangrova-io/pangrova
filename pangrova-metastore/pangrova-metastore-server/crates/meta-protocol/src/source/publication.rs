@@ -103,7 +103,7 @@ impl SourceIdentity {
         v.append(&mut Vec::new())?;
         Ok(v)
     }
-    pub(crate) fn provider(&self) -> ObjectProvider {
+    pub fn provider(&self) -> ObjectProvider {
         if self.dataset_uri.starts_with("s3://") {
             ObjectProvider::S3
         } else {

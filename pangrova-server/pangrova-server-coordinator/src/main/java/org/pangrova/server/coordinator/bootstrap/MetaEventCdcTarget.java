@@ -86,12 +86,7 @@ record MetaEventCdcTarget(Head head, ConnectorCatalogHandle handle, PluginConnec
         var row = read(access, descriptor, table);
         var id = row.getTableUuid().asReadOnlyByteBuffer();
         var stable = new UUID(id.getLong(), id.getLong());
-        String membership = HEX.formatHex(row.getMembership().toByteArray());
-        var base = new AcceptedSourceSnapshot(descriptor.sourceDeclaration().deployment(), scope.tenant(),
-                row.getTableId(), row.getGeneration(), row.getUri(), row.hasMergedData() ? 3 : 2,
-                "_pangrova/prepared/" + membership + ".manifest", row.getManifest().getSha256().toByteArray(),
-                row.getSchemaSha256().toByteArray(), row.getManifest().getSizeBytes(), "V2", membership,
-                descriptor.revision(), HEX.formatHex(row.getScopeSha256().toByteArray()));
+        var base = MetaRealtimeEventPublication.accepted(descriptor, scope.tenant(), row);
         var head = new Head(table, stable, base, row, scope, deployment);
         var session = StreamConnectorSession.sessionFor(stream);
         return deployment.openConnector(access, descriptor, (handle, factory) -> {

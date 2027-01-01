@@ -94,7 +94,9 @@ final class MetaNativeDatasetAuthorities {
                     authority.orElseThrow(() -> new CatalogBackendException("Missing Paimon catalog authority")));
             return new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority(), host);
         }
-        return new MetaEventSourceCatalog(descriptor, eligible, lanceFiles(descriptor), runtime, mergeDispatches, plugins);
+        return new MetaEventSourceCatalog(descriptor, eligible, lanceFiles(descriptor), runtime, mergeDispatches,
+                plugins, new MetaLanceServingNames(descriptor, projection, authority,
+                        id -> iceberg.get().states().apply(id)));
     }
 
     StageFileSnapshotAuthority stageFiles(SourceCatalogDeployment deployment) {
@@ -139,6 +141,13 @@ final class MetaNativeDatasetAuthorities {
         projection.requireCurrent(tenant, List.of(selected));
         access.requireLive();
         return row;
+    }
+
+    org.pangrova.protocol.catalog.LanceCompactionAuthority.Stage openLanceStage(
+            org.pangrova.protocol.catalog.CompactionStageRequest request, MetaCompactionStages stages,
+            org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess inventory) {
+        var catalog = projection.requireLancePublication(request.deployment(), request.key().tenant());
+        return maintenance(catalog, inventory, stages).openStage(request);
     }
 
     MetaLanceMaintenanceSource maintenance(CatalogDescriptor descriptor,

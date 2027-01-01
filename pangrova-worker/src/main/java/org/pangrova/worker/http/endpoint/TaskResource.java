@@ -349,10 +349,7 @@ public final class TaskResource implements Closeable {
             return rejectSubmit(status, fenceError.getMessage());
         }
         if (e instanceof org.pangrova.worker.exception.TaskAdmissionAuthorityException authorityError) {
-            int status = authorityError.reason()
-                            == org.pangrova.worker.enums.TaskAdmissionAuthorityReason.DENIED
-                    ? Response.Status.CONFLICT.getStatusCode()
-                    : Response.Status.SERVICE_UNAVAILABLE.getStatusCode();
+            int status = authorityStatus(authorityError).getStatusCode();
             LOG.warn(
                     "event=task_submit_authority_rejected queryId={} reason={} error={}",
                     queryId,
@@ -428,6 +425,8 @@ public final class TaskResource implements Closeable {
         } catch (com.google.protobuf.InvalidProtocolBufferException
                 | IllegalArgumentException failure) {
             return sealError(Response.Status.BAD_REQUEST, failure);
+        } catch (org.pangrova.worker.exception.TaskAdmissionAuthorityException failure) {
+            return sealError(authorityStatus(failure), failure);
         } catch (org.pangrova.worker.exception.TaskAdmissionException failure) {
             return sealError(
                     failure.reason()
@@ -444,6 +443,14 @@ public final class TaskResource implements Closeable {
             LOG.error("event=task_admission_seal_failed taskId={}", taskId, failure);
             return sealError(Response.Status.INTERNAL_SERVER_ERROR, failure);
         }
+    }
+
+    private static Response.Status authorityStatus(
+            org.pangrova.worker.exception.TaskAdmissionAuthorityException failure) {
+        return switch (failure.reason()) {
+            case DENIED -> Response.Status.CONFLICT;
+            case UNAVAILABLE -> Response.Status.SERVICE_UNAVAILABLE;
+        };
     }
 
     private static Response sealError(Response.Status status, Exception failure) {

@@ -4,6 +4,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.session.StatementAuthorityBinding;
 import org.pangrova.types.value.TypedRow;
@@ -91,6 +92,12 @@ public class NativeWriteCommitTracker {
 
     public WriteReservation reserveWriteContext(String queryId, Optional<SqlSessionAdmission> session,
             Optional<StatementAuthorityBinding> maintenance, ManagedInsertAuthority.Approval approval) {
+        return reserveWriteContext(queryId, session, maintenance, Optional.empty(), approval);
+    }
+
+    public WriteReservation reserveWriteContext(String queryId, Optional<SqlSessionAdmission> session,
+            Optional<StatementAuthorityBinding> maintenance, Optional<QuerySession.RetainedFileAuthority> file,
+            ManagedInsertAuthority.Approval approval) {
         checkNotNull(queryId, "queryId must not be null");
         var candidate = new ReservationEntry();
         if (session.isPresent() && !queryId.equals(session.orElseThrow().queryId())) {
@@ -102,8 +109,14 @@ public class NativeWriteCommitTracker {
                 || maintenance.isEmpty() && approval != null && approval.maintenanceStatementAuthority().isPresent()) {
             throw new SecurityException("Write reservation lost its original scheduled materialization");
         }
+        if (file.isPresent() && (session.isPresent() || maintenance.isPresent()
+                || !queryId.equals(file.orElseThrow().queryId())
+                || !(approval instanceof ManagedInsertAuthority.BlobExtentApproval))
+                || approval != null && approval.retainedFileAuthority().orElse(null) != file.orElse(null)) {
+            throw new SecurityException("Write reservation lost its original FILE input");
+        }
         if (inserts.isPresent() != (approval != null)
-                || approval != null && (session.isEmpty() && maintenance.isEmpty()) != (approval instanceof ManagedInsertAuthority.StageApproval)
+                || approval != null && (session.isEmpty() && maintenance.isEmpty() && file.isEmpty()) != (approval instanceof ManagedInsertAuthority.StageApproval)
                 || approval instanceof ManagedInsertAuthority.StageApproval stage
                         && !queryId.equals(stage.permit().childExecutionId())) {
             throw new SecurityException("Write reservation does not match its original authority");
@@ -111,9 +124,11 @@ public class NativeWriteCommitTracker {
         candidate.approval = approval;
         candidate.admission = session;
         candidate.maintenance = maintenance;
+        candidate.file = file;
         var existing = reservations.putIfAbsent(queryId, candidate);
         if (existing != null && (existing.admission.orElse(null) != session.orElse(null)
                 || existing.maintenance.orElse(null) != maintenance.orElse(null)
+                || existing.file.orElse(null) != file.orElse(null)
                 || !java.util.Objects.equals(existing.approval, approval))) {
             throw new SecurityException("Write allocation has a different original admission");
         }
@@ -311,6 +326,7 @@ public class NativeWriteCommitTracker {
             throw new SecurityException("Write reservation changed before original statement selection");
         }
         return entry.admission.<StatementAuthorityBinding>map(value -> value).or(() -> entry.maintenance)
+                .or(() -> entry.file)
                 .orElseThrow(() -> new SecurityException("Managed write has no original statement authority"));
     }
 
@@ -318,6 +334,7 @@ public class NativeWriteCommitTracker {
         ManagedInsertAuthority.Approval approval;
         Optional<SqlSessionAdmission> admission = Optional.empty();
         Optional<StatementAuthorityBinding> maintenance = Optional.empty();
+        Optional<QuerySession.RetainedFileAuthority> file = Optional.empty();
         final CompletableFuture<WriteCommitState> result = new CompletableFuture<>();
         final long createdAtMs = System.currentTimeMillis();
         volatile boolean allocationStarted;

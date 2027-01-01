@@ -100,11 +100,11 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     }
     @Override public List<String> listSchemaNames(ConnectorSession session) {
         String tenant = LanceSessionIdentity.tenant(session);
-        return store.get().listSchemas(catalog, tenant);
+        return store.get().listSchemas(catalog, tenant, session);
     }
     @Override public boolean hasExactSchemaName(ConnectorSession session, String schemaName) {
         String tenant = LanceSessionIdentity.tenant(session);
-        return schemaName != null && !schemaName.isBlank() && store.get().schemaExists(catalog, tenant, schemaName);
+        return schemaName != null && !schemaName.isBlank() && store.get().schemaExists(catalog, tenant, schemaName, session);
     }
     /**
      * Creates one managed Lance schema with no properties.
@@ -138,14 +138,14 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     @Override public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
         String tenant = LanceSessionIdentity.tenant(session);
         LanceCatalogStore.requireSchema(schemaName);
-        if (!store.get().schemaExists(catalog, tenant, schemaName)) {
+        if (!store.get().schemaExists(catalog, tenant, schemaName, session)) {
             throw new SchemaNotFoundException(schemaName);
         }
         return Optional.empty();
     }
     @Override public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schemaName) {
         String tenant = LanceSessionIdentity.tenant(session);
-        return store.get().list(catalog, tenant, schemaName);
+        return store.get().list(catalog, tenant, schemaName, session);
     }
     @Override
     public Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
@@ -281,6 +281,41 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
 
     @Override
     public Optional<RealtimeHistoryBase> retainedRealtimeHistoryBase(
+            ConnectorSession session, SourceTableKey key, RetainedEventDataset dataset) {
+        LanceSessionIdentity.requireTenant(session, key.tenant());
+        if (!key.tenant().equals(dataset.tenant()) || !catalog.equals(session.getCatalog().orElseThrow())
+                || !key.table().schema().equals(session.getSchema().orElseThrow())
+                || !warehouse.startsWith("s3://") || controlPlane.isEmpty()) {
+            throw new SecurityException("Event Dataset is outside the serving session");
+        }
+        var query = session.getQueryAuthority().orElseThrow(() ->
+                new SecurityException("Retained event history requires the admitted query owner"));
+        try (var operation = query.enterOperation()) {
+            if (query.isClosed()) throw new SecurityException("Event Dataset admission closed");
+            var observed = store.get().historyBase(session, key, dataset);
+            var base = observed.snapshot();
+            var table = requireTable(session, base.table());
+            var original = historyBase(new LanceSnapshotResolver.Selection(table, Optional.of(base.reference())))
+                    .orElseThrow();
+            var read = observed.admission().bind().apply(original.selection());
+            var publication = original.publication();
+            var manifest = read.metadata();
+            if (query.isClosed() || !session.getUser().equals(read.principal())
+                    || !query.queryId().equals(read.queryPin().orElseThrow().queryId())
+                    || !key.table().schema().equals(read.name().schema()) || !key.table().table().equals(read.name().table())
+                    || !publication.membershipId().equals(read.headSha256()) || read.headRevision() != publication.generation()
+                    || !manifest.uri().equals(publication.datasetUri() + "/" + publication.manifestRelativePath())
+                    || !manifest.revision().scopeSha256().equals(publication.exactRevisionScopeSha256())
+                    || manifest.revision().sizeBytes() != publication.manifestSize()
+                    || !manifest.sha256().equals(java.util.HexFormat.of().formatHex(publication.manifestSha256()))) {
+                throw new SecurityException("Event Dataset admission differs from the original query or publication");
+            }
+            return Optional.of(new RealtimeHistoryBase(original.selection(), original.publication(), Optional.of(read)));
+        }
+    }
+
+    @Override
+    public Optional<RealtimeHistoryBase> retainedRealtimeHistoryBase(
             ConnectorSession session, ConnectorTableHandle table) {
         var selector = requireTable(session, table);
         if ((selector.version() != 2 && selector.version() != 3) || !selector.datasetUri().startsWith("s3://")
@@ -301,31 +336,16 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(publication.exactRevisionScopeSha256())) {
             return Optional.empty();
         }
+        return historyBase(observed);
+    }
+
+    private static Optional<RealtimeHistoryBase> historyBase(LanceSnapshotResolver.Selection observed) {
+        var publication = observed.publication().orElseThrow();
         var captured = LanceReadSelection.capture(observed);
         var selection = new ConnectorReadSelection(captured.handle(), captured.declaration(), TableStatistics.UNKNOWN,
                 captured.state(), captured.snapshotId(), captured.sourceIdentity(), captured.schemaIdentity(),
                 Optional.empty(), Optional.empty());
         return Optional.of(new RealtimeHistoryBase(selection, publication));
-    }
-
-    @Override
-    public RealtimeMergeTarget realtimeMergeTarget(ConnectorSession session, SourceTableKey key,
-            AcceptedSourceSnapshot base, long rows) {
-        LanceSessionIdentity.requireTenant(session, key.tenant());
-        if (!base.tenant().equals(key.tenant()) || !base.deployment().catalog().equals(catalog)
-                || controlPlane.isEmpty() || !base.datasetUri().startsWith(warehouse + "/")) {
-            throw new IllegalArgumentException("Realtime merge requires the same tenant and serving catalog");
-        }
-        var authority = store.get();
-        var current = requireTable(session, authority.load(catalog, key.tenant(), key.table()));
-        if (!current.table().equals(key.table()) || current.version() != 2 || current.rowCount() != 0) {
-            throw new IllegalStateException("Realtime merge requires the original empty initialized table");
-        }
-        var selected = authority.loadSnapshot(current);
-        if (!selected.table().equals(current)) {
-            throw new IllegalStateException("Realtime merge source differs from the current table");
-        }
-        return realtimeSuccessor(selected, base, rows);
     }
 
     static RealtimeMergeTarget realtimeSuccessor(LanceCatalogStore.Snapshot selected,
@@ -373,12 +393,11 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     @Override
     public ConnectorTableHandle getCompactionTableHandle(ConnectorSession session, SchemaTableName table,
             String registeredFormat, String registeredTableId, String registeredLocation) {
-        if (!warehouse.startsWith("oss://")) return getTableHandle(session, table);
-        if (!"LANCE".equals(registeredFormat) || registeredTableId == null || registeredLocation == null
-                || !registeredLocation.startsWith(warehouse + "/")) return null;
-        return store.get().findOriginalOssMaintenanceHead(catalog, LanceSessionIdentity.tenant(session), table,
-                registeredTableId, registeredLocation).filter(LanceMetadata::ordinaryPublishedCompaction)
-                .orElse(null);
+        if (!"LANCE".equals(registeredFormat) || registeredTableId == null || registeredTableId.isBlank()
+                || registeredLocation == null || !registeredLocation.startsWith(warehouse + "/")
+                || !warehouse.startsWith("oss://") && !warehouse.startsWith("s3://")) return null;
+        return store.get().compactionCandidate(session, catalog, table, registeredTableId, registeredLocation)
+                .filter(LanceMetadata::ordinaryPublishedCompaction).orElse(null);
     }
 
     @Override
@@ -395,7 +414,8 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         }
         var selected = requireTable(session, table);
         if (!ordinaryPublishedCompaction(selected)) return Optional.empty();
-        return store.get().ordinaryCompactionSource(selected).map(original ->
+        return store.get().compactionCandidate(session, catalog, selected.table(), selected.tableId(),
+                selected.datasetUri()).filter(selected::equals).map(original ->
                 new WorkerCompactionSource(original.tableIdentity().orElseThrow(), version(original), true));
     }
 
@@ -409,11 +429,10 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     @Override
     public Optional<org.pangrova.connector.api.metadata.table.TableIdentity> compactionTargetIdentity(
             ConnectorSession session, ConnectorTableHandle table) {
-        if (!warehouse.startsWith("oss://") || !requiresQualifiedWorkerCompaction(session, table)) {
-            return getTableIdentity(session, table);
-        }
-        return store.get().originalOssCompactionTarget(requireTable(session, table))
-                .flatMap(LanceTableHandle::tableIdentity);
+        if (!requiresQualifiedWorkerCompaction(session, table)) return getTableIdentity(session, table);
+        var selected = requireTable(session, table);
+        return store.get().compactionCandidate(session, catalog, selected.table(), selected.tableId(),
+                selected.datasetUri()).filter(selected::equals).flatMap(LanceTableHandle::tableIdentity);
     }
 
     private static boolean ordinaryPublishedCompaction(LanceTableHandle selected) {

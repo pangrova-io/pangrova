@@ -14,24 +14,28 @@ import java.util.Optional;
 @Experimental
 public interface ManagedSourceCatalog {
 
+    /** Serving deployments must resolve names against the admitted query and current ACL. */
+    interface SelectedNames extends ManagedSourceCatalog {
+        List<String> selectedSchemaNames(org.pangrova.connector.api.session.ConnectorSession session);
+        List<SchemaTableName> selectedTables(org.pangrova.connector.api.session.ConnectorSession session,
+                Optional<String> exactSchemaName);
+    }
+
     /**
      * Same original source owner, qualified from its selected signed catalog
      * declaration. A selected internal connector never calls naked tenant
      * lookups below, or creates an alternate JDBC catalog. Explicit absence
      * is a current authoritative result; failed authorization/unknown must throw.
      */
-    interface SelectedNative extends ManagedSourceCatalog {
+    interface SelectedNative extends SelectedNames {
         SourceCatalogDeclaration selectedDeclaration();
         Optional<RetainedIcebergSnapshot> selectedIcebergSnapshot(
                 org.pangrova.connector.api.session.ConnectorSession session, SourceTableKey key,
                 OptionalLong version);
         Optional<IcebergInitialWriteSeed> selectedIcebergInitialSeed(
                 org.pangrova.connector.api.session.ConnectorSession session, SourceTableKey key, boolean retained);
-        List<String> selectedSchemaNames(org.pangrova.connector.api.session.ConnectorSession session);
         Optional<java.util.Map<String, String>> selectedSchemaProperties(
                 org.pangrova.connector.api.session.ConnectorSession session, String exactSchemaName);
-        List<SchemaTableName> selectedTables(org.pangrova.connector.api.session.ConnectorSession session,
-                Optional<String> exactSchemaName);
 
         // This role cannot be used through an unqualified key-only legacy call.
         @Override default Optional<RetainedIcebergSnapshot> retainedIcebergSnapshot(

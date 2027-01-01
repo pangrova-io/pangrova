@@ -614,7 +614,13 @@ fn advance(previous: Option<&(u64, Row)>, cmd: &Command) -> Option<bool> {
                 return None;
             }
         } else if a.phase != b.phase {
-            if entered.is_some() || !matches!((a.phase, b.phase), (1, 2) | (2, 3)) {
+            // A co-located event hold has no external pin effect or uncertain ENTERED state.
+            let valid = if training::history::is_history(row) {
+                (a.phase, b.phase) == (1, 3)
+            } else {
+                matches!((a.phase, b.phase), (1, 2) | (2, 3))
+            };
+            if entered.is_some() || !valid {
                 return None;
             }
             entered = Some(b.phase == 2);

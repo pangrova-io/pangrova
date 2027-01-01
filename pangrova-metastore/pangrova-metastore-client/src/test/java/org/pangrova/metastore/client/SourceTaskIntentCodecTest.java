@@ -89,6 +89,26 @@ final class SourceTaskIntentCodecTest {
     }
 
     @Test
+    void filePlanBindsExactlyOneOriginalFileAndSingletonStage() {
+        var original = plan();
+        var file = new SourceTaskIntentCodec.Owner(OWNER.source(), OWNER.coordinator(), OWNER.principal(),
+                OWNER.admissionSha256(), OWNER.authorizationSha256(), OWNER.baseHeadRevision(), OWNER.baseVersion(),
+                OWNER.schemaSha256(), java.util.Optional.empty(), java.util.Optional.of("20".repeat(32)));
+        var partitions = List.of(new Partition(0, 0));
+        var selected = new SourceTaskIntentCodec.Plan(file, original.logicalAllocationSha256(),
+                original.exactWriteBinding(), partitions);
+        assertThat(selected.commitment()).isNotEqualTo(new SourceTaskIntentCodec.Plan(OWNER,
+                original.logicalAllocationSha256(), original.exactWriteBinding(), partitions).commitment());
+        assertThatThrownBy(() -> new SourceTaskIntentCodec.Plan(file, original.logicalAllocationSha256(),
+                original.exactWriteBinding(), List.of(PARTITION))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new SourceTaskIntentCodec.Owner(OWNER.source(), OWNER.coordinator(), OWNER.principal(),
+                OWNER.admissionSha256(), OWNER.authorizationSha256(), OWNER.baseHeadRevision(), OWNER.baseVersion(),
+                OWNER.schemaSha256(), java.util.Optional.of(new SourceTaskIntentCodec.RetainedMedia(
+                        1, "21".repeat(32), "22".repeat(32))), file.retainedFileSha256()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void rejectsDuplicatePartitionAndForeignPlanBeforeEncoding() {
         var plan = plan();
         assertThatThrownBy(() -> new SourceTaskIntentCodec.Plan(OWNER, plan.logicalAllocationSha256(),

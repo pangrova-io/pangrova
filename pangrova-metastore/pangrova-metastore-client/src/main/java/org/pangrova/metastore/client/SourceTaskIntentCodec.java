@@ -47,15 +47,17 @@ public final class SourceTaskIntentCodec {
     }
     public record Owner(SourceIdentity source, DdlOwner coordinator, String principal, String admissionSha256,
             String authorizationSha256, long baseHeadRevision, long baseVersion, String schemaSha256,
-            java.util.Optional<RetainedMedia> retainedMedia) {
+            java.util.Optional<RetainedMedia> retainedMedia, java.util.Optional<String> retainedFileSha256) {
         public Owner(SourceIdentity source, DdlOwner coordinator, String principal, String admissionSha256,
                 String authorizationSha256, long baseHeadRevision, long baseVersion, String schemaSha256) {
             this(source, coordinator, principal, admissionSha256, authorizationSha256, baseHeadRevision,
-                    baseVersion, schemaSha256, java.util.Optional.empty());
+                    baseVersion, schemaSha256, java.util.Optional.empty(), java.util.Optional.empty());
         }
         public Owner {
             Objects.requireNonNull(retainedMedia);
-            if (retainedMedia.isPresent() && baseVersion <= 0) throw invalid();
+            retainedFileSha256.ifPresent(SourceCatalogIntentCodec::digestBytes);
+            if (retainedMedia.isPresent() && retainedFileSha256.isPresent()
+                    || (retainedMedia.isPresent() || retainedFileSha256.isPresent()) && baseVersion <= 0) throw invalid();
             Objects.requireNonNull(source);
             Objects.requireNonNull(coordinator);
             if (baseHeadRevision <= 0 || baseVersion < 0 || baseVersion == 0 && baseHeadRevision != 1) {
@@ -75,6 +77,9 @@ public final class SourceTaskIntentCodec {
             Objects.requireNonNull(exactWriteBinding).requireLimit(MAX_FRAME);
             partitions = List.copyOf(partitions);
             Partition.requireRoster(partitions);
+            if (owner.retainedFileSha256().isPresent() && !partitions.equals(List.of(new Partition(0, 0)))) {
+                throw invalid();
+            }
         }
 
         /** Same original selected plan identity; not itself a task admission. */
@@ -231,7 +236,9 @@ public final class SourceTaskIntentCodec {
         // The sole current task authority encodes explicit original Lance
         // ownership. Native SDK ownership is a separate typed variant, not
         // an alias of this SourceIdentity or an untagged compatibility path.
-        out.writeByte(owner.retainedMedia().isPresent() ? 4 : owner.baseVersion() == 0 ? 3 : 1);
+        out.writeByte(owner.retainedFileSha256().isPresent() ? 5
+                : owner.retainedMedia().isPresent() ? 4 : owner.baseVersion() == 0 ? 3 : 1);
+        if (owner.retainedFileSha256().isPresent()) out.write(digestBytes(owner.retainedFileSha256().orElseThrow()));
         if (owner.retainedMedia().isPresent()) {
             var media = owner.retainedMedia().orElseThrow();
             out.writeInt(media.field());

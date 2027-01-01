@@ -35,6 +35,15 @@ public interface ManagedWriteQualityGate {
                 Supplier<ExecutionAnchor> currentGrant);
     }
 
+    /** A retained FILE is bound to its own authenticated query and exact Blob target. */
+    interface RetainedFile {
+        Publication authorizeFile(ExecutionAnchor anchor,
+                org.pangrova.query.api.session.QuerySession.RetainedFileAuthority statement,
+                WriteCommitEntry intent, SchemaTableName table, Supplier<List<TypedRow>> input,
+                org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobExtentApproval approval,
+                Supplier<ExecutionAnchor> currentGrant);
+    }
+
     boolean managed(CatalogDescriptor descriptor);
 
     Publication authorize(ExecutionAnchor anchor, SqlSessionAdmission session, WriteCommitEntry intent,

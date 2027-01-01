@@ -554,7 +554,13 @@ public interface TrainingDatasetLifecycleStore extends TrainingDatasetDefinition
     /** Bounded expired lifecycle cohort; includes unresolved external effects for operator visibility. */
     List<Key> retentionCandidates(int limit, Instant now);
 
-    /** Claims all eligible source members durably; retry returns their original claim IDs and actions. */
+    /** The original event base and Dataset live in the same group. No connector effect is involved. */
+    Version confirmHistoryHold(Key key, Intent intent, DatasetSourceHold hold, Instant now);
+
+    /** Recheck a published original history member and the current raw source policy in one view. */
+    void requireHistoryHold(Version version, DatasetSourceHold hold, Instant now);
+
+    /** Retire local event holds atomically. Return only pending external member releases. */
     List<SourceReleaseClaim> claimSourceReleases(Key key, Instant now);
 
     /** Acknowledges only the exact completed connector effect; artifact reclaim remains separate. */

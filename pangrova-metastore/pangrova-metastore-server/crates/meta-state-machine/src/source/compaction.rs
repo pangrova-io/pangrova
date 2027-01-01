@@ -123,8 +123,9 @@ impl Selected<'_, '_> {
             return Ok(false);
         }
         let key = id.key(self.generation, None).map_err(err)?;
-        if PageId::is_planning(&intent.identity) {
-            if self.compaction_cell(key)?.is_some() {
+        let planning = PageId::is_planning(&intent.identity);
+        if planning || PageId::is_finalization(&intent.identity) {
+            if planning && self.compaction_cell(key)?.is_some() {
                 return Ok(false);
             }
             let Some(run) = self.open_compaction(id)? else {
@@ -143,6 +144,35 @@ impl Selected<'_, '_> {
                 || run.detail("compaction_owner_incarnation") != fence.owner_incarnation
             {
                 return Ok(false);
+            }
+            if !planning {
+                let role = u8::try_from(group).map_err(err)?;
+                let Some(assignment) = super::apply::compaction::lance::active(self, id, role)? else {
+                    return Ok(false);
+                };
+                if assignment.deadline <= now || assignment.deadline > deadline {
+                    return Ok(false);
+                }
+                return Ok(match &intent.action {
+                    TaskWindowAction::Open {
+                        plan_roster_sha256, roster_manifest, participant_set_sha256, expires_at, ..
+                    } => {
+                        *plan_roster_sha256 == assignment.seal_sha256
+                            && *plan_roster_sha256 == roster_manifest.content_sha256
+                            && *participant_set_sha256 == assignment.worker_incarnation_sha256
+                            && *expires_at == assignment.deadline
+                    }
+                    TaskWindowAction::Reserve { task_id, .. } => task_id == &assignment.task_id,
+                    TaskWindowAction::Dispatch {
+                        task_id, worker: Some(worker), worker_incarnation_sha256, plan_roster_sha256, ..
+                    } => {
+                        task_id == &assignment.task_id
+                            && worker.worker_id == assignment.worker_id
+                            && *worker_incarnation_sha256 == assignment.worker_incarnation_sha256
+                            && *plan_roster_sha256 == assignment.seal_sha256
+                    }
+                    _ => false,
+                });
             }
             return Ok(match &intent.action {
                 TaskWindowAction::Open { plan_roster_sha256, roster_manifest, .. } => {
@@ -306,7 +336,10 @@ pub fn read_compaction_page(
     limits: crate::ApplyLimits,
 ) -> io::Result<Option<Option<Vec<u8>>>> {
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
-    let key = if query.preparation_kind != 0 {
+    let key = if let Some(part)=query.lance_part {
+        if query.objects || query.group.is_some() || query.paimon_part.is_some() || query.preparation_kind!=0 {return Ok(None)}
+        meta_protocol::source::compaction::lance::part_key(generation,&query.id,part)
+    } else if query.preparation_kind != 0 {
         if query.preparation_kind > 2 || query.group.is_some() || query.objects || query.paimon_part.is_some()
                 || query.preparation_kind == 1 && query.id.ordinal != 0 { return Ok(None); }
         meta_protocol::source::compaction::preparation::key(generation,&query.id,query.preparation_kind==1)

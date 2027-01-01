@@ -585,6 +585,14 @@ final class QueryExecutionBootstrap {
             }
 
             @Override
+            public CompiledSource compileHistory(String sql, org.pangrova.query.api.session.QuerySession actor,
+                    org.pangrova.connector.api.metadata.table.QualifiedTableName name,
+                    org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeHistoryBase base) {
+                var relation = dispatcher().compileAuthorizedEventHistory(sql, actor, name, base);
+                return new CompiledSource(relation, java.util.List.of());
+            }
+
+            @Override
             public CompiledSource compileForExport(String sql,
                     org.pangrova.query.api.session.QuerySession actor,
                     java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,

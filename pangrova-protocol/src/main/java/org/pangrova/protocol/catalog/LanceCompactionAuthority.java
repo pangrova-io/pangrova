@@ -50,6 +50,14 @@ import java.util.function.Supplier;
  * This port grants neither Worker dispatch nor public COMPACT eligibility. */
 @Internal
 public interface LanceCompactionAuthority {
+    /** Metadata only. The original run must reopen the file inventory under its table term. */
+    interface Candidates {
+        Optional<Candidate> compactionCandidate(org.pangrova.connector.api.session.ConnectorSession session,
+                SourceTableKey key, String registeredTableId, String registeredLocation);
+    }
+
+    record Candidate(SourceTableState head, int members) {}
+
     interface Provider {
         LanceCompactionAuthority lanceCompactionAuthority();
     }
@@ -578,16 +586,16 @@ public interface LanceCompactionAuthority {
 
     /** Records the original producer reply; an observer is joined only in the publication transaction. */
     default FinalizationIssued joinFinalization(FinalizationDispatch request, LanceCompactionFinalJoin joined,
-            String registeredWorker, WorkerExecutionIdentity live) {
-        return joinFinalization(request, joined, new LanceCompactionFinalWorkerLease.Target(registeredWorker, live));
+            String registeredWorker, WorkerExecutionIdentity live, FinalizationDrain drain) {
+        return joinFinalization(request, joined, new LanceCompactionFinalWorkerLease.Target(registeredWorker, live), drain);
     }
 
     FinalizationIssued joinFinalization(FinalizationDispatch request, LanceCompactionFinalJoin joined,
-            LanceCompactionFinalWorkerLease.Target worker);
+            LanceCompactionFinalWorkerLease.Target worker, FinalizationDrain drain);
 
-    /** Actual independently authenticated release of the original Native observer, not a logical task result. */
-    record FinalObserverDrain(TaskAdmissionSealRequest seal, TaskReport release) {
-        public FinalObserverDrain {
+    /** Actual independently authenticated release of the original Native finalization Worker, not a logical task result. */
+    record FinalizationDrain(TaskAdmissionSealRequest seal, TaskReport release) {
+        public FinalizationDrain {
             Objects.requireNonNull(seal);
             Objects.requireNonNull(release);
             if (!seal.getAttempt().equals(release.getAttempt())
@@ -597,44 +605,44 @@ public interface LanceCompactionAuthority {
                             != ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED
                     || !LanceCompactionFinalCommand.JOINED_CODE.equals(release.getError().getCode())
                     || !CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(release).equals(release)) {
-                throw new IllegalArgumentException("Lance final observation requires actual original Native release");
+                throw new IllegalArgumentException("Lance finalization requires actual original Native release");
             }
         }
 
         public void requireOriginal(SourcePrepareInvocation original, LanceCompactionFinalWorkerLease role) {
-            LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, original)
+            LanceCompactionFinalCommand.from(role.role(), original)
                     .requireSeal(seal, role);
         }
 
         public byte[] releaseBytes() { return release.toByteArray(); }
 
-        /** Compares against the exact stored observer entry, retaining protobuf equality semantics. */
+        /** Compares against the exact stored issuance, retaining protobuf equality semantics. */
         public void requireJournal(byte[] stored, LanceCompactionFinalCommand locator,
                 LanceCompactionFinalWorkerLease lease) {
-            if (!seal.equals(observerJournalSeal(stored, locator, lease))) {
-                throw new IllegalArgumentException("Observer release differs from its original Coordinator journal");
+            if (!seal.equals(journalSeal(stored, locator, lease))) {
+                throw new IllegalArgumentException("Finalization release differs from its original Coordinator journal");
             }
         }
 
         /** Reopens the original release without exposing wire types to catalog persistence. */
-        public static FinalObserverDrain fromJournal(byte[] storedSeal, byte[] storedRelease,
+        public static FinalizationDrain fromJournal(byte[] storedSeal, byte[] storedRelease,
                 LanceCompactionFinalCommand locator, LanceCompactionFinalWorkerLease lease) {
             try {
-                return new FinalObserverDrain(observerJournalSeal(storedSeal, locator, lease),
+                return new FinalizationDrain(journalSeal(storedSeal, locator, lease),
                         TaskReport.parseFrom(storedRelease));
             } catch (IOException failure) {
-                throw new IllegalStateException("Invalid durable original Lance observer release", failure);
+                throw new IllegalStateException("Invalid durable original Lance finalization release", failure);
             }
         }
 
-        private static TaskAdmissionSealRequest observerJournalSeal(byte[] stored, LanceCompactionFinalCommand locator,
+        private static TaskAdmissionSealRequest journalSeal(byte[] stored, LanceCompactionFinalCommand locator,
                 LanceCompactionFinalWorkerLease lease) {
             try {
                 var original = TaskAdmissionSealRequest.parseFrom(stored);
                 locator.requireSeal(original, lease);
                 return original;
             } catch (IOException failure) {
-                throw new IllegalStateException("Invalid original Lance observer task seal", failure);
+                throw new IllegalStateException("Invalid original Lance finalization task seal", failure);
             }
         }
     }
@@ -642,14 +650,14 @@ public interface LanceCompactionAuthority {
     /** Retains a bounded witness only after the original authenticated Worker and physical exit were verified. */
     default void retainFinalObservation(FinalizationDispatch dispatch, SourcePrepareInvocation issued,
             CompactionMaintenance.SettlementSource settlements, LanceCompactionFinalJoin observation,
-            String registeredWorker, WorkerExecutionIdentity live, FinalObserverDrain drain) {
+            String registeredWorker, WorkerExecutionIdentity live, FinalizationDrain drain) {
         retainFinalObservation(dispatch, issued, settlements, observation,
                 new LanceCompactionFinalWorkerLease.Target(registeredWorker, live), drain);
     }
 
     void retainFinalObservation(FinalizationDispatch dispatch, SourcePrepareInvocation issued,
             CompactionMaintenance.SettlementSource settlements, LanceCompactionFinalJoin observation,
-            LanceCompactionFinalWorkerLease.Target worker, FinalObserverDrain drain);
+            LanceCompactionFinalWorkerLease.Target worker, FinalizationDrain drain);
 
     /** Reopens the original retained observation from catalog receipts without sending a physical task. */
     Optional<LanceCompactionFinalJoin> reopenFinalObservation(FinalizationDispatch dispatch,

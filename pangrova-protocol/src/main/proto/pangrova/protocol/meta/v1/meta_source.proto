@@ -3600,6 +3600,7 @@ message ReadLanceNamespaceRequest {
     DROP_SCHEMA = 2;
     DROP_EMPTY_TABLE = 3;
     CREATE_TABLE = 4;
+    DESCRIBE_TABLE = 5;
   }
   Purpose purpose = 2;
 }
@@ -3616,6 +3617,12 @@ message LanceNamespaceObservation {
   RaftLogId applied = 5;
   AnchorInstant observed_at = 6;
   AnchorInstant observation_expires_at = 7;
+  // DESCRIBE_TABLE only. Never expose the physical root, object versions or an executable handle.
+  message Description {
+    bytes columns_json = 1;
+    bytes columns_sha256 = 2;
+  }
+  Description description = 8;
 }
 message ReadLanceNamespaceResponse {
   oneof result {

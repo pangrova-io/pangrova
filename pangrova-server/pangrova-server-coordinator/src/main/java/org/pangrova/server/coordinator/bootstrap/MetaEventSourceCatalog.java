@@ -1,7 +1,17 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RetainedEventDataset;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
+import org.pangrova.metastore.client.LanceDeclarationClient;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
@@ -13,6 +23,7 @@ import org.pangrova.metastore.client.RealtimeEventMergeClient;
 import org.pangrova.metastore.client.RealtimeEventPostingClient.Call;
 import org.pangrova.metastore.client.SourceCatalogAclView;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.metastore.client.StreamDefinitionClient;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
@@ -20,6 +31,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ReadPlanningLi
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
 import org.pangrova.protocol.meta.v1.LanceClosedDataFile;
+import org.pangrova.protocol.meta.v1.ReadRealtimeEventPublicationRequest;
 import org.pangrova.protocol.meta.v1.RealtimeEventPublicationObservation;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 
@@ -33,24 +45,71 @@ import java.util.OptionalLong;
 
 /** Only the serving Lance deployment can address the event history of a held Dataset. */
 final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
-        implements RealtimeEventHistoryAuthority, RealtimeMergeAuthority.Provider {
+        implements ManagedSourceCatalog.SelectedNames, LanceCompactionAuthority.Candidates,
+        RealtimeEventHistoryAuthority, RealtimeMergeAuthority.Provider {
     private static final Duration RPC_BUDGET = Duration.ofSeconds(5);
     private final CoordinatorMetaRuntime runtime;
+    private final MetaLanceServingNames names;
+    private final CatalogDescriptor descriptor;
     private final Optional<java.nio.file.Path> plugins;
     private final MetaRealtimeMerge.Dispatches dispatches;
 
     MetaEventSourceCatalog(CatalogDescriptor descriptor, MetaNativeDatasetAuthorities.EligibleReads eligible,
             MetaStageFileAuthority files, CoordinatorMetaRuntime runtime, MetaRealtimeMerge.Dispatches dispatches,
-            Optional<java.nio.file.Path> plugins) {
+            Optional<java.nio.file.Path> plugins, MetaLanceServingNames names) {
         super(descriptor, eligible, files);
         this.runtime = runtime;
+        this.descriptor = descriptor;
         this.plugins = plugins;
+        this.names = java.util.Objects.requireNonNull(names);
         this.dispatches = dispatches;
+    }
+
+    @Override public List<String> selectedSchemaNames(ConnectorSession session) {
+        return names.authorized(session, cut -> cut.visible().schemas());
+    }
+
+    @Override public List<SchemaTableName> selectedTables(ConnectorSession session, Optional<String> schema) {
+        return names.authorized(session, cut -> cut.visible().tables(schema));
+    }
+
+    @Override
+    public Optional<LanceCompactionAuthority.Candidate> compactionCandidate(ConnectorSession session,
+            SourceTableKey key, String tableId, String location) {
+        return names.authorized(session, cut -> {
+            var table = key.table();
+            var access = cut.access();
+            if (!cut.tenant().equals(key.tenant()) || !session.getSchema().equals(Optional.of(table.schema()))
+                    || !access.canCompact(descriptor.name(), table.schema(), table.table())) {
+                throw new SecurityException("Lance maintenance requires SELECT and ALTER on the registered table");
+            }
+            var name = new LanceDeclarationClient.Name(cut.tenant(), cut.principal(), access.revision(),
+                    descriptor.name(), descriptor.incarnationId(), descriptor.revision(), table.schema(), table.table());
+            var deadline = access.deadline();
+            var selected = runtime.sourcePublicationAuthority().lanceDeclarations().compactionCandidate(
+                    runtime.sourceActor(deadline), name, tableId, location, deadline, access.workflow());
+            var head = selected.head();
+            if (!head.storageScope().equals(OrdinaryPublicationStorage.declarationScope(descriptor, location))) {
+                throw new SecurityException("Lance maintenance deployment changed");
+            }
+            var initial = MetaLanceInsert.declaration(key, head);
+            var current = MetaLanceCreation.installed(plugins,
+                    format -> format.project(descriptor.name(), initial, head.version(), head.rows()));
+            if (!head.payloadSha256().equals(Sha256Digests.sha256Hex(current.payload()))) {
+                throw new SecurityException("Lance candidate differs from the accepted head");
+            }
+            return Optional.of(new LanceCompactionAuthority.Candidate(current, selected.members()));
+        });
     }
 
     @Override
     public RealtimeMergeAuthority realtimeMergeAuthority() {
         return new MetaRealtimeMerge(this, runtime, dispatches);
+    }
+
+    org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted(String tenant,
+            RealtimeEventPublicationObservation row) {
+        return MetaRealtimeEventPublication.accepted(descriptor, tenant, row);
     }
 
     Call call(long deadlineMs) {
@@ -61,13 +120,17 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
 
     record Selected(RealtimeEventMergeClient.Original original, String execution) {}
 
-    Selected select(String queryId, String principal, RealtimeEventHistoryAuthority.Selection selection, Call call) {
-        var base = selection.base();
-        var table = selection.key().table();
-        var tenant = base.tenant();
+    private record Admission(DdlOwner owner, String acceptance, long revision) {
+        boolean sameOwner(Admission current) {
+            return acceptance.equals(current.acceptance()) && revision == current.revision()
+                    && MetaEventHistoryPin.sameAuthority(owner, current.owner());
+        }
+    }
+
+    private Admission admitted(String queryId, String principal, SourceTableKey key, Call call) {
+        var table = key.table();
+        var tenant = key.tenant();
         var deployment = deployment();
-        if (!deployment.equals(base.deployment()) || selection.dataset().isEmpty()
-                || !base.datasetUri().startsWith("s3://")) throw denied();
         var end = call.deadline();
         var wf = call.workflow();
         var anchor = runtime.currentReadOwner(queryId, end, wf);
@@ -93,7 +156,67 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
             var catalog = authority.findCatalog(deployment.catalog()).orElseThrow(MetaEventSourceCatalog::denied);
             if (!"lance".equals(catalog.provider()) || !catalog.incarnation().equals(deployment.incarnation())
                     || catalog.revision() != deployment.revision()) throw denied();
-            var scope = new StreamDefinitionClient.Scope(tenant, principal, authority.authorizationRevision());
+            acl.requireLive();
+            return new Admission(owner, accepted.record().accepted().acceptanceSha256(),
+                    authority.authorizationRevision());
+        } catch (IOException failure) {
+            throw new CatalogBackendException("Cannot verify the admitted event history operation", failure);
+        }
+    }
+
+    @Override
+    public AdmittedBase historyBase(ConnectorSession session, SourceTableKey key, RetainedEventDataset dataset) {
+        var query = session.getQueryAuthority().orElseThrow();
+        var deployment = deployment();
+        if (query.isClosed() || !session.getCatalog().equals(Optional.of(deployment.catalog()))
+                || !session.getSchema().equals(Optional.of(key.table().schema()))
+                || !key.tenant().equals(session.getProperties().get("tenant_id"))
+                || !key.tenant().equals(dataset.tenant())) throw denied();
+        var call = call(Instant.now().plus(RPC_BUDGET).toEpochMilli());
+        var admission = admitted(query.queryId(), session.getUser(), key, call);
+        var request = ReadRealtimeEventPublicationRequest.newBuilder().setTenant(key.tenant())
+                .setPrincipal(session.getUser()).setCatalog(deployment.catalog())
+                .setCatalogIncarnation(deployment.incarnation()).setCatalogRevision(deployment.revision())
+                .setSchema(key.table().schema()).setTable(key.table().table())
+                .setResolveAuthorizationRevision(admission.revision()).build();
+        var row = runtime.streamDefinitions().eventPostings().historyBase(call, request,
+                admission.owner(), admission.acceptance(), dataset);
+        var base = MetaRealtimeEventPublication.accepted(descriptor, key.tenant(), row);
+        if (base.version() != 2 || row.getRows() != 0) throw denied();
+        var declaration = new SourceTableState(key, base.tableId(), base.datasetUri(), base.generation(),
+                1, 0, 0, base.schemaSha256(), row.getCurrentEventStep().toByteArray());
+        var selected = MetaLanceCreation.installed(plugins, format -> {
+            var head = format.project(deployment.catalog(), declaration, base.version(), row.getRows());
+            var shape = format.restore(deployment.catalog(), declaration);
+            var original = new SourceSnapshot(head, base);
+            return new AdmittedBase(original, binding -> MetaEventHistoryPin.issue(runtime, query, session.getUser(),
+                    admission.revision(), original, shape, row, binding, () -> {
+                        var fresh = call(Instant.now().plus(RPC_BUDGET).toEpochMilli());
+                        var current = admitted(query.queryId(), session.getUser(), key, fresh);
+                        if (!admission.sameOwner(current)) throw denied();
+                        var verified = runtime.streamDefinitions().eventPostings().historyBase(fresh, request,
+                                current.owner(), current.acceptance(), dataset);
+                        if (!MetaEventHistoryPin.sameOriginal(row, verified)) throw denied();
+                        fresh.workflow().requireLive();
+                    }));
+        });
+        call.workflow().requireLive();
+        if (query.isClosed()) throw denied();
+        return selected;
+    }
+
+    Selected select(String queryId, String principal, RealtimeEventHistoryAuthority.Selection selection, Call call) {
+        var base = selection.base();
+        var table = selection.key().table();
+        var tenant = base.tenant();
+        var deployment = deployment();
+        if (!deployment.equals(base.deployment()) || selection.dataset().isEmpty()
+                || !base.datasetUri().startsWith("s3://")) throw denied();
+        var end = call.deadline();
+        var wf = call.workflow();
+        var admission = admitted(queryId, principal, selection.key(), call);
+        try {
+            var scope = new StreamDefinitionClient.Scope(tenant, principal, admission.revision());
             var rows = runtime.metadataScope().readList(MetadataListRequest.streamDefinitions(
                     StreamState.READ_SCHEMA, scope, Optional.of(selection.stream())), end, wf);
             if (rows.size() != 1) throw denied();
@@ -106,10 +229,9 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
             var held = history.originalCommit(selection.commitFingerprint());
             if (held.checkpoint().provenEmptyEvents() || !held.checkpoint().cdcSource().physicalSource()
                     .equals(Optional.of(selection.source()))) throw denied();
-            acl.requireLive();
             wf.requireLive();
-            return new Selected(new RealtimeEventMergeClient.Original(owner,
-                    accepted.record().accepted().acceptanceSha256(), authority.authorizationRevision(), principal,
+            return new Selected(new RealtimeEventMergeClient.Original(admission.owner(),
+                    admission.acceptance(), admission.revision(), principal,
                     selection, row.checkpoint(), held.ordinal()), held.checkpoint().queryId());
         } catch (IOException failure) {
             throw new CatalogBackendException("Cannot verify the admitted event history operation", failure);

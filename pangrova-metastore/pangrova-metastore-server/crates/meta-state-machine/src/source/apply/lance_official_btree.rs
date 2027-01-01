@@ -147,6 +147,7 @@ fn select(
         return Ok(None);
     }
     let q = lance::Query {
+        compaction_candidate: false,
         official_btree: Some(Box::new(Selection::Pinned(c.clone()))),
         blob_audit: None,
         custody_counts: false,

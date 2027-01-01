@@ -30,11 +30,7 @@ import java.util.function.Function;
 record MetaIcebergServingReads(SecretResolver secrets, Optional<MetaIcebergNativeMembership> proofReader,
         Function<String, QueryStateMachine> states) {
     QueryStateMachine requireOwner(ConnectorQueryAuthority query, String tenant, String principal) {
-        var state = states.apply(query.queryId());
-        if (state == null || query.isClosed() || state.isTerminal() || state.connectorAuthority() != query
-                || !state.isOwnedBy(principal) || !tenant.equals(state.getTenantId())
-                || !state.hasJournalOwnership() || !state.hasJournalPublisher()) throw denied();
-        return state;
+        return MetaServingNames.requireOwner(states, query, tenant, principal);
     }
 
     Optional<RetainedIcebergSnapshot> snapshot(Cut cut, SourceTableKey key, OptionalLong version) {

@@ -34,7 +34,8 @@ import java.util.function.Supplier;
 /** Internal, synchronous bridge from the elected writer to the managed head CAS. */
 record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         Optional<MetaSourceObjects> objects, Supplier<CoordinatorQualityQueryRunner.Manual> runner,
-        Supplier<QueryManager> queries) implements ManagedWriteQualityGate, ManagedWriteQualityGate.Stage, ManagedWriteQualityGate.Materialization {
+        Supplier<QueryManager> queries) implements ManagedWriteQualityGate, ManagedWriteQualityGate.Stage,
+        ManagedWriteQualityGate.Materialization, ManagedWriteQualityGate.RetainedFile {
 
     record LanceWrite(LanceApproval selected, CoordinatorMetaRuntime runtime) {}
 
@@ -214,6 +215,20 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         return authorizeStatement(anchor, statement, intent, table, input, approval, currentGrant);
     }
 
+    @Override
+    public Authorization authorizeFile(ExecutionAnchor anchor,
+            org.pangrova.query.api.session.QuerySession.RetainedFileAuthority statement,
+            WriteCommitEntry intent, SchemaTableName table, Supplier<List<TypedRow>> input,
+            org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobExtentApproval approval,
+            Supplier<ExecutionAnchor> currentGrant) {
+        if (!(statement instanceof MetaRetainedFileAdmission file)
+                || approval.retainedFileAuthority().orElse(null) != file) {
+            throw new SecurityException("Unbound retained FILE request");
+        }
+        file.requireCurrent();
+        return authorizeStatement(anchor, file, intent, table, input, approval, currentGrant);
+    }
+
     private Authorization authorizeStatement(ExecutionAnchor anchor, StatementAuthorityBinding session,
             WriteCommitEntry intent, SchemaTableName table, Supplier<List<TypedRow>> input,
             org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval approval,
@@ -286,6 +301,8 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                 revision, intent.commitFingerprint());
         var issuer = session instanceof MetaScheduledMaterializationRun run
                 ? run.attestWriteQuality(runtime, original, access.deadline(), access.workflow())
+                : session instanceof MetaRetainedFileAdmission file
+                ? file.attestWriteQuality(runtime, original, access.deadline(), access.workflow())
                 : CoordinatorMetaSqlSessionAdmission.attestWriteQuality((SqlSessionAdmission) session, runtime,
                         original, access.deadline(), access.workflow());
         var roster = read(original, access, privateWriter);
@@ -329,7 +346,7 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                     needsAppendMeasurement=MetaLanceWinners.require(runtime,selected,intent).publication().winners().stream()
                             .anyMatch(w->w.rows()>0);
                 }
-                proof = Optional.of(measured.evaluate(issuer, (SqlSessionAdmission) session, input, requireRunner(runner),
+                proof = Optional.of(measured.evaluate(issuer, session, input, requireRunner(runner),
                         rejectedOriginal, needsAppendMeasurement,
                         rejected -> {
                             if (approval instanceof MetaPaimonInsert.Selected selected) {
@@ -364,7 +381,9 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
     private static MetaQueryJournalPublisher.InitialQueryEvent requireParent(QueryStateMachine state,
             ExecutionAnchor anchor, StatementAuthorityBinding session, WriteCommitEntry intent) {
         var parent = session instanceof MetaScheduledMaterializationRun run
-                ? run.binding() : CoordinatorMetaSqlSessionAdmission.initialQueryEvent((SqlSessionAdmission) session);
+                ? run.binding() : session instanceof MetaRetainedFileAdmission file
+                ? file.binding() : CoordinatorMetaSqlSessionAdmission.initialQueryEvent((SqlSessionAdmission) session);
+        if (session instanceof MetaRetainedFileAdmission file) file.requireCurrent();
         if (session instanceof MetaScheduledMaterializationRun run
                 && (state == null || state.scheduledMaterializationRefresh().orElse(null) != run)) {
             throw new SecurityException("Scheduled write parent changed");
@@ -393,6 +412,7 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
     private CoordinatorMetaCatalogAuthority.Access access(StatementAuthorityBinding session,
             WriteCommitEntry intent, SchemaTableName table) {
         var writer = session instanceof MetaScheduledMaterializationRun run ? run.user()
+                : session instanceof MetaRetainedFileAdmission file ? file.user()
                 : ((SqlSessionAdmission) session).foregroundProof().orElseThrow().identity();
         if (!writer.principal().equals(intent.principal())) throw new SecurityException("Write principal changed");
         return catalogs.qualityAccess(writer, intent.tenantId(), intent.catalogName(), table.schema(), true);

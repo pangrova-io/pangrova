@@ -363,6 +363,30 @@ reading the original committed interval. A changed authorization revision,
 stream epoch, checkpoint, target or definition prevents disclosure. Offset
 progress alone cannot establish an event batch.
 
+A retained Dataset compiles against its original v2 Lance declaration.
+The Coordinator verifies the admitted query, source, permission revision
+and exact manifest before and after compilation. The declaration has no
+physical scan owner, estimated event count or invented field IDs. Only the
+original query can use it, and the column set comes from the authorized
+declaration. An ordinary SELECT cannot consume this approval. Execution
+still needs the separately frozen event stage and its retained membership.
+A later v3 publication cannot replace the original v2 declaration.
+
+The first retained-base merge on S3 accepts an empty v2 base and one
+nonempty committed fragment. It binds the original dataset pin, checkpoint,
+commit ordinal and fingerprint to the same table UUID. The caller needs the
+published dataset manifest and ALTER on the source in addition to the
+history permissions. A newer nonempty commit or a different physical
+source prevents the merge from advancing.
+
+MetaServer records separate permissions and receipts for preparation,
+the data object, the transaction and the manifest. A second Worker must
+observe the exact objects before the producer retires its preparation.
+MetaServer publishes v3 and its terminal receipt in one Raft transition.
+A lost response permits lookup of the original step only. A retained v2
+reader still opens v2. Reading a later stage against v3 requires its own
+matching pin and a commit staged against that version.
+
 Before observing the first fragment, the registered Worker confirms the SHA-256
 of its complete observation command over the private mTLS endpoint
 `POST /v1/task/realtime-history/proof`. The Coordinator matches the certificate

@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -86,7 +87,13 @@ final class MetaPlanningCatalog implements PlanningCatalog {
             return MetaCatalogDeploymentProjection.managedIceberg(descriptor)
                     || MetaCatalogDeploymentProjection.managedPaimon(descriptor) && (insert(name).isPresent()
                             || authority instanceof CoordinatorMetaCatalogAuthority managed && managed.paimon().isPresent())
-                    || "lance".equals(descriptor.provider()) && lanceInsert(name).isPresent()
+                    || "lance".equals(descriptor.provider()) && (lanceInsert(name).isPresent()
+                            || PlanningSnapshotSelectors.history(session).filter(base -> {
+                                var deployment = base.requireAdmission().deployment();
+                                return name.equals(deployment.catalog())
+                                        && deployment.incarnation().equals(descriptor.incarnationId())
+                                        && deployment.revision() == descriptor.revision();
+                            }).isPresent())
                     || session.getQueryAuthority().isPresent() && authority instanceof CoordinatorMetaCatalogAuthority local
                             && local.protectedLance().filter(role->role.supports(descriptor)).isPresent()
                     || authority instanceof CoordinatorMetaCatalogAuthority source
@@ -203,6 +210,18 @@ final class MetaPlanningCatalog implements PlanningCatalog {
             }
             var catalog = current(access, key.catalog()).orElseThrow(() ->
                     new AccessDeniedException("Managed catalog is not available"));
+            var history = PlanningSnapshotSelectors.history(session);
+            if (history.isPresent()) {
+                var base = history.orElseThrow();
+                var evidence = base.requireAdmission();
+                if (!key.equals(evidence.name()) || !snapshot.equals(base.selection().snapshotId())
+                        || !(evidence.queryPin().orElse(null) instanceof MetaEventHistoryPin pin)
+                        || !session.getQueryAuthority().orElseThrow().queryId().equals(pin.queryId())) {
+                    throw new AccessDeniedException("Retained history can only resolve its own event declaration");
+                }
+                pin.require(access, evidence);
+                return Optional.of(new Selection(base.selection(), evidence));
+            }
             if (authority instanceof CoordinatorMetaCatalogAuthority managed
                     && projection.getCatalogDescriptor(key.catalog())
                             .filter(MetaCatalogDeploymentProjection::managedPaimon).isPresent()) {

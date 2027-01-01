@@ -31,7 +31,17 @@ public record CompactionObjectLedger(Key key, Optional<Group> group, Input input
         String fingerprint, String scope, String root, Phase phase, Optional<String> proof, List<ObjectSlot> slots) {
     private static final String INVALID = "Malformed compaction reservation";
 
-    public enum Phase { ICEBERG, ADMITTED, WRITING, SEALED }
+    public enum Phase {
+        ICEBERG, ADMITTED, WRITING, SEALED, LANCE_ADMITTED, LANCE_WRITING, LANCE_SEALED;
+
+        private int family() {
+            return switch (this) {
+                case ICEBERG -> 0;
+                case ADMITTED, WRITING, SEALED -> 2;
+                case LANCE_ADMITTED, LANCE_WRITING, LANCE_SEALED -> 4;
+            };
+        }
+    }
 
     public record Input(String tenant, String principal, String catalog, String incarnation, String schema,
             String table, long authorizationRevision, long catalogRevision, long headRevision, long snapshotId,
@@ -65,17 +75,34 @@ public record CompactionObjectLedger(Key key, Optional<Group> group, Input input
                 Phase.ADMITTED, Optional.empty(), List.of());
     }
 
+    public static CompactionObjectLedger lance(Key key, LanceDeclarationClient.Name selected,
+            LanceDeclarationClient.Observed head, String fingerprint) {
+        if (!key.table().equals(head.uuid())) throw invalid(INVALID);
+        var input = new Input(selected.tenant(), selected.principal(), selected.catalog(),
+                selected.catalogIncarnation(), selected.schema(), selected.table(), selected.authorizationRevision(),
+                selected.catalogRevision(), head.revision(), head.version(), head.parent().orElseThrow().fingerprint());
+        return new CompactionObjectLedger(key, Optional.empty(), input, fingerprint, head.storageScope(),
+                head.uri(), Phase.LANCE_ADMITTED, Optional.empty(), List.of());
+    }
+
     public CompactionObjectLedger stage(long ordinal, Group stage) {
         if (group.isPresent()) throw invalid(INVALID);
         return new CompactionObjectLedger(new Key(key.table(), key.run(), key.epoch(), ordinal), Optional.of(stage),
-                input, fingerprint, scope, root, phase == Phase.ICEBERG ? Phase.ICEBERG : Phase.ADMITTED,
+                input, fingerprint, scope, root, switch (phase) {
+                    case ICEBERG -> Phase.ICEBERG;
+                    case ADMITTED, WRITING, SEALED -> Phase.ADMITTED;
+                    case LANCE_ADMITTED, LANCE_WRITING, LANCE_SEALED -> Phase.LANCE_ADMITTED;
+                },
                 Optional.empty(), List.of());
     }
 
     public CompactionObjectLedger begin() {
-        if (phase != Phase.ADMITTED) throw invalid(INVALID);
-        return new CompactionObjectLedger(key, group, input, fingerprint, scope, root, Phase.WRITING,
-                Optional.empty(), slots);
+        var writing = switch (phase) {
+            case ADMITTED -> Phase.WRITING;
+            case LANCE_ADMITTED -> Phase.LANCE_WRITING;
+            default -> throw invalid(INVALID);
+        };
+        return new CompactionObjectLedger(key, group, input, fingerprint, scope, root, writing, Optional.empty(), slots);
     }
 
     public CompactionObjectLedger seal(String commitment) {
@@ -84,12 +111,21 @@ public record CompactionObjectLedger(Key key, Optional<Group> group, Input input
                 Optional.of(commitment), slots);
     }
 
+    /** The proof commits to the complete canonical WRITING record, including every original version. */
+    public CompactionObjectLedger sealLance() {
+        if (phase != Phase.LANCE_WRITING || slots.size() < 2) throw invalid(INVALID);
+        var digest = java.util.HexFormat.of().formatHex(SourceCatalogIntentCodec.hash(new byte[0], encode(this::write)));
+        return new CompactionObjectLedger(key, group, input, fingerprint, scope, root, Phase.LANCE_SEALED,
+                Optional.of(digest), slots);
+    }
+
     public CompactionObjectLedger {
         slots = List.copyOf(slots);
+        boolean sealed = phase == Phase.SEALED || phase == Phase.LANCE_SEALED;
         if (slots.size() > 60 || group.isEmpty() && key.ordinal() != 0
-                || (phase == Phase.SEALED) != proof.isPresent()
-                || phase == Phase.SEALED && slots.stream().anyMatch(s -> s.state() != 3)
-                || phase == Phase.ADMITTED && !slots.isEmpty()
+                || sealed != proof.isPresent()
+                || sealed && slots.stream().anyMatch(s -> s.state() != 3)
+                || (phase == Phase.ADMITTED || phase == Phase.LANCE_ADMITTED) && !slots.isEmpty()
                 || group.filter(g -> g.number() < key.ordinal() || g.number() - key.ordinal() >= 256).isPresent()) {
             throw invalid(INVALID);
         }
@@ -181,17 +217,23 @@ public record CompactionObjectLedger(Key key, Optional<Group> group, Input input
 
     public void commit(CompactionPageClient client, DdlOwner owner, Optional<Successor> successor,
             boolean validateOnly, Instant deadline, MetaCallDeadline workflow) {
+        commit(client, owner, successor, validateOnly, false, deadline, workflow);
+    }
+
+    public void commit(CompactionPageClient client, DdlOwner owner, Optional<Successor> successor,
+            boolean validateOnly, boolean requiresPermit, Instant deadline, MetaCallDeadline workflow) {
+        if (requiresPermit && (validateOnly || phase != Phase.LANCE_WRITING)) throw invalid(INVALID);
         client.commit(owner, key, encode(out -> {
             out.writeByte(5);
             out.writeBoolean(validateOnly);
             claim(out, successor);
             write(out);
-        }), deadline, workflow);
+        }), requiresPermit, deadline, workflow);
     }
 
     void write(DataOutputStream out) throws IOException {
         CompactionPageCodec.writeKey(out, key);
-        out.writeByte((phase == Phase.ICEBERG ? 0 : 2) + (group.isPresent() ? 1 : 0));
+        out.writeByte(phase.family() + (group.isPresent() ? 1 : 0));
         if (group.isPresent()) {
             var stage = group.orElseThrow();
             out.writeLong(stage.number());
@@ -200,9 +242,9 @@ public record CompactionObjectLedger(Key key, Optional<Group> group, Input input
         }
         if (phase != Phase.ICEBERG) {
             out.writeByte(switch (phase) {
-                case ADMITTED -> 0;
-                case WRITING -> 1;
-                case SEALED -> 2;
+                case ADMITTED, LANCE_ADMITTED -> 0;
+                case WRITING, LANCE_WRITING -> 1;
+                case SEALED, LANCE_SEALED -> 2;
                 case ICEBERG -> throw invalid(INVALID);
             });
             if (proof.isPresent()) out.write(digestBytes(proof.orElseThrow()));
@@ -237,17 +279,18 @@ public record CompactionObjectLedger(Key key, Optional<Group> group, Input input
         try (var in = new DataInputStream(raw.newInput())) {
             CompactionPageCodec.requireKey(in, 6, key);
             int tag = in.readUnsignedByte();
-            if (tag > 3 || (tag < 2) != (phase == Phase.ICEBERG)) throw invalid(INVALID);
+            if ((tag & ~1) != phase.family()) throw invalid(INVALID);
             var actual = tag % 2 == 0 ? Optional.<Group>empty()
                     : Optional.of(new Group(in.readLong(), uuid(in), digest(in)));
             if (!actual.equals(group)) throw invalid(INVALID);
             Phase saved = tag < 2 ? Phase.ICEBERG : switch (in.readUnsignedByte()) {
-                case 0 -> Phase.ADMITTED;
-                case 1 -> Phase.WRITING;
-                case 2 -> Phase.SEALED;
+                case 0 -> tag < 4 ? Phase.ADMITTED : Phase.LANCE_ADMITTED;
+                case 1 -> tag < 4 ? Phase.WRITING : Phase.LANCE_WRITING;
+                case 2 -> tag < 4 ? Phase.SEALED : Phase.LANCE_SEALED;
                 default -> throw invalid(INVALID);
             };
-            var sealed = saved == Phase.SEALED ? Optional.of(digest(in)) : Optional.<String>empty();
+            var sealed = saved == Phase.SEALED || saved == Phase.LANCE_SEALED
+                    ? Optional.of(digest(in)) : Optional.<String>empty();
             byte[] expected = encode(this::writeInput);
             if (!java.util.Arrays.equals(expected, in.readNBytes(expected.length))) throw invalid(INVALID);
             var entries = new ArrayList<ObjectSlot>();
@@ -262,6 +305,11 @@ public record CompactionObjectLedger(Key key, Optional<Group> group, Input input
                 entries.add(new ObjectSlot(identity, uri, bytes, digest, state, version, kind));
             }
             var row = new CompactionObjectLedger(key, group, input, fingerprint, scope, root, saved, sealed, entries);
+            if (saved == Phase.LANCE_SEALED) {
+                var writing = new CompactionObjectLedger(key, group, input, fingerprint, scope, root,
+                        Phase.LANCE_WRITING, Optional.empty(), entries);
+                if (!writing.sealLance().equals(row)) throw invalid(INVALID);
+            }
             long seconds = in.readLong();
             int nanos = in.readInt();
             if (nanos < 0 || nanos >= 1_000_000_000 || nanos % 1000 != 0 || in.read() != -1

@@ -61,6 +61,8 @@ pub(super) fn retained(
         return Ok(None);
     };
     if stream.identity != enrollment.identity
+        || stream.identity.subject.tenant != t.tenant
+        || stream.identity.subject.principal != q.principal
         || stream.identity.table != *t
         || stream.identity.checkpoint != q.checkpoint
         || enrollment.provider != q.source_provider

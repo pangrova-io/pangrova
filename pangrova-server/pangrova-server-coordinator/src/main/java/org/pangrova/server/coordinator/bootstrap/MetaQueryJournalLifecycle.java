@@ -221,6 +221,19 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort, Quer
 
         @Override public QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor,
                 long retentionMs, Optional<VerifiedTenant> tenant) {
+            return publish(state, anchor, retentionMs, tenant, null);
+        }
+
+        @Override public QueryAcceptanceAdmission acceptFile(QueryStateMachine state, ExecutionAnchor anchor,
+                long retentionMs, Optional<VerifiedTenant> tenant, QuerySession.RetainedFileAuthority authority) {
+            if (!(authority instanceof MetaRetainedFileAdmission file) || scoped.explicitKey()) {
+                throw new SecurityException("Missing original retained FILE admission");
+            }
+            return publish(state, anchor, retentionMs, tenant, file);
+        }
+
+        private QueryAcceptanceAdmission publish(QueryStateMachine state, ExecutionAnchor anchor,
+                long retentionMs, Optional<VerifiedTenant> tenant, MetaRetainedFileAdmission file) {
             String id = session.queryId();
             requireGrant(id, state, anchor);
             var current = admissionGuard(session, proof, binding, tenant.orElseThrow(
@@ -232,9 +245,12 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort, Quer
                     ? checkpoints.recoveryTimeout().flatMap(timeout -> MetaReadAdmission.originalReadDeadline(
                             state.getSql(), binding.request().rawSha256(), state.getCreatedAt(), timeout, retentionMs))
                     : Optional.<Instant>empty();
-            var initial = accepted.publishOrdinary(subject, binding.request().rawSha256(), scoped, anchor,
+            if (file != null) file.verifyForeground(proof, current);
+            var published = accepted.publishForeground(subject, binding.request().rawSha256(), scoped, anchor,
                     retentionMs, current, originalDeadline);
+            var initial = published.initial();
             bind(state, initial, scoped, receipt);
+            if (file != null) file.bind(published, current);
             if (originalDeadline.isPresent()) {
                 var event = initial.eventId();
                 state.bindLiveReadCheckpointPermit(new QueryStateMachine.LiveReadCheckpointPermit(event,

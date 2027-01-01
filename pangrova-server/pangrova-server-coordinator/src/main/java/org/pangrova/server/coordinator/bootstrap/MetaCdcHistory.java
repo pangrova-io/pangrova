@@ -124,6 +124,7 @@ final class MetaCdcHistory {
         long ordinal = start.getRows(0).getOrdinal();
         require(ordinal > 0 && ordinal <= start.getTotal());
         var chain = new Chain(ordinal == start.getTotal());
+        long sourceVersion = start.getBase().getVersion();
         var page = start;
         while (true) {
             requireSameCut(start, page);
@@ -134,6 +135,9 @@ final class MetaCdcHistory {
                 }
                 require(row.getOrdinal() == ordinal);
                 var checkpoint = chain.accept(row, ordinal == start.getTotal());
+                // Versions may advance from v2 to v3. Walking backwards must never observe a newer base.
+                require(row.getEvent().getSourceVersion() <= sourceVersion);
+                sourceVersion = row.getEvent().getSourceVersion();
                 result.addFirst(checkpoint);
                 verified.put(row.getQueryId(), new HistoryReceipt(scope.tenant(), table,
                         row.getEvent().getSourceVersion(), checkpoint));
@@ -187,7 +191,7 @@ final class MetaCdcHistory {
         private long epoch = definition.epoch();
         private long revision;
         private ByteString previous;
-        private ByteString source;
+        private final HashSet<ByteString> terminalDigests = new HashSet<>();
 
         Chain(boolean atHead) {
             // Older intervals omit later advances. Only a walk from the tip must match every current offset.
@@ -242,7 +246,10 @@ final class MetaCdcHistory {
             var event = row.getEvent();
             long decoded = checkpoint.cdcSource().eventTimeEvidence().orElseThrow().ranges().stream()
                     .mapToLong(range -> range.decodedEnvelopes()).reduce(0L, Math::addExact);
+            // Meta hashes the exact Worker seal, this commit's fingerprint and its terminal receipts.
+            // Source continuity comes from the enrolled provider/incarnation and previous_event chain.
             require(event.getCommittedRows() == decoded && digest(event.getSourceDigest())
+                    && terminalDigests.add(event.getSourceDigest())
                     && (event.getSourceVersion() == 2 || event.getSourceVersion() == 3)
                     && (!event.hasPreviousEvent() || row.getOrdinal() > 1 && digest(event.getPreviousEvent())));
             if (checkpoint.provenEmptyEvents()) {
@@ -250,9 +257,7 @@ final class MetaCdcHistory {
                         && (previous == null || previous.equals(event.getPreviousEvent())));
             } else {
                 require(event.getCommittedStages() > 0 && event.getCommittedStages() <= decoded
-                        && event.getCommittedBytes() > 0 && (previous == null || previous.equals(row.getFingerprint()))
-                        && (source == null || source.equals(event.getSourceDigest())));
-                source = event.getSourceDigest();
+                        && event.getCommittedBytes() > 0 && (previous == null || previous.equals(row.getFingerprint())));
             }
             previous = event.getPreviousEvent();
         }

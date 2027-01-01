@@ -8,10 +8,9 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalObserverDrain;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDrain;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalAssignment;
@@ -26,6 +25,7 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.query.api.journal.TaskStateEvent;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -45,9 +45,15 @@ public final class LanceQualifiedFinalization {
     private final LanceFinalizationTaskLifecycle lifecycle;
     private final LanceFinalizationDispatchScopes scopes;
 
-    /** Uses the original Coordinator journal before its independently authenticated Worker dispatch. */
+    /** Each planner, producer and observer has a separate physical task window in the same run. */
+    public interface Journal extends LanceRecordedPlanningDispatch.Journal {
+        void issue(FinalizationDispatch dispatch, TaskStateEvent event) throws IOException;
+        void release(FinalizationDispatch dispatch, TaskStateEvent event, byte[] joined) throws IOException;
+    }
+
+    /** Uses the original task window before its independently authenticated Worker dispatch. */
     public LanceQualifiedFinalization(LanceFinalizationPeerEnrollments peers, HttpClient mutualTlsClient,
-            String internalAuth, Clock clock, QueryStateJournal journal, TaskDispatcher tasks, Duration exitWait,
+            String internalAuth, Clock clock, Journal journal, TaskDispatcher tasks, Duration exitWait,
             int maximumDispatches) {
         this.peers = Objects.requireNonNull(peers);
         lifecycle = new LanceFinalizationTaskLifecycle(journal, tasks, exitWait);
@@ -162,7 +168,7 @@ public final class LanceQualifiedFinalization {
         current.run();
         var worker = peers.requireOriginalRegistration(dispatch);
         var event = LanceFinalizationTaskIssuance.freeze(dispatch, issued, worker);
-        lifecycle.issue(event);
+        lifecycle.issue(dispatch, event);
         var locator = LanceCompactionFinalCommand.from(dispatch.lease().role(), issued);
         var seal = TaskAdmissionSealRequest.parseFrom(event.issuance().admissionSeal());
         var receipts = new LanceFinalizationDispatchScopes.ReceiptPages(settled.newCursor()::next);
@@ -172,9 +178,8 @@ public final class LanceQualifiedFinalization {
         try (var scope = scopes.hold(locator, original)) {
             reply = transport.execute(dispatch, issued);
         }
-        var released = lifecycle.retainJoined(event);
-        return dispatch.lease().role() == LanceFinalizationRole.OBSERVER
-                ? reply.withObserverDrain(new FinalObserverDrain(seal, released)) : reply;
+        var released = lifecycle.retainJoined(dispatch, event);
+        return reply.withDrain(new FinalizationDrain(seal, released));
     }
 
     /** Original immutable per-role grant. It does not allocate, renew or select an execution owner. */

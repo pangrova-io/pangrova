@@ -4,6 +4,9 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.RealtimeEventPostingClient;
 import org.pangrova.metastore.client.RealtimeEventPostingClient.Call;
@@ -110,6 +113,27 @@ final class MetaRealtimeEventPublication implements RealtimeEventPublicationAuth
         exact(row, row.getManifest(), base.manifestRelativePath());
         runtime.requireLive();
         return row;
+    }
+
+    /** One event publication has one physical identity for CDC, retained reads and merge. */
+    static AcceptedSourceSnapshot accepted(CatalogDescriptor descriptor, String tenant,
+            RealtimeEventPublicationObservation row) {
+        var scope = HEX.formatHex(row.getScopeSha256().toByteArray());
+        if (!row.getUri().startsWith("s3://") || row.getTableUuid().size() != 16
+                || !OrdinaryPublicationStorage.declarationScope(descriptor, row.getUri()).equals(scope)
+                || !row.hasManifest() || !row.hasTransaction() || row.getTransaction().getSha256().size() != 32) {
+            throw new SecurityException("Foreign or incomplete event publication");
+        }
+        var membership = HEX.formatHex(row.getMembership().toByteArray());
+        var base = new AcceptedSourceSnapshot(descriptor.sourceDeclaration().deployment(), tenant,
+                row.getTableId(), row.getGeneration(), row.getUri(), row.hasMergedData() ? 3 : 2,
+                "_pangrova/prepared/" + membership + ".manifest", row.getManifest().getSha256().toByteArray(),
+                row.getSchemaSha256().toByteArray(), row.getManifest().getSizeBytes(), "V2", membership,
+                descriptor.revision(), scope);
+        exact(row, row.getManifest(), base.manifestRelativePath());
+        var key = row.getTransaction().getObjectKey();
+        exact(row, row.getTransaction(), "_transactions/" + key.substring(key.lastIndexOf('/') + 1));
+        return base;
     }
 
     static ExactReceipt exact(RealtimeEventPublicationObservation row, LanceClosedDataFile file, String path) {

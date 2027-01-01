@@ -45,6 +45,12 @@ public interface LanceDeclarationFormat {
         throw new UnsupportedOperationException("No original managed Blob schema");
     }
 
+    /** The original managed FILE declaration for SELECT compilation, without a physical read grant. */
+    default org.pangrova.connector.api.metadata.table.ConnectorReadSelection originalFileSelection(
+            String catalog, SourceTableState selected, AcceptedSourceSnapshot snapshot, String field) {
+        throw new UnsupportedOperationException("No managed FILE declaration");
+    }
+
     /** Only a recorded manifest version can be supplied for an APPEND. */
     ConnectorMetadata insert(String catalog, SourceTableState head, Optional<AcceptedSourceSnapshot> parent,
             Optional<ExactObjectRevision> manifest, ConnectorSession session, Runnable revalidate);

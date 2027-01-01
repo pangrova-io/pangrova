@@ -118,6 +118,29 @@ final class CoordinatorMetaAccessControl implements AccessControl, CatalogMetada
     }
 
     @Override
+    public void checkRetainedEventHistory(UserIdentity user, String tenant, String catalog,
+            String schema, String table, boolean merge) {
+        requireTarget(catalog, schema, table);
+        if (user == null || tenant == null || !tenant.equals(user.attributes().getOrDefault("tenant_id", tenant))) {
+            throw new AccessDeniedException("An authenticated event history tenant is required");
+        }
+        var access = catalogs.read(tenant, user.principal());
+        var deployment = access.catalog(catalog).filter(c -> "lance".equals(c.provider()))
+                .orElseThrow(() -> unsupported("event history"));
+        require(access.canSelectTable(catalog, schema, table), "event SELECT");
+        var request = org.pangrova.protocol.meta.v1.ReadRealtimeEventPublicationRequest.newBuilder()
+                .setTenant(tenant).setPrincipal(user.principal()).setCatalog(catalog).setSchema(schema).setTable(table)
+                .setCatalogIncarnation(deployment.incarnationId()).setCatalogRevision(deployment.revision())
+                .setResolveAuthorizationRevision(access.revision()).build();
+        var runtime = access.runtime();
+        var call = new org.pangrova.metastore.client.RealtimeEventPostingClient.Call(
+                runtime.sourceActor(access.deadline()), access.deadline(), access.workflow());
+        require(runtime.streamDefinitions().eventPostings().permitsHistory(call, request, merge),
+                merge ? "unrestricted event SELECT and ALTER" : "unrestricted event SELECT");
+        access.requireLive();
+    }
+
+    @Override
     public void checkQualityRun(UserIdentity user, String tenant, String catalog, String schema,
             String table) {
         requireTarget(catalog, schema, table);

@@ -276,6 +276,7 @@ fn selection(
         Ok(Box::new(v))
     }).transpose()?;
     let query = Query {
+        compaction_candidate: request.compaction_candidate == Some(true),
         official_btree,
         scalar,quality,blob_audit:audit, custody_counts:request.original_blob_custody_counts, reader,append,
         original: original_members(request)?,
@@ -305,6 +306,9 @@ fn selection(
         physical_id: request.physical_id.clone(),
         dataset_uri: request.dataset_uri.clone(),
     };
+    if request.compaction_candidate.is_some() && (schema_only || !query.exact_compaction_candidate()) {
+        return Err(invalid("compaction requires one exact registered Lance candidate"));
+    }
     if query.maintenance.is_some() && (query.by_name() || query.original.is_some() || query.dataset.is_some()) {
         return Err(invalid("maintenance requires an exact retained Lance identity"));
     }
@@ -324,10 +328,11 @@ pub(super) async fn namespace(
         2 => Purpose::DropSchema,
         3 => Purpose::DropTable,
         4 => Purpose::CreateTable,
+        5 => Purpose::DescribeTable,
         _ => return Err(invalid("unknown Lance namespace purpose")),
     };
-    if original.quality_selection.is_some() || original.ordinary_scalar_selection.is_some() || original.original_blob_reader.is_some() || original.protected_selection.is_some() || original.original_blob_version_audit.is_some() { return Err(invalid("protected SQL is not a namespace authority")); }
-    let (target, absolute, selected) = selection(original, None, change != Purpose::DropTable)?;
+    if original.compaction_candidate.is_some() || original.quality_selection.is_some() || original.ordinary_scalar_selection.is_some() || original.original_blob_reader.is_some() || original.protected_selection.is_some() || original.original_blob_version_audit.is_some() { return Err(invalid("protected SQL is not a namespace authority")); }
+    let (target, absolute, selected) = selection(original, None, !matches!(change, Purpose::DropTable | Purpose::DescribeTable))?;
     if !selected.by_name() { return Err(invalid("expected a Lance name lookup")); }
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
@@ -339,6 +344,9 @@ pub(super) async fn namespace(
             original: Some(request),
             generation: value.generation,
             live: value.live,
+            description: value.description.map(|d| wire::lance_namespace_observation::Description {
+                columns_json: d.columns, columns_sha256: d.digest.to_vec(),
+            }),
             table: value.table.map(|t| wire::lance_namespace_observation::Table {
                 uuid: t.uuid.to_vec(), version: t.version, declaration_sha256: t.declaration.to_vec(),
             }),
@@ -364,7 +372,7 @@ pub(super) async fn accepted(
     use meta_protocol::source::lance::{BlobOriginal, BlobQuery};
 
     let selected = request.selection.as_ref().ok_or_else(|| invalid("missing Lance selection"))?;
-    if selected.quality_selection.is_some() || selected.ordinary_scalar_selection.is_some() || selected.original_blob_version_audit.is_some() || selected.original_blob_custody_counts || selected.protected_selection.is_some() { return Err(invalid("Not a Blob acceptance authority")); }
+    if selected.compaction_candidate.is_some() || selected.quality_selection.is_some() || selected.ordinary_scalar_selection.is_some() || selected.original_blob_version_audit.is_some() || selected.original_blob_custody_counts || selected.protected_selection.is_some() { return Err(invalid("Not a Blob acceptance authority")); }
     let (target, absolute, query) = selection(selected, None, false)?;
     if query.append.is_some() || !query.by_name() || (request.version == 0) != matches!(request.original, Some(Original::AcceptedCurrent(true))) || request.version > i64::MAX as u64 {
         return Err(invalid("invalid Lance Blob acceptance selection"));
@@ -484,6 +492,36 @@ pub(super) async fn read(
             .root
             .read_lance_declaration(target, query, worker, certificate, d, service.clock.clone())
             .await?;
+        if request.compaction_candidate == Some(true) {
+            let head = v.value.head;
+            let root = head.ordinary.ok_or(ReadFailure::Unavailable)?;
+            if head.accepted.is_some() || !(1..=256).contains(&v.value.data.len()) {
+                return Err(ReadFailure::Unavailable);
+            }
+            // The plan owner opens the actual inventory only after recording the run and its table epoch.
+            let observation = wire::LanceDeclarationObservation {
+                compaction_members: Some(v.value.data.len() as u32),
+                table_uuid: head.source.table_uuid().map_err(|_| ReadFailure::Unavailable)?.to_vec(),
+                physical_id: head.source.table_id,
+                dataset_uri: head.source.dataset_uri,
+                exact_storage_scope_sha256: head.source.exact_storage_scope_sha256.to_vec(),
+                selection: Some(request),
+                applied: Some(wire_log(v.applied)),
+                observed_at: Some(wire_time(v.observed)),
+                observation_expires_at: Some(wire_time(v.expires_at)),
+                declaration: v.value.declaration.document,
+                generation: head.source.generation,
+                head_revision: head.head_revision,
+                version: head.version,
+                row_count: head.rows,
+                schema_sha256: head.schema_sha256.to_vec(),
+                declaration_sha256: v.value.declaration.declaration_sha256.to_vec(),
+                head_payload_sha256: root.payload_sha256.to_vec(),
+                ..Default::default()
+            };
+            v.publication.check(service.clock.as_ref())?;
+            return Ok(R::Observation(observation));
+        }
         if let Some(wire::lance_blob_reader_selection::Exact::ReleasedPublicRoot(_))=request.original_blob_reader.as_ref().and_then(|r|r.exact.as_ref()) {
             let [acquired_revision,retired_anchor_revision,terminal_timestamp_ms]=v.value.sql_release.ok_or(ReadFailure::Unavailable)?;
             let observation=wire::LanceDeclarationObservation{selection:Some(request),applied:Some(wire_log(v.applied)),
@@ -637,7 +675,7 @@ pub(super) async fn read(
             _ => return Err(ReadFailure::Unavailable),
         }};
         let observation = wire::LanceDeclarationObservation {
-            original_oss_btree_data_sha256, maintenance,
+            compaction_members: None, original_oss_btree_data_sha256, maintenance,
             data_files: v.value.data.into_iter().map(|file| wire::LanceClosedDataFile {
                 object_key: file.object_key,
                 version_id: file.version_id,
@@ -722,6 +760,51 @@ mod tests {
         request.original_blob_reader.as_mut().unwrap().exact=Some(Exact::RetainedRoot(true));
         request.physical_id="foreign".into();
         assert!(selection_id(&request).is_err());
+    }
+
+    #[test]
+    fn candidate_requires_physical_identity_and_cannot_request_retained_members() {
+        use meta_protocol::command::{InstantValue, MetaScopeRoute};
+        use meta_protocol::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE;
+        let request = wire::ReadLanceDeclarationRequest {
+            route: Some(crate::codec::wire_route(MetaScopeRoute {
+                cluster_incarnation: b"cluster".to_vec(),
+                group_id: b"root".to_vec(),
+                scope_id: SECURITY_SOURCE_PUBLICATION_SCOPE.to_vec(),
+                owner_epoch: 2,
+                directory_revision: 3,
+                authority_epoch: 4,
+            })),
+            absolute_deadline: Some(wire_time(InstantValue { epoch_second: 20, nano: 0 })),
+            coordinator_id: "coordinator".into(),
+            incarnation: "leader".into(),
+            tenant: "tenant".into(),
+            principal: "user".into(),
+            catalog: "lake".into(),
+            catalog_incarnation: "original".into(),
+            catalog_revision: 1,
+            authorization_revision: 2,
+            schema: "s".into(),
+            table: "t".into(),
+            table_uuid: vec![7; 16],
+            physical_id: "physical".into(),
+            dataset_uri: "s3://bucket/dataset.lance".into(),
+            compaction_candidate: Some(true),
+            ..Default::default()
+        };
+        assert!(selection(&request, None, false).unwrap().2.exact_compaction_candidate());
+        let mut by_name = request.clone();
+        by_name.table_uuid.clear();
+        by_name.physical_id.clear();
+        by_name.dataset_uri.clear();
+        assert!(selection(&by_name, None, false).is_err());
+        let mut mixed = request.clone();
+        mixed.original_version = 2;
+        mixed.original_fingerprint = vec![3; 32];
+        assert!(selection(&mixed, None, false).is_err());
+        let mut ambiguous = request;
+        ambiguous.compaction_candidate = Some(false);
+        assert!(selection(&ambiguous, None, false).is_err());
     }
 
     #[test]

@@ -118,6 +118,9 @@ pub(super) fn sources_at(selected:&mut Selected<'_,'_>,row:&Row,acl:&CurrentAcl<
     use meta_protocol::managed::iceberg::PaimonSchemaPurpose;
     use meta_protocol::source::catalog::{catalog_current_key, CatalogCell,DeploymentUse};
 
+    if training::history::is_history(row) {
+        return super::history::qualified_hold(selected, row, acl);
+    }
     for hold in &row.holds {
         if hold.ordinary.is_some() {
             let Some(cut) = super::ordinary_iceberg::selected(selected, row, hold, &acl.direct_roles.principal)? else { return Ok(false); };

@@ -17,7 +17,6 @@ import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
@@ -132,8 +131,7 @@ public final class LanceRecordedCompactionDeployment {
         /**
          * Composes the planner and publisher from the existing Coordinator owners.
          * @param inventory installed connector service inventory
-         * @param journal live execution journal borrowed by the planner and publisher
-         * @param planning original planning window authority
+         * @param journal original planning and finalization task window authority
          * @param tasks existing task dispatcher
          * @param placement scheduler for the admitted worker set
          * @param liveWorkers current registered workers
@@ -141,8 +139,8 @@ public final class LanceRecordedCompactionDeployment {
          * @param originalOwner durable owner of each original planning run
          * @param originalGrants physical grants of the original publication
          */
-        public Runtime(ConnectorServiceAccess inventory, QueryStateJournal journal,
-                LanceRecordedPlanningDispatch.Journal planning, TaskDispatcher tasks,
+        public Runtime(ConnectorServiceAccess inventory, LanceQualifiedFinalization.Journal journal,
+                TaskDispatcher tasks,
                 WorkerSelector placement, Supplier<List<WorkerInfo>> liveWorkers, LongSupplier controlEpoch,
                 Function<CompactionPlanningRequest, ExecutionAnchor> originalOwner,
                 LanceCompactionPlanningArtifact.GrantSource originalGrants) {
@@ -157,7 +155,7 @@ public final class LanceRecordedCompactionDeployment {
             // Provide the two operations that borrow the journal; never hand its lifecycle to a caller.
             this.recordedCompactionDispatchFactory = (remote, peers, transport, authorization, maxActiveRuns) ->
                     new JournalControls(
-                            new LanceRecordedPlanningDispatch(planning, tasks, remote, transport.exitWait()),
+                            new LanceRecordedPlanningDispatch(journal, tasks, remote, transport.exitWait()),
                             new LanceQualifiedFinalization(peers, transport.mutualTlsClient(), authorization,
                                     transport.clock(), journal, tasks, transport.exitWait(), maxActiveRuns));
         }

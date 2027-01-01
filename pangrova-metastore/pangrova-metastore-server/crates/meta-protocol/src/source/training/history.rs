@@ -122,6 +122,25 @@ struct Ledger {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Snapshot { manifest_sha256: String, source_read_identity: String, published_at: String }
 
+/// Discriminator only. A live hold must also match the authoritative original head.
+pub fn is_history(row: &Row) -> bool {
+    matches!(row.holds.as_slice(), [h] if h.lance.is_some())
+        && serde_json::from_slice::<Document>(&row.document).is_ok_and(|doc|
+            serde_json::from_str::<Plan>(&doc.logical.definition_json).is_ok())
+}
+
+pub fn published_manifest(row: &Row) -> Option<Hash> {
+    if row.control.stage != 1 { return None; }
+    let ledger: Ledger = serde_json::from_slice(&row.control.records).ok()?;
+    let digest = ledger.snapshot?.manifest_sha256;
+    if digest.len() != 64 || !digest.is_ascii() { return None; }
+    let mut manifest = [0; 32];
+    for (byte, pair) in manifest.iter_mut().zip(digest.as_bytes().chunks_exact(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    (manifest != [0; 32] && hex(&manifest) == digest).then_some(manifest)
+}
+
 fn published(row: &Row, manifest: &Hash, identity: &str, purpose: Purpose) -> bool {
     let enroll = purpose == Purpose::Enroll;
     if row.control.stage != u8::from(!enroll) || (*manifest == [0; 32]) != enroll {

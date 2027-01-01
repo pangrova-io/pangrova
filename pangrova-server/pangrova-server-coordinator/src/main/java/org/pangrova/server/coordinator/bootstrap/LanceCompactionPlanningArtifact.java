@@ -113,7 +113,7 @@ public final class LanceCompactionPlanningArtifact {
             var retained = authority.openPlanningSource(admission);
             var assignment = new LanceRecordedPlanningSourceEndpoint.Assignment(authority, admission, profile);
             return open(declaration, assignment, retained, () -> authority.openPlanningSource(admission),
-                    authority::completeNoRewrite, Optional.of(authority), current);
+                    authority::completeNoRewrite, ignored -> authority, current);
         };
     }
 
@@ -133,7 +133,8 @@ public final class LanceCompactionPlanningArtifact {
                 var reopened = source.select(request).members();
                 original.requireOriginal(request, reopened, profile);
                 return reopened;
-            }, source::completeNoRewrite, Optional.empty(), current);
+            }, source::completeNoRewrite, plan -> new MetaLanceCompactionPublication(source, selected, selected.slots(plan),
+                    profile, current), current);
         };
     }
 
@@ -141,7 +142,8 @@ public final class LanceCompactionPlanningArtifact {
             LanceRecordedPlanningSourceEndpoint.Assignment assignment, LanceCompactionAuthority.StageSource retained,
             java.util.function.Supplier<LanceCompactionAuthority.StageSource> reopen,
             java.util.function.Consumer<LanceCompactionAuthority.NoRewrite> completeEmpty,
-            Optional<LanceCompactionAuthority> writer, Runnable current) {
+            java.util.function.Function<org.pangrova.connector.api.compaction.CompactionPlan,
+                    LanceCompactionAuthority> writer, Runnable current) {
         var admission = assignment.original();
         var request = admission.request();
         var original = admission.source();
@@ -155,8 +157,7 @@ public final class LanceCompactionPlanningArtifact {
         actual.requireOriginal(request, reopen.get());
         boolean empty = actual.pages().size() == 1 && actual.pages().get(0).groups().isEmpty();
         var publishing = empty ? Optional.<WorkerCompactionPlanningLease.PublicationInvoker>empty()
-                : Optional.of(finalization.originalPublisher(writer.orElseThrow(
-                        () -> new IllegalStateException("Lance rewrite requires a qualified publication owner")),
+                : Optional.of(finalization.originalPublisher(writer.apply(actual.plan()),
                         () -> inventory.acquireService(declaration.provider(), LanceCompactionCatalogFormat.class)
                                 .orElseThrow(() -> new IllegalStateException("Original Lance publisher missing")),
                         request, original, profile, retained.btreeContributor(), grants.original(request),

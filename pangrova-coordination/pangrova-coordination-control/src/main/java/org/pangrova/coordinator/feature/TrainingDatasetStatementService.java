@@ -742,7 +742,7 @@ public final class TrainingDatasetStatementService {
                     || !requested.retentionUntil().isAfter(clock.instant())) {
                 throw invalid("Retained history requires one fixed source and future retention");
             }
-            var selectedSession = sourceSession(session, requested);
+            var selectedSession = historySourceSession(session, requested);
             var pinOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
             var context = retention.captureHistoryContext(selectedSession, requested.primary(), pinOwner,
                     historyDataset(key, Optional.empty()));
@@ -817,16 +817,14 @@ public final class TrainingDatasetStatementService {
 
     void authorizeHistorySource(QuerySession caller,
             org.pangrova.connector.api.metadata.table.QualifiedTableName name) {
-        var authorization = access.beginReadAuthorization(caller.userIdentity());
-        authorization.requireSelect(name.catalog(), name.schema(), name.table());
-        authorization.requireUnfilteredMetadata(name.catalog(), name.schema(), name.table());
+        access.checkRetainedEventHistory(caller.userIdentity(), caller.tenantId(),
+                name.catalog(), name.schema(), name.table(), false);
     }
 
     private FeatureSourceCompiler.CompiledSource compileHistory(
             TrainingDatasetDefinitionValidator.Definition definition,
             QuerySession session, TrainingDatasetSourceRetention.HistoryContext context) {
-        var compiled = compiler.compileForExport(definition.query(), session,
-                Map.of(definition.primary().name(), context.base().selection()), Map.of());
+        var compiled = compiler.compileHistory(definition.query(), session, definition.primary().name(), context.base());
         var relation = compiled.relation();
         DatasetSelectedSourceEvidence.requireSelection(context.hold(), exactScan(relation, definition.primary()),
                 relation.requireSourceSchema(context.hold().source().id()));
@@ -2655,14 +2653,14 @@ public final class TrainingDatasetStatementService {
         var selected = validator.restoreRealtimeHistory(logical);
         var definition = selected.definition();
         requirePersistedDefinition(logical, version, definition);
-        var members = authorizeSource(version, logical, caller);
+        var members = authorizeHistoryMembers(version, logical, caller);
         authorizeTarget(key, caller);
         if (members.size() != 1 || version.definition().publicSourceVector()
                 || version.definition().privateSingletonQualification()
                 || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
             throw invalid("Retained event history requires its original private scalar source");
         }
-        var session = sourceSession(caller, definition);
+        var session = historySourceSession(caller, definition);
         var context = retention.restoreHistoryContext(session, definition.primary(), selected.selector(),
                 version.definition().pinOwner(), version.definition().sourceCatalogSha256(),
                 historyDataset(key, version.readManifestSha256()));
@@ -2693,7 +2691,7 @@ public final class TrainingDatasetStatementService {
         var version = requireVersion(key);
         DatasetRealtimeHistorySelector.fromDefinition(logical).orElseThrow(
                 () -> invalid("Missing original retained history selector"));
-        authorizeSource(version, logical, caller);
+        authorizeHistoryMembers(version, logical, caller);
         authorizeTarget(key, caller);
         return retention.requireDeployment(TrainingDatasetSourceRetention.name(version.definition().source()),
                 key.id().tenantId(), version.definition().sourceCatalogSha256()).descriptor();
@@ -2715,7 +2713,7 @@ public final class TrainingDatasetStatementService {
             }
             if (version.state() == TrainingDatasetState.PUBLISHED) {
                 requireHistoryPublication(logical, version, compiled.intent(), hold);
-                validateRetainedSource(version);
+                lifecycle.requireHistoryHold(version, hold, clock.instant());
                 return version;
             }
             if (version.state() != TrainingDatasetState.DEFINED && version.state() != TrainingDatasetState.PUBLISHING) {
@@ -2724,10 +2722,7 @@ public final class TrainingDatasetStatementService {
             limits.requireCurrent();
             version = lifecycle.reservePublication(key, compiled.intent(), clock.instant());
             if (owner.isClosed()) throw invalid("Retained history publication lost its original query");
-            version = lifecycle.confirmSourceHold(key, compiled.intent(), hold, member -> {
-                if (owner.isClosed()) throw invalid("Retained history publication lost its original query");
-                retention.pin(member, compiled.context().context());
-            }, clock.instant());
+            version = lifecycle.confirmHistoryHold(key, compiled.intent(), hold, clock.instant());
             var selection = compiled.context().restore(compiled.selector()).bind(historyDataset(key, Optional.empty()));
             var page = historyPlanner.planRetainedRealtimeEventPage(compiled.context().context().connector(), selection,
                     "", 1, limits);
@@ -2737,7 +2732,6 @@ public final class TrainingDatasetStatementService {
             }
             if (owner.isClosed()) throw invalid("Retained history publication lost its original query");
             compiled.context().context().deployment().verifyCurrent();
-            retention.validate(version, lifecycle.sourceHolds(key).get(0));
             limits.requireCurrent();
             var publication = new SnapshotPublication(snapshotFingerprint(version.definition(), logical,
                     compiled.intent(), hold.readIdentity()), hold.readIdentity(), clock.instant());
@@ -3708,7 +3702,7 @@ public final class TrainingDatasetStatementService {
                         logical.normalizedPlanSha256())) {
             throw invalid("Original history task differs from the exact published Dataset read");
         }
-        var members = validateRetainedSource(version);
+        var members = lifecycle.sourceHolds(key);
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(version, members);
         selector.requireHold(hold);
         requireHistoryPublication(logical, version, intent, hold);
@@ -3733,7 +3727,7 @@ public final class TrainingDatasetStatementService {
         org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.requireImmutableRetention(
                 task.getSplits(0).getFileDetail().getLanceRealtimeHistory(),
                 version.definition().retentionUntil().toEpochMilli());
-        retention.validate(version, members.get(0));
+        lifecycle.requireHistoryHold(version, hold, clock.instant());
         return header.planSha256();
     }
 
@@ -3755,7 +3749,7 @@ public final class TrainingDatasetStatementService {
         var version = requireVersion(key);
         var definition = validator.restoreRealtimeHistory(logical).definition();
         requirePersistedDefinition(logical, version, definition);
-        authorizeSource(version, logical, caller);
+        authorizeHistoryMembers(version, logical, caller);
         authorizeTarget(key, caller);
         requireReadableHistory(version, manifestSha256);
         if (definition.primary().snapshotId() != 2) {
@@ -3774,15 +3768,19 @@ public final class TrainingDatasetStatementService {
 
     private void requireMergeAccess(QuerySession caller,
             org.pangrova.connector.api.metadata.table.QualifiedTableName name) {
-        var actor = caller.userIdentity();
-        authorizeHistorySource(caller, name);
-        access.checkCanAlterTable(actor, name.catalog(), name.schema(), name.table());
-        var masks = access.getColumnMasks(actor, name.catalog(), name.schema(), name.table());
-        if (access.getRowFilter(actor, name.catalog(), name.schema(), name.table()).isPresent()
-                || org.pangrova.connector.api.metadata.RealtimeCdcEventSchema.names().stream()
-                        .anyMatch(column -> masks.mask(column).isPresent())) {
-            throw invalid("Realtime base maintenance requires unfiltered, unmasked access to every event column");
-        }
+        access.checkRetainedEventHistory(caller.userIdentity(), caller.tenantId(),
+                name.catalog(), name.schema(), name.table(), true);
+    }
+
+    private List<SourceHoldStatus> authorizeHistoryMembers(Version version, TrainingDatasetVersion logical,
+            QuerySession caller) {
+        return DatasetRetainedSourceAuthority.requireSelect(version, logical, lifecycle.sourceHolds(
+                version.definition().key()), source -> authorizeHistorySource(caller, source));
+    }
+
+    private QuerySession historySourceSession(QuerySession session, TrainingDatasetDefinitionValidator.Definition definition) {
+        if (definition.sources().size() != 1) throw invalid("Retained history requires one event source");
+        return sourceSession(session, definition, source -> authorizeHistorySource(session, source));
     }
 
     private void requireReadableHistory(Version version, String manifestSha256) {
@@ -3800,8 +3798,9 @@ public final class TrainingDatasetStatementService {
         requireReadableHistory(version, manifestSha256);
         var hold = compiled.context().hold();
         requireHistoryPublication(logical, version, compiled.intent(), hold);
-        validateRetainedSource(version);
-        var ownerValidator = retention.ownerValidator(version, compiled.members());
+        lifecycle.requireHistoryHold(version, hold, clock.instant());
+        Consumer<DatasetSourceHold> ownerValidator = member ->
+                lifecycle.requireHistoryHold(version, member, clock.instant());
         var fence = DatasetRetainedSourceAuthority.pinnedFence(version, logical, compiled.members(),
                 compiled.relation(), ownerValidator);
         var read = new SnapshotRead(version, compiled.session().withSnapshotReadFence(fence),
@@ -4071,10 +4070,16 @@ public final class TrainingDatasetStatementService {
     }
 
     private QuerySession sourceSession(QuerySession session, TrainingDatasetDefinitionValidator.Definition definition) {
+        return sourceSession(session, definition, source -> access.checkCanSelectFromTable(
+                session.userIdentity(), source.catalog(), source.schema(), source.table()));
+    }
+
+    private static QuerySession sourceSession(QuerySession session, TrainingDatasetDefinitionValidator.Definition definition,
+            java.util.function.Consumer<org.pangrova.connector.api.metadata.table.QualifiedTableName> authorize) {
         var snapshots = new HashMap<String, Long>();
         for (var selector : definition.sources()) {
             var source = selector.name();
-            access.checkCanSelectFromTable(session.userIdentity(), source.catalog(), source.schema(), source.table());
+            authorize.accept(source);
             if (snapshots.putIfAbsent(selector.plannerKey(), selector.snapshotId()) != null) {
                 throw invalid("Dataset source selectors collide in the authenticated planner");
             }

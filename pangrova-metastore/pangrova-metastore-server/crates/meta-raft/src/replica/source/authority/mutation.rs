@@ -60,6 +60,7 @@ impl SourceMutation {
                 task.plan.source,
                 meta_protocol::source::task::OriginalTaskSource::LanceGenesis(_)
                     | meta_protocol::source::task::OriginalTaskSource::LanceRetainedMedia(_)
+                    | meta_protocol::source::task::OriginalTaskSource::LanceRetainedFile { .. }
             ) && matches!(
                 task.action,
                 SourceTaskAction::FreezePlan | SourceTaskAction::Issue { .. }

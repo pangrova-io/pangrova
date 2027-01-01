@@ -37,22 +37,46 @@ impl Name {
         }
     }
 
-    pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
+    pub fn prefix(
+        generation: u64,
+        tenant: &str,
+        catalog: &str,
+        incarnation: &str,
+    ) -> Result<Vec<u8>, CodecError> {
         let mut p = generation_prefix(generation)?;
         p.extend([TAG, 1]);
         framed(&mut p, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
-        self.append(&mut p)?;
+        Self::deployment(&mut p, tenant, catalog, incarnation)?;
         Ok(p)
     }
 
-    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        for value in [&self.tenant, &self.catalog, &self.incarnation, &self.schema] {
-            field(p, value)?;
-        }
+    pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
+        let mut p = Self::prefix(generation, &self.tenant, &self.catalog, &self.incarnation)?;
+        self.append_schema(&mut p)?;
+        Ok(p)
+    }
+
+    fn deployment(
+        p: &mut Vec<u8>,
+        tenant: &str,
+        catalog: &str,
+        incarnation: &str,
+    ) -> Result<(), CodecError> {
+        field(p, tenant)?;
+        field(p, catalog)?;
+        field(p, incarnation)
+    }
+
+    fn append_schema(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.schema == crate::managed::iceberg::VisibleNames::RESERVED {
             return Err(CodecError::Inconsistent);
         }
-        Ok(())
+        field(p, &self.schema)
+    }
+
+    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        Self::deployment(p, &self.tenant, &self.catalog, &self.incarnation)?;
+        self.append_schema(p)
     }
 
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -199,7 +223,19 @@ mod tests {
             tenant: "a".into(), catalog: "lake".into(), incarnation: "c1".into(), schema: "Exact".into(),
         };
         let other = Name {schema:"exact".into(), ..name.clone()};
-        assert_ne!(name.key(2).unwrap(), other.key(2).unwrap());
+        let key = name.key(2).unwrap();
+        let prefix = Name::prefix(2, "a", "lake", "c1").unwrap();
+        assert!(key.starts_with(&prefix));
+        assert!(other.key(2).unwrap().starts_with(&prefix));
+        assert_ne!(key, other.key(2).unwrap());
+        for foreign in [
+            Name::prefix(3, "a", "lake", "c1"),
+            Name::prefix(2, "ab", "lake", "c1"),
+            Name::prefix(2, "a", "lake2", "c1"),
+            Name::prefix(2, "a", "lake", "c12"),
+        ] {
+            assert!(!key.starts_with(&foreign.unwrap()));
+        }
         let mut row = Namespace {name, generation: 3, live:false};
         let cell = SourceCell::LanceNamespace(Box::new(row.clone()));
         assert_eq!(SourceCell::decode(&cell.encode(5).unwrap()).unwrap(), (5, cell));
@@ -219,6 +255,7 @@ pub enum Purpose {
     DropSchema,
     DropTable,
     CreateTable,
+    DescribeTable,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Observed {
@@ -226,10 +263,84 @@ pub struct Observed {
     pub generation: u64,
     pub live: bool,
     pub table: Option<Binding>,
+    pub description: Option<Description>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Binding {
     pub uuid: [u8; 16],
     pub declaration: Hash,
     pub version: u64,
+}
+
+/// Only the column declaration is returned. The handle, storage location and properties stay private.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Description {
+    pub columns: Vec<u8>,
+    pub digest: Hash,
+}
+
+impl Description {
+    pub fn project(d: &Declaration) -> Result<Self, CodecError> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Deserialize)]
+        struct Table {
+            schema: String,
+            table: String,
+        }
+        #[derive(Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct Column {
+            name: String,
+            #[serde(rename = "type")]
+            kind: String,
+            signature: Signature,
+        }
+        #[derive(Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct Signature {
+            base: String,
+            parameters: Vec<Parameter>,
+        }
+        #[derive(Deserialize, Serialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Parameter {
+            long_value: Option<i64>,
+            type_signature: Option<Signature>,
+            field_name: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Document {
+            catalog: String,
+            tenant_id: String,
+            table: Table,
+            table_id: String,
+            dataset_uri: String,
+            schema_fence: String,
+            version: u64,
+            revision: u64,
+            row_count: u64,
+            columns: Vec<Column>,
+        }
+        if d.document.len() > MAX_DECLARATION || Hash::from(Sha256::digest(&d.document)) != d.declaration_sha256 {
+            return Err(CodecError::Inconsistent);
+        }
+        let doc: Document = serde_json::from_slice(&d.document).map_err(|_| CodecError::Inconsistent)?;
+        let id = &d.source;
+        if doc.catalog != id.table.catalog || doc.tenant_id != id.table.tenant
+            || doc.table.schema != id.table.schema || doc.table.table != id.table.table
+            || doc.table_id != id.table_id || doc.dataset_uri != id.dataset_uri
+            || doc.schema_fence != STANDARD.encode(d.schema_sha256)
+            || doc.version != 0 || doc.revision != 1 || doc.row_count != 0 || doc.columns.is_empty()
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        let columns = serde_json::to_vec(&doc.columns).map_err(|_| CodecError::Inconsistent)?;
+        if columns.len() > MAX_DECLARATION {
+            return Err(CodecError::Bounds);
+        }
+        Ok(Self { digest: Sha256::digest(&columns).into(), columns })
+    }
 }

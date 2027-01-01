@@ -27,7 +27,8 @@ final class TaskAdmissionControl {
         boolean existingCleanup = known || owner.taskAdmissions.deadlineExpired(request.getDeadlineEpochMs());
         String id = attempt.getTaskId();
         boolean maintenance = owner.metaTaskAdmissionConfigured()
-                && (id.startsWith("compact-") || id.startsWith("lance-recorded-planning-"));
+                && (id.startsWith("compact-") || id.startsWith("lance-recorded-planning-")
+                        || id.startsWith("lance-finalization-"));
         if (maintenance && known && owner.taskAdmissions.sealedWithoutOwner(request)) {
             return Optional.of(CanonicalTaskAdmissionSeals.closedWithoutOwner(request));
         }

@@ -59,15 +59,17 @@ pub(super) fn advance(
     page: Option<Cell>,
     revision: u64,
     clock: (InstantValue, InstantValue),
-) -> Result<Option<Change>, PlanError> {
+) -> Result<Option<(Change,bool)>, PlanError> {
     let (now, expires) = clock;
     // The run-level seal requires independent verification of the proposal and
     // all dispatches. It must never be reachable as a generic slot update.
-    if !check && row.group.is_none() && matches!(row.phase, Phase::Sealed(_)) {
+    if !check && row.group.is_none() && matches!(row.phase, Phase::Sealed(_)|Phase::LanceSealed(_)) {
         return Err(conflict());
     }
     if row.phase == Phase::Iceberg {
         authorize(selected, row, now, expires)?;
+    } else if row.phase.lance(){
+        if check {lance::authorize(selected,row,now)?;} else {lance::authorize_output(owner,selected,row,now)?;}
     } else {
         authorize_paimon(selected, row)?;
     }
@@ -82,28 +84,30 @@ pub(super) fn advance(
         else {
             return Err(conflict());
         };
+        let sealed=check && matches!(row.phase,Phase::LanceSealed(_));
         if issuer != *owner
-            || value.settled.is_some()
+            || value.settled.is_some() && !sealed
+            || row.phase.lance() && value.plan!=row.fingerprint
             || value.attempts.get((group.number - row.id.ordinal) as usize) != Some(&group.attempt)
         {
             return Err(conflict());
         }
-        window(
+        if !sealed || value.settled.is_some() {window(
             selected,
             owner,
             &row.id,
             group.number,
             &group.attempt,
             Some(&group.request),
-            false,
-        )?;
+            sealed,
+        )?;}
         let key = row.admission().objects_key(g, None).map_err(err)?;
         let Some(Cell::Objects(parent, time)) = selected.compaction_cell(key)? else {
             return Err(conflict());
         };
         if !parent.same_parent(row)
-            || !parent.slots.is_empty()
-            || !matches!(parent.phase, Phase::Iceberg | Phase::Admitted)
+            || !sealed && !parent.slots.is_empty()
+            || !sealed && !matches!(parent.phase, Phase::Iceberg | Phase::Admitted | Phase::LanceAdmitted)
         {
             return Err(conflict());
         }
@@ -121,7 +125,7 @@ pub(super) fn advance(
     if check {
         // The SDK must inspect the parent before admit or beginStage.
         // Only this side-effect-free check may observe an absent ledger.
-        if row.phase == Phase::Admitted && previous.is_none() {
+        if matches!(row.phase, Phase::Admitted | Phase::LanceAdmitted) && previous.is_none() {
             return Ok(None);
         }
         if previous != Some(row) {
@@ -132,11 +136,12 @@ pub(super) fn advance(
     if !row.advances(previous) {
         return Err(conflict());
     }
-    Ok(Some(put(
+    let entered = previous.is_some_and(|old| row.starts_lance_output(old));
+    Ok(Some((put(
         g,
         revision,
         Cell::Objects(Box::new(row.clone()), admitted),
-    )?))
+    )?, entered)))
 }
 
 /// Both the SDK and the stage owner use the exact original, immutable snapshot.
@@ -156,7 +161,7 @@ pub(super) fn authorize_original_paimon(selected:&mut Selected<'_,'_>,row:&Ledge
         source::catalog::{catalog_current_key, CatalogCell},
     };
     let q = &row.input;
-    if row.phase == Phase::Iceberg || q.tenant != run.tenant || q.principal != run.actor {
+    if row.phase == Phase::Iceberg || row.phase.lance() || q.tenant != run.tenant || q.principal != run.actor {
         return Err(PlanError::Denied);
     }
     let key = catalog_current_key(selected.generation, &q.catalog).map_err(err)?;

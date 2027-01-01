@@ -5,7 +5,7 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalObserverDrain;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDrain;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
@@ -27,7 +27,7 @@ final class LanceFinalizationSequence {
 
     /** The dispatcher obtains the peer from the private connection, never from the reply body. */
     record AuthenticatedReply(String peerId, WorkerExecutionIdentity peer, LanceCompactionFinalJoin joined,
-            Optional<FinalObserverDrain> drain) {
+            Optional<FinalizationDrain> drain) {
         AuthenticatedReply(String peerId, WorkerExecutionIdentity peer, LanceCompactionFinalJoin joined) {
             this(peerId, peer, joined, Optional.empty());
         }
@@ -39,7 +39,7 @@ final class LanceFinalizationSequence {
             Objects.requireNonNull(drain);
         }
 
-        AuthenticatedReply withObserverDrain(FinalObserverDrain original) {
+        AuthenticatedReply withDrain(FinalizationDrain original) {
             return new AuthenticatedReply(peerId, peer, joined, Optional.of(original));
         }
     }
@@ -100,7 +100,11 @@ final class LanceFinalizationSequence {
     private AuthenticatedReply join(FinalizationDispatch role, SourcePrepareInvocation issued,
             Runnable requireCurrent) throws IOException {
         var reply = reply(role, issued, requireCurrent);
-        if (authority.joinFinalization(role, reply.joined(), reply.peerId(), reply.peer()).joinedSha256().isEmpty()) {
+        var drain = reply.drain().orElseThrow(() ->
+                new IllegalStateException("Original Lance producer has no physical release receipt"));
+        drain.requireOriginal(issued, role.lease());
+        if (authority.joinFinalization(role, reply.joined(), reply.peerId(), reply.peer(), drain)
+                .joinedSha256().isEmpty()) {
             throw new IllegalStateException("Lance finalization reply did not join the original invocation");
         }
         return reply;

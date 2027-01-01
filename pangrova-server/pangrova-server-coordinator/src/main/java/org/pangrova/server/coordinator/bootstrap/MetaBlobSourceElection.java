@@ -73,6 +73,16 @@ final class MetaBlobSourceElection {
         frames = objects;
     }
 
+    synchronized void requireRegistered(TaskRequest task, String worker) {
+        var selected = registrations.get(Partition.from(task.getAttempt()));
+        if (plan == null || registrations.size() != plan.partitions().size()
+                || !registrations.keySet().containsAll(plan.partitions())
+                || selected == null || !selected.worker().equals(worker) || !selected.task().equals(task)
+                || !selected.deadline().isAfter(Instant.now()) || election != null) {
+            throw new SecurityException("Incomplete or replaced Meta Blob task registration");
+        }
+    }
+
     synchronized void release(OriginalSourceTaskSelection.Released release) {
         var key = Partition.from(release.request().getAttempt());
         var registered = registrations.get(key);

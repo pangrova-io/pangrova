@@ -1,7 +1,8 @@
-//! A single same-parent retained-media input, not a general read authorization.
+//! Original input selected by a same-parent Blob or a separate held Stage FILE.
 use super::*;
 use meta_capability::original_v2::pangrova::protocol::v2::{
-    LanceWriteBinding, OriginalArrowRetainedMediaInput, RuntimeCommandResponse,
+    LanceWriteBinding, OriginalArrowInputAllocation, OriginalArrowRetainedFileInput,
+    OriginalArrowRetainedMediaInput, RuntimeCommandResponse,
 };
 use prost::Message;
 
@@ -151,21 +152,83 @@ impl Media {
         })
     }
 }
+/// The live pin is checked separately at every issuance and commit.
+pub fn file_digest(
+    head: &SourceHead, allocation: &OriginalArrowInputAllocation, execution: &str,
+) -> Result<Hash, CodecError> {
+    let file = allocation.retained_file.as_ref().ok_or(CodecError::Inconsistent)?;
+    let snapshot = file.source_snapshot.as_ref().ok_or(CodecError::Inconsistent)?;
+    let revision = file.revision.as_ref().ok_or(CodecError::Inconsistent)?;
+    if head.version == 0 || head.accepted.is_none() || !head.source.dataset_uri.starts_with("s3://")
+        || allocation.retained_media.is_some() || allocation.maximum_rows != 1
+        || file.destination_column.is_empty() || !allocation.write_column_names.contains(&file.destination_column)
+        || file.execution_id != execution || file.source_hold_id != format!("stage-file-read:{execution}")
+        || snapshot.tenant_id != head.source.table.tenant || snapshot.table_id == head.source.table_id
+        || !snapshot.dataset_uri.starts_with("s3://") || snapshot.dataset_uri == head.source.dataset_uri
+        || revision.provider != 1 || !revision.size_bytes.is_some_and(|size|
+            size > 0 && size <= 8 * 1024 * 1024 && size <= allocation.maximum_object_bytes)
+    {
+        return Err(CodecError::Inconsistent);
+    }
+    Ok(file_hash(file))
+}
+
+pub fn file_hash(file: &OriginalArrowRetainedFileInput) -> Hash {
+    sha(&file.encode_to_vec())
+}
+
+pub fn matches_file(
+    file: &OriginalArrowRetainedFileInput, input: &Hash,
+    q: &crate::source::file::import::retained::Selection,
+    root: &crate::source::file::import::retained::Root,
+    configuration: &Hash,
+) -> bool {
+    use meta_capability::original_v2::pangrova::protocol::v2::Checksum;
+    let matches = |checksum: Option<&Checksum>, h: &Hash| {
+        checksum.is_some_and(|v| v.algorithm == 1 && v.digest.as_slice() == h)
+    };
+    let Some(s) = &file.source_snapshot else { return false };
+    let Some(catalog) = &s.catalog else { return false };
+    let Some(revision) = &file.revision else { return false };
+    let src = &q.source;
+    let fingerprint = crate::source::publication::hex(&q.fingerprint);
+    file_hash(file) == *input && file.execution_id == q.owner.execution_id
+        && file.source_hold_id == format!("stage-file-read:{}", q.owner.execution_id)
+        && file.source_schema == src.table.schema && file.source_table == src.table.table
+        && file.source_column == q.field && !file.destination_column.is_empty()
+        && file.exact_locator == root.locator && file.mime_type == root.mime
+        && file.file_publication_id == crate::source::compaction::uuid(&q.publication)
+        && root.winner.target.id == q.publication && matches(file.content_sha256.as_ref(), &root.winner.target.content)
+        && revision.provider == 1 && root.winner.target.provider == 1
+        && revision.scope_sha256 == root.backend && revision.object_key == root.winner.target.key
+        && revision.version_id == root.winner.version && revision.size_bytes == Some(root.bytes)
+        && catalog.catalog_name == src.table.catalog && catalog.connector_provider == "lance"
+        && catalog.catalog_incarnation_id == src.deployment_incarnation
+        && catalog.catalog_revision == src.deployment_revision
+        && matches(catalog.configuration_fingerprint.as_ref(), configuration)
+        && s.table_id == src.table_id && s.table_generation == src.generation && s.dataset_uri == src.dataset_uri
+        && s.version == q.version && s.tenant_id == src.table.tenant && s.membership_id == fingerprint
+        && s.manifest_relative_path == format!("_pangrova/prepared/{fingerprint}.manifest")
+        && matches(s.manifest_sha256.as_ref(), &q.manifest) && matches(s.physical_schema_sha256.as_ref(), &q.schema)
+        && s.size_bytes == q.manifest_bytes && s.naming_scheme == "V2" && s.closure_profile == 0
+        && s.accepted_origin_catalog_revision == src.deployment_revision
+        && s.exact_revision_scope_sha256 == src.exact_storage_scope_sha256
+}
+
 pub(super) fn matches_original(
     source: &OriginalTaskSource,
     head: &SourceHead,
     original: &LanceWriteBinding,
     execution: &str,
 ) -> bool {
-    let media = original
-        .original_input_allocation
-        .as_ref()
-        .and_then(|a| a.retained_media.as_ref());
-    match (source, media) {
-        (OriginalTaskSource::LanceRetainedMedia(v), Some(_)) => {
+    let Some(a) = original.original_input_allocation.as_ref() else { return false };
+    match (source, a.retained_media.as_ref(), a.retained_file.as_ref()) {
+        (OriginalTaskSource::LanceRetainedMedia(v), Some(_), None) => {
             Media::from_original(head, original, execution).as_ref() == Ok(v.as_ref())
         }
-        (OriginalTaskSource::LanceRetainedMedia(_), _) | (_, Some(_)) => false,
-        _ => true,
+        (OriginalTaskSource::LanceRetainedFile { input, target }, None, Some(_)) =>
+            target.as_ref() == &head.source && file_digest(head, a, execution).as_ref() == Ok(input),
+        (OriginalTaskSource::Lance(_) | OriginalTaskSource::LanceGenesis(_), None, None) => true,
+        _ => false,
     }
 }

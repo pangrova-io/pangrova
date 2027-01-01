@@ -50,6 +50,9 @@ pub enum Phase {
     Admitted,
     Writing,
     Sealed(Hash),
+    LanceAdmitted,
+    LanceWriting,
+    LanceSealed(Hash),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Input {
@@ -84,6 +87,11 @@ fn write(p: &mut Vec<u8>, s: &str) -> Result<(), CodecError> {
         return Err(CodecError::Bounds);
     }
     framed(p, s.as_bytes())
+}
+impl Phase {
+    pub fn lance(self)->bool {
+        matches!(self,Self::LanceAdmitted|Self::LanceWriting|Self::LanceSealed(_))
+    }
 }
 impl Ledger {
     pub fn iceberg(&self) -> Result<IcebergInputRequest, CodecError> {
@@ -125,6 +133,7 @@ impl Ledger {
     pub fn same_parent(&self, other: &Self) -> bool {
         self.admission() == other.admission()
             && (self.phase == Phase::Iceberg) == (other.phase == Phase::Iceberg)
+            && self.phase.lance() == other.phase.lance()
             && self.fingerprint == other.fingerprint
             && self.scope == other.scope
             && self.root == other.root
@@ -134,6 +143,13 @@ impl Ledger {
     /// validation has a different action bit from a state transition.
     pub fn advances(&self, before: Option<&Self>) -> bool {
         let Some(old) = before else {
+            if self.phase.lance(){
+                return match (&self.group,self.phase) {
+                    (None,Phase::LanceAdmitted)=>self.slots.is_empty(),
+                    (Some(_),Phase::LanceWriting)=>!self.slots.is_empty()&&self.slots.iter().all(|s|s.state==0),
+                    _=>false,
+                };
+            }
             if self.phase != Phase::Iceberg {
                 return self.slots.is_empty()
                     && matches!(
@@ -151,6 +167,14 @@ impl Ledger {
             return false;
         }
         if old.phase != self.phase {
+            if self.phase.lance(){
+                return match (old.phase,self.phase){
+                    (Phase::LanceAdmitted,Phase::LanceWriting)=>self.group.is_none() && self.slots.iter().all(|s|s.state==0),
+                    (Phase::LanceWriting,Phase::LanceSealed(proof))=>self.slots==old.slots &&
+                        old.seal_digest().ok()==Some(proof),
+                    _=>false,
+                };
+            }
             return self.slots == old.slots
                 && (!matches!(self.phase, Phase::Sealed(_)) || self.slots.iter().all(|s| s.state == 3))
                 && matches!(
@@ -158,7 +182,7 @@ impl Ledger {
                     (Phase::Admitted, Phase::Writing) | (Phase::Writing, Phase::Sealed(_))
                 );
         }
-        if !matches!(self.phase, Phase::Iceberg | Phase::Writing) {
+        if !matches!(self.phase, Phase::Iceberg | Phase::Writing | Phase::LanceWriting) {
             return false;
         }
         if self.slots.len() != old.slots.len() {
@@ -185,7 +209,8 @@ impl Ledger {
         crate::managed::format::canonical_root(&self.root)?;
         self.key(1)?;
         self.id.append(p)?;
-        let format = if self.phase == Phase::Iceberg { 0 } else { 2 };
+        let format = if self.phase == Phase::Iceberg { 0 } else if self.phase.lance(){4}else{2};
+        if self.phase.lance(){ self.check_lance_slots()?; }
         if let Some(g) = &self.group {
             if g.attempt == [0; 16] || self.slots.is_empty() && format == 0 {
                 return Err(CodecError::Bounds);
@@ -203,9 +228,9 @@ impl Ledger {
             Phase::Iceberg => {
                 self.iceberg()?;
             }
-            Phase::Admitted if self.slots.is_empty() => p.push(0),
-            Phase::Writing => p.push(1),
-            Phase::Sealed(proof) if self.slots.iter().all(|s| s.state == 3) => {
+            Phase::Admitted | Phase::LanceAdmitted if self.slots.is_empty() => p.push(0),
+            Phase::Writing | Phase::LanceWriting => p.push(1),
+            Phase::Sealed(proof)|Phase::LanceSealed(proof) if self.slots.iter().all(|s| s.state == 3) => {
                 require_hash(&proof)?;
                 p.push(2);
                 p.extend(proof);
@@ -245,7 +270,7 @@ impl Ledger {
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
         let prefix = format!("{}/", self.root);
-        let mut reserve = if self.phase == Phase::Writing {
+        let mut reserve = if matches!(self.phase,Phase::Writing|Phase::LanceWriting) {
             32usize
         } else {
             0
@@ -254,7 +279,7 @@ impl Ledger {
             if !ids.insert(slot.id)
                 || !names.insert(&slot.uri)
                 || slot.kind > 4
-                || slot.kind != 0 && (format == 0 || self.group.is_none())
+                || slot.kind != 0 && (format == 0 || format==2 && self.group.is_none())
                 || slot.id == [0; 16]
                 || !slot.uri.starts_with(&prefix)
                 || slot.bytes > i64::MAX as u64
@@ -292,8 +317,8 @@ impl Ledger {
         let page = PageId::read(r)?;
         let format = r.u8()?;
         let group = match format {
-            0 | 2 => None,
-            1 | 3 => Some(Group {
+            0 | 2 | 4 => None,
+            1 | 3 | 5 => Some(Group {
                 number: r.u64()?,
                 attempt: id(r)?,
                 request: hash(r)?,
@@ -302,6 +327,13 @@ impl Ledger {
         };
         let phase = if format < 2 {
             Phase::Iceberg
+        } else if format>=4 {
+            match r.u8()? {
+                0=>Phase::LanceAdmitted,
+                1=>Phase::LanceWriting,
+                2=>Phase::LanceSealed(hash(r)?),
+                _=>return Err(CodecError::Kind),
+            }
         } else {
             match r.u8()? {
                 0 => Phase::Admitted,
@@ -542,6 +574,69 @@ mod tests {
                 version: None,
             }],
         }
+    }
+
+    fn lance_group() -> Ledger {
+        let mut row = ledger();
+        row.phase = Phase::LanceWriting;
+        row.slots[0].kind = 1;
+        row.slots.push(Slot {
+            kind: 0,
+            id: [13; 16],
+            uri: format!("{}/_pangrova/maintenance/{}.rewrite", row.root, uuid(&[6; 16])),
+            ..row.slots[0].clone()
+        });
+        row
+    }
+
+    #[test]
+    fn lance_requires_a_fresh_start_and_seals_only_the_exact_original_inventory() {
+        let group = lance_group();
+        assert!(group.advances(None));
+        assert!(group.append(&mut Vec::new()).is_ok());
+        assert!(group.seal_digest().is_err());
+        let mut running = group.clone();
+        running.slots[0].state = 1;
+        assert!(running.starts_lance_output(&group));
+        assert!(!running.starts_lance_output(&running));
+        let mut both = running.clone();
+        both.slots[1].state = 1;
+        assert!(!both.starts_lance_output(&group));
+        assert!(both.starts_lance_output(&running));
+        let mut foreign = running.clone();
+        foreign.group.as_mut().unwrap().attempt = [14; 16];
+        assert!(foreign.append(&mut Vec::new()).is_err());
+        let mut verified = group;
+        for slot in &mut verified.slots {
+            slot.version = Some("data-v1".into());
+            slot.state = 3;
+        }
+        let mut sealed = verified.clone();
+        sealed.phase = Phase::LanceSealed(verified.seal_digest().unwrap());
+        assert!(sealed.advances(Some(&verified)));
+        let raw = Cell::Objects(Box::new(sealed.clone()), InstantValue { epoch_second: 17, nano: 300 });
+        let bytes = raw.bytes().unwrap();
+        assert_eq!(Cell::read(&mut Cursor::new(&bytes)).unwrap(), raw);
+        sealed.slots[1].version = Some("foreign".into());
+        assert!(sealed.append(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn lance_metadata_requires_the_original_run_and_transaction_before_manifest() {
+        let mut root = lance_group();
+        root.group = None;
+        root.slots[0].kind = 2;
+        root.slots[0].uri = format!("{}/_transactions/42-{}.txn", root.root, uuid(&root.id.run));
+        root.slots[1].kind = 3;
+        root.slots[1].uri = format!("{}/_pangrova/prepared/{}.manifest", root.root, "a".repeat(64));
+        assert!(root.append(&mut Vec::new()).is_ok());
+        root.slots[1].state = 1;
+        assert!(root.append(&mut Vec::new()).is_err());
+        root.slots[0].state = 3;
+        root.slots[0].version = Some("ack".into());
+        assert!(root.append(&mut Vec::new()).is_ok());
+        root.id.run = [19;16];
+        assert!(root.append(&mut Vec::new()).is_err());
     }
 
     #[test]

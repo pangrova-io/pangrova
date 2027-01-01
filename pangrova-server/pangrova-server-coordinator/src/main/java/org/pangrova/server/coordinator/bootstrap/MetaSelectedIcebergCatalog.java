@@ -8,7 +8,6 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
@@ -16,7 +15,6 @@ import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorMetaCatalogAuthority.Access;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -55,13 +53,13 @@ final class MetaSelectedIcebergCatalog extends MetaNativeSourceCatalog implement
     }
 
     @Override public List<String> selectedSchemaNames(ConnectorSession session) {
-        return authorized(session, Optional.empty(), cut -> schemas(cut));
+        return authorized(session, Optional.empty(), cut -> new MetaServingNames(cut.access(), cut.catalog()).schemas());
     }
 
     @Override public Optional<Map<String, String>> selectedSchemaProperties(ConnectorSession session, String schema) {
         return authorized(session, Optional.empty(), cut -> {
             var access = cut.access();
-            if (reserved(schema) || !access.canShowSchemas(descriptor.name())
+            if (MetaServingNames.reserved(schema) || !access.canShowSchemas(descriptor.name())
                     || !access.canAccessSchema(descriptor.name(), schema)) throw denied();
             return cut.point(new ManagedIcebergCatalogAuthorityClient.NamespaceName(schema))
                     .namespaces().stream().findFirst().map(ManagedIcebergCatalogAuthorityClient.Namespace::properties);
@@ -69,27 +67,7 @@ final class MetaSelectedIcebergCatalog extends MetaNativeSourceCatalog implement
     }
 
     @Override public List<SchemaTableName> selectedTables(ConnectorSession session, Optional<String> schema) {
-        return authorized(session, Optional.empty(), cut -> {
-            var result = new ArrayList<SchemaTableName>();
-            for (var name : schema.map(List::of).orElseGet(() -> schemas(cut))) {
-                if (reserved(name) || !cut.access().canAccessSchema(descriptor.name(), name)
-                        || !cut.access().canShowTables(descriptor.name(), name)) continue;
-                for (var table : cut.access().visibleNames(cut.catalog(), Optional.of(name))) {
-                    result.add(new SchemaTableName(name, table));
-                }
-            }
-            return List.copyOf(result);
-        });
-    }
-
-    private List<String> schemas(Cut cut) {
-        if (!cut.access().canShowSchemas(descriptor.name())) return List.of();
-        return cut.access().visibleNames(cut.catalog(), Optional.empty()).stream()
-                .filter(name -> !reserved(name) && cut.access().canAccessSchema(descriptor.name(), name)).toList();
-    }
-
-    private static boolean reserved(String schema) {
-        return InternalNamespace.SCHEMA_NAME.equalsIgnoreCase(schema) || InternalNamespace.isReservedSchema(schema);
+        return authorized(session, Optional.empty(), cut -> new MetaServingNames(cut.access(), cut.catalog()).tables(schema));
     }
 
     @Override public Optional<RetainedIcebergSnapshot> selectedIcebergSnapshot(ConnectorSession session,
@@ -137,7 +115,7 @@ final class MetaSelectedIcebergCatalog extends MetaNativeSourceCatalog implement
             requireCurrent(access, catalog);
             key.ifPresent(source -> {
                 var name = source.table();
-                if (reserved(name.schema()) || !access.canAccessSchema(descriptor.name(), name.schema())
+                if (MetaServingNames.reserved(name.schema()) || !access.canAccessSchema(descriptor.name(), name.schema())
                         || !access.canSelectTable(descriptor.name(), name.schema(), name.table())) throw denied();
             });
             var selected = action.apply(new Cut(reader, query, access, catalog, projection, selectedDeclaration()));

@@ -422,6 +422,17 @@ final class NativeTaskWriteCompletion {
                                 authority, intent, table, () -> writeState.qualityRows(anchor, intent.fragments()),
                                 approval, () -> writeCommitFencer.currentAnchor(queryId)));
                     }
+                    if (approval != null && approval.retainedFileAuthority().isPresent()) {
+                        var file = approval.retainedFileAuthority().orElseThrow();
+                        if (!(approval instanceof ManagedInsertAuthority.BlobExtentApproval blob)
+                                || !(managed instanceof ManagedWriteQualityGate.RetainedFile gateOwner)
+                                || writeCommitTracker.requireStatementAuthority(queryId, writeState) != file) {
+                            throw new SecurityException("Retained FILE write lost its original statement");
+                        }
+                        return java.util.Objects.requireNonNull(gateOwner.authorizeFile(anchor, file, intent, table,
+                                () -> writeState.qualityRows(anchor, intent.fragments()), blob,
+                                () -> writeCommitFencer.currentAnchor(queryId)));
+                    }
                     var admission = writeCommitTracker.requireAdmission(queryId, writeState);
                     return java.util.Objects.requireNonNull(managed.authorize(anchor, admission, intent, table,
                             () -> writeState.qualityRows(anchor, intent.fragments()), approval,

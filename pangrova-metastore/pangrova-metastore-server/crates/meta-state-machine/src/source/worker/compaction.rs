@@ -26,6 +26,7 @@ use meta_protocol::{
 pub(super) fn run_id(intent: &WorkerExecutionProofIntent) -> Option<[u8; 16]> {
     if !intent.task_id.starts_with("compact-")
         && !intent.task_id.starts_with("lance-recorded-planning-")
+        && !intent.task_id.starts_with("lance-finalization-")
     {
         return None;
     }
@@ -37,6 +38,20 @@ fn window(
     run: &Run,
     task: &str,
 ) -> io::Result<Option<TaskWindowIdentity>> {
+    if let Some(suffix) = task.strip_prefix(&format!("lance-finalization-{}-", uuid(&run.run))) {
+        let role = match suffix.split_once('-') {
+            Some(("1", _)) => 1,
+            Some(("2", _)) => 2,
+            _ => return Ok(None),
+        };
+        let id = PageId {
+            table: run.table,
+            run: run.run,
+            epoch: run.epoch,
+            ordinal: 0,
+        };
+        return id.finalization_window(role).map(Some).map_err(err);
+    }
     let page = maintenance::latest_compaction_page(s, run)?;
     if task == format!("lance-recorded-planning-{}", uuid(&run.run)) {
         if page.is_some() {
@@ -155,7 +170,7 @@ pub(super) fn read(
     let Some(identity) = window(s, &run, &intent.task_id)? else {
         return Ok(None);
     };
-    let Some((page, _)) = PageId::from_window(&identity).map_err(err)? else {
+    let Some((page, group)) = PageId::from_window(&identity).map_err(err)? else {
         return Ok(None);
     };
     let successor =
@@ -203,7 +218,8 @@ pub(super) fn read(
         || root.slots_reserved != 1
         || root.credits_used != 1
         || root.roster.manifest.content_sha256 != root.roster.plan_roster_sha256
-        || PageId::is_planning(&identity) && root.roster.plan_roster_sha256 != intent.seal_sha256
+        || (PageId::is_planning(&identity) || PageId::is_finalization(&identity))
+            && root.roster.plan_roster_sha256 != intent.seal_sha256
         || !matches_seal(intent, root.expiry)?
     {
         return Ok(None);
@@ -235,6 +251,21 @@ pub(super) fn read(
         || dispatch.worker_incarnation_sha256 != root.roster.participant_set_sha256
     {
         return Ok(None);
+    }
+    if PageId::is_finalization(&identity) {
+        let role = u8::try_from(group).map_err(err)?;
+        let Some(assignment) = crate::source::apply::compaction::lance::active(s, &page, role)?
+        else {
+            return Ok(None);
+        };
+        if assignment.task_id != intent.task_id
+            || assignment.deadline != root.expiry
+            || assignment.seal_sha256 != intent.seal_sha256
+            || assignment.worker_id != endpoint.worker_id
+            || assignment.worker_incarnation_sha256 != dispatch.worker_incarnation_sha256
+        {
+            return Ok(None);
+        }
     }
     let Some((worker, participant)) =
         journal::ready_worker(s, transport, source, intent, &endpoint.worker_id, now)?
@@ -388,7 +419,20 @@ mod tests {
         );
         assert!(PageId::is_planning(&planning));
         assert!(!PageId::is_planning(&group));
+        assert!(page.finalization_window(0).is_err());
+        assert!(page.finalization_window(3).is_err());
+        for role in [1, 2] {
+            let id = page.finalization_window(role).unwrap();
+            assert!(PageId::is_finalization(&id));
+            assert!(!PageId::is_planning(&id));
+            assert_ne!(id, page.window(u64::from(role)).unwrap());
+            assert_eq!(
+                PageId::from_window(&id).unwrap(),
+                Some((page.clone(), u64::from(role)))
+            );
+        }
         page.ordinal = 1;
         assert!(page.planning_window().is_err());
+        assert!(page.finalization_window(1).is_err());
     }
 }

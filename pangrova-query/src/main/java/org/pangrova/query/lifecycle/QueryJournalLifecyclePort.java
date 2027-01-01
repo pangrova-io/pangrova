@@ -86,6 +86,12 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
         Optional<QueryAcceptance> retained();
 
+        /** Bind the submitted FILE grant only to the newly accepted original operation. */
+        default QueryAcceptanceAdmission acceptFile(QueryStateMachine state, ExecutionAnchor anchor,
+                long retentionMs, Optional<VerifiedTenant> tenant, QuerySession.RetainedFileAuthority file) {
+            throw new SecurityException("The journal cannot issue a retained FILE grant");
+        }
+
         /** Recheck the original membership after any final receipt read and before a fresh write. */
         QueryAcceptanceAdmission accept(QueryStateMachine state, ExecutionAnchor anchor,
                 long retentionMs, Optional<VerifiedTenant> tenant);

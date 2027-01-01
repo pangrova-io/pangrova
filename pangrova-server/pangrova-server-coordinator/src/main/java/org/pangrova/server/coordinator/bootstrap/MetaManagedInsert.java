@@ -140,11 +140,65 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
     }
 
     @Override
+    public RetainedFileSource retainedFileSource(QuerySession session, QualifiedTableName source,
+            long version, String field) {
+        var owner = session.queryAuthority().orElseThrow();
+        if (!session.queryId().equals(owner.queryId()) || owner.isClosed() || version <= 0
+                || session.stageImportWrite().isPresent() || session.internalMaterializationExecution()
+                || InternalNamespace.isReservedSchema(source.schema()) || InternalNamespace.isReservedTable(source.table())) {
+            throw new SecurityException("Retained FILE requires an admitted query and an explicit source version");
+        }
+        var reader = catalogs.protectedLance().orElseThrow();
+        catalogs.requireSourceReference(session.userIdentity(), session.tenantId(),
+                source.catalog(), source.schema(), source.table());
+        var access = catalogs.read(session.tenantId(), session.userIdentity().principal());
+        var catalog = access.catalog(source.catalog()).orElseThrow();
+        var descriptor = projection.getCatalogDescriptor(source.catalog()).filter(catalog::matches)
+                .filter(reader::supports).orElseThrow();
+        // The scalar planning RPC proves the original admission and exact historical manifest.
+        // Never resolve through the target write lease, even when both tables share a catalog.
+        var decision = reader.ordinary.decision(access, source, version, catalog, owner, reader.acceptance(access, owner));
+        if (!(decision instanceof org.pangrova.metastore.client.LanceScalarRead.Ordinary selected)
+                || selected.btree().isPresent() || selected.version() != version) {
+            throw new SecurityException("Expected an untransformed original FILE version");
+        }
+        var id = selected.source();
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(access.tenant(),
+                new SchemaTableName(source.schema(), source.table()));
+        var hex = java.util.HexFormat.of();
+        var declaration = new org.pangrova.connector.api.metadata.SourceTableState(key, id.tableId(), id.datasetUri(),
+                id.generation(), 1, 0, 0, hex.parseHex(selected.schemaSha256()), selected.document().toByteArray());
+        var snapshot = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(
+                descriptor.sourceDeclaration().deployment(), access.tenant(), id.tableId(), id.generation(),
+                id.datasetUri(), version, "_pangrova/prepared/" + selected.fingerprint() + ".manifest",
+                hex.parseHex(selected.manifest().sha256()), declaration.schemaSha256(),
+                selected.manifest().revision().sizeBytes(), "V2", selected.fingerprint(), descriptor.revision(),
+                id.exactStorageScopeSha256());
+        var selection = MetaLanceCreation.installed(pluginDirectory, format -> {
+            var head = format.project(source.catalog(), declaration, version, selected.rows());
+            if (head.revision() != selected.headRevision()) throw new SecurityException("FILE revision changed");
+            return format.originalFileSelection(source.catalog(), head, snapshot, field);
+        });
+        projection.requireCurrent(access.tenant(), List.of(catalog));
+        access.requireLive();
+        return new RetainedFileSource(selection, snapshot);
+    }
+
+    @Override
     public Optional<OriginalMediaTarget> originalMediaTarget(QuerySession session, ConnectorSession connector, QualifiedTableName target) {
         if (!(borrow(session, connector, target) instanceof MetaLanceInsert lance)) {
             return Optional.empty();
         }
         return lance.hasOriginalMedia() ? Optional.of(lance.originalMediaTarget(session,connector)) : Optional.empty();
+    }
+
+    @Override
+    public void bindRetainedFile(QuerySession session, ConnectorSession connector, QualifiedTableName target,
+            org.pangrova.protocol.catalog.OriginalRetainedFile file) {
+        if (!(borrow(session, connector, target) instanceof MetaLanceInsert lance)) {
+            throw new SecurityException("FILE input requires an admitted Lance append");
+        }
+        lance.bindRetainedFile(session, connector, file);
     }
 
     @Override
@@ -183,7 +237,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                     Optional.of(selected.source())));
         }
         if (lease instanceof MetaLanceInsert lance) {
-            var retained = lance.selectOriginalMedia(observation);
+            var retained = lance.selectRetainedInput(observation);
             if (retained.isPresent()) return retained.orElseThrow();
         }
         return lease.select(ManagedInsertAuthority.authorize(target, observation));
@@ -322,24 +376,32 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                 || !session.tenantId().equals(connector.getProperties().get("tenant_id"))) {
             throw new SecurityException("Managed INSERT lost its authenticated parent");
         }
-        if (session.stageImportWrite().isPresent()) {
-            if (session.sqlSessionAdmission().isPresent()
+        if (session.stageImportWrite().isPresent() || session.retainedFileAuthority().isPresent()) {
+            var file = session.retainedFileAuthority();
+            if (file.isPresent()) {
+                if (session.queryAuthority().orElseThrow() != owner
+                        || !(file.orElseThrow() instanceof MetaRetainedFileAdmission original)) {
+                    throw new SecurityException("Unrecognized FILE query authority");
+                }
+                original.requireWriter(session, name);
+            } else if (session.sqlSessionAdmission().isPresent()
                     || !session.stageImportWrite().orElseThrow().equals(stages.get().requireCurrent(session))) {
                 throw new SecurityException("Stage INSERT has no authorized original permit");
             }
-            var stage = owner.acquireMetadata(name.catalog(), () -> {
+            var writer = owner.acquireMetadata(name.catalog(), () -> {
                 var access = catalogs.insertAccess(session.userIdentity(), session.tenantId(),
                         name.catalog(), name.schema());
                 var catalog = access.catalog(name.catalog()).orElseThrow();
                 var descriptor = projection.getCatalogDescriptor(name.catalog()).filter(catalog::matches).orElseThrow();
                 if (!"lance".equals(descriptor.provider()) || InternalNamespace.isReservedSchema(name.schema())
                         || InternalNamespace.isReservedTable(name.table())) {
-                    throw new SecurityException("Stage target requires a managed Lance deployment");
+                    throw new SecurityException("Private target requires a managed Lance deployment");
                 }
                 return MetaLanceInsert.open(this, session, connector, name, descriptor, access);
             });
-            if (!(stage instanceof MetaLanceInsert lease)) throw new SecurityException("Stage INSERT lease changed");
-            lease.verifyStage(session, name);
+            if (!(writer instanceof MetaLanceInsert lease)) throw new SecurityException("Private INSERT lease changed");
+            if (file.isPresent()) lease.verifyFile(session, name);
+            else lease.verifyStage(session, name);
             return lease;
         }
         var admission = session.originalStatementAuthority().orElseThrow();

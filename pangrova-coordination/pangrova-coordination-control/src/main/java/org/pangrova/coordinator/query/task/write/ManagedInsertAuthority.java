@@ -20,8 +20,19 @@ import java.util.Set;
 public interface ManagedInsertAuthority {
     ConnectorMetadata metadata(QuerySession session, ConnectorSession connector, QualifiedTableName target);
 
+    /** The source SELECT is independent of the target writer. The pin follows policy compilation. */
+    record RetainedFileSource(org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot,
+            org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor) {}
+
+    default RetainedFileSource retainedFileSource(QuerySession session, QualifiedTableName source,
+            long version, String field) {
+        throw new SecurityException("No authorized retained FILE source");
+    }
+
     /** A separately authorized retained-media write. The target alone never licenses a read. */
     interface OriginalMediaTarget {
+        org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor();
         org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits();
         long version();
         org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection();
@@ -32,6 +43,11 @@ public interface ManagedInsertAuthority {
 
     default Optional<OriginalMediaTarget> originalMediaTarget(QuerySession session, ConnectorSession connector, QualifiedTableName target) {
         return Optional.empty();
+    }
+
+    default void bindRetainedFile(QuerySession session, ConnectorSession connector, QualifiedTableName target,
+            org.pangrova.protocol.catalog.OriginalRetainedFile file) {
+        throw new SecurityException("No managed FILE input authority");
     }
 
     /** Verify the selected declaration, exact model deployments and Native artifact writer together. */
@@ -103,6 +119,17 @@ public interface ManagedInsertAuthority {
 
     static WriteAuthorizationReceipt authorizeOriginalMedia(QualifiedTableName target, String field,
             WritePolicyObservation observation) {
+        return authorizeRetained(target, target, field, observation);
+    }
+
+    static WriteAuthorizationReceipt authorizeOriginalFile(QualifiedTableName target,
+            org.pangrova.protocol.catalog.OriginalRetainedFile file, WritePolicyObservation observation) {
+        if (target.equals(file.source())) throw new SecurityException("FILE input requires a separate source");
+        return authorizeRetained(target, file.source(), file.column(), observation);
+    }
+
+    private static WriteAuthorizationReceipt authorizeRetained(QualifiedTableName target, QualifiedTableName source,
+            String field, WritePolicyObservation observation) {
         var declaration = observation.declaration();
         if (!target.equals(declaration.table()) || !observation.writePrivileges().equals(Set.of(Privilege.INSERT))
                 || observation.reads().size() != 1 || declaration.hasGeneratedColumns()
@@ -110,7 +137,7 @@ public interface ManagedInsertAuthority {
             throw new SecurityException("Original retained media requires its own foreground INSERT and SELECT");
         }
         var read = observation.reads().get(0);
-        requireOriginalMediaRead(target, field, read);
+        requireOriginalMediaRead(source, field, read);
         return receipt(target, declaration, List.of(), Optional.of(read));
     }
 
@@ -158,6 +185,11 @@ public interface ManagedInsertAuthority {
 
     interface BlobGenesisApproval extends BlobExtentApproval {}
     interface BlobAppendApproval extends BlobExtentApproval {
+        /** A resolved FILE is never an ordinary values or unbound original input. */
+        default void requireFileInput(org.pangrova.protocol.catalog.OriginalRetainedFile input) {
+            throw new SecurityException("This append has no authorized FILE input");
+        }
+
         org.pangrova.connector.api.metadata.AcceptedSourceSnapshot originalParent();
     }
 
@@ -195,6 +227,11 @@ public interface ManagedInsertAuthority {
                 org.pangrova.execution.api.ownership.ExecutionAnchor owner,String tenant,byte[] output) {
             return Optional.empty();
         }
+        /** A foreground FILE copy cannot borrow a SQL session or scheduled refresh grant. */
+        default Optional<QuerySession.RetainedFileAuthority> retainedFileAuthority() {
+            return Optional.empty();
+        }
+
         /** The only non-foreground statement binding allowed for a private refresh writer. */
         default Optional<org.pangrova.query.api.session.StatementAuthorityBinding> maintenanceStatementAuthority() {
             return Optional.empty();

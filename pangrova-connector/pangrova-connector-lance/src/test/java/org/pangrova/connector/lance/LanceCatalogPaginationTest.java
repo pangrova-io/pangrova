@@ -15,6 +15,39 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceCatalogPaginationTest {
     @Test
+    void servingNamesUseTheExactSessionAndNeverRetryDeniedRequestsByTenant() {
+        var selected = LanceTestSessions.session("tenant-a");
+        var other = LanceTestSessions.session("tenant-a");
+        var names = ManagedSourceCatalog.SelectedNames.class;
+        var authority = (ManagedSourceCatalog) Proxy.newProxyInstance(names.getClassLoader(), new Class<?>[]{names},
+                (proxy, method, args) -> {
+                    if ("deployment".equals(method.getName())) {
+                        return new SourceCatalogDeployment("lance_catalog", "catalog-inc", 2);
+                    }
+                    if (args[0] != selected) throw new SecurityException("Unexpected session");
+                    return switch (method.getName()) {
+                        case "selectedSchemaNames" -> List.of("Exact");
+                        case "selectedTables" -> {
+                            assertThat(args[1]).isEqualTo(Optional.of("Exact"));
+                            yield List.of(new SchemaTableName("Exact", "orders"));
+                        }
+                        default -> throw new AssertionError(method);
+                    };
+                });
+        var metadata = new LanceMetadata("lance_catalog", "s3://lake", () -> new LanceCatalogStore(authority),
+                Optional.empty());
+        assertThat(metadata.listSchemaNames(selected)).containsExactly("Exact");
+        assertThat(metadata.hasExactSchemaName(selected, "Exact")).isTrue();
+        assertThat(metadata.hasExactSchemaName(selected, "exact")).isFalse();
+        assertThat(metadata.schemaProperties(selected, "Exact")).isEmpty();
+        assertThat(metadata.listTables(selected, Optional.of("Exact")))
+                .containsExactly(new SchemaTableName("Exact", "orders"));
+        assertThatThrownBy(() -> metadata.listSchemaNames(other)).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> metadata.listTables(other, Optional.of("Exact")))
+                .isInstanceOf(SecurityException.class);
+    }
+
+    @Test
     void readsEverySchemaExactlyOnceThroughBoundedKeysetPages() {
         var expected = List.of("alpha", "beta", "delta", "gamma", "zeta");
         var cursors = new ArrayList<String>();

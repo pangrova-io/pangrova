@@ -821,6 +821,7 @@ pub(crate) fn stage_source_authority(
         } else if matches!(&cmd.intent,SourceIntent::Generation(i) if matches!(i.as_ref(),meta_protocol::source::generation::Intent::Issue(..)))
             || matches!(&cmd.intent,SourceIntent::MaterializationGc(i) if i.ack.is_none())
             || matches!(&cmd.intent,SourceIntent::LanceOfficialBtree(i) if i.dispatches())
+            || matches!(&cmd.intent,SourceIntent::CompactionPage(_))
             || matches!(&cmd.intent, SourceIntent::ManagedFormat(i) if matches!(&i.action,meta_protocol::managed::format::ManagedFormatAction::BoundEffect{effect,..} if effect.tag()==6)){
             Ok(TypedResponse::NativeProviderEntered {receipt:mutation.receipt})
         } else if matches!(cmd.intent, SourceIntent::OrdinaryIcebergAppend(_)) {

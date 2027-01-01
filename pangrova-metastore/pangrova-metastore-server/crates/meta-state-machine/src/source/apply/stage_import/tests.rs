@@ -1151,6 +1151,7 @@ fn retained_file_requires_a_published_exact_member_of_the_original_version() {
     assert_eq!(held.bytes, 9);
     assert_eq!(held.winner.version, "joined-original");
     q.expected = Some(held.digest().unwrap());
+    require_original_file_witness(&q, &held);
     assert_eq!(q.resolve(&job, &frozen, 0, winner.clone()), Some(held));
     let mut stale = q.clone();
     stale.source.generation += 1;
@@ -1166,4 +1167,51 @@ fn retained_file_requires_a_published_exact_member_of_the_original_version() {
     assert!(stale.member(&job, &frozen).is_none());
     q.expected = Some([99; 32]);
     assert!(q.resolve(&job, &frozen, 0, winner).is_none());
+}
+
+fn require_original_file_witness(q: &import::retained::Selection, held: &import::retained::Root) {
+    use meta_capability::original_v2::pangrova::protocol::v2::{
+        AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum, ExactObjectRevisionRef,
+        OriginalArrowRetainedFileInput,
+    };
+    use meta_protocol::source::task::retained::{file_hash, matches_file};
+    let checksum = |digest: [u8; 32]| Some(Checksum { algorithm: 1, digest: digest.to_vec() });
+    let membership = meta_common::hex::encode_lower(&q.fingerprint);
+    let src = &q.source;
+    let file = OriginalArrowRetainedFileInput {
+        source_snapshot: Some(AcceptedSourceSnapshotRef {
+            catalog: Some(CatalogExecutionBinding {
+                catalog_name: src.table.catalog.clone(), connector_provider: "lance".into(),
+                catalog_incarnation_id: src.deployment_incarnation.clone(),
+                catalog_revision: src.deployment_revision,
+                configuration_fingerprint: checksum([17; 32]), ..Default::default()
+            }),
+            table_id: src.table_id.clone(), table_generation: src.generation, dataset_uri: src.dataset_uri.clone(),
+            tenant_id: src.table.tenant.clone(), version: q.version, accepted_origin_catalog_revision: src.deployment_revision,
+            manifest_relative_path: format!("_pangrova/prepared/{membership}.manifest"),
+            manifest_sha256: checksum(q.manifest), physical_schema_sha256: checksum(q.schema),
+            size_bytes: q.manifest_bytes, naming_scheme: "V2".into(), membership_id: membership,
+            exact_revision_scope_sha256: src.exact_storage_scope_sha256.to_vec(), closure_profile: 0,
+        }),
+        source_schema: src.table.schema.clone(), source_table: src.table.table.clone(), source_column: q.field.clone(),
+        destination_column: "copied".into(), exact_locator: held.locator.clone(), mime_type: held.mime.clone(),
+        content_sha256: checksum(held.winner.target.content), execution_id: q.owner.execution_id.clone(),
+        file_publication_id: meta_protocol::source::compaction::uuid(&q.publication),
+        source_hold_id: format!("stage-file-read:{}", q.owner.execution_id),
+        revision: Some(ExactObjectRevisionRef {
+            provider: 1, scope_sha256: held.backend.to_vec(), object_key: held.winner.target.key.clone(),
+            version_id: held.winner.version.clone(), size_bytes: Some(held.bytes),
+        }),
+    };
+    let admitted = |v| matches_file(v, &file_hash(v), q, held, &[17; 32]);
+    assert!(admitted(&file));
+    let mut stale = file.clone();
+    stale.revision.as_mut().unwrap().version_id.push('x');
+    assert!(!admitted(&stale));
+    let mut substituted = file.clone();
+    substituted.source_snapshot.as_mut().unwrap().membership_id = "aa".repeat(32);
+    assert!(!admitted(&substituted));
+    assert!(!admitted(&OriginalArrowRetainedFileInput { source_column: "other".into(), ..file.clone() }));
+    assert!(!matches_file(&file, &file_hash(&file), q, held, &[18;32]));
+    assert!(!matches_file(&file, &[1;32], q, held, &[17;32]));
 }

@@ -308,6 +308,13 @@ final class MetaQueryJournalPublisher {
     InitialQueryEvent publishOrdinary(SourceIssuerIntentCodec.Owner subject, String rawFingerprint,
             QueryAcceptanceRequest request, ExecutionAnchor anchor, long retentionMs, Runnable requireCurrent,
             Optional<Instant> originalReadDeadline) {
+        return publishForeground(subject, rawFingerprint, request, anchor, retentionMs, requireCurrent,
+                originalReadDeadline).initial();
+    }
+
+    ScheduledEvent publishForeground(SourceIssuerIntentCodec.Owner subject, String rawFingerprint,
+            QueryAcceptanceRequest request, ExecutionAnchor anchor, long retentionMs, Runnable requireCurrent,
+            Optional<Instant> originalReadDeadline) {
         var deadline = boundedDeadline(MetaCallDeadline.absoluteAfter(callTimeout), anchor.expiresAt());
         // The RPC is bounded by this owner, even if the retained query can outlive the owner.
         // A successor must independently prove the live original freeze and a new execution fence.
@@ -315,7 +322,7 @@ final class MetaQueryJournalPublisher {
         if (freeze.isBefore(deadline)) deadline = freeze;
         var workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         return publishSessionless(subject, new SourceIssuerIntentCodec.Ordinary(), rawFingerprint, request, anchor,
-                retentionMs, requireCurrent, deadline, freeze, workflow).initial();
+                retentionMs, requireCurrent, deadline, freeze, workflow);
     }
 
     record ScheduledEvent(InitialQueryEvent initial, QueryAcceptanceRequest request,

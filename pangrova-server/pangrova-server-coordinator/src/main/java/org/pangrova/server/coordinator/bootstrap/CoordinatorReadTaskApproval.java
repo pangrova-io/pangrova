@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerInfo;
@@ -14,6 +15,7 @@ import org.pangrova.metastore.client.ReadTaskWindow;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.LanceOrdinaryAdmission;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -65,7 +67,65 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             "SELECT +COUNT *\\( *\\* *\\) +FROM +([a-z_][a-z_0-9]*\\.[a-z_][a-z_0-9]*\\.[a-z_][a-z_0-9]*)",
             Pattern.CASE_INSENSITIVE);
 
+    static boolean blobSource(TaskRequest task) {
+        var lance = task.getExecutionOptions().getWrite().getOutputBinding().getLance();
+        return task.getTaskKind() == TaskKind.TASK_KIND_WRITE
+                && (lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask());
+    }
+
+    /** Only the exact accepted foreground statement can register or dispatch a Blob source partition. */
+    MetaLanceInsert blob(CoordinatorMetaRuntime runtime, SubmitTaskRequest request) {
+        var task = request.taskRequest();
+        OriginalArrowInputTaskPlan.require(task);
+        var id = task.getAttempt().getQueryOrJobId();
+        var state = states.apply(id);
+        var event = MetaReadAdmission.requireIssued(state, tasks, request);
+        var pending = writes.peekWriteState(id);
+        if (!state.hasJournalPublisher() || pending == null || pending.cdcSource() != null || pending.copyFile() != null
+                || !("INSERT".equals(pending.allocationIntent().sqlWriteMode())) || task.hasCdcIngest()
+                || task.hasWorkerLocalCopyInput() || task.getWorkerLocalStorageBindingsCount() != 0
+                || LanceOrdinaryAdmission.isOrdinary(task)
+                || !(writes.managedApproval(id, pending) instanceof ManagedInsertAuthority.BlobExtentApproval approval)
+                || !approval.receipt().equals(pending.authorizationReceipt())) {
+            throw new SecurityException("Expected the original managed Blob INSERT");
+        }
+        var authority = writes.requireStatementAuthority(id, pending);
+        var security = task.getSecurity();
+        var grant = state.journalGrant();
+        var commitment = state.journalAcceptanceSha256(event);
+        if (authority instanceof MetaRetainedFileAdmission file) {
+            var accepted = file.originalRequest();
+            if (!(approval instanceof ManagedInsertAuthority.BlobAppendApproval)
+                    || approval.retainedFileAuthority().orElse(null) != file
+                    || !task.getExecutionOptions().getWrite().getOutputBinding().getLance()
+                            .getOriginalInputAllocation().hasRetainedFile()
+                    || event.acceptance() == null
+                    || !accepted.idempotencyKeyDigest().equals(event.acceptance().idempotencyKeyDigest())) {
+                throw new SecurityException("FILE input differs from the original foreground acceptance");
+            }
+            requireInsertAcceptance(event, grant, file.binding(), security.getTenantId(), security.getPrincipal(),
+                    accepted.requestFingerprint(), commitment);
+        } else {
+            var session = writes.requireAdmission(id, pending);
+            if (authority != session || approval.retainedFileAuthority().isPresent()) {
+                throw new SecurityException("Blob write lost its original SQL admission");
+            }
+            requireInsertAcceptance(event, grant, CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session),
+                    security.getTenantId(), security.getPrincipal(), session.scopedRequestFingerprint(), commitment);
+        }
+        var owner = MetaLanceInsert.accepted(approval);
+        var limit = Instant.ofEpochMilli(Math.min(task.getDeadlineEpochMs(), Instant.now().plusSeconds(5).toEpochMilli()));
+        var workflow = MetaCallDeadline.start(limit, Duration.ofSeconds(5));
+        runtime.requireConfirmedReady(workflow);
+        approvalExpiry(grant, runtime.currentReadOwner(id, limit, workflow), limit);
+        if (states.apply(id) != state || event != MetaReadAdmission.requireIssued(state, tasks, request)) {
+            throw new SecurityException("Original Blob acceptance changed");
+        }
+        return owner;
+    }
+
     boolean managedInsert(TaskRequest task) {
+        if (blobSource(task)) return false;
         return LanceOrdinaryAdmission.isOrdinary(task)
                 || task.getTaskKind() == TaskKind.TASK_KIND_WRITE && writes.managedInserts().isPresent();
     }

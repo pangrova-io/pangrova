@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.coordinator.query.statement.CompactionIssuance;
-import org.pangrova.coordinator.query.statement.LanceRecordedPlanningDispatch;
+import org.pangrova.coordinator.query.statement.LanceQualifiedFinalization;
 import org.pangrova.coordinator.query.statement.LanceRecordedPlanningIssuance;
 import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 import org.pangrova.coordinator.query.statement.CompactionStageJournal;
@@ -17,12 +17,15 @@ import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageLocator;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskState;
@@ -41,7 +44,7 @@ import java.util.UUID;
 /** A table group has one original dispatch. Stage output stays separate from the physical release. */
 record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects windows, MetaSourceObjects objects,
         Path admission, MetaCompactionPages pages) implements CompactionStageJournal, IssuedCompactionStages.Source,
-        LanceRecordedPlanningDispatch.Journal {
+        LanceQualifiedFinalization.Journal {
     private static final Duration CALL = Duration.ofSeconds(5);
 
     private static CompactionWindow group(CompactionStageCodec.Work work) {
@@ -57,19 +60,52 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
 
     @Override
     public void issue(CompactionPlanningRequest request, LanceRecordedPlanningIssuance issued) throws IOException {
-        var group = planning(request);
-        var event = issued.event();
-        var call = new Call(Instant.ofEpochMilli(request.deadlineEpochMs()));
+        issue(planning(request), request.tenant(), issued.event(), issued.seal(), "planning");
+    }
+
+    private static CompactionWindow finalization(FinalizationDispatch dispatch) {
+        var run = dispatch.request().run();
+        return CompactionWindow.finalization(run.tableId(), run.runId(), run.epoch(),
+                LanceCompactionFinalCommand.pageIndex(dispatch.lease().role()));
+    }
+
+    private static TaskAdmissionSealRequest seal(FinalizationDispatch dispatch, TaskStateEvent event)
+            throws IOException {
+        var seal = TaskAdmissionSealRequest.parseFrom(event.issuance().admissionSeal());
+        var lease = dispatch.lease();
+        var attempt = seal.getAttempt();
+        CanonicalTaskAdmissionSeals.validate(seal, event.taskId());
+        if (!event.queryId().equals(lease.owner().executionId()) || !event.queryId().equals(attempt.getQueryOrJobId())
+                || !attempt.getExecutionOwner().getOwnerId().equals(lease.owner().ownerId())
+                || !attempt.getExecutionOwner().getOwnerIncarnation().equals(lease.owner().ownerIncarnation())
+                || attempt.getExecutionOwner().getFencingToken() != lease.owner().fencingToken()
+                || seal.getDeadlineEpochMs() != lease.deadlineEpochMs()
+                || attempt.getControlEpoch() != lease.controlEpoch()
+                || !event.workerId().equals(lease.target().workerId())
+                || !attempt.getWorkerExecutionIdentity().equals(lease.target().identity().toProto())) {
+            throw new SecurityException("Lance finalization task differs from its original assignment");
+        }
+        return seal;
+    }
+
+    @Override
+    public void issue(FinalizationDispatch dispatch, TaskStateEvent event) throws IOException {
+        issue(finalization(dispatch), dispatch.request().tenant(), event, seal(dispatch, event), "finalization");
+    }
+
+    private void issue(CompactionWindow group, String tenant, TaskStateEvent event,
+            TaskAdmissionSealRequest seal, String phase) throws IOException {
+        var call = new Call(Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
         call.ready();
         if (call.client.compaction(group, event.taskId(), call.deadline).isPresent()) {
-            throw new IllegalStateException("Original Lance planner already has a dispatch");
+            throw new IllegalStateException("Lance control task already has a dispatch");
         }
-        var custody = call.custody(group, "planning");
-        var bytes = issued.seal().toByteArray();
-        var roster = windows.put(custody, request.tenant(), event.queryId(),
+        var custody = call.custody(group, phase);
+        var bytes = seal.toByteArray();
+        var roster = windows.put(custody, tenant, event.queryId(),
                 TaskWindowObjects.Purpose.COMPACTION, bytes, call.workflow, call::ready);
         var window = call.client.readOutput(org.pangrova.metastore.client.ReadTaskWindow.Source.compaction(group),
-                issued.seal(), roster.revision(), roster.sha256(), Instant.ofEpochMilli(request.deadlineEpochMs()));
+                seal, roster.revision(), roster.sha256(), Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
         call.commit(window.open(operation(), call.deadline), custody);
         call.commit(window.reserve(operation(), call.deadline), custody);
         call.commit(window.dispatch(operation(), call.deadline, event.workerId(),
@@ -77,9 +113,9 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
         var dispatch = call.client.dispatched(group, event.taskId(), call.deadline);
         if (!dispatch.roster().equals(roster.revision()) || !dispatch.rosterSha256().equals(roster.sha256())
                 || !dispatch.worker().getWorkerId().equals(event.workerId())) {
-            throw new IllegalStateException("Original Lance planner custody changed");
+            throw new IllegalStateException("Lance control task custody changed");
         }
-        dispatch.requireSeal(issued.seal());
+        dispatch.requireSeal(seal);
         call.ready();
     }
 
@@ -109,17 +145,26 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
     @Override
     public void release(CompactionPlanningRequest request, LanceRecordedPlanningIssuance issued, byte[] joined)
             throws IOException {
-        var group = planning(request);
+        release(planning(request), issued.seal(), joined, "planning-drain");
+    }
+
+    @Override
+    public void release(FinalizationDispatch dispatch, TaskStateEvent event, byte[] joined) throws IOException {
+        release(finalization(dispatch), seal(dispatch, event), joined, "finalization-drain");
+    }
+
+    private void release(CompactionWindow group, TaskAdmissionSealRequest seal, byte[] joined, String phase)
+            throws IOException {
         var call = new Call(null);
-        var current = call.client.compaction(group, issued.event().taskId(), call.deadline).orElseThrow();
+        var current = call.client.compaction(group, seal.getAttempt().getTaskId(), call.deadline).orElseThrow();
         var dispatch = current.dispatch();
-        dispatch.requireSeal(issued.seal());
-        if (current.drained() || !Arrays.equals(issued.seal().toByteArray(),
+        dispatch.requireSeal(seal);
+        if (current.drained() || !Arrays.equals(seal.toByteArray(),
                 call.readObject(dispatch.roster(), dispatch.rosterSha256(), 64 * 1024))) {
-            throw new IllegalStateException("Missing or previously settled Lance planner");
+            throw new IllegalStateException("Missing or previously settled Lance control task");
         }
-        var custody = call.custody(group, "planning-drain");
-        call.commit(call.client.releaseLancePlanner(group, issued.seal(), joined, operation(), call.deadline), custody);
+        var custody = call.custody(group, phase);
+        call.commit(call.client.releaseLanceControl(group, seal, joined, operation(), call.deadline), custody);
     }
 
     private static ByteString operation() {

@@ -148,6 +148,22 @@ final class CoordinatorReadTaskWindows {
         required(event.queryId(), event.taskId()).requireDispatched(event);
     }
 
+    static void requireTerminal(TaskStateEvent event, TaskAdmissionSealRequest seal, String workerId, int stageId) {
+        var attempt = seal.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        var authority = new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken());
+        if (!attempt.getQueryOrJobId().equals(event.queryId()) || !attempt.getTaskId().equals(event.taskId())
+                || !workerId.equals(event.workerId()) || event.stageId() != stageId
+                || event.reportSequence() <= 0 || !authority.equals(event.reportAuthority())
+                || !event.context().equals(org.pangrova.coordinator.task.TaskJournalEventContext.create(
+                        attempt, event.reportSequence(), event.context().timestampMs()))
+                || !("FINISHED".equals(event.state()) || "FAILED".equals(event.state())
+                        || "CANCELLED".equals(event.state()))) {
+            throw new IllegalStateException("SQL task terminal differs from its original dispatch");
+        }
+    }
+
+
     private void originalPaimonDelete(CoordinatorTaskTracker tasks,org.pangrova.protocol.rest.task.SubmitTaskRequest request,
             org.pangrova.protocol.rest.task.TaskStatusReport report) {
         Pending pending;
@@ -291,18 +307,8 @@ final class CoordinatorReadTaskWindows {
         // The tracker notifies drain listeners only after report publication exits. The first
         // logical terminal may precede Native release and must never complete the durable slot.
         synchronized void requireDispatched(TaskStateEvent event) {
-            var attempt = seal.getAttempt();
-            var owner = attempt.getExecutionOwner();
-            var authority = new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken());
-            if (!dispatched || !attempt.getTaskId().equals(event.taskId())
-                    || !workerId.equals(event.workerId()) || event.stageId() != stageId
-                    || event.reportSequence() <= 0 || !authority.equals(event.reportAuthority())
-                    || !event.context().equals(org.pangrova.coordinator.task.TaskJournalEventContext.create(
-                            attempt, event.reportSequence(), event.context().timestampMs()))
-                    || !("FINISHED".equals(event.state()) || "FAILED".equals(event.state())
-                            || "CANCELLED".equals(event.state()))) {
-                throw new IllegalStateException("SQL task terminal differs from its dispatched window");
-            }
+            if (!dispatched) throw new IllegalStateException("SQL task has not been dispatched");
+            requireTerminal(event, seal, workerId, stageId);
         }
 
         private TaskWindowMutationReceipt submit(TaskWindowRecovery.Operation operation, Instant deadline,

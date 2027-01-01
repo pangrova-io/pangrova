@@ -17,6 +17,7 @@ use crate::{
 use meta_common::digest::sha256;
 use std::collections::BTreeSet;
 
+pub mod lance;
 pub mod membership;
 pub mod preparation;
 pub mod stage_counts;
@@ -27,6 +28,7 @@ use objects::{Claim, Ledger, Publication};
 pub const TAG: u8 = 97;
 const MAX_GROUPS: usize = 256;
 const DRAIN_GROUPS: usize = 128;
+const FINALIZATION_PREFIX: &[u8] = b"lance-finalization/v1\0";
 const PLANNING_PREFIX: &[u8] = b"lance-planning/v1\0";
 const WINDOW_PREFIX: &[u8] = b"table-compaction/v1\0";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -116,7 +118,9 @@ impl PageId {
     }
     pub fn from_window(identity: &TaskWindowIdentity) -> Result<Option<(Self, u64)>, CodecError> {
         let Some(raw) = identity.window_id.strip_prefix(WINDOW_PREFIX)
-            .or_else(|| identity.window_id.strip_prefix(PLANNING_PREFIX)) else {
+            .or_else(|| identity.window_id.strip_prefix(PLANNING_PREFIX))
+            .or_else(|| identity.window_id.strip_prefix(FINALIZATION_PREFIX))
+        else {
             return Ok(None);
         };
         let mut r = Cursor::new(raw);
@@ -126,6 +130,7 @@ impl PageId {
         page.require_group(group)?;
         if identity.attempt_number != 1 || uuid(&page.run) != identity.execution_id
             || Self::is_planning(identity) && (page.ordinal != 0 || group != 0)
+            || Self::is_finalization(identity) && (page.ordinal != 0 || !matches!(group, 1 | 2))
         {
             return Err(CodecError::Inconsistent);
         }
@@ -134,6 +139,18 @@ impl PageId {
     pub fn is_planning(identity: &TaskWindowIdentity) -> bool {
         identity.window_id.starts_with(PLANNING_PREFIX)
     }
+    pub fn is_finalization(identity: &TaskWindowIdentity) -> bool {
+        identity.window_id.starts_with(FINALIZATION_PREFIX)
+    }
+
+    /// One immutable private command per role, distinct from the planner and rewrite groups.
+    pub fn finalization_window(&self, role: u8) -> Result<TaskWindowIdentity, CodecError> {
+        if self.ordinal != 0 || !matches!(role, 1 | 2) {
+            return Err(CodecError::Inconsistent);
+        }
+        self.window_for(FINALIZATION_PREFIX, u64::from(role))
+    }
+
     pub fn planning_window(&self) -> Result<TaskWindowIdentity, CodecError> {
         if self.ordinal != 0 {
             return Err(CodecError::Inconsistent);
@@ -346,6 +363,8 @@ impl Page {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Cell {
+    Lance(Box<lance::Record>),
+    LancePublished(Box<lance::Published>),
     Prepared(Box<preparation::Prepared>),
     Counts(Box<stage_counts::Counts>),
     Prefix(preparation::Prefix),
@@ -372,6 +391,8 @@ pub enum Cell {
 impl Cell {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         match self {
+            Self::Lance(v) => v.key(g),
+            Self::LancePublished(v) => v.key(g),
             Self::Prepared(page) => preparation::key(g,&page.id,false),
             Self::Prefix(prefix) => preparation::key(g,&prefix.first,true),
             Self::Counts(m) => m.key(g),
@@ -405,6 +426,8 @@ impl Cell {
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
+            Self::Lance(v)=>{p.push(12);v.append(p)}
+            Self::LancePublished(v)=>{p.push(13);v.append(p)}
             Self::Prepared(page) => { p.push(9); page.append(p) }
             Self::Prefix(prefix) => { p.push(10); prefix.append(p) }
             Self::Counts(m) => {p.push(11);m.append(p)}
@@ -485,6 +508,8 @@ impl Cell {
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let v = match r.u8()? {
+            12=>Self::Lance(Box::new(lance::Record::read(r)?)),
+            13=>Self::LancePublished(Box::new(lance::Published::read(r)?)),
             9 => Self::Prepared(Box::new(preparation::Prepared::read(r)?)),
             10 => Self::Prefix(preparation::Prefix::read(r)?),
             11 => Self::Counts(Box::new(stage_counts::Counts::read(r)?)),
@@ -529,6 +554,7 @@ impl Cell {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
+    Lance(Box<lance::Record>),
     Prepare(Box<preparation::Prepared>),
     Paimon(Box<paimon::Intent>),
     Objects(Box<Ledger>, bool, Option<Claim>),
@@ -553,6 +579,7 @@ impl Intent {
             Action::Publish(v) => &v.page,
             Action::Paimon(v) => &v.record.id,
             Action::ConfirmTail(id, ..) | Action::SettleTail(id, ..) => id,
+            Action::Lance(v) => &v.id,
             Action::Prepare(v) => &v.id,
             Action::Issue(v) => &v.id,
             Action::Report(s) | Action::ReportPaimon(s,_) => &s.id,
@@ -609,6 +636,7 @@ impl Intent {
                 Claim::append(p, *claim, &row.id)?;
                 row.append(p)
             }
+            Action::Lance(v) => {p.push(12);v.append(p)}
             Action::Prepare(v) => { p.push(10); v.append(p) }
             Action::Issue(v) => {
                 if v.settled.is_some() {
@@ -661,6 +689,7 @@ impl Intent {
                     Claim::read(r)?.ok_or(CodecError::Inconsistent)?,
                     hash(r)?,
                 ),
+                12=>Action::Lance(Box::new(lance::Record::read(r)?)),
                 10 => Action::Prepare(Box::new(preparation::Prepared::read(r)?)),
                 9 => Action::Paimon(Box::new(paimon::Intent::read(r)?)),
                 6 => Action::Publish(Box::new(Publication::read(r)?)),
@@ -682,6 +711,7 @@ pub struct Query {
     pub group: Option<u64>,
     pub objects: bool,
     pub paimon_part: Option<u32>,
+    pub lance_part: Option<u32>,
     pub preparation_kind:u32,
 }
 

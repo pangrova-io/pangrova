@@ -403,6 +403,33 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         }
     }
 
+    /** Retained FILE writes carry the authenticated foreground request through the same durable write admission. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QuerySubmissionResult> submitAuthenticatedFileInsert(String sql, QuerySession session,
+            QueryAcceptanceRequest request, ForegroundAuthenticationProof proof,
+            QuerySession.RetainedFileAuthority file, QueryExecutionPort.AdmittedWrite write) {
+        if (proof == null || request == null || request.explicitKey() || request.ownerEndpoint() == null
+                || session.userIdentity() == null || !proof.identity().equals(session.userIdentity())
+                || !request.principal().equals(session.userIdentity().principal()) || session.tenantId() == null
+                || session.tenantId().isBlank() || write == null || write instanceof InternalQueryWrite) {
+            throw new IllegalArgumentException("Retained FILE requires its foreground actor and implicit query grant");
+        }
+        var operation = new RetainedFileWrite(java.util.Objects.requireNonNull(file), write);
+        return startSubmission(session.queryId(), sql, session, request, operation, null, true, null, null,
+                Optional.of(proof)).receipt().minimalCompletionStage();
+    }
+
+    private record RetainedFileWrite(QuerySession.RetainedFileAuthority authority,
+            QueryExecutionPort.AdmittedWrite write) implements QueryExecutionPort.AdmittedWrite {
+        @Override
+        public CompletionStage<QueryDispatchOutcome> dispatch(QueryStateMachine state, QuerySession session) {
+            if (session.retainedFileAuthority().orElseThrow() != authority) {
+                throw new SecurityException("Retained FILE dispatch changed its accepted request");
+            }
+            return write.dispatch(state, session);
+        }
+    }
+
     /** Internal server-authored write through ordinary tenant, journal and query ownership admission. */
     @org.pangrova.common.api.annotation.Internal
     public CompletionStage<QuerySubmissionResult> submitAdmittedWrite(String queryId, String diagnosticLabel,
@@ -450,7 +477,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(sql, "sql must not be null");
         checkNotNull(session, "session must not be null");
-        if (session.sqlSessionAdmission().isPresent() || session.maintenanceStatementAuthority().isPresent()) {
+        if (session.sqlSessionAdmission().isPresent() || session.maintenanceStatementAuthority().isPresent()
+                || session.retainedFileAuthority().isPresent()) {
             throw new IllegalArgumentException("Submitted query cannot supply an already admitted SQL session");
         }
         if (acceptance != null && (session.userIdentity() == null
@@ -713,6 +741,12 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 if (sqlSession != null) {
                     acceptanceAdmission = journalLifecycle.acceptSession(queryId, sql, enriched, sm,
                             acceptanceRequest, QueryAcceptance.DEFAULT_RETENTION_MS, ownership.anchor(), tenant);
+                } else if (ordinary != null && admittedOperation instanceof RetainedFileWrite file) {
+                    acceptanceAdmission = ordinary.acceptFile(sm, ownership.anchor(),
+                            QueryAcceptance.DEFAULT_RETENTION_MS, Optional.ofNullable(tenant), file.authority());
+                    if (acceptanceAdmission.newExecution()) {
+                        enriched = enriched.withRetainedFileAuthority(file.authority());
+                    }
                 } else if (ordinary != null) {
                     acceptanceAdmission = ordinary.accept(sm, ownership.anchor(),
                             QueryAcceptance.DEFAULT_RETENTION_MS, Optional.ofNullable(tenant));

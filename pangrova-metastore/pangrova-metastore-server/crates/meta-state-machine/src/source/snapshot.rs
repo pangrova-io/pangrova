@@ -19,6 +19,7 @@ mod paimon;
 mod lance_quality;
 mod lance_blob_reader;
 mod lance_official_btree;
+mod lance_projection;
 mod lance_read_control;
 mod quality;
 mod security_audit;
@@ -1623,7 +1624,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 let key = publication_key(self.generation, &version.execution).map_err(err)?;
                 let accepted = match self.optional_related(key)? {
                     Some(SourceRelativeValue::Source(SourceCell::LancePublication(row))) => Version::accepted(&row).map_err(err)?,
-                    None => self.btree_projection(version.table, &version.execution, record.revision)?.0,
+                    None => self.native_projection(version.table, &version.execution, record.revision)?.0,
                     _ => return Err(err("wrong Lance version publication")),
                 };
                 if accepted != *version {
@@ -1683,7 +1684,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                             row.source==h.source && row.root().map_err(err)?==**root
                             && row.original.version+1==h.version && row.original.rows==h.rows
                             && row.original.query.expected_head_revision.checked_add(1)==Some(h.head_revision),
-                        None => self.btree_projection(h.source.table_uuid().map_err(err)?, &root.execution, record.revision)?.1 == *h,
+                        None => self.native_projection(h.source.table_uuid().map_err(err)?, &root.execution, record.revision)?.1 == *h,
                         _ => false,
                     };
                     if !matches { return Err(err("Lance publication differs from selected head")); }

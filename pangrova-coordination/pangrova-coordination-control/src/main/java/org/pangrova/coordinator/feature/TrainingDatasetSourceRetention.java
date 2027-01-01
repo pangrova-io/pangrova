@@ -502,29 +502,36 @@ final class TrainingDatasetSourceRetention {
     }
 
     HistoryContext restoreHistoryContext(QuerySession session, SourceSelector selector,
-            DatasetRealtimeHistorySelector history, String owner, String catalogSha256) {
+            DatasetRealtimeHistorySelector history, String owner, String catalogSha256,
+            ConnectorSnapshotMetadata.RetainedEventDataset dataset) {
         var name = selector.name();
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
-        var context = historyContext(selector, owner, connector, deployment(name, connector, catalogSha256));
+        var context = historyContext(selector, owner, connector, deployment(name, connector, catalogSha256), dataset);
         context.restore(history);
         return context;
     }
 
-    HistoryContext captureHistoryContext(QuerySession session, SourceSelector selector, String owner) {
+    HistoryContext captureHistoryContext(QuerySession session, SourceSelector selector, String owner,
+            ConnectorSnapshotMetadata.RetainedEventDataset dataset) {
         var name = selector.name();
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
-        return historyContext(selector, owner, connector, captureDeployment(name, connector));
+        return historyContext(selector, owner, connector, captureDeployment(name, connector), dataset);
     }
 
     private HistoryContext historyContext(SourceSelector selector, String owner, ConnectorSession connector,
-            RetainedCatalogDeployment deployment) {
+            RetainedCatalogDeployment deployment, ConnectorSnapshotMetadata.RetainedEventDataset dataset) {
         var name = selector.name();
+        if (!"2".equals(selector.snapshot())) {
+            throw new IllegalArgumentException("Retained event history requires its original v2 initialization");
+        }
         var metadata = deployment.queryCatalog(connector).metadata();
-        var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
-        if (table == null) throw new IllegalStateException("Retained history source disappeared");
-        var base = metadata.retainedRealtimeHistoryBase(connector, table.withTimeTravelSnapshot(selector.snapshot()))
-                .orElseThrow(() -> new IllegalStateException(
-                        "Source does not provide retained event history metadata"));
+        var key = new SourceTableKey(dataset.tenant(), new SchemaTableName(name.schema(), name.table()));
+        var base = metadata.retainedRealtimeHistoryBase(connector, key, dataset)
+                .orElseThrow(() -> new IllegalStateException("Source does not provide retained event history metadata"));
+        if (!base.publication().tenant().equals(key.tenant()) || base.publication().version() != 2
+                || !base.publication().deployment().equals(deployment.descriptor().sourceDeclaration().deployment())) {
+            throw new SecurityException("Retained event history publication differs from the requested deployment");
+        }
         var selected = base.selection();
         var identity = selected.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
                 .or(() -> selected.handle().tableIdentity()).orElseThrow();
@@ -533,7 +540,6 @@ final class TrainingDatasetSourceRetention {
         var hold = new DatasetSourceHold(source, deployment.fingerprint(), selected.sourceIdentity(), owner);
         var context = new HistoryContext(new SourceContext(selector, connector, deployment, Optional.empty(), false),
                 base, hold);
-        provider(metadata, connector);
         deployment.verifyCurrent();
         return context;
     }

@@ -53,6 +53,18 @@ final class LanceManagedDeclarationFormatTest {
         assertEquals(11, LanceCatalogStore.decode(next).rowCount());
         assertArrayEquals(schema, next.schemaSha256());
         assertArrayEquals(next.payload(), format.project("lake", original, 2, 11).payload());
+        var fingerprint = "a".repeat(64);
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "catalog-id", 3), "tenant",
+                id, 1, next.datasetUri(), 2, "_pangrova/prepared/" + fingerprint + ".manifest",
+                schema, schema, 42, "V2", fingerprint, 3, "b".repeat(64));
+        var selected = format.originalFileSelection("lake", next, snapshot, "picture");
+        assertEquals(2, selected.snapshotId().orElseThrow());
+        assertEquals(definition, selected.declaration().metadata());
+        assertEquals(LanceSnapshotResolver.acceptedReadIdentity(snapshot), selected.sourceIdentity());
+        assertThrows(SecurityException.class, () -> format.originalFileSelection("lake", next, snapshot, "other"));
+        var changedVersion = format.project("lake", original, 3, 12);
+        assertThrows(SecurityException.class, () ->
+                format.originalFileSelection("lake", changedVersion, snapshot, "picture"));
         assertThrows(IllegalArgumentException.class, () -> format.project("lake", original, 0, 1));
         assertThrows(IllegalArgumentException.class, () -> format.project("lake", next, 3, 15));
         assertThrows(IllegalArgumentException.class, () -> format.restore("foreign", original));

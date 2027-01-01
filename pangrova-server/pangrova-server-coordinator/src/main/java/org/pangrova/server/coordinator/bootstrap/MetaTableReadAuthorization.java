@@ -33,6 +33,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     private final Map<QualifiedTableName, Policy> selected = new HashMap<>();
     private final Map<QualifiedTableName,SelectedTableRead> protectedLance = new HashMap<>();
     private final Map<QualifiedTableName, EmptyPolicy> empty = new HashMap<>();
+    private final Map<QualifiedTableName, SelectedTableRead> histories = new HashMap<>();
     private final Map<QualifiedTableName, MetaReadPolicyScopes.ScopedPolicyReader> metadata;
     private CoordinatorMetaCatalogAuthority.Access access;
 
@@ -58,6 +59,12 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     public void requireSelected(SelectedTableRead read) {
         var key = read.name();
         if (metadata.containsKey(key) || empty.containsKey(key)) throw denied();
+        var history = histories.get(key);
+        if (history != null) {
+            if (history != read) throw denied();
+            requireHistory(history);
+            return;
+        }
         var restricted = protectedLance.get(key);
         if(restricted!=null) {
             if(!restricted.equals(read))throw denied();
@@ -76,6 +83,11 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         }
         if (access == null) {
             access = catalogs.read(read.tenant(), user.principal());
+        }
+        if (read.queryPin().orElse(null) instanceof MetaEventHistoryPin) {
+            requireHistory(read);
+            histories.put(key, read);
+            return;
         }
         if (ConnectorFormat.PAIMON.formatName().equals(read.identity().format())) {
             var current = catalogs.paimon().orElseThrow(MetaTableReadAuthorization::denied)
@@ -129,7 +141,8 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     public void requireEmpty(EmptySelectedRead proof, ConnectorQueryAuthority owner) {
         var identity = proof;
         var key = identity.name();
-        if (metadata.containsKey(key) || selected.containsKey(key) || protectedLance.containsKey(key) || user == null
+        if (metadata.containsKey(key) || selected.containsKey(key) || protectedLance.containsKey(key)
+                || histories.containsKey(key) || user == null
                 || !identity.principal().equals(user.principal())
                 || !identity.tenant().equals(user.attributes().getOrDefault("tenant_id", identity.tenant()))) {
             throw denied();
@@ -429,8 +442,20 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         return issued==null?null:catalogs.protectedLance().orElseThrow(MetaTableReadAuthorization::denied).require(access,issued);
     }
 
+    /** The event authority admits only an unrestricted history query, for the original named columns. */
+    private java.util.Set<String> requireHistory(SelectedTableRead history) {
+        if (!(history.queryPin().orElse(null) instanceof MetaEventHistoryPin pin) || access == null) throw denied();
+        return pin.require(access, history);
+    }
+
     @Override public Optional<String> rowFilter(String catalog, String schema, String table) {
-        var restricted=restricted(new QualifiedTableName(catalog,schema,table));
+        var key = new QualifiedTableName(catalog, schema, table);
+        var history = histories.get(key);
+        if (history != null) {
+            requireHistory(history);
+            return Optional.empty();
+        }
+        var restricted=restricted(key);
         if(restricted!=null)return Optional.of(restricted.row());
         var emptyRead = emptyPolicy(new QualifiedTableName(catalog, schema, table));
         if (emptyRead != null) return emptyRead.rowFilter();
@@ -439,6 +464,11 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
 
     @Override public TableColumnMasks columnMasks(String catalog, String schema, String table) {
         var key = new QualifiedTableName(catalog, schema, table);
+        var history = histories.get(key);
+        if (history != null) return column -> {
+            if (!requireHistory(history).contains(column)) throw denied();
+            return Optional.empty();
+        };
         var protectedRead=restricted(key);
         if(protectedRead!=null)return column->{
             var actual=restricted(key);if(actual==null || !actual.names().contains(column))throw denied();
@@ -460,7 +490,8 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     @Override public void requireSelect(String catalog, String schema, String table) {
         var key = new QualifiedTableName(catalog, schema, table);
         var binding = metadata.get(key);
-        if (user == null || binding == null || empty.containsKey(key) || protectedLance.containsKey(key)) throw denied();
+        if (user == null || binding == null || empty.containsKey(key) || protectedLance.containsKey(key)
+                || histories.containsKey(key)) throw denied();
         if (access == null) access = catalogs.read(user);
         access.requireLive();
         selected.computeIfAbsent(key, name -> binding.select(user.principal(), name, access));

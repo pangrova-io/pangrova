@@ -47,6 +47,26 @@ class QuerySessionTest {
     }
 
     @Test
+    void foregroundFileAuthorityCannotBeReboundAsMaintenanceOrAnotherStatement() {
+        record File(String queryId, String tenantId, String principal) implements QuerySession.RetainedFileAuthority {}
+        var actor = new UserIdentity("actor", Set.of(), Map.of(), Instant.EPOCH);
+        var session = new QuerySession("query", Map.of(), actor, "tenant", Optional.empty(), trace,
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        var grant = new File("query", "tenant", actor.principal());
+        var selected = session.withRetainedFileAuthority(grant).withQueryAuthority(new UnusedAuthority("query"));
+        assertThat(selected.retainedFileAuthority().orElseThrow()).isSameAs(grant);
+        assertThat(selected.originalStatementAuthority().orElseThrow()).isSameAs(grant);
+        assertThat(selected.sqlSessionAdmission()).isEmpty();
+        assertThat(selected.maintenanceStatementAuthority()).isEmpty();
+        assertThatThrownBy(() -> session.withMaintenanceStatementAuthority(grant))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> selected.withRetainedFileAuthority(grant)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> session.withRetainedFileAuthority(new File("query", "other", actor.principal())))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void journalAdmissionPreservesTheExactIdentity() throws Exception {
         var actor = new UserIdentity("alice\"\\team", Set.of(), Map.of(), Instant.EPOCH);
         var session = new QuerySession("query\"1", Map.of("schema", "private"), actor, null,

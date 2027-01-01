@@ -49,6 +49,23 @@ public interface AccessControl
         };
     }
 
+    /** Check an original event history operation. No storage reader or snapshot is granted. */
+    default void checkRetainedEventHistory(UserIdentity user, String tenant,
+            String catalog, String schema, String table, boolean merge) {
+        var authorization = beginReadAuthorization(user);
+        authorization.requireSelect(catalog, schema, table);
+        authorization.requireUnfilteredMetadata(catalog, schema, table);
+        if (merge) {
+            checkCanAlterTable(user, catalog, schema, table);
+            var masks = authorization.columnMasks(catalog, schema, table);
+            if (authorization.rowFilter(catalog, schema, table).isPresent()
+                    || org.pangrova.connector.api.metadata.RealtimeCdcEventSchema.names().stream()
+                            .anyMatch(column -> masks.mask(column).isPresent())) {
+                throw new AuthorizationDeniedException("Event maintenance requires every unfiltered and unmasked column");
+            }
+        }
+    }
+
     /** Binds exact metadata-only read scopes through the same authenticated authorization pass. */
     default ReadAuthorization beginReadAuthorization(UserIdentity user,
             Set<TableReadPolicySource.Target> metadataTargets) {

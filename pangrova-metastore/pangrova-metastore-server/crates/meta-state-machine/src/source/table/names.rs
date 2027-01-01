@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Implicit schemas use the same name bindings that resolve individual tables.
+//! Explicit Lance namespaces and implicit table bindings share a single authorized cut.
 //! Only declaration names are visible here, never a Paimon SDK snapshot.
 use super::super::{err, Selected};
 use meta_protocol::{
@@ -10,6 +10,7 @@ use meta_protocol::{
     source::{
         acl::ScopePrivileges,
         catalog::{CatalogDescriptor, CatalogState, CatalogType, DeploymentUse},
+        lance::namespace::Name,
         paimon::PaimonCell,
         publication::{source_head_prefix, SourceCell},
     },
@@ -64,6 +65,57 @@ pub(in crate::source) fn visible_names(
     )
     .map_err(err)?;
     let mut names = BTreeSet::new();
+    let mut dropped = BTreeSet::new();
+    let mut visible_empty = false;
+    if catalog.provider == "lance" {
+        if let Some(schema) = schema {
+            let name = Name {
+                tenant: tenant.into(),
+                catalog: catalog.name.clone(),
+                incarnation: catalog.incarnation.clone(),
+                schema: schema.into(),
+            };
+            if let Some(row) = crate::source::apply::lance_namespace::read(selected, &name)? {
+                if !row.live {
+                    return Ok(false);
+                }
+                visible_empty = permitted(Some(schema), "SELECT");
+            }
+        } else {
+            let parents = Name::prefix(
+                selected.generation,
+                tenant,
+                &catalog.name,
+                &catalog.incarnation,
+            )
+            .map_err(err)?;
+            if !selected.table_range::<SourceCell>(&parents, MAX_LIST_RECORDS, |_, page| {
+                for (revision, cell) in page.rows {
+                    let SourceCell::LanceNamespace(row) = cell else {
+                        return Err(err("unexpected Lance namespace record"));
+                    };
+                    let name = row.name;
+                    if name.tenant != tenant
+                        || name.catalog != catalog.name
+                        || name.incarnation != catalog.incarnation
+                        || row.generation != revision
+                    {
+                        return Err(err("misbound Lance namespace"));
+                    }
+                    if !row.live {
+                        dropped.insert(name.schema);
+                    } else if permitted(Some(&name.schema), "SELECT")
+                        && permitted(Some(&name.schema), "SHOW_SCHEMAS")
+                    {
+                        names.insert(name.schema);
+                    }
+                }
+                Ok(())
+            })? {
+                return Err(err("incomplete Lance namespace projection"));
+            }
+        }
+    }
     let mut ids = BTreeSet::new();
     let complete =
         selected.table_range::<SourceCell>(&prefix, MAX_LIST_RECORDS, |selected, page| {
@@ -120,7 +172,8 @@ pub(in crate::source) fn visible_names(
                 {
                     return Err(err("misbound table name or duplicate stable identity"));
                 }
-                if name.schema == VisibleNames::RESERVED
+                if dropped.contains(&name.schema)
+                    || name.schema == VisibleNames::RESERVED
                     || VisibleNames::reserved_table(&name.table)
                     || !permitted(Some(&name.schema), "SELECT")
                 {
@@ -137,7 +190,10 @@ pub(in crate::source) fn visible_names(
     if !complete {
         return Err(err("incomplete namespace projection"));
     }
-    if schema.is_some() && names.is_empty() {
+    if names.len() > MAX_LIST_RECORDS {
+        return Err(err("too many visible names"));
+    }
+    if schema.is_some() && names.is_empty() && !visible_empty {
         // A missing implicit namespace and an inaccessible one are indistinguishable.
         return Ok(false);
     }

@@ -17,6 +17,8 @@ import org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
+import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.text.Utf8Order;
@@ -735,6 +737,40 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         return false;
     }
 
+    private static void requireHistoryMember(Document document, DatasetSourceHold hold) {
+        require(document.holds().equals(List.of(hold)) && document.definition().pinOwner().equals(hold.owner())
+                && document.definition().strategy() == TrainingDatasetReadStrategy.SNAPSHOT);
+        DatasetRealtimeHistorySelector.fromDefinition(document.logical()).orElseThrow().requireHold(hold);
+    }
+
+    @Override public Version confirmHistoryHold(Key key, Intent intent, DatasetSourceHold hold, Instant now) {
+        var edit = edit(key);
+        var row = edit.before().row();
+        require(row.control().stage() == 0 && row.expires().isAfter(now));
+        requireHistoryMember(edit.document(), hold);
+        checkIntent(edit.document(), row, intent);
+        var selected = row.holds().get(0);
+        if (selected.phase() == TrainingDatasetClient.Phase.PINNED) return edit.current();
+        require(selected.phase() == TrainingDatasetClient.Phase.INTENDED);
+        var pinned = transition(row, 0, TrainingDatasetClient.Phase.PINNED);
+        edit.call().apply(Optional.of(edit.before()), pinned);
+        return version(pinned, edit.document());
+    }
+
+    @Override public void requireHistoryHold(Version expected, DatasetSourceHold hold, Instant now) {
+        var call = operation();
+        var result = call.client().findPhysical(wireKey(expected.definition().key()), call.deadline(), call.workflow())
+                .orElseThrow(() -> new SecurityException("Missing retained event history"));
+        var row = result.row();
+        if (!result.physicalReadAuthorized() || !row.expires().isAfter(now)
+                || expected.state() != TrainingDatasetState.PUBLISHED || expected.pinState() != TrainingDatasetPinState.PINNED) {
+            throw new SecurityException("Retained event history source access denied");
+        }
+        var document = Document.decode(row);
+        requireHistoryMember(document, hold);
+        require(expected.equals(version(row, document)));
+    }
+
     @Override public List<SourceReleaseClaim> claimSourceReleases(Key key, Instant now) {
         var edit = edit(key);
         if (edit.definition().retentionUntil().isAfter(now) || !drained(edit)) return List.of();
@@ -749,6 +785,18 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
                     ledger.claims.putIfAbsent(member.hold().owner(),
                             new SourceReleaseClaim(key, member.hold(), UUID.randomUUID(), action, now));
                 }
+            }
+            if (DatasetRealtimeHistorySelector.fromDefinition(edit.document().logical()).isPresent()) {
+                var hold = edit.document().holds().get(0);
+                requireHistoryMember(edit.document(), hold);
+                require(ledger.export == null && ledger.released.isEmpty());
+                if (!edit.before().row().intent().isEmpty()) {
+                    require(ledger.claims.size() == 1 && ledger.claims.get(hold.owner()).hold().equals(hold));
+                    ledger.released.add(hold.owner());
+                }
+                ledger.phase = Phase.RETIRED;
+                edit.commit();
+                return List.of();
             }
             edit.commit();
         }

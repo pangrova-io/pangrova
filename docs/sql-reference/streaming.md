@@ -1193,9 +1193,16 @@ When a newer generation supersedes a published one, MetaServer records a
 `SHOW MATERIALIZATION GC HISTORY` lists up to 1,000 of these decisions, newest
 first, for current visible declarations. Dropping the object archives its
 final generation for retention review. A new declaration cannot read the
-old decisions by reusing the name. Physical removal still requires a separate
-retention and reader check. The dependency statement remains unavailable
-(`MATERIALIZATION-0007`) until its own authority is available.
+old decisions by reusing the name.
+
+After at least 24 hours, the maintenance leader can request removal of
+private Iceberg metadata on S3. MetaServer checks the original writer's
+terminal record, reader and source holds, dependencies and exact object
+versions. `COLLECT` with `PENDING` means that at least one removal still
+needs confirmation. `COLLECT` with `APPLIED` confirms absence of both
+metadata versions. Data files and shared artifacts remain retained.
+Use `SHOW MATERIALIZATION DEPENDENCIES` to inspect the visible dependency
+edges for the current declarations.
 
 ```sql
 SHOW MATERIALIZATIONS;

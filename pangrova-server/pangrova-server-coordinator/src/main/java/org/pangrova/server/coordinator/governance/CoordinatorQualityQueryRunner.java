@@ -15,7 +15,7 @@ import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
-import org.pangrova.query.api.session.SqlSessionAdmission;
+import org.pangrova.query.api.session.StatementAuthorityBinding;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ManualQualityRead;
 import org.pangrova.query.lifecycle.QueryStateMachine;
@@ -150,16 +150,17 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
         }
 
         /** Only the bound writer acquires the complete roster. The child still executes as the rule owner. */
-        public GovernanceQueryRunner forWrite(ExecutionAnchor parent, SqlSessionAdmission session,
+        public GovernanceQueryRunner forWrite(ExecutionAnchor parent, StatementAuthorityBinding session,
+                org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof,
                 DataQualityRule rule,
                 long ruleRevision, Consumer<QualityReadRequest> authorize, String commitFingerprint) {
             if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(commitFingerprint)
                     || commitFingerprint.equals("0".repeat(64))) {
                 throw new SecurityException("Invalid write quality binding");
             }
-            var user = session.foregroundProof().orElseThrow().identity();
-            var tenant = session.state().owner().tenantId();
-            if (!session.state().owner().principal().equals(user.principal())) {
+            var user = proof.identity();
+            var tenant = session.tenantId();
+            if (!session.principal().equals(user.principal())) {
                 throw new SecurityException("Changed write principal");
             }
             return assigned(parent, session.queryId(), tenant, user, rule, ruleRevision, authorize,

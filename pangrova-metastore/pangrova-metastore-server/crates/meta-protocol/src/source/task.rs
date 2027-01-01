@@ -94,6 +94,8 @@ pub enum OriginalTaskSource {
     LanceGenesis(SourceIdentity),
     /// A positive APPEND whose single input was planned by the original held SQL reader's Worker.
     LanceRetainedMedia(Box<retained::Media>),
+    /// One pinned Stage FILE from a separate original table.
+    LanceRetainedFile { input: Hash, target: Box<SourceIdentity> },
     ManagedNative {
         format: crate::managed::format::ManagedFormat,
         identity: Box<crate::managed::format::ManagedFormatIdentity>,
@@ -125,6 +127,12 @@ impl OriginalTaskSource {
                 p.push(4);
                 v.append(p)
             }
+            Self::LanceRetainedFile { input, target } => {
+                nz(input)?;
+                p.push(5);
+                p.extend(input);
+                target.append(p)
+            }
             Self::ManagedNative {
                 format,
                 identity,
@@ -149,6 +157,7 @@ impl OriginalTaskSource {
         let v = match r.u8()? {
             1 => Self::Lance(SourceIdentity::read(r)?),
             3 => Self::LanceGenesis(SourceIdentity::read(r)?),
+            5 => Self::LanceRetainedFile { input: h(r)?, target: Box::new(SourceIdentity::read(r)?) },
             4 => Self::LanceRetainedMedia(Box::new(retained::Media::read(r)?)),
             2 => {
                 let format = match r.u8()? {
@@ -172,6 +181,7 @@ impl OriginalTaskSource {
         match self {
             Self::Lance(v) | Self::LanceGenesis(v) => Ok(v),
             Self::LanceRetainedMedia(v) => Ok(&v.source),
+            Self::LanceRetainedFile { target, .. } => Ok(target),
             _ => Err(CodecError::Kind),
         }
     }
@@ -215,7 +225,7 @@ impl OriginalTaskOwner {
         if self.fence <= 0
             || self.coordinator_enrollment_revision == 0
             || self.base_head_revision == 0
-            || matches!(self.source, OriginalTaskSource::Lance(_) | OriginalTaskSource::LanceRetainedMedia(_)) && self.base_version == 0
+            || matches!(self.source, OriginalTaskSource::Lance(_) | OriginalTaskSource::LanceRetainedMedia(_) | OriginalTaskSource::LanceRetainedFile { .. }) && self.base_version == 0
             || matches!(self.source, OriginalTaskSource::LanceGenesis(_))
                 && (self.base_version != 0 || self.base_head_revision != 1)
         {
@@ -281,7 +291,7 @@ impl OriginalTaskOwner {
             || self.base_version != head.version
             || self.base_schema_sha256 != head.schema_sha256
             || head.ordinary.is_some()
-            || matches!(self.source, OriginalTaskSource::Lance(_) | OriginalTaskSource::LanceRetainedMedia(_)) && head.accepted.is_none()
+            || matches!(self.source, OriginalTaskSource::Lance(_) | OriginalTaskSource::LanceRetainedMedia(_) | OriginalTaskSource::LanceRetainedFile { .. }) && head.accepted.is_none()
             || matches!(self.source, OriginalTaskSource::LanceGenesis(_))
                 && (head.accepted.is_some()
                     || head.rows != 0
@@ -356,6 +366,10 @@ impl OriginalSourceTaskPlan {
         p.extend(self.logical_allocation_sha256);
         if self.partitions.is_empty() || self.partitions.len() > 256 {
             return Err(CodecError::Bounds);
+        }
+        if matches!(self.source, OriginalTaskSource::LanceRetainedFile { .. })
+            && self.partitions.as_slice() != [(0, 0)] {
+            return Err(CodecError::Inconsistent);
         }
         self.original_write_binding
             .append(p, MAX_INPUT_FRAME_BYTES)?;
@@ -876,7 +890,7 @@ pub fn verify_original_task_issue(
                 && plan.base_head_revision == 1
                 && current.head.rows == 0
                 && current.head.ordinary.is_none() => {}
-        (OriginalTaskSource::Lance(_) | OriginalTaskSource::LanceRetainedMedia(_), Some(base), Some(accepted))
+        (OriginalTaskSource::Lance(_) | OriginalTaskSource::LanceRetainedMedia(_) | OriginalTaskSource::LanceRetainedFile { .. }, Some(base), Some(accepted))
             if original.operation == 2
                 && base.closure_profile == 2
                 && base.dataset_uri == lance.dataset_uri
@@ -918,6 +932,15 @@ pub fn verify_original_task_issue(
         .resource_grant
         .as_ref()
         .ok_or(CodecError::Inconsistent)?;
+    if let Some(file) = &allocation.retained_file {
+        let bytes = file.revision.as_ref().and_then(|r| r.size_bytes).ok_or(CodecError::Inconsistent)?;
+        let spill = allocation.maximum_total_bytes.checked_add(bytes).ok_or(CodecError::Bounds)?;
+        if attempt.stage_id != 0 || attempt.partition_id != 0 || !request.splits.is_empty()
+            || !request.exchange_inputs.is_empty() || !request.operator_bindings.is_empty()
+            || grant.object_store_read_bytes < bytes || grant.spill_bytes < spill {
+            return Err(CodecError::Inconsistent);
+        }
+    }
     let oss = lance.dataset_uri.starts_with("oss://");
     if original.original_input_task.is_some()
         || original.ordinary_file.is_some()
@@ -957,7 +980,6 @@ pub fn verify_original_task_issue(
         )
         || sha(&allocation.encode_to_vec()) != plan.logical_allocation_sha256
         || !retained::matches_original(&plan.source, current.head, original, &plan.execution)
-        || allocation.retained_file.is_some()
         || !(1..=4096).contains(&allocation.maximum_rows)
         || !(1..=256).contains(&allocation.maximum_objects)
         || !(1..=64 * 1024 * 1024 - 64 * 1024).contains(&allocation.maximum_object_bytes)

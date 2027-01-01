@@ -334,9 +334,14 @@ final class QuerySchedulingEngine {
         boolean fixedMutation = managed.isPresent() && mutation.isPresent()
                 && ("DELETE".equals(dmlCtx.writeMode()) || "MERGE".equals(dmlCtx.writeMode()))
                 && session.sqlSessionAdmission().isPresent() && session.stageImportWrite().isEmpty();
+        var resolvedFile = originalInput.flatMap(OriginalInputInsertAdmission::resolvedFile);
+        if (session.retainedFileAuthority().isPresent() && (resolvedFile.isEmpty() || managed.isEmpty())) {
+            throw new SecurityException("Retained FILE requires its exact resolved managed source");
+        }
         if (managed.isPresent() && (deps.catalogRegistry() != null || (!fixedMutation && !"INSERT".equals(dmlCtx.writeMode()))
                 || session.internalMaterializationExecution()
-                || materialization.isPresent() || originalInput.isPresent() || dmlCtx.realtimeCreate().isPresent()
+                || materialization.isPresent() || (originalInput.isPresent() && resolvedFile.isEmpty())
+                || dmlCtx.realtimeCreate().isPresent()
                 || !dmlCtx.partitionSpec().isEmpty())) {
             throw new SecurityException("Expected one managed INSERT without alternate publication paths");
         }
@@ -360,6 +365,13 @@ final class QuerySchedulingEngine {
                 throw new SecurityException("Missing the original fixed-PK mutation authorization");
             }
             if (managed.isPresent()) requireManagedStage(session, approval);
+            if (managed.isPresent() && resolvedFile.isPresent()) {
+                if (!(approval instanceof ManagedInsertAuthority.BlobAppendApproval append)
+                        || session.retainedFileAuthority().isPresent() == session.sqlSessionAdmission().isPresent()) {
+                    throw new SecurityException("FILE requires one original foreground Blob append authority");
+                }
+                append.requireFileInput(resolvedFile.orElseThrow());
+            }
             var catalogHandle = approval == null ? deps.catalogRegistry().getCatalog(catalog) : approval.catalog();
             if (catalogHandle == null) {
                 throw new IllegalStateException(
@@ -418,7 +430,7 @@ final class QuerySchedulingEngine {
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
                     session.internalMaterializationExecution(), queryId, admittedInput, approval);
             var reservation = writeCommitTracker.reserveWriteContext(queryId, session.sqlSessionAdmission(),
-                    session.maintenanceStatementAuthority(), approval);
+                    session.maintenanceStatementAuthority(), session.retainedFileAuthority(), approval);
             if (!reservation.owner()) {
                 if (materialization.isPresent()) {
                     throw new IllegalStateException(
@@ -685,6 +697,11 @@ final class QuerySchedulingEngine {
 
     static void requireManagedStage(QuerySession session, ManagedInsertAuthority.Approval approval) {
         var expected = session.stageImportWrite();
+        if (approval.retainedFileAuthority().orElse(null) != session.retainedFileAuthority().orElse(null)
+                || session.retainedFileAuthority().isPresent() && (expected.isPresent()
+                || !(approval instanceof ManagedInsertAuthority.BlobExtentApproval))) {
+            throw new SecurityException("FILE input must match the admitted Blob write");
+        }
         if (approval instanceof ManagedInsertAuthority.StageApproval stage) {
             var permit = expected.orElseThrow(() -> new SecurityException("Missing Stage import approval"));
             if (session.sqlSessionAdmission().isPresent() || !permit.equals(stage.permit())

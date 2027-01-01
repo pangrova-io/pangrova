@@ -65,11 +65,27 @@ fn accepted_chain(
     }
     let mut members = Vec::new();
     let mut index = None;
-    let mut previous = None;
+    let mut previous: Option<ordinary::OrdinaryRoot> = None;
     let mut rows = 0_u64;
     for version in 1..=head.version {
         let row = match version::lookup(selected, &head.source, version)? {
             Some(Record::Data(row)) => row,
+            Some(Record::Compacted(p)) => {
+                let Some(parent) = previous.as_ref() else { return Ok(None); };
+                if parent.fingerprint != p.parent || rows != p.head.rows
+                    || p.head.schema_sha256 != head.schema_sha256
+                    || purpose == Selection::PublishedIndex {
+                    return Ok(None);
+                }
+                // Replace the roster. Retired inputs are still valid at older
+                // versions but must never leak into the new Worker grant.
+                let Some(files) = super::super::compaction::lance::members(selected, &p, &members)?
+                else { return Ok(None); };
+                if files.len() as u64 != p.members || selected.exhausted { return Ok(None); }
+                previous = p.head.ordinary.as_deref().cloned();
+                members = files;
+                continue;
+            }
             Some(Record::Index(ledger)) => {
                 // Only an authorized full-roster read can include INDEX objects. A
                 // compaction planner or a new index builder needs ordinary DATA only.

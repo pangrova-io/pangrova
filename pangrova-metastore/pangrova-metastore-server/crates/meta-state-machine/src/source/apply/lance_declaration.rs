@@ -372,6 +372,9 @@ pub(in crate::source::apply) fn read_selected(
     {
         return Ok(None);
     }
+    if q.compaction_candidate && !q.exact_compaction_candidate() {
+        return Ok(None);
+    }
     if q.official_btree.as_ref().is_some_and(|bt| bt.by_name()!=q.by_name() || !bt.by_name() && (q.table_uuid==[0;16] || q.physical_id.is_empty() || q.dataset_uri.is_empty())
         || q.quality.is_some() || q.scalar.is_some() || q.protected.is_some() || q.reader.is_some() || q.append.is_some()
         || q.original.is_some() || q.maintenance.is_some() || q.dataset.is_some() || q.custody_counts || q.blob_audit.is_some()) {
@@ -417,7 +420,7 @@ pub(in crate::source::apply) fn read_selected(
             return Ok(None);
         };
         expires.min(valid_through)
-    } else if q.official_btree.is_some() || q.custody_counts || q.blob_audit.is_some() {
+    } else if q.compaction_candidate || q.official_btree.is_some() || q.custody_counts || q.blob_audit.is_some() {
         if ["SELECT","ALTER"].iter().any(|p| acl.require_scope_privilege(&q.principal,&q.table.tenant,
             &q.table.catalog,Some(&q.table.schema),Some(&q.table.table),p).is_err()) { return Ok(None); }
         valid_through
@@ -480,6 +483,23 @@ pub(in crate::source::apply) fn read_selected(
     {
         return Ok(None);
     }
+    if q.compaction_candidate {
+        if head.version == 0 || head.rows == 0 || head.ordinary.is_none() || head.accepted.is_some()
+            || !scalar_read::full_select(&mut selected, &q.principal, q.authorization_revision, s)?
+        {
+            return Ok(None);
+        }
+        let Some(data) = lance_ordinary_slot::accepted_members(&mut selected, &head, None)? else {
+            return Ok(None);
+        };
+        if selected.exhausted || !(1..=256).contains(&data.len()) {
+            return Ok(None);
+        }
+        return Ok(Some(Observation {
+            sql_release: None, blob_audit: None, custody_counts: None, scalar: None, quality: None,
+            protected_policy: None, positive_blob: None, data, valid_through, declaration, head,
+        }));
+    }
     if let Some(request)=&q.official_btree {
         return official_btree::original(&mut selected,q,request,head,declaration,target,transport,now,valid_through,provider);
     }
@@ -531,14 +551,9 @@ pub(in crate::source::apply) fn read_selected(
         if lease.anchor.query_tenant.as_deref()!=Some(&q.table.tenant) || lease.anchor.coordinator_work.is_some()
             || !journal::permits_ddl_statement(&mut selected,&issuer,original,&admitted,now,provider)? {return Ok(None);}
         let selected_head=if head.ordinary.is_some() {
-            use meta_protocol::source::ordinary;
-            let Some(SourceCell::LanceVersion(idx))=selected.source(ordinary::version_key(generation,id,*version).map_err(err)?)? else{return Ok(None);};
-            let Some(SourceCell::LancePublication(v))=selected.source(ordinary::publication_key(generation,&idx.execution).map_err(err)?)? else{return Ok(None);};
-            let Some(link)=journal::write::committed(&mut selected,&idx.execution)? else{return Ok(None);};
-            if idx.table!=id || idx.version!=*version || v.source!=*s || ordinary::Version::accepted(&v).map_err(err)?!=idx
-                || link.require_lance_pair(&v).is_err() || v.original.query.expected_head_revision!=idx.version {return Ok(None);}
-            published::SourceHead{source:s.clone(),schema_sha256:declaration.schema_sha256,head_revision:idx.version+1,version:idx.version,
-                rows:v.original.rows,ordinary:Some(Box::new(v.root().map_err(err)?)),accepted:None}
+            let Some(v)=version::committed_data(&mut selected,&head,*version)? else{return Ok(None);};
+            if v.schema_sha256!=declaration.schema_sha256 || v.source!=*s {return Ok(None);}
+            v
         }else if head.accepted.is_some() && head.version==*version && positive_blob::select(&mut selected,&head,now)?.is_some(){head}
         else{return Ok(None);};
         if selected.exhausted {return Ok(None);}

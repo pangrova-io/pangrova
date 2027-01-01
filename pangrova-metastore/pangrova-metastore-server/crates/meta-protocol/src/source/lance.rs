@@ -180,6 +180,7 @@ pub struct BlobAuditRequest {
 pub struct ReleasedMediaInput { pub parent:u64, pub execution:String, pub acquisition_acl:u64 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
+    pub compaction_candidate: bool,
     pub official_btree: Option<Box<official_btree::logical::Selection>>,
     pub blob_audit: Option<BlobAuditRequest>,
     pub custody_counts: bool,
@@ -204,6 +205,16 @@ pub struct Query {
 }
 
 impl Query {
+    /// A pre-run selector has no task or file authority, and cannot be combined with any other read.
+    pub fn exact_compaction_candidate(&self) -> bool {
+        self.compaction_candidate && self.table_uuid != [0; 16] && !self.physical_id.is_empty()
+            && !self.dataset_uri.is_empty() && self.official_btree.is_none() && self.blob_audit.is_none()
+            && !self.custody_counts && self.append.is_none() && self.reader.is_none()
+            && self.original.is_none() && self.dataset.is_none() && self.protected.is_none()
+            && self.scalar.is_none() && self.quality.is_none() && self.maintenance.is_none()
+    }
+
+
     /// The request either names the deployment or pins all three original physical selectors.
     pub fn by_name(&self) -> bool {
         self.table_uuid == [0; 16] && self.physical_id.is_empty() && self.dataset_uri.is_empty()

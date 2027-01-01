@@ -8,7 +8,9 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RetainedEventDataset;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.session.ConnectorSession;
 
@@ -31,31 +33,32 @@ public interface RealtimeEventHistoryAuthority {
     int MAX_STORE_ID_LENGTH = 1024;
     long MAX_ORIGINAL_OBJECT_READ_BYTES = 256L * 1024 * 1024;
 
-    /** The manifest is absent only while the original Dataset owner is confirming the first held stage. */
-    record Dataset(String tenant, String catalog, String schema, String name, long version,
-                   Optional<String> manifestSha256) {
-        public Dataset {
-            if (List.of(tenant, catalog, schema, name).stream().anyMatch(String::isBlank) || version <= 0) {
-                throw new IllegalArgumentException("Invalid original event Dataset version");
-            }
-            manifestSha256.ifPresent(value -> {
-                Sha256Digests.requireSha256(value, "event Dataset manifest");
-                if (value.equals("0".repeat(64))) throw new IllegalArgumentException("Empty published manifest");
-            });
+    /** Resolve only the original initialized declaration for this authorized Dataset owner. */
+    default AdmittedBase historyBase(ConnectorSession session, SourceTableKey key, RetainedEventDataset dataset) {
+        throw new UnsupportedOperationException("Event history requires an admitted Dataset owner");
+    }
+
+    /** The connector must bind the declaration it decoded from this specific original. */
+    record AdmittedBase(SourceSnapshot source, java.util.function.Function<
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection,
+            org.pangrova.connector.api.metadata.SelectedTableRead> bind) {
+        public AdmittedBase {
+            java.util.Objects.requireNonNull(source);
+            java.util.Objects.requireNonNull(bind);
         }
     }
 
     /** The caller's already authorized frozen source selection, never a live/latest stream lookup. */
     record Selection(SourceTableKey key, AcceptedSourceSnapshot base, SnapshotPinOwner owner,
             String commitFingerprint, String stream, String checkpoint, CdcSourceIncarnation source,
-            Optional<Dataset> dataset) {
+            Optional<RetainedEventDataset> dataset) {
         /** Detached selector for enrollment. Reading or merging requires bind(). */
         public Selection(SourceTableKey key, AcceptedSourceSnapshot base, SnapshotPinOwner owner,
                 String commitFingerprint, String stream, String checkpoint, CdcSourceIncarnation source) {
             this(key, base, owner, commitFingerprint, stream, checkpoint, source, Optional.empty());
         }
 
-        public Selection bind(Dataset identity) {
+        public Selection bind(RetainedEventDataset identity) {
             if (dataset.isPresent()) throw new IllegalStateException("Already bound to a Dataset version");
             return new Selection(key, base, owner, commitFingerprint, stream, checkpoint, source, Optional.of(identity));
         }

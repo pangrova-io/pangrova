@@ -22,12 +22,14 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
     private final Supplier<CoordinatorMetaRuntime> runtime;
     private final CoordinatorMetaTaskSelectionRegistrar registrar;
     private final CoordinatorReadTaskApproval approvalIssuer;
+    private final CoordinatorBlobTaskSelection blobs = new CoordinatorBlobTaskSelection();
 
     CoordinatorMetaTaskSelectionEmitter(Supplier<CoordinatorMetaRuntime> runtime,
             CoordinatorMetaTaskSelectionRegistrar registrar, CoordinatorReadTaskApproval approvalIssuer) {
         this.approvalIssuer = approvalIssuer;
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.registrar = registrar;
+        if (approvalIssuer != null) approvalIssuer.tasks().addQueryRetirementListener(blobs::retire);
     }
 
     CoordinatorMetaRuntime selectedRuntime() {
@@ -49,6 +51,32 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
         }
         var selection = select(request, worker);
         approvalIssuer.reserve(selection.runtime(), request, selection.seal(), worker, event);
+    }
+
+    boolean blob(TaskStateEvent event) {
+        var request = approvalIssuer == null ? null : approvalIssuer.tasks().getTaskRequest(event.taskId());
+        return request != null && CoordinatorReadTaskApproval.blobSource(request.taskRequest());
+    }
+
+    /** Blob writes use the source plan and its issued partitions, never a parallel SQL output window. */
+    void reserveBlob(java.util.List<TaskStateEvent> cohort, java.util.function.Function<String, WorkerInfo> workers) {
+        var originals = new java.util.ArrayList<CoordinatorBlobTaskSelection.Original>();
+        var operations = new java.util.HashMap<String, Runnable>();
+        for (var event : cohort) {
+            var worker = workers.apply(event.workerId());
+            var request = approvalIssuer.tasks().getTaskRequest(event.taskId());
+            if (worker == null || request == null || !CoordinatorReadTaskApproval.blobSource(request.taskRequest())
+                    || event.issuance().physicalWrite() == null || event.issuance().drainIdentity() == null
+                    || event.issuance().drainIdentity().remoteShuffle()
+                    || !event.equals(approvalIssuer.issuance(request, worker))) {
+                throw new SecurityException("Missing or changed Blob task issuance");
+            }
+            var selection = select(request, worker);
+            var lease = approvalIssuer.blob(selection.runtime(), request);
+            originals.add(new CoordinatorBlobTaskSelection.Original(event, selection.seal(), lease));
+            operations.put(event.taskId(), () -> registerWrite(selection.runtime(), request, selection.seal(), worker));
+        }
+        blobs.reserve(originals, item -> operations.get(item.event().taskId()).run());
     }
 
     /** All allocations are reconstructed from the actual bound dispatches before the first external effect. */
@@ -75,10 +103,11 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
     }
 
     void requireDispatched(TaskStateEvent event) {
-        approvalIssuer.windows().requireDispatched(event);
+        if (!blobs.terminal(event)) approvalIssuer.windows().requireDispatched(event);
     }
 
     void retire(String queryId) {
+        blobs.retire(queryId);
         approvalIssuer.windows().retire(queryId);
     }
 
@@ -91,6 +120,11 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
         com.google.protobuf.ByteString approval;
         if (org.pangrova.protocol.catalog.GenerationTaskContract.candidate(exactRequest.taskRequest())) {
             approval = CoordinatorReadTaskApproval.generation(selected, exactRequest.taskRequest(), canonicalSeal, worker);
+        } else if (approvalIssuer != null && CoordinatorReadTaskApproval.blobSource(exactRequest.taskRequest())) {
+            var owner = approvalIssuer.blob(selected, exactRequest);
+            owner.requireSubmittedBlob(exactRequest.taskRequest(), worker.workerId());
+            blobs.dispatch(canonicalSeal, worker, owner);
+            approval = com.google.protobuf.ByteString.EMPTY;
         } else if (usesWindow(exactRequest)) {
             if (approvalIssuer == null) throw new IllegalStateException("Missing table-free read authority");
             approval = approvalIssuer.windows().dispatch(selected, canonicalSeal, worker);

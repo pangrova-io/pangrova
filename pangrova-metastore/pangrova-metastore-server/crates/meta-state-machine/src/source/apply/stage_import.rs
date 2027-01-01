@@ -7,7 +7,7 @@ mod exact;
 mod intake;
 mod publication;
 mod reader;
-pub(super) mod retained;
+pub(in crate::source) mod retained;
 pub(super) use publication::{require_ordinary_parent, require_parent};
 pub mod work;
 use meta_protocol::{

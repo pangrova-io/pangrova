@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import io.grpc.StatusRuntimeException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -26,6 +27,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
@@ -175,6 +177,7 @@ public final class RealtimeEventMergeClient {
         private final Generation generation;
         private final byte[] header;
         private int step;
+        private boolean unresolved;
         private byte[] evidence = new byte[0];
 
         private Merge(Original original, Generation generation) {
@@ -204,13 +207,13 @@ public final class RealtimeEventMergeClient {
                 case 4 -> 11;
                 default -> throw invalid(ERROR);
             };
-            var body = advance(call, next, encode(out -> {
+            var receipt = advance(call, next, encode(out -> {
                 if (command.observing()) {
                     worker(out, command.workerId(), command.request().getObserve().getObserverWorker());
                 }
                 out.write(command.digest());
             }));
-            return new Proof(original.request(body));
+            return new Proof(receipt.request());
         }
 
         public void join(Call call, Reply reply) {
@@ -248,14 +251,14 @@ public final class RealtimeEventMergeClient {
         }
 
         public RealtimeEventPublicationObservation adopt(Call call) {
-            var body = advance(call, 13, new byte[0]);
-            var row = posting.selected(call, original.request(body));
-            if (!ByteString.copyFrom(body).equals(row.getCurrentEventStep())) throw invalid(ERROR);
-            return row;
+            return advance(call, 13, new byte[0]).recorded().orElseThrow();
         }
 
-        private byte[] advance(Call call, int next, byte[] suffix) {
-            if (step + 1 != next || call.deadline().toEpochMilli() > generation.plan().getDeadlineEpochMs()) {
+        private record Receipt(ReadRealtimeEventPublicationRequest request,
+                               Optional<RealtimeEventPublicationObservation> recorded) {}
+
+        private Receipt advance(Call call, int next, byte[] suffix) {
+            if (unresolved || step + 1 != next || call.deadline().toEpochMilli() != generation.plan().getDeadlineEpochMs()) {
                 throw invalid(ERROR);
             }
             var cumulative = encode(out -> {
@@ -267,17 +270,42 @@ public final class RealtimeEventMergeClient {
                 out.writeByte(next);
                 out.write(cumulative);
             });
-            var operation = publication.mutation(body, call.deadline());
+            var request = original.request(body);
+            unresolved = true;
+            Optional<RealtimeEventPublicationObservation> recorded = Optional.empty();
             if (next < 13 && next % 2 == 1) {
-                SourceEffectPermit.enter(operation, SourceAuthorityEntered.Kind.EVENT_PUBLICATION,
-                        call.deadline(), call.workflow());
-            } else if (!operation.mutate(call.deadline(), call.workflow())) {
-                throw new IllegalStateException("Original event merge step remains unconfirmed");
+                // Lookup is never a source of dispatch or storage permission.
+                SourceEffectPermit.enter(publication.mutation(body, call.deadline()),
+                        SourceAuthorityEntered.Kind.EVENT_PUBLICATION, call.deadline(), call.workflow());
+            } else {
+                recorded = complete(call, request, next == 13);
             }
             step = next;
             evidence = cumulative;
-            return body;
+            unresolved = false;
+            return new Receipt(request, recorded);
         }
+    }
+
+    /** A lost mutation and resolution reply may still leave the exact cumulative evidence at the
+     * authority. Check that same step within the original deadline. Never infer a Worker response
+     * from an earlier issuance, another generation, or a different adopted head. */
+    Optional<RealtimeEventPublicationObservation> complete(Call call, ReadRealtimeEventPublicationRequest request,
+            boolean requireHead) {
+        var expected = request.getOriginalEventStep();
+        if (expected.isEmpty() || request.hasClaim()) throw invalid(ERROR);
+        var operation = publication.mutation(expected.toByteArray(), call.deadline());
+        try {
+            if (operation.mutate(call.deadline(), call.workflow()) && !requireHead) return Optional.empty();
+        } catch (StatusRuntimeException uncertain) {
+            if (!SourceAuthorityChecks.unknownAck(uncertain.getStatus().getCode())) throw uncertain;
+        }
+        call.workflow().requireLive();
+        var current = posting.selected(call, request);
+        if (!expected.equals(current.getCurrentEventStep()) || requireHead && !current.hasMergedData()) {
+            throw invalid(ERROR);
+        }
+        return Optional.of(current);
     }
 
     private static int slot(SourceMutationOutputKind kind) {

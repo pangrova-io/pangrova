@@ -12,7 +12,6 @@ import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.v2.GeneratedColumnSet;
@@ -104,10 +103,26 @@ class LanceRealtimeMergeTargetTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> LanceMetadata.realtimeSuccessor(selected(true, Sha256Digests.sha256Hex("moved")),
                 base, 1)).isInstanceOf(IllegalArgumentException.class);
-        var metadata = new LanceMetadata("events", "s3://bucket/warehouse",
-                () -> { throw new AssertionError("Unauthenticated source lookup"); }, Optional.empty());
-        assertThatThrownBy(() -> metadata.realtimeMergeTarget(LanceTestSessions.session("other"),
-                new SourceTableKey("tenant", NAME), base, 1)).isInstanceOf(SecurityException.class);
+        var format = new LanceManagedDeclarationFormat();
+        var declaration = declaration(original.table(), "tenant");
+        assertThatThrownBy(() -> format.realtimeSuccessor("events", declaration(original.table(), "other"), base, 1))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> format.realtimeSuccessor("other", declaration, base, 1))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> format.realtimeSuccessor("events", LanceCatalogStore.state(original.table()), base, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        var successor = format.realtimeSuccessor("events", declaration, base, 1);
+        assertThat(successor.source().table().version()).isEqualTo(2);
+        assertThat(successor.target().revision()).isEqualTo(4);
+        assertThat(successor.target().version()).isEqualTo(3);
+        assertThat(successor.target().rows()).isEqualTo(1);
+    }
+
+    private static org.pangrova.connector.api.metadata.SourceTableState declaration(
+            LanceTableHandle table, String tenant) {
+        return LanceCatalogStore.state(new LanceTableHandle(table.catalog(), tenant, table.table(),
+                table.tableId(), table.datasetUri(), table.columns(), table.properties(), table.schemaFence(),
+                0, 1, 0));
     }
 
     private static LanceCatalogStore withoutMergeAuthority() {

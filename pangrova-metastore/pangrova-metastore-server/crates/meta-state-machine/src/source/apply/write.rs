@@ -387,12 +387,9 @@ impl Transition<'_> {
                 _ => return Err(err("source stage observation key wrong kind").into()),
             };
             let nominated=selected.original_stage_verifier(&w.fingerprint,&i.action)?;
-            let retained_media = if head.version > 0 {
+            let original_input = if head.version > 0 {
                 match selected.source(published::original_task_plan_key(g,&w.execution_id).map_err(err)?)? {
-                    Some(SourceCell::TaskPlan(p)) => match p.authority.source {
-                        meta_protocol::source::task::OriginalTaskSource::LanceRetainedMedia(media) => Some(media),
-                        _ => None,
-                    },
+                    Some(SourceCell::TaskPlan(p)) => Some(p.authority.source),
                     None => None,
                     _ => return Err(PlanError::Denied),
                 }
@@ -499,7 +496,7 @@ impl Transition<'_> {
                 let mut slots = Vec::new();
                 let current = CurrentSourceStage {
                     nominated_verifier:nominated.as_deref(),
-                    retained_media:retained_media.as_deref(),
+                    original_input: original_input.as_ref(),
                     original: &original,
                     current_worker: worker.current(route, clock),
                     stage: stage.as_ref(),
@@ -553,7 +550,7 @@ impl Transition<'_> {
                 }
                 let current = CurrentSourceStage {
                     nominated_verifier:nominated.as_deref(),
-                    retained_media:retained_media.as_deref(),
+                    original_input: original_input.as_ref(),
                     original: &original,
                     current_worker: worker.current(route, clock),
                     stage: stage.as_ref(),

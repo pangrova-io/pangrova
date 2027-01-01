@@ -143,12 +143,26 @@ public final class CompactionPageClient {
 
     private Optional<ByteString> read(Key key, Long group, boolean objects, Integer part, int preparation,
             Instant deadline, MetaCallDeadline workflow) {
+        return read(key, group, objects, part, preparation, null, deadline, workflow);
+    }
+
+    public LanceCompactionJournal lance(Key key) {
+        return new LanceCompactionJournal(this, key);
+    }
+
+    Optional<ByteString> lance(Key key, int part, Instant deadline, MetaCallDeadline workflow) {
+        return read(key, null, false, null, 0, part, deadline, workflow);
+    }
+
+    private Optional<ByteString> read(Key key, Long group, boolean objects, Integer part, int preparation,
+            Integer lancePart, Instant deadline, MetaCallDeadline workflow) {
         var builder = ReadCompactionPageRequest.newBuilder().setRoute(route).setObjectLedger(objects).setPreparationKind(preparation)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setTableId(CompactionPageCodec.id(key.table())).setRunId(CompactionPageCodec.id(key.run()))
                 .setEpoch(key.epoch()).setPageOrdinal(key.ordinal());
         if (group != null) builder.setGroupOrdinal(group);
         if (part != null) builder.setPaimonPart(part);
+        if (lancePart != null) builder.setLancePart(lancePart);
         var request = builder.build();
         workflow.limit(deadline);
         var response = MetaClient.unary(channel, READ, request, MAX_FRAME, workflow);
@@ -225,6 +239,10 @@ public final class CompactionPageClient {
     }
 
     void commit(DdlOwner owner, Key key, byte[] action, Instant deadline, MetaCallDeadline workflow) {
+        commit(owner, key, action, false, deadline, workflow);
+    }
+
+    void commit(DdlOwner owner, Key key, byte[] action, boolean enter, Instant deadline, MetaCallDeadline workflow) {
         if (!SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
                 || !owner.anchor().executionId().equals(key.run().toString())) {
             throw invalid("Foreign compaction owner");
@@ -238,9 +256,20 @@ public final class CompactionPageClient {
                 SourceIntentKind.SOURCE_INTENT_KIND_COMPACTION_PAGE_VALUE, operation, body, deadline);
         var request = SourceAuthorityChecks.original(route, operation, command.intentSha256(), deadline)
                 .setCompactionPage(command.envelope()).build();
+        var expected = ByteString.copyFrom(hash(DOMAIN, body));
+        if (enter) {
+            var mutation = new SourceMutationCall<>(channel, request, receipt -> {
+                SourceAuthorityChecks.requireReceipt(request, receipt);
+                if (!receipt.getCompactionPageSha256().equals(expected)) throw invalid("Foreign Lance issuance");
+                return true;
+            }, reason -> { throw new SourceMutation.Declined(reason); }, false);
+            SourceEffectPermit.enter(mutation, org.pangrova.protocol.meta.v1.SourceAuthorityEntered.Kind.NATIVE_PROVIDER,
+                    deadline, workflow);
+            return;
+        }
         var receipt = SourceMutation.submit(channel, request, deadline, workflow, MAX_FRAME);
         SourceAuthorityChecks.requireReceipt(request, receipt);
-        if (!receipt.getCompactionPageSha256().equals(ByteString.copyFrom(hash(DOMAIN, body)))) {
+        if (!receipt.getCompactionPageSha256().equals(expected)) {
             throw invalid("Compaction receipt did not bind the submitted page");
         }
     }

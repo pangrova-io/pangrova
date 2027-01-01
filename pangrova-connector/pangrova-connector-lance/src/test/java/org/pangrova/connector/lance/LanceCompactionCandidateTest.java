@@ -1,17 +1,10 @@
 package org.pangrova.connector.lance;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
-import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
-import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.protocol.catalog.AcceptedSourceClosure;
-import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.types.enums.PangrovaType;
@@ -30,32 +23,30 @@ class LanceCompactionCandidateTest {
     private static final String S3 = "s3://bucket/warehouse";
     private static final String OSS = "oss://bucket/warehouse";
     private static final SourceCatalogDeployment DEPLOYMENT = new SourceCatalogDeployment("lake", "original", 1);
-    private static final String SHA = "0".repeat(64);
-    private static final String MEMBERSHIP = "1".repeat(64);
 
     @Test
     void completeCurrentS3SourceIsOnlyACandidateForTheRecordedPlanner() {
         var current = table(S3, 4, 2, Map.of());
         var observed = new AtomicInteger();
         var metadata = metadata(S3, current, 2, observed);
-        var session = LanceTestSessions.session("tenant");
+        var session = LanceTestSessions.session("tenant", "lake", "schema");
 
         assertThat(metadata.requiresQualifiedWorkerCompaction(session, current)).isTrue();
         assertThat(metadata.compactionTargetIdentity(session, current)).isEqualTo(current.tableIdentity());
         assertThat(metadata.supportsQualifiedWorkerCompaction(session, current)).isTrue();
         assertThat(CompactionMaintenanceProvider.resolve(metadata, session, current, null)).isEmpty();
-        assertThat(observed).hasValue(1);
+        assertThat(observed).hasValue(2);
 
         var stale = table(S3, 3, 1, Map.of());
         assertThat(metadata.supportsQualifiedWorkerCompaction(session, stale)).isFalse();
-        assertThat(observed).hasValue(1);
+        assertThat(observed).hasValue(3);
     }
 
     @Test
     void absentOrOversizedClosureDoesNotAdvertiseAPlannerCandidate() {
         var current = table(S3, 4, 2, Map.of());
         var observed = new AtomicInteger();
-        var session = LanceTestSessions.session("tenant");
+        var session = LanceTestSessions.session("tenant", "lake", "schema");
         assertThat(metadata(S3, current, 0, observed).supportsQualifiedWorkerCompaction(session, current)).isFalse();
         assertThat(metadata(S3, current, SourceExactClosureAuthority.MAX_SELECTED_MEMBERS + 1L, observed)
                 .supportsQualifiedWorkerCompaction(session, current)).isFalse();
@@ -64,7 +55,7 @@ class LanceCompactionCandidateTest {
 
     @Test
     void unselectedStorageAndSpecializedFamiliesNeverOpenOrdinaryAuthority() {
-        var session = LanceTestSessions.session("tenant");
+        var session = LanceTestSessions.session("tenant", "lake", "schema");
         var ordinary = new LanceMetadata("lake", S3, () -> { throw new AssertionError("unexpected owner"); },
                 Optional.empty());
         var oss = new LanceMetadata("lake", OSS, () -> { throw new AssertionError("unexpected owner"); },
@@ -84,7 +75,7 @@ class LanceCompactionCandidateTest {
         var current = table(OSS, 4, 2, Map.of());
         var observed = new AtomicInteger();
         var metadata = metadata(OSS, current, 2, observed);
-        var session = LanceTestSessions.session("tenant");
+        var session = LanceTestSessions.session("tenant", "lake", "schema");
 
         var handle = metadata.getCompactionTableHandle(session, current.table(), "LANCE",
                 current.tableId(), current.datasetUri());
@@ -99,7 +90,7 @@ class LanceCompactionCandidateTest {
         assertThat(source.recordedPlannerRequired()).isTrue();
         assertThat(metadata.requiresQualifiedWorkerCompaction(session, current)).isTrue();
         assertThat(metadata.compactionTargetIdentity(session, current)).isEqualTo(current.tableIdentity());
-        assertThat(observed).hasValue(2);
+        assertThat(observed).hasValue(3);
         assertThat(CompactionMaintenanceProvider.resolve(metadata, session, current, null)).isEmpty();
         assertThatThrownBy(() -> metadata.observeVersion(session, current))
                 .hasMessageContaining("ordinary snapshot path");
@@ -110,67 +101,36 @@ class LanceCompactionCandidateTest {
         var current = table(OSS, 4, 2, Map.of());
         var stale = table(OSS, 3, 1, Map.of());
         var observed = new AtomicInteger();
-        var session = LanceTestSessions.session("tenant");
+        var session = LanceTestSessions.session("tenant", "lake", "schema");
         var authority = metadata(OSS, current, 0, observed);
 
         assertThat(authority.selectWorkerCompactionSource(session, current)).isEmpty();
-        assertThatThrownBy(() -> authority.selectWorkerCompactionSource(session, stale))
-                .hasMessageContaining("no longer current");
+        assertThat(authority.selectWorkerCompactionSource(session, stale)).isEmpty();
         assertThat(authority.requiresQualifiedWorkerCompaction(session, current)).isTrue();
-        assertThatThrownBy(() -> authority.compactionTargetIdentity(session, stale))
-                .hasMessageContaining("no longer current");
-        assertThat(observed).hasValue(1);
+        assertThat(authority.compactionTargetIdentity(session, stale)).isEmpty();
+        assertThat(observed).hasValue(3);
     }
 
     private static LanceMetadata metadata(String warehouse, LanceTableHandle current, long dataObjects,
             AtomicInteger observed) {
         var state = LanceCatalogStore.state(current);
-        String manifest = "_pangrova/prepared/" + MEMBERSHIP + ".manifest";
-        var source = new AcceptedSourceSnapshot(DEPLOYMENT, current.tenantId(), current.tableId(), 1,
-                current.datasetUri(), current.version(), manifest, new byte[32], current.schemaFence(), 70,
-                "V2", MEMBERSHIP, 1, SHA);
-        boolean oss = OSS.equals(warehouse);
-        var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(source),
-                new CatalogObjectMembership.ExactReceipt(source.datasetUri() + "/" + manifest,
-                        new ExactObjectRevision(oss ? StorageType.OSS : StorageType.S3, SHA,
-                                "warehouse/table/" + manifest, "version", 70), SHA), dataObjects, SHA);
-        var compaction = (LanceCompactionAuthority) Proxy.newProxyInstance(
-                LanceCompactionAuthority.class.getClassLoader(), new Class<?>[] {LanceCompactionAuthority.class},
-                (proxy, method, args) -> {
-                    assertThat(oss).isTrue();
-                    if (method.getName().equals("findOriginalOssMaintenanceHead")) {
-                        return args[0].equals(state.key()) && args[1].equals(state.tableId())
-                                && args[2].equals(state.datasetUri()) ? Optional.of(new SourceSnapshot(state, source))
-                                : Optional.empty();
-                    }
-                    assertThat(method.getName()).isEqualTo("reopenOriginalOssMaintenanceSource");
-                    ((LanceCompactionAuthority.OssMaintenanceSource) args[0]).requireCurrent(state);
-                    observed.incrementAndGet();
-                    return new LanceCompactionAuthority.SealedOssMaintenanceSource(
-                            new SourceSnapshot(state, source), closure);
-                });
         var authority = (ManagedSourceCatalog) Proxy.newProxyInstance(ManagedSourceCatalog.class.getClassLoader(),
-                new Class<?>[] {ManagedSourceCatalog.class, LanceCompactionAuthority.Provider.class,
-                    SourceExactClosureAuthority.class}, (proxy, method, args) -> switch (method.getName()) {
-                        case "deployment" -> DEPLOYMENT;
-                        case "load" -> {
-                            if (oss) throw new UnsupportedOperationException("unexpected ordinary snapshot path");
-                            assertThat(args).containsExactly(state.key());
-                            yield Optional.of(state);
+                new Class<?>[] {ManagedSourceCatalog.class, LanceCompactionAuthority.Candidates.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "deployment" -> DEPLOYMENT;
+                    case "compactionCandidate" -> {
+                        var session = (org.pangrova.connector.api.session.ConnectorSession) args[0];
+                        assertThat(session.getUser()).isEqualTo("test-user");
+                        assertThat(args[1]).isEqualTo(state.key());
+                        if (!state.tableId().equals(args[2]) || !state.datasetUri().equals(args[3])) {
+                            yield Optional.empty();
                         }
-                        case "snapshot" -> {
-                            if (oss) throw new UnsupportedOperationException("unexpected ordinary snapshot path");
-                            yield new SourceSnapshot(state, source);
-                        }
-                        case "lanceCompactionAuthority" -> compaction;
-                        case "acceptedExactClosure" -> {
-                            if (oss) throw new AssertionError("OSS maintenance must not borrow the ordinary write seal");
-                            assertThat(args).containsExactly(source);
-                            observed.incrementAndGet();
-                            yield Optional.of(closure);
-                        }
-                        default -> throw new AssertionError("Unexpected original lookup: " + method);
-                    });
+                        observed.incrementAndGet();
+                        yield Optional.of(new LanceCompactionAuthority.Candidate(state, Math.toIntExact(dataObjects)));
+                    }
+                    case "load", "snapshot" -> throw new UnsupportedOperationException("unexpected ordinary snapshot path");
+                    default -> throw new AssertionError("Unexpected original lookup: " + method);
+                });
         return new LanceMetadata("lake", warehouse, () -> new LanceCatalogStore(authority), Optional.empty());
     }
 

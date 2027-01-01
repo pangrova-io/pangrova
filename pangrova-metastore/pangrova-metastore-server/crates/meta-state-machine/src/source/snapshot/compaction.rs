@@ -2,6 +2,7 @@
 use super::{err, SourceCell, SourceRelativeValue, SourceSnapshotContext};
 use meta_protocol::source::compaction::{Cell, Continuation};
 use std::io;
+mod lance;
 impl SourceSnapshotContext<'_, '_> {
     fn compaction_record(&mut self, key: Vec<u8>) -> io::Result<(u64, Cell)> {
         let row = self
@@ -25,6 +26,8 @@ impl SourceSnapshotContext<'_, '_> {
     }
     pub(super) fn check_compaction(&mut self, at: u64, cell: &Cell) -> io::Result<()> {
         match cell {
+            Cell::Lance(row) => self.check_lance_part(at,row),
+            Cell::LancePublished(row) => self.check_lance_members(at,row),
             Cell::Counts(m)=>{
                 let (same,Cell::Stage(stage))=self.compaction_record(m.id.key(self.generation,Some(m.group)).map_err(err)?)?
                     else{return Err(err("missing measured Paimon worker stage"));};
@@ -58,7 +61,7 @@ impl SourceSnapshotContext<'_, '_> {
             Cell::Prefix(prefix) => {
                 use meta_protocol::source::compaction::{preparation,objects::Phase};
                 let (admitted,row)=self.compaction_record(prefix.first.objects_key(self.generation,None).map_err(err)?)?;
-                if admitted>at && prefix.next.is_some() || !matches!(row, Cell::Objects(ledger,_) if ledger.id==prefix.first && ledger.group.is_none() && ledger.phase!=Phase::Iceberg)
+                if admitted>at && prefix.next.is_some() || !matches!(row, Cell::Objects(ledger,_) if ledger.id==prefix.first && ledger.group.is_none() && ledger.phase!=Phase::Iceberg && !ledger.phase.lance())
                         {return Err(err("no original Paimon plan enrollment"));}
                 let key=if prefix.issued>0 {prefix.first.key(self.generation,None)} else {preparation::key(self.generation,&prefix.first,false)}.map_err(err)?;
                 let (_,first)=self.compaction_record(key)?;

@@ -7,6 +7,7 @@ use meta_protocol::{
     },
     task::window::*,
 };
+pub(in crate::source) mod lance;
 mod membership;
 mod preparation;
 mod objects;
@@ -191,6 +192,7 @@ impl Transition<'_> {
         let key = intent.id().key(g, None).map_err(err)?;
         let current = selected.compaction_cell(key)?;
         let mut changes = Vec::new();
+        let mut entered_now = matches!(&intent.action,Action::Lance(v) if v.issued());
         if let Action::Issue(page) = &intent.action {
             changes.extend(preparation::issue(selected, page, matches!(&current, Some(Cell::Page { .. })), revision)?);
             for digest in &page.inventories {
@@ -210,6 +212,9 @@ impl Transition<'_> {
         }
         match (&intent.action, current) {
             (Action::Prepare(page), _) => changes.extend(preparation::append(selected,page,revision)?),
+            (Action::Lance(v), Some(Cell::Page { .. })) => {
+                changes.extend(lance::plan(selected,&intent.owner,v,&cmd.route,cmd.observed_at,revision)?)
+            }
             (Action::Paimon(v), Some(Cell::Page { value, .. })) => {
                 changes.extend(self.paimon_compaction(selected, &intent.owner, v, &value)?)
             }
@@ -224,7 +229,7 @@ impl Transition<'_> {
                 {
                     return Err(conflict());
                 }
-                if let Some(change) = objects::advance(
+                if let Some((change, started)) = objects::advance(
                     selected,
                     &intent.owner,
                     row,
@@ -233,6 +238,7 @@ impl Transition<'_> {
                     revision,
                     (cmd.observed_at, until),
                 )? {
+                    entered_now = started;
                     changes.push(change);
                 }
             }
@@ -385,7 +391,7 @@ impl Transition<'_> {
         }
         Ok(Mutation {
             changes,
-            entered_now: false,
+            entered_now,
             receipt: SourceAuthorityReceipt {
                 operation_id: cmd.operation_id.clone(),
                 intent_sha256: cmd.intent_sha256,

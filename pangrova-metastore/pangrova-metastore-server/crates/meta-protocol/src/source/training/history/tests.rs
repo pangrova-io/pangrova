@@ -99,6 +99,8 @@ fn enrolled() -> (Row, Selection) {
 #[test]
 fn enrollment_is_not_a_readable_release_and_replacements_never_inherit_the_pin() {
     let (mut row, q) = enrolled();
+    assert!(is_history(&row));
+    assert_eq!(published_manifest(&row), Some(q.dataset_manifest));
     assert!(retains(&row, &q, Purpose::Merge));
     for other in [
         Selection { pin:"other".into(), ..q.clone() },
@@ -113,6 +115,7 @@ fn enrollment_is_not_a_readable_release_and_replacements_never_inherit_the_pin()
     assert!(!retains(&row, &q, Purpose::Stage));
     row.holds[0].phase = 3;
     row.control.stage = 0;
+    assert_eq!(published_manifest(&row), None);
     row.control.records.clear();
     let enroll = Selection {dataset_manifest:[0;32], ..q.clone()};
     assert!(retains(&row, &enroll, Purpose::Enroll));

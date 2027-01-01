@@ -61,6 +61,32 @@ class MetaCdcHistoryTest {
     }
 
     @Test
+    void eachWorkerBatchHasItsOwnTerminalDigestAndTheBaseCanAdvanceOnlyForwards() {
+        var rows = receipts(10, 10);
+        for (int index = 4; index < rows.size(); index++) {
+            var original = rows.get(index).toBuilder();
+            original.getEventBuilder().setSourceVersion(3);
+            rows.set(index, original.build());
+        }
+        var pages = pages(rows);
+        var history = new MetaCdcHistory(SCOPE, definition(rows), (query, before) -> {
+            var page = pages.read(query, before).toBuilder();
+            page.getBaseBuilder().setVersion(3).setRows(4);
+            return page.build();
+        });
+        assertEquals(10, history.committedCdcRange(Optional.empty(), "q10").size());
+        var original = rows.get(2);
+        var reused = original.toBuilder();
+        reused.getEventBuilder().setSourceDigest(rows.get(9).getEvent().getSourceDigest());
+        rows.set(2, reused.build());
+        assertThrows(CatalogBackendException.class, () -> history.committedCdcRange(Optional.empty(), "q10"));
+        var newer = original.toBuilder();
+        newer.getEventBuilder().setSourceVersion(3);
+        rows.set(2, newer.build());
+        assertThrows(CatalogBackendException.class, () -> history.committedCdcRange(Optional.empty(), "q10"));
+    }
+
+    @Test
     void progressUsesActualLastDataAndAllTrailingControlsEvenAcrossPages() {
         var history = history(receipts(11, 3));
         var progress = history.committedCdcEventProgress().orElseThrow();
@@ -282,7 +308,12 @@ class MetaCdcHistoryTest {
                     "CDC_EVENT_APPEND", 2, new byte[]{2}, "alice", auth, null, source);
             var fragments = List.of(new byte[]{3});
             var hash = ByteString.copyFrom(HexFormat.of().parseHex(WriteCommitFingerprint.compute(intent, fragments)));
-            var event = StreamEventPublication.newBuilder().setSourceVersion(2).setSourceDigest(DIGEST)
+            var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+            digest.update("PANGROVA-META-EVENT-TERMINALS-V17\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            digest.update(DIGEST.toByteArray());
+            digest.update(hash.toByteArray());
+            var event = StreamEventPublication.newBuilder().setSourceVersion(2)
+                    .setSourceDigest(ByteString.copyFrom(digest.digest()))
                     .setCommittedRows(decoded).setCommittedBytes(decoded * 128L).setCommittedStages(decoded);
             if (previous != null) event.setPreviousEvent(previous);
             rows.add(StreamCommitReceipt.newBuilder().setOrdinal(i).setApplied(100 + i).setQueryId("q" + i)

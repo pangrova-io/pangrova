@@ -696,6 +696,15 @@ by a subsequent authorized owner. Pre-upgrade retired batches are not backfilled
 with invented receipt evidence. This does not qualify ordinary FILE or snapshot
 data for physical GC.
 
+A private materialization retirement can address only the signed S3 metadata
+versions under its original tenant and refresh execution root. The serving
+catalog route, exact keys, versions, byte lengths and content digests must
+match. Each version needs its own entry for one attempt. Recovery uses
+`observeRevisionAbsence` to issue an exact version GET without a delete. A
+verified object still present leaves the operation pending. An uncertain
+response or owner loss supplies no evidence. A membership archive alone
+grants no right to delete its data files or shared dependencies.
+
 ### Versioned managed object publication boundary
 
 The existing Stage content receipt (V160) proves content identity and holds
@@ -940,6 +949,12 @@ hold. Only fenced retirement compares the terminal journal and removes the
 hold in the execution batch. Snapshot recovery checks the owner, journal,
 accepted version, physical winner and frozen locator together.
 
+A retained FILE APPEND requires an independent managed S3 source, its exact
+publication and the original foreground authorization. The policy compiler
+checks the selected field in that version. A single row uses one original
+task with partition and attempt zero. The Worker, observation and commit
+each verify the holder and input digest against the original admission.
+
 A private retained FILE window uses the Stage journal independently of SQL
 output tasks. The issuance contains the original task seal, Worker process,
 registration fence, endpoint, inventory digest, range and checksum. Before
@@ -1000,6 +1015,14 @@ uses target column order and a single source-free SELECT. The destination
 Blob uses `ROW(data => CAST(NULL AS VARBINARY), uri => CAST(NULL AS VARCHAR))`.
 Other fields must be literals or cast literals. Public SQL and HTTP callers
 cannot select this private path.
+
+The private submission binds its typed input to the ordinary authenticated
+request. Meta verifies the issuing principal, tenant, original execution and
+accepted request before selecting the named historical version. The target
+lease remains separate even if both tables share a catalog. Each FILE task
+plan commits to the held input, including its immutable version and receipt.
+An uncertain plan attestation can be resolved only through its original
+operation.
 
 The Coordinator resolves the exact historical publication inside the write
 query and requires unmasked SELECT on the source column, permission to read

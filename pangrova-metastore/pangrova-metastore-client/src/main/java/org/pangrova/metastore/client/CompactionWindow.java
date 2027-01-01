@@ -31,18 +31,39 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.sha256;
 /** One external-write group of an admitted run. The table holder is the original run UUID. */
 @Internal
 public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOrdinal, long groupOrdinal,
-        boolean planning) {
-    private static final ByteString PLANNING = ByteString.copyFromUtf8("lance-planning/v1\0");
+        Kind kind) {
+    public enum Kind {
+        GROUP("table-compaction/v1\0"),
+        PLANNING("lance-planning/v1\0"),
+        FINALIZATION("lance-finalization/v1\0");
+
+        private final ByteString prefix;
+
+        Kind(String prefix) {
+            this.prefix = ByteString.copyFromUtf8(prefix);
+        }
+    }
 
     public CompactionWindow(UUID tableId, UUID runId, long epoch, long page, long group) {
-        this(tableId, runId, epoch, page, group, false);
+        this(tableId, runId, epoch, page, group, Kind.GROUP);
     }
 
     public static CompactionWindow planning(UUID table, UUID run, long epoch) {
-        return new CompactionWindow(table, run, epoch, 0, 0, true);
+        return new CompactionWindow(table, run, epoch, 0, 0, Kind.PLANNING);
     }
 
-    private static final ByteString PREFIX = ByteString.copyFromUtf8("table-compaction/v1\0");
+    public static CompactionWindow finalization(UUID table, UUID run, long epoch, int role) {
+        return new CompactionWindow(table, run, epoch, 0, role, Kind.FINALIZATION);
+    }
+
+    boolean matchesControl(String task) {
+        return switch (kind) {
+            case PLANNING -> task.equals("lance-recorded-planning-" + runId);
+            case FINALIZATION -> task.matches("lance-finalization-" + runId + "-" + groupOrdinal + "-[a-f0-9]{32}");
+            case GROUP -> false;
+        };
+    }
+
     private static final int PAYLOAD = 7 * Long.BYTES;
     static final int MAX_ROSTER_BYTES = Long.BYTES
             + org.pangrova.common.maintenance.constants.CompactionControlLimits.MAX_CANONICAL_STAGE_BYTES;
@@ -51,12 +72,13 @@ public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOr
     public CompactionWindow {
         require(tableId != null && runId != null && !NIL.equals(tableId) && !NIL.equals(runId)
                 && epoch > 0 && pageOrdinal >= 0 && groupOrdinal >= pageOrdinal
-                && (!planning || pageOrdinal == 0 && groupOrdinal == 0), "Invalid compaction group");
+                && kind != null && (kind != Kind.PLANNING || pageOrdinal == 0 && groupOrdinal == 0)
+                && (kind != Kind.FINALIZATION || pageOrdinal == 0 && (groupOrdinal == 1 || groupOrdinal == 2)), "Invalid compaction group");
     }
 
     /** Encodes the immutable on-wire identity shared with the MetaServer state machine. */
     public ByteString id() {
-        return (planning ? PLANNING : PREFIX).concat(ByteString.copyFrom(ByteBuffer.allocate(PAYLOAD)
+        return kind.prefix.concat(ByteString.copyFrom(ByteBuffer.allocate(PAYLOAD)
                 .putLong(tableId.getMostSignificantBits()).putLong(tableId.getLeastSignificantBits())
                 .putLong(runId.getMostSignificantBits()).putLong(runId.getLeastSignificantBits())
                 .putLong(epoch).putLong(pageOrdinal).putLong(groupOrdinal).flip()));
@@ -80,7 +102,7 @@ public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOr
 
     /** Bind the locally retained operation to the canonical task before lookup or first transport entry. */
     public void requireOriginalDispatch(TaskWindowMutationRequest original, TaskRequest request) {
-        require(!planning && original.hasDispatch() && original.getWindowId().equals(id())
+        require(kind == Kind.GROUP && original.hasDispatch() && original.getWindowId().equals(id())
                 && original.getDispatch().getSlotIndex() == 0 && original.getDispatch().getAttemptNumber() == 1
                 && original.getDispatch().getTaskId().equals(request.getAttempt().getTaskId())
                 && CoordinatorMembershipIntentCodec.digestEquals(original.getIntentSha256(),
@@ -168,19 +190,24 @@ public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOr
     }
 
     public static void validate(TaskWindowMutationRequest request) {
-        boolean planning = request.getWindowId().startsWith(PLANNING);
-        if (!planning && !request.getWindowId().startsWith(PREFIX)) return;
-        var prefix = planning ? PLANNING : PREFIX;
-        var payload = request.getWindowId().substring(prefix.size()).asReadOnlyByteBuffer();
+        var id = request.getWindowId();
+        Kind kind = null;
+        for (var candidate : Kind.values()) {
+            if (id.startsWith(candidate.prefix)) {
+                kind = candidate;
+                break;
+            }
+        }
+        if (kind == null) return;
+        var payload = id.substring(kind.prefix.size()).asReadOnlyByteBuffer();
         require(payload.remaining() == PAYLOAD, "Malformed compaction group");
         var key = new CompactionWindow(new UUID(payload.getLong(), payload.getLong()),
                 new UUID(payload.getLong(), payload.getLong()),
-                payload.getLong(), payload.getLong(), payload.getLong(), planning);
-        if (planning) {
-            var task = "lance-recorded-planning-" + key.runId();
-            require((!request.hasReserve() || task.equals(request.getReserve().getTaskId()))
-                    && (!request.hasDispatch() || task.equals(request.getDispatch().getTaskId())),
-                    "Foreign planning task");
+                payload.getLong(), payload.getLong(), payload.getLong(), kind);
+        if (kind != Kind.GROUP) {
+            require((!request.hasReserve() || key.matchesControl(request.getReserve().getTaskId()))
+                    && (!request.hasDispatch() || key.matchesControl(request.getDispatch().getTaskId())),
+                    "Foreign Lance control task");
         }
         require(request.getExecutionId().equals(key.runId().toString()) && request.getWindowAttemptNumber() == 1,
                 "Mismatched compaction run or attempt");

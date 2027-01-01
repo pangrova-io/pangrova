@@ -248,6 +248,7 @@ pub fn verify_original_frame(
         )
         || !matches(alloc.logical_schema_sha256.as_ref(), &layout_digest)
         || alloc.retained_file.is_some()
+            && crate::source::task::retained::file_digest(head, alloc, &a.execution_id).is_err()
         || alloc.retained_media.as_ref().is_some_and(|m|alloc.maximum_rows!=1
             || !alloc.write_column_names.contains(&m.destination_column)
             || crate::source::task::retained::Media::from_selection(head,m,&a.execution_id).is_err())
@@ -278,7 +279,14 @@ pub fn verify_original_frame(
         bytes = bytes.checked_add(fb).ok_or(CodecError::Bounds)?;
         objects = objects.checked_add(w.objects).ok_or(CodecError::Bounds)?;
     }
+    let retained_bytes = if let Some(file) = &alloc.retained_file {
+        file.revision.as_ref().and_then(|r| r.size_bytes).ok_or(CodecError::Inconsistent)?
+    } else {
+        alloc.retained_media.as_ref().map_or(0, |m| m.range_length)
+    };
     if rows != v.rows
+        || retained_bytes > 0 && (rows != 1 || v.winners.len() != 1
+            || bytes.checked_add(retained_bytes).is_none_or(|total| total > issue.stage_bytes))
         || bytes != v.input_object_bytes
         || bytes > alloc.maximum_total_bytes
         || objects > alloc.maximum_objects

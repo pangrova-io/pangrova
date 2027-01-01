@@ -4,6 +4,7 @@ import org.pangrova.connector.api.enums.ConditionalBranchDropResult;
 import org.pangrova.connector.api.enums.RetainedSnapshotUse;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.crypto.Sha256Digests;
 
 import java.time.Instant;
 import java.util.List;
@@ -99,6 +100,26 @@ public interface ConnectorSnapshotMetadata {
         return Optional.empty();
     }
 
+    /** The manifest is absent only while the original Dataset owner is confirming the first held stage. */
+    record RetainedEventDataset(String tenant, String catalog, String schema, String name, long version,
+                   Optional<String> manifestSha256) {
+        public RetainedEventDataset {
+            if (List.of(tenant, catalog, schema, name).stream().anyMatch(String::isBlank) || version <= 0) {
+                throw new IllegalArgumentException("Invalid original event Dataset version");
+            }
+            manifestSha256.ifPresent(value -> {
+                Sha256Digests.requireSha256(value, "event Dataset manifest");
+                if (value.equals("0".repeat(64))) throw new IllegalArgumentException("Empty published manifest");
+            });
+        }
+    }
+
+    /** Fetch the exact v2 initialization under the live query and the original Dataset identity. */
+    default Optional<RealtimeHistoryBase> retainedRealtimeHistoryBase(
+            ConnectorSession session, SourceTableKey key, RetainedEventDataset dataset) {
+        return Optional.empty();
+    }
+
     /**
      * The metadata-only accepted base for an explicitly selected retained event history.
      * Its declaration is not a physical event scan or a proof of shard retention.
@@ -108,18 +129,44 @@ public interface ConnectorSnapshotMetadata {
         return Optional.empty();
     }
 
+    /** Verifies the original Dataset query at the boundaries of a metadata-only compilation. */
+    interface HistoryPin extends SelectedTableRead.QueryPin {
+        void verify(org.pangrova.connector.api.query.ConnectorQueryAuthority owner,
+                ConnectorReadSelection selection, SelectedTableRead evidence);
+    }
+
     /**
      * Original immutable declaration and publication; event rows and physical work units remain unknown
      * until the separately retained history is frozen.
      *
      * @param selection original metadata-only immutable snapshot selection
      * @param publication original accepted base publication
+     * @param admission present only for an exact, currently admitted Dataset history query
      */
     @Experimental
-    record RealtimeHistoryBase(ConnectorReadSelection selection, AcceptedSourceSnapshot publication) {
+    record RealtimeHistoryBase(ConnectorReadSelection selection, AcceptedSourceSnapshot publication,
+            Optional<SelectedTableRead> admission) {
+        public RealtimeHistoryBase(ConnectorReadSelection selection, AcceptedSourceSnapshot publication) {
+            this(selection, publication, Optional.empty());
+        }
+
+        public SelectedTableRead requireAdmission() {
+            return admission.orElseThrow(() -> new SecurityException("Missing original Dataset history approval"));
+        }
+
         public RealtimeHistoryBase {
             java.util.Objects.requireNonNull(selection, "selection");
             java.util.Objects.requireNonNull(publication, "publication");
+            java.util.Objects.requireNonNull(admission).ifPresent(read -> {
+                if (read.snapshot() != 2 || read.snapshot() != publication.version()
+                        || !read.tenant().equals(publication.tenant())
+                        || !read.deployment().equals(publication.deployment())
+                        || !(read.queryPin().orElse(null) instanceof HistoryPin)
+                        || selection.physicalOwner().isPresent()
+                        || !selection.handle().tableIdentity().orElseThrow().equals(read.identity())) {
+                    throw new SecurityException("History admission differs from its original declaration");
+                }
+            });
             if (selection.state() != org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT
                     || selection.snapshotId().orElseThrow() != publication.version()
                     || !selection.statistics().equals(org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN)
@@ -127,12 +174,6 @@ public interface ConnectorSnapshotMetadata {
                 throw new IllegalArgumentException("Original history base is metadata-only, not event cardinality");
             }
         }
-    }
-
-    /** Resolve the current exact accepted base and encode a successor without publishing it. */
-    default RealtimeMergeTarget realtimeMergeTarget(ConnectorSession session, SourceTableKey key,
-            AcceptedSourceSnapshot base, long rows) {
-        throw new UnsupportedOperationException("Connector does not support realtime base materialization");
     }
 
     /** The catalog must still verify the original input, grants, exact outputs and head before publication. */

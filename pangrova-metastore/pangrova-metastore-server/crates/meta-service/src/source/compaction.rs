@@ -35,6 +35,7 @@ pub(super) async fn read(
         group: request.group_ordinal,
         objects: request.object_ledger,
         paimon_part: request.paimon_part,
+        lance_part: request.lance_part,
         preparation_kind: request.preparation_kind,
     };
     query

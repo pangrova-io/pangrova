@@ -57,22 +57,31 @@ final class OriginalSourceTaskEvidence {
         var selected = original == null || !original.getOriginalInputAllocation().hasRetainedMedia() ? null
                 : original.getOriginalInputAllocation().getRetainedMedia();
         if (selected != null) org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(selected, original);
+        var file = original == null || !original.getOriginalInputAllocation().hasRetainedFile() ? null
+                : original.getOriginalInputAllocation().getRetainedFile();
+        if (file != null) {
+            org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.requireRetainedFile(
+                    original, file.getExecutionId(), original.getBaseSnapshot().getTenantId());
+        }
         var exact = DeferredAuthorizationScopeCodec.decodeWriteReceipt(receipt.authorizationScope());
         var scope = DeferredAuthorizationScopeCodec.decode(exact.authorizationScope());
         var definition = scope.definitionSnapshot().orElseThrow();
         if (!exact.equals(receipt) || !definition.declaration().table().equals(target)
                 || definition.declaration().hasGeneratedColumns() || !definition.models().isEmpty()
                 || definition.synchronousWrite().isPresent() || scope.originalRealtimeCreate().isPresent()
-                || scope.permissions().size() != (selected == null ? 1 : 2)) {
+                || scope.permissions().size() != (selected == null && file == null ? 1 : 2)) {
             throw new IllegalArgumentException("Typed source requires its exact eager original INSERT authority");
         }
         var inserts = scope.permissions().stream().filter(p -> p.privilege() == Privilege.INSERT).toList();
         if (inserts.size() != 1) throw new IllegalArgumentException("Missing single original INSERT");
-        if (selected != null) {
+        if (selected != null || file != null) {
             var reads = scope.permissions().stream().filter(p -> p.privilege() == Privilege.SELECT).toList();
             if (reads.size() != 1) throw new IllegalArgumentException("Missing original media SELECT");
+            var source = file == null ? target : new QualifiedTableName(file.getSourceSnapshot().getCatalog().getCatalogName(),
+                    file.getSourceSchema(), file.getSourceTable());
+            if (file != null && source.equals(target)) throw new SecurityException("FILE source aliases its target");
             org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.requireOriginalMediaRead(
-                    target, selected.getDestinationColumn(), reads.get(0));
+                    source, file == null ? selected.getDestinationColumn() : file.getSourceColumn(), reads.get(0));
         }
         var permission = inserts.get(0);
         if (!permission.table().equals(target) || permission.privilege() != Privilege.INSERT
@@ -111,8 +120,11 @@ final class OriginalSourceTaskEvidence {
                     || source.getExpectedReadVersion() != expectedVersion
                     || source.getWriteId().isBlank()
                     || !source.getCatalog().getCatalogName().equals(target.catalog())
-                    || empty != null && allocation.hasRetainedMedia() || allocation.hasRetainedFile()) {
+                    || empty != null && (allocation.hasRetainedMedia() || allocation.hasRetainedFile())) {
                 throw new IllegalArgumentException("Typed source requires its original eager P2 append allocation");
+            }
+            if (allocation.hasRetainedFile()) {
+                org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.requireRetainedFile(source, queryId, tenant);
             }
             if (allocation.hasRetainedMedia()) {
                 var retained = allocation.getRetainedMedia();

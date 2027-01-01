@@ -74,6 +74,9 @@ impl Selected<'_, '_> {
         head: &published::SourceHead,
         now: meta_protocol::command::InstantValue,
     ) -> io::Result<bool> {
+        if matches!(owner.source, OriginalTaskSource::LanceRetainedFile { .. }) {
+            return super::super::apply::stage_import::retained::require_file(self, owner, head, now, None);
+        }
         let OriginalTaskSource::LanceRetainedMedia(m) = &owner.source else {
             return Ok(true);
         };

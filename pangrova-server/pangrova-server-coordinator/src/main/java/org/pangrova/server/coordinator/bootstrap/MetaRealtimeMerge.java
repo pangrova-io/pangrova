@@ -2,7 +2,6 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.metastore.client.RealtimeEventMergeClient;
@@ -18,6 +17,7 @@ import java.util.EnumMap;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** One original merge. No command receipt grants another dispatch, even after a lost reply. */
 final class MetaRealtimeMerge implements RealtimeMergeAuthority {
@@ -32,7 +32,8 @@ final class MetaRealtimeMerge implements RealtimeMergeAuthority {
     private Metadata metadata;
     private Pending pending;
 
-    private record Pending(Issued issued, Command command, RealtimeEventMergeClient.Proof proof) {}
+    private record Pending(Issued issued, Command command, RealtimeEventMergeClient.Proof proof,
+                           AtomicBoolean confirmed) {}
 
     /** Local routing only. Every mTLS callback must also resolve the exact active step at Meta. */
     static final class Dispatches {
@@ -93,7 +94,7 @@ final class MetaRealtimeMerge implements RealtimeMergeAuthority {
                 HEX.formatHex(command.digest(), 0, 16), 0, "", endpoint, command.digest());
         var issued = new Issued(invocation, Optional.empty());
         var proof = ledger.enter(call, command);
-        var ticket = new Pending(issued, command, proof);
+        var ticket = new Pending(issued, command, proof, new AtomicBoolean());
         if (dispatches.active.putIfAbsent(command.executionId(), ticket) != null) throw refused();
         pending = ticket;
         return issued;
@@ -104,7 +105,8 @@ final class MetaRealtimeMerge implements RealtimeMergeAuthority {
         var active = dispatches.active.get(command.executionId());
         if (active == null || !active.command().equals(command)) throw refused();
         active.proof().requireCurrent(current(command));
-        if (active != dispatches.active.get(command.executionId())) throw refused();
+        if (active != dispatches.active.get(command.executionId())
+                || !active.confirmed().compareAndSet(false, true)) throw refused();
     }
 
     @Override
@@ -119,7 +121,7 @@ final class MetaRealtimeMerge implements RealtimeMergeAuthority {
     public void joinCommand(Generation original, Reply reply) {
         requireGeneration(original);
         var command = reply.command();
-        if (pending == null || !pending.command().equals(command)
+        if (pending == null || !pending.confirmed().get() || !pending.command().equals(command)
                 || !dispatches.active.remove(command.executionId(), pending)) throw refused();
         if (command.preparing()) prepared = reply.prepared(original);
         if (command.writing()) {
@@ -157,10 +159,7 @@ final class MetaRealtimeMerge implements RealtimeMergeAuthority {
                         prepared.frozen(SourceMutationOutputKind.TRANSACTION).output().relativePath()))
                 || !data.equals(MetaRealtimeEventPublication.exact(adopted, adopted.getMergedData(),
                         prepared.data().relativePath()))) throw refused();
-        var published = new AcceptedSourceSnapshot(catalog.deployment(), base.tenant(), base.tableId(),
-                base.generation(), base.datasetUri(), target.version(), path, HEX.parseHex(manifest.sha256()),
-                base.schemaSha256(), manifest.revision().sizeBytes(), "V2", original.fingerprint(),
-                catalog.deployment().revision(), base.exactRevisionScopeSha256());
+        var published = catalog.accepted(base.tenant(), adopted);
         return new SourceSnapshot(target, published);
     }
 

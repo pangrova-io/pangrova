@@ -380,7 +380,7 @@ public final class LiveFileAuthority implements LiveQueryHostScenario.CatalogSee
                     new LocalJournalObjects(deployment.directory(), policy));
             if (lance) {
                 var client = writer.sourcePublicationAuthority(source).lanceNamespaces();
-                new LiveLanceNamespace(client, (sql, purpose) -> {
+                new LiveLanceNamespace(client, writer.managedIcebergCatalogAuthority(source), (sql, purpose) -> {
                     var end = MetaCallDeadline.absoluteAfter(LIMIT);
                     var workflow = MetaCallDeadline.start(end, LIMIT);
                     var admission = admit(journal, sql, end, workflow);

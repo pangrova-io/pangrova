@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Resolve a table-local version under the caller's selected read view. The
-//! immutable version index names either an append or the terminal B-tree DDL.
+//! immutable version index names an append, maintenance publication or terminal B-tree DDL.
 use super::*;
 use meta_protocol::source::{
+    compaction::{self, lance::Published},
     lance::official_btree::{claim::Ledger, input::Capture},
     ordinary,
 };
 
 pub(in crate::source::apply) enum Record {
     Data(Box<ordinary::PublicationState>),
+    Compacted(Box<Published>),
     Index(Box<Ledger>),
 }
 
@@ -44,10 +46,30 @@ pub(in crate::source::apply) fn lookup(
                     .then_some(Record::Data(row)),
             )
         }
-        None if !s.exhausted
-            && (2..=256).contains(&version)
-            && source.dataset_uri.starts_with("oss://") =>
-        {
+        None if !s.exhausted && (2..=256).contains(&version) => {
+            let key = compaction::lance::published_key(s.generation, table, &idx.execution)
+                .map_err(err)?;
+            if let Some((revision, cell)) = s.table_cell::<SourceCell>(key)? {
+                let SourceCell::CompactionPage(page) = cell else {
+                    return Ok(None);
+                };
+                let compaction::Cell::LancePublished(p) = *page else {
+                    return Ok(None);
+                };
+                return Ok((!s.exhausted
+                    && revision == published_at
+                    && p.head.source == *source
+                    && p.head.version == version
+                    && p.head.head_revision == version + 1
+                    && p.head.rows > 0
+                    && p.head.accepted.is_none()
+                    && p.id.table == table
+                    && compaction::uuid(&p.id.run) == idx.execution)
+                    .then_some(Record::Compacted(p)));
+            }
+            if s.exhausted || !source.dataset_uri.starts_with("oss://") {
+                return Ok(None);
+            }
             let key = Ledger::lookup_key(s.generation, table, &idx.execution).map_err(err)?;
             let Some((revision, SourceCell::LanceOfficialBtree(ledger))) =
                 s.table_cell::<SourceCell>(key)?
@@ -106,10 +128,28 @@ fn inherits_data(
             .is_some_and(|root| root.execution == capture.owner.execution_id)
 }
 
+/// Indexed versions are terminal and cannot become append or protected DATA parents.
+pub(in crate::source::apply) fn committed_data(
+    s: &mut Selected<'_, '_>,
+    current: &published::SourceHead,
+    version: u64,
+) -> io::Result<Option<published::SourceHead>> {
+    resolve(s, current, version, false)
+}
+
 pub(super) fn committed(
     s: &mut Selected<'_, '_>,
     current: &published::SourceHead,
     version: u64,
+) -> io::Result<Option<published::SourceHead>> {
+    resolve(s, current, version, true)
+}
+
+fn resolve(
+    s: &mut Selected<'_, '_>,
+    current: &published::SourceHead,
+    version: u64,
+    allow_index: bool,
 ) -> io::Result<Option<published::SourceHead>> {
     if version == 0
         || version > current.version
@@ -130,6 +170,38 @@ pub(super) fn committed(
             ordinary: Some(Box::new(row.root().map_err(err)?)),
             accepted: None,
         },
+        Some(Record::Compacted(p)) => {
+            if p.head.schema_sha256 != current.schema_sha256 {
+                return Ok(None);
+            }
+            // A run can compact the output of an earlier run. Each link must
+            // preserve the exact table, cardinality and schema back to SQL.
+            let mut fingerprint = p.parent;
+            for v in (1..version).rev() {
+                match lookup(s, &current.source, v)? {
+                    Some(Record::Data(row))
+                        if row.original.rows == p.head.rows
+                            && row.root().map_err(err)?.fingerprint == fingerprint =>
+                    {
+                        break
+                    }
+                    Some(Record::Compacted(prior))
+                        if prior.head.schema_sha256 == p.head.schema_sha256
+                            && prior.head.rows == p.head.rows
+                            && prior
+                                .head
+                                .ordinary
+                                .as_ref()
+                                .is_some_and(|r| r.fingerprint == fingerprint) =>
+                    {
+                        fingerprint = prior.parent
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            p.head
+        }
+        Some(Record::Index(_)) if !allow_index => return Ok(None),
         Some(Record::Index(ledger)) => {
             let Some(Record::Data(parent)) = lookup(s, &current.source, version - 1)? else {
                 return Ok(None);

@@ -50,8 +50,12 @@ public interface PlanningCatalog {
                 emptyEvidence.orElseThrow().requireBinding(binding);
             } else {
                 var evidence = snapshotEvidence.orElseThrow();
+                var identity = evidence.queryPin().orElse(null)
+                        instanceof org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.HistoryPin
+                        ? PlanningSnapshotSelectors.requireExactTableIdentity(binding)
+                        : binding.schemaIdentity().orElseThrow().tableIdentity();
                 if (!binding.snapshotId().equals(OptionalLong.of(evidence.snapshot()))
-                        || !binding.schemaIdentity().orElseThrow().tableIdentity().equals(evidence.identity())) {
+                        || !identity.equals(evidence.identity())) {
                     throw new IllegalArgumentException("Read declaration differs from policy evidence");
                 }
             }

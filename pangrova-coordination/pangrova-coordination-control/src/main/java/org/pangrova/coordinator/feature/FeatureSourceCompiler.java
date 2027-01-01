@@ -35,6 +35,12 @@ public interface FeatureSourceCompiler {
         return new CompiledSource(compile(sql, actor, selectedSources, metadataOnlyDeployments), List.of());
     }
 
+    /** Only the Dataset history pipeline can consume the authenticated metadata-only binding. */
+    default CompiledSource compileHistory(String sql, QuerySession actor, QualifiedTableName name,
+            org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeHistoryBase base) {
+        throw new UnsupportedOperationException("An admitted history compiler is required");
+    }
+
     /** Exact compiled relation plus the retrieval generation intents frozen for its stages. */
     record CompiledSource(AuthorizedRelation relation, List<RetrievalGenerationIntent> frozenRetrievals) {
         public CompiledSource {

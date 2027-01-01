@@ -3,6 +3,8 @@ package org.pangrova.coordinator.query.execution;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeHistoryBase;
+import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.HistoryPin;
 import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
 import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission;
@@ -294,6 +296,37 @@ final class QueryPipelineExecutor {
         return new AuthorizedSourceCompilation(relation, intents);
     }
 
+    /** A retained Dataset has an admitted v2 declaration and a separate event-stage execution path. */
+    AuthorizedRelation compileEventHistory(String sql, QuerySession session, QualifiedTableName name,
+            RealtimeHistoryBase base) {
+        requireAuthorizedSession(session);
+        var read = base.requireAdmission();
+        var owner = session.queryAuthority().orElseThrow();
+        if (!session.sourceIncrementalRanges().isEmpty()
+                || !name.equals(read.name()) || !session.tenantId().equals(read.tenant())
+                || !session.userIdentity().principal().equals(read.principal())
+                || !owner.queryId().equals(session.queryId())
+                || !(read.queryPin().orElse(null) instanceof HistoryPin pin)
+                || !owner.queryId().equals(pin.queryId())) {
+            throw new SecurityException("Retained event compilation requires the original Dataset admission");
+        }
+        try (var operation = owner.enterOperation()) {
+            // The issuer reopens the exact serving deployment and unrestricted SELECT at both boundaries.
+            pin.verify(owner, base.selection(), read);
+            var compiled = compileProtectedRelation(sql, session, Map.of(name, base.selection()),
+                    Map.of(), Optional.of(base));
+            if (compiled.relation().stageGraph().stages().stream()
+                    .anyMatch(stage -> !stage.serializedPlan().retrievalTopKHints().isEmpty())) {
+                throw new SecurityException("A metadata-only history source cannot grant retrieval intents");
+            }
+            pin.verify(owner, base.selection(), read);
+            if (owner.isClosed()) {
+                throw new SecurityException("Event source changed during Dataset compilation");
+            }
+            return compiled.relation();
+        }
+    }
+
     private Map<String, CatalogDeploymentIdentity> selectedDeployments(QuerySession session,
             java.util.Set<QualifiedTableName> sources, Map<QualifiedTableName, SourceCatalogDeployment> metadata) {
         var deployments = new java.util.HashMap<String, CatalogDeploymentIdentity>();
@@ -332,8 +365,18 @@ final class QueryPipelineExecutor {
     private ProtectedRelationCompile compileProtectedRelation(String sql, QuerySession session,
             Map<QualifiedTableName, ConnectorReadSelection> selections,
             Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) {
+        return compileProtectedRelation(sql, session, selections, metadataOnlyDeployments, Optional.empty());
+    }
+
+    private ProtectedRelationCompile compileProtectedRelation(String sql, QuerySession session,
+            Map<QualifiedTableName, ConnectorReadSelection> selections,
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments,
+            Optional<RealtimeHistoryBase> history) {
         var connectorSession = SessionContextConverter.toConnectorSession(session);
-        if (!selections.isEmpty()) {
+        if (history.isPresent()) {
+            connectorSession = PlanningSnapshotSelectors.bindHistory(connectorSession,
+                    session.sourceSnapshots(), history.orElseThrow());
+        } else if (!selections.isEmpty()) {
             connectorSession = PlanningSnapshotSelectors.bindExactSources(connectorSession,
                     session.sourceSnapshots(), selections, metadataOnlyDeployments);
         }
@@ -690,15 +733,19 @@ final class QueryPipelineExecutor {
                     throw new IllegalArgumentException("Retained FILE must replace the selected Blob column only");
                 }
                 var read = authorizeRetainedStageFile(session, source.table(), source.selection(), source.row());
-                permission = retainedColumn(read, source.row().field());
-                var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(
-                        catalogRegistry.requireVisibleDescriptor(source.table().catalog(), session.tenantId()));
-                resolved = admission.withResolvedFile(source.pin(binding));
+                permission = retainedColumn(read.permission(), source.row().field());
+                resolved = admission.withResolvedFile(source.pin(read.catalog()));
             }
         } else {
             var original = resolveRetainedMedia(sm, session, admission);
             resolved = admission.withResolvedMedia(original.input());
             permission = original.permission();
+        }
+        if (file) {
+            var target = admission.target();
+            var connector = SessionContextConverter.toConnectorSession(session, target.catalog(), target.schema());
+            schedulingEngine.originalManagedWriter().orElseThrow()
+                    .bindRetainedFile(session, connector, target, resolved.resolvedFile().orElseThrow());
         }
         var reads = new WritePolicyObservation(java.util.List.of(permission), observation.writePrivileges(),
                 observation.declaration());
@@ -715,6 +762,7 @@ final class QueryPipelineExecutor {
             var limits=managed.orElseThrow().limits();
             return publicLimits?Optional.of(limits):Optional.empty();
         }
+        if (catalogRegistry == null) throw new SecurityException("Retained input writer is unavailable");
         var metadata = catalogRegistry.queryCatalog(target.catalog(), connector).metadata();
         var table = org.pangrova.metadata.resolution.ConnectorTableLookup.requireTableHandle(
                 metadata, connector, target);
@@ -737,30 +785,28 @@ final class QueryPipelineExecutor {
         var source = request.source();
         try (var operation = session.queryAuthority().orElseThrow().enterOperation()) {
             var destination = fileInsertTarget(session, statement, target, source);
-            var deployment = catalogRegistry.requireVisibleDescriptor(source.catalog(), session.tenantId());
+            var original = schedulingEngine.originalManagedWriter().orElseThrow()
+                    .retainedFileSource(session, source, request.version(), request.field());
+            var deployment = original.descriptor();
             if (nativeReadReceipts == null || !ConnectorFormat.LANCE.connectorId().equals(deployment.provider())
                     || !deployment.properties().getOrDefault("warehouse", "").startsWith("s3://")
                     || request.ordinal() != BlobSliceInsert.retainedFileOrdinal(statement)) {
                 throw new IllegalArgumentException("Managed FILE requires an exact original S3 Lance source");
             }
-            var connector = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
-                    session, source.catalog(), source.schema());
             var table = new org.pangrova.connector.api.metadata.table.SchemaTableName(source.schema(), source.table());
-            var metadata = catalogRegistry.queryCatalog(source.catalog(), connector).metadata();
-            var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table)
-                    .withTimeTravelSnapshot(Long.toString(request.version())));
-            var snapshot = metadata.retainedPublication(connector, selected).orElseThrow();
+            var selected = original.selection();
+            var snapshot = original.snapshot();
             if (!snapshot.tenant().equals(session.tenantId()) || snapshot.version() != request.version()
-                    || !snapshot.deployment().catalog().equals(source.catalog())
+                    || !snapshot.deployment().equals(deployment.sourceDeclaration().deployment())
                     || snapshot.exactRevisionScopeSha256().isEmpty()
-                    || metadata.getTableMetadata(connector, selected.handle()).fileColumns().stream().noneMatch(
+                    || selected.declaration().metadata().fileColumns().stream().noneMatch(
                             field -> field.columnName().equals(request.field()) && field.storage()
                                     == org.pangrova.connector.api.enums.FileColumnStorageMode.MANAGED)) {
                 throw new org.pangrova.security.api.exception.AccessDeniedException(
                         "Managed FILE requires its exact authorized version and field");
             }
             // Do not disclose even whether a publication UUID exists until the protected field read succeeds.
-            var permission = retainedColumn(authorizeBlobRead(session, source, selected,
+            var permission = retainedColumn(authorizeFileRead(session, source, selected,
                     request.version(), request.field()), request.field());
             var key = new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(), table);
             var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(deployment);
@@ -773,16 +819,15 @@ final class QueryPipelineExecutor {
     private String fileInsertTarget(QuerySession session, Statement stmt, QualifiedTableName target,
             QualifiedTableName source) {
         int ordinal = BlobSliceInsert.retainedFileOrdinal(stmt);
-        var deployment = catalogRegistry.requireVisibleDescriptor(target.catalog(), session.tenantId());
+        var connector = SessionContextConverter.toConnectorSession(session, target.catalog(), target.schema());
+        var parent = schedulingEngine.originalManagedWriter().orElseThrow()
+                .originalMediaTarget(session, connector, target).orElseThrow();
+        var deployment = parent.descriptor();
         if (!ConnectorFormat.LANCE.connectorId().equals(deployment.provider()) || target.equals(source)
                 || !deployment.properties().getOrDefault("warehouse", "").startsWith("s3://")) {
             throw new IllegalArgumentException("Retained FILE requires a separate managed S3 Lance target");
         }
-        var connector = org.pangrova.coordinator.query.session.SessionContextConverter
-                .toConnectorSession(session, target.catalog(), target.schema());
-        var metadata = catalogRegistry.queryCatalog(target.catalog(), connector).metadata();
-        var table = new org.pangrova.connector.api.metadata.table.SchemaTableName(target.schema(), target.table());
-        var columns = metadata.getTableMetadata(connector, metadata.getTableHandle(connector, table)).columns();
+        var columns = parent.selection().declaration().metadata().columns();
         if (ordinal >= columns.size()) {
             throw new IllegalArgumentException("Retained FILE requires a valid destination column");
         }
@@ -859,7 +904,10 @@ final class QueryPipelineExecutor {
                                 protectedRead.observedPolicy().columnMasks().get(column))));
     }
 
-    org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission authorizeRetainedStageFile(
+    record AuthorizedFile(org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission permission,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog) {}
+
+    AuthorizedFile authorizeRetainedStageFile(
             QuerySession session, QualifiedTableName source,
             ConnectorReadSelection selected, org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Selection file) {
         if (!session.queryId().equals(file.owner().executionId()) || !session.tenantId().equals(file.key().tenant())
@@ -869,22 +917,32 @@ final class QueryPipelineExecutor {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Retained FILE requires the original query and table");
         }
-        var connector = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
-                session, source.catalog(), source.schema());
-        var metadata = catalogRegistry.queryCatalog(source.catalog(), connector).metadata();
-        var actual = metadata.retainedPublication(connector, selected).orElseThrow();
+        var original = schedulingEngine.originalManagedWriter().orElseThrow()
+                .retainedFileSource(session, source, file.snapshot().version(), file.field());
+        var actual = original.snapshot();
+        var current = original.selection();
         if (!org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(actual)
                     .equals(org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(file.snapshot()))
                 || !actual.tableId().equals(file.snapshot().tableId())
                 || !actual.deployment().equals(file.snapshot().deployment())
                 || !actual.tenant().equals(file.key().tenant())
-                || metadata.getTableMetadata(connector, selected.handle()).fileColumns().stream().noneMatch(
+                || actual.generation() != file.snapshot().generation()
+                || !actual.datasetUri().equals(file.snapshot().datasetUri())
+                || !actual.exactRevisionScopeSha256().equals(file.snapshot().exactRevisionScopeSha256())
+                || actual.manifestSize() != file.snapshot().manifestSize()
+                || !actual.namingScheme().equals(file.snapshot().namingScheme())
+                || actual.acceptedOriginRevision() != file.snapshot().acceptedOriginRevision()
+                || !current.snapshotId().equals(selected.snapshotId())
+                || !current.sourceIdentity().equals(selected.sourceIdentity())
+                || !current.declaration().equals(selected.declaration())
+                || current.declaration().metadata().fileColumns().stream().noneMatch(
                         field -> field.columnName().equals(file.field()) && field.storage()
                                 == org.pangrova.connector.api.enums.FileColumnStorageMode.MANAGED)) {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Retained FILE requires an original managed FILE column on the selected snapshot");
         }
-        return authorizeBlobRead(session, source, selected, file.snapshot().version(), file.field());
+        return new AuthorizedFile(authorizeFileRead(session, source, current, actual.version(), file.field()),
+                org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(original.descriptor()));
     }
 
     org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission authorizeBlobRead(
@@ -896,6 +954,31 @@ final class QueryPipelineExecutor {
                 session.withSourceSnapshots(java.util.Map.of(PlanningSnapshotSelectors.tableKey(
                         source.catalog(), source.schema(), source.table()), version)),
                 java.util.Map.of(source, selected), java.util.Map.of());
+        return untransformedColumn(relation, source, column);
+    }
+
+    private org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission authorizeFileRead(
+            QuerySession session, QualifiedTableName source, ConnectorReadSelection selected, long version, String column) {
+        requireAuthorizedSession(session);
+        var owner = session.queryAuthority().orElseThrow();
+        if (!(selected.handle() instanceof org.pangrova.connector.api.metadata.SelectedTableRead.RetainedFilePin pin)
+                || !pin.queryId().equals(owner.queryId()) || !pin.column().equals(column)
+                || !session.sourceIncrementalRanges().isEmpty()) {
+            throw new SecurityException("Expected the original managed FILE read");
+        }
+        try (var operation = owner.enterOperation()) {
+            var selectedSession = session.withSourceSnapshots(Map.of(PlanningSnapshotSelectors.tableKey(
+                    source.catalog(), source.schema(), source.table()), version));
+            var result = compileProtectedRelation("SELECT " + quoted(column) + " FROM " + quoted(source.catalog())
+                    + "." + quoted(source.schema()) + "." + quoted(source.table()),
+                    selectedSession, Map.of(source, selected), Map.of());
+            if (owner.isClosed()) throw new SecurityException("Closed FILE query");
+            return untransformedColumn(result.relation(), source, column);
+        }
+    }
+
+    private static org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission untransformedColumn(
+            AuthorizedRelation relation, QualifiedTableName source, String column) {
         var permissions = relation.requireReadPermissions();
         if (permissions.size() != 1 || !permissions.get(0).table().equals(source)
                 || !permissions.get(0).columns().contains(column)

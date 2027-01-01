@@ -801,6 +801,22 @@ public final class LanceDeclarationClient {
                 .putLong(value.getLeastSignificantBits()).array());
     }
 
+    /** Only the registered physical identity can be inspected before the table run is admitted. */
+    public record Candidate(Observed head, int members) {}
+
+    public Candidate compactionCandidate(SourceCoordinatorActor actor, Name name, String physicalId,
+            String datasetUri, Instant deadline, MetaCallDeadline workflow) {
+        var uuid = originalPhysicalUuid(name.tenant(), name.catalog(), name.catalogIncarnation(), physicalId, 1);
+        var selected = request(actor, name, deadline).setCompactionCandidate(true).setTableUuid(id(uuid))
+                .setPhysicalId(physicalId).setDatasetUri(datasetUri).build();
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),
+                ReadLanceDeclarationResponse.parser(), MAX_FRAME);
+        workflow.limit(deadline);
+        var response = MetaClient.unary(channel, method, selected, MAX_FRAME, workflow);
+        var head = decode(response, selected, deadline, workflow);
+        return new Candidate(head, response.getObservation().getCompactionMembers());
+    }
+
     public Source maintenance(SourceCoordinatorActor actor, Maintenance original, Instant deadline,
             MetaCallDeadline workflow) {
         var selected = request(actor, original.name(), deadline).setTableUuid(id(original.table()))
@@ -1097,6 +1113,8 @@ public final class LanceDeclarationClient {
         }
         var row = response.getObservation();
         if (!response.hasObservation() || !row.getSelection().equals(request)
+                || request.getCompactionCandidate() != row.hasCompactionMembers()
+                || request.hasCompactionCandidate() && !request.getCompactionCandidate()
                 || request.hasOriginalOssBtreeDdl() != (row.getOriginalOssBtreeDataSha256().size()==32)
                 || !request.hasOriginalOssBtreeDdl() && !row.getOriginalOssBtreeDataSha256().isEmpty()
                 || (request.hasQualitySelection() ? !row.getOriginalQualityPinSha256().equals(request.getQualitySelection().getPinSha256())
@@ -1124,6 +1142,15 @@ public final class LanceDeclarationClient {
         var uuid = id.asReadOnlyByteBuffer();
         var storage = SourceAuthorityChecks.copyDigest(row.getExactStorageScopeSha256().toByteArray(), "Lance storage");
         var scope = HexFormat.of().formatHex(storage);
+        if (request.getCompactionCandidate()) {
+            if (row.hasMaintenance() || row.hasManifest() || row.hasBlobHead() || row.getDataFilesCount() != 0
+                    || !row.getCommitFingerprint().isEmpty() || row.getCompactionMembers() <= 0
+                    || row.getCompactionMembers() > MAX_MEMBERS || row.getRowCount() <= 0 || row.getVersion() <= 0
+                    || row.getGeneration() != 1 || row.getHeadRevision() - 1 != row.getVersion()) throw invalid(ERROR);
+            return new Observed(row.getGeneration(), row.getHeadRevision(), row.getVersion(), row.getRowCount(),
+                    row.getSchemaSha256(), row.getDeclaration(), new UUID(uuid.getLong(), uuid.getLong()),
+                    row.getPhysicalId(), row.getDatasetUri(), scope, digest(row.getHeadPayloadSha256()), Optional.empty());
+        }
         if (row.hasBlobHead()) {
             var b=row.getBlobHead();
             if (row.getVersion()<=0 || row.getRowCount()<=0 || row.getHeadRevision()!=row.getVersion()+1

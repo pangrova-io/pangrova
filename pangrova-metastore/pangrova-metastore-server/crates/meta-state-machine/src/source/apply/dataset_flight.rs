@@ -36,7 +36,7 @@ pub(in crate::source) fn select(s:&mut Selected<'_, '_>, t:&Selection,owner:&pub
     // Reuse the original Dataset admission decoder: the Dataset manifest, not only the source manifest,
     // must match the manifest signed in the actual Worker task.
     if !lance::dataset_blob::original_manifest(&row,lease,&req).is_some_and(|digest|digest==t.dataset_manifest){return Ok(None);}
-    let q=lance::Query{official_btree:None,coordinator:owner.owner_id.clone(),incarnation:owner.owner_incarnation.clone(),table:table.clone(),
+    let q=lance::Query{compaction_candidate:false,official_btree:None,coordinator:owner.owner_id.clone(),incarnation:owner.owner_incarnation.clone(),table:table.clone(),
         table_uuid:t.table,catalog_incarnation:src.deployment_incarnation.clone(),catalog_revision:src.deployment_revision,
         physical_id:src.table_id.clone(),dataset_uri:src.dataset_uri.clone(),principal:principal.to_owned(),authorization_revision:revision,
         original:None,dataset:None,protected:None,scalar:None,quality:None,append:None,reader:None,blob_audit:None,custody_counts:false,maintenance:None};

@@ -239,19 +239,7 @@ pub(super) fn accepted_head(
     selected: &mut Selected<'_, '_>,
     head: &published::SourceHead,
 ) -> io::Result<bool> {
-    let Some(root) = head.ordinary.as_deref() else {
-        return Ok(false);
-    };
-    let key = ordinary::publication_key(selected.generation, &root.execution).map_err(err)?;
-    let Some(SourceCell::LancePublication(row)) = selected.source(key)? else {
-        return Ok(false);
-    };
-    Ok(row.source == head.source
-        && row.root().map_err(err)? == *root
-        && row.original.version.checked_add(1) == Some(head.version)
-        && row.original.query.expected_head_revision.checked_add(1) == Some(head.head_revision)
-        && row.original.rows == head.rows
-        && !selected.exhausted)
+    Ok(super::lance_declaration::version::committed_data(selected, head, head.version)?.is_some())
 }
 
 fn put(slot: Box<Slot>, g: u64, revision: u64) -> Result<Change, PlanError> {

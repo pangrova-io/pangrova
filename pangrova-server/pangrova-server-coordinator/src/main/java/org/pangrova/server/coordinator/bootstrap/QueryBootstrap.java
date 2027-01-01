@@ -486,7 +486,7 @@ final class QueryBootstrap {
             LanceCompactionPlanningArtifact.GrantSource grants) {
         requireWorkerCompactionAvailable();
         return new LanceRecordedCompactionDeployment.Runtime(
-                java.util.Objects.requireNonNull(inventory), stateJournal, compactionStages(), queryDispatcher.taskDispatcher(),
+                java.util.Objects.requireNonNull(inventory), compactionStages(), queryDispatcher.taskDispatcher(),
                 queryDispatcher.workerSelector(), workerManager::getActiveWorkers, metaRuntime::executionAuthorityEpoch,
                 this::originalLanceCompactionOwner, java.util.Objects.requireNonNull(grants));
     }
@@ -563,10 +563,14 @@ final class QueryBootstrap {
             roles.put(IcebergWorkerStageOperations.class, () -> operations);
         }
         if (lance != null) {
+            if (lanceInput == null || lanceInput.controls() != lance) {
+                throw new IllegalStateException("Lance compaction requires the installed native catalog authority");
+            }
+            var nativeInventory = lanceInput.inventory();
             // Exposed only if the independent StageControlFactory explicitly selects the authenticated endpoint.
             lanceStageOperations = new LanceWorkerStageOperations(
                     new IssuedCompactionStages(compactionStages()),
-                    (original, tenant) -> lance.catalogAuthority(original));
+                    request -> lance.meta().openLanceStage(request, compactionStages(), nativeInventory));
             roles.put(LanceWorkerStageOperations.class,
                     () -> lanceStageOperations);
         }
@@ -1719,10 +1723,17 @@ final class QueryBootstrap {
             submitRetainedStageFileInsert(String queryId, String sql, QuerySession caller,
                     org.pangrova.connector.api.metadata.table.QualifiedTableName target,
                     org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits,
-                    TrustedRetainedFileInsertSource source, NativeDatasetControlBootstrap catalogOwner) {
+                    TrustedRetainedFileInsertSource source, NativeDatasetControlBootstrap catalogOwner,
+                    org.pangrova.common.client.query.QueryOwnerEndpoint endpoint,
+                    org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof) {
         requireRetainedStageFileQueryRead();
+        if (!queryId.equals(caller.queryId()) || !proof.identity().equals(caller.userIdentity())) {
+            throw new SecurityException("Retained FILE query differs from its authenticated caller");
+        }
+        var request = source.bind(proof, endpoint, queryId, caller.tenantId(), sql, target, limits);
         var statement = new org.pangrova.parser.syntax.AntlrSqlParser().parse(sql);
-        return queryManager.submitAdmittedWrite(queryId, sql, caller.withQueryId(queryId), (state, session) -> {
+        var file = new MetaRetainedFileAdmission(queryId, caller.tenantId(), request, target, source, proof);
+        return queryManager.submitAuthenticatedFileInsert(sql, caller, request, proof, file, (state, session) -> {
             if (!state.hasJournalOwnership() || state.journalGrant() == null
                     || !queryId.equals(state.journalGrant().executionId())) {
                 throw new IllegalStateException("Retained FILE INSERT lacks its original admitted write grant");
@@ -1741,12 +1752,9 @@ final class QueryBootstrap {
             var anchor = coordinationService.requireExecutionAnchor(admitted.queryId());
             var table = source.table();
             var name = new org.pangrova.connector.api.metadata.table.SchemaTableName(table.schema(), table.table());
-            var connector = org.pangrova.coordinator.query.session.SessionContextConverter
-                    .toConnectorSession(admitted, table.catalog(), table.schema());
-            var metadata = metadataBootstrap.catalogRegistry().queryCatalog(table.catalog(), connector).metadata();
-            var selection = metadata.bindRead(connector, metadata.getTableHandle(connector, name)
-                    .withTimeTravelSnapshot(Long.toString(source.version())));
-            var snapshot = metadata.retainedPublication(connector, selection).orElseThrow();
+            var original = managedInserts.retainedFileSource(admitted, table, source.version(), source.field());
+            var selection = original.selection();
+            var snapshot = original.snapshot();
             if (snapshot.version() != source.version() || !snapshot.membershipId().equals(source.membershipId())
                     || !snapshot.tenant().equals(admitted.tenantId())) {
                 throw new IllegalArgumentException("Retained FILE differs from the selected accepted publication");

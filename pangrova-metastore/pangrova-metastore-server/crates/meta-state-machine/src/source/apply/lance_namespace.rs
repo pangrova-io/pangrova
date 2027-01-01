@@ -35,7 +35,7 @@ fn current(
         .then_some(c))
 }
 
-fn read(selected: &mut Selected<'_, '_>, name: &Name) -> io::Result<Option<Box<Namespace>>> {
+pub(in crate::source) fn read(selected: &mut Selected<'_, '_>, name: &Name) -> io::Result<Option<Box<Namespace>>> {
     match selected.source(name.key(selected.generation).map_err(err)?)? {
         Some(SourceCell::LanceNamespace(row)) if row.name == *name => Ok(Some(row)),
         None if !selected.exhausted => Ok(None),
@@ -61,6 +61,7 @@ fn may_change(
         Purpose::DropSchema => check(Some(&name.schema), "DROP_SCHEMA"),
         Purpose::CreateTable => check(Some(&name.schema), "CREATE_TABLE"),
         Purpose::DropTable => check(Some(&name.schema), "DROP"),
+        Purpose::DescribeTable => false, // The read below uses the exact table, never a DDL grant.
     })
 }
 
@@ -192,8 +193,12 @@ pub fn read_lance_namespace(
     limits: crate::ApplyLimits,
 ) -> io::Result<Option<Observed>> {
     let q = &request.selected;
-    if !q.by_name() || q.maintenance.is_some()
-        || (request.change == Purpose::DropTable) == q.table.table.is_empty()
+    let describe = request.change == Purpose::DescribeTable;
+    if !q.by_name() || q.maintenance.is_some() || q.compaction_candidate || q.official_btree.is_some()
+        || q.blob_audit.is_some() || q.custody_counts || q.append.is_some() || q.reader.is_some()
+        || q.original.is_some() || q.dataset.is_some() || q.protected.is_some() || q.scalar.is_some()
+        || q.quality.is_some()
+        || (request.change == Purpose::DropTable || describe) == q.table.table.is_empty()
     {
         return Ok(None);
     }
@@ -213,16 +218,51 @@ pub fn read_lance_namespace(
         now,
         CoordinatorPurpose::NewQuery,
     )? else { return Ok(None) };
+    let Some(catalog) = current(&mut selected, &name, q.catalog_revision)? else { return Ok(None) };
     if selected.acl(AclIdentity::AuthorizationRevision)?
         != Some(AclCell::AuthorizationRevision(q.authorization_revision))
-        || current(&mut selected, &name, q.catalog_revision)?.is_none()
-        || !may_change(&mut selected, &name, &q.principal, request.change)?
+        || !describe && !may_change(&mut selected, &name, &q.principal, request.change)?
     {
         return Ok(None);
+    }
+    if describe {
+        use meta_protocol::managed::iceberg::VisibleNames;
+        if name.schema.eq_ignore_ascii_case(VisibleNames::RESERVED)
+            || VisibleNames::reserved_table(&q.table.table) { return Ok(None); }
+        let Some(acl) = load_acl(&mut selected, &name.tenant, &q.principal)? else { return Ok(None) };
+        let refs = acl.refs();
+        if acl.view(&refs).require_metadata(&q.principal, &name.tenant, &name.catalog,
+            Some(&name.schema), Some(&q.table.table), "SHOW_COLUMNS").is_err() {
+            return Ok(None);
+        }
     }
     let namespace = read(&mut selected, &name)?;
     let live = namespace.as_ref().is_some_and(|v| v.live);
     let mut table = None;
+    let mut description = None;
+    if describe {
+        if !live { return Ok(None); }
+        let key = published::source_head_identity_key(generation, &q.table, &name.incarnation).map_err(err)?;
+        let Some(value) = selected.source(key)? else { return Ok(None) };
+        let (source, schema) = match &value {
+            SourceCell::Head(h) if !selected.pending_event(h)? => (&h.source, h.schema_sha256),
+            SourceCell::EventHead(h) => (&h.source, h.schema),
+            _ => return Ok(None),
+        };
+        if source.table != q.table || catalog.require_lance_source(
+            &source.table, &source.deployment_incarnation, source.deployment_revision, &source.dataset_uri,
+        ).is_err() { return Ok(None); }
+        let key = lance::declaration_key(generation, source.table_uuid().map_err(err)?).map_err(err)?;
+        let Some((revision, SourceCell::LanceDeclaration(row))) = selected.table_cell::<SourceCell>(key)? else {
+            return Ok(None);
+        };
+        let Slot::Document(d) = row.as_ref() else { return Ok(None) };
+        if &d.source != source || d.schema_sha256 != schema
+            || namespace.as_ref().is_none_or(|ns| ns.generation > revision) {
+            return Ok(None);
+        }
+        description = Some(lance::namespace::Description::project(d).map_err(err)?);
+    }
     if request.change == Purpose::DropTable && live {
         let key = published::source_head_identity_key(generation, &q.table, &name.incarnation).map_err(err)?;
         if let Some(value) = selected.source(key)? {
@@ -245,5 +285,6 @@ pub fn read_lance_namespace(
         generation: namespace.map_or(0, |row| row.generation),
         live,
         table,
+        description,
     }))
 }

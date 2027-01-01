@@ -51,12 +51,17 @@ record MetaCompactionObjectSession(CoordinatorMetaRuntime runtime, CompactionObj
     }
 
     void commit(CompactionObjectLedger value, boolean check) {
+        commit(value, check, false);
+    }
+
+    void commit(CompactionObjectLedger value, boolean check, boolean requiresPermit) {
         if (!value.key().equals(header.key()) || !value.group().equals(header.group())
                 || !value.input().equals(header.input()) || !value.fingerprint().equals(header.fingerprint())) {
             throw new SecurityException("Compaction ledger changed the original admission");
         }
         var call = call();
-        value.commit(runtime.compactionPage(), call.owner(), call.successor(), check, call.deadline(), call.workflow());
+        value.commit(runtime.compactionPage(), call.owner(), call.successor(), check, requiresPermit,
+                call.deadline(), call.workflow());
     }
 
     Instant admit() {
