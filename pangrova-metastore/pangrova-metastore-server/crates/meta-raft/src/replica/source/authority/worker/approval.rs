@@ -799,7 +799,6 @@ fn iceberg_selection(
     input: &mut &[u8],
     insert: bool,
 ) -> Option<meta_protocol::managed::iceberg::IcebergTaskSelection> {
-    use meta_protocol::managed::iceberg::{IcebergSnapshot, IcebergTaskSelection};
     // The Worker verifies the exact Substrait bytes before forwarding the
     // original seal. Both the plan hash and the seal are covered by the signature.
     digest(input)?;
@@ -836,6 +835,7 @@ fn iceberg_source(
     insert: bool,
     data_sha256: [u8; 32],
 ) -> Option<meta_protocol::managed::iceberg::IcebergTaskSelection> {
+    use meta_protocol::managed::iceberg::{IcebergSnapshot, IcebergTaskSelection};
     let snapshot_id = if insert && input.starts_with(&(-1i64).to_be_bytes()) {
         input.split_off(..8)?;
         0

@@ -41,8 +41,12 @@ record MetaGenerationMultipart(Supplier<CoordinatorMetaRuntime> runtime) impleme
         }
 
         State commit(State next, Optional<String> etag) {
+            var transition = switch (next.phase()) {
+                case INITIATING, PART_ISSUED, COMPLETING, ABORTING -> GenerationClient.MultipartWrite.ENTER_PROVIDER;
+                case RESERVED, UPLOADING, COMPLETED, ABORTED -> GenerationClient.MultipartWrite.RECORD;
+            };
             client.multipart(work, owner, lease.ownerEpoch(), rank, lease.fencingToken(), selection, encode(next),
-                    etag, deadline, workflow);
+                    etag, transition, deadline, workflow);
             return next;
         }
 

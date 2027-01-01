@@ -298,7 +298,7 @@ pub fn read_generation(
                 let digest = meta_common::digest::sha256(bytes);
                 let input =
                     meta_protocol::source::generation::Submission::decode(bytes).map_err(err)?;
-                if !super::apply::generation::permits(&mut selected, &input)? {
+                if !super::apply::generation::may_observe(&mut selected, &input)? {
                     return Ok(None);
                 }
                 let mut dispatchable = true;

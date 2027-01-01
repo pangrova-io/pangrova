@@ -1306,7 +1306,14 @@ final class ProcessMetaAuthority implements AutoCloseable {
             Launch launch) throws IOException {
         boolean worker = role == Role.WORKER;
         var previous = latest(ledger);
-        commands.write(1);
+        // A crashed Shuffle host may reopen its retained query but must never replace the
+        // native writer or acquire an operator grant through ordinary process enrollment.
+        boolean retainedReader = nativeRelease != null && shuffle.isPresent() && nativeStep == 4
+                && NATIVE_WRITER.equals(name) && role == Role.QUERY && nativeWriter != null;
+        if (retainedReader && nativeWriter.isAlive()) {
+            throw new IOException("Original Shuffle writer is still running");
+        }
+        commands.write(retainedReader ? 97 : 1);
         commands.writeUTF(name);
         commands.writeUTF(role.name());
         if (requiresApplicationIdentity()) {
@@ -1377,7 +1384,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
             if (!replies.readBoolean()) throw new IOException("Enrollment denied");
             Files.createFile(ready.resolve(identity.ownershipDomainId() + "." + identity.incarnationId() + "."
                     + leaf + ".ready"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-            if (nativeRelease != null && NATIVE_WRITER.equals(name)) nativeWriter = child;
+            if (nativeRelease != null && NATIVE_WRITER.equals(name) && !retainedReader) nativeWriter = child;
             return child;
         } catch (RuntimeException | IOException | Error failed) {
             child.destroyForcibly();

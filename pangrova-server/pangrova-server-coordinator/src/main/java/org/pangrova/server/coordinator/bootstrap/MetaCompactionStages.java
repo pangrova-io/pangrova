@@ -479,11 +479,12 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
         var call = new Call(null);
         var original = call.lookup(CompactionStageCodec.decodeTask(request)).orElseThrow();
         if (!request.equals(original.original().request())) throw new IllegalStateException("Foreign drain");
-        call.finish(original, receipt, request.getAttempt().getExecutionOwner().getFencingToken());
+        call.finish(original, receipt, request.getAttempt().getExecutionOwner().getFencingToken(), Optional.empty());
     }
 
     /** The immutable roster and the original window revision are sufficient only to request an exit. */
-    record Drain(CompactionStageCodec.Work work, long revision, TaskStateEvent issued) {}
+    record Drain(CompactionStageCodec.Work work, long revision, TaskStateEvent issued,
+            Optional<TaskWindowCustody> acknowledgedReport) {}
 
     Optional<Drain> pendingDrain(TableMaintenanceRun run, ExecutionAnchor claim,
             WorkerCompactionStatus.Page observed, int index) {
@@ -526,22 +527,21 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
             throw new SecurityException("Compaction drain differs from the original run admission");
         }
         call.existing();
-        if (call.priorDrain(group, dispatch)) return Optional.empty();
-        return Optional.of(new Drain(work, dispatch.revision(), issuance.event()));
+        return call.pending(group, dispatch, work, issuance.event());
     }
 
     @Override
     public boolean recover(CompactionStageCodec.Work work, ExecutionAnchor successor, long revision, byte[] receipt) {
-        return recover(work, successor, revision, receipt, new Call(successor.expiresAt()));
+        return recover(work, successor, revision, receipt, new Call(successor.expiresAt()), Optional.empty());
     }
 
     void recover(Drain original, ExecutionAnchor successor, byte[] receipt, BooleanSupplier active) {
         recover(original.work(), successor, original.revision(), receipt,
-                new Call(successor.expiresAt(), Optional.of(active)));
+                new Call(successor.expiresAt(), Optional.of(active)), original.acknowledgedReport());
     }
 
     private boolean recover(CompactionStageCodec.Work work, ExecutionAnchor successor, long revision,
-            byte[] receipt, Call call) {
+            byte[] receipt, Call call, Optional<TaskWindowCustody> report) {
         var process = runtime.currentProcessFence().getIdentity();
         var original = call.lookup(work).orElseThrow();
         if (!successor.ownerId().equals(process.getCoordinatorId())
@@ -551,7 +551,7 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
                 || revision != original.history().dispatch().revision()) {
             throw new IllegalStateException("Foreign compaction recovery owner");
         }
-        call.finish(original, receipt, successor.fencingToken());
+        call.finish(original, receipt, successor.fencingToken(), report);
         return true;
     }
 
@@ -591,14 +591,24 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
 
         // A prior settlement owns this slot. Only its saved intent can be resolved, and only the
         // authoritative window on a later poll can establish that the release is durable.
-        private boolean priorDrain(CompactionWindow group, CompactionWindow.Dispatch dispatch) {
+        private Optional<Drain> pending(CompactionWindow group, CompactionWindow.Dispatch dispatch,
+                CompactionStageCodec.Work work, TaskStateEvent issued) {
             try {
-                var prior = TaskWindowCustody.recover(admission, custodyKey(group, "drain"), ByteString.EMPTY);
-                if (prior.isEmpty()) return false;
+                var settlement = TaskWindowCustody.recover(admission, custodyKey(group, "reported-drain"),
+                        ByteString.EMPTY);
+                var prior = settlement.isPresent() ? settlement
+                        : TaskWindowCustody.recover(admission, custodyKey(group, "drain"), ByteString.EMPTY);
+                if (prior.isEmpty()) return Optional.of(new Drain(work, dispatch.revision(), issued, Optional.empty()));
                 var saved = prior.orElseThrow();
                 var complete = saved.originalBytes("complete", 64 * 1024);
                 var cancel = saved.originalBytes("cancel", 64 * 1024);
-                if (complete.isEmpty() && cancel.isEmpty()) return true;
+                if (complete.isEmpty() && cancel.isEmpty()) {
+                    // A report PUT has a separate lifetime from its first Complete. A START alone
+                    // cannot prove a version. Neither absence nor an ACK permits another PUT.
+                    if (settlement.isPresent() || saved.originalBytes("report-start", 64 * 1024).isEmpty()
+                            || saved.originalBytes("report-ack", 64 * 1024).isEmpty()) return Optional.empty();
+                    return Optional.of(new Drain(work, dispatch.revision(), issued, prior));
+                }
                 var original = TaskWindowMutationRequest.parseFrom(complete.or(() -> cancel).orElseThrow());
                 if (original.hasComplete() != complete.isPresent() || original.hasCancel() != cancel.isPresent()
                         || !original.getExecutionId().equals(group.runId().toString())
@@ -613,20 +623,24 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
                     existing();
                     client.resolve(saved.original(original), deadline);
                 }
-                return true;
+                return Optional.empty();
             } catch (IOException failure) {
                 throw new IllegalStateException("Cannot verify original compaction settlement", failure);
+            }
+        }
+
+        private void requireSettlement() {
+            existing();
+            if (recovery.isPresent() && !recovery.orElseThrow().getAsBoolean()) {
+                throw new IllegalStateException("Compaction recovery is no longer serving this grant");
             }
         }
 
         private void commit(TaskWindowRecovery.Operation operation, TaskWindowCustody custody) throws IOException {
             var original = operation.original();
             custody.save(TaskWindowCustody.action(original), original.toByteArray());
-            if (original.hasComplete() || original.hasCancel()) existing();
+            if (original.hasComplete() || original.hasCancel()) requireSettlement();
             else ready();
-            if (recovery.isPresent() && !recovery.orElseThrow().getAsBoolean()) {
-                throw new IllegalStateException("Compaction recovery is no longer serving this grant");
-            }
             try {
                 var status = operation.submit();
                 if (!status.hasReceipt()) {
@@ -701,7 +715,7 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
             }
         }
 
-        private void finish(Selected original, byte[] receipt, long token) {
+        private void finish(Selected original, byte[] receipt, long token, Optional<TaskWindowCustody> prior) {
             var task = original.original().request();
             var report = CanonicalExecutionDrainReports.decode(receipt, task.getAttempt());
             var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report).toByteArray();
@@ -723,14 +737,25 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
                 evidence(task, stageBytes(stage));
             }
             try {
-                var custody = custody(group, "drain");
+                if (prior.isPresent() && (!finished || recovery.isEmpty()
+                        || token <= original.history().dispatch().owner().getFencingToken())) {
+                    throw new SecurityException("Stored compaction report requires a confirmed successor completion");
+                }
                 if (finished) {
-                    var saved = windows.put(custody, task.getSecurity().getTenantId(),
-                            original.original().event().queryId(), TaskWindowObjects.Purpose.REPORT, compact,
-                            workflow, this::existing);
+                    String tenant = task.getSecurity().getTenantId();
+                    String execution = original.original().event().queryId();
+                    var saved = prior.isPresent()
+                            ? windows.confirmedReport(prior.orElseThrow(), tenant, execution, compact, workflow,
+                                    this::requireSettlement)
+                            : windows.put(custody(group, "drain"), tenant, execution, TaskWindowObjects.Purpose.REPORT,
+                                    compact, workflow, this::requireSettlement);
                     output = new CompactionWindow.Output(saved.revision(), saved.sha256());
                 }
-                commit(client.settleCompaction(task, token, compact, output, operation(), deadline), custody);
+                var operation = client.settleCompaction(task, token, compact, output, operation(), deadline);
+                requireSettlement();
+                // The original owner and any successor compete for the same create-only Complete.
+                // Recovery never appends to a predecessor's read-only object custody.
+                commit(operation, custody(group, finished ? "reported-drain" : "drain"));
             } catch (IOException failure) {
                 throw new IllegalStateException("Cannot preserve original compaction release", failure);
             }

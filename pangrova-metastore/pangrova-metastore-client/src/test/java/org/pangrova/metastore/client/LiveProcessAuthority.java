@@ -42,6 +42,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     private NativeIssuer nativeIssuer;
     private java.util.concurrent.Callable<CoordinatorMembershipSession> replacementReader;
     private Participant registeredWriter;
+    private boolean enrollingRetainedReader;
     private Role writerRole;
     private Runnable revokeNativeWriter;
     private boolean writerRetired;
@@ -139,6 +140,14 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         if (nativeRelease.isEmpty() || nativeStep == 6 || !NATIVE_WRITER.equals(process.getCoordinatorId())) return;
         var participant = new Participant(process, actor.appliedRevision(),
                 com.google.protobuf.ByteString.copyFrom(actor.certificateSha256()));
+        if (enrollingRetainedReader) {
+            if (!actor.active() || !successor(participant)) {
+                throw new IllegalStateException("Reused the original Shuffle writer identity");
+            }
+            // The current SQL process is allowed to reauthenticate reads. Keep the original
+            // signing participant and its revocation handle pinned to the old incarnation.
+            return;
+        }
         if (!actor.active() || nativeStep != 0 && (!writerRetired || nativeStep != 4
                 || registeredWriter != null || !successor(participant))) {
             throw new IllegalStateException("Unexpected Native writer enrollment");
@@ -438,6 +447,22 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             int command = requests.read();
             switch (command) {
                 case -1 -> { return; }
+                case 97 -> {
+                    var name = requests.readUTF();
+                    var role = Role.valueOf(requests.readUTF());
+                    if (shuffleService.isEmpty() || nativeRelease.isEmpty() || nativeStep != 4
+                            || writerRetired || role != Role.QUERY || role != writerRole
+                            || !NATIVE_WRITER.equals(name) || nativeParticipants == null
+                            || !nativeParticipants.writer().equals(registeredWriter)) {
+                        throw new IOException("Expected an installed Shuffle reader recovery");
+                    }
+                    enrollingRetainedReader = true;
+                    try {
+                        enrollment.issue(name, ++sequence, role, application(name, role));
+                    } finally {
+                        enrollingRetainedReader = false;
+                    }
+                }
                 case 1 -> {
                     var name = requests.readUTF();
                     var role = Role.valueOf(requests.readUTF());

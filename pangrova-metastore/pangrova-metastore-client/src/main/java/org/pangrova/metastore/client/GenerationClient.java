@@ -352,7 +352,7 @@ public final class GenerationClient {
         if (port <= 0 || port > 65535 || attempt.length == 0 || attempt.length > 2048) {
             throw invalid("Invalid Worker assignment");
         }
-        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), 3, out -> {
+        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), PageAction.ISSUE, out -> {
             field(out, worker);
             field(out, host);
             out.writeShort(port);
@@ -367,7 +367,7 @@ public final class GenerationClient {
     public void complete(Work work, DdlOwner owner, long epoch, int rank, long fence, byte[] report,
             Instant deadline, MetaCallDeadline workflow) {
         if (report.length == 0 || report.length > 48 * 1024) throw invalid("Invalid Native report size");
-        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), 4, out -> {
+        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), PageAction.COMPLETE, out -> {
             out.writeShort(report.length);
             out.write(report);
         }, deadline, workflow);
@@ -375,7 +375,7 @@ public final class GenerationClient {
 
     public void publish(Work work, DdlOwner owner, long epoch, int rank, long fence, String manifest, String reports,
             Instant deadline, MetaCallDeadline workflow) {
-        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), 5, out -> {
+        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), PageAction.PUBLISH, out -> {
             out.write(digestBytes(manifest));
             out.write(digestBytes(reports));
         }, deadline, workflow);
@@ -405,9 +405,15 @@ public final class GenerationClient {
         return new Multipart(parts.getState(), parts.getReservedBytes(), parts.getEtagsList());
     }
 
+    public enum MultipartWrite { ENTER_PROVIDER, RECORD }
+
     public void multipart(Work work, DdlOwner owner, long epoch, int rank, long fence, Multipart original,
-            byte[] next, Optional<String> etag, Instant deadline, MetaCallDeadline workflow) {
-        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(), 7, out -> {
+            byte[] next, Optional<String> etag, MultipartWrite transition, Instant deadline, MetaCallDeadline workflow) {
+        applyPage(work, owner, epoch, rank, fence, owner.anchor().expiresAt(),
+                switch (transition) {
+                    case ENTER_PROVIDER -> PageAction.ENTER_MULTIPART;
+                    case RECORD -> PageAction.RECORD_MULTIPART;
+                }, out -> {
             out.write(original.state().isEmpty() ? new byte[32] : hash(new byte[0], original.state().toByteArray()));
             out.writeLong(original.reservedBytes());
             out.write(next);
@@ -542,13 +548,20 @@ public final class GenerationClient {
     /** A zero fence exclusively claims the next page. A positive fence can only extend its own unexpired lease. */
     public long lease(Work work, DdlOwner owner, long epoch, int rank, long fence, Instant expires,
             Instant deadline, MetaCallDeadline workflow) {
-        return applyPage(work, owner, epoch, rank, fence, expires, 2, out -> {}, deadline, workflow);
+        return applyPage(work, owner, epoch, rank, fence, expires, PageAction.LEASE, out -> {}, deadline, workflow);
     }
 
-    private long applyPage(Work work, DdlOwner owner, long epoch, int rank, long fence, Instant expires, int action,
+    private enum PageAction {
+        LEASE(2), ISSUE(3), COMPLETE(4), PUBLISH(5), ENTER_MULTIPART(7), RECORD_MULTIPART(7);
+
+        private final int code;
+        PageAction(int code) { this.code = code; }
+    }
+
+    private long applyPage(Work work, DdlOwner owner, long epoch, int rank, long fence, Instant expires, PageAction action,
             SourceCatalogIntentCodec.Writer bodyWriter, Instant deadline, MetaCallDeadline workflow) {
         var pages = work.initial();
-        if (action != 2 && fence == 0 || !SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
+        if (action != PageAction.LEASE && fence == 0 || !SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
                 || epoch <= 0 || rank < 0 || rank >= pages.size() || fence < 0
                 || fence == 0 && work.nextPage().orElse(-1) != rank
                 || expires.isAfter(owner.anchor().expiresAt())) {
@@ -557,7 +570,7 @@ public final class GenerationClient {
         var original = work.original();
         var nonce = UUID.randomUUID();
         var body = encode(out -> {
-            out.writeByte(action);
+            out.writeByte(action.code);
             field(out, original.tenant());
             field(out, original.job());
             out.write(hash(new byte[0], original.canonical()));
@@ -573,7 +586,10 @@ public final class GenerationClient {
             out.writeInt(expires.getNano());
             bodyWriter.write(out);
         });
-        long revision = action == 3 ? enterIssue(body, fence, deadline, workflow) : mutate(body, deadline, workflow);
+        long revision = switch (action) {
+            case ISSUE, ENTER_MULTIPART -> enterProvider(body, fence, deadline, workflow);
+            case LEASE, COMPLETE, PUBLISH, RECORD_MULTIPART -> mutate(body, deadline, workflow);
+        };
         if (!expires.isAfter(Instant.now())) throw new IllegalStateException("Generation lease already expired");
         return fence == 0 ? revision : fence;
     }
@@ -586,7 +602,7 @@ public final class GenerationClient {
                 .setGeneration(command.envelope()).build();
     }
 
-    private long enterIssue(byte[] body, long fence, Instant deadline, MetaCallDeadline workflow) {
+    private long enterProvider(byte[] body, long fence, Instant deadline, MetaCallDeadline workflow) {
         var operation = ByteString.copyFrom(hash(DOMAIN, body));
         var request = request(body, operation, deadline);
         // A receipt proves registration only. Only this call's original ENTERED permits external I/O.

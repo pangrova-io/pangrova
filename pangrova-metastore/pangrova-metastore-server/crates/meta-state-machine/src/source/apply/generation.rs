@@ -32,7 +32,9 @@ pub(in crate::source) fn authorized(
     selected: &mut Selected<'_, '_>,
     input: &Submission,
 ) -> io::Result<bool> {
-    if !super::indexing::native::current(selected,input,None)? {return Ok(false);}
+    if !may_observe(selected, input)? {
+        return Ok(false);
+    }
     if input
         .idempotency
         .starts_with(meta_protocol::source::generation::append::PREFIX)
@@ -47,7 +49,17 @@ pub(in crate::source) fn authorized(
             return Ok(false);
         }
     }
-    permits(selected, input)
+    Ok(true)
+}
+
+// A by-id read can expose the frozen producer and a dispatch grant. Reopen
+// the same Native index inputs (including generated models) as execution.
+// The caller separately authenticates the append pin and its lifecycle.
+pub(in crate::source) fn may_observe(
+    selected: &mut Selected<'_, '_>,
+    input: &Submission,
+) -> io::Result<bool> {
+    Ok(permits(selected, input)? && super::indexing::native::current(selected, input, None)?)
 }
 
 pub(in crate::source) fn permits(
@@ -271,7 +283,7 @@ impl Transition<'_> {
         };
         Ok(Mutation {
             changes,
-            entered_now: matches!(intent, Intent::Issue(..)),
+            entered_now: intent.enters_provider(),
             receipt: SourceAuthorityReceipt {
                 operation_id: cmd.operation_id.clone(),
                 intent_sha256: cmd.intent_sha256,

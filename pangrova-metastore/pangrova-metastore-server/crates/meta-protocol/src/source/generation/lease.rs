@@ -108,6 +108,19 @@ pub enum Intent {
 }
 
 impl Intent {
+    /// A persisted intent can be inspected after an uncertain reply. Only the
+    /// initial transition permits a Worker dispatch or a provider operation.
+    pub fn enters_provider(&self) -> bool {
+        use multipart::Phase::{Aborting, Completing, Initiating, PartIssued};
+        match self {
+            Self::Issue(..) => true,
+            Self::Multipart(_, change) => {
+                matches!(change.state.phase, Initiating | PartIssued | Completing | Aborting)
+            }
+            _ => false,
+        }
+    }
+
     pub fn transport_subject(&self) -> (crate::root::directory::RootActorRole, Hash, Option<u64>) {
         let owner = match self {
             Self::NativeIndexReader(v)=>&v.owner,
