@@ -4897,6 +4897,14 @@ final class CoordinatorMetaRuntimeTlsTest {
                 assertThat(owner.runningQuery().lineageResource()).isNotNull());
     }
 
+    @Test
+    void combinedMetaHostEntersServingWithCatalogAndFrameReadRoutes() throws Exception {
+        verifyDedicatedMetaHost(false, Map.of("coordinator.role", "COMBINED"), host -> {
+            assertThat(host.isStarted()).isTrue();
+            assertThat(host.getQueryManager()).isNotNull();
+        });
+    }
+
     private void verifyDedicatedMetaHost(boolean failJournalClose, ReadyHostCheck check) throws Exception {
         verifyDedicatedMetaHost(failJournalClose, Map.of(), check);
     }
@@ -4915,6 +4923,12 @@ final class CoordinatorMetaRuntimeTlsTest {
                     "s3://bucket/private/query-journal", "https://fixture.invalid", "region", Map.of(), Map.of()),
                     journal);
             bootstrap.configureMetaSourceFrameProvider(OriginalTaskHarness.location(), frames);
+            if (config.role().isMaintenance()) {
+                var catalog = ObjectLocation.forRoot("catalog-config", StorageType.S3, "s3://bucket/private/config",
+                        "https://fixture.invalid", "region", Map.of(), Map.of());
+                fixture.coordinator.policyScope = catalog.revisionScopeSha256();
+                bootstrap.configureMetaCatalogConfigProvider(catalog, new FrameObjectProvider());
+            }
             ProcessIncarnationStore.Identity process;
             var starter = ManagedExecutorFactory.newSingleThreadExecutor("meta-coordinator-start");
             try {

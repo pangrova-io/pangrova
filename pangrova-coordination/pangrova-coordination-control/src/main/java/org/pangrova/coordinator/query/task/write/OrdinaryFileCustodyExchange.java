@@ -52,7 +52,7 @@ public final class OrdinaryFileCustodyExchange {
 
     private final Function<String, SubmitTaskRequest> tasks;
     private final Function<TaskRequest, LanceOrdinaryFileAuthority.Original> originalFileForTask;
-    private final Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities;
+    private final java.util.Optional<java.util.function.Consumer<LanceOfficialIndexCommandProof>> officialIndexProof;
     private final OrdinaryFiles files;
     private final RealtimeEventCustodyExchange eventExchange;
     private final RealtimeEventProof eventProof;
@@ -102,7 +102,12 @@ public final class OrdinaryFileCustodyExchange {
     public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
             Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
             Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention) {
-        this(tasks, writes, authorities, new OrdinaryFiles(
+        this(tasks, writes, java.util.Optional.of(proof -> {
+            if (!(authorities.apply(proof.source().deployment()) instanceof LanceOfficialIndexAuthority original)) {
+                throw new IllegalStateException("Original official index authority is not installed");
+            }
+            original.requireIndexCommandProof(proof);
+        }), new OrdinaryFiles(
                 original -> authorities.apply(Issued.require(original).deployment()).openOrdinaryFile(original),
                 acknowledgementRetention, new CatalogPublications(authorities), completion), null, null,
                 new IndependentReadProofs(null, null), null);
@@ -128,7 +133,8 @@ public final class OrdinaryFileCustodyExchange {
 
     /** Install ordinary file owners independently from index and retained-read authorities. */
     public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
-            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, OrdinaryFiles files,
+            java.util.Optional<java.util.function.Consumer<LanceOfficialIndexCommandProof>> officialIndexProof,
+            OrdinaryFiles files,
             RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
             IndependentReadProofs readProofs,
             java.util.function.Consumer<LanceOfficialIndexCommandProof> jointOfficialIndexProof) {
@@ -139,7 +145,7 @@ public final class OrdinaryFileCustodyExchange {
         this.retainedBlobReadProof = readProofs.retainedBlob();
         this.tasks = Objects.requireNonNull(tasks);
         this.originalFileForTask = Objects.requireNonNull(writes)::originalOrdinaryFile;
-        this.authorities = Objects.requireNonNull(authorities);
+        this.officialIndexProof = Objects.requireNonNull(officialIndexProof);
         this.eventExchange = eventExchange;
     }
 
@@ -203,10 +209,8 @@ public final class OrdinaryFileCustodyExchange {
     public RuntimeCommand proveOfficialIndex(LanceOfficialIndexEvidence.Worker authenticated, RuntimeCommand command)
             throws InvalidProtocolBufferException {
         var proof = LanceOfficialIndexCommandProof.from(command, authenticated);
-        if (!(authorities.apply(proof.source().deployment()) instanceof LanceOfficialIndexAuthority original)) {
-            throw new IllegalStateException("Original official index authority is not installed");
-        }
-        original.requireIndexCommandProof(proof);
+        officialIndexProof.orElseThrow(() ->
+                new IllegalStateException("Original official index authority is not installed")).accept(proof);
         if (proof.retainsIndex()) {
             if (jointOfficialIndexProof == null) {
                 throw new IllegalStateException("No independently enrolled joint official index release");

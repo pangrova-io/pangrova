@@ -443,7 +443,7 @@ public final class CoordinatorBootstrap {
             CoordinatorLeaseBootstrap.requireMeta(config, metaDeployment != null);
             config.requireAuthenticatedTenancy();
             requireMetaSqlSessionConfiguration(meta);
-            requireDedicatedMetaQuery();
+            requireMetaQueryHost();
             openMetaObjectProviders(meta);
             LOG.info("event=coordinator_bootstrap_start coordinatorId={} role={}",
                     config.coordinatorId(), config.role());
@@ -487,9 +487,11 @@ public final class CoordinatorBootstrap {
         }
     }
 
-    private void requireDedicatedMetaQuery() {
-        if (config.role() != org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.QUERY) {
-            throw new IllegalStateException("Dedicated Meta queries require the QUERY deployment role");
+    private void requireMetaQueryHost() {
+        // The combined host consumes versioned catalog objects under its own maintenance term.
+        // Dedicated catalog and semantic publication identities remain QUERY-only.
+        if (!config.role().isQuery()) {
+            throw new IllegalStateException("Meta queries require a serving Coordinator");
         }
         if (releasePolicies.realtimeEvents().present() && !config.realtimeEventIoBudget().enabled()) {
             throw new IllegalStateException("Qualified realtime event roles require the event I/O budget");
@@ -1024,9 +1026,7 @@ public final class CoordinatorBootstrap {
     }
 
     private void requireMetaSqlSessionConfiguration(MetaStartup meta) {
-        if (config.role().isMaintenance()
-                && metaDeployment.qualityResultProvider().isPresent()
-                && (meta.catalog() == null || meta.sourceFrames() == null)) {
+        if (config.role().isMaintenance() && (meta.catalog() == null || meta.sourceFrames() == null)) {
             throw new IllegalStateException("Scheduled Meta queries require catalog and source frame storage routes");
         }
         if (meta.credentials() == null) {
@@ -1925,7 +1925,7 @@ public final class CoordinatorBootstrap {
                 });
         var exchange = new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange(
                 query.taskTracker()::getTaskRequest, query.writeCommitTracker(),
-                deployment -> enrolledDatasetControl().ordinaryFiles(deployment), files, events,
+                java.util.Optional.empty(), files, events,
                 config.realtimeEventIoBudget().enabled()
                         ? (id, peer, command) -> enrolledDatasetControl()
                                 .requireRealtimeEventProof(id, peer, command) : null,

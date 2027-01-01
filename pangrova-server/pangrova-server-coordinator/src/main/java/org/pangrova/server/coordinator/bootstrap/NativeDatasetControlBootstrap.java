@@ -8,7 +8,6 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
 import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
 import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
@@ -769,10 +768,6 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return meta.stageFiles(deployment);
     }
 
-    LanceOrdinaryFileAuthority ordinaryFiles(SourceCatalogDeployment deployment) {
-        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-        return meta.ordinaryFiles(deployment);
-    }
 
     private <T> T requireAuthority(SourceCatalogDeployment deployment, Class<T> capability) {
         var selected = catalogAuthority(deployment);

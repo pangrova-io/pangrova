@@ -11,7 +11,6 @@ import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
 import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
 import org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
-import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource;
 import org.pangrova.protocol.catalog.PaimonOssLogicalReadSource;
 import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
@@ -113,10 +112,6 @@ final class MetaNativeDatasetAuthorities {
         return new MetaStageFileAuthority(runtime, requireDeployment(deployment));
     }
 
-    LanceOrdinaryFileAuthority ordinaryFiles(SourceCatalogDeployment deployment) {
-        requireDeployment(deployment);
-        return new MetaLanceOrdinaryFileAuthority(files, runtime);
-    }
 
     NativeDatasetControlPlane controlPlane(CatalogDescriptor descriptor,
             WorkerNativeDatasetControl.Dependencies dependencies, NativeDatasetControlClient client,

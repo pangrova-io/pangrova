@@ -160,6 +160,16 @@ use the authenticated subject and tenant. An unauthenticated caller receives
 HTTP 401. An authenticated caller without active tenant membership receives
 HTTP 403. A missing immutable terminal object fails the read with HTTP 503.
 
+### Combined query and maintenance host
+
+Set `coordinator.role` to `COMBINED` to serve queries and run maintenance in
+one process. Configure the versioned catalog configuration read route and the
+source frame route before enrollment. The process rejects the dedicated
+CatalogConfigProvider and SemanticDefinitionProvider write identities.
+It acquires a separate maintenance term. Worker task attempts use the Meta
+execution route epoch even when DDL leader routing is off. A standalone
+`MAINTENANCE` process cannot serve this configuration.
+
 ### Scheduled quality checks without JDBC
 
 Use the dedicated query settings above and explicitly set

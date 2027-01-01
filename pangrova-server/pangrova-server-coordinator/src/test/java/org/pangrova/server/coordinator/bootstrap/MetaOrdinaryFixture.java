@@ -322,7 +322,7 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
                 .orElseThrow(() -> new IllegalStateException("The original managed source catalog is unavailable"));
         var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
                 descriptor.name(), descriptor.incarnationId(), descriptor.revision());
-        var ordinary = owners.ordinaryFiles(deployment);
+        var slots = owners.files();
         var interfaces = new Class<?>[] {
                 org.pangrova.connector.api.metadata.ManagedSourceCatalog.class,
                 org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.class,
@@ -342,8 +342,21 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
                         if (method.getDeclaringClass().isInstance(managed)) {
                             return method.invoke(managed, arguments);
                         }
-                        if (method.getDeclaringClass().isInstance(ordinary)) {
-                            return method.invoke(ordinary, arguments);
+                        if (method.getDeclaringClass() == org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.class) {
+                            if (method.getName().equals("openOrdinaryFile")) {
+                                var original = (org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original) arguments[0];
+                                var issued = org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Issued.require(original);
+                                if (!deployment.equals(issued.deployment())) throw new SecurityException("Changed ordinary deployment");
+                                return slots.open(original);
+                            }
+                            if (method.getName().equals("reopenOrdinaryPreparation")) {
+                                if (method.isDefault()) {
+                                    return java.lang.reflect.InvocationHandler.invokeDefault(proxy, method, arguments);
+                                }
+                                var original = (org.pangrova.protocol.catalog.LanceOrdinaryPreparationRequest.Authenticated)
+                                        arguments[0];
+                                return runtime().lancePublication().reopen(original);
+                            }
                         }
                     } catch (java.lang.reflect.InvocationTargetException failure) {
                         throw failure.getCause();
