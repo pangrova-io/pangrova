@@ -26,10 +26,10 @@ final class IndexQualificationAuthority implements AutoCloseable {
                     org.pangrova.metadata.api.catalog.CatalogDescriptor request) {
                 return fixture.deploy(request);
             }
-            @Override public void define(ExecutionAnchor owner,
+            @Override public org.pangrova.connector.api.metadata.SourceTableState define(ExecutionAnchor owner,
                     org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
                     org.pangrova.connector.api.metadata.SourceTableState empty) {
-                fixture.define(owner, deployment, empty);
+                return fixture.define(owner, deployment, empty);
             }
             @Override public void issue(ExecutionAnchor owner, org.pangrova.protocol.v2.TaskRequest task,
                     org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original original) {

@@ -868,22 +868,39 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var deployment = catalog.deployment();
         assertThat(deployment.catalog()).isEqualTo(descriptor.name());
         assertThat(deployment.incarnation()).isEqualTo(descriptor.incarnationId());
-        String tableId = UUID.randomUUID().toString();
-        String root = warehouse + "/" + tableId + ".lance";
-        var base = new LanceTableHandle("lake", actor.tenant(), TABLE, tableId, root, columns, Map.of(),
-                schemaFence.apply(descriptor), 0, 1, 0);
-        var output = new LanceOutputHandle(base, new NativeWriteAllocation(root, NativeWriteOperation.CREATE, 0,
-                base.schemaFence(), UUID.randomUUID().toString(), "_pangrova/write-staging/original",
-                UUID.randomUUID().toString(), columns.stream().map(LanceColumn::name).toList()),
-                "INSERT", null, null, null, limits);
-        catalog.createSchema(actor.tenant(), "db");
-        // Isolated original managed metadata fixture. Public OSS definition CREATE remains unqualified.
-        var empty = output.nativeDatasetFileSource().orElseThrow();
+        byte[] expectedFence = schemaFence.apply(descriptor);
+        // The style-only placeholder carries the exact format-owned definition; the real authenticated
+        // Meta SQL CREATE admission selects its own physical table identity and commits the declaration.
+        var planned = new LanceTableHandle("lake", actor.tenant(), TABLE, UUID.randomUUID().toString(),
+                warehouse + "/" + UUID.randomUUID() + ".lance", columns, Map.of(), expectedFence, 0, 1, 0);
+        var empty = new LanceOutputHandle(planned, new NativeWriteAllocation(planned.datasetUri(),
+                NativeWriteOperation.CREATE, 0, planned.schemaFence(), UUID.randomUUID().toString(),
+                "_pangrova/write-staging/original", UUID.randomUUID().toString(),
+                columns.stream().map(LanceColumn::name).toList()), "INSERT", null, null, null, limits)
+                .nativeDatasetFileSource().orElseThrow();
         if (empty.version() != 0 || empty.rows() != 0 || empty.revision() != 1 || empty.generation() != 1) {
             throw new IllegalArgumentException("Fixture only installs an unpublished original definition");
         }
-        authority.ordinary().define(owner, deployment, empty);
-
+        var declared = authority.ordinary().define(owner, deployment, empty);
+        if (!declared.key().equals(empty.key()) || declared.version() != 0 || declared.rows() != 0
+                || declared.revision() != 1 || declared.generation() != 1
+                || !java.util.Arrays.equals(declared.schemaSha256(), expectedFence)
+                || !declared.datasetUri().endsWith("/" + declared.tableId() + ".lance")) {
+            throw new IllegalStateException("Authenticated Meta SQL CREATE returned another Lance declaration");
+        }
+        var base = new LanceTableHandle("lake", actor.tenant(), TABLE, declared.tableId(), declared.datasetUri(),
+                columns, Map.of(), declared.schemaSha256(), 0, 1, 0);
+        var output = new LanceOutputHandle(base, new NativeWriteAllocation(declared.datasetUri(),
+                NativeWriteOperation.CREATE, 0, base.schemaFence(), UUID.randomUUID().toString(),
+                "_pangrova/write-staging/original", UUID.randomUUID().toString(),
+                columns.stream().map(LanceColumn::name).toList()), "INSERT", null, null, null, limits);
+        var roundtrip = output.nativeDatasetFileSource().orElseThrow();
+        if (!roundtrip.key().equals(declared.key()) || !roundtrip.tableId().equals(declared.tableId())
+                || !roundtrip.datasetUri().equals(declared.datasetUri())
+                || !java.util.Arrays.equals(roundtrip.schemaSha256(), declared.schemaSha256())
+                || !java.util.Arrays.equals(roundtrip.payload(), declared.payload())) {
+            throw new IllegalStateException("Declared Lance state differs from the original format encoding");
+        }
         return issueOriginal(authority, descriptor, deployment, catalog, output, owner, worker, plan, nativeMemory, endpoint,
                 finalStorage == null ? null : finalStorage::transfer, actor);
     }

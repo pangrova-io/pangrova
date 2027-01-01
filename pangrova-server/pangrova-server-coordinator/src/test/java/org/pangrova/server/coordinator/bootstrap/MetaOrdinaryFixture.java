@@ -353,11 +353,171 @@ public final class MetaOrdinaryFixture implements AutoCloseable {
                 });
     }
 
-    /** Original Meta lane definition fixture is retired; only an authenticated SQL CREATE may declare a table. */
-    public void define(ExecutionAnchor owner, org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
+    /**
+     * Declares one managed Lance table under an original authenticated SQL DDL admission. The format-owned
+     * empty declaration is rebound to the physical identity selected by the real Meta admission and committed
+     * only through the typed source publication owner. No catalog cell or store is written directly.
+     */
+    public org.pangrova.connector.api.metadata.SourceTableState define(ExecutionAnchor owner,
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
             org.pangrova.connector.api.metadata.SourceTableState empty) {
-        throw new UnsupportedOperationException(
-                "Meta Lance table declaration requires the original authenticated SQL CREATE admission");
+        if (owner == null || !ownerId().equals(owner.ownerId())
+                || !incarnation().equals(owner.ownerIncarnation())
+                || !anchors().current(owner.executionId()).filter(owner::equals).isPresent()) {
+            throw new IllegalStateException("Original Meta catalog owner is not current");
+        }
+        if (deployment == null || empty == null || !"tenant".equals(empty.key().tenant())
+                || !"lake".equals(deployment.catalog()) || empty.version() != 0 || empty.rows() != 0
+                || empty.revision() != 1 || empty.generation() != 1) {
+            throw new IllegalArgumentException("Fixture only installs an unpublished original definition");
+        }
+        var descriptor = coordinator.originalCatalogs().requireLancePublication(deployment, "tenant");
+        var format = new org.pangrova.connector.lance.LanceManagedDeclarationFormat();
+        var definition = format.restore(descriptor.name(), empty);
+        if (!definition.table().equals(empty.key().table())) {
+            throw new IllegalArgumentException("Fixture definition differs from its authoritative table name");
+        }
+        var warehouse = descriptor.properties().get("warehouse");
+        if (warehouse == null || warehouse.isBlank()) throw new IllegalArgumentException("Missing Lance warehouse");
+        var proof = authenticate();
+        var identity = proof.identity();
+        String id = UUID.randomUUID().toString();
+        var principal = coordinator.originalAuthentication().reserveCatalogQuery(proof, id, "tenant");
+        var selected = new MetaTenantMembership(runtime().sourceCatalogAuthority(), runtime()::requireTenantReady)
+                .resolve(principal, Duration.ofSeconds(10));
+        if (!"tenant".equals(selected.active().tenant())) {
+            throw new SecurityException("Catalog subject has changed tenants");
+        }
+        var access = new CoordinatorMetaCatalogAuthority(runtime()).read(identity);
+        if (!access.tenant().equals("tenant") || !access.principal().equals(identity.principal())
+                || !access.canManage(
+                        org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl.CREATE_TABLE,
+                        descriptor.name(), empty.key().table().schema())) {
+            throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                    "Managed Lance CREATE_TABLE requires the current schema grant");
+        }
+        var snapshot = access.catalog(descriptor.name()).filter(entry -> entry.matches(descriptor))
+                .orElseThrow(() -> new SecurityException("Lance catalog deployment changed"));
+        var catalogs = coordinator.originalCatalogs();
+        catalogs.requireCurrent("tenant", List.of(snapshot));
+        var sessions = new MetaSqlSessionStore(runtime().sourceIssuerAuthority(), ignored -> Optional.empty());
+        var session = sessions.open(new SqlSessionState.Owner(access.tenant(), access.principal()), Map.of(),
+                Duration.ofMinutes(2));
+        try {
+            var selection = session.selection();
+            if (selection.revision() != 0 || !session.properties().isEmpty()) {
+                throw new SecurityException("Lance CREATE requires a fresh SQL session");
+            }
+            var query = new QuerySession(id, Map.of(), identity, access.tenant(), Optional.empty(),
+                    new OtelExecutionTraceContextFactory().capture(), new QuerySession.SourceSelection(Map.of(),
+                    Map.of(), Map.of()), Map.of(), false, OptionalLong.empty(), Optional.empty(),
+                    Optional.empty(), Optional.empty());
+            String command = "lance.create/v1/" + Sha256Digests.sha256Hex(descriptor.name() + "/"
+                    + descriptor.incarnationId() + "/" + descriptor.revision() + "/"
+                    + empty.key().table().schema() + "/" + empty.key().table().table() + "/"
+                    + HexFormat.of().formatHex(empty.schemaSha256()));
+            String raw = Sha256Digests.sha256Hex(command);
+            var revision = new ForegroundAuthenticationProof.ForegroundSessionRevision(selection.sessionId(), 0);
+            coordinator.originalAuthentication().bindCatalogSession(proof, id, revision);
+            proof.bindRequest(new ForegroundAuthenticationProof.ForegroundQueryRequest(
+                    id, identity.principal(), Optional.of(revision), raw));
+            var request = new SqlSessionAdmission.Request(query, selection, Optional.of(proof), raw);
+            Runnable current = () -> {
+                access.requireLive();
+                selected.requireCurrent().run();
+                if (!identity.equals(coordinator.originalAuthentication().requireIssuedForegroundProof(
+                        proof, request.foregroundBinding()))) {
+                    throw new SecurityException("Lance declaration lost original authentication");
+                }
+            };
+            var admission = request.freeze(sessions);
+            var ticket = new QueryAcceptanceRequest(identity.principal(), Sha256Digests.sha256Hex(id),
+                    admission.scopedRequestFingerprint(), null, false);
+            var anchor = acquireQuery(id, Duration.ofSeconds(60));
+            var publisher = coordinator.runningQuery().originalPublisher();
+            long started = System.nanoTime();
+            publisher.accept(id, command, query.withSqlSessionAdmission(admission), ticket,
+                    QueryAcceptance.DEFAULT_RETENTION_MS, anchor, current);
+            var initial = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
+            var grants = coordinator.originalAnchors();
+            try {
+                if (!grants.reserveCoordinatorStatement(anchor, initial.admissionExpiry())) {
+                    throw new IllegalStateException("Lance declaration lacks an original statement reservation");
+                }
+                var end = access.deadline().isBefore(initial.admissionExpiry())
+                        ? access.deadline() : initial.admissionExpiry();
+                if (anchor.expiresAt().isBefore(end)) end = anchor.expiresAt();
+                var workflow = access.workflow();
+                workflow.limit(end);
+                var tableId = org.pangrova.metastore.client.LanceDeclarationClient.physicalId(
+                        id, initial.acceptanceSha256());
+                var uri = warehouse.replaceAll("/+$", "") + "/" + tableId + ".lance";
+                var declared = format.declare(descriptor.name(), access.tenant(), tableId, uri, definition,
+                        profile -> empty.schemaSha256());
+                var parentName = new org.pangrova.metastore.client.LanceDeclarationClient.Name(
+                        access.tenant(), initial.subject().principal(), access.revision(), descriptor.name(),
+                        descriptor.incarnationId(), descriptor.revision(),
+                        empty.key().table().schema(), "");
+                var parent = runtime().sourcePublicationAuthority().lanceNamespaces().inspect(
+                        runtime().sourceActor(end), parentName,
+                        org.pangrova.protocol.meta.v1.ReadLanceNamespaceRequest.Purpose.CREATE_TABLE,
+                        end, workflow);
+                if (!parent.live() && parent.generation() != 0) {
+                    throw new IllegalStateException("Dropped Lance schema requires explicit creation");
+                }
+                var source = new org.pangrova.metastore.client.SourcePublicationIntentCodec.SourceIdentity(
+                        access.tenant(), descriptor.name(), empty.key().table().schema(),
+                        empty.key().table().table(), declared.tableId(), declared.datasetUri(),
+                        descriptor.incarnationId(), 1, descriptor.revision(),
+                        org.pangrova.coordinator.metadata.OrdinaryPublicationStorage.declarationScope(
+                                descriptor, declared.datasetUri()));
+                var intent = new org.pangrova.metastore.client.LanceDeclarationClient.Intent(
+                        initial.owner(), initial.acceptanceSha256(), access.principal(), access.revision(),
+                        parent.generation(), source, ByteString.copyFrom(declared.schemaSha256()),
+                        ByteString.copyFrom(declared.payload()));
+                current.run();
+                catalogs.requireCurrent("tenant", List.of(snapshot));
+                CoordinatorMetaSqlSessionAdmission.attestLance(admission, runtime().sourceIssuerAuthority(),
+                        intent, end, workflow);
+                current.run();
+                catalogs.requireCurrent("tenant", List.of(snapshot));
+                runtime().sourcePublicationAuthority().lanceDeclarations().create(intent, end, workflow);
+                var finished = Instant.now();
+                var audit = new MetaQueryAudit(command, 0, null, null, null, null,
+                        Duration.ofNanos(System.nanoTime() - started).toMillis(), finished, null);
+                publisher.terminal(initial, anchor, TerminalState.FINISHED, UUID.randomUUID(),
+                        finished.toEpochMilli(), new QueryTerminalOutcome(ResultDisposition.NONE, null, null),
+                        audit, new QueryJournalAuthorityClient.ReservationAttempt());
+                grants.recordCoordinatorExit(anchor);
+                if (!grants.releaseLocallyDrainedQuery(anchor)) {
+                    throw new IllegalStateException("Original Lance declaration still owns execution resources");
+                }
+                return declared;
+            } catch (Throwable failure) {
+                try {
+                    var finished = Instant.now();
+                    var audit = new MetaQueryAudit(command, 0, null, null, null, null,
+                            Duration.ofNanos(System.nanoTime() - started).toMillis(), finished, null);
+                    publisher.terminal(initial, anchor, TerminalState.FAILED, UUID.randomUUID(),
+                            finished.toEpochMilli(), new QueryTerminalOutcome(ResultDisposition.NONE,
+                                    new org.pangrova.query.api.error.QueryFailure(
+                                            "LANCE_CREATE_FAILED", failure.getClass().getSimpleName(),
+                                            String.valueOf(failure.getMessage())), null), audit,
+                            new QueryJournalAuthorityClient.ReservationAttempt());
+                    grants.recordCoordinatorExit(anchor);
+                    if (!grants.releaseLocallyDrainedQuery(anchor)) {
+                        throw new IllegalStateException("Failed Lance declaration still owns execution resources");
+                    }
+                } catch (RuntimeException | Error cleanup) {
+                    if (cleanup != failure) failure.addSuppressed(cleanup);
+                }
+                if (failure instanceof RuntimeException runtime) throw runtime;
+                if (failure instanceof Error error) throw error;
+                throw new IllegalStateException("Lance declaration failed", failure);
+            }
+        } finally {
+            sessions.close(session.owner(), session.selection().sessionId());
+        }
     }
 
     /** Accept the original Native ordinary command through the real Meta issuer/journal owner. */

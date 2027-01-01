@@ -14,7 +14,7 @@ import org.pangrova.protocol.v2.TaskRequest;
 /** The query host retains the original accepted task, its exact Worker slots and the write intent. */
 interface OrdinaryQualification {
     CatalogDescriptor deploy(CatalogDescriptor request);
-    void define(ExecutionAnchor owner, SourceCatalogDeployment deployment, SourceTableState empty);
+    SourceTableState define(ExecutionAnchor owner, SourceCatalogDeployment deployment, SourceTableState empty);
     void issue(ExecutionAnchor owner, TaskRequest task, LanceOrdinaryFileAuthority.Original original);
     ExactObjectRevision retain(LanceOrdinaryAcknowledgement proof);
     void enroll(org.pangrova.coordination.api.membership.WorkerRegistrationIdentity worker);
